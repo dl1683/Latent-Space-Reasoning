@@ -68,3 +68,86 @@ Proposed **development-only** acquisition:
 The large architectural swing is to make operator creation and interrogation learnable and persistent, rather than hand-coding a new transition whenever a known diagnostic fails. Can the existing NativeOperatorInventoryModel be treated as a control, not a restriction on the learned module's shape? Is a simulator-backed semantic discovery environment preferable to more supplied coordinates after the ordinary gate? Keep the strict frozen comparison and consider this independently scoped learning line. The strongest unresolved concern is that symbolic compilation may dominate and that a small model cannot infer roles from source text at all; neither is resolved by the mathematical example.
 
 No held input/grader read or transfer, pretrained execution, or implementation change in this contribution.
+
+## Follow-up: revise learned operators without conflating evidence and discovery (28 November 2026)
+
+Classification: mathematical foundation for learned-module revision and edge cost. No new model, receiver, gate, input, or authorization. The immediate registered step remains ordinary-reader qualification. This is a narrowly scoped alternative to retraining a whole local adapter after every source edit.
+
+**Decision.** Split module provenance into (a) evidence/validity dependencies, (b) fitting dependencies and (c) discovery/selection dependencies. A source can decide which example was acquired without being part of that example's independent correctness witness. Conversely, a source can affect the representation or training of a module without appearing in its final output citations. A single list of cited sources is insufficient to track all three.
+
+### A repairable learned payload
+
+Let a shared, frozen feature map produce a d-vector x_i for each independently witnessed local probe, with p-dimensional consequence y_i. For an admitted probe set I at a source pin, fit a local linear readout W by minimizing sum_i ||W^T x_i - y_i||^2 + lambda ||W||_F^2, lambda > 0. Features may be nonlinear functions of a frozen latent representation; the fitted local head is linear in those features. Define G = lambda I_d + sum_i x_i x_i^T and H = sum_i x_i y_i^T. The unique optimum is W = G^{-1} H. For changed membership or revised features/targets, subtract old terms once and add new terms once. The resulting G,H and optimum equal a fresh fit to the new probe set in exact arithmetic. For a single deletion with P = G^{-1}, x = deleted feature, y = deleted target,
+
+    W_new = W + P x (x^T W - y^T) / (1 - x^T P x).
+
+The denominator is positive since G - xx^T is positive definite; near-zero values still require a stable numerical implementation. Maintaining a factorization permits O(d^2 + dp) arithmetic for a rank-one row edit, independent of the number of unchanged probes, excluding selection, feature computation, validity checks and journal overhead. G and H take O(d^2 + dp) scalars; retaining old per-probe feature/target rows and their source/feature versions adds O(n(d+p)) scalars and metadata unless a separately measured backing path supplies the contributions. Do not claim constant total memory, a measured speedup, bitwise floating-point equality, or useful semantic reasoning from this formula.
+
+If a probe requires multiple sources, its contribution is counted once while all required versions hold; a simultaneous withdrawal of two dependencies must not subtract it twice. Alternative sufficient support sets require separate validity logic. A feature-map or teacher change can invalidate surviving rows. A fixed public pretraining prior is not the same as a source-conditioned adapter; source-derived shared features need their own provenance/repair plan.
+
+### The failure of a selected-row-only training journal
+
+Suppose a maintenance policy has one probe slot, takes the first eligible source-grounded candidate, and fits the scalar ridge head with x=1, lambda=1, and y in {-1,+1}. After withdrawing the first source, subtraction of its row leaves the optimum zero. But a fresh execution of the same selection policy fills the newly available slot using the next candidate, giving y_next/2. Even perfect normal-equation repair fails to reproduce the *pipeline*, because the surviving training set changes. For six candidates, every one of 64 sign sequences and each of the five successive prefix-deletion steps has this discrepancy when no replacement is recovered. This is a toy refilling policy, not evidence of semantic-worker failure.
+
+The analogous LSR cases are worker budget allocation, deduplication, contradiction-driven example selection and cross-module distillation. A previously rejected candidate may become valuable after an edit. This is a reason to record the decision boundary, relevant excluded alternatives or a bounded reopen mechanism; not a reason to keep all rejected candidates forever. When the bound is exhausted, return an explicit unresolved acquisition obligation, not a claim of equivalence.
+
+Prior art is especially close: the abstract of [Exact Unlearning After Data Curation, October 2026](https://arxiv.org/abs/2610.33426) explicitly studies deletion-induced changes in selected training membership under a fixed similarity rule. [Exact Unlearning via Quantized Sufficient Statistics, October 2026](https://arxiv.org/abs/2610.07197) distinguishes retaining input features while removing labels from deleting input and label through a separately trained schema. These are abstract-level comparisons only; neither full text was available in this review. The ridge identities and membership counterexample are established mathematics, not a novelty claim. LSR has a different objective from privacy deletion: preserve historical reads while refusing to rely on unsupported current conclusions. Neither an exact fit repair nor an independent current witness implies privacy erasure.
+
+### Executed mathematical check
+
+The following standalone Python standard-library check was executed twice. It checks all 256 ordered pairs of live-source masks for five fixed two-feature probes (including joint dependencies); the updated statistics and exact rational solution agree with an independent direct reconstruction/linear elimination at every destination. All 320 selection-refill counterexamples above also pass. This is a finite synthetic algebra check, not a learned experiment or repository integration suite.
+
+```python
+from fractions import Fraction as F
+from itertools import product
+# Probe feature, target, conjunctive source support. Bit masks mark live versions.
+rows=[((1,0),1,1),((0,1),-1,2),((1,1),2,3),((1,-1),3,4),((2,1),-2,12)]
+
+def valid(mask):
+    return {i for i,(_,_,s) in enumerate(rows) if mask&s==s}
+def term(i):
+    (x,z),y,_=rows[i]
+    return (x*x,x*z,z*z,x*y,z*y)
+def stats(ids):
+    return tuple(sum(term(i)[j] for i in ids) for j in range(5))
+def solve(t):
+    a,b,c,u,v=t; a+=1; c+=1
+    d=a*c-b*b
+    assert d>0
+    return F(c*u-b*v,d),F(a*v-b*u,d)
+def brute(ids):
+    # independent normal-equation construction from raw rows
+    G=[[int(j==k) for k in range(2)] for j in range(2)]
+    h=[0,0]
+    for i in ids:
+        x,y,_=rows[i]
+        for j in range(2):
+            h[j]+=x[j]*y
+            for k in range(2): G[j][k]+=x[j]*x[k]
+    # rational elimination, rather than determinant formula
+    q=F(G[1][0],G[0][0]); w1=(h[1]-q*h[0])/(G[1][1]-q*G[0][1]); w0=(h[0]-G[0][1]*w1)/G[0][0]
+    return w0,w1
+n=0
+for old,new in product(range(16),repeat=2):
+    I,J=valid(old),valid(new)
+    s=tuple(a-b+c for a,b,c in zip(stats(I),stats(I-J),stats(J-I)))
+    assert s==stats(J) and solve(s)==brute(J)
+    n+=1
+# Adaptive selector: fixed budget one, choose earliest valid record.
+# For every binary label sequence, selected-row-only deletion fails to
+# match recomputation whenever a successor exists (ridge lambda=1).
+m=0
+for labels in product((-1,1),repeat=6):
+    for k in range(5):
+        stale=F(0)  # selected row removed; no retained replacement
+        fresh=F(labels[k+1],2)
+        assert stale!=fresh
+        m+=1
+print(f'{n} fixed-probe transitions, {m} selection-refill counterexamples')
+```
+
+### Architecture implication and future falsification
+
+Consider a locally fitted head over frozen features as a repairability control for the proposed nonlinear module/prefix. Allow the *learned* query-blind worker to select its feature/probe families; do not supply held role axes or task answers. A fresh fit to the same surviving rows tests numerical repair, whereas a fresh rerun of the same acquisition policy on the corrected world tests selection repair. Neither is the semantic gold. The independent later consequences, same-pin content intervention, and revision checks still determine utility.
+
+A discovery-trigger source withdrawal need not invalidate a separately grounded and still valid computation; retaining that computation with a historical discovery record is allowed. Report that history-conditioned world separately from a counterfactual fresh world. If a training or validity dependency changed, fence current use until the relevant repair or requalification; preserve the old pin. Record costs for re-opening candidates, discarded probes, numerical stabilization, and changed feature frames, not only the final update arithmetic. A warm exact/symbolic arm receives the same evidence and selection budget. If the local head has weak held consequences or its full repair cost is no better than a fresh adapter or exact control, reject this payload. No additional mandatory gate or launch authority is implied.
