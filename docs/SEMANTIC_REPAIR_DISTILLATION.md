@@ -156,3 +156,105 @@ Do not select a new encoder merely because an edit fails. Use a crossed diagnost
 5. **Decision and economics.** If matched effect training improves a frozen representation, prioritize local operation learning and avoid encoder churn. If raw evidence supports the distinction but the latent-only system persistently needs privileged information, treat the substrate as unqualified for that scope and test selective evidence recovery. If text-to-rule, warm exact or the same inventor on demand performs equally well at lower full cost, do not scale the learned line. Charge teacher and witness work, paired probe generation, latent backing, fallback and all maintenance.
 
 This modifies the proposed *diagnostic* of learned semantic repairs, not the registered protocol or a production architecture. It adds a way to separate the failure modes instead of interpreting another high aggregate score as progress. The same source-only learner still has to invent the operation before later tasks and demonstrate causally useful reuse. Local host cgroup cap is 4 GiB; direct Git checkout failed DNS; no 12 GiB/backend qualification, input-only handoff or explicit launch authorization in this run. Frozen reader and held comparisons remain untouched.
+
+
+## Follow-up: verify whether the public correction corpus can support repair transfer (29 November 2026)
+
+Classification: component progress on the mission's semantic-repair evaluation, not a new receiver, learned result, or change to any gate. The previous relational-supervision notes identify an empirical bottleneck; another synthetic certificate does not resolve it. Before choosing a learning objective, determine whether the already proposed independently authored corpus contains enough observable repair effects.
+
+### Executed public-resource audit
+
+Read-only, in-memory schema and metadata audit of the authors' [GitHub release at `bac88aa1ca01c4b2fcf7ca05dad0a2c5623b2588`](https://github.com/dslab-uniud/Fixing-FOLIO-and-MALLS/tree/bac88aa1ca01c4b2fcf7ca05dad0a2c5623b2588/core/dataset/datasets/folio/). Three retrieved blobs were `dataset_rawpairs.jsonl` (e5428ca9a4efbe9460bc8a833d9e5f01ff3d92d9), `signature.jsonl` (994f63fc0e5f3cfdef3c408fc4dd8a7970453878), and `signature_old.jsonl` (f6c96f855fdb04b10eafc1f2297f24d9ba2f13f4). The [separate Hugging Face archive](https://huggingface.co/datasets/DSAVlab-UNIUD/FOLIO_validation-curated/tree/a0d4f5b3c5d0e5f8620d43037d6dd1db89ba3697) declares CC BY 4.0; its card describes different filenames and field types from the actual GitHub files. Do not assume archive equivalence or that a license for one release covers every file elsewhere. Before any training or redistribution, verify the chosen release's applicable terms and source provenance. No corpus records, model weights, or external implementation code were copied into LSR. No independent solver or semantic adjudication was run.
+
+The pinned GitHub file has **275 records, but only 73 distinct story groups** (73 premise bundles plus 202 conclusions). Every conclusion joins exactly one premise bundle; the old and new ontology files both cover precisely the same 73 story IDs. The old ontology is a stream of pretty-printed JSON objects, not one object per line and not one JSON array. A naive JSONL or whole-file JSON parser fails; a bounded object-stream parser succeeds. The actual correction flag is a string, not a Boolean. Of the 275 records, 15 are flagged corrected despite being marked originally correct; 27 are flagged not corrected although their formula strings differ; three marked originally wrong have identical formula strings. These are possible ontology, notation, or annotation differences, not proven errors in the curation. Do not learn edit identity from that flag alone.
+
+The following are counts of the authors' **reported** old/new solver status fields, not independently verified logical consequences. Require both statuses to be among True, False, Uncertain. Do not interpret an unparsable old formula as an unknown proposition. There are 39 such old-status conclusions; one conclusion lacks a valid original gold label. Six conclusions in five stories explicitly carry a background-assumption field.
+
+| Cumulative filter | Conclusion rows | Distinct stories | Changed reported status | Stories with a change |
+|---|---:|---:|---:|---:|
+| Both reported solver statuses valid | 163 | 60 | 35 | 23 |
+| Also identical old/new conclusion formula string | 107 | 50 | 14 | 13 |
+| Also exclude any story with an explicit background-assumption field on a conclusion, flagged ambiguity on the selected conclusion or premise bundle, require originally wrong and textually changed premise formula | 35 | 16 | 4 | 4 |
+
+The last filter retains 31 unchanged-status rows and only four changed-status rows. It is a conservative *candidate selection*, not a certified set of isolated premise-repair interventions: an unchanged query formula string may change meaning with its ontology, multiple premise edits can coexist, and unflagged assumptions or ambiguity may remain. The old/new labels themselves may be wrong. Conversely, unchanged status does not mean the premise repair is useless; it may change an unseen proposition. The four changed cases are suitable starting points for manual inspection only, not an upper bound on the number of meaningful latent repairs.
+
+### Decision
+
+Use the public curation for parser and semantic-repair development, not as the decisive transfer benchmark. A random split over 275 rows leaks shared premise worlds; even 35 apparent old/new effects include changes in the question formalization and possible assumption changes. Under the stricter screen there are four candidate positive families, far too few to substantiate cross-family transfer, and not independently hidden. The important next move is to create independent late probes on authorized development stories and find a larger independently authored source of versioned interpretation corrections (not simply query paraphrases). For each probe, bind old/new source pin, old/new interpretation and signature, an unchanged query meaning, and any extra assumptions separately; replay each old/new theory with an independent parser/solver and semantic checker. Cases that require a new background axiom belong in a separate evidence-acquisition condition. No story, signature, correction explanation, or generated sibling from the same revision lineage may cross the development split. The actual worker receives permitted source evidence, never the evaluator-only formalization or the later query during maintenance.
+
+This directly informs the proposed crossed repair study and avoids investing in training on a deceptively large collection of correlated labels. The registered independent ordinary reader, planner, and held comparison remain untouched. The local host remains below the 12 GiB free-RAM floor (4 GiB cgroup cap, ~3.50 GiB headroom at check); direct Git DNS failed. Qualified backend, explicit authorization, and input-only handoff remain outstanding.
+
+### Reproduction
+
+The V8 audit ran twice with separate grouping/selection implementations and matched the counts above. The core check below accepts the exact text of the three pinned blobs; it uses no source content from the held evaluator, no model, and no third-party parser. Assert the expected output when reproducing. The parser validates object framing and story joins but does not validate first-order semantics.
+
+```js
+function audit(raw, newSig, oldSig) {
+  const jsonl = s => s.trim().split("\n").map(JSON.parse);
+  // The old signature is a stream of pretty-printed JSON objects.
+  function objects(s) {
+    let start=-1, depth=0, quoted=false, escaped=false, out=[];
+    for(let i=0;i<s.length;i++){
+      const ch=s[i];
+      if(quoted){
+        if(escaped) escaped=false;
+        else if(ch==="\\") escaped=true;
+        else if(ch==='"') quoted=false;
+        continue;
+      }
+      if(ch==='"'){ if(!depth) throw Error("quote outside object"); quoted=true; }
+      else if(ch==="{"){ if(depth++===0) start=i; }
+      else if(ch==="}"){
+        if(--depth<0) throw Error("unbalanced");
+        if(!depth) out.push(JSON.parse(s.slice(start,i+1)));
+      } else if(!depth&&!/\s/.test(ch)) throw Error("nonspace outside object");
+    }
+    if(depth||quoted) throw Error("unfinished");
+    return out;
+  }
+  const rows=jsonl(raw);
+  if(new Set(rows.map(x=>x.id)).size!==rows.length) throw Error("duplicate id");
+  function id(x){
+    const m=/^(story|concl)_(\d+)(?:_(\d+))?$/.exec(x.id);
+    if(!m) throw Error("unknown id");
+    return Number(m[2]);
+  }
+  const stories=rows.filter(x=>x.id.startsWith("story_"));
+  const premise=new Map(stories.map(x=>[id(x),x]));
+  const conclusions=rows.filter(x=>x.id.startsWith("concl_"));
+  if(premise.size!==stories.length||conclusions.some(x=>!premise.has(id(x)))) throw Error("story join");
+  const expected=[...premise.keys()].sort((a,b)=>a-b).join(",");
+  for(const sig of [jsonl(newSig),objects(oldSig)]){
+    if(sig.map(x=>x.story_id).sort((a,b)=>a-b).join(",")!==expected) throw Error("signature join");
+  }
+  const valid=new Set(["True","False","Uncertain"]);
+  const usable=conclusions.filter(x=>valid.has(x.label_old_z3)&&valid.has(x.label_z3));
+  const same=usable.filter(x=>x.FOL_sentence_old===x.FOL_sentence_new);
+  const background=new Set(conclusions.filter(x=>x.NLI_requires_more_info).map(id));
+  const strict=same.filter(x=>{
+    const p=premise.get(id(x));
+    return !background.has(id(x))&&x.ambiguity!==true&&p.ambiguity!==true
+      &&p.is_original_correct==="no"&&p.FOL_sentence_old!==p.FOL_sentence_new;
+  });
+  const summary=xs=>{
+    const changed=xs.filter(x=>x.label_old_z3!==x.label_z3);
+    return [xs.length,new Set(xs.map(id)).size,changed.length,new Set(changed.map(id)).size];
+  };
+  const result={
+    records:rows.length,stories:stories.length,conclusions:conclusions.length,
+    oldUnparsable:conclusions.filter(x=>x.label_old_z3==="not_parsable").length,
+    oldGoldMissing:conclusions.filter(x=>!valid.has(x.label_old)).length,
+    backgroundRows:conclusions.filter(x=>x.NLI_requires_more_info).length,
+    backgroundStories:background.size,
+    usable:summary(usable),same:summary(same),strict:summary(strict),
+    originalCorrectButCorrected:rows.filter(x=>x.corrected==="yes"&&x.is_original_correct==="yes").length,
+    notCorrectedDifferent:rows.filter(x=>x.corrected==="no"&&x.FOL_sentence_old!==x.FOL_sentence_new).length,
+    originalWrongSame:rows.filter(x=>x.is_original_correct==="no"&&x.FOL_sentence_old===x.FOL_sentence_new).length
+  };
+  return result;
+}
+
+// audit(rawpairsText, newSignatureText, oldSignatureText)
+```
+
+Expected result: `{"records":275,"stories":73,"conclusions":202,"oldUnparsable":39,"oldGoldMissing":1,"backgroundRows":6,"backgroundStories":5,"usable":[163,60,35,23],"same":[107,50,14,13],"strict":[35,16,4,4],"originalCorrectButCorrected":15,"notCorrectedDifferent":27,"originalWrongSame":3}`.
