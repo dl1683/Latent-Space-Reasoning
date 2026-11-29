@@ -101,3 +101,107 @@ console.log({small,accepted,full,transport,corrupt,generated,maxCalls,partialRan
 ```
 
 Expected: small=2304, accepted=432, full=144, transport=262144, corrupt=64, generated=704, maxCalls=12, partialRank=6, ambiguousImages=[64,128].
+
+
+## Follow-up: certify directions of transport, not just orbit rank (28 November 2026)
+
+Classification: necessary mathematical foundation for compatibility and selective source recovery. This follows the question left open above: can a full-rank generated orbit support *reliable* new operations? No learned run, new receiver, or change to the registered evaluation.
+
+**Decision:** do not use a full-rank bridge or small average commutation residual as a sufficient admission criterion. Ask whether the particular consequence that a transferred operation needs is identifiable within the observed calibration uncertainty. A worker can then spend additional evidence on the relevant weak direction rather than calibrate every latent coordinate again. The scoped result below is ordinary linear inverse-problem mathematics, not a novel theorem or an assertion that neural semantic errors have a known norm bound.
+
+### A full-rank bridge can hide an entirely wrong edit
+
+Use real d-dimensional coordinates with standard basis e_i, d >= 2. The common observed action A=B is a nilpotent shift: A e_i=e_(i+1) for i<d-1, A e_(d-1)=alpha e_d, A e_d=0, with alpha>0. The independently witnessed anchor is e_1 in both worlds. Its complete paired orbit yields X=Y=diag(1,...,1,alpha), full rank. Exact calibration would identify the identity.
+
+Now allow absolute Frobenius tolerance epsilon in the paired-column residual and in the action commutation residual (each checked separately). Two invertible, even orthogonal, candidate bridges are T+=I and T-=diag(1,...,1,-1). Both preserve the exact anchor. T- has ||T- X - Y||_F=2 alpha, and ||B T- - T- A||_F=2 alpha. Hence both bridges pass both approximate checks when 2 alpha <= epsilon. The closing action on e_d also agrees. The minus bridge is NOT an exact intertwiner; this is an approximate-compatibility ambiguity, not a counterexample to the exact theorem above.
+
+Let the held donor edit M send e_1 to e_d and every other basis vector to zero. Its two candidate conjugates produce +e_d and -e_d on the common anchor. The fixed unit readout e_d^T gives +1 versus -1: an order-one error despite arbitrarily small tolerated calibration/commutation disagreement. With a newly witnessed unit e_d pair (same absolute error budget), T- is excluded, whereas repeatedly measuring only e_1 does not distinguish the two candidates. The exact-action case would simply reject T-; the concern is learned/approximate action compatibility, not known noiseless matrices.
+
+### An operation-conditioned certificate
+
+For fixed exact donor columns X, measured receiver columns Y, consider all unconstrained real linear maps T with ||T X - Y||_F <= epsilon. Let X^+ be the Moore-Penrose inverse, T0=Y X^+, P=X^+ X, and R=Y(I-P). The set is empty if ||R||_F>epsilon. Otherwise rho=sqrt(epsilon^2-||R||_F^2).
+
+For a requested donor effect x in col(X), all feasible receiver effects lie in the **exact closed ball**
+
+    center = T0 x
+    radius = rho ||X^+ x||_2.
+
+Indeed, (T-T0)X has rows in row(X), orthogonal in Frobenius inner product to R. Its Frobenius norm is at most rho. Put u=X^+x. Then (T-T0)x=((T-T0)X)u, bounded by rho||u||. For any unit receiver vector v and u != 0, set W=rho v u^T/||u|| and T=T0+W X^+. Since u belongs to row(X), WX^+X=W. This realizes the boundary in any direction, with equality in the residual budget. Scaling W realizes the interior; x=0 is trivial. If x is outside col(X), a map vanishing on col(X) can change T x without bound. Extra norm, invertibility, exact anchor or compatibility restrictions may shrink the feasible set, so this ball is still a safe outer enclosure, not necessarily sharp with those restrictions. If epsilon includes an exact anchor it is conservative to ignore the separate anchor equality.
+
+For a fixed receiver readout q, the uncertainty radius is ||q|| times that radius. For a donor operand already independently aligned, use x=M operand (or the result of a held donor composition) and compare the decision margin to the directional radius. This does not certify applying an inverse bridge to a previously unaligned receiver operand, nonlinear intermediate compositions, an uncertain readout, or correctness of M itself. Those need separate evidence and propagation bounds.
+
+In the example with rho=epsilon, e_1's radius is epsilon; e_d's radius is epsilon/alpha. Adding a unit e_d column and its corresponding observation with the same *total* calibration error bound makes the latter epsilon/sqrt(1+alpha^2); adding another e_1 column leaves it unchanged. With an exact e_d correspondence the weak direction is fixed. Repeated generated measurements must not be counted as independent evidence; correlated errors may grow the total budget. The metric/norm must be declared in the native charts (or transformed with a change of coordinates), and learned errors need independently justified bounds; the computation itself cannot supply those bounds.
+
+### Executed audit
+
+Local Python, NumPy, fixed seed; no model or private cases. Enumerated 31 dimensions (2–32) and 24 dyadic weights (2^-1 through 2^-24), epsilon=2^-10. All 744 designs have full rank; 434 permit the opposite unit-consequence bridges at both stated tolerances. This is a constructed parameter grid, not a prevalence estimate. In 128 dense real-valued random designs (64 full row rank, 64 deficient; rank-conditioned singular values from 1 to 1e-4), 2,048 directional extremizer and feasibility checks passed; worst relative attainment discrepancy 6.73e-15 and worst Frobenius budget discrepancy 2.79e-13. A further arbitrary feasible perturbation in each check respected the ball, and all 64 deficient designs had an invisible null-space edit. Numerical checks use 1e-7 tolerance, not formal interval arithmetic. The proof, not the sampling, establishes the scoped bound.
+
+Reproduction:
+
+```python
+import numpy as np
+from fractions import Fraction
+
+eps = Fraction(1, 1024)
+cases = ambiguous = 0
+for d in range(2, 33):
+    for k in range(1, 25):
+        a = Fraction(1, 2**k)
+        X = [Fraction(1)]*(d-1) + [a]
+        assert all(X)
+        residual = 2*a
+        assert residual == abs(a-(-a))
+        assert abs(1-(-1)) == 2
+        if residual <= eps:
+            ambiguous += 1
+            assert eps/a >= 2 and 2 > eps
+        cases += 1
+assert (cases, ambiguous) == (744, 434)
+
+rng = np.random.default_rng(20261128)
+checks = 0
+for trial in range(128):
+    n, m, p = 8, 12, 5
+    r = 4 if trial%2 else 8
+    U = np.linalg.qr(rng.normal(size=(n,r)))[0]
+    V = np.linalg.qr(rng.normal(size=(m,r)))[0]
+    X = (U*np.geomspace(1.,1e-4,r))@V.T
+    P = V@V.T
+    trueT = rng.normal(size=(p,n))
+    R = rng.normal(size=(p,m))@(np.eye(m)-P)
+    R *= 0.3/np.linalg.norm(R)
+    Y = trueT@X+R
+    Xp = np.linalg.pinv(X,rcond=1e-10)
+    fit = Y@Xp
+    budget = 0.5
+    rho = np.sqrt(budget**2-np.linalg.norm(Y-fit@X)**2)
+    for _ in range(16):
+        x = U@rng.normal(size=r)
+        u = Xp@x
+        direction = rng.normal(size=p)
+        direction /= np.linalg.norm(direction)
+        W = rho*np.outer(direction,u/np.linalg.norm(u))
+        candidate = fit+W@Xp
+        bound = rho*np.linalg.norm(u)
+        value = direction@((candidate-fit)@x)
+        assert abs(value-bound)/max(1.,bound) < 1e-7
+        assert abs(np.linalg.norm(candidate@X-Y)-budget) < 1e-7
+        E = rng.normal(size=(p,m))@P
+        E *= rho/np.linalg.norm(E)
+        trialT = fit+E@Xp
+        assert np.linalg.norm(trialT@X-Y) < budget+1e-7
+        assert np.linalg.norm((trialT-fit)@x) <= bound+1e-7*max(1.,bound)
+        checks += 1
+    if r<n:
+        _,_,vh = np.linalg.svd(U.T,full_matrices=True)
+        v = vh[-1]
+        z = rng.normal(size=p)
+        invisible = np.outer(z,v)
+        assert np.linalg.norm(invisible@X) < 1e-10
+        assert np.linalg.norm(invisible@v-z) < 1e-10
+assert checks == 2048
+```
+
+### What to do with this result
+
+Within the existing crossed semantic-repair proposal, compare a rank-based generated bridge to consequence-directed calibration using the same initial anchors and equal total cost; deliberately include a weak role/time distinction, a new operation that amplifies it, and irrelevant strong directions. Use independently witnessed effects to estimate error and choose which source observation to reopen. Keep exact anchor provenance and do not silently turn missing/ill-conditioned directions into zeros. Validate both direct consequences and a novel multi-operation chain after revision, with same-pin ablation/restoration. Compare direct destination fitting, a text/symbolic incumbent and the same inventor on demand. If selective calibration cannot reduce independently measured source and compute cost without losing consequence accuracy, drop this arm. This complements the existing scalar-observation bounds for uncertain operators: here the unknown is the cross-world bridge and the requested effect is generated by a different operator. No additional gate or deterministic implementation is proposed. Reader qualification still comes first; the actual host is capped at 4 GiB with about 3.53 GiB immediately uncharged, direct checkout DNS failed, and backend qualification, input-only handoff and explicit owner authorization remain outstanding.
