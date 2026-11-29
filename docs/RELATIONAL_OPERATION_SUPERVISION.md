@@ -1,0 +1,41 @@
+# Learn reusable operations with relational supervision; qualify autonomous selection separately
+
+28 November 2026 (US local date). Base `b880438a`. Classification: mission-directed architecture and literature comparison. External experiments, not LSR model results. This is a refinement of the existing [semantic repair study](SEMANTIC_REPAIR_DISTILLATION.md) and [scalar witness proposal](SCALAR_SEMANTIC_BRIDGE_WITNESSES.md); no new receiver or change to the registered gates.
+
+## Decision
+
+Rather than demand correct latent coordinates or a complete teacher-authored operation grammar, try sparse, independently witnessed **relations between edits** during learning. Learn an operation code from paired observations, but require it to transfer to a different opening world where the same operation can have a different realized effect. Separately qualify the policy that chooses that code from the opening world alone. A replayable operation inferred from the known ending is not an autonomously chosen operation.
+
+This is a concrete candidate for reducing the semantic witness labor in the preceding scalar-bridge note. It does not remove the need for source-level supervision and does not establish a deterministic error radius for a learned bridge.
+
+## External evidence and limits
+
+[Alvarez et al., 17 September 2026, arXiv:2609.19846v1](https://arxiv.org/html/2609.19846v1), Tables I–II and the unseen-embodiment appendix, compare latent action training objectives on RoboTwin. Selected comparisons from that preprint:
+
+- On LAOM, transfer success is 34.0% with action prediction supervision and 46.0% with similarity supervision using the same labels (+12.0 percentage points).
+- With 10% of labels reaching the similarity loss, transfer is 65.7% when the destination decoder has all labels, versus 31.0% when its training uses only that subset (+34.7 points; ratio 2.119). The auxiliary-loss reduction is tenfold (15 vs 150 episodes per embodiment), not a tenfold reduction of the entire labeled pipeline. Neither result establishes lower total cost.
+- On a third embodiment, the frozen inverse model and a separately fitted decoder have nonzero successful demonstration replays, but the frozen policy with that decoder succeeds in 0 of 300 closed-loop trials. This is the most important negative result for our design: a usable retrospectively recovered code is not sufficient to choose it prospectively in a new context.
+
+The robot control metric is explicitly supplied and depends on action measurements. The study does not discover a semantic grammar, operate on a changing corpus, or prove autonomous operation acquisition on edge devices. Results are reported means for the stated benchmark; no paired statistical inference, replication or extrapolation to LSR is claimed here.
+
+[Zhu et al., 14 October 2026, OneLA, arXiv:2610.20160v1](https://arxiv.org/html/2610.20160v1), introduction and Appendix D, distinguish control commands from realized motion under obstacles. Their orthogonal parameterization preserves coefficient distances but does not guarantee corresponding distances between nonlinear transition effects. [Lee et al., 13 May 2026, arXiv:2605.20223v1](https://arxiv.org/html/2605.20223v1), analyzes exogenous future information leaking into reconstruction-based action codes. Both warn against equating a geometric fit or a reconstructed future with the semantics of an independently applicable operation.
+
+Arithmetic verification executed locally with Python Decimal: 46.0-34.0=12.0; 65.7-31.0=34.7; 65.7/31.0=2.1193548387; 15*10=150; six unseen tasks * 50 episodes=300. This verifies the stated comparisons and denominators, not the external experiments.
+
+## Proposed implementation within the existing learner
+
+A training-only inverse encoder sees an opening observation, a changed observation and a permitted revision event and proposes a compact operation code. A resident forward module takes the opening latent world, scoped code and bound operands. A separate resident proposal policy takes only the opening world and currently available evidence. The inverse encoder is not a deployment oracle.
+
+A small independent teacher can compare selected *pairs* of revision episodes by the relation they change, their scope and protected consequences. The teacher need not specify the hidden coordinates or write the executable rule. Require both same-operation/different-effect and different-operation/same-effect pairs. Example (illustrative, not a held case): transferring payment rights to the current payee is presently a no-op; changing the notice address to its existing value is also a no-op. They must not be merged as operations solely because current consequences agree. A later different opening state separates them. Conversely a role transfer can produce different entity-valued consequences in different worlds without changing its abstract operation. Keep the source authority, historical provenance and distinction between actual revision and hypothetical intervention intact.
+
+Compare, using identical original episodes and a frozen receiver/readout:
+
+1. Endpoint-only training; the existing consequence objective with absolute, paired and protected outcomes; the same objective with relational supervision. Compare independently adjudicated pair labels with direct operation/binding labels at matched teacher labor. Include nuisance-matched negatives and simple text-to-rule/symbolic controls. Do not impose the complete operation vocabulary in the discovery arm.
+2. Cross retrospective inverse-coded actions (diagnostic ceiling, never ordinary inference) and prospectively selected actions with the same destination module. Test each on donor contexts, held operand/role bindings and new world families. Hold future questions out of maintenance. Where the teacher can independently identify an appropriate code without revealing a destination answer, include a teacher-selected code ceiling. A code inferred from the destination ending may leak that ending; score it only as a labeled ceiling, not evidence of transfer.
+3. If replay works but prospective selection fails, concentrate on worker policy/action selection rather than conclude the latent substrate is incapable or train a larger decoder. If both fail on unseen receivers despite privileged appropriate code, test receiver grounding, applicability and retained representation using the existing crossed diagnostic. If the simpler prefix or text/exact competitor matches the complete loop, stop the more elaborate arm.
+
+Do not treat pairwise supervision as free: charge unique source episodes, adjudicator time, relationship labels, pair generation, rejected hypotheses, destination grounding/decoder adaptation, construction, memory, maintenance, and fallback. A quadratic number of pairs made from the same small set of episodes is not a quadratic increase in independent evidence. In particular, compare a genuinely held destination family with frozen resident components versus any adapted destination receiver; report adaptation separately, not as zero-shot transfer.
+
+For the decisive late-task test, hold the source pin and reader fixed and remove/restore the particular learned module; use memory omitted and matched on-demand inventor controls. Check correct scope, wrong-operation and no-op collisions, multistep propagation, independent source support, protected historical facts and abstention. Require prospective worker choices to yield useful late answers at a competitive complete lifecycle cost. Pair similarity, reconstructed endpoints, oracle action success and decoder fit are not acceptance metrics by themselves.
+
+The unresolved question is whether sparse relational judgments are cheaper and generalize better than direct independently checked semantic labels. The literature warrants a controlled comparison, not a new architecture or another synthetic certificate. Do not add this as a mandatory gate to the existing protocol. The four-case reader gate remains frozen: no qualified backend/12 GiB host, independent input-only handoff or explicit launch authorization. Local Git transport failed DNS; the connector provides pinned reads and non-force branch updates. No model or sealed evaluator was accessed.
