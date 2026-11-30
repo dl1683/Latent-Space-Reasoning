@@ -50,17 +50,18 @@ function Write-Log {
 
 function Get-GitHubJson {
     param([string]$Uri)
-    $headers = @{
-        Accept = 'application/vnd.github+json'
-        'User-Agent' = 'Latent-Space-Research-Review-Loop'
-        'X-GitHub-Api-Version' = '2022-11-28'
+    $headers = Get-AuthenticatedHeaders
+    try {
+        $response = Invoke-RestMethod -Uri $Uri -Headers $headers -Method Get -TimeoutSec 30
+        if ($response -is [System.Array]) {
+            foreach ($item in $response) { Write-Output $item }
+        }
+        else {
+            Write-Output $response
+        }
     }
-    $response = Invoke-RestMethod -Uri $Uri -Headers $headers -Method Get -TimeoutSec 30
-    if ($response -is [System.Array]) {
-        foreach ($item in $response) { Write-Output $item }
-    }
-    else {
-        Write-Output $response
+    finally {
+        if ($headers.ContainsKey('Authorization')) { $headers.Authorization = $null }
     }
 }
 
