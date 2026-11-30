@@ -182,10 +182,10 @@ def draft_native_operand_probe(workspace, reader, pin, *, address, reference_sou
     return draft
 
 
-def _check_unseen_outcomes(workspace, draft, *, budget=None):
+def _check_unseen_outcomes(workspace, draft, *, budget=None, read_only=False):
     outcomes = {operand_outcome_id(item.card) for item in draft.candidates}
     seen = {draft.opening.source_seal}
-    with closing(workspace._connect()) as db:
+    with closing(workspace._connect(read_only=read_only)) as db:
         if budget is not None:
             db.execute("BEGIN")
             # Integer primary-key revisions are unique and nonnegative, so R
@@ -211,7 +211,7 @@ def _check_unseen_outcomes(workspace, draft, *, budget=None):
                 raise ValueError("operand probe candidate outcome was already released in this history")
 
 
-def _check_draft(workspace, reader, opening, draft, commitment, *, budget=None):
+def _check_draft(workspace, reader, opening, draft, commitment, *, budget=None, read_only=False):
     if type(draft) is not NativeOperandProbeDraft or draft.commitment != commitment or draft.source is None:
         raise ValueError("operand probe requires an informative committed draft")
     sources = tuple(item.card.source_id for item in draft.candidates)
@@ -219,7 +219,7 @@ def _check_draft(workspace, reader, opening, draft, commitment, *, budget=None):
             or _draft_probe(reader, opening, draft.opening, draft.address, draft.reference_source, sources,
                             draft.coordinate, draft.threshold, draft.gain_squared, draft.install) != draft):
         raise ValueError("operand probe draft differs from its opening inputs")
-    _check_unseen_outcomes(workspace, draft, budget=budget)
+    _check_unseen_outcomes(workspace, draft, budget=budget, read_only=read_only)
 
 
 def resolve_native_operand_probe(workspace, reader, draft, directory, source_seal, *, commitment, max_source_bytes):
@@ -354,7 +354,8 @@ def restore_operand_observations(reader, memory, records):
     return replace(memory, _selective=_with_inventory(memory._selective, _entries(memory._selective), observations))
 
 
-def check_operand_observation_history(workspace, db, reader, pin, memory, observations, *, budget=None):
+def check_operand_observation_history(workspace, db, reader, pin, memory, observations, *, budget=None,
+                                      read_only=False):
     """Replay selection and verify each direct release and its surviving source versions."""
     for record in observations:
         if budget is not None:
@@ -366,7 +367,7 @@ def check_operand_observation_history(workspace, db, reader, pin, memory, observ
                 or workspace._at(db, opening_pin.revision) != opening_pin):
             raise ValueError("operand observation opening is not in this workspace history")
         opening = workspace._read(workspace._objects / opening_pin.publication_seal, reader, opening_pin,
-                                  check_history=False, budget=budget)
+                                  check_history=False, budget=budget, read_only=read_only)
         if budget is not None:
             state = opening._selective
             budget.reserve_replay("operand_draft_replays",
@@ -374,7 +375,8 @@ def check_operand_observation_history(workspace, db, reader, pin, memory, observ
         draft = _draft_probe(reader, opening, opening_pin, record.address, record.reference_source,
                              record.candidate_sources, record.coordinate, Fraction(record.threshold),
                              Fraction(record.gain_squared), install=True)
-        _check_draft(workspace, reader, opening, draft, record.commitment, budget=budget)
+        _check_draft(workspace, reader, opening, draft, record.commitment, budget=budget,
+                     read_only=read_only)
         entry = _operator(opening, record.address)
         if (draft.selected.card != record.card or entry is None
                 or _operator_digest(entry) != record.operator_sha256):

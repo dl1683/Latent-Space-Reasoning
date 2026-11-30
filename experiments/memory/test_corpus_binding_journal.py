@@ -43,6 +43,22 @@ def _write(owner, changes):
     return owner.publish(owner.prepare_changes(owner.snapshot(), changes))
 
 
+def test_historical_open_enforces_database_file_budget_after_connecting(tmp_path):
+    frame = _frame()
+    path = tmp_path / "bounded.sqlite"
+    workspace = JournaledCorpusWorkspace(path, frame, create=True)
+    revision = _write(workspace, {"fixture": b"inspection,1,0,0.9"})
+    before = path.read_bytes()
+
+    opened = JournaledCorpusWorkspace.open_snapshot_at(
+        path, frame, revision.revision, max_events=8, max_payload_bytes=1024,
+        max_file_bytes=1,
+    )
+    assert opened.snapshot is None
+    assert opened.receipt.status == "refused_file_bytes"
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("durable", [False, True])
 def test_rewiring_transitive_gate_changes_proof_and_keeps_live_source_edits(tmp_path, durable):
     original = {

@@ -811,11 +811,13 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             raise ValueError("a corpus journal requires an empty frame")
 
     @classmethod
-    def open_snapshot_at(cls, path, empty, revision, *, max_events, max_payload_bytes):
+    def open_snapshot_at(cls, path, empty, revision, *, max_events, max_payload_bytes, max_file_bytes=None):
         """Open one bounded historical snapshot without replaying the journal head."""
         fields = (revision, max_events, max_payload_bytes)
         if any(type(value) is not int or value < 0 for value in fields):
             raise ValueError("historical open needs nonnegative revision, event and payload allowances")
+        if max_file_bytes is not None and (type(max_file_bytes) is not int or max_file_bytes < 1):
+            raise ValueError("historical open needs a positive database-file allowance")
         if revision > 2**63 - 1:
             raise ValueError("historical revision unavailable")
 
@@ -841,6 +843,15 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             )}
             if tables != {"corpus_root", "corpus_events"}:
                 raise ValueError("corpus journal schema is incomplete")
+            if max_file_bytes is not None:
+                page_count = db.execute("PRAGMA page_count").fetchone()[0]
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                if page_count * page_size > max_file_bytes:
+                    db.commit()
+                    receipt = JournaledCorpusOpenReceipt(
+                        "refused_file_bytes", revision, workspace._frame.hex(), None, 0, 0, 0, 0, 0,
+                    )
+                    return JournaledCorpusOpen(None, receipt)
             workspace._stream = workspace._read_root(db)
             workspace._digest = sha256(workspace._frame + workspace._stream).digest()
             root = workspace._set_tip(workspace._tip, workspace._digest)

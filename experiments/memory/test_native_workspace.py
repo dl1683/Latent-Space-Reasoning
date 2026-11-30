@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 import json
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 from threading import Barrier, Event
 
 import numpy as np
@@ -28,6 +30,68 @@ def starting_world(tmp_path, request):
     workspace = NativeWorkspace.create(directory, reader, memory, runtime_sha256=_RUNTIME, max_bytes=_LIMIT,
                                        share_rows=getattr(request, "param", False))
     return workspace, directory, source, outcome, reader, memory
+
+
+def test_exact_read_only_open_never_resolves_head_or_changes_workspace(starting_world, monkeypatch):
+    workspace, directory, _, _, reader, _ = starting_world
+    pin = workspace.head()
+    limits = dict(
+        max_files=2048, max_read_bytes=10 * 1024 * 1024, max_numeric_bytes=10 * 1024 * 1024,
+        max_logical_rows=1_000_000, max_row_references=1_000_000, max_history_rows=1000,
+        max_replay_units=100_000_000,
+    )
+
+    def tree_digest():
+        return {
+            path.relative_to(directory).as_posix(): sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*")) if path.is_file()
+        }
+
+    before = tree_digest()
+
+    def forbidden_head(*args, **kwargs):
+        raise AssertionError("a pinned read-only open must not resolve the latest head")
+
+    monkeypatch.setattr(workspace, "head", forbidden_head)
+    opened = workspace.attach_pinned_bounded_readonly(reader, pin, **limits)
+    assert opened.memory is not None and opened.receipt.status == "opened"
+    assert opened.receipt.pin == pin
+    assert tree_digest() == before
+    with pytest.raises(ValueError, match="committed native pin"):
+        workspace.attach_pinned_bounded_readonly(reader, None, **limits)
+    missing = replace(pin, revision=pin.revision + 1)
+    with pytest.raises(ValueError, match="not committed"):
+        workspace.attach_pinned_bounded_readonly(reader, missing, **limits)
+    assert tree_digest() == before
+
+
+def test_exact_read_only_open_propagates_mode_to_operand_history(monkeypatch, starting_world):
+    import experiments.memory.native_operand_probe as operand_probe
+    import experiments.memory.native_workspace as native_workspace_module
+
+    workspace, _, _, _, reader, memory = starting_world
+    pin = workspace.head()
+    limits = dict(
+        max_files=2048, max_read_bytes=10 * 1024 * 1024, max_numeric_bytes=10 * 1024 * 1024,
+        max_logical_rows=1_000_000, max_row_references=1_000_000, max_history_rows=1000,
+        max_replay_units=100_000_000,
+    )
+    observed = {}
+    fake_memory = replace(memory, _selective=SimpleNamespace(
+        operand_admission=None, operator_inventory=(), operand_observations=(object(),),
+    ))
+    monkeypatch.setattr(native_workspace_module, "read_native_publication",
+                        lambda *args, **kwargs: fake_memory)
+
+    def check_history(_workspace, db, _reader, _pin, _memory, _observations, *, budget=None, read_only=False):
+        observed["read_only"] = read_only
+        observed["query_only"] = db.execute("PRAGMA query_only").fetchone()[0]
+
+    monkeypatch.setattr(operand_probe, "check_operand_observation_history", check_history)
+    opened = workspace.attach_pinned_bounded_readonly(reader, pin, **limits)
+    assert opened.memory is fake_memory
+    assert opened.receipt.status == "opened"
+    assert observed == {"read_only": True, "query_only": 1}
 
 
 @pytest.mark.parametrize("starting_world", [False, True], indirect=True)

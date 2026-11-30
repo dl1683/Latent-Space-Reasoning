@@ -86,14 +86,17 @@ class StaleNativeWorkspace(RuntimeError):
 class NativeWorkspace:
     """A local, trusted store for immutable native publications and their common head."""
 
-    def __init__(self, directory, *, runtime_sha256, max_bytes):
+    def __init__(self, directory, *, runtime_sha256, max_bytes, pinned_only=False):
+        if type(pinned_only) is not bool:
+            raise ValueError("native workspace pinned-only mode must be boolean")
         self._configure(directory, runtime_sha256, max_bytes)
-        with closing(self._connect()) as db:
+        self._pinned_only = pinned_only
+        with closing(self._connect(read_only=pinned_only)) as db:
             self._workspace_id = self._binding(db)
             self._share_rows = self._has_shared_layout(db)
             if self._share_rows and not self._blocks.is_dir():
                 raise ValueError("native shared numeric store is missing")
-            if self._head(db) is None:
+            if not pinned_only and self._head(db) is None:
                 raise ValueError("native workspace has no committed publication")
 
     @classmethod
@@ -142,9 +145,14 @@ class NativeWorkspace:
         self._max_bytes = max_bytes
         self._workspace_id = None
         self._share_rows = False
+        self._pinned_only = False
 
-    def _connect(self, *, create=False):
-        mode = "rwc" if create else "rw"
+    def _connect(self, *, create=False, read_only=False):
+        if type(create) is not bool or type(read_only) is not bool or (create and read_only):
+            raise ValueError("native workspace connection mode is invalid")
+        if self._pinned_only and not read_only:
+            raise ValueError("pinned-only native workspace cannot open a writable or head-resolving connection")
+        mode = "rwc" if create else "ro" if read_only else "rw"
         db = sqlite3.connect(f"{self._database.as_uri()}?mode={mode}", uri=True,
                              isolation_level=None, timeout=5.0)
         try:
@@ -152,6 +160,8 @@ class NativeWorkspace:
                 raise ValueError("native workspace requires SQLite rollback mode")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA foreign_keys=ON")
+            if read_only:
+                db.execute("PRAGMA query_only=ON")
         except BaseException:
             db.close()
             raise
@@ -238,7 +248,32 @@ class NativeWorkspace:
             return NativeWorkspaceOpen(None, budget.receipt(pin, status=f"refused_{error.budget_kind}"))
         return NativeWorkspaceOpen(memory, budget.receipt(pin, status="opened"))
 
-    def _read(self, directory, reader, pin, *, shared=None, check_history=True, budget=None):
+    def attach_pinned_bounded_readonly(
+        self, reader, pin, *, max_files, max_read_bytes, max_numeric_bytes, max_logical_rows,
+        max_row_references, max_history_rows, max_replay_units,
+    ):
+        """Open one exact committed pin without a writable SQLite handle or head lookup."""
+        if type(pin) is not NativeWorkspacePin:
+            raise ValueError("a committed native pin is required for a read-only open")
+        budget = NativeWorkspaceOpenBudget(
+            max_file_bytes=self._max_bytes, max_files=max_files, max_read_bytes=max_read_bytes,
+            max_numeric_bytes=max_numeric_bytes, max_logical_rows=max_logical_rows,
+            max_row_references=max_row_references, max_history_rows=max_history_rows,
+            max_replay_units=max_replay_units,
+        )
+        try:
+            with closing(self._connect(read_only=True)) as db:
+                budget.reserve_history_rows(1)
+                if pin != self._at(db, pin.revision):
+                    raise ValueError("native workspace pin is not committed in this history")
+            memory = self._read(
+                self._objects / pin.publication_seal, reader, pin, budget=budget, read_only=True,
+            )
+        except NativeWorkspaceOpenBudgetExceeded as error:
+            return NativeWorkspaceOpen(None, budget.receipt(pin, status=f"refused_{error.budget_kind}"))
+        return NativeWorkspaceOpen(memory, budget.receipt(pin, status="opened"))
+
+    def _read(self, directory, reader, pin, *, shared=None, check_history=True, budget=None, read_only=False):
         options = dict(seal=pin.publication_seal, source_seal=pin.source_seal,
                        runtime_sha256=self._runtime, max_bytes=self._max_bytes)
         if self._share_rows:
@@ -255,7 +290,7 @@ class NativeWorkspace:
         observations = getattr(memory._selective, "operand_observations", ())
         if check_history and (gate is not None or operators or observations):
             admissions = (gate,) if gate is not None else tuple(entry.admission for entry in operators)
-            with closing(self._connect()) as db:
+            with closing(self._connect(read_only=read_only)) as db:
                 for admission in admissions:
                     opening = admission.draft.pin
                     if budget is not None:
@@ -264,14 +299,16 @@ class NativeWorkspace:
                             or self._at(db, opening.revision) != opening):
                         raise ValueError("operand admission opening is not in this workspace history")
                 if operators:
-                    self._check_operator_releases(db, reader, pin, memory._scope, operators, budget=budget)
+                    self._check_operator_releases(db, reader, pin, memory._scope, operators, budget=budget,
+                                                  read_only=read_only)
                 if observations:
                     from experiments.memory.native_operand_probe import check_operand_observation_history
 
-                    check_operand_observation_history(self, db, reader, pin, memory, observations, budget=budget)
+                    check_operand_observation_history(self, db, reader, pin, memory, observations, budget=budget,
+                                                      read_only=read_only)
         return memory
 
-    def _check_operator_releases(self, db, reader, pin, scope, operators, *, budget=None):
+    def _check_operator_releases(self, db, reader, pin, scope, operators, *, budget=None, read_only=False):
         from experiments.memory.native_operator_inventory import NativeOperatorProposal, _check_proposal
 
         openings = {}
@@ -282,7 +319,8 @@ class NativeWorkspace:
             if opening not in openings:
                 path = self._objects / opening.publication_seal
                 # Replay the proposal at this opening without recursing into its own history.
-                openings[opening] = self._read(path, reader, opening, check_history=False, budget=budget)
+                openings[opening] = self._read(path, reader, opening, check_history=False, budget=budget,
+                                                read_only=read_only)
             if budget is not None:
                 state = openings[opening]._selective
                 budget.reserve_replay("operator_proposal_replay",
