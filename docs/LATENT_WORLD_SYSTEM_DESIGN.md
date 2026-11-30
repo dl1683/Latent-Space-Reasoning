@@ -225,6 +225,16 @@ The planner-facing protocol has three logical records:
   derived operation and dependency IDs; evidence/origin witnesses; coverage
   or truncation state; uncertainty; and measured work.
 
+The action grammar and every constrained-decoding mask are part of the
+planner's evidence. Derive legal fields and candidates only from the frozen
+generic action schema, the planner-visible task, the pinned `WorldView`, prior
+receipts, and declared budget. Never use evaluator gold, adjudicated need
+sets, answer labels, task-specific target routes, or gold-selected operation
+IDs to construct them. Record each exact model-visible frame, schema, and
+allowed action/token set for audit; keep refusal or unknown legal at every
+phase. Parsing a valid action, or choosing from a gold-filtered singleton
+mask, is not evidence of planning competence.
+
 Every action must be a legal transition from the immediately preceding receipt
 and remain within the task's declared budget. The task is read-only: a
 counterfactual creates a disposable branch, while only the maintenance
