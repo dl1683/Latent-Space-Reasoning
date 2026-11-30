@@ -253,6 +253,25 @@ cache state, resource limits/reservations/spent totals, and measured setup
 work. `open` takes one aggregate, vector-valued budget with hard caps for each
 declared deterministic resource category; reaching any cap returns an
 incomplete/refusal status without silently opening a partial or mixed world.
+
+Keep source membership distinct from coverage validity at the future
+address/apply seam. A host-only `CoverageValidityCertificate` binds the
+immutable intent/derivation, operation semantics, scoped task obligation,
+eligibility-rule version, and complete coverage/delta frontier to this same
+`WorldPin`. It establishes whether a result or substitution remains valid
+under that pinned eligible universe; it grants no source-byte access. Separately,
+`WorldMembership`, issued only after the `WorldOpenReceipt` validates the full
+pin and lineage, establishes which exact source versions belong to the world
+and may be opened. Membership does not establish complete eligibility or
+uniqueness, and a coverage certificate does not authorize a witness read. The
+existing apply receipt can reference both records internally while preserving
+the current planner-facing schema; do not expose the candidate universe or
+certificate internals. An eligible addition, withdrawal, replacement, rule
+change, or incomplete delta requires coverage revalidation even when old
+positive witnesses are unchanged. If the obligation's value stays constant
+while its support changes, preserve it only after refreshing and verifying its
+provenance. This is a target contract, not an implemented receipt.
+
 Mark physical page I/O, peak process memory, and elapsed CPU as measured or
 unavailable unless the opener enforces them. Charge setup cost to the task and
 report cold and amortized cost over later tasks. A warm cache may change the
