@@ -449,21 +449,36 @@ The proposed publication sequence is:
    when the root manifest references it.
 3. Validate the complete candidate and freeze its child generations. Keep each
    child's own compare-and-swap and append-only journal checks enabled.
-4. In one durable root-store transaction, insert the complete manifest `Q`
-   and advance the root head only if it still equals `P`. This root CAS is the
-   sole visibility point; child current heads never define a `WorldPin`.
-5. Open `WorldPin(Q)` by resolving its manifest, source head and lineage,
+   After all child commits, sidecar cleanup, object finalization, and namespace
+   changes, perform the qualified pre-root durability barrier. Reopen and
+   validate the exact finalized artifacts; read-only validation alone is not
+   a durability proof. If the barrier fails, do not execute the root CAS.
+4. In one root-store transaction, insert the complete manifest `Q` and advance
+   the root head only if it still equals `P`. The root CAS is the sole logical
+   publication record; child current heads never define a `WorldPin`. On
+   Windows, a successful SQL `COMMIT` is not yet permission to expose `Q` if
+   its qualified durability barrier has not returned.
+5. Keep all readers, writers, retries, successors, and GC behind one
+   coordinator gate while the qualified post-root barrier runs. Expose `Q`
+   and acknowledge it only after that barrier succeeds. If the barrier fails
+   or the coordinator stops before it returns, treat the result as
+   indeterminate: do not roll back the committed SQL transaction, expose `Q`,
+   start a successor, or collect anything. Require exclusive recovery to
+   reconcile the request record, root manifest, and exact artifacts before
+   reopening the gate. All clients must use the coordinator; direct database
+   opens bypass the visibility guarantee.
+6. Open `WorldPin(Q)` by resolving its manifest, source head and lineage,
    generation IDs, exact child pins and digests. Historical opens follow the
-   same path and never consult a child's current head.
+   same path through the coordinator and never consult a child's current head.
 
 Before step 4, a crash leaves `P` visible and the candidate is unreachable.
 Garbage collection may remove an unreachable generation only after checking
-both committed manifests and active candidate transactions. If the root CAS
-commits but its acknowledgement is lost, reading back `Q` makes the retry
-idempotent. If two candidates start from `P`, one root CAS wins; the loser
-remains invisible and must be recomputed from the winning pin rather than
-rebased by changing its parent pointer. File and directory durability must be
-established before the root CAS can reference candidate artifacts.
+both committed manifests and active candidate transactions. If a request's
+commit or acknowledgement is uncertain, a database read-back alone does not
+prove that publication is durable; resolve the durable request ID only after
+recovery has reconciled the root and artifacts. If two candidates start from
+`P`, one root CAS wins; the loser remains invisible and must be recomputed
+from the winning pin rather than rebased by changing its parent pointer.
 
 #### Windows power-loss durability is unresolved
 
@@ -492,6 +507,18 @@ root and every child generation. Qualify the separate immutable-object file
 contents and namespace operations as well; syncing the root database cannot
 make external child artifacts durable.
 
+There is a Windows-specific SQLite VFS caveat. The inspected upstream Win32
+VFS source snapshot marks `syncDir` unused in `winDelete`, so the generic
+`EXTRA` description does not establish a parent-directory flush on that VFS.
+This source finding does not identify the SQLite library bundled with the
+current Python runtime. Pin and inspect the effective SQLite source ID, build,
+and VFS before relying on any journal setting. The detailed
+[Windows root durability review](WINDOWS_ROOT_DURABILITY_REVIEW.md) records
+this audit and a candidate envelope using a dedicated local NTFS volume and a
+narrow privileged volume-flush broker; neither is implemented or qualified.
+If that envelope is unavailable, a single-transaction chunk store is an
+alternative to evaluate, not an assumed solution.
+
 Use [Microsoft's FlushFileBuffers contract](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers),
 [MoveFileEx flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa),
 and [SQLite's synchronous matrix](https://www.sqlite.org/pragma.html#pragma_synchronous)
@@ -504,6 +531,14 @@ recovery every open must resolve to the complete old pin or complete new pin,
 never a mixed world; do not claim power-loss durability beyond the tested
 envelope. Keep collection disabled wherever that durability contract is
 unqualified.
+
+For any Windows design that uses a post-root barrier, the coordinator gate in
+step 5 is part of the correctness protocol, not merely an operational
+optimization: SQLite may make a committed row visible before the separate
+barrier succeeds. Process-local locking is insufficient if any other process
+can open the root store directly. The fault matrix must pause between SQL
+`COMMIT` and barrier completion and demonstrate that concurrent readers,
+successors, retries, and GC cannot observe or act on the candidate.
 
 The retry contract must survive a later successor, not only an immediate
 read-back. Give each publication request a durable unique ID bound to its exact
