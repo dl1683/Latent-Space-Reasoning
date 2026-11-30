@@ -918,6 +918,13 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             pass
         if tip.revision != revision:
             raise ValueError("historical prefix revision differs")
+        if (expected_journal_sha256 is not None
+                and tip.journal_sha256 != expected_journal_sha256):
+            receipt = JournaledCorpusOpenReceipt(
+                "refused_journal_digest", revision, workspace._frame.hex(), tip.journal_sha256,
+                count * 2, payload_bytes, count, payload_bytes, metadata_bytes,
+            )
+            return JournaledCorpusOpen(None, receipt)
         receipt = JournaledCorpusOpenReceipt(
             "opened", revision, workspace._frame.hex(), tip.journal_sha256,
             count * 2, payload_bytes, count, payload_bytes, metadata_bytes,
@@ -942,8 +949,17 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
         return db
 
     def _read_root(self, db):
+        metadata = db.execute(
+            """SELECT typeof(frame), length(frame), typeof(stream), length(stream)
+               FROM corpus_root WHERE singleton = 1"""
+        ).fetchone()
+        if metadata is None:
+            raise ValueError("corpus journal root is missing")
+        if metadata != ("blob", 32, "blob", 16):
+            raise ValueError("corpus journal root fields have invalid type or size")
         record = db.execute("SELECT frame, stream FROM corpus_root WHERE singleton = 1").fetchone()
-        if record is None or record[0] != self._frame or type(record[1]) is not bytes or len(record[1]) != 16:
+        if (record is None or type(record[0]) is not bytes or len(record[0]) != 32
+                or record[0] != self._frame or type(record[1]) is not bytes or len(record[1]) != 16):
             raise ValueError("corpus journal frame mismatch")
         return record[1]
 
