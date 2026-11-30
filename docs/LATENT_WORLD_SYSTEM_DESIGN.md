@@ -215,9 +215,10 @@ ID or coordinate from the caller.
 
 Opening the view also returns a `WorldOpenReceipt`, before any task action.
 It binds the requested `WorldPin` and records the source head, checkpoint and
-lineage replayed, source epochs and bytes verified, corpus journal revision
-and digest, journal events and payload bytes replayed, native publication and
-numeric-row bytes verified, cache state, and measured setup work. `open` takes
+lineage replayed, source epochs and bytes verified, the exact corpus
+empty-frame configuration digest, journal revision and digest, journal events
+and payload bytes replayed, native publication and numeric-row bytes verified,
+cache state, and measured setup work. `open` takes
 separate hard limits for source replay and journal replay; reaching a limit
 returns an incomplete/refusal status without silently opening a partial or
 mixed world. Charge this setup cost to the task and report cold and amortized
@@ -226,12 +227,12 @@ pin or receipt's verified artifact identities.
 
 This is a required interface contract, not a guarantee of the current child
 APIs. `JournaledCorpusWorkspace.__init__` eagerly reads and replays the full
-suffix before `snapshot_at` can enforce its historical limits. The new
-`open_snapshot_at` path preflights event count and payload size before it
-materializes and replays only the requested prefix; the existing writer
-constructor remains unchanged. Native publication limits are per artifact,
-while history validation can reopen multiple publications, manifests, and
-shared numeric blocks. A cumulative native open budget is still required
+suffix before `snapshot_at` can enforce its historical limits. The new,
+not-yet-regression-tested `open_snapshot_at` path preflights event count and
+payload size before it materializes and replays only the requested prefix.
+The existing writer constructor remains unchanged. Native publication limits
+are per artifact, while history validation can reopen multiple publications,
+manifests, and shared numeric blocks. A cumulative native open budget is still required
 before a root open can claim to enforce the `WorldOpenReceipt` limits. See the
 [bounded child-open analysis](WORLD_OPEN_REPLAY_BOUNDARY.md).
 
@@ -285,17 +286,20 @@ children ahead of the visible world.
 
 Each committed root manifest should bind the source head seal and a recoverable
 immutable source lineage (or a verified materialized checkpoint plus its
-parent-linked suffix), corpus generation plus journal revision/digest, native
-generation plus `NativeWorkspacePin`, encoder/model and operator generations,
+parent-linked suffix), corpus generation plus the exact empty-frame
+configuration artifact/digest and journal revision/digest, native generation
+plus `NativeWorkspacePin`, encoder/model and operator generations,
 dependency, coverage and uncertainty digests, and parent `WorldPin`.
 `write_source_delta` stores changes, not a full corpus snapshot, and
-`TaskWorld.from_source_epoch` needs the preceding task world to apply them. A
-root pin therefore cannot retain only the latest delta: `open(WorldPin)` must
-replay its exact source lineage or open an exactly pinned materialized
-checkpoint, and charge the replay/setup work. Store source epochs as immutable
-content-addressed objects referenced by the root; unchanged source bytes need
-not be recopied into every child generation. Generation IDs and artifact
-references must be immutable identities, not mutable directory heads or
+`TaskWorld.from_source_epoch` needs the preceding task world to apply them. The
+corpus journal stores only the empty-frame digest, so the pinned root must also
+retain or resolve the exact configuration artifact needed to reconstruct that
+frame. A root pin therefore cannot retain only the latest delta:
+`open(WorldPin)` must replay its exact source lineage or open an exactly pinned
+materialized checkpoint, and charge the replay/setup work. Store source epochs
+as immutable content-addressed objects referenced by the root; unchanged
+source bytes need not be recopied into every child generation. Generation IDs
+and artifact references must be immutable identities, not mutable directory heads or
 ambient paths. Store enough information to verify every child pin and
 manifest digest when opening history.
 

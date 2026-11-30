@@ -88,8 +88,9 @@ class CorpusContextRestoration:
 class JournaledCorpusOpenReceipt:
     status: str
     requested_revision: int
+    frame_sha256: str
     journal_sha256: str | None
-    events_preflighted: int
+    event_rows_preflighted: int
     payload_bytes_preflighted: int
     events_replayed: int
     payload_bytes_replayed: int
@@ -824,7 +825,9 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
         workspace._path = Path(path).resolve()
         workspace._frame = _frame_digest(empty)
         if revision > max_events:
-            receipt = JournaledCorpusOpenReceipt("refused_events", revision, None, 0, 0, 0, 0, 0)
+            receipt = JournaledCorpusOpenReceipt(
+                "refused_events", revision, workspace._frame.hex(), None, 0, 0, 0, 0, 0,
+            )
             return JournaledCorpusOpen(None, receipt)
 
         uri = f"{workspace._path.as_uri()}?mode=ro"
@@ -842,21 +845,31 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             workspace._digest = sha256(workspace._frame + workspace._stream).digest()
             root = workspace._set_tip(workspace._tip, workspace._digest)
             workspace._root_tip = root
-            count, payload_bytes, metadata_bytes, malformed_metadata = db.execute(
-                """SELECT COUNT(*), COALESCE(SUM(length(payload)), 0),
-                          COALESCE(SUM(length(parent) + length(digest)), 0),
-                          COALESCE(SUM(CASE WHEN length(parent) != 32 OR length(digest) != 32 THEN 1 ELSE 0 END), 0)
+            count, malformed_types = db.execute(
+                """SELECT COUNT(*), COALESCE(SUM(CASE
+                          WHEN typeof(parent) != 'blob' OR typeof(digest) != 'blob' OR typeof(payload) != 'blob'
+                          THEN 1 ELSE 0 END), 0)
                    FROM corpus_events WHERE revision <= ?""",
                 (revision,),
             ).fetchone()
             if count != revision:
                 raise ValueError("historical revision unavailable")
+            if malformed_types:
+                raise ValueError("corpus journal event values must be blobs")
+            payload_bytes, metadata_bytes, malformed_metadata = db.execute(
+                """SELECT COALESCE(SUM(length(payload)), 0),
+                          COALESCE(SUM(length(parent) + length(digest)), 0),
+                          COALESCE(SUM(CASE WHEN length(parent) != 32 OR length(digest) != 32 THEN 1 ELSE 0 END), 0)
+                   FROM corpus_events WHERE revision <= ?""",
+                (revision,),
+            ).fetchone()
             if malformed_metadata or metadata_bytes != revision * 64:
                 raise ValueError("corpus journal event metadata is malformed")
             if payload_bytes > max_payload_bytes:
                 db.commit()
                 receipt = JournaledCorpusOpenReceipt(
-                    "refused_payload", revision, None, count, payload_bytes, 0, 0, 0,
+                    "refused_payload", revision, workspace._frame.hex(), None,
+                    count * 2, payload_bytes, 0, 0, 0,
                 )
                 return JournaledCorpusOpen(None, receipt)
 
@@ -876,7 +889,8 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
         if tip.revision != revision:
             raise ValueError("historical prefix revision differs")
         receipt = JournaledCorpusOpenReceipt(
-            "opened", revision, tip.journal_sha256, count, payload_bytes, count, payload_bytes, metadata_bytes,
+            "opened", revision, workspace._frame.hex(), tip.journal_sha256,
+            count * 2, payload_bytes, count, payload_bytes, metadata_bytes,
         )
         return JournaledCorpusOpen(tip, receipt)
 
