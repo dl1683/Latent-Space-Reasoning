@@ -328,16 +328,31 @@ and remain within the task's declared budget. The task is read-only: a
 counterfactual creates a disposable branch, while only the maintenance
 publication protocol can create a new persistent pin.
 
-The current repository has source pins, journal revisions, and latent
-publications in separate APIs. Composing those into one atomic handle is a
-substantive integration task, not an existing guarantee. `TaskWorld`,
-`CorpusRevision`, `NativeSourceMemory`, `NativeWorkspace`, and `RecurrentWorld`
-are candidate components for the common contract. A worker drafts against one
-opening pin. The publisher rechecks the source and world heads, replays the
-declared acceptance probes, and atomically advances the pin only if the opening
-head is still current; a stale draft is replayed or refused. A revision either
-publishes a new complete WorldPin or leaves the prior pin unchanged. This
-transaction contract is not guaranteed by the current separate APIs; see the
+The repository currently mixes durable child artifacts with process-local
+objects, so those must not be treated as interchangeable pins:
+
+- `SourceDelta` and its descriptor form a parent-linked lineage artifact.
+  `TaskWorld.from_source_epoch` needs the previous feed state to replay a
+  delta, so the root must name a checkpoint plus its exact suffix or preserve
+  the full lineage.
+- The corpus journal persists event rows and a frame digest, but not the empty
+  `CorpusBindingMemory` configuration used to reconstruct that frame. A
+  `CorpusRevision` also carries a process-local workspace owner; it is an
+  opened value, not a serializable world pin.
+- `NativeWorkspacePin` is an exact durable child identity: workspace ID,
+  revision, source seal, and publication seal. `NativeSourceMemory` is the
+  validated in-memory result of opening that child.
+- `TaskWorld` and `RecurrentWorldMemory` are derived runtime views. The latter
+  retains its exact `CorpusRevision`; neither object replaces a root manifest.
+
+The root manifest must resolve these separate child identities into one
+atomic handle. This is a substantive integration task, not an existing
+guarantee. A worker drafts against one opening pin. The publisher rechecks the
+source and world heads, replays the declared acceptance probes, and atomically
+advances the pin only if the opening head is still current; a stale draft is
+replayed or refused. A revision either publishes a new complete WorldPin or
+leaves the prior pin unchanged. This transaction contract is not guaranteed
+by the current separate APIs; see the
 [repository branch assessment](ARCHITECTURE.md#persistent-latent-world-branch-assessment).
 
 ### 3.6 Crash-consistent root publication (proposed first cut)
