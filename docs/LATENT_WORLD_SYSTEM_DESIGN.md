@@ -1226,7 +1226,10 @@ to controls. Only declared mapping-invariant fields belong to `N`. Enforce
 these labels at each producer boundary: freeze a schema per producer/version,
 assign every serialized field exactly one class, reject unknown or mixed-class
 fields, bind evidence to its source and transform provenance/cost, and record
-auditable dependencies for nuisance fields. Archive the exact model-visible
+auditable dependencies for nuisance fields. Split a mixed value into separate
+audited `E` and `N` fields where possible; if it cannot be split, classify the
+whole value as `E` and mark nuisance-channel completeness inconclusive.
+Archive the exact model-visible
 inputs and action channels, including allowed-action masks, candidate counts,
 errors, truncations, retries, aliases, and cache-visible effects, before
 unblinding. See the
