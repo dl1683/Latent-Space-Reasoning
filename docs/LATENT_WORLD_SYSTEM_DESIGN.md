@@ -366,6 +366,26 @@ Task text, tool rights, model/tokenizer, output framing, and budgets stay
 matched. Text/RAG and exact controls receive the same eligible evidence and
 source revisions.
 
+#### Attribute planning before latent-state benefit
+
+The smallest model-based system candidate is a learned task-time policy
+`pi(needs, actions | task, WorldView, receipts, budget)` over a query-blind,
+exact incremental world. It must infer typed needs from an ordinary task,
+choose bounded semantic actions, revise its plan from receipts, and return
+grounded findings or explicit unknowns. The exact world and source-facing
+observations are shared across arms; the compiler must not receive evaluator
+scopes, operation IDs, or answer labels. Passing this stage qualifies planning
+over a maintained world, not a latent-state advantage.
+
+Freeze that policy before comparing learned state transitions. If it fails,
+localize the failure to need decomposition, action/address selection, source
+observation, state sufficiency, or output/verification. Introduce predictive
+state `U(z,e)`/`P(z,q)` or another learned state mechanism only when evidence
+shows that the exact incremental representation loses a future-relevant
+distinction or exceeds the declared resource budget. Jointly training the task
+policy and state is a separate factorial comparison; do not attribute its
+result to either component alone.
+
 ### 4.5 Evidence bridge and independent evaluator
 
 The evidence bridge maps every observation and computation back to immutable
@@ -415,7 +435,9 @@ them on the same frozen source and rule streams, task family, evidence
 observations, revision horizon, and total model-work allowance. The exact join
 should get the same caching, factoring, updates, and opportunities to abstain.
 If it matches the late result, do not describe that result as a latent-specific
-advantage.
+advantage. After planner qualification, hold the task-time policy fixed across
+state-mechanism arms. If a candidate requires policy-specific training, cross
+policy and state in a separate factorial design and report their interaction.
 
 ### Candidate training objective (proposed; not run)
 
@@ -596,6 +618,14 @@ nonlexical bridge, a scope/conflict case, and a missing-premise case, plus an
 unrelated side finding. Compare maintained, worker-off RAG, exact join,
 fixed-operation, and no-world arms.
 
+For attribution, the first model-generated planner arm runs over the exact
+incremental world; scripted routes remain wire preflights only. This isolates
+task-need inference and semantic action selection from learned state dynamics.
+Run alternate latent-state mechanisms with the same qualified planner policy.
+A pass for the exact-world planner is a necessary planning capability result,
+not evidence of latent-specific benefit. A latent-state claim requires an
+additional causal or full-lifecycle advantage under the matched controls.
+
 At the same source pin, remove only the proposed maintenance contribution and
 repeat the finding; then restore it. Also withdraw and restore a necessary
 source, read a historical pin, and check an unrelated region. Freeze predicted
@@ -637,7 +667,9 @@ withdrawal/restoration, history, provenance, unknown calibration, and all
 build/maintenance/query/verification costs. Intervene on the same pin by
 removing and restoring only the proposed computation. Score any benefit that
 requires no source reopen separately from accuracy recovered after a charged
-source reopen.
+source reopen. Use the planner policy qualified at Gate 3 across these state
+arms; if policy and state are trained jointly, preregister a crossed policy by
+state comparison so planner gains are not mislabeled as latent-state gains.
 
 Do not hand the learned arm the target axes, operation ID, or held answer. Stop
 the latent-specific claim if the worker cannot discover a useful probe family,
