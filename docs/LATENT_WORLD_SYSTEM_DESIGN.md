@@ -453,7 +453,14 @@ receipt to the complete child-publication set. Domain-separate the canonical
 receipt digest and never infer lineage from equal content hashes. Any
 process-local source-byte capability binds to this exact receipt digest; the
 receipt does not replace root publication or establish a trusted process
-boundary. See the [source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
+boundary. The receipt and capability cover source lineage only: their
+checkpoint and suffix are source artifacts, not latent-model checkpoints or
+task-selected operations. The final manifest includes the lineage-receipt
+digest, and `WorldOpenReceipt` binds that receipt to the final `WorldPin` and
+complete child-publication set. A latent operation or apply receipt separately
+binds its action, operation version, task need, and witnesses to the full
+`WorldPin`; a source-byte capability grants no authority to select or apply
+that operation. See the [source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
 
 The proposed publication sequence is:
 
