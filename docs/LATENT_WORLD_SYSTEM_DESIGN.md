@@ -439,14 +439,20 @@ ambient paths. Store enough information to verify every child pin and
 manifest digest when opening history.
 
 The source-lineage child must use a versioned canonical receipt, not a bare
-lineage seal. Bind the root-manifest digest and generation and source-artifact
-identity, version, and content digest to a checkpoint identity, version,
-artifact digest, and state seal, followed by the ordered suffix entries with
-their artifact identities, versions, content digests, parent seals, and result
-seals. The chain must end at the declared source head. Domain-separate the
-canonical receipt digest and never infer lineage from equal content hashes.
-Any process-local source-byte capability binds to this exact receipt digest;
-the receipt does not replace root publication or establish a trusted process
+lineage seal. Bind an immutable root-publication ID/generation and parent
+`WorldPin` (or a separately defined acyclic root-context commitment), plus the
+source-artifact identity, version, and content digest, to a checkpoint identity,
+version, artifact digest, and state seal, followed by the ordered suffix entries
+with their artifact identities, versions, content digests, parent seals, and
+result seals. Artifact identities must be immutable IDs unique within a declared
+store namespace; generation and content hashes alone do not distinguish
+equal-content lineages. The chain must end at the declared source head. If the
+final root manifest commits to this receipt, do not put that final manifest's
+digest inside the receipt; the final manifest and `WorldOpenReceipt` bind the
+receipt to the complete child-publication set. Domain-separate the canonical
+receipt digest and never infer lineage from equal content hashes. Any
+process-local source-byte capability binds to this exact receipt digest; the
+receipt does not replace root publication or establish a trusted process
 boundary. See the [source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
 
 The proposed publication sequence is:
