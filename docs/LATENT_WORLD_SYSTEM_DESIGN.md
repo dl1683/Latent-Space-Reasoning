@@ -1105,19 +1105,25 @@ whole set agrees. `NativeWorkspace(pinned_only=True)` skips latest-head lookup
 and permits only read-only database connections; the corpus opener checks its
 database page budget on the connected SQLite snapshot. Source limits reserve a
 bounded disk load, one native binding verification per source, and one task-text
-verification per span. The receipt separates stored bytes loaded from bytes
-verified in memory. Refusal tests cover absent and mismatched pins, digest and
-budget refusal, changed source size, no head lookup, and unchanged child files.
-Freeze the fixture before task exposure and exclude concurrent child writes.
+verification per span. In the current native path, `TaskWorld` also hashes each
+complete immutable source for every task span, and `NativeTaskWorldPin.bind`
+hashes each complete source again. The receipt separates stored bytes loaded
+from aggregate bytes verified in memory, but does not yet separate physical
+reads, full-source hash inputs, span-hash inputs, UTF-8 decoding, or index
+construction. See the [verification-once cost review](FROZEN_ROOT_VERIFY_ONCE_COST_REVIEW.md).
+Refusal tests cover absent and mismatched pins, digest and budget refusal,
+changed source size, no head lookup, and unchanged child files. Freeze the
+fixture before task exposure and exclude concurrent child writes.
 
 This manifest does not yet record a recoverable source lineage, separate root
 generation, or explicit operator, dependency, coverage, and uncertainty
 catalogues. It is not an atomic root publication, durable service, or shared
 world pin. The corpus child API compares the manifest's expected selected
 journal digest with the final event metadata before fetching payloads, then
-replays the prefix and checks the chain again. Its limits are deterministic
-byte/row reservations, not a measured bound on process memory, CPU time, SQLite
-page I/O, or elapsed time.
+replays the prefix, checks the chain, and compares the replayed tip digest again
+before returning a snapshot. Its limits are deterministic byte/row
+reservations, not a measured bound on process memory, CPU time, SQLite page
+I/O, or elapsed time.
 Treat all outcomes as exploratory interface development, not Gate 2a, 2b, or 3
 evidence and not a latent-benefit claim.
 
@@ -1134,11 +1140,15 @@ owner/service boundary, restart recovery, and durable visibility point before
 any durable shared-world claim. Gate 2b and Gate 3 retain their existing order
 and evidence requirements.
 
-The prototype is still restricted to small public fixtures. Its database page
-budget bounds the root-row read even though fixed root-field lengths are checked
-after selecting that row. The manifest has no root publication record and the
-prototype excludes concurrent writers. These limitations are design
-constraints, not reasons to silently widen its evidence label.
+The prototype is still restricted to small public fixtures. The corpus reader
+now checks SQLite `typeof`/`length` metadata for the fixed-size frame and stream
+before selecting either BLOB, within the same read transaction. It compares the
+expected journal digest with the selected metadata before payload selection and
+again with the replayed tip before returning a snapshot. This closes those two
+preflight checks only; page/file reservations are not measured process-memory
+or I/O bounds. The manifest has no root publication record and the prototype
+excludes concurrent writers. These limitations are design constraints, not
+reasons to silently widen its evidence label.
 
 ### Gate 2b — Static world-operation integration preflight
 
