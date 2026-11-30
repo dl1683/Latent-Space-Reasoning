@@ -25,6 +25,11 @@ source or rule edits. Its evidence remains mathematical only. The hypothesis-
 field pilots are narrow supervised component results, not a learned
 whole-world demonstration.
 
+One new exact ALARM diagnostic shows that unconditional target relevance can
+miss context-specific effects of a factor edit. The scopes and edits were
+supplied and synthetic; it falsifies one pruning shortcut, not the larger
+learned-world hypothesis.
+
 The next work already in the registered path remains reader qualification,
 planner calibration, integration preflight, and then the held comparison. The
 new rule-edit study is a separate future proposal and must not alter that
@@ -1036,6 +1041,31 @@ frequent withdrawal failures. These were observation-mask changes inside a
 fixed probabilistic model, not source corrections or learned scope discovery.
 The result is a conditional structural clue, not an efficiency or revision
 result.
+
+The [edit-complete interface diagnostic](EDIT_COMPLETE_LATENT_INTERFACES.md)
+adds an exact counterexample to unconditional relevance pruning. On six
+supplied ALARM panels and 162 context/edit comparisons, a global target-TV
+threshold of .05 missed 9 conditional changes and overflagged 30. All nine
+misses came from one Shunt-to-ArtCO2 edit whose global marginal was unchanged
+to numerical precision while 9 of 12 contexts changed by at least .05 (maximum
+.1885). Support-only reweighting after a hard restriction also failed in 29 of
+54 restoration contexts, with maximum TV .9595. I reproduced the committed
+JSON exactly from the cited BIF blob; the evaluator and cavity calculation
+share code, so this checks reproducibility, not solver independence. The edits
+and six scopes are author-supplied hypothetical controls, not documentary
+revisions or learned discovery. Dense cavities contain 7,344 cells for 233
+edited-CPT cells, and no cost advantage was shown.
+
+Use the cavity response as an exact small-model oracle and adversarial test,
+not as the proposed world representation. A persistent world should not use
+unconditional impact alone to discard a distinction; query-blind maintenance
+needs to preserve conditional responses over declared source/rule edit and
+context families, or mark uncovered cases unknown. The research target is a
+compact, provenance-bearing interface that discovers those families without
+being given future target scopes. Compare it with exact incremental factor or
+circuit inference, and invalidate cached responses when any contributing
+factor changes. Do not infer that a full cavity table is economical or that a
+learned separator field has been demonstrated.
 
 ### Representation hypothesis
 

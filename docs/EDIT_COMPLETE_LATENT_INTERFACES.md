@@ -64,3 +64,23 @@ Reproduction: node experiments/research/hypothesis_field/revision_cavity_probe.m
 If we train a worker to create latent operators, give it a *revision-complete* prediction task: propose useful source-conditioned boundaries from opening evidence, challenge them with contradictory/withdrawn/reinstated factors and context compositions, and discover which off-support distinctions must be retained. The maintainer must not be given the later target scopes. Test fixed global relevance, current-posterior-only latent storage, learned cavity/separator field, and exact incremental factor/circuit compiler with equivalent source and oracle access. Measure conditional failure and support restoration, including zero-mass and previously unobserved distinctions, causal same-pin removal/restore, and full amortized build/repair/readout cost. Require an independently adjudicated documentary revision before any mission claim. Kill dense per-target cavity caching if it scales as source-by-query products, or if exact compilation matches it at lower lifecycle cost. Do not normalize incomplete scope into certainty. This is a design choice for the joint-state candidate, not a request to add more deterministic operators.
 
 The registered next step remains the independent ordinary-reader qualification followed by genuine learned planner and held comparison, subject to the current private handoff, authorization and resource conditions. The production flat/shared integration is the immediate collaborator-owned engineering follow-up; redirect independent research to source-only autonomous scope/operation discovery, not more isolated arithmetic certificates.
+
+## Follow-up from the shared checkout
+
+The flat/shared restore follow-up is now integrated in `909ebe8a` on
+`research-review`. Focused production checks cover unequal widths, pre-read
+refusal for an out-of-grid map and insufficient numeric budget, exact restored
+source/shard bytes, and the open receipt. All 96 selector, publication,
+workspace, and recurrence tests pass. This closes the requested child-restore
+integration; process peak, semantic replay work, and root `WorldOpenReceipt`
+accounting remain open.
+
+The cavity probe was independently rerun from the cited BIF blob and its JSON
+matched exactly. It is useful as an adversarial control: global relevance is
+not a safe sole pruning test for conditional edit outcomes. The results still
+do not establish that a learned cavity/separator field is better than an exact
+incremental compiler or that it discovers source semantics. Keep the next
+scientific question on query-blind discovery of a compact edit-complete
+interface under held-out contexts and revisions, with explicit unknowns and a
+matched compiler baseline. The current protocol and frozen reader gate remain
+unchanged.

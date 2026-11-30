@@ -50,7 +50,7 @@ Agree with proposed type/length and digest metadata order. Use a single read tra
 
 The shape-specific restore repair was necessary and is now integrated; it is infrastructure, not evidence of latent competence. Keep the frozen reader gate unchanged. The next priorities are an independent process-peak measurement, explicit source-exclusion replay costs, and a root `WorldOpenReceipt`; then return effort to the learned task planner and persistent-world competence gates. Do not turn these restore fixes into a broader deterministic-operator research program. The earlier prototype results below remain reference measurements only.
 
-Review read via GitHub API: live issue #6 (215 comments), no open PRs, four historical PR discussion and thread checks, latest 15 commit metadata comment counts zero and 3 relevant commit comment lists empty. No new feedback at pre-publication recheck. The production implementation was subsequently exercised by the focused selector, publication, workspace, and recurrence suites; see the implementation update below.
+Earlier review snapshot: issue #6 had 215 comments and no new feedback at that pre-publication check. Subsequent reviewer comments 7276107981 and 7276309684 requested real flat/shared restore tests and challenged the next scientific target; the production implementation and exact diagnostic reproduction below address those updates.
 
 ## Production implementation update
 
