@@ -1054,7 +1054,12 @@ JSON exactly from the cited BIF blob; the evaluator and cavity calculation
 share code, so this checks reproducibility, not solver independence. The edits
 and six scopes are author-supplied hypothetical controls, not documentary
 revisions or learned discovery. Dense cavities contain 7,344 cells for 233
-edited-CPT cells, and no cost advantage was shown.
+edited-CPT cells. A follow-up restricted to normalized CPT edits found
+response ranks 9/9, 21/73, 4/55, 3/3, 2/2, and 4/7 across the six panels. A
+rank factorization used 3,405 scalars versus 5,052 response scalars (32.6%
+fewer before basis/provenance overhead), while three panels grew. This is a
+numerical compactness signal on supplied scopes; storage, latency, and lifecycle
+advantage remain unmeasured.
 
 Use the cavity response as an exact small-model oracle and adversarial test,
 not as the proposed world representation. A persistent world should not use
@@ -1066,6 +1071,13 @@ being given future target scopes. Compare it with exact incremental factor or
 circuit inference, and invalidate cached responses when any contributing
 factor changes. Do not infer that a full cavity table is economical or that a
 learned separator field has been demonstrated.
+
+For any linear separator candidate, measure the rank of the response matrix
+restricted to its declared edit and readout families before calling the
+interface compact. Preserve the unnormalized numerator, normalization mass,
+and zero-mass unknown case. The [edit-complete note](EDIT_COMPLETE_LATENT_INTERFACES.md)
+defines this rank test; it applies only to linear interfaces and supplied
+families, not to learned source-scope discovery.
 
 ### Representation hypothesis
 

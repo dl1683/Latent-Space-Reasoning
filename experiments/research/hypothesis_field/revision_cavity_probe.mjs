@@ -1,7 +1,7 @@
 // node revision_cavity_probe.mjs Gold_Alarm.bif
 // External input Git blob 9de2e610c615acbc389d50744317669ce5ce95b4, sarisht/Medical.
 import fs from 'node:fs';
-function experiment(txt) {
+function experiment(txt, includeCavities = false) {
  const card={};
  for(const m of txt.matchAll(/variable\s+"([^"]+)"\s*\{[^]*?type\s+discrete\s*\[(\d+)\]/g))card[m[1]]=+m[2];
  const size=vs=>vs.reduce((p,v)=>p*card[v],1), factors=[];let cptError=0;
@@ -70,8 +70,16 @@ function experiment(txt) {
   const supportOnly=contract(old.a.map((x,i)=>hard[i]>0?x:0));
   const rv=[];
   for(let c=0;c<nc;c++){let v=dist(cond(original,c),cond(supportOnly,c));rv.push(v);restoreConditional++;if(v>=.05)restoreWrong++;maxRestoreTV=Math.max(maxRestoreTV,v)}
-  results.push({name,target,C,factorCells:nf,cavityCells:H.length,contexts:nc,peak,cavityVsCrossOrder:maxdiff(H,independent),minContextMass:contextMinMass,edits:rows,restoreSupportOnlyGlobalTV:dist(uncond(original),uncond(supportOnly)),restoreSupportOnlyMinTV:Math.min(...rv),restoreSupportOnlyMaxTV:Math.max(...rv),restoreSupportOnlyGe05:rv.filter(x=>x>=.05).length});
+  results.push({name,target,C,factorCells:nf,cavityCells:H.length,contexts:nc,peak,
+   ...(includeCavities?{editResponseAudit:{childStates:card[name],parentConfigs:pcols,targetStates:nt,
+    cavity:Array.from(H),factorVariants:[old.a,soft,alt,hard]}}:{}),
+   cavityVsCrossOrder:maxdiff(H,independent),minContextMass:contextMinMass,edits:rows,
+   restoreSupportOnlyGlobalTV:dist(uncond(original),uncond(supportOnly)),restoreSupportOnlyMinTV:Math.min(...rv),
+   restoreSupportOnlyMaxTV:Math.max(...rv),restoreSupportOnlyGe05:rv.filter(x=>x>=.05).length});
  }
  return {cptError,panels:results,maxDirectAbsError:maxerr,contextEditPairs:total,globalFalseNeg,globalFalsePos,restoreConditional,restoreWrong,maxRestoreTV,globalBad:globalBad.sort((a,b)=>b[5]-a[5]).slice(0,10)};
 }
-console.log(JSON.stringify(experiment(fs.readFileSync(process.argv[2], 'utf8')),null,2));
+const args=process.argv.slice(2),includeCavities=args.includes('--include-cavities');
+const input=args.find(arg=>arg!=='--include-cavities');
+if(!input)throw Error('expected Gold_Alarm.bif path');
+console.log(JSON.stringify(experiment(fs.readFileSync(input, 'utf8'),includeCavities),null,2));

@@ -34,6 +34,59 @@ For a fixed context and target event, arbitrary nonnegative reweightings produce
 
 The full H table for every source and target is not the proposed implementation. Learn a positive low-dimensional interface of independent-region responses, tested against different possible replacements and source-derived context masks. Keep factor provenance and coverage: the interface should summarize the other factors, not store a precomputed answer to a task. If a factor outside the edited scope changes, the relevant cavity may itself be stale; invalidate or repair it at the same pin. Compositions of multiple edits require their joint cavity or sequential validated recomputation. Single-edit responses do not certify arbitrary joint edits. A linear factorization of the flattened H gives exact mass responses only if it preserves the entire allowed edit/readout span; posterior reconstruction alone is insufficient.
 
+### A compactness test for linear response interfaces
+
+Declare the admissible replacement-factor family E and task readout family Q
+before testing compression. Flatten H into a matrix with factor assignment x
+as rows and context/target readout q as columns. Let U and V contain bases for
+the linear spans of E and Q. The response matrix is B = U^T H V, since each
+entry is the unnormalized mass response for one edit/readout basis pair. A
+separated linear interface of width r has the form
+
+    response(u,q) = phi(u)^T M psi(q),
+
+so exact response for every declared pair requires r >= rank(B); a rank-r
+factorization of B is sufficient for these unnormalized responses. For
+conditional probabilities, include both target-event and normalization
+readouts, and preserve zero evidence mass so the system can return unknown.
+Normalization constraints on a CPT can shrink the edit span, so calculate it
+from the actual permitted edit family rather than assuming arbitrary weights.
+This rank statement applies to separated linear interfaces; it is not a
+lower bound on every nonlinear program or a proof that the family was learned
+from source meaning.
+
+I ran this rank audit on the six ALARM panels. The normalized edit space spans
+all child CPT tables whose columns sum to one for each parent assignment; the
+readout space includes every supplied context/target cell. The script uses
+float64 QR and SVD with NumPy's default rank tolerance. The following scalar
+counts compare the response matrix B with a rank factorization of B; they omit
+the semantic basis, provenance, indexes, update state, and allocator/runtime
+cost.
+
+| Factor | Edit-span dimension | Context/target readouts | Numeric rank | Response cells -> rank-factor scalars | Max conditional TV on four supplied edits |
+|---|---:|---:|---:|---:|---:|
+| StrokeVolume | 9 | 18 | 9 | 162 -> 243 | 4.2e-15 |
+| VentLung | 73 | 48 | 21 | 3,504 -> 2,541 | 3.2e-14 |
+| Catechol | 55 | 18 | 4 | 990 -> 292 | 1.3e-15 |
+| Intubation | 3 | 36 | 3 | 108 -> 117 | 1.1e-14 |
+| LVFailure | 2 | 18 | 2 | 36 -> 40 | 3.0e-15 |
+| Shunt | 7 | 36 | 4 | 252 -> 172 | 2.8e-14 |
+
+The six response matrices use 5,052 scalar cells; their numeric-rank
+factorizations use 3,405, a 32.6% coefficient reduction before representation
+overhead. Reconstructed response matrices have maximum absolute error
+8.7e-16 and maximum relative Frobenius error 1.5e-15. Three panels are smaller
+under the factorization and three are not. The full cavities contain 7,344
+cells. These figures establish a possible
+restricted linear compression on supplied finite scopes, not storage, latency,
+or lifecycle savings. The tiny discarded singular values were at or below
+float64 numerical tolerance; the reconstruction check covers only the four
+reported CPT variants. The scopes, targets, and normalized edit family were
+given, so this does not show source-only scope discovery, arbitrary edits,
+multi-factor validity, or semantic revision competence.
+
+Reproduce with `python experiments/research/hypothesis_field/revision_cavity_rank_audit.py Gold_Alarm.bif --output revision_cavity_rank_results.json` after obtaining the exact BIF blob named in the results artifact. The audit calls the cavity probe's optional matrix output; its default command and committed result JSON remain unchanged. The rank code and output are in [`revision_cavity_rank_audit.py`](../experiments/research/hypothesis_field/revision_cavity_rank_audit.py) and [`revision_cavity_rank_results.json`](../experiments/research/hypothesis_field/revision_cavity_rank_results.json).
+
 Strong prior art: [Darwiche, A Differential Approach to Inference in Bayesian Networks (UAI 2000)](https://mlanthology.org/uai/2000/darwiche2000uai-differential/) describes evaluation and differentiation of a compiled network polynomial; [Darwiche, full paper abstract](https://arxiv.org/abs/1301.3847) covers reusable derivatives for inference, validation and sensitivity; [Chan and Darwiche, Sensitivity Analysis in Markov Networks (2005)](https://ijcai.org/proceedings/2005/95) studies perturbation bounds for conditional probabilities. The cavity identity is standard factor elimination / multilinearity, not new mathematics. A learned native implementation must beat or complement exact junction-tree/circuit compilation on a source-semantic task, under matched rights and full lifecycle cost. No claim of novelty or superiority from this formal control.
 
 ## Executed real-model diagnostic
@@ -82,5 +135,9 @@ do not establish that a learned cavity/separator field is better than an exact
 incremental compiler or that it discovers source semantics. Keep the next
 scientific question on query-blind discovery of a compact edit-complete
 interface under held-out contexts and revisions, with explicit unknowns and a
-matched compiler baseline. The current protocol and frozen reader gate remain
-unchanged.
+matched compiler baseline. The follow-on normalized-CPT rank audit found
+3,405 rank-factor coefficients versus 5,052 restricted response cells, but
+three of six panels had no coefficient savings and all overhead was excluded.
+This makes compactness worth testing on broader held scopes; it does not
+establish an operational win. The current protocol and frozen reader gate
+remain unchanged.
