@@ -552,6 +552,14 @@ security descriptors for named pipes, but the default named-pipe DACL grants
 read access to Everyone and anonymous users; the endpoint needs a deliberate
 DACL. See [service SID documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info)
 and [named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+Use a local-only endpoint: Microsoft notes named pipes may be remotely
+accessible when the Server service is running, and recommends denying the
+`NETWORK` SID or using local RPC. Keep the endpoint closed during startup
+recovery and expose it only after the root and all referenced artifacts are
+reconciled. Run the coordinator with a least-privilege service token; isolate
+the privileged volume-flush capability in a broker restricted to the
+configured volume. This role split and startup gate are also candidates, not
+implemented behavior.
 This service/ACL boundary is only a candidate and may require privileged
 installation; it is not present or qualified. Treat any no-bypass guarantee
 as unmet until the owner boundary and its ACLs are implemented and tested.
