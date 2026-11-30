@@ -252,6 +252,59 @@ publishes a new complete WorldPin or leaves the prior pin unchanged. This
 transaction contract is not guaranteed by the current separate APIs; see the
 [repository branch assessment](ARCHITECTURE.md#persistent-latent-world-branch-assessment).
 
+### 3.6 Crash-consistent root publication (proposed first cut)
+
+The first coordinator should use a private child-store generation for each
+candidate `WorldPin`. A root compare-and-swap over the existing shared child
+heads is insufficient: `NativeWorkspace._commit` advances its publication
+history, while `JournaledCorpusWorkspace.publish` appends to a separate event
+log. A crash or stale root writer after either child commit could leave the
+children ahead of the visible world.
+
+Each committed root manifest should bind the exact source artifact and seal,
+corpus generation plus journal revision/digest, native generation plus
+`NativeWorkspacePin`, encoder/model and operator generations, dependency,
+coverage and uncertainty digests, and parent `WorldPin`. Generation IDs and
+artifact references must be immutable identities, not mutable directory heads
+or ambient paths. Store enough information to verify every child pin and
+manifest digest when opening history.
+
+The proposed publication sequence is:
+
+1. Read parent pin `P` and verify that every child artifact resolves to the
+   exact generation and revision recorded by `P`.
+2. Create unique private copies of those child generations and a candidate
+   source artifact set. Perform source revision, corpus journal, latent
+   publication and maintenance writes only inside this candidate.
+3. Validate the complete candidate and freeze its child generations. Keep each
+   child's own compare-and-swap and append-only journal checks enabled.
+4. In one durable root-store transaction, insert the complete manifest `Q`
+   and advance the root head only if it still equals `P`. This root CAS is the
+   sole visibility point; child current heads never define a `WorldPin`.
+5. Open `WorldPin(Q)` by resolving its manifest, generation IDs, exact child
+   pins and digests. Historical opens follow the same path and never consult
+   a child's current head.
+
+Before step 4, a crash leaves `P` visible and the candidate is unreachable.
+Garbage collection may remove an unreachable generation only after checking
+both committed manifests and active candidate transactions. If the root CAS
+commits but its acknowledgement is lost, reading back `Q` makes the retry
+idempotent. If two candidates start from `P`, one root CAS wins; the loser
+remains invisible and must be recomputed from the winning pin rather than
+rebased by changing its parent pointer. File and directory durability must be
+established before the root CAS can reference candidate artifacts.
+
+This leaves the child-store invariants strict and moves the atomicity boundary
+to a new root manifest. Full child-generation copies are the correctness
+baseline, but their time, bytes written, storage amplification and recovery
+cost are unknown. Immutable content-addressed payloads may later be shared
+only when writes cannot mutate them; hard links or copy-on-write snapshots are
+not safe by assumption. Measure full copies first. Crash-point and competing
+writer fault injection must show that every open resolves wholly to `P` or
+`Q`, historical reads remain exact, and collection preserves every referenced
+artifact. This is a protocol proposal, not an implemented coordinator or
+evidence of latent-world reasoning competence.
+
 ## 4. Runtime components
 
 ### 4.1 Ingestion and shared representation
