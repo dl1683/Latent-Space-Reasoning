@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256 as _sha256_bytes
 import json
+from os import fstat
 from pathlib import Path
 import sqlite3
 
@@ -178,6 +179,7 @@ class FrozenRootPrototypeReceipt:
     observed_task_pin_sha256: str | None = None
     source_bytes_reserved: int = 0
     source_bytes_read: int = 0
+    source_bytes_verified: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +255,8 @@ def open_frozen_root_prototype(manifest_record, *, corpus_path, corpus_empty, so
         ))
 
     corpus_receipt = native_receipt = None
-    source_bytes_reserved = source_bytes_read = 0
+    source_bytes_reserved = source_bytes_read = source_bytes_verified = 0
+    verified_byte_counter = [0]
     stage = "corpus_preflight"
     try:
         if type(native_workspace) is not NativeWorkspace:
@@ -267,6 +270,7 @@ def open_frozen_root_prototype(manifest_record, *, corpus_path, corpus_empty, so
             raise ValueError("corpus child frame differs from the frozen manifest")
         source_root = Path(source_root).resolve()
         source_sizes = {}
+        source_paths = {}
         for source, digest in manifest.source_versions:
             leaf = source_root / "leaves" / f"{digest}.txt"
             if not leaf.is_file() or not leaf.resolve().is_relative_to(source_root):
@@ -275,6 +279,7 @@ def open_frozen_root_prototype(manifest_record, *, corpus_path, corpus_empty, so
             if size > manifest.limits.max_source_verification_bytes:
                 raise ValueError("a frozen source child exceeds its byte allowance")
             source_sizes[source] = size
+            source_paths[source] = leaf
         versions = dict(manifest.source_versions)
         span_counts = {source: 0 for source in source_sizes}
         for span in manifest.source_spans:
@@ -283,16 +288,37 @@ def open_frozen_root_prototype(manifest_record, *, corpus_path, corpus_empty, so
                     or span.end_byte > size):
                 raise ValueError("frozen span catalogue is outside its pinned source bytes")
             span_counts[span.source_id] += 1
-        source_bytes_reserved = sum(source_sizes.values()) + sum(
-            source_sizes[source] * count for source, count in span_counts.items()
+        source_bytes_reserved = (
+            2 * sum(source_sizes.values())
+            + sum(source_sizes[source] * count for source, count in span_counts.items())
+            + len(source_sizes)
         )
         if source_bytes_reserved > manifest.limits.max_source_verification_bytes:
             raise ValueError("frozen root exceeds its aggregate source-verification allowance")
+        source_contents = {}
+        for source, digest in manifest.source_versions:
+            leaf = source_paths[source]
+            expected_size = source_sizes[source]
+            with leaf.open("rb") as handle:
+                if fstat(handle.fileno()).st_size != expected_size:
+                    raise ValueError("a frozen source child changed after size preflight")
+                raw = handle.read(expected_size + 1)
+                source_bytes_read += len(raw)
+                if (len(raw) != expected_size or fstat(handle.fileno()).st_size != expected_size
+                        or _sha256_bytes(raw).hexdigest() != digest):
+                    raise ValueError("a frozen source child changed during bounded open")
+                raw.decode("utf8")
+            source_contents[source] = raw
+
+        def record_verified_bytes(count):
+            verified_byte_counter[0] += count
+
         corpus_open = JournaledCorpusWorkspace.open_snapshot_at(
             corpus_path, corpus_empty, manifest.corpus_revision,
             max_events=manifest.limits.max_corpus_events,
             max_payload_bytes=manifest.limits.max_corpus_payload_bytes,
             max_file_bytes=manifest.limits.max_corpus_file_bytes,
+            expected_journal_sha256=manifest.corpus_journal_sha256,
         )
         corpus_receipt = corpus_open.receipt
         if (corpus_open.snapshot is None or corpus_receipt.status != "opened"
@@ -324,29 +350,40 @@ def open_frozen_root_prototype(manifest_record, *, corpus_path, corpus_empty, so
             raise ValueError("native child source versions differ from the frozen manifest")
 
         stage = "task_binding"
-        tool = VerifiedSourceTool(source_root, dict(manifest.source_versions))
-        task_world = TaskWorld(tool, manifest.source_spans, bindings=corpus_open.snapshot)
-        source_bytes_read = task_world.setup_source_bytes
+        tool = VerifiedSourceTool._from_content(dict(manifest.source_versions), source_contents)
+        task_world = TaskWorld(
+            tool, manifest.source_spans, bindings=corpus_open.snapshot,
+            source_bytes_observer=record_verified_bytes,
+        )
+        source_bytes_verified = verified_byte_counter[0]
         native_task_pin = NativeTaskWorldPin.bind(
             task_world, reader, native_open.memory, memory_view="active", latent_steps=manifest.latent_steps,
             expected_runtime_sha256=manifest.runtime_sha256,
             max_source_verification_bytes=manifest.limits.max_source_verification_bytes,
+            source_bytes_observer=record_verified_bytes,
         )
-        source_bytes_read += native_task_pin.to_record()["source_verification_bytes"]
+        source_bytes_verified = verified_byte_counter[0]
+        if source_bytes_verified != (
+            task_world.setup_source_bytes + native_task_pin.to_record()["source_verification_bytes"]
+        ):
+            raise RuntimeError("source-byte accounting differs from the child task pin")
         if native_task_pin._sha256 != manifest.native_task_pin_sha256:
             raise ValueError("task/native child binding differs from the frozen manifest")
         view = FrozenRootPrototypeView(
             manifest.manifest_sha256, corpus_open.snapshot, task_world, native_open.memory, native_task_pin,
         )
     except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+        source_bytes_verified = verified_byte_counter[0]
         return FrozenRootPrototypeOpen(None, FrozenRootPrototypeReceipt(
             f"refused_{stage}", manifest.manifest_sha256, stage, str(error),
             corpus_receipt=corpus_receipt, native_receipt=native_receipt,
             source_bytes_reserved=source_bytes_reserved, source_bytes_read=source_bytes_read,
+            source_bytes_verified=source_bytes_verified,
         ))
     return FrozenRootPrototypeOpen(view, FrozenRootPrototypeReceipt(
         "opened", manifest.manifest_sha256, None, None,
         corpus_receipt=corpus_receipt, native_receipt=native_receipt,
         observed_task_pin_sha256=native_task_pin._sha256,
         source_bytes_reserved=source_bytes_reserved, source_bytes_read=source_bytes_read,
+        source_bytes_verified=source_bytes_verified,
     ))

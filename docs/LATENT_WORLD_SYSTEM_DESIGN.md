@@ -1103,19 +1103,21 @@ read limits from a fresh public fixture. It opens the named child histories,
 checks their source identity and task binding, and returns a view only when the
 whole set agrees. `NativeWorkspace(pinned_only=True)` skips latest-head lookup
 and permits only read-only database connections; the corpus opener checks its
-database page budget on the connected SQLite snapshot. Source limits count the
-whole source once for native binding and once per task span because the current
-span verifier rereads each source. Refusal tests cover absent and mismatched
-pins, budget refusal, no head lookup, and unchanged child files. Freeze the
-fixture before task exposure and exclude concurrent child writes.
+database page budget on the connected SQLite snapshot. Source limits reserve a
+bounded disk load, one native binding verification per source, and one task-text
+verification per span. The receipt separates stored bytes loaded from bytes
+verified in memory. Refusal tests cover absent and mismatched pins, digest and
+budget refusal, changed source size, no head lookup, and unchanged child files.
+Freeze the fixture before task exposure and exclude concurrent child writes.
 
 This manifest does not yet record a recoverable source lineage, separate root
 generation, or explicit operator, dependency, coverage, and uncertainty
 catalogues. It is not an atomic root publication, durable service, or shared
-world pin. The corpus child API compares the manifest's expected journal digest
-after replaying the selected prefix; it does not yet preflight that digest from
-root metadata. Its limits are deterministic byte/row reservations, not a
-measured bound on process memory, CPU time, SQLite page I/O, or elapsed time.
+world pin. The corpus child API compares the manifest's expected selected
+journal digest with the final event metadata before fetching payloads, then
+replays the prefix and checks the chain again. Its limits are deterministic
+byte/row reservations, not a measured bound on process memory, CPU time, SQLite
+page I/O, or elapsed time.
 Treat all outcomes as exploratory interface development, not Gate 2a, 2b, or 3
 evidence and not a latent-benefit claim.
 
@@ -1134,10 +1136,9 @@ and evidence requirements.
 
 The prototype is still restricted to small public fixtures. Its database page
 budget bounds the root-row read even though fixed root-field lengths are checked
-after selecting that row. The expected selected journal digest is checked only
-after the prefix replay, and the manifest has no root publication record.
-These limitations are design constraints, not reasons to silently widen its
-evidence label.
+after selecting that row. The manifest has no root publication record and the
+prototype excludes concurrent writers. These limitations are design
+constraints, not reasons to silently widen its evidence label.
 
 ### Gate 2b — Static world-operation integration preflight
 

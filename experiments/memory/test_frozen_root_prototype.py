@@ -1,5 +1,6 @@
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -124,7 +125,9 @@ def test_frozen_root_opens_exact_children_or_refuses_the_whole_view(tmp_path, mo
     assert opened.view.corpus.journal_sha256 == fixture["corpus"].journal_sha256
     assert opened.view.task_world.pin == fixture["task_world"].pin
     assert opened.view.native_task_pin._sha256 == manifest.native_task_pin_sha256
-    assert opened.receipt.source_bytes_read == opened.receipt.source_bytes_reserved
+    assert opened.receipt.source_bytes_read + opened.receipt.source_bytes_verified <= (
+        opened.receipt.source_bytes_reserved
+    )
     assert _tree_digest(paths) == before
 
     missing_pin = manifest.to_record()
@@ -160,6 +163,30 @@ def test_frozen_root_opens_exact_children_or_refuses_the_whole_view(tmp_path, mo
     assert refused_corpus.receipt.status == "refused_corpus_preflight"
     assert _tree_digest(paths) == before
 
+    mismatched_corpus_digest = replace(manifest, corpus_journal_sha256="0" * 64)
+    refused_digest = open_frozen_root_prototype(
+        mismatched_corpus_digest.to_record(), corpus_path=fixture["corpus_path"],
+        corpus_empty=fixture["corpus_empty"], source_root=fixture["source_root"],
+        native_workspace=workspace, reader=fixture["reader"],
+    )
+    assert refused_digest.view is None
+    assert refused_digest.receipt.status == "refused_corpus_preflight"
+    assert refused_digest.receipt.corpus_receipt.status == "refused_journal_digest"
+    assert _tree_digest(paths) == before
+
+    payload_limited = replace(
+        manifest, limits=replace(manifest.limits, max_corpus_payload_bytes=0),
+    )
+    refused_payload = open_frozen_root_prototype(
+        payload_limited.to_record(), corpus_path=fixture["corpus_path"],
+        corpus_empty=fixture["corpus_empty"], source_root=fixture["source_root"],
+        native_workspace=workspace, reader=fixture["reader"],
+    )
+    assert refused_payload.view is None
+    assert refused_payload.receipt.status == "refused_corpus_preflight"
+    assert refused_payload.receipt.corpus_receipt.status == "refused_payload"
+    assert _tree_digest(paths) == before
+
     total_source_bytes = sum(
         (fixture["source_root"] / "leaves" / f"{digest}.txt").stat().st_size
         for _, digest in manifest.source_versions
@@ -176,3 +203,70 @@ def test_frozen_root_opens_exact_children_or_refuses_the_whole_view(tmp_path, mo
     assert refused_budget.view is None
     assert refused_budget.receipt.status == "refused_corpus_preflight"
     assert _tree_digest(paths) == before
+
+
+def test_source_changed_after_size_preflight_is_bounded_and_reported(tmp_path, monkeypatch):
+    fixture = _frozen_fixture(tmp_path)
+    manifest = fixture["manifest"]
+    _, digest = manifest.source_versions[0]
+    leaf = fixture["source_root"] / "leaves" / f"{digest}.txt"
+    original_bytes = leaf.read_bytes()
+    original_open = Path.open
+
+    def grow_before_open(path, mode="r", *args, **kwargs):
+        if path == leaf and mode == "rb":
+            with open(path, "ab") as handle:
+                handle.write(b"x")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", grow_before_open)
+    created_workspace = fixture["native_workspace"]
+    workspace = NativeWorkspace(
+        created_workspace._directory, runtime_sha256=_RUNTIME, max_bytes=_LIMIT, pinned_only=True,
+    )
+    opened = open_frozen_root_prototype(
+        manifest.to_record(), corpus_path=fixture["corpus_path"],
+        corpus_empty=fixture["corpus_empty"], source_root=fixture["source_root"],
+        native_workspace=workspace, reader=fixture["reader"],
+    )
+    monkeypatch.setattr(Path, "open", original_open)
+    assert opened.view is None
+    assert opened.receipt.status == "refused_corpus_preflight"
+    assert opened.receipt.source_bytes_read == 0
+    assert opened.receipt.source_bytes_verified == 0
+    assert opened.receipt.source_bytes_reserved > 0
+    assert leaf.read_bytes() == original_bytes + b"x"
+
+
+def test_same_size_source_digest_mismatch_reports_bytes_read(tmp_path):
+    fixture = _frozen_fixture(tmp_path)
+    manifest = fixture["manifest"]
+    _, digest = manifest.source_versions[0]
+    leaf = fixture["source_root"] / "leaves" / f"{digest}.txt"
+    original_bytes = leaf.read_bytes()
+    changed_bytes = bytes((original_bytes[0] ^ 1,)) + original_bytes[1:]
+    leaf.write_bytes(changed_bytes)
+    after_external_change = _tree_digest({
+        "sources": fixture["source_root"],
+        "corpus": fixture["corpus_path"].parent,
+        "native": fixture["native_workspace"]._directory,
+    })
+    created_workspace = fixture["native_workspace"]
+    workspace = NativeWorkspace(
+        created_workspace._directory, runtime_sha256=_RUNTIME, max_bytes=_LIMIT, pinned_only=True,
+    )
+
+    opened = open_frozen_root_prototype(
+        manifest.to_record(), corpus_path=fixture["corpus_path"],
+        corpus_empty=fixture["corpus_empty"], source_root=fixture["source_root"],
+        native_workspace=workspace, reader=fixture["reader"],
+    )
+    assert opened.view is None
+    assert opened.receipt.status == "refused_corpus_preflight"
+    assert opened.receipt.source_bytes_read == len(changed_bytes)
+    assert opened.receipt.source_bytes_verified == 0
+    assert _tree_digest({
+        "sources": fixture["source_root"],
+        "corpus": fixture["corpus_path"].parent,
+        "native": workspace._directory,
+    }) == after_external_change

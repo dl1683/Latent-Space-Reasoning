@@ -811,13 +811,16 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             raise ValueError("a corpus journal requires an empty frame")
 
     @classmethod
-    def open_snapshot_at(cls, path, empty, revision, *, max_events, max_payload_bytes, max_file_bytes=None):
+    def open_snapshot_at(cls, path, empty, revision, *, max_events, max_payload_bytes, max_file_bytes=None,
+                         expected_journal_sha256=None):
         """Open one bounded historical snapshot without replaying the journal head."""
         fields = (revision, max_events, max_payload_bytes)
         if any(type(value) is not int or value < 0 for value in fields):
             raise ValueError("historical open needs nonnegative revision, event and payload allowances")
         if max_file_bytes is not None and (type(max_file_bytes) is not int or max_file_bytes < 1):
             raise ValueError("historical open needs a positive database-file allowance")
+        if expected_journal_sha256 is not None:
+            require_digest(expected_journal_sha256)
         if revision > 2**63 - 1:
             raise ValueError("historical revision unavailable")
 
@@ -867,15 +870,31 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
                 raise ValueError("historical revision unavailable")
             if malformed_types:
                 raise ValueError("corpus journal event values must be blobs")
-            payload_bytes, metadata_bytes, malformed_metadata = db.execute(
-                """SELECT COALESCE(SUM(length(payload)), 0),
-                          COALESCE(SUM(length(parent) + length(digest)), 0),
+            metadata_bytes, malformed_metadata = db.execute(
+                """SELECT COALESCE(SUM(length(parent) + length(digest)), 0),
                           COALESCE(SUM(CASE WHEN length(parent) != 32 OR length(digest) != 32 THEN 1 ELSE 0 END), 0)
                    FROM corpus_events WHERE revision <= ?""",
                 (revision,),
             ).fetchone()
             if malformed_metadata or metadata_bytes != revision * 64:
                 raise ValueError("corpus journal event metadata is malformed")
+            selected_digest = root.journal_sha256
+            if revision:
+                selected_digest = db.execute(
+                    "SELECT digest FROM corpus_events WHERE revision = ?", (revision,),
+                ).fetchone()[0].hex()
+            if (expected_journal_sha256 is not None
+                    and selected_digest != expected_journal_sha256):
+                db.commit()
+                receipt = JournaledCorpusOpenReceipt(
+                    "refused_journal_digest", revision, workspace._frame.hex(), selected_digest,
+                    count * 2, 0, 0, 0, metadata_bytes,
+                )
+                return JournaledCorpusOpen(None, receipt)
+            payload_bytes = db.execute(
+                "SELECT COALESCE(SUM(length(payload)), 0) FROM corpus_events WHERE revision <= ?",
+                (revision,),
+            ).fetchone()[0]
             if payload_bytes > max_payload_bytes:
                 db.commit()
                 receipt = JournaledCorpusOpenReceipt(

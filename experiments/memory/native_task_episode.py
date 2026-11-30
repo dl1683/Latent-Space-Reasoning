@@ -209,9 +209,11 @@ class NativeTaskWorldPin:
     @classmethod
     def bind(cls, world, reader, memory, *, memory_view, latent_steps, expected_runtime_sha256,
              output_constraint_sha256=None, max_source_verification_bytes, intervention_seed=None,
-             source_anchor_control=False):
+             source_anchor_control=False, source_bytes_observer=None):
         if type(world) is not TaskWorld or not _supports_task_episode_reader(reader):
             raise TypeError("a TaskWorld and supported native latent reader are required")
+        if source_bytes_observer is not None and not callable(source_bytes_observer):
+            raise TypeError("source-byte observer must be callable")
         if type(memory) is not NativeSourceMemory:
             raise TypeError("a native source publication is required")
         if memory_view not in _MEMORY_VIEWS:
@@ -267,6 +269,8 @@ class NativeTaskWorldPin:
                 source, max_bytes=source_sizes[source],
             )
             verified_bytes += len(raw)
+            if source_bytes_observer is not None:
+                source_bytes_observer(len(raw))
             items = memory._sources[source]
             offset = 0
             for item in items:

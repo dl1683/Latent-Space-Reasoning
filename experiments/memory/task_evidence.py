@@ -78,9 +78,12 @@ class TaskWorld:
     setup_source_bytes: int
     setup_factor_bytes: int
 
-    def __init__(self, tool, spans, *, bindings=None, receiver=None, as_of=None, factor_pin=None):
+    def __init__(self, tool, spans, *, bindings=None, receiver=None, as_of=None, factor_pin=None,
+                 source_bytes_observer=None):
         if type(tool) is not VerifiedSourceTool:
             raise TypeError("a verified source tool is required")
+        if source_bytes_observer is not None and not callable(source_bytes_observer):
+            raise TypeError("source-byte observer must be callable")
         if bindings is not None and (
             type(bindings) is not CorpusRevision or bindings.memory.source_digests != tool.versions
         ):
@@ -110,13 +113,16 @@ class TaskWorld:
             if as_of is not None:
                 raise ValueError("factor memory does not implement effective-time views")
             factor_sha, factor_bytes = factor_pin.fingerprint()
-        tool = VerifiedSourceTool(tool.root, tool.versions)
+        tool = (VerifiedSourceTool._from_content(tool.versions, tool._content) if tool._content is not None
+                else VerifiedSourceTool(tool.root, tool.versions))
         spans = tuple(spans)
         if any(type(span) is not SourceSpan for span in spans) or len(set(spans)) != len(spans):
             raise ValueError("search catalogue requires distinct source spans")
         texts, setup_bytes = [], 0
         for span in spans:
             opened = tool.verify(span)
+            if source_bytes_observer is not None:
+                source_bytes_observer(opened["source_bytes_read"])
             if opened["status"] != "VERIFIED_SOURCE_BYTES":
                 raise ValueError("search catalogue contains an unverifiable span")
             searchable_identity = span.source_id.replace(".", " ").replace("_", " ")

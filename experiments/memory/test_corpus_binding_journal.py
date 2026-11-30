@@ -59,6 +59,31 @@ def test_historical_open_enforces_database_file_budget_after_connecting(tmp_path
     assert path.read_bytes() == before
 
 
+def test_historical_open_rejects_mismatched_digest_before_fetching_payloads(tmp_path, monkeypatch):
+    frame = _frame()
+    path = tmp_path / "digest-pinned.sqlite"
+    workspace = JournaledCorpusWorkspace(path, frame, create=True)
+    revision = _write(workspace, {"fixture": b"inspection,1,0,0.9"})
+    before = path.read_bytes()
+    statements = []
+    connect = corpus_binding_journal.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(corpus_binding_journal.sqlite3, "connect", traced_connect)
+    opened = JournaledCorpusWorkspace.open_snapshot_at(
+        path, frame, revision.revision, max_events=8, max_payload_bytes=0,
+        max_file_bytes=1024 * 1024, expected_journal_sha256="0" * 64,
+    )
+    assert opened.snapshot is None
+    assert opened.receipt.status == "refused_journal_digest"
+    assert not any("SELECT revision, parent, digest, payload" in sql for sql in statements)
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("durable", [False, True])
 def test_rewiring_transitive_gate_changes_proof_and_keeps_live_source_edits(tmp_path, durable):
     original = {
