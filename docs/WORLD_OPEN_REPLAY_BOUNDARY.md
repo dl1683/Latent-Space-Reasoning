@@ -113,3 +113,30 @@ append-only first-seen source-ID index remains a possible later optimization;
 the current observation novelty check is still a bounded, potentially costly
 history scan. The synthetic scaling tables above remain diagnostics, not
 production measurements or evidence of latent reasoning ability.
+
+## Dimension-aware follow-up
+
+The [native restore projection audit](NATIVE_RESTORE_PROJECTION_BUDGET.md)
+shows that the fixed 4x flat / 5x shared numeric-copy factors are not a
+conservative scratch bound when the admitted key width `k` exceeds hidden
+width `w`. The source-level counterexample uses `S = D = 512`, `w = 16`, and
+`k = 256`: serialized row bytes are 327,680, while the projection alone has a
+3,145,728-byte analytic temporary-array lower bound. Its isolated NumPy peak
+is 4,194,792 bytes, but that is not a publication restore, RSS measurement,
+or end-to-end resource bound. Preserve the audit's limits when citing it.
+
+Before a root opener claims a memory bound, preflight validated `S`, `D`, `w`,
+`k`, dtypes, and block size; reserve the scratch for a semantics-preserving
+blockwise projection with preallocated final output; and refuse before row
+materialization or projection when the cap is insufficient. Check output
+parity on unequal-width flat and shared publications, including early refusal.
+The root budget must separately charge projection work `D*w*k` and source
+exclusion scoring, which can scale as `E*T*S*k`, plus bounded selection/sort
+work. These are deterministic work counters, not CPU-time guarantees.
+
+The corpus side also needs the root manifest's expected journal digest before
+prefix payload materialization, followed by full parent-chain and final-digest
+verification before release. Validate bounded root fields and fixed digest
+lengths before resolving child payloads. Neither this preflight nor a digest
+match replaces full semantic replay. No shape-aware restore, root coordinator,
+or regression evidence is implemented by this design note.

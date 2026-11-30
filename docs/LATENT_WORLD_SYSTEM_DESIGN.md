@@ -218,12 +218,14 @@ It binds the requested `WorldPin` and records the source head, checkpoint and
 lineage replayed, source epochs and bytes verified, the exact corpus
 empty-frame configuration digest, journal revision and digest, journal events
 and payload bytes replayed, native publication and numeric-row bytes verified,
-cache state, and measured setup work. `open` takes
-separate hard limits for source replay and journal replay; reaching a limit
-returns an incomplete/refusal status without silently opening a partial or
-mixed world. Charge this setup cost to the task and report cold and amortized
-cost over later tasks. A warm cache may change the measured cost, but not the
-pin or receipt's verified artifact identities.
+cache state, resource limits/reservations/spent totals, and measured setup
+work. `open` takes one aggregate, vector-valued budget with hard caps for each
+declared deterministic resource category; reaching any cap returns an
+incomplete/refusal status without silently opening a partial or mixed world.
+Mark physical page I/O, peak process memory, and elapsed CPU as measured or
+unavailable unless the opener enforces them. Charge setup cost to the task and
+report cold and amortized cost over later tasks. A warm cache may change the
+measured cost, but not the pin or receipt's verified artifact identities.
 
 This is a required interface contract, not a guarantee of the current child
 APIs. `JournaledCorpusWorkspace.__init__` eagerly reads and replays the full
@@ -235,14 +237,53 @@ now offers the matching child-level refusal path: one budget follows publication
 manifests, flat or shared numeric rows, reader fingerprinting, and the history
 replays needed for operator and operand-observation validation. Its receipt
 reports cumulative file count and bytes, reserved numeric bytes and logical
-rows, shared-row reference entries and history rows, and replay units. Budget exhaustion returns
-no memory object. Those counters bound the declared child-open work; they are
-not a total process RAM or SQLite page-I/O measurement, nor do replay units
-measure wall-clock latency across hardware. The new path has not yet been
-regression-tested. A root opener still has to compose the source-lineage and
-corpus-journal budgets with this child receipt before it can claim to enforce
-the complete `WorldOpenReceipt` limits. See the
+rows, shared-row reference entries and history rows, and replay units. Budget
+exhaustion returns no memory object. These are deterministic accounting
+categories, not a demonstrated peak-memory or CPU bound. In particular, the
+native numeric allowance currently multiplies serialized row bytes by a fixed
+factor. The [restore projection audit](NATIVE_RESTORE_PROJECTION_BUDGET.md)
+shows that this does not bound row-scale temporary arrays for all admitted
+rectangular shapes (`key_width > hidden_width`). Generic replay units also do
+not express the arithmetic cost of source-exclusion validation. The child
+opener has not yet been regression-tested. A root opener still has to compose
+source lineage, corpus journal, and native work under one receipt before it
+can claim complete open limits. See the
 [bounded child-open analysis](WORLD_OPEN_REPLAY_BOUNDARY.md).
+
+#### Root-open limits are a resource vector
+
+One scalar `replay_units` total is not a CPU limit, and serialized-byte
+multipliers are not a peak-memory limit. The coordinator should carry named
+limits, reservations, and observed totals for each resource category. At a
+minimum, distinguish source epochs and bytes; corpus logical rows and payload
+bytes; native file reads, row bytes, shared references, and history rows;
+restore scratch bytes; projection dot-product work; and bounded selection or
+sort work. Keep physical SQLite page I/O, measured peak process memory, and
+elapsed CPU time labeled as observed or unavailable unless the opener actually
+measures and enforces them. Do not merge unlike quantities into one score.
+
+Before materializing source deltas, journal payloads, or numeric rows, parse a
+size-bounded root manifest, validate field types and fixed digest lengths, and
+resolve the exact child pins. Check the root's expected source and journal
+digests before reading their payloads. For a corpus prefix, that digest check
+only rejects a mismatched pin: the opener must still replay and verify the
+complete parent chain and final digest before release. Reserve the aggregate
+resource vector before each costly read or allocation, then record both the
+reservation and actual bytes or rows processed. If any child refuses or any
+pin, digest, schema, or semantic check fails, return no `WorldView`.
+
+Native restore scratch must be preflighted from validated row counts and the
+reader's actual dimensions and dtypes. Let `D` be retained continuations, `w`
+the hidden width, and `k` the key width. The existing quantized projection
+uses `D × w × k` integer multiply-accumulate work and creates `D × k`
+temporaries. The fixed flat/shared factors are not safe for arbitrary `k/w`.
+The implementation target is a semantics-preserving blockwise projection
+with preallocated final outputs and an explicit maximum block scratch
+reservation; a caller must be refused before projection if that reservation
+does not fit. Source-exclusion replay likewise needs a prospective charge for
+each eligible dot product and selection/sort step, not only for bytes in its
+manifest. These deterministic work counts are resource proxies, not promised
+wall-clock bounds.
 
 The planner-facing protocol has three logical records:
 
@@ -344,10 +385,14 @@ baseline only when the parent is quiescent, no child writer or hot SQLite
 rollback journal is active, and every copied file and parent directory is
 durable before root CAS. Both existing child constructors open SQLite in
 `rw` mode, so a read-only filesystem mount is not automatically compatible;
-do not hard-link mutable SQLite files. The bounded corpus opener is the first
-required prerequisite, but cumulative native metering across historical
-validation and shared-row reads is still missing. Do not let the root
-coordinator claim hard open limits until both paths enforce them. Full-copy
+do not hard-link mutable SQLite files. Bounded child paths now exist for both
+the corpus prefix (`open_snapshot_at`) and native state
+(`NativeWorkspace.attach_bounded`). Neither has regression evidence or a root
+`WorldOpenReceipt` composition yet, and the current native fixed-factor scratch
+allowance and generic replay-unit counter do not bound rectangular projection
+memory or its arithmetic work. The root coordinator must reserve a
+dimension-aware resource vector before materialization, open exact child pins
+under one receipt, and refuse the whole view when any child refuses. Full-copy
 time, bytes written, storage amplification and recovery cost are unknown.
 Immutable content-addressed payloads may later be shared only when writes
 cannot mutate them. Crash-point and competing-writer fault injection must
