@@ -140,3 +140,15 @@ verification before release. Validate bounded root fields and fixed digest
 lengths before resolving child payloads. Neither this preflight nor a digest
 match replaces full semantic replay. No shape-aware restore, root coordinator,
 or regression evidence is implemented by this design note.
+
+Source inspection narrows that gap: `open_snapshot_at` currently calls
+`_read_root` before its event and payload preflight. `_read_root` selects the
+`frame` and `stream` BLOBs and checks their lengths only after SQLite has
+materialized them. The current opener also has no expected selected-digest
+argument. A root-bound opener should first SQL-preflight `typeof` and `length`
+for the fixed 32-byte frame and 16-byte stream, read those bounded values, and
+compare the root pin's expected journal digest with the selected revision's
+digest metadata (or the empty-root digest at revision zero) before fetching
+payload BLOBs. On a match, replay and verify the full prefix chain and final
+digest again. These checks limit Python-side materialization; they do not by
+themselves cap SQLite page I/O.

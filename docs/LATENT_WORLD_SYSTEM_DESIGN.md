@@ -232,7 +232,13 @@ APIs. `JournaledCorpusWorkspace.__init__` eagerly reads and replays the full
 suffix before `snapshot_at` can enforce its historical limits. The new,
 not-yet-regression-tested `open_snapshot_at` path preflights event count and
 payload size before it materializes and replays only the requested prefix.
-The existing writer constructor remains unchanged. `NativeWorkspace.attach_bounded`
+That preflight is not yet complete: it calls `_read_root` first, which selects
+the `corpus_root` BLOBs before checking their fixed lengths, and the opener has
+no argument for the root manifest's expected selected journal digest. Require
+root-row type/length preflight and an expected-digest comparison against the
+selected revision metadata before fetching prefix payloads; still replay the
+entire chain and compare the final digest again. The existing writer
+constructor remains unchanged. `NativeWorkspace.attach_bounded`
 now offers the matching child-level refusal path: one budget follows publication
 manifests, flat or shared numeric rows, reader fingerprinting, and the history
 replays needed for operator and operand-observation validation. Its receipt
@@ -264,6 +270,7 @@ measures and enforces them. Do not merge unlike quantities into one score.
 
 | Category | Reserve before work | Report as |
 | --- | --- | --- |
+| Metadata | Root/child manifest bytes and bounded decoded-schema scratch | Bytes and fields parsed; reject oversized or malformed roots before opening children |
 | Source lineage | Epoch count, delta/checkpoint bytes, and replay records | Reserved and processed epochs/bytes; verified parent and head digests |
 | Corpus journal | Prefix event count and payload bytes, using SQL preflight before fetching BLOBs | Logical rows and payload bytes replayed; expected and verified journal digests |
 | Native store | File count/bytes, logical rows, shared references, and history records | Per-kind reads and processed rows; never infer SQLite page I/O from row counts |
@@ -280,13 +287,16 @@ change the verified artifact set, skip semantic validation, or raise a limit.
 
 Before materializing source deltas, journal payloads, or numeric rows, parse a
 size-bounded root manifest, validate field types and fixed digest lengths, and
-resolve the exact child pins. Check the root's expected source and journal
-digests before reading their payloads. For a corpus prefix, that digest check
-only rejects a mismatched pin: the opener must still replay and verify the
-complete parent chain and final digest before release. Reserve the aggregate
-resource vector before each costly read or allocation, then record both the
-reservation and actual bytes or rows processed. If any child refuses or any
-pin, digest, schema, or semantic check fails, return no `WorldView`.
+resolve the exact child pins. Bound decoded manifest scratch as well as file
+bytes. For the corpus root row, check `typeof` and `length` for `frame` and
+`stream` before selecting their BLOB values; the current format requires 32
+and 16 bytes respectively. Check the root's expected source and selected
+journal digests before reading their payloads. For a corpus prefix, that
+digest check only rejects a mismatched pin: the opener must still replay and
+verify the complete parent chain and final digest before release. Reserve the
+aggregate resource vector before each costly read or allocation, then record
+both the reservation and actual bytes or rows processed. If any child refuses
+or any pin, digest, schema, or semantic check fails, return no `WorldView`.
 
 Native restore scratch must be preflighted from validated row counts and the
 reader's actual dimensions and dtypes. Let `D` be retained continuations, `w`
