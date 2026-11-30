@@ -450,17 +450,24 @@ equal-content lineages. The chain must end at the declared source head. If the
 final root manifest commits to this receipt, do not put that final manifest's
 digest inside the receipt; the final manifest and `WorldOpenReceipt` bind the
 receipt to the complete child-publication set. Domain-separate the canonical
-receipt digest and never infer lineage from equal content hashes. Any
-process-local source-byte capability binds to this exact receipt digest; the
-receipt does not replace root publication or establish a trusted process
-boundary. The receipt and capability cover source lineage only: their
+receipt digest and never infer lineage from equal content hashes. Separate
+two process-local records. `VerifiedBytesCapability` proves that immutable
+bytes for one artifact ID/version and content digest passed a particular
+verifier, UTF-8 policy, and offset-index schema. Its key includes all of those
+identities, never the content digest alone. It retains the bytes but grants no
+read access. For every root open, verify that the source-lineage receipt names
+that exact artifact and issue a distinct `WorldMembership` scoped to the full
+`WorldPin` and `WorldOpenReceipt`; only that membership may expose bytes
+through `WorldView`. Reuse verified bytes across roots only when artifact
+identity, version, digest, and verification policy all match, and charge
+per-root lineage and membership work separately. The lineage receipt's
 checkpoint and suffix are source artifacts, not latent-model checkpoints or
 task-selected operations. The final manifest includes the lineage-receipt
-digest, and `WorldOpenReceipt` binds that receipt to the final `WorldPin` and
-complete child-publication set. A latent operation or apply receipt separately
-binds its action, operation version, task need, and witnesses to the full
-`WorldPin`; a source-byte capability grants no authority to select or apply
-that operation. See the [source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
+digest, and `WorldOpenReceipt` binds it to the final `WorldPin` and complete
+child-publication set. A latent operation or apply receipt separately binds
+its action, operation version, task need, and witnesses to the full
+`WorldPin`; neither source record grants operation authority. See the
+[source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
 
 The proposed publication sequence is:
 
