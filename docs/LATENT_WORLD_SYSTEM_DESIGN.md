@@ -261,29 +261,39 @@ history, while `JournaledCorpusWorkspace.publish` appends to a separate event
 log. A crash or stale root writer after either child commit could leave the
 children ahead of the visible world.
 
-Each committed root manifest should bind the exact source artifact and seal,
-corpus generation plus journal revision/digest, native generation plus
-`NativeWorkspacePin`, encoder/model and operator generations, dependency,
-coverage and uncertainty digests, and parent `WorldPin`. Generation IDs and
-artifact references must be immutable identities, not mutable directory heads
-or ambient paths. Store enough information to verify every child pin and
+Each committed root manifest should bind the source head seal and a recoverable
+immutable source lineage (or a verified materialized checkpoint plus its
+parent-linked suffix), corpus generation plus journal revision/digest, native
+generation plus `NativeWorkspacePin`, encoder/model and operator generations,
+dependency, coverage and uncertainty digests, and parent `WorldPin`.
+`write_source_delta` stores changes, not a full corpus snapshot, and
+`TaskWorld.from_source_epoch` needs the preceding task world to apply them. A
+root pin therefore cannot retain only the latest delta: `open(WorldPin)` must
+replay its exact source lineage or open an exactly pinned materialized
+checkpoint, and charge the replay/setup work. Store source epochs as immutable
+content-addressed objects referenced by the root; unchanged source bytes need
+not be recopied into every child generation. Generation IDs and artifact
+references must be immutable identities, not mutable directory heads or
+ambient paths. Store enough information to verify every child pin and
 manifest digest when opening history.
 
 The proposed publication sequence is:
 
 1. Read parent pin `P` and verify that every child artifact resolves to the
    exact generation and revision recorded by `P`.
-2. Create unique private copies of those child generations and a candidate
-   source artifact set. Perform source revision, corpus journal, latent
-   publication and maintenance writes only inside this candidate.
+2. Create unique private copies of those child generations. Write any new
+   source epoch as an immutable content-addressed object, then perform corpus
+   journal, latent publication and maintenance writes only inside the private
+   child candidate. The source object becomes part of a visible world only
+   when the root manifest references it.
 3. Validate the complete candidate and freeze its child generations. Keep each
    child's own compare-and-swap and append-only journal checks enabled.
 4. In one durable root-store transaction, insert the complete manifest `Q`
    and advance the root head only if it still equals `P`. This root CAS is the
    sole visibility point; child current heads never define a `WorldPin`.
-5. Open `WorldPin(Q)` by resolving its manifest, generation IDs, exact child
-   pins and digests. Historical opens follow the same path and never consult
-   a child's current head.
+5. Open `WorldPin(Q)` by resolving its manifest, source head and lineage,
+   generation IDs, exact child pins and digests. Historical opens follow the
+   same path and never consult a child's current head.
 
 Before step 4, a crash leaves `P` visible and the candidate is unreachable.
 Garbage collection may remove an unreachable generation only after checking
