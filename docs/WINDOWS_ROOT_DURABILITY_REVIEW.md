@@ -39,6 +39,50 @@ not show the interpreter selected by a future runner or service. Pin the
 actual coordinator binary, VFS, root pragmas, and child connection settings
 when those components exist.
 
+### Gate 2a runtime VFS identity requirement
+
+Pinning a Python executable, SQLite source ID, and compile options is useful
+provenance, but it does not identify the VFS attached to a particular live
+database handle. [`sqlite3_vfs_find(NULL)`](https://www.sqlite.org/c3ref/vfs_find.html)
+returns the process default, and registration can replace that default;
+[`sqlite3_open_v2(..., NULL)`](https://www.sqlite.org/c3ref/open.html) uses
+whatever default applies at open time. A separate probe DLL linked to another
+SQLite copy would identify that copy, not a Python connection hidden inside
+`_sqlite3.pyd`.
+
+Gate 2a should require the component that owns each protected SQLite handle to
+pin and hash the actual binary containing the SQLite build; record
+`sqlite3_libversion()`, `sqlite3_sourceid()`, and compile options; open with
+an explicit, allowlisted `zVfs` name; and reject URI filenames and `vfs=`
+overrides. On the opened `main` database, call `SQLITE_FCNTL_VFS_POINTER` and
+compare the returned live VFS object with the allowlisted object from the
+same SQLite instance. SQLite documents this opcode as core-handled, returning
+the top-level VFS pointer active for that file
+([file-control API](https://www.sqlite.org/c3ref/file_control.html),
+[VFS-pointer opcode](https://www.sqlite.org/c3ref/c_fcntl_begin_atomic_write.html)).
+Forbid VFS shims in the initial envelope, or also query
+`SQLITE_FCNTL_VFSNAME` and fail closed unless every layer is allowlisted. The
+VFS-name opcode reports all shim and base names, but SQLite says it is only a
+diagnostic and is not guaranteed to do anything; it cannot be the sole gate
+([VFS-name opcode](https://www.sqlite.org/c3ref/c_fcntl_begin_atomic_write.html)).
+The connection owner must keep the same pinned SQLite instance for opening
+and inspecting the handle. The initial envelope should register no custom
+VFSes or load extensions; if either is needed, its exact VFS stack must be
+allowlisted and inspected. Apply the check to every root or child database
+whose state can be named by a published `WorldPin`.
+
+The simplest auditable candidate is a native SQLite owner/binding that opens
+and retains the protected handles itself; the normal Python `sqlite3`
+connection does not expose the raw handle or VFS controls through its public
+API, and a sidecar probe cannot certify it. A rebuilt Python binding that
+exposes equivalent checks against its own handles could also satisfy this
+identity requirement. A version/source pin plus a claim that the default is
+unchanged is insufficient without a live-handle check. Conversely, a matching
+VFS pointer and build fingerprint establish identity only: they do not
+qualify VFS behavior, namespace durability, storage caches, or power-loss
+survival. Those still require the source audit and fault/crash qualification
+below. This is a proposed gate contract, not an implemented coordinator.
+
 ## Candidate protocol, conditional on qualified barriers
 
 1. Provision a dedicated volume with recorded actual NTFS and volume identity (not just drive-letter equality), Windows build, filesystem/driver/filter/storage-controller/firmware/cache policy, SQLite version/source ID/VFS/build flags and locking behavior. Reject UNC/network shares, cloud sync/virtual or removable storage, unsupported reparse/mount crossings, unknown cache behavior and unqualified environments. Same physical-volume policy for root and all artifacts in this first cut. Check paths/handles and ACLs; no mutable hard links, external writers or bypass readers. No auto-elevation. Prefer a broker restricted to the exact configured volume.

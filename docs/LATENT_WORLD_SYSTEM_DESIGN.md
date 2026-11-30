@@ -519,6 +519,18 @@ narrow privileged volume-flush broker; neither is implemented or qualified.
 If that envelope is unavailable, a single-transaction chunk store is an
 alternative to evaluate, not an assumed solution.
 
+Gate 2a must identify the VFS on each actual protected database handle. A
+version/source-ID probe alone is insufficient: the Python binding passes a
+null VFS name, which selects the process default, while registration can
+change that default. The coordinator should open through the pinned SQLite
+owner with an explicit allowlisted VFS and compare the live handle's
+`SQLITE_FCNTL_VFS_POINTER` with the expected object. A separate probe linked
+to another SQLite copy cannot certify the protected handle. If VFS shims are
+allowed, the owner must also capture and validate the full VFS stack, failing
+closed if the diagnostic is unavailable. This identity check still does not
+qualify durability; see the
+[runtime VFS contract](WINDOWS_ROOT_DURABILITY_REVIEW.md#gate-2a-runtime-vfs-identity-requirement).
+
 Use [Microsoft's FlushFileBuffers contract](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers),
 [MoveFileEx flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa),
 and [SQLite's synchronous matrix](https://www.sqlite.org/pragma.html#pragma_synchronous)
@@ -1029,6 +1041,15 @@ root manifest or pass this gate. The root `WorldOpenReceipt` composition and
 cross-child publication transaction remain unimplemented; see [section
 3.5](#35-one-shared-worldpin-and-worldview) and [the root publication
 protocol](#36-crash-consistent-root-publication-proposed-first-cut).
+
+For every SQLite root or child database named by the published pin, record
+the exact loaded SQLite build and the VFS stack captured from that live
+connection. The owner must choose an explicit allowlisted VFS and fail closed
+if runtime inspection differs; a sidecar probe or an unchanged-default
+assumption is not enough. Use the core-handled live `VFS_POINTER` check; if
+shims are admitted, require a successful full-stack diagnostic as well. The
+[Windows durability review](WINDOWS_ROOT_DURABILITY_REVIEW.md#gate-2a-runtime-vfs-identity-requirement)
+defines the candidate check and its limits.
 
 ### Gate 2b — Static world-operation integration preflight
 
