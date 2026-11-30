@@ -302,11 +302,16 @@ Native restore scratch must be preflighted from validated row counts and the
 reader's actual dimensions and dtypes. Let `D` be retained continuations, `w`
 the hidden width, and `k` the key width. The existing quantized projection
 uses `D × w × k` integer multiply-accumulate work and creates `D × k`
-temporaries. The fixed flat/shared factors are not safe for arbitrary `k/w`.
-The implementation target is a semantics-preserving blockwise projection
-with preallocated final outputs and an explicit maximum block scratch
-reservation; a caller must be refused before projection if that reservation
-does not fit. Source-exclusion replay likewise needs a prospective charge for
+temporaries. A projection-only block is insufficient: `_derived_rows` first
+builds whole-`D` address/value lists, `RetainedSelector.shard` materializes
+float64 matrices, `_quantize` creates wider intermediates, and `_frozen`
+copies the int8 retained rows into immutable byte-backed storage. The fixed
+flat/shared factors are not safe for arbitrary `k/w`. The implementation
+target must block the whole row-building path, preallocate the final retained
+key/value outputs, and reserve those outputs plus maximum per-block
+quantization, projection, cast, and freezing scratch. A caller must be refused
+before row materialization if that reservation does not fit. Source-exclusion
+replay likewise needs a prospective charge for
 each eligible dot product and selection/sort step, not only for bytes in its
 manifest. These deterministic work counts are resource proxies, not promised
 wall-clock bounds.

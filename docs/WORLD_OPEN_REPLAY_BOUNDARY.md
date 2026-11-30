@@ -127,8 +127,12 @@ or end-to-end resource bound. Preserve the audit's limits when citing it.
 
 Before a root opener claims a memory bound, preflight validated `S`, `D`, `w`,
 `k`, dtypes, and block size; reserve the scratch for a semantics-preserving
-blockwise projection with preallocated final output; and refuse before row
-materialization or projection when the cap is insufficient. Check output
+blockwise path from continuation rows through `RetainedSelector.shard`, not
+just the matrix multiply. The current path stages full `D × w` float64 address
+and value matrices, creates wider quantization intermediates, and copies the
+int8 keys/values into immutable buffers. Reserve retained outputs and the
+maximum block staging, quantization, projection, cast, and freeze scratch; and
+refuse before row materialization when the cap is insufficient. Check output
 parity on unequal-width flat and shared publications, including early refusal.
 The root budget must separately charge projection work `D*w*k` and source
 exclusion scoring, which can scale as `E*T*S*k`, plus bounded selection/sort
