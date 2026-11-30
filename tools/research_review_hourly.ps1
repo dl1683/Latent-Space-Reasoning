@@ -283,16 +283,17 @@ function Post-IssueComment {
 
 function Install-HourlySchedule {
     if (-not (Test-Path $statePath)) { $null = Initialize-MonitorState }
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -RunOnlyIfNetworkAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($existing) {
-        Write-Log "Task $taskName already exists; left unchanged."
+        Set-ScheduledTask -TaskName $taskName -Settings $settings | Out-Null
+        Write-Log "Updated hourly task $taskName settings."
         return
     }
     $powershellPath = Join-Path $PSHOME 'powershell.exe'
     $action = New-ScheduledTaskAction -Execute $powershellPath -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`"" -WorkingDirectory $repoRoot
     # No repetition duration means the hourly trigger has no scheduled expiry.
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1)
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RunOnlyIfNetworkAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Checks the Latent-Space-Reasoning research-review branch and issue #6 hourly; uses Codex only when new GitHub activity appears.' | Out-Null
     Write-Log "Installed hourly task $taskName."
