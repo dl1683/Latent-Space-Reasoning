@@ -1121,6 +1121,15 @@ source-bag-only, exact occurrence-indexed, and learned versioned-binding
 systems under matched source rights; charge exact archive/index recovery and
 all learned binding, invalidation, and repair work.
 
+The [RFC 5545 EID 4271 recurrence case](RFC_ERRATA_REPAIR_DEVELOPMENT.md) is a
+promising public development candidate: the local recurrence occurrence stays
+identifiable while its membership and mapping to an instant depend on a
+corrected interpretation. The original text is contradictory, so its old-pin
+finding must remain conflicted or unknown; it is not a clean binary old/new
+label. Use it to exercise the representation and repair path, and promote it
+to a held case only after an independent adjudicator freezes the consequence
+and the full RFC family is kept within one split.
+
 ### Representation hypothesis
 
 Treat a hypothesis field as a pinned collection of source-versioned factors

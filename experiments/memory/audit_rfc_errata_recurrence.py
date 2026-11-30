@@ -47,9 +47,17 @@ def main():
     print(__version__)
     for k, v in sorted(counts.items()):
         print(k, v)
+    if __version__ == "2.9.0.post0":
+        dateutil_gap_expected = False
+    elif __version__ in {"3.0.0", "4.0.0"}:
+        dateutil_gap_expected = True
+    else:
+        raise RuntimeError(
+            "Unreviewed python-dateutil version; add a pinned gap-time expectation"
+        )
     expected = {
         ("zoneinfo", "gap", True): 20,
-        ("dateutil", "gap", False): 20,
+        ("dateutil", "gap", dateutil_gap_expected): 20,
         ("zoneinfo", "ordinary", True): 40,
         ("dateutil", "ordinary", True): 40,
         ("until", "floating", True): 20,

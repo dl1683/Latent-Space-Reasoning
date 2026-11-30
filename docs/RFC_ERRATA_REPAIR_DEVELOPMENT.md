@@ -26,6 +26,22 @@ A second [RFC 3339 erratum 4110](https://www.rfc-editor.org/errata/eid4110) expl
 
 Local Python 3.13.5, python-dateutil 2.9.0.post0, installed system time-zone data; no network or model. See [reproducer](../experiments/memory/audit_rfc_errata_recurrence.py). It tests author-derived *development* probes, not independent held questions. The published corrections and the installed library were independently authored; the finite test design and expected results were authored here. No claim of broad implementation conformance.
 
+**Versioned reproduction follow-up, 30 November 2026:** a pinned CPython
+3.13.14 environment with python-dateutil 2.9.0.post0 and tzdata 2026.6
+reproduces the result below: `zoneinfo` maps all 20 gap occurrences with the
+pre-transition offset, while dateutil 2.9.0.post0 maps all 20 with the
+post-transition offset. Separate environments with python-dateutil 3.0.0 and
+4.0.0 map all 20 dateutil gap occurrences to the same instants as `zoneinfo`;
+running the old strict expectation failed on both newer versions until the
+reproducer was made version-aware. The dateutil 3.0.0
+[changelog](https://dateutil.readthedocs.io/en/latest/changelog.html#version-3-0-0)
+records a `tz.tzfile` rewrite that changed gap offsets to follow PEP 495
+(`fold=0` uses the pre-transition offset). Thus the implementation divergence
+is specific to the tested 2.9.0 behavior and is absent in the tested 3.0.0 and
+4.0.0 releases. The pinned discrepancy remains a valid historical
+software-version observation, not independent normative evidence or a general
+conformance result.
+
 For 4414, check daily recurrences beginning January 1 at 09:00, with an inclusive January 3 termination, across 2007–2026. All 20 floating and all 20 UTC schedules produce the three expected occurrences. Both directions of mismatched aware/naive termination are rejected, 40/40. The original paragraph contains conflicting clauses, so do not label the entire old rule as a single determinate function. These are probes of the corrected clause and negative controls.
 
 For 4271, check three daily occurrences starting the day before each March New York DST transition for 2007–2026, at 01:30, 02:30, and 03:30. Confirm the before/after offsets and existence of wall times; compare the middle recurrence's UTC instant to the explicit section 3.3.5 interpretation. Both adapters use the same dateutil recurrence algorithm, but different tzinfo implementations (not two independent full calendar engines).
