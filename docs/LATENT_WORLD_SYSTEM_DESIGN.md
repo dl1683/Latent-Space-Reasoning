@@ -1154,7 +1154,7 @@ reasons to silently widen its evidence label.
 
 #### Current code seam and smallest development proof
 
-At research-review HEAD 57419e21, the registered task wire still exposes only
+The code audit at `57419e21` found that the registered task wire exposes only
 search and read. `compact_task_planner_wire_v2` rejects recurrent/probe actions;
 `NativeOperatorInventoryModel` derives an address and applies the matching
 operator inside `_InventorySelector._read`, so the planner cannot select an
@@ -1182,22 +1182,34 @@ Reject the route if handle choice requires exposing internal coordinates, if
 operation witnesses cannot become exact verified reads, or if removal and
 restoration fail to change the predicted result.
 
-#### Mission-bearing follow-through
+#### Adversarial extension to the registered mission gates
 
-Passing that route check is only an interface prerequisite. The next research
-experiment must feed source revisions into one persistent versioned world,
-run maintenance before the late task is disclosed, and test a held-out
-composition whose useful weak bridge or conflict was not named by the task.
-The world must retain a witness and uncertainty/coverage state, expose the
-late consequence through the planner, then withdraw or revise it when a
-necessary source is removed or corrected while preserving unaffected history.
-At a fixed source pin, remove only the newly maintained operator and verify
-that the late result changes; restore it and verify recovery. Compare against
-the strongest incremental relational and text controls with identical inputs,
-revision history, and opportunities to cache/factor. Charge construction,
-maintenance, rejected work, update, query, verification, and fallback costs
-separately. This is the first mission-bearing test of a maintained latent
-world; passing the two-operation route alone is not.
+Passing this route check is interface feasibility only. Gate 3 below must
+first qualify the actual model-facing planner on its registered task matrix;
+this one-task fixture cannot replace that calibration. Keep any latent-world
+claim on Gate 4's held revision-to-task comparison, with its registered stream
+count, endpoints, and controls. A development result alone does not pass the
+held gate.
+
+The most important wrapper attack is a twin-world crossover: preserve task
+wording and structural template, independently randomize source IDs, and vary
+the source-derived operation mapping so the correct operation and outcome
+flip between twins. Maintenance may inspect the source evidence, but it must
+not receive gold mappings, task-family labels, or operation identities; the
+late task remains hidden until publication. This catches lookup by familiar
+IDs or task family and tests whether the system follows evidence when its
+mapping changes. The existing Gate 3 fixed-operation arm should use a
+predeclared rule inventory with the same task-time planner, evidence, caching,
+and cost rights, isolating query-blind discovery from task parsing over a
+supplied rule bank.
+
+Treat the twin-world crossover as a proposed robustness extension, not a
+silent change to the registered held panel. If accepted, freeze its sampling,
+randomization, controls, and scoring in a preregistered addendum before any
+held outcomes are accessed. Otherwise run it only on a separate development
+set and leave the registered Gate 4 protocol unchanged. Gate 3/4 controls,
+same-pin removal/restoration, revision withdrawal, history checks, and
+full-lifecycle accounting remain binding either way.
 
 After Gate 2a, run the cheapest deterministic preflight through the actual
 registered planner schema and tokenizer, opening one root-pinned `WorldView`.
