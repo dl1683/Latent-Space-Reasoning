@@ -1217,7 +1217,9 @@ randomization, controls, and scoring in a preregistered addendum before any
 held outcomes are accessed. Otherwise run it only on a separate development
 set and leave the registered Gate 4 protocol unchanged. Gate 3/4 controls,
 same-pin removal/restoration, revision withdrawal, history checks, and
-full-lifecycle accounting remain binding either way.
+full-lifecycle accounting remain binding either way. Count each twin pair as
+one paired robustness case within its world stream, never as additional
+independent Gate 4 samples or an expanded denominator.
 
 After Gate 2a, run the cheapest deterministic preflight through the actual
 registered planner schema and tokenizer, opening one root-pinned `WorldView`.
