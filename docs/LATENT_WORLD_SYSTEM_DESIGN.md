@@ -471,6 +471,36 @@ The proposed publication sequence is:
    generation IDs, exact child pins and digests. Historical opens follow the
    same path through the coordinator and never consult a child's current head.
 
+Gate 2a must qualify the actual SQLite owner, not a sidecar probe. Before
+untrusted work, capture the expected built-in VFS object from the same pinned
+SQLite instance that opens the protected handles. The initial owner must not
+register or unregister VFSes, load extensions, or expose arbitrary FFI/plugin
+execution. Validate a service-generated absolute local path and volume before
+open, reject URI filenames even if URI processing is disabled, open with the
+explicit allowlisted VFS, and compare the live handle's `VFS_POINTER`
+immediately after open. Initially prohibit `ATTACH`, raw SQL, and caller-
+selected PRAGMAs/file controls; verify actual read-only, journal, synchronous,
+locking, and mmap settings on every protected handle, plus actual file/volume
+identity. Pointer equality identifies the top-level VFS only; it does not
+establish file identity, configuration, or durability.
+
+For strong same-machine client isolation, the coordinator must run under a
+distinct trusted service identity; protect ownership and ACLs for its stores,
+parent directories, binaries, and configuration; and open stores as the
+service, with no client-held file handles. Authenticate the expected service
+over local IPC. Named-pipe client rights must be explicitly limited to data
+read/write and the client must authenticate the server; generic write can
+grant pipe-instance creation, and a first-instance check alone does not
+authenticate the server. If the distinct trusted identity is unavailable,
+refuse the strong-isolation profile.
+
+Admission starts closed on every coordinator restart. Before accepting any
+IPC, retry, historical read, successor, or GC request, exclusively recover
+the root, verify required manifests and historical closure within limits, and
+establish a fresh qualified barrier for recovered state. Prior process
+readiness or a cached reply is not reusable. Recovery or barrier failure keeps
+the service closed.
+
 Before step 4, a crash leaves `P` visible and the candidate is unreachable.
 Garbage collection may remove an unreachable generation only after checking
 both committed manifests and active candidate transactions. If a request's
@@ -1050,6 +1080,14 @@ assumption is not enough. Use the core-handled live `VFS_POINTER` check; if
 shims are admitted, require a successful full-stack diagnostic as well. The
 [Windows durability review](WINDOWS_ROOT_DURABILITY_REVIEW.md#gate-2a-runtime-vfs-identity-requirement)
 defines the candidate check and its limits.
+
+Gate 2a must also exercise the owner, service, and restart boundaries in
+section 3.6 with public data: URI/VFS override and `ATTACH` attempts, actual
+per-handle settings and file identity, unauthorized direct store access,
+wrong or over-privileged IPC endpoints, and a restart after root `COMMIT` but
+before the barrier. Admission must remain closed until fresh recovery and a
+new barrier succeed. Portable SQLite API probes are diagnostic only; they do
+not qualify this Windows boundary or physical crash durability.
 
 ### Gate 2b — Static world-operation integration preflight
 
