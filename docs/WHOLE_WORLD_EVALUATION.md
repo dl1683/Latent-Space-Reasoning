@@ -386,6 +386,24 @@ the text or iterative-RAG control demonstrates correct direct-support
 competence before the latent maintenance contrast can answer the intended
 question.
 
+For the prospective small screen, specify a separately reported
+metadata/history-preserving leakage control. Randomize source, entity, pin,
+and operation IDs and candidate order once, then use the same pseudonyms and
+order in both normal and placebo arms. Preserve source counts, schemas,
+revision timing, provenance and receipt topology, and byte/token budgets. In
+the placebo arm, replace outcome-bearing entity, relation, and value content
+with run-specific random labels, then independently randomize the task-to-label
+mapping. Keep that mapping only in evaluator-held material; the planner and
+maintenance worker must not receive it. A task whose decisive mapping is
+absent from the published world must be reported as unknown, not closed from
+file names, IDs, ordering, or history. Any closure is a false-closure failure;
+a match to the hidden mapping is direct evidence of leakage or a shortcut.
+Audit the exact model-visible bytes, mounts, and caches. This leakage check
+complements the [same-world task-blind acquisition contrast](GATE3_TASK_CONTRAST_REDTEAM.md#one-decisive-negative-control),
+which tests task-conditioned acquisition rather than contamination. Neither
+control changes the registered gate or substitutes for a competent reader, an
+independent custodian, or held evaluation.
+
 A six-task-pin U/N/E reader diagnostic subsequently returned no complete,
 correct, source-grounded answer in 18 sessions. The 0.6B reader repeatedly
 found an explicit package-to-schedule edge in eight of nine route sessions,
