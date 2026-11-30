@@ -1,0 +1,350 @@
+{
+  "cptError": 0.0000010000000000287557,
+  "panels": [
+    {
+      "name": "StrokeVolume",
+      "target": "BP",
+      "C": [
+        "PCWP",
+        "History"
+      ],
+      "factorCells": 12,
+      "cavityCells": 216,
+      "contexts": 6,
+      "peak": 144,
+      "cavityVsCrossOrder": 5.551115123125783e-17,
+      "minContextMass": 0.011341649999999998,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 0.05633237564189661,
+          "minContextTV": 0.008343740885297775,
+          "maxContextTV": 0.07020318176019577,
+          "contexts": 6,
+          "contextTVGe05": 3
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 0.1646513899218338,
+          "minContextTV": 0.07329480672809974,
+          "maxContextTV": 0.3443998430733023,
+          "contexts": 6,
+          "contextTVGe05": 6
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 0.2816618782094832,
+          "minContextTV": 0.04171870442648912,
+          "maxContextTV": 0.3510159088009792,
+          "contexts": 6,
+          "contextTVGe05": 5
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.28166187820948324,
+      "restoreSupportOnlyMinTV": 0.041718704426489096,
+      "restoreSupportOnlyMaxTV": 0.3510159088009792,
+      "restoreSupportOnlyGe05": 5
+    },
+    {
+      "name": "VentLung",
+      "target": "ExpCO2",
+      "C": [
+        "SaO2",
+        "Press"
+      ],
+      "factorCells": 96,
+      "cavityCells": 4608,
+      "contexts": 12,
+      "peak": 432,
+      "cavityVsCrossOrder": 1.1102230246251565e-16,
+      "minContextMass": 0.001527911032637993,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 0.16971252267417603,
+          "minContextTV": 0.007954319308058963,
+          "maxContextTV": 0.543138513339048,
+          "contexts": 12,
+          "contextTVGe05": 7
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 0.65648490866021,
+          "minContextTV": 0.06539555559820816,
+          "maxContextTV": 0.861401443458467,
+          "contexts": 12,
+          "contextTVGe05": 12
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 0.84856261337088,
+          "minContextTV": 0.036494545360154416,
+          "maxContextTV": 0.9595231426414428,
+          "contexts": 12,
+          "contextTVGe05": 11
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.84856261337088,
+      "restoreSupportOnlyMinTV": 0.03649454536015431,
+      "restoreSupportOnlyMaxTV": 0.9595231426414427,
+      "restoreSupportOnlyGe05": 11
+    },
+    {
+      "name": "Catechol",
+      "target": "HRBP",
+      "C": [
+        "BP",
+        "History"
+      ],
+      "factorCells": 108,
+      "cavityCells": 1944,
+      "contexts": 6,
+      "peak": 324,
+      "cavityVsCrossOrder": 2.7755575615628914e-17,
+      "minContextMass": 0.006033628390660201,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 0.09852488008968197,
+          "minContextTV": 0.06010251426470615,
+          "maxContextTV": 0.12318655264337203,
+          "contexts": 6,
+          "contextTVGe05": 6
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 0.15220880089681926,
+          "minContextTV": 0.011517125758950489,
+          "maxContextTV": 0.3987206940736197,
+          "contexts": 6,
+          "contextTVGe05": 2
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 0.4926244004484097,
+          "minContextTV": 0.25196868436223485,
+          "maxContextTV": 0.6090009929642761,
+          "contexts": 6,
+          "contextTVGe05": 6
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.4926244004484097,
+      "restoreSupportOnlyMinTV": 0.2523687466033042,
+      "restoreSupportOnlyMaxTV": 0.6087420921834603,
+      "restoreSupportOnlyGe05": 6
+    },
+    {
+      "name": "Intubation",
+      "target": "BP",
+      "C": [
+        "Press",
+        "HRBP"
+      ],
+      "factorCells": 3,
+      "cavityCells": 108,
+      "contexts": 12,
+      "peak": 972,
+      "cavityVsCrossOrder": 1.1102230246251565e-16,
+      "minContextMass": 0.0017563456974486232,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 0.0021768206003710266,
+          "minContextTV": 0.000166293108971996,
+          "maxContextTV": 0.004793978014872691,
+          "contexts": 12,
+          "contextTVGe05": 0
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 0.1232817839547945,
+          "minContextTV": 0.01036813706084258,
+          "maxContextTV": 0.1500268543468081,
+          "contexts": 12,
+          "contextTVGe05": 4
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 0.010884103001855105,
+          "minContextTV": 0.0007821754071295484,
+          "maxContextTV": 0.026988957694556823,
+          "contexts": 12,
+          "contextTVGe05": 0
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.01088410300185505,
+      "restoreSupportOnlyMinTV": 0.0007821754071295761,
+      "restoreSupportOnlyMaxTV": 0.026988957694556795,
+      "restoreSupportOnlyGe05": 0
+    },
+    {
+      "name": "LVFailure",
+      "target": "CO",
+      "C": [
+        "PCWP",
+        "History"
+      ],
+      "factorCells": 2,
+      "cavityCells": 36,
+      "contexts": 6,
+      "peak": 144,
+      "cavityVsCrossOrder": 5.551115123125783e-17,
+      "minContextMass": 0.011279999999999997,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 0.05620434841205321,
+          "minContextTV": 0.0017352576123351865,
+          "maxContextTV": 0.1572447536150014,
+          "contexts": 6,
+          "contextTVGe05": 2
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 0.26623112405709437,
+          "minContextTV": 0.00460381202867205,
+          "maxContextTV": 0.2765584071180678,
+          "contexts": 6,
+          "contextTVGe05": 4
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 0.2810217420602663,
+          "minContextTV": 0.004616794367128224,
+          "maxContextTV": 0.4054665147813771,
+          "contexts": 6,
+          "contextTVGe05": 4
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.28102174206026626,
+      "restoreSupportOnlyMinTV": 0.004616794367128224,
+      "restoreSupportOnlyMaxTV": 0.4054665147813772,
+      "restoreSupportOnlyGe05": 4
+    },
+    {
+      "name": "Shunt",
+      "target": "ArtCO2",
+      "C": [
+        "Press",
+        "HRSat"
+      ],
+      "factorCells": 12,
+      "cavityCells": 432,
+      "contexts": 12,
+      "peak": 864,
+      "cavityVsCrossOrder": 2.220446049250313e-16,
+      "minContextMass": 0.0029716913853061293,
+      "edits": [
+        {
+          "label": "20pct_toward_state0",
+          "globalTV": 1.1796119636642288e-16,
+          "minContextTV": 0.00016149720712732574,
+          "maxContextTV": 0.003454691565899115,
+          "contexts": 12,
+          "contextTVGe05": 0
+        },
+        {
+          "label": "cyclic_child_states",
+          "globalTV": 6.938893903907228e-17,
+          "minContextTV": 0.026690902625917626,
+          "maxContextTV": 0.18847118775957583,
+          "contexts": 12,
+          "contextTVGe05": 9
+        },
+        {
+          "label": "hard_state0",
+          "globalTV": 6.938893903907228e-17,
+          "minContextTV": 0.0007820141942212408,
+          "maxContextTV": 0.017615378683118466,
+          "contexts": 12,
+          "contextTVGe05": 0
+        }
+      ],
+      "restoreSupportOnlyGlobalTV": 0.03409589434609987,
+      "restoreSupportOnlyMinTV": 0.0014555331681365084,
+      "restoreSupportOnlyMaxTV": 0.13109058237913296,
+      "restoreSupportOnlyGe05": 3
+    }
+  ],
+  "maxDirectAbsError": 3.3306690738754696e-16,
+  "contextEditPairs": 162,
+  "globalFalseNeg": 9,
+  "globalFalsePos": 30,
+  "restoreConditional": 54,
+  "restoreWrong": 29,
+  "maxRestoreTV": 0.9595231426414427,
+  "globalBad": [
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      4,
+      6.938893903907228e-17,
+      0.18847118775957583
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      10,
+      6.938893903907228e-17,
+      0.17145759908426078
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      1,
+      6.938893903907228e-17,
+      0.16401724289201097
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      11,
+      6.938893903907228e-17,
+      0.12667839513052817
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      9,
+      6.938893903907228e-17,
+      0.0985984000932805
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      3,
+      6.938893903907228e-17,
+      0.0749621290905079
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      5,
+      6.938893903907228e-17,
+      0.062393423627179326
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      8,
+      6.938893903907228e-17,
+      0.062005960432532474
+    ],
+    [
+      "Shunt",
+      "ArtCO2",
+      "cyclic_child_states",
+      0,
+      6.938893903907228e-17,
+      0.06158839563572446
+    ]
+  ]
+}
