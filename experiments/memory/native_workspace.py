@@ -15,6 +15,9 @@ from experiments.memory.native_publication import (
     write_native_publication,
 )
 from experiments.memory.native_workspace_rows import SharedNativeRows
+from experiments.memory.native_workspace_open import (
+    NativeWorkspaceOpen, NativeWorkspaceOpenBudget, NativeWorkspaceOpenBudgetExceeded,
+)
 from experiments.memory.source_revision_feed import _encode
 from experiments.memory.verified_source_tool import SourceSpan, require_digest, sha256
 
@@ -208,16 +211,43 @@ class NativeWorkspace:
                 raise ValueError("native workspace pin is not committed in this history")
         return self._read(self._objects / pin.publication_seal, reader, pin)
 
-    def _read(self, directory, reader, pin, *, shared=None, check_history=True):
+    def attach_bounded(self, reader, *, pin=None, max_files, max_read_bytes, max_numeric_bytes,
+                       max_row_references, max_history_rows, max_replay_units):
+        """Open one pin under cumulative read and replay limits, returning a refusal receipt on exhaustion."""
+        budget = NativeWorkspaceOpenBudget(
+            max_file_bytes=self._max_bytes, max_files=max_files, max_read_bytes=max_read_bytes,
+            max_numeric_bytes=max_numeric_bytes, max_row_references=max_row_references,
+            max_history_rows=max_history_rows, max_replay_units=max_replay_units,
+        )
+        try:
+            with closing(self._connect()) as db:
+                if pin is None:
+                    budget.reserve_history_rows(1)
+                    pin = self._head(db)
+                else:
+                    if type(pin) is not NativeWorkspacePin:
+                        raise ValueError("native workspace pin is not committed in this history")
+                    budget.reserve_history_rows(1)
+                    if pin != self._at(db, pin.revision):
+                        raise ValueError("native workspace pin is not committed in this history")
+            if pin is None:
+                raise ValueError("native workspace has no committed publication")
+            memory = self._read(self._objects / pin.publication_seal, reader, pin, budget=budget)
+        except NativeWorkspaceOpenBudgetExceeded as error:
+            return NativeWorkspaceOpen(None, budget.receipt(pin, status=f"refused_{error.budget_kind}"))
+        return NativeWorkspaceOpen(memory, budget.receipt(pin, status="opened"))
+
+    def _read(self, directory, reader, pin, *, shared=None, check_history=True, budget=None):
         options = dict(seal=pin.publication_seal, source_seal=pin.source_seal,
                        runtime_sha256=self._runtime, max_bytes=self._max_bytes)
         if self._share_rows:
             if not self._blocks.is_dir():
                 raise ValueError("native shared numeric store is missing")
             shared = shared if shared is not None else SharedNativeRows(self._blocks, self._max_bytes)
-            memory = _read_native_publication(directory, reader, **options, read_rows=shared.read_rows)
+            memory = _read_native_publication(directory, reader, **options, read_rows=shared.read_rows,
+                                              budget=budget, numeric_copies=2)
         else:
-            memory = read_native_publication(directory, reader, **options)
+            memory = read_native_publication(directory, reader, **options, budget=budget)
         gate = getattr(memory._selective, "operand_admission", None)
         operators = getattr(memory._selective, "operator_inventory", ())
         observations = getattr(memory._selective, "operand_observations", ())
@@ -226,18 +256,20 @@ class NativeWorkspace:
             with closing(self._connect()) as db:
                 for admission in admissions:
                     opening = admission.draft.pin
+                    if budget is not None:
+                        budget.reserve_history_rows(1)
                     if (opening.workspace_id != pin.workspace_id or opening.revision >= pin.revision
                             or self._at(db, opening.revision) != opening):
                         raise ValueError("operand admission opening is not in this workspace history")
                 if operators:
-                    self._check_operator_releases(db, reader, pin, memory._scope, operators)
+                    self._check_operator_releases(db, reader, pin, memory._scope, operators, budget=budget)
                 if observations:
                     from experiments.memory.native_operand_probe import check_operand_observation_history
 
-                    check_operand_observation_history(self, db, reader, pin, memory, observations)
+                    check_operand_observation_history(self, db, reader, pin, memory, observations, budget=budget)
         return memory
 
-    def _check_operator_releases(self, db, reader, pin, scope, operators):
+    def _check_operator_releases(self, db, reader, pin, scope, operators, *, budget=None):
         from experiments.memory.native_operator_inventory import NativeOperatorProposal, _check_proposal
 
         openings = {}
@@ -248,7 +280,11 @@ class NativeWorkspace:
             if opening not in openings:
                 path = self._objects / opening.publication_seal
                 # Replay the proposal at this opening without recursing into its own history.
-                openings[opening] = self._read(path, reader, opening, check_history=False)
+                openings[opening] = self._read(path, reader, opening, check_history=False, budget=budget)
+            if budget is not None:
+                state = openings[opening]._selective
+                budget.reserve_replay("operator_proposal_replay",
+                                      4096 + len(state.acquired) + len(draft.events))
             proposal = NativeOperatorProposal(draft, entry.address, entry.rivals_sha256)
             _check_proposal(reader, openings[opening], proposal)
             release_revision = opening.revision + 1
@@ -258,9 +294,13 @@ class NativeWorkspace:
                     raise ValueError("operator witness was not released at its admitted epoch")
                 continue
             if release_revision not in releases:
+                if budget is not None:
+                    budget.reserve_history_rows(1)
                 release = self._at(db, release_revision)
                 manifest = _read_bounded(self._objects / release.publication_seal / "manifest.json",
-                                         self._max_bytes)
+                                         self._max_bytes, budget=budget, kind="operator_release_manifest")
+                if budget is not None:
+                    budget.reserve_replay("operator_release_manifest_decode", len(manifest))
                 if sha256(manifest) != release.publication_seal:
                     raise ValueError("operator release publication seal differs")
                 releases[release_revision] = tuple(map(_encode, json.loads(manifest).get("operator_inventory", ())))

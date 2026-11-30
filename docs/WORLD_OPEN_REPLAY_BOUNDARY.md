@@ -97,3 +97,19 @@ Priority among alternatives: bounded opens first (necessary correctness and cost
 ## Feedback and unresolved questions
 
 Six upstream commits since 02e5a91: metadata leak control, randomized placebo clarification, action-mask audit, crash-consistent root protocol, source lineage and open accounting. I agree with source content addressing and complete private generation locality; disagree only with the implication that current child APIs suffice for hard bounded open without change. No changes to frozen ordinary reader/planner or private inputs. Four historical PR conversation/review timelines and threads checked; no open PR, recent ten commit metadata comment counts zero and last two comment lists empty. New issue comments reviewed, count 203 before contribution. The prior reader authorization/host/adjudication blockers are unchanged. No actual coordinator, fork, crash-injection, real journal replay, or learned model run in this contribution. The concrete next implementation seam is the bounded read-only journal opener, followed by native shared open budget. Do not use this diagnostic as latent intelligence evidence.
+
+## Implementation follow-up
+
+The bounded corpus prefix opener is now in `corpus_binding_journal.py` and is
+documented in the system design. This follow-up adds `NativeWorkspace.attach_bounded`
+and carries one child-open budget through flat/shared row loading, publication
+restoration, reader fingerprinting, and the operator and operand-observation
+history checks. It preserves the existing per-record validation and returns no
+memory on budget exhaustion. The budget reports reserved file, numeric, history,
+reference, and replay work. This is a source-level implementation milestone,
+not verified behavior: it has not been regression-tested or connected to a root
+`WorldOpenReceipt`. It does not claim total RAM or SQLite page-I/O limits. The
+append-only first-seen source-ID index remains a possible later optimization;
+the current observation novelty check is still a bounded, potentially costly
+history scan. The synthetic scaling tables above remain diagnostics, not
+production measurements or evidence of latent reasoning ability.

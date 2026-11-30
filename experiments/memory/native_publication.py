@@ -22,6 +22,7 @@ from experiments.memory.native_latent_recurrence import (
     NativeSourceMemory, _Continuation, _EncodedSpan, _ForecastCheck, _SelectiveWorld,
     _require_cpu_eval,
 )
+from experiments.memory.native_workspace_open import NativeWorkspaceOpenBudgetExceeded
 from experiments.memory.selective_continuations import (
     RowShard, SelectedSpan, SelectionReceipt, SelectionStep, competing_values,
 )
@@ -51,7 +52,7 @@ def _record(*parts):
     return _encode(parts)
 
 
-def _reader_digest(reader):
+def _reader_digest(reader, *, budget=None):
     """Bind the numeric reader policy and live CPU tensor bytes."""
     import torch
 
@@ -65,24 +66,38 @@ def _reader_digest(reader):
     config = dict(model.config.to_dict() if hasattr(model.config, "to_dict") else vars(model.config))
     for key in ("_name_or_path", "transformers_version"):
         config.pop(key, None)
-    h = hashing(_record(_SCHEMA, np.__version__, str(torch.__version__), machine(), torch.get_num_threads(),
-                        type(model).__module__, type(model).__qualname__,
-                        getattr(model.config, "_attn_implementation", None),
-                        type(kernel).__module__, type(kernel).__qualname__,
-                        type(reader._tokenizer).__module__, type(reader._tokenizer).__qualname__, config,
-                        reader._source_chars, reader._context_tokens, reader._steps, reader._output_tokens,
-                        reader._scale, reader._memory_gain, reader._null_weight, reader._relay_gain,
-                        reader._derived_gain, sorted(reader._eos),
-                        *selection))
+    initial = _record(_SCHEMA, np.__version__, str(torch.__version__), machine(), torch.get_num_threads(),
+                      type(model).__module__, type(model).__qualname__,
+                      getattr(model.config, "_attn_implementation", None),
+                      type(kernel).__module__, type(kernel).__qualname__,
+                      type(reader._tokenizer).__module__, type(reader._tokenizer).__qualname__, config,
+                      reader._source_chars, reader._context_tokens, reader._steps, reader._output_tokens,
+                      reader._scale, reader._memory_gain, reader._null_weight, reader._relay_gain,
+                      reader._derived_gain, sorted(reader._eos), *selection)
+    if budget is not None:
+        budget.reserve_replay("reader_fingerprint_bytes", len(initial))
+    h = hashing(initial)
+
+    def implementation_bytes(name):
+        path = Path(__file__).with_name(name)
+        if budget is None:
+            return path.read_bytes()
+        raw = _read_bounded(path, budget.max_read_bytes, budget=budget,
+                            kind="reader_implementation", enforce_file_cap=False)
+        budget.reserve_replay("reader_implementation_hash", len(raw))
+        return raw
 
     def add(name, dtype, shape, raw):
-        h.update(_record(name, dtype, shape, len(raw)))
+        metadata = _record(name, dtype, shape, len(raw))
+        if budget is not None:
+            budget.reserve_replay("reader_fingerprint_bytes", len(metadata) + len(raw))
+        h.update(metadata)
         h.update(raw)
 
     transport = selector is not None and selector._transport_l1 is not None
     if transport:
         implementations = {
-            name: sha256(Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n"))
+            name: sha256(implementation_bytes(name).replace(b"\r\n", b"\n"))
             for name in ("selective_continuations.py", "native_transport_model.py", "native_latent_recurrence.py")
         }
         add("derived-transport", "json", None, _record(
@@ -90,18 +105,18 @@ def _reader_digest(reader):
         ))
     address_axes = getattr(selector, "_operand_address_axes", None)
     if address_axes is not None:
-        implementation = Path(__file__).with_name("native_operand_model.py").read_bytes()
+        implementation = implementation_bytes("native_operand_model.py")
         add("operand-operation", "json", None, _record(
             "q8-address-operand-v1", address_axes, sha256(implementation.replace(b"\r\n", b"\n")),
         ))
     if getattr(reader, "_operand_admission_required", False):
-        implementation = Path(__file__).with_name("native_operand_admission.py").read_bytes()
+        implementation = implementation_bytes("native_operand_admission.py")
         add("operand-admission", "json", None, _record(
             "lsr-operand-admission-v1", sha256(implementation.replace(b"\r\n", b"\n")),
         ))
     if getattr(reader, "_operator_inventory_enabled", False):
         implementations = {
-            name: sha256(Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n"))
+            name: sha256(implementation_bytes(name).replace(b"\r\n", b"\n"))
             for name in ("native_operand_admission.py", "native_operand_discovery.py", "native_operator_inventory.py",
                          "native_operand_probe.py")
         }
@@ -133,7 +148,7 @@ def _reader_digest(reader):
         add("source-chunking", "utf8", None, b"content-v1")
     if reader._residual_layer is not None:
         layer = reader._model.base_model.layers[reader._residual_layer]
-        implementation = Path(__file__).with_name("native_latent_recurrence.py").read_bytes()
+        implementation = implementation_bytes("native_latent_recurrence.py")
         implementation = sha256(implementation.replace(b"\r\n", b"\n") if transport else implementation)
         add("residual-recurrence", "json", None, _record(
             "layer-in-out-zero-carrier-v1", reader._residual_layer,
@@ -148,14 +163,34 @@ def _reader_digest(reader):
         arrays.append(("value", value))
     for name, array in arrays:
         dtype = "<f8" if array.dtype.kind == "f" else "<i8"
-        add(name, dtype, array.shape, memoryview(np.ascontiguousarray(array, dtype=dtype)).cast("B"))
+        if budget is None:
+            add(name, dtype, array.shape, memoryview(np.ascontiguousarray(array, dtype=dtype)).cast("B"))
+        else:
+            array_bytes = array.size * np.dtype(dtype).itemsize
+            metadata = _record(name, dtype, array.shape, array_bytes)
+            budget.reserve_replay("reader_fingerprint_bytes", len(metadata) + array_bytes)
+            if not array.flags.c_contiguous or array.dtype != np.dtype(dtype):
+                budget.reserve_numeric_bytes(array_bytes)
+            h.update(metadata)
+            h.update(memoryview(np.ascontiguousarray(array, dtype=dtype)).cast("B"))
 
     for family, entries in (("parameter", model.named_parameters()), ("buffer", model.named_buffers())):
         for name, tensor in sorted(entries):
             if tensor.layout != torch.strided or tensor.is_quantized:
                 raise ValueError("native publication requires dense unquantized backbone tensors")
-            raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
-            add(family + ":" + name, str(tensor.dtype), tuple(tensor.shape), memoryview(raw))
+            tensor_name = family + ":" + name
+            if budget is None:
+                raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
+                add(tensor_name, str(tensor.dtype), tuple(tensor.shape), memoryview(raw))
+            else:
+                tensor_bytes = tensor.numel() * tensor.element_size()
+                metadata = _record(tensor_name, str(tensor.dtype), tuple(tensor.shape), tensor_bytes)
+                budget.reserve_replay("reader_fingerprint_bytes", len(metadata) + tensor_bytes)
+                if not tensor.is_contiguous():
+                    budget.reserve_numeric_bytes(tensor_bytes)
+                h.update(metadata)
+                raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
+                h.update(memoryview(raw))
     return h.hexdigest()
 
 
@@ -339,12 +374,31 @@ def _write_native_publication(directory, reader, memory, *, runtime_sha256, max_
     return sha256(manifest)
 
 
-def _read_bounded(path, limit):
+def _read_bounded(path, limit, *, budget=None, kind="publication_file", enforce_file_cap=True):
+    path = Path(path)
+    if budget is None:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("native publication exceeds its byte allowance")
+        return data
+
     with path.open("rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("native publication exceeds its byte allowance")
-    return data
+        handle.seek(0, 2)
+        size = handle.tell()
+        if size > limit:
+            if size > budget.max_read_bytes:
+                raise NativeWorkspaceOpenBudgetExceeded("file_bytes")
+            if enforce_file_cap and size > budget.max_file_bytes:
+                raise NativeWorkspaceOpenBudgetExceeded("per_file_bytes")
+            raise ValueError("native publication exceeds its byte allowance")
+        budget.reserve_file(size, kind=kind, enforce_file_cap=enforce_file_cap)
+        handle.seek(0)
+        data = handle.read(size)
+        handle.seek(0, 2)
+        if len(data) != size or handle.tell() != size:
+            raise ValueError("native publication changed during bounded open")
+        return data
 
 
 def _between(value, lo, hi):
@@ -842,25 +896,32 @@ def _restore(header, reader, raw, seal, scope):
     return memory
 
 
-def read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes):
+def read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, budget=None,
+                           numeric_copies=1):
     """Attach a trusted publication to a matching live reader without backbone work."""
     return _read_native_publication(directory, reader, seal=seal, source_seal=source_seal,
                                     runtime_sha256=runtime_sha256, max_bytes=max_bytes,
-                                    read_rows=_read_flat_rows)
+                                    read_rows=_read_flat_rows, budget=budget,
+                                    numeric_copies=numeric_copies)
 
 
-def _read_flat_rows(root, size):
-    return _read_bounded(root / "rows.bin", size)
+def _read_flat_rows(root, size, *, budget=None):
+    return _read_bounded(root / "rows.bin", size, budget=budget, kind="numeric_rows")
 
 
-def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, read_rows):
+def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, read_rows,
+                             budget=None, numeric_copies=1):
     for digest in (seal, source_seal, runtime_sha256):
         require_digest(digest)
     _enforce_limit(max_bytes)
+    if type(numeric_copies) is not int or numeric_copies < 1:
+        raise ValueError("native publication numeric copy allowance is malformed")
     root = Path(directory)
-    manifest = _read_bounded(root / "manifest.json", max_bytes)
+    manifest = _read_bounded(root / "manifest.json", max_bytes, budget=budget, kind="publication_manifest")
     if sha256(manifest) != seal:
         raise ValueError("native publication seal differs")
+    if budget is not None:
+        budget.reserve_replay("manifest_decode", len(manifest))
     header = json.loads(manifest)
     schemas = {_SCHEMA: _FIELDS, _COMPOSED_SCHEMA: _FIELDS | {"parents"},
                _FORECAST_SCHEMA: _FIELDS | {"parents", "forecasts"},
@@ -891,12 +952,21 @@ def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sh
         rows_bytes = header["rows_bytes"]
         if not _between(rows_bytes, 0, max_bytes - len(manifest)):
             raise ValueError("native publication exceeds its byte allowance")
-        raw = read_rows(root, rows_bytes)
+        if budget is not None:
+            budget.reserve_numeric_bytes(rows_bytes, copies=numeric_copies)
+            raw = read_rows(root, rows_bytes, budget=budget)
+        else:
+            raw = read_rows(root, rows_bytes)
         if len(raw) != rows_bytes or sha256(raw) != header["rows_sha256"]:
             raise ValueError("native publication numeric bytes differ")
-        if header["reader"] != _reader_digest(reader):
+        reader_digest = (_reader_digest(reader) if budget is None else
+                         budget.reader_fingerprint(reader, lambda current: _reader_digest(current, budget=budget),
+                                                   work_units=1))
+        if header["reader"] != reader_digest:
             raise ValueError("native publication reader differs")
         restored_header = {**header, "schema": base_schema} if scoped else header
+        if budget is not None:
+            budget.reserve_replay("publication_restore", len(manifest) + rows_bytes)
         return _restore(restored_header, reader, raw, seal, scope)
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError("native publication metadata has an invalid shape") from error

@@ -182,10 +182,15 @@ def draft_native_operand_probe(workspace, reader, pin, *, address, reference_sou
     return draft
 
 
-def _check_unseen_outcomes(workspace, draft):
+def _check_unseen_outcomes(workspace, draft, *, budget=None):
     outcomes = {operand_outcome_id(item.card) for item in draft.candidates}
     seen = {draft.opening.source_seal}
     with closing(workspace._connect()) as db:
+        if budget is not None:
+            db.execute("BEGIN")
+            # Integer primary-key revisions are unique and nonnegative, so R
+            # is a safe row-count upper bound for every prefix before revision R.
+            budget.reserve_history_rows(draft.opening.revision)
         pins = db.execute("SELECT source_seal, publication_seal FROM native_publications WHERE revision < ?",
                           (draft.opening.revision,))
         for source_seal, publication_seal in pins:
@@ -193,9 +198,12 @@ def _check_unseen_outcomes(workspace, draft):
                 continue
             seen.add(source_seal)
             path = workspace._objects / publication_seal / "manifest.json"
-            manifest = _read_bounded(path, workspace._max_bytes)
+            manifest = _read_bounded(path, workspace._max_bytes, budget=budget,
+                                     kind="operand_outcome_history_manifest")
             if sha256(manifest) != publication_seal:
                 raise ValueError("operand probe history publication seal differs")
+            if budget is not None:
+                budget.reserve_replay("operand_outcome_history_decode", len(manifest))
             scope = _source_scope(loads(manifest))
             if scope.seal != source_seal:
                 raise ValueError("operand probe history source seal differs")
@@ -203,7 +211,7 @@ def _check_unseen_outcomes(workspace, draft):
                 raise ValueError("operand probe candidate outcome was already released in this history")
 
 
-def _check_draft(workspace, reader, opening, draft, commitment):
+def _check_draft(workspace, reader, opening, draft, commitment, *, budget=None):
     if type(draft) is not NativeOperandProbeDraft or draft.commitment != commitment or draft.source is None:
         raise ValueError("operand probe requires an informative committed draft")
     sources = tuple(item.card.source_id for item in draft.candidates)
@@ -211,7 +219,7 @@ def _check_draft(workspace, reader, opening, draft, commitment):
             or _draft_probe(reader, opening, draft.opening, draft.address, draft.reference_source, sources,
                             draft.coordinate, draft.threshold, draft.gain_squared, draft.install) != draft):
         raise ValueError("operand probe draft differs from its opening inputs")
-    _check_unseen_outcomes(workspace, draft)
+    _check_unseen_outcomes(workspace, draft, budget=budget)
 
 
 def resolve_native_operand_probe(workspace, reader, draft, directory, source_seal, *, commitment, max_source_bytes):
@@ -346,19 +354,27 @@ def restore_operand_observations(reader, memory, records):
     return replace(memory, _selective=_with_inventory(memory._selective, _entries(memory._selective), observations))
 
 
-def check_operand_observation_history(workspace, db, reader, pin, memory, observations):
+def check_operand_observation_history(workspace, db, reader, pin, memory, observations, *, budget=None):
     """Replay selection and verify each direct release and its surviving source versions."""
     for record in observations:
+        if budget is not None:
+            budget.reserve_replay("operand_observation_history")
         opening_pin = record.opening
+        if budget is not None:
+            budget.reserve_history_rows(1)
         if (opening_pin.workspace_id != pin.workspace_id or opening_pin.revision >= pin.revision
                 or workspace._at(db, opening_pin.revision) != opening_pin):
             raise ValueError("operand observation opening is not in this workspace history")
         opening = workspace._read(workspace._objects / opening_pin.publication_seal, reader, opening_pin,
-                                  check_history=False)
+                                  check_history=False, budget=budget)
+        if budget is not None:
+            state = opening._selective
+            budget.reserve_replay("operand_draft_replays",
+                                  2 * (len(state.acquired) + len(record.candidate_sources)))
         draft = _draft_probe(reader, opening, opening_pin, record.address, record.reference_source,
                              record.candidate_sources, record.coordinate, Fraction(record.threshold),
                              Fraction(record.gain_squared), install=True)
-        _check_draft(workspace, reader, opening, draft, record.commitment)
+        _check_draft(workspace, reader, opening, draft, record.commitment, budget=budget)
         entry = _operator(opening, record.address)
         if (draft.selected.card != record.card or entry is None
                 or _operator_digest(entry) != record.operator_sha256):
@@ -367,15 +383,20 @@ def check_operand_observation_history(workspace, db, reader, pin, memory, observ
         release_revision = opening_pin.revision + 1
         release = memory._scope
         if release_revision != pin.revision:
+            if budget is not None:
+                budget.reserve_history_rows(1)
             release_pin = workspace._at(db, release_revision)
-            header = _observation_manifest(workspace, release_pin, record)
+            header = _observation_manifest(workspace, release_pin, record, budget=budget)
             if _encode(asdict(entry)) not in tuple(map(_encode, header.get("operator_inventory", ()))):
                 raise ValueError("operand observation release has a different operator")
             release = _source_scope(header)
             if release.seal != release_pin.source_seal:
                 raise ValueError("operand observation release source seal differs")
             if pin.revision > release_revision + 1:
-                _observation_manifest(workspace, workspace._at(db, pin.revision - 1), record)
+                if budget is not None:
+                    budget.reserve_history_rows(1)
+                _observation_manifest(workspace, workspace._at(db, pin.revision - 1), record,
+                                      budget=budget)
         _check_release_scope(release, opening._scope, source)
         if (memory._scope.manifest.get(source) != release.manifest[source]
                 or (source in memory._scope.binary_sources) != (source in release.binary_sources)
@@ -385,11 +406,13 @@ def check_operand_observation_history(workspace, db, reader, pin, memory, observ
             raise ValueError("operand observation dependency version changed")
 
 
-def _observation_manifest(workspace, pin, record):
+def _observation_manifest(workspace, pin, record, *, budget=None):
     path = workspace._objects / pin.publication_seal / "manifest.json"
-    raw = _read_bounded(path, workspace._max_bytes)
+    raw = _read_bounded(path, workspace._max_bytes, budget=budget, kind="operand_observation_history_manifest")
     if sha256(raw) != pin.publication_seal:
         raise ValueError("operand observation history publication seal differs")
+    if budget is not None:
+        budget.reserve_replay("operand_observation_history_decode", len(raw))
     header = loads(raw)
     if _encode(asdict(record)) not in tuple(map(_encode, header.get("operand_observations", ()))):
         raise ValueError("operand observation is absent from its committed history")

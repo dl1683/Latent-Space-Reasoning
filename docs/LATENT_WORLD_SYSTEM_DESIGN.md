@@ -230,10 +230,18 @@ APIs. `JournaledCorpusWorkspace.__init__` eagerly reads and replays the full
 suffix before `snapshot_at` can enforce its historical limits. The new,
 not-yet-regression-tested `open_snapshot_at` path preflights event count and
 payload size before it materializes and replays only the requested prefix.
-The existing writer constructor remains unchanged. Native publication limits
-are per artifact, while history validation can reopen multiple publications,
-manifests, and shared numeric blocks. A cumulative native open budget is still required
-before a root open can claim to enforce the `WorldOpenReceipt` limits. See the
+The existing writer constructor remains unchanged. `NativeWorkspace.attach_bounded`
+now offers the matching child-level refusal path: one budget follows publication
+manifests, flat or shared numeric rows, reader fingerprinting, and the history
+replays needed for operator and operand-observation validation. Its receipt
+reports cumulative file count and bytes, reserved numeric bytes, shared-row
+reference entries and history rows, and replay units. Budget exhaustion returns
+no memory object. Those counters bound the declared child-open work; they are
+not a total process RAM or SQLite page-I/O measurement, nor do replay units
+measure wall-clock latency across hardware. The new path has not yet been
+regression-tested. A root opener still has to compose the source-lineage and
+corpus-journal budgets with this child receipt before it can claim to enforce
+the complete `WorldOpenReceipt` limits. See the
 [bounded child-open analysis](WORLD_OPEN_REPLAY_BOUNDARY.md).
 
 The planner-facing protocol has three logical records:

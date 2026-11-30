@@ -25,8 +25,8 @@ class SharedNativeRows:
         fsync(handle.fileno())
 
     @staticmethod
-    def _verified_block(path, digest, size):
-        raw = _read_bounded(path, size)
+    def _verified_block(path, digest, size, *, budget=None):
+        raw = _read_bounded(path, size, budget=budget, kind="numeric_block")
         if len(raw) != size or sha256(raw).hexdigest() != digest:
             raise ValueError("native shared numeric block differs")
         return raw
@@ -57,10 +57,13 @@ class SharedNativeRows:
             fsync(index.fileno())
         return payload.hexdigest()
 
-    def read_rows(self, directory, size):
-        raw = _read_bounded(directory / REFERENCES, self._max_bytes)
+    def read_rows(self, directory, size, *, budget=None):
+        raw = _read_bounded(directory / REFERENCES, self._max_bytes, budget=budget, kind="row_references")
         if not raw.startswith(_HEADER) or (len(raw) - len(_HEADER)) % _REFERENCE.size:
             raise ValueError("native shared numeric references are malformed")
+        reference_count = (len(raw) - len(_HEADER)) // _REFERENCE.size
+        if budget is not None:
+            budget.reserve_row_references(reference_count)
         references = tuple(_REFERENCE.iter_unpack(memoryview(raw)[len(_HEADER):]))
         if any(length == 0 for _, length in references) or sum(length for _, length in references) != size:
             raise ValueError("native shared numeric reference sizes differ")
@@ -70,7 +73,7 @@ class SharedNativeRows:
             path = self._blocks / name
             if self._draft is not None and (self._draft / name).exists():
                 path = self._draft / name
-            blocks.append(self._verified_block(path, name, length))
+            blocks.append(self._verified_block(path, name, length, budget=budget))
         return b"".join(blocks)
 
     def install(self):
