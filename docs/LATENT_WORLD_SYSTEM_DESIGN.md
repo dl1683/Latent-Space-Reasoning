@@ -829,9 +829,12 @@ interface earns no credit from nominal factor size alone.
 
 The [scope-discovery comparison contract](HYPOTHESIS_FIELD_SCOPE_DISCOVERY.md#review-follow-up-oracle-comparison-contract)
 is paired with the [revision-oracle audit and blinded adjudication proposal](REVISION_ORACLE_ADJUDICATION.md).
+Use the [paired-oracle robustness and crossed-replay design](PAIRED_ORACLE_ROBUSTNESS.md)
+to bound residual label ambiguity and separate acquisition from inference when
+both procedures can replay the same raw evidence bundles.
 The evaluation target is a documentary consequence at a pinned source world;
 the protocol preserves adjudicator disagreement and unknown coverage and keeps
-held labels out of query-blind maintenance. Both documents are design only;
+held labels out of query-blind maintenance. All three documents are design only;
 they create no held packet or execution authority.
 
 The revision audit is a formal-source diagnostic, not the held unstructured
