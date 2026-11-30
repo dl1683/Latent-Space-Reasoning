@@ -141,3 +141,13 @@ three of six panels had no coefficient savings and all overhead was excluded.
 This makes compactness worth testing on broader held scopes; it does not
 establish an operational win. The current protocol and frozen reader gate
 remain unchanged.
+
+The reviewer response on [issue #6](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7277547068)
+clarifies the first learned-interface contract. Use the full normalized-CPT
+span as a conservative exact coverage oracle for any replacement at a supplied
+factor scope and readout set. Define the first learned family from independently
+adjudicated source revisions, then hold out revision families and contexts,
+including zero-support and composed edits. Grade tasks where a revision changes
+a multi-step answer or plan. Compare against exact incremental factor/circuit
+inference under matched evidence access and full build, repair, and readout cost.
+Outside measured coverage, preserve alternatives or return unknown.
