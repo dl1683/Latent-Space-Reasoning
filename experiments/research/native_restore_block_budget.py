@@ -15,9 +15,12 @@ def old(a,v,m):
     return (np.sign(p)*np.minimum((np.abs(p)+L//2)//L,L)).astype(np.int8),np.rint(L*v).astype(np.int8)
 
 def convert(a,v,m,b,cap):
+    if a.ndim!=2 or v.shape!=a.shape or m.ndim!=2 or m.shape[0]!=a.shape[1] or m.shape[1]<1:
+        raise ValueError('shape/map')
     d,w=a.shape;k=m.shape[1]
+    if m.dtype!=np.int64 or not m.flags.c_contiguous:raise ValueError('shape/map')
+    if m.min() < -L or m.max() > L:raise ValueError('map range')
     if reservation(d,d,w,k,b,False)>cap:raise MemoryError('preflight')
-    if a.shape!=v.shape or m.shape!=(w,k) or m.dtype!=np.int64 or not m.flags.c_contiguous:raise ValueError('shape/map')
     f=np.empty((b,w),np.float64);q=np.empty((b,w),np.int64)
     p=np.empty((b,k),np.int64);t=np.empty((b,k),np.int64)
     mask=np.empty((b,max(w,k)),bool)
