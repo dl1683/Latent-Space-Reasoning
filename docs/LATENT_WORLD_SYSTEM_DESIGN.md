@@ -262,6 +262,22 @@ sort work. Keep physical SQLite page I/O, measured peak process memory, and
 elapsed CPU time labeled as observed or unavailable unless the opener actually
 measures and enforces them. Do not merge unlike quantities into one score.
 
+| Category | Reserve before work | Report as |
+| --- | --- | --- |
+| Source lineage | Epoch count, delta/checkpoint bytes, and replay records | Reserved and processed epochs/bytes; verified parent and head digests |
+| Corpus journal | Prefix event count and payload bytes, using SQL preflight before fetching BLOBs | Logical rows and payload bytes replayed; expected and verified journal digests |
+| Native store | File count/bytes, logical rows, shared references, and history records | Per-kind reads and processed rows; never infer SQLite page I/O from row counts |
+| Restore memory | Final output bytes plus maximum block scratch from validated `D`, `w`, `k`, dtype, and algorithm | Reserved peak for this algorithm; measured process peak only when available |
+| Deterministic work | Projection multiply-accumulates, source-exclusion dot products, and a named selection/sort bound | Reserved and executed work by operation; not elapsed CPU time |
+| Runtime telemetry | No deterministic cap by default; declare any OS-enforced deadline or resource ceiling separately | Cold/warm elapsed time, process memory, CPU time, and page I/O when measured |
+
+The proposed receipt shape is `requested_pin`, `status`, exact child pins and
+artifact digests, `limits`, `reserved`, `spent`, `observed`, cache state, and an
+optional refusal category. Keep all four resource maps separate. A refused
+open records the resources reserved or spent before refusal, but carries no
+view or usable child handle. Caches may lower observed I/O or time; they never
+change the verified artifact set, skip semantic validation, or raise a limit.
+
 Before materializing source deltas, journal payloads, or numeric rows, parse a
 size-bounded root manifest, validate field types and fixed digest lengths, and
 resolve the exact child pins. Check the root's expected source and journal
