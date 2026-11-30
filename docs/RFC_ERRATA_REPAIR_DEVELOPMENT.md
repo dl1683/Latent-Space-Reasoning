@@ -53,6 +53,37 @@ For 4271, check three daily occurrences starting the day before each March New Y
 
 Both produce a middle wall time of 02:30 and include it in the count. The zoneinfo-backed result maps it to 07:30 UTC using the old offset; the dateutil.tz-backed result maps to 06:30 UTC using the new offset. Thus the same recurrence algorithm and same wall-clock outputs can disagree on the actual event instant. The RFC's explicit local-time rule selects the former instant under the tested historical offset facts. A local old-clause-only interpretation that skips the nonexistent time would omit that middle wall-time instance instead; the *whole original RFC* contains a contradiction and has no unique old answer from this clause alone. The experiment does not establish what all calendar products actually do, what an installed engine did before verification, or a complete RFC conformance result.
 
+## Concrete occurrence-binding task sketch (development only)
+
+Use a small public-rule plus event instance:
+
+```text
+DTSTART;TZID=America/New_York:20070310T023000
+RRULE:FREQ=DAILY;COUNT=3
+```
+
+Ask whether the second occurrence conflicts with a separately supplied
+`[2007-03-11T07:00Z, 2007-03-11T08:00Z)` reservation, and request the UTC
+instant of the third occurrence. Under EID 4271, the nominal March 11 02:30
+local occurrence is interpreted by the pre-gap UTC-05:00 offset, yielding
+07:30Z (03:30 EDT) and therefore a conflict. It still counts, making the
+third occurrence March 12 02:30 EDT, or 06:30Z. If the old “ignore and do not
+count” sentence in §3.3.10 is followed, the second and third counted
+occurrences instead become March 12 and March 13. Because the old document
+also points to the §3.3.5 interpretation and repeats that behavior later, the
+old pin is conflicted, not a clean “no occurrence” label.
+
+This gives each recurrence candidate an explicit role: recurrence ordinal,
+nominal local time, TZID, interpretation version, and resolved UTC instant.
+The source-bag control retains only event/spec source IDs; the exact
+occurrence-indexed control keeps recoverable per-ordinal bindings; the learned
+variant must infer and version those bindings from the same source history.
+The exact recurrence compiler and time-zone data are the strong control and
+must receive the same rights. The reservation and task wording above are
+constructed fixtures around a real published rule correction. This is a
+development case for exercising the interface, not an independent held task;
+an external calendar expert must adjudicate and freeze any held version.
+
 ## Why this is a better development target
 
 A worker maintaining encoded calendar documents or a more general technical/legal corpus should be able to notice that a contradiction has downstream implications outside the paragraph. It should separate the recurring wall-time relation from the instant mapping, propagate the correction into event counts, ordering, conflict and duration reasoning, preserve the source and prior interpretations, and abstain if a time-zone rule or authoritative interpretation is absent. An answer that merely repeats the corrected text is not this capability.
