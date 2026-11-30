@@ -150,6 +150,21 @@ uncertainty or residual information needed to interpret it. Multiple source
 observations may share a latent neighborhood without sharing identity or
 origin. Exact source spans remain recoverable for citations and challenge.
 
+Provenance has three distinct levels: source-revision identity, occurrence
+identity (a particular span, node, or time interval within that revision), and
+the binding from a derived semantic role to one or more occurrences. Two
+occurrences can currently produce the same latent output without becoming the
+same occurrence. Every derived role must retain an occurrence locator, a
+recoverable source-linked residual, or an explicit unresolved state, together
+with the transform and applicability versions. A bag of source IDs does not
+preserve which occurrence filled which role when a later correction splits
+previously equivalent outputs. On correction, retain the old pinned binding,
+create a new version, and invalidate affected dependencies. If a role cannot
+be rebound from the allowed source archive, propagate `unknown` rather than
+reusing an old aggregate. An external locator or archive is a valid exact
+fallback, but its storage, reads, recovery, and repair work count against the
+same lifecycle budget.
+
 The world must not turn an unmeasured coordinate into a verified zero. If the
 retained observation underdetermines a downstream consequence, carry a sound
 interval or alternative set, request a discriminating observation, or abstain.
@@ -523,7 +538,10 @@ world through a common admission protocol:
    learned arm the important feature axes, destination, or answer label. If two
    cases that share a retained state diverge under a verified edit, preserve a
    distinguishing residual, revise the representation, or mark that result
-   unknown. Preserve incompatible hypotheses when evidence cannot choose one.
+   unknown. Check this at occurrence-to-role granularity: matching source IDs
+   or current aggregate statistics do not prove that a corrected occurrence
+   still fills the same computational role. Preserve incompatible hypotheses
+   when evidence cannot choose one.
 4. Challenge the proposal against contrary origins, similar decoys,
    same-origin duplicates, scope swaps, and protected historical/unrelated
    reads.
@@ -710,6 +728,10 @@ Report, at minimum:
 - conflict and unknown calibration, false-closure rate, and coverage gaps;
 - change under same-pin computation removal/restoration, source
   withdrawal/restoration, historical reads, and unrelated edits;
+- occurrence-to-role binding recovery, version-correct invalidation, and
+  unknown calibration when a binding is unavailable;
+- composition errors when individually tested source or rule edits are
+  combined, including dependencies whose current marginal response is zero;
 - complete lifecycle cost and task latency.
 
 Passage recall and vector similarity are diagnostics only.
@@ -1079,6 +1101,26 @@ and zero-mass unknown case. The [edit-complete note](EDIT_COMPLETE_LATENT_INTERF
 defines this rank test; it applies only to linear interfaces and supplied
 families, not to learned source-scope discovery.
 
+Revision closure is stronger than parity on the current readout. For a linear
+response `L_b x`, retaining only the response at a base context `b0` supports
+a later context `b1` only if every distinction erased by `L_b0` is also erased
+by `L_b1` (`ker L_b0` is contained in `ker L_b1`). For a declared family,
+measure the stacked response rank. Two simultaneous factor edits also create
+a mixed interaction term, so passing each edit separately does not establish
+compositional validity. The exact supplied-scope diagnostic in
+[REVISION_CLOSED_SEPARATOR_INTERFACES.md](REVISION_CLOSED_SEPARATOR_INTERFACES.md)
+is an adversarial oracle for this boundary, not evidence that a learned
+separator discovers its scope or wins on held revisions.
+
+Occurrence binding is also separate from source identity and latent
+equivalence. The supplied Unicode correction diagnostic in
+[REVISION_SAFE_ORIGIN_BINDING.md](REVISION_SAFE_ORIGIN_BINDING.md) shows why
+old normalized text plus a source-ID multiset may not recover the affected
+occurrences. It motivates an ablation, not a learned-model result. Evaluate
+source-bag-only, exact occurrence-indexed, and learned versioned-binding
+systems under matched source rights; charge exact archive/index recovery and
+all learned binding, invalidation, and repair work.
+
 ### Representation hypothesis
 
 Treat a hypothesis field as a pinned collection of source-versioned factors
@@ -1143,13 +1185,24 @@ labels uncovered rather than counting them as preserved behavior.
    incompatible outcome. Require a witness-bearing consequence or explicit
    uncertainty. Add source correction, withdrawal, restoration, and serialized
    restart at fixed world pins; test historical reads and unrelated predictions.
-3. **Matched comparison:** give the positive field, a flat learned-operator
+3. **Occurrence-binding and revision-closure ablation:** on independently
+   adjudicated, whole-semantic-family and source-lineage holdouts, compare an
+   origin-bag-only control, an exact occurrence-indexed baseline, and a learned
+   versioned binder. Hide family labels while preserving equal access to
+   naturally arriving source revisions. Include chronological maintenance,
+   correction, and a late multi-step answer/plan task. Report role-binding and
+   dependency-repair precision/recall, unknown behavior, and full storage,
+   binding, recovery, invalidation, and update cost. Keep new contexts, novel
+   compositions, and genuinely unseen families as separate strata. The
+   Unicode and supplied-scope ALARM diagnostics define stress cases only; they
+   do not substitute for the independent documentary family.
+4. **Matched comparison:** give the positive field, a flat learned-operator
    bank, an exact incremental relation/factor/circuit compiler, and a competent
    text/context system the same source bytes, labels/oracle rights, revision
    schedule, cache and factoring opportunities, model work, memory, and
    abstention rights. Keep the ordinary-reader qualification and held gate
    separate; this addendum does not authorize either.
-4. **Full accounting and stop rule:** report discovered-scope recall before
+5. **Full accounting and stop rule:** report discovered-scope recall before
    queries, late-consequence accuracy and selective coverage, invalid mass,
    low-probability failures, provenance, revision locality, regression rate,
    rollback/restart fidelity, and setup/acquisition/update/query/storage costs.
