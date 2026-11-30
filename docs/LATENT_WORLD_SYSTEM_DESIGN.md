@@ -213,6 +213,17 @@ bytes opened, and charged work. Operation IDs remain internal capabilities;
 the task planner chooses a meaning or relation from the task, not an opaque
 ID or coordinate from the caller.
 
+Opening the view also returns a `WorldOpenReceipt`, before any task action.
+It binds the requested `WorldPin` and records the source head, checkpoint and
+lineage replayed, source epochs and bytes verified, corpus journal revision
+and digest, journal events and payload bytes replayed, native publication and
+numeric-row bytes verified, cache state, and measured setup work. `open` takes
+separate hard limits for source replay and journal replay; reaching a limit
+returns an incomplete/refusal status without silently opening a partial or
+mixed world. Charge this setup cost to the task and report cold and amortized
+cost over later tasks. A warm cache may change the measured cost, but not the
+pin or receipt's verified artifact identities.
+
 The planner-facing protocol has three logical records:
 
 - `TaskNeed`: need ID; entity/event and relation sought; time/source scope;
