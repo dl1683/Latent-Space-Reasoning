@@ -454,6 +454,29 @@ remains invisible and must be recomputed from the winning pin rather than
 rebased by changing its parent pointer. File and directory durability must be
 established before the root CAS can reference candidate artifacts.
 
+The retry contract must survive a later successor, not only an immediate
+read-back. Give each publication request a durable unique ID bound to its exact
+parent pin and candidate-manifest digest, and record it in the same durable
+transaction as the root manifest and head CAS. On retry, resolve that ID before
+checking the current head: return the original committed pin even if a later
+publication has advanced the head, and reject reuse of the ID with a different
+parent or manifest. Retain the binding for the advertised retry horizon. Each
+private child copy also needs a manifest-bound physical generation ID distinct
+from copied child identities such as `workspace_id` or corpus stream ID; those
+logical identities and revision numbers can be shared by sibling copies.
+
+Candidate reservations, committed references, historical-reader leases when
+history retention is finite, and GC tombstones must share one durable registry.
+Retained manifests protect history when history is not collected. Reserve every
+generation before a builder can adopt it; the root CAS atomically converts
+those reservations into committed reachability. GC may durably tombstone a
+generation only when it has neither committed references nor active
+reservations or leases, and a tombstoned ID cannot be adopted or resurrected.
+Unlink only after the tombstone commits, with recovery completing pending
+unlinks. Until this registry exists, disable GC and charge retained storage.
+These are requirements inferred from protocol diagnostics, not implemented or
+crash-tested guarantees.
+
 This leaves the child-store invariants strict and moves the atomicity boundary
 to a new root manifest. Full child-generation copies are a correctness
 baseline only when the parent is quiescent, no child writer or hot SQLite
@@ -474,7 +497,9 @@ cannot mutate them. Crash-point and competing-writer fault injection must
 show that every open resolves wholly to `P` or `Q`, historical reads remain
 exact, and collection preserves every referenced artifact. This is a protocol
 proposal, not an implemented coordinator or evidence of latent-world reasoning
-competence.
+competence. Add lost-acknowledgement-after-successor, mismatched request-ID
+reuse, and GC racing generation reservation, root publication, crash recovery,
+and historical-reader lease cases to that fault matrix.
 
 ## 4. Runtime components
 
