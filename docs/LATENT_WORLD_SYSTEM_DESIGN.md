@@ -1217,17 +1217,26 @@ mapping in two intact, answerable worlds.
 Factor the task template, surface rendering, and mapping direction across
 independently authored source families so no one-to-one association predicts
 the answer. Randomize chronology, record order, metadata, candidate order, and
-per-episode handle aliases independently. Scope summaries must carry only
-mapping-invariant scope and coverage fields. Archive the exact model-visible
-inputs, including summaries, before unblinding. Freeze the generic operation
-set before assigning mappings and use the same planner, evidence/cache rights,
+per-episode handle aliases independently. Before task disclosure, classify
+every model-visible field as semantic evidence `E`, nuisance `N`, or host-only.
+A source-derived summary that conveys a relation or outcome belongs to `E`;
+preserve its provenance, charge its production, and give equivalent evidence
+to controls. Only declared mapping-invariant fields belong to `N`. Archive
+the exact model-visible inputs and action channels, including masks, counts,
+errors, truncations and retries, before unblinding. See the
+[information-flow audit](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md)
+for the paired counterfactual contract. Freeze the generic operation set
+before assigning mappings and use the same planner, evidence/cache rights,
 and budgets in the fixed-rule arm, with no gold mapping or answer-filtered
 candidates.
 
 Fit a preregistered nuisance-only predictor on development families using the
-task, scope summaries, metadata, and handles but no source-witness content;
-measure mapping prediction on independently held-out source families against
-the balanced chance baseline.
+task and only fields declared `N`; exclude all semantic evidence, including
+informative summaries and source-witness content. Measure mapping prediction
+on independently held-out source families against the balanced chance
+baseline. For stochastic nuisance channels, compare paired same-seed
+counterfactual transcripts and report distributional checks as specified in
+the audit.
 In the full-evidence arm, require the selected operation, supported finding,
 and exact citations to follow source-mapping flips while remaining invariant
 under nuisance swaps. A cue-only success or a failure to flip with verified
