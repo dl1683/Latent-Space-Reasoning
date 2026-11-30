@@ -1343,6 +1343,22 @@ nonlexical bridge, a scope/conflict case, and a missing-premise case, plus an
 unrelated side finding. Compare maintained, worker-off RAG, exact join,
 fixed-operation, and no-world arms.
 
+Exercise the two-layer source capability inside this late-task pilot, not only
+in the Gate 2a preflight. Replay at least one task across active,
+contribution-removed, and restored root pins that share the same immutable
+source artifact but differ in latent publication. Each open must verify its
+own source-lineage receipt and mint a fresh `WorldMembership` for that complete
+`WorldPin`/`WorldOpenReceipt`; it may reuse `VerifiedBytesCapability` only for
+the exact same artifact ID/version, digest, and verification policy. The byte
+capability alone must expose no bytes, citation, or operation. Include a
+corrected source artifact to ensure a stale byte capability is refused and
+reverification is charged. Report answer quality, citation support,
+uncertainty, and full lifecycle cost for every arm, separating one-time byte
+verification from per-root lineage/membership work and planner, maintenance,
+read, and finalization costs. Require the worker-off RAG and exact-join
+controls to receive matched source information and resource budgets. This
+public development result does not change Gate 4's protocol or denominator.
+
 Before interpreting a model miss, distinguish a short supported route known to
 the evaluator (a certificate) from whether any sound observation-contingent
 policy can discover the answer using the planner's legal observations and full
