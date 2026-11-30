@@ -4,9 +4,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
-from experiments.memory.native_publication import read_native_publication, write_native_publication
+from experiments.memory.native_publication import _Rows, read_native_publication, write_native_publication
 from experiments.memory.source_revision_feed import _encode, read_source_delta, write_source_delta
 from experiments.memory.test_native_latent_recurrence import _reader, _StandIn
 from experiments.memory.verified_source_tool import sha256
@@ -52,6 +53,23 @@ def _child(directory, seal, source, question_file):
     return [reader(question, memory=memory).json_record(),
             reader(question, memory=reader.without_derived(memory)).json_record(),
             reader(question).json_record()]
+
+
+def test_numeric_row_validation_handles_block_edges_without_whole_group_masks():
+    floats = np.zeros((257, 3), dtype="<f8")
+    floats[-1, 1] = -1.0
+    opened = _Rows(floats.tobytes())
+    np.testing.assert_array_equal(opened.take(len(floats), 3, "<f8"), floats)
+    assert opened.offset == floats.nbytes
+
+    floats[-1, 1] = np.inf
+    with pytest.raises(ValueError, match="bounded range"):
+        _Rows(floats.tobytes()).take(len(floats), 3, "<f8")
+
+    keys = np.zeros((257, 2), dtype="i1")
+    keys[-1, -1] = -128
+    with pytest.raises(ValueError, match="signed grid"):
+        _Rows(keys.tobytes()).take(len(keys), 2, "i1")
 
 
 def test_fresh_process_attaches_maintained_and_source_only_arms(tmp_path):

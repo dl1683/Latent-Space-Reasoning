@@ -1,6 +1,7 @@
 """Exact selection and revision checks for the retained native latent rows."""
 
 from dataclasses import dataclass
+from itertools import islice
 from math import isfinite
 
 import numpy as np
@@ -8,6 +9,9 @@ import numpy as np
 from experiments.memory.latent_feedback import _frozen
 from experiments.memory.linear_feedback import _LEVELS, _quantize
 from experiments.memory.verified_source_tool import SourceSpan
+
+
+_ROW_BLOCK_ROWS = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +84,120 @@ class RetainedSelector:
 
     def shard(self, spans, addresses, values):
         spans = tuple(spans)
-        addresses, values = map(self._kernel._bounded_rows, (addresses, values))
-        if addresses.shape != values.shape or len(spans) != len(values):
-            raise ValueError("span, address and value counts differ")
-        keys = self._kernel._project_quantized_keys(_quantize(addresses), self._kernel._integer_observation_key)
-        return RowShard(spans, _frozen(keys.astype(np.int8)), _frozen(_quantize(values).astype(np.int8)))
+        width = self._kernel._width
+        key_map = self._kernel._integer_observation_key
+        key_width = key_map.shape[1]
+        count = len(spans)
+        if (key_map.shape != (width, key_width) or key_map.dtype != np.int64 or not key_map.flags.c_contiguous
+                or not key_map.size or int(key_map.min()) < -_LEVELS or int(key_map.max()) > _LEVELS):
+            raise ValueError("observation key map is outside the signed grid")
+        if width * _LEVELS ** 2 + _LEVELS // 2 > np.iinfo(np.int64).max:
+            raise ValueError("observation key projection can overflow int64")
+        if count > (1 << 31) - 1:
+            raise ValueError("observation matrix has too many rows")
+
+        def row_source(rows):
+            if isinstance(rows, np.ndarray):
+                if rows.ndim != 2 or rows.shape != (count, width):
+                    raise ValueError("span, address and value counts differ")
+                return rows, None
+            if isinstance(rows, (list, tuple)):
+                if len(rows) != count:
+                    raise ValueError("span, address and value counts differ")
+                return rows, None
+            try:
+                return None, iter(rows)
+            except TypeError as error:
+                raise ValueError("span, address and value counts differ") from error
+
+        address_rows, value_rows = map(row_source, (addresses, values))
+        keys = np.empty((count, key_width), dtype=np.int8)
+        quantized_values = np.empty((count, width), dtype=np.int8)
+        block_rows = min(_ROW_BLOCK_ROWS, max(1, count))
+        floats = (np.empty((block_rows, width), dtype=np.float64)
+                  if isinstance(address_rows[0], np.ndarray) or isinstance(value_rows[0], np.ndarray) else None)
+        quantized = np.empty((block_rows, width), dtype=np.int64)
+        projected = np.empty((block_rows, key_width), dtype=np.int64)
+        magnitude = np.empty((block_rows, key_width), dtype=np.int64)
+        mask = np.empty((block_rows, max(width, key_width)), dtype=bool)
+
+        def take_block(source, start, count_):
+            rows, iterator = source
+            if iterator is None:
+                return rows[start:start + count_]
+            block = list(islice(iterator, count_))
+            if len(block) != count_:
+                raise ValueError("span, address and value counts differ")
+            return block
+
+        def fill_quantized(source, source_block, count_, destination):
+            rows = source[0]
+            if floats is None:
+                try:
+                    source_block = np.asarray(source_block)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ValueError("observation matrix has incorrect width") from error
+                if np.iscomplexobj(source_block):
+                    raise ValueError("expected real coordinates")
+                try:
+                    values_float = np.asarray(source_block, dtype=np.float64)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ValueError("observation matrix has incorrect width") from error
+                if values_float.shape != (count_, width):
+                    raise ValueError("observation matrix has incorrect width")
+            else:
+                values_float = floats[:count_]
+                if isinstance(rows, np.ndarray):
+                    np.copyto(values_float, source_block)
+                else:
+                    for offset, row in enumerate(source_block):
+                        if np.iscomplexobj(row):
+                            raise ValueError("expected real coordinates")
+                        try:
+                            row = np.asarray(row, dtype=np.float64)
+                        except (TypeError, ValueError, OverflowError) as error:
+                            raise ValueError("observation matrix has incorrect width") from error
+                        if row.shape != (width,):
+                            raise ValueError("observation matrix has incorrect width")
+                        np.copyto(values_float[offset], row)
+            values_mask = mask[:count_, :width]
+            np.isfinite(values_float, out=values_mask)
+            if not values_mask.all():
+                raise ValueError("coordinates and weights must be finite")
+            np.greater(values_float, 1, out=values_mask)
+            if values_mask.any():
+                raise ValueError("observations exceed the row or [-1, 1] coordinate bound")
+            np.less(values_float, -1, out=values_mask)
+            if values_mask.any():
+                raise ValueError("observations exceed the row or [-1, 1] coordinate bound")
+            np.multiply(values_float, _LEVELS, out=values_float)
+            np.rint(values_float, out=values_float)
+            np.copyto(destination, values_float, casting="unsafe")
+
+        for start in range(0, count, _ROW_BLOCK_ROWS):
+            end = min(count, start + _ROW_BLOCK_ROWS)
+            size = end - start
+            q = quantized[:size]
+            p = projected[:size]
+            t = magnitude[:size]
+            fill_quantized(address_rows, take_block(address_rows, start, size), size, q)
+            np.matmul(q, key_map, out=p)
+            np.abs(p, out=t)
+            np.add(t, _LEVELS // 2, out=t)
+            np.floor_divide(t, _LEVELS, out=t)
+            np.minimum(t, _LEVELS, out=t)
+            np.sign(p, out=p)
+            np.multiply(p, t, out=p)
+            np.copyto(keys[start:end], p, casting="unsafe")
+            fill_quantized(value_rows, take_block(value_rows, start, size), size,
+                           quantized_values[start:end])
+
+        sentinel = object()
+        for _, iterator in (address_rows, value_rows):
+            if iterator is not None and next(iterator, sentinel) is not sentinel:
+                raise ValueError("span, address and value counts differ")
+
+        return RowShard(spans, _frozen(keys), _frozen(quantized_values))
 
     def _parent_scores(self, seed, frontiers, bank):
         if not bank.spans or any(step.receipt.status not in ("ready", "empty") for step in frontiers):

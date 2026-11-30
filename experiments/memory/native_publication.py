@@ -11,7 +11,7 @@ from types import MappingProxyType
 import numpy as np
 
 from experiments.memory.latent_feedback import FactoredValue, _frozen
-from experiments.memory.linear_feedback import _LEVELS, _quantize
+from experiments.memory.linear_feedback import _LEVELS
 from experiments.memory.native_forecast_set import (
     NativeForecastSet, NativeForecastWitness, NativeRevisionWitness, NativeWeightedRevisionWitness,
     _ForecastAlternative, _ForecastSetCheck, _MAX_ARMS, _MAX_WITNESSES, _RevisionWitnessOpening,
@@ -24,7 +24,7 @@ from experiments.memory.native_latent_recurrence import (
 )
 from experiments.memory.native_workspace_open import NativeWorkspaceOpenBudgetExceeded
 from experiments.memory.selective_continuations import (
-    RowShard, SelectedSpan, SelectionReceipt, SelectionStep, competing_values,
+    RowShard, SelectedSpan, SelectionReceipt, SelectionStep, _ROW_BLOCK_ROWS, competing_values,
 )
 from experiments.memory.source_revision_feed import (
     SourceDelta, SourceVersion, _BINARY_SCHEMA, _OPAQUE_ID, _SCHEMA as SOURCE_SCHEMA, _encode,
@@ -196,6 +196,18 @@ def _reader_digest(reader, *, budget=None):
 
 def _shape(reader):
     return reader._moments._query.shape
+
+
+def _validate_projection_grid(reader):
+    width, key_width = _shape(reader)
+    key_map = reader._moments._integer_observation_key
+    if (not isinstance(key_map, np.ndarray) or key_map.shape != (width, key_width)
+            or key_map.dtype != np.int64 or not key_map.flags.c_contiguous or not key_map.size
+            or int(key_map.min()) < -_LEVELS or int(key_map.max()) > _LEVELS):
+        raise ValueError("native publication observation key map is outside the signed grid")
+    if width * _LEVELS ** 2 + _LEVELS // 2 > np.iinfo(np.int64).max:
+        raise ValueError("native publication observation key projection can overflow int64")
+    return width, key_width
 
 
 def _enforce_limit(max_bytes):
@@ -417,6 +429,32 @@ def _logical_open_rows(header):
     return total
 
 
+def _restore_numeric_reservation(header, width, key_width, *, row_backing_copies):
+    documents, derived = header.get("documents"), header.get("derived")
+    if (type(documents) is not list or type(derived) is not list
+            or type(width) is not int or width < 1 or type(key_width) is not int or key_width < 1
+            or type(row_backing_copies) is not int or row_backing_copies not in (1, 2)):
+        raise ValueError("native publication restore geometry is malformed")
+    source_rows = largest_source = 0
+    for record in documents:
+        if type(record) is not list or len(record) != 2 or type(record[1]) is not list:
+            raise ValueError("native publication span inventory is invalid")
+        count = len(record[1])
+        source_rows += count
+        largest_source = max(largest_source, count)
+    derived_rows = len(derived)
+    rows_bytes = header.get("rows_bytes")
+    expected_bytes = source_rows * (8 * width + key_width) + derived_rows * 16 * width
+    if type(rows_bytes) is not int or rows_bytes != expected_bytes:
+        raise ValueError("native publication numeric row geometry differs")
+    output_bytes = source_rows * width + derived_rows * (width + key_width)
+    block_rows = min(_ROW_BLOCK_ROWS, max(1, largest_source, 2 * derived_rows))
+    # Includes float/int projection buffers, the validation mask, and the
+    # bounded row-reference list used while consuming an iterator block.
+    block_scratch = block_rows * (16 * (width + key_width) + max(width, key_width) + 8)
+    return row_backing_copies * rows_bytes + 2 * output_bytes + block_scratch
+
+
 class _Rows:
     def __init__(self, data):
         self.data = data
@@ -429,11 +467,27 @@ class _Rows:
             raise ValueError("native publication numeric block is truncated")
         values = np.frombuffer(self.data, dtype=dtype, count=count * width, offset=self.offset).reshape(count, width)
         self.offset = end
-        if dtype == "i1":
-            if np.any(values == -128):
-                raise ValueError("native publication key is outside the signed grid")
-        elif not np.isfinite(values).all() or np.any(np.abs(values) > 1.0):
-            raise ValueError("native publication row is outside its bounded range")
+        if count:
+            block_rows = min(_ROW_BLOCK_ROWS, count)
+            mask = np.empty((block_rows, width), dtype=bool)
+            for start in range(0, count, _ROW_BLOCK_ROWS):
+                stop = min(count, start + _ROW_BLOCK_ROWS)
+                block = values[start:stop]
+                block_mask = mask[:stop - start]
+                if dtype == "i1":
+                    np.equal(block, -128, out=block_mask)
+                    if block_mask.any():
+                        raise ValueError("native publication key is outside the signed grid")
+                else:
+                    np.isfinite(block, out=block_mask)
+                    if not block_mask.all():
+                        raise ValueError("native publication row is outside its bounded range")
+                    np.greater(block, 1.0, out=block_mask)
+                    if block_mask.any():
+                        raise ValueError("native publication row is outside its bounded range")
+                    np.less(block, -1.0, out=block_mask)
+                    if block_mask.any():
+                        raise ValueError("native publication row is outside its bounded range")
         return values
 
 
@@ -499,7 +553,17 @@ def _read_sources(documents, scope, rows, width, key_width, *, content_chunks):
             raise ValueError("native publication single span differs from its source")
         sources[source] = tuple(items)
         if doc_spans:
-            values = _frozen(_quantize(coordinates).astype(np.int8))
+            values = np.empty((len(coordinates), width), dtype=np.int8)
+            block_rows = min(_ROW_BLOCK_ROWS, len(coordinates))
+            scratch = np.empty((block_rows, width), dtype=np.float64)
+            for offset in range(0, len(coordinates), _ROW_BLOCK_ROWS):
+                stop = min(len(coordinates), offset + _ROW_BLOCK_ROWS)
+                block = scratch[:stop - offset]
+                np.copyto(block, coordinates[offset:stop])
+                np.multiply(block, _LEVELS, out=block)
+                np.rint(block, out=block)
+                np.copyto(values[offset:stop], block, casting="unsafe")
+            values = _frozen(values)
             shards[source] = RowShard(tuple(doc_spans), keys, values)
             value_rows.extend(values)
         spans.extend(doc_spans)
@@ -909,12 +973,12 @@ def _restore(header, reader, raw, seal, scope):
 
 
 def read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, budget=None,
-                           numeric_copies=2):
+                           row_backing_copies=1):
     """Attach a trusted publication to a matching live reader without backbone work."""
     return _read_native_publication(directory, reader, seal=seal, source_seal=source_seal,
                                     runtime_sha256=runtime_sha256, max_bytes=max_bytes,
                                     read_rows=_read_flat_rows, budget=budget,
-                                    numeric_copies=numeric_copies)
+                                    row_backing_copies=row_backing_copies)
 
 
 def _read_flat_rows(root, size, *, budget=None):
@@ -922,12 +986,12 @@ def _read_flat_rows(root, size, *, budget=None):
 
 
 def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, read_rows,
-                             budget=None, numeric_copies=2):
+                             budget=None, row_backing_copies=1):
     for digest in (seal, source_seal, runtime_sha256):
         require_digest(digest)
     _enforce_limit(max_bytes)
-    if type(numeric_copies) is not int or numeric_copies < 1:
-        raise ValueError("native publication numeric copy allowance is malformed")
+    if type(row_backing_copies) is not int or row_backing_copies not in (1, 2):
+        raise ValueError("native publication row backing allowance is malformed")
     root = Path(directory)
     manifest = _read_bounded(root / "manifest.json", max_bytes, budget=budget, kind="publication_manifest")
     if sha256(manifest) != seal:
@@ -966,20 +1030,20 @@ def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sh
             raise ValueError("native publication exceeds its byte allowance")
         if budget is not None:
             budget.reserve_logical_rows(_logical_open_rows(header))
-            budget.reserve_numeric_bytes(rows_bytes, copies=numeric_copies)
-            raw = read_rows(root, rows_bytes, budget=budget)
-        else:
-            raw = read_rows(root, rows_bytes)
-        if len(raw) != rows_bytes or sha256(raw) != header["rows_sha256"]:
-            raise ValueError("native publication numeric bytes differ")
+            width, key_width = _validate_projection_grid(reader)
+            budget.reserve_numeric_bytes(_restore_numeric_reservation(
+                header, width, key_width, row_backing_copies=row_backing_copies,
+            ))
+            budget.reserve_replay("publication_restore", len(manifest) + rows_bytes)
         reader_digest = (_reader_digest(reader) if budget is None else
                          budget.reader_fingerprint(reader, lambda current: _reader_digest(current, budget=budget),
                                                    work_units=1))
         if header["reader"] != reader_digest:
             raise ValueError("native publication reader differs")
+        raw = read_rows(root, rows_bytes, budget=budget) if budget is not None else read_rows(root, rows_bytes)
+        if len(raw) != rows_bytes or sha256(raw) != header["rows_sha256"]:
+            raise ValueError("native publication numeric bytes differ")
         restored_header = {**header, "schema": base_schema} if scoped else header
-        if budget is not None:
-            budget.reserve_replay("publication_restore", len(manifest) + rows_bytes)
         return _restore(restored_header, reader, raw, seal, scope)
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError("native publication metadata has an invalid shape") from error

@@ -667,8 +667,10 @@ class NativeLatentModel:
         if not acquired:
             return ()
         seeds = sorted(acquired, key=lambda span: (span.source_id, span.start_byte, span.end_byte))
-        return (self._selector.shard(seeds, [acquired[seed].address for seed in seeds],
-                                     [acquired[seed].value for seed in seeds]),)
+        return (self._selector.shard(
+            seeds,
+            (acquired[seed].address for seed in seeds),
+            (acquired[seed].value for seed in seeds)),)
 
     def _revise_selection(self, previous, sources, changed):
         shards = {} if previous is None else dict(previous.shards)
@@ -677,8 +679,10 @@ class NativeLatentModel:
             shards.pop(source, None)
             rows = sources.get(source)
             if rows:
-                vectors = [row.row for row in rows]
-                shard = self._selector.shard([row.span for row in rows], vectors, vectors)
+                shard = self._selector.shard(
+                    (row.span for row in rows),
+                    (row.row for row in rows),
+                    (row.row for row in rows))
                 shards[source] = shard
                 revised.append(shard)
         attempted, acquired, parents, previous_priority = {}, {}, {}, ()

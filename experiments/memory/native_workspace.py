@@ -247,10 +247,9 @@ class NativeWorkspace:
             shared = shared if shared is not None else SharedNativeRows(self._blocks, self._max_bytes)
             # Leave allowance for block buffers, their joined payload, and restore-time numeric arrays.
             memory = _read_native_publication(directory, reader, **options, read_rows=shared.read_rows,
-                                              budget=budget, numeric_copies=5)
+                                              budget=budget, row_backing_copies=2)
         else:
-            # Restore-time projections can allocate several numeric temporaries per payload row.
-            memory = read_native_publication(directory, reader, **options, budget=budget, numeric_copies=4)
+            memory = read_native_publication(directory, reader, **options, budget=budget, row_backing_copies=1)
         gate = getattr(memory._selective, "operand_admission", None)
         operators = getattr(memory._selective, "operator_inventory", ())
         observations = getattr(memory._selective, "operand_observations", ())

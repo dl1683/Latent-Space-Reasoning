@@ -72,6 +72,30 @@ def test_exact_selection_preserves_the_planted_value_in_24000_retained_rows():
     assert 0 < dense[0] < 0.0002
 
 
+def test_shard_consumes_address_and_value_iterators_in_bounded_rows():
+    _, selector = _selector(2, top_k=1)
+    count = 257
+    spans = tuple(_span("streamed", offset) for offset in range(count))
+    addresses = (np.array([1.0, 0.0]) if index == count - 1 else np.array([0.0, 1.0])
+                 for index in range(count))
+    values = (np.array([1.0, -1.0]) if index == count - 1 else np.array([0.0, 1.0])
+              for index in range(count))
+
+    shard = selector.shard(spans, addresses, values)
+
+    assert shard.spans == spans
+    np.testing.assert_array_equal(shard.keys[-1], [127, 0])
+    np.testing.assert_array_equal(shard.values[-1], [127, -127])
+    assert shard.keys.shape == shard.values.shape == (count, 2)
+
+    with np.testing.assert_raises(ValueError):
+        selector.shard(spans, (np.array([1.0, 0.0]) for _ in range(count - 1)),
+                       (np.array([0.0, 1.0]) for _ in range(count)))
+    with np.testing.assert_raises(ValueError):
+        selector.shard(spans, (np.array([1.0, 0.0]) for _ in range(count + 1)),
+                       (np.array([0.0, 1.0]) for _ in range(count)))
+
+
 def test_cutoff_ties_carry_witnesses_and_refuse_overflow():
     _, selector = _selector(2, top_k=1, tie_limit=2)
     addresses, values = [[1, 0], [1, 0], [1, 0]], [[0, 1], [0, -1], [0, 1]]

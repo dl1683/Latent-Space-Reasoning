@@ -245,15 +245,16 @@ replays needed for operator and operand-observation validation. Its receipt
 reports cumulative file count and bytes, reserved numeric bytes and logical
 rows, shared-row reference entries and history rows, and replay units. Budget
 exhaustion returns no memory object. These are deterministic accounting
-categories, not a demonstrated peak-memory or CPU bound. In particular, the
-native numeric allowance currently multiplies serialized row bytes by a fixed
-factor. The [restore projection audit](NATIVE_RESTORE_PROJECTION_BUDGET.md)
-shows that this does not bound row-scale temporary arrays for all admitted
-rectangular shapes (`key_width > hidden_width`). Generic replay units also do
-not express the arithmetic cost of source-exclusion validation. The child
-opener has not yet been regression-tested. A root opener still has to compose
-source lineage, corpus journal, and native work under one receipt before it
-can claim complete open limits. See the
+categories, not a demonstrated peak-memory or CPU bound. The child native
+restore now reserves named numeric buffers from validated row counts and the
+reader's actual dimensions, with different backing allowances for flat and
+shared rows. Focused selector, publication, workspace, and recurrence tests
+cover unequal widths, both storage layouts, and refusal before row reads. This
+does not measure total process memory or bound Python allocator and NumPy
+internal scratch. Generic replay units also do not express the arithmetic cost
+of source-exclusion validation. A root opener still has to compose source
+lineage, corpus journal, and native work under one receipt before it can claim
+complete open limits. See the
 [bounded child-open analysis](WORLD_OPEN_REPLAY_BOUNDARY.md).
 
 #### Root-open limits are a resource vector
@@ -298,34 +299,31 @@ aggregate resource vector before each costly read or allocation, then record
 both the reservation and actual bytes or rows processed. If any child refuses
 or any pin, digest, schema, or semantic check fails, return no `WorldView`.
 
-Native restore scratch must be preflighted from validated row counts and the
+Native restore scratch is preflighted from validated row counts and the
 reader's actual dimensions and dtypes. Let `D` be retained continuations, `w`
-the hidden width, and `k` the key width. The existing quantized projection
-uses `D × w × k` integer multiply-accumulate work and creates `D × k`
-temporaries. A projection-only block is insufficient: `_derived_rows` first
-builds whole-`D` address/value lists, `RetainedSelector.shard` materializes
-float64 matrices, `_quantize` creates wider intermediates, and `_frozen`
-copies the int8 retained rows into immutable byte-backed storage. The fixed
-flat/shared factors are not safe for arbitrary `k/w`. The implementation
-target must block the whole row-building path, preallocate the final retained
-key/value outputs, and reserve those outputs plus maximum per-block
-quantization, projection, cast, and freezing scratch. A caller must be refused
-before row materialization if that reservation does not fit.
+the hidden width, and `k` the key width. The quantized projection still uses
+`D*w*k` integer multiply-accumulate work. The production child restore now
+consumes derived address/value rows through bounded generators, processes
+source-value quantization in 256-row blocks, and validates serialized groups
+with a reusable block mask. `RetainedSelector.shard` preallocates the final
+int8 key/value outputs, retains source identity order, and uses reusable
+quantization, projection, magnitude, and mask buffers. Before reading rows, the
+opener validates the actual key map and reserves from
+`R = S(8w + k) + 16Dw`, `O = Sw + D(w + k)`, and the maximum block scratch;
+the row backing factor is one for flat storage and two for the shared block
+list plus joined payload. Focused tests exercise unequal `w` and `k`, both
+layouts, and cap refusal before the payload read.
 
-The bound must also include work outside the derived projection. `_Rows.take`
-and `_bounded_rows` validate whole row groups with finite/range operations
-that create row-sized temporaries. `_read_sources` quantizes and freezes the
-source values group by group, so preflight its largest per-source span count
-or block that conversion too. For shared storage, `SharedNativeRows.read_rows`
-currently retains the verified block byte strings while `b"".join` creates
-the full payload; those buffers overlap. For serialized row bytes
-`R = S(8w + k) + 16Dw`, include the current shared-read overlap (about `2R`)
-or remove it with a streaming row reader. Reserve source-value outputs and
-derived key/value outputs separately from scratch. Source-exclusion replay
-likewise needs a prospective charge for
-each eligible dot product and selection/sort step, not only for bytes in its
-manifest. These deterministic work counts are resource proxies, not promised
-wall-clock bounds.
+This is a named-buffer reservation for the native child restore, not a bound
+on process RSS, Python object allocation, allocator behavior, or all
+NumPy-internal scratch. The shared reader still overlaps verified block
+strings with the joined payload. Source-exclusion semantic replay needs a
+separate charge for eligible dot products and selection/sort work; current
+replay units do not describe that cost. These deterministic work counts are
+resource proxies, not promised wall-clock bounds. A root opener still must
+aggregate source lineage, corpus journal, native storage, and semantic work
+under the proposed `WorldOpenReceipt` before the complete world has resource
+limits.
 
 The planner-facing protocol has three logical records:
 

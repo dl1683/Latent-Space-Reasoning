@@ -7,9 +7,12 @@ import subprocess
 import sys
 from threading import Barrier, Event
 
+import numpy as np
 import pytest
 
 from experiments.memory.native_workspace import NativeWorkspace, StaleNativeWorkspace
+from experiments.memory.native_publication import _restore_numeric_reservation
+from experiments.memory.native_workspace_rows import SharedNativeRows
 from experiments.memory.source_revision_feed import write_source_delta
 from experiments.memory.test_native_publication import _LIMIT, _RUNTIME, _new_reader
 
@@ -25,6 +28,80 @@ def starting_world(tmp_path, request):
     workspace = NativeWorkspace.create(directory, reader, memory, runtime_sha256=_RUNTIME, max_bytes=_LIMIT,
                                        share_rows=getattr(request, "param", False))
     return workspace, directory, source, outcome, reader, memory
+
+
+@pytest.mark.parametrize("starting_world", [False, True], indirect=True)
+def test_bounded_open_reserves_unequal_width_restore_before_reading_payload(starting_world, monkeypatch):
+    workspace, directory, _, _, reader, memory = starting_world
+    pin = workspace.head()
+    publication = directory / "objects" / pin.publication_seal
+    header = json.loads((publication / "manifest.json").read_bytes())
+    width, key_width = reader._moments._query.shape
+    assert width != key_width
+    backing_copies = 2 if workspace._share_rows else 1
+    required = _restore_numeric_reservation(
+        header, width, key_width, row_backing_copies=backing_copies,
+    )
+    payload_reads = []
+
+    if workspace._share_rows:
+        original = SharedNativeRows.read_rows
+
+        def track_shared(self, *args, **kwargs):
+            payload_reads.append("shared")
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(SharedNativeRows, "read_rows", track_shared)
+    else:
+        from experiments.memory import native_publication
+
+        original = native_publication._read_flat_rows
+
+        def track_flat(*args, **kwargs):
+            payload_reads.append("flat")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(native_publication, "_read_flat_rows", track_flat)
+
+    limits = dict(max_files=2048, max_read_bytes=10 * 1024 * 1024, max_logical_rows=1_000_000,
+                  max_row_references=1_000_000, max_history_rows=1000, max_replay_units=100_000_000)
+    refused = workspace.attach_bounded(reader, max_numeric_bytes=required - 1, **limits)
+    assert refused.memory is None and refused.receipt.status == "refused_numeric_bytes"
+    assert refused.receipt.numeric_bytes_reserved == 0 and not payload_reads
+
+    opened = workspace.attach_bounded(reader, max_numeric_bytes=required + 10 * 1024 * 1024, **limits)
+    assert opened.receipt.status == "opened" and opened.memory is not None
+    assert opened.receipt.pin == pin
+    assert opened.receipt.numeric_bytes_reserved == required
+    assert opened.receipt.logical_rows_reserved == sum(len(record[1]) for record in header["documents"]) + len(
+        header["derived"])
+    assert opened.receipt.reader_fingerprint_runs == 1
+    assert opened.receipt.file_bytes_reserved == sum(size for _, size in opened.receipt.file_bytes_by_kind)
+    assert payload_reads == ["shared" if workspace._share_rows else "flat"]
+    assert opened.memory._publication_seal == pin.publication_seal
+    assert opened.memory.derived_seeds == memory.derived_seeds
+    assert opened.memory.seal == memory.seal and opened.memory._scope.descriptor == memory._scope.descriptor
+    assert set(opened.memory._sources) == set(memory._sources)
+    for source, expected_rows in memory._sources.items():
+        actual_rows = opened.memory._sources[source]
+        assert len(actual_rows) == len(expected_rows)
+        for expected, actual in zip(expected_rows, actual_rows, strict=True):
+            assert expected.span == actual.span and expected.input_sha256 == actual.input_sha256
+            assert expected.row.tobytes() == actual.row.tobytes()
+    assert set(opened.memory._selective.shards) == set(memory._selective.shards)
+    for source, expected in memory._selective.shards.items():
+        actual = opened.memory._selective.shards[source]
+        assert actual.spans == expected.spans
+        assert actual.keys.shape == expected.keys.shape and actual.keys.tobytes() == expected.keys.tobytes()
+        assert actual.values.shape == expected.values.shape and actual.values.tobytes() == expected.values.tobytes()
+
+    payload_reads.clear()
+    invalid_map = reader._moments._integer_observation_key.copy()
+    invalid_map.flat[0] = 128
+    object.__setattr__(reader._moments, "_integer_observation_key", invalid_map)
+    with pytest.raises(ValueError, match="signed grid"):
+        workspace.attach_bounded(reader, max_numeric_bytes=required + 10 * 1024 * 1024, **limits)
+    assert not payload_reads
 
 
 @pytest.mark.parametrize("starting_world", [False, True], indirect=True)
