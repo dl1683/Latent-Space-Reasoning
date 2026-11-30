@@ -1093,6 +1093,40 @@ before the barrier. Admission must remain closed until fresh recovery and a
 new barrier succeed. Portable SQLite API probes are diagnostic only; they do
 not qualify this Windows boundary or physical crash durability.
 
+### Frozen-root development prototype (not gate evidence)
+
+The complete Gate 2a owner, publisher, and Windows service may take longer to
+qualify than the task-facing planner interface. During that work, a separate
+development harness may construct an in-process, read-only view from a
+pre-frozen manifest on a fresh public fixture. The manifest names exact source
+lineage, corpus frame and journal revision/digest, native generation and
+`NativeWorkspacePin`, and operator, dependency, coverage, and uncertainty
+versions. The harness opens only those exact child pins, checks their source
+identity, and returns the whole view with its child receipts or refuses the
+whole view. It must not resolve a child's latest head, write a child store, or
+publish a new root. Freeze the fixture before task exposure and exclude
+concurrent child writes.
+
+This prototype can help iterate on the broad task-to-world route—task text to
+inferred need, model-selected opaque handle, maintained-operation application,
+and exact source-span verification—using fresh public development tasks. Keep
+the route, seed, direction, and operation ID out of the model's inputs. Treat
+all outcomes as exploratory interface development: they do not pass Gate 2a,
+2b, or 3; qualify bounded opening, atomic publication, service isolation,
+historical durability, concurrent consistency, causal removal/restoration, or
+latent benefit; or authorize any held-input access. Do not tune a held task
+from these outcomes. The qualified Gate 2a still requires the root publisher,
+owner/service boundary, restart recovery, and durable visibility point before
+any durable shared-world claim. Gate 2b and Gate 3 retain their existing order
+and evidence requirements.
+
+The current `open_snapshot_at` child API has neither a root-expected journal
+digest argument nor fixed-size validation before root payload materialization.
+The prototype must therefore restrict itself to small, explicitly
+pre-validated public fixtures and must not claim the qualified root's
+resource-bound or hostile-input properties. These limitations are design
+constraints, not reasons to silently widen its evidence label.
+
 ### Gate 2b — Static world-operation integration preflight
 
 After Gate 2a, run the cheapest deterministic preflight through the actual
