@@ -501,6 +501,10 @@ establish a fresh qualified barrier for recovered state. Prior process
 readiness or a cached reply is not reusable. Recovery or barrier failure keeps
 the service closed.
 
+The [Gate 2a VFS and service-boundary review](GATE2A_VFS_AND_SERVICE_BOUNDARY_REVIEW.md)
+records the portable negative controls, threat assumptions, and qualification
+limits behind these requirements.
+
 Before step 4, a crash leaves `P` visible and the candidate is unreachable.
 Garbage collection may remove an unreachable generation only after checking
 both committed manifests and active candidate transactions. If a request's
