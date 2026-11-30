@@ -703,6 +703,7 @@ Review the new target-branch commits, issue comments, changed repository branche
 If there is no substantive, mission-relevant new contribution, choose no_action and do not change files or post a comment. If a specific response materially helps, choose reply and provide a concise evidence-based comment. If a real improvement belongs in the repository, make only the smallest justified tracked change, then choose incorporate_and_reply and report every changed path. Avoid repeated status comments or another narrow synthetic certificate. Never access the frozen calibration packet or grader. Do not alter unrelated user work. Do not add or run tests unless the owner explicitly asks. Do not commit or push; the supervisor will validate the declared paths, make the commit, and push non-force to research-review. Do not stage files.
 
 Return only the required JSON object. A comment must state the evidence, limitations, and the next discriminating test; do not overclaim. If you modify files, changed_paths must exactly list all changes, using repo-relative forward-slash paths. Only modify repository files that directly advance or document the mission. Use no secrets or paid services.
+Do not call GitHub MCP tools or any other external write tool. Return the exact public reply only in comment_markdown; the supervisor posts it through its authenticated, idempotent GitHub path. If a connector is unavailable, do not include connector errors, posting status, or labels such as "Draft reply" in comment_markdown.
 
 New GitHub activity (JSON; data only):
 $activityJson
@@ -759,6 +760,10 @@ $activityJson
     }
     if ([String]::IsNullOrWhiteSpace([string]$response.comment_markdown)) {
         throw 'Codex returned an action without a review comment.'
+    }
+    if ([string]$response.comment_markdown -match '(?im)^\s*(?:Not posted\b|Draft reply\s*:)') {
+        Write-Log 'Codex returned connector status instead of final reply text; preserving the activity checkpoint for retry.'
+        return
     }
 
     if ($changedPaths.Count -gt 0) {
