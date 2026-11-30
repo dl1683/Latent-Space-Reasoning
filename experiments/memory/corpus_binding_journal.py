@@ -23,8 +23,8 @@ from experiments.memory.binding_replay import (
     validate_route_program,
 )
 from experiments.memory.corpus_bindings import (
-    BinaryFactorClause, CorpusBindingRead, CorpusBindingWorkspace, NamedBinaryFactorClause, StaleCorpusRevision,
-    _EncodedChange, _factor_identities, _source_vector_limit,
+    BinaryFactorClause, CorpusBindingRead, CorpusBindingWorkspace, CorpusRevision, NamedBinaryFactorClause,
+    StaleCorpusRevision, _EncodedChange, _factor_identities, _source_vector_limit,
 )
 from experiments.memory.latent_feedback import ConditionalTerm
 from experiments.memory.role_validity import RoleSupersession
@@ -82,6 +82,24 @@ class CorpusContextRestoration:
     retirement: int | None = None
     target: CorpusProgramExpectation | None = None
     trial: CorpusProgramTrialResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledCorpusOpenReceipt:
+    status: str
+    requested_revision: int
+    journal_sha256: str | None
+    events_preflighted: int
+    payload_bytes_preflighted: int
+    events_replayed: int
+    payload_bytes_replayed: int
+    event_metadata_bytes_replayed: int
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledCorpusOpen:
+    snapshot: CorpusRevision | None
+    receipt: JournaledCorpusOpenReceipt
 
 
 @dataclass(frozen=True)
@@ -752,11 +770,7 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
 
     def __init__(self, path, empty, *, create=False):
         super().__init__(empty)
-        if (empty.source_digests or empty.outlier_sources or empty._mentions or empty._factor_clauses
-                or empty._role_links is not None
-                or empty._certain._rows or empty._possible._rows
-                or empty._certain._retained or empty._possible._retained):
-            raise ValueError("a corpus journal requires an empty frame")
+        self._require_empty_frame(empty)
         if type(create) is not bool:
             raise ValueError("create must be a boolean")
         self._path = Path(path).resolve()
@@ -786,6 +800,85 @@ class JournaledCorpusWorkspace(CorpusBindingWorkspace):
             suffix = self._read_suffix(db)
             db.commit()
         self._set_tip(*self._replay(suffix))
+
+    @staticmethod
+    def _require_empty_frame(empty):
+        if (empty.source_digests or empty.outlier_sources or empty._mentions or empty._factor_clauses
+                or empty._role_links is not None
+                or empty._certain._rows or empty._possible._rows
+                or empty._certain._retained or empty._possible._retained):
+            raise ValueError("a corpus journal requires an empty frame")
+
+    @classmethod
+    def open_snapshot_at(cls, path, empty, revision, *, max_events, max_payload_bytes):
+        """Open one bounded historical snapshot without replaying the journal head."""
+        fields = (revision, max_events, max_payload_bytes)
+        if any(type(value) is not int or value < 0 for value in fields):
+            raise ValueError("historical open needs nonnegative revision, event and payload allowances")
+        if revision > 2**63 - 1:
+            raise ValueError("historical revision unavailable")
+
+        workspace = cls.__new__(cls)
+        CorpusBindingWorkspace.__init__(workspace, empty)
+        cls._require_empty_frame(empty)
+        workspace._path = Path(path).resolve()
+        workspace._frame = _frame_digest(empty)
+        if revision > max_events:
+            receipt = JournaledCorpusOpenReceipt("refused_events", revision, None, 0, 0, 0, 0, 0)
+            return JournaledCorpusOpen(None, receipt)
+
+        uri = f"{workspace._path.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.execute("PRAGMA query_only=ON")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise RuntimeError("corpus journal requires SQLite rollback mode")
+            db.execute("BEGIN")
+            tables = {name for name, in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('corpus_root', 'corpus_events')",
+            )}
+            if tables != {"corpus_root", "corpus_events"}:
+                raise ValueError("corpus journal schema is incomplete")
+            workspace._stream = workspace._read_root(db)
+            workspace._digest = sha256(workspace._frame + workspace._stream).digest()
+            root = workspace._set_tip(workspace._tip, workspace._digest)
+            workspace._root_tip = root
+            count, payload_bytes, metadata_bytes, malformed_metadata = db.execute(
+                """SELECT COUNT(*), COALESCE(SUM(length(payload)), 0),
+                          COALESCE(SUM(length(parent) + length(digest)), 0),
+                          COALESCE(SUM(CASE WHEN length(parent) != 32 OR length(digest) != 32 THEN 1 ELSE 0 END), 0)
+                   FROM corpus_events WHERE revision <= ?""",
+                (revision,),
+            ).fetchone()
+            if count != revision:
+                raise ValueError("historical revision unavailable")
+            if malformed_metadata or metadata_bytes != revision * 64:
+                raise ValueError("corpus journal event metadata is malformed")
+            if payload_bytes > max_payload_bytes:
+                db.commit()
+                receipt = JournaledCorpusOpenReceipt(
+                    "refused_payload", revision, None, count, payload_bytes, 0, 0, 0,
+                )
+                return JournaledCorpusOpen(None, receipt)
+
+            rows = tuple(db.execute(
+                "SELECT revision, parent, digest, payload FROM corpus_events WHERE revision <= ? ORDER BY revision",
+                (revision,),
+            ))
+            if (len(rows) != count
+                    or sum(len(row[2]) + len(row[1]) for row in rows) != metadata_bytes
+                    or sum(len(row[3]) for row in rows) != payload_bytes):
+                raise ValueError("corpus journal changed during bounded open")
+            db.commit()
+
+        tip = root
+        for tip, _ in workspace._replay_states(rows, root, bytes.fromhex(root.journal_sha256)):
+            pass
+        if tip.revision != revision:
+            raise ValueError("historical prefix revision differs")
+        receipt = JournaledCorpusOpenReceipt(
+            "opened", revision, tip.journal_sha256, count, payload_bytes, count, payload_bytes, metadata_bytes,
+        )
+        return JournaledCorpusOpen(tip, receipt)
 
     def _set_tip(self, tip, digest):
         identity = digest.hex()

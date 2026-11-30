@@ -224,6 +224,17 @@ mixed world. Charge this setup cost to the task and report cold and amortized
 cost over later tasks. A warm cache may change the measured cost, but not the
 pin or receipt's verified artifact identities.
 
+This is a required interface contract, not a guarantee of the current child
+APIs. `JournaledCorpusWorkspace.__init__` eagerly reads and replays the full
+suffix before `snapshot_at` can enforce its historical limits. The new
+`open_snapshot_at` path preflights event count and payload size before it
+materializes and replays only the requested prefix; the existing writer
+constructor remains unchanged. Native publication limits are per artifact,
+while history validation can reopen multiple publications, manifests, and
+shared numeric blocks. A cumulative native open budget is still required
+before a root open can claim to enforce the `WorldOpenReceipt` limits. See the
+[bounded child-open analysis](WORLD_OPEN_REPLAY_BOUNDARY.md).
+
 The planner-facing protocol has three logical records:
 
 - `TaskNeed`: need ID; entity/event and relation sought; time/source scope;
@@ -316,15 +327,22 @@ rebased by changing its parent pointer. File and directory durability must be
 established before the root CAS can reference candidate artifacts.
 
 This leaves the child-store invariants strict and moves the atomicity boundary
-to a new root manifest. Full child-generation copies are the correctness
-baseline, but their time, bytes written, storage amplification and recovery
-cost are unknown. Immutable content-addressed payloads may later be shared
-only when writes cannot mutate them; hard links or copy-on-write snapshots are
-not safe by assumption. Measure full copies first. Crash-point and competing
-writer fault injection must show that every open resolves wholly to `P` or
-`Q`, historical reads remain exact, and collection preserves every referenced
-artifact. This is a protocol proposal, not an implemented coordinator or
-evidence of latent-world reasoning competence.
+to a new root manifest. Full child-generation copies are a correctness
+baseline only when the parent is quiescent, no child writer or hot SQLite
+rollback journal is active, and every copied file and parent directory is
+durable before root CAS. Both existing child constructors open SQLite in
+`rw` mode, so a read-only filesystem mount is not automatically compatible;
+do not hard-link mutable SQLite files. The bounded corpus opener is the first
+required prerequisite, but cumulative native metering across historical
+validation and shared-row reads is still missing. Do not let the root
+coordinator claim hard open limits until both paths enforce them. Full-copy
+time, bytes written, storage amplification and recovery cost are unknown.
+Immutable content-addressed payloads may later be shared only when writes
+cannot mutate them. Crash-point and competing-writer fault injection must
+show that every open resolves wholly to `P` or `Q`, historical reads remain
+exact, and collection preserves every referenced artifact. This is a protocol
+proposal, not an implemented coordinator or evidence of latent-world reasoning
+competence.
 
 ## 4. Runtime components
 
