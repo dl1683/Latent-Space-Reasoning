@@ -465,6 +465,46 @@ remains invisible and must be recomputed from the winning pin rather than
 rebased by changing its parent pointer. File and directory durability must be
 established before the root CAS can reference candidate artifacts.
 
+#### Windows power-loss durability is unresolved
+
+The current development host is Windows, so Gate 2a must define and qualify a
+Windows storage envelope before claiming power-loss durability. Microsoft
+documents `FlushFileBuffers` as flushing buffered information for a specified
+open file. Its `MoveFileEx(MOVEFILE_WRITE_THROUGH)` contract waits for the move
+and explicitly promises a flush for a copy-and-delete move; those descriptions
+do not by themselves establish that a same-volume rename has made its parent
+directory entry durable. When cross-volume moves are enabled, Windows may
+simulate them with copy and delete. Staging and final artifact paths must be
+on the same supported volume; otherwise publication must refuse.
+
+The root transaction also cannot inherit an assumed SQLite default. SQLite's
+documented durability matrix distinguishes rollback-journal and WAL modes:
+`EXTRA` adds a directory sync after rollback-journal unlink, while `FULL` in
+WAL mode synchronizes the WAL on each commit. `FULL` in rollback mode may not
+preserve the last commit across power loss, depending on the filesystem. The
+existing native and corpus child writers require `journal_mode=DELETE` and
+set `synchronous=FULL` ([native_workspace.py](../experiments/memory/native_workspace.py);
+[corpus_binding_journal.py](../experiments/memory/corpus_binding_journal.py)).
+That configuration is not evidence that their latest child commits, or a new
+root commit, survive power loss on the target Windows volume. Pin and read back
+the SQLite runtime/version, VFS, journal mode, and synchronous setting for the
+root and every child generation. Qualify the separate immutable-object file
+contents and namespace operations as well; syncing the root database cannot
+make external child artifacts durable.
+
+Use [Microsoft's FlushFileBuffers contract](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers),
+[MoveFileEx flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa),
+and [SQLite's synchronous matrix](https://www.sqlite.org/pragma.html#pragma_synchronous)
+to state the supported implementation precisely. A process-kill test proves
+application-crash recovery only. Gate 2a must distinguish that from OS-crash
+and power-loss evidence, identify the supported Windows/filesystem/storage
+configurations, and inject faults after artifact writes and flushes, generation
+finalization, child commits, root commit, and before acknowledgement. After
+recovery every open must resolve to the complete old pin or complete new pin,
+never a mixed world; do not claim power-loss durability beyond the tested
+envelope. Keep collection disabled wherever that durability contract is
+unqualified.
+
 The retry contract must survive a later successor, not only an immediate
 read-back. Give each publication request a durable unique ID bound to its exact
 parent pin and candidate-manifest digest, and record it in the same durable
