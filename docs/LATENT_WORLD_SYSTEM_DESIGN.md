@@ -1189,7 +1189,9 @@ first qualify the actual model-facing planner on its registered task matrix;
 this one-task fixture cannot replace that calibration. Keep any latent-world
 claim on Gate 4's held revision-to-task comparison, with its registered stream
 count, endpoints, and controls. A development result alone does not pass the
-held gate.
+held gate. A Gate 4 pass supports only its registered text/revision
+distribution; broad task coverage, corpus-scale maintenance, and edge
+deployment remain separate claims for later qualification.
 
 The most important wrapper attack is a twin-world crossover: preserve task
 wording and structural template, independently randomize source IDs, and vary
