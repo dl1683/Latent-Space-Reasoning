@@ -1214,16 +1214,26 @@ as a strengthening of that design: the existing placebo tests false closure,
 while the crossover tests whether a correct answer flips with the source
 mapping in two intact, answerable worlds.
 
-Counterbalance mappings across independently authored source families and
-surface renderings; randomize chronology, record order, metadata, candidate
-order, and per-episode handle aliases independently so these fields do not
-predict the mapping. Keep source evidence available equally to all arms and
-audit the exact model-visible inputs, including scope summaries. Freeze the
-generic operation set before assigning mappings and use the same planner,
-evidence/cache rights, and budgets in the fixed-rule arm, with no gold mapping
-or answer-filtered candidates. Passing this crossover shows evidence-sensitive
-answer flips on these cases; it does not by itself establish reusable latent
-organization or broad task competence.
+Factor the task template, surface rendering, and mapping direction across
+independently authored source families so no one-to-one association predicts
+the answer. Randomize chronology, record order, metadata, candidate order, and
+per-episode handle aliases independently. Scope summaries must carry only
+mapping-invariant scope and coverage fields. Archive the exact model-visible
+inputs, including summaries, before unblinding. Freeze the generic operation
+set before assigning mappings and use the same planner, evidence/cache rights,
+and budgets in the fixed-rule arm, with no gold mapping or answer-filtered
+candidates.
+
+Fit a preregistered nuisance-only predictor on development families using the
+task, scope summaries, metadata, and handles but no source-witness content;
+measure mapping prediction on independently held-out source families against
+the balanced chance baseline.
+In the full-evidence arm, require the selected operation, supported finding,
+and exact citations to follow source-mapping flips while remaining invariant
+under nuisance swaps. A cue-only success or a failure to flip with verified
+evidence blocks the crossover claim. This bounds measured leakage on the
+tested families; it cannot prove that every shortcut is absent. Passing still
+does not establish reusable latent organization or broad task competence.
 
 Treat the twin-world crossover as a proposed robustness extension, not a
 silent change to the registered held panel. If accepted, freeze its sampling,
