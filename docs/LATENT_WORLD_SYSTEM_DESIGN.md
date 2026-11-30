@@ -1201,7 +1201,13 @@ IDs or task family and tests whether the system follows evidence when its
 mapping changes. The existing Gate 3 fixed-operation arm should use a
 predeclared rule inventory with the same task-time planner, evidence, caching,
 and cost rights, isolating query-blind discovery from task parsing over a
-supplied rule bank.
+supplied rule bank. The [whole-world evaluation](WHOLE_WORLD_EVALUATION.md)
+already specifies ID/order randomization, a hidden run-specific task-to-label
+mapping, and the [task-blind acquisition contrast](GATE3_TASK_CONTRAST_REDTEAM.md#one-decisive-negative-control).
+Treat the twin-world crossover
+as a strengthening of that design: the existing placebo tests false closure,
+while the crossover tests whether a correct answer flips with the source
+mapping in two intact, answerable worlds.
 
 Treat the twin-world crossover as a proposed robustness extension, not a
 silent change to the registered held panel. If accepted, freeze its sampling,
