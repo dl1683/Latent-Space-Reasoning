@@ -1152,6 +1152,53 @@ reasons to silently widen its evidence label.
 
 ### Gate 2b — Static world-operation integration preflight
 
+#### Current code seam and smallest development proof
+
+At research-review HEAD 57419e21, the registered task wire still exposes only
+search and read. `compact_task_planner_wire_v2` rejects recurrent/probe actions;
+`NativeOperatorInventoryModel` derives an address and applies the matching
+operator inside `_InventorySelector._read`, so the planner cannot select an
+opaque operation handle as a distinct action. `NativeTaskWorldPin.bind` seals
+source and derived span catalogues, but `TaskEpisode._Tools._read` cannot reopen
+an operation receipt's witness spans as ordinary cited reads. `TaskWorld` also
+builds its BM25 index eagerly. These are separate missing seams: expose a
+task-selected address/apply boundary, bridge its exact witnesses to verified
+read IDs, and avoid building the text index on the native arm. The text/RAG
+control should build and pay for its own index from the same pinned source
+generation.
+
+The smallest public development proof is one freshly authored task with two
+query-blind installed operations, one applicable and one plausible alternative.
+The planner declares a typed need, receives per-episode opaque handles with
+non-sensitive scope summaries, chooses one, applies it through the host, then
+reopens and cites its exact witness spans through the ordinary verifier. Keep
+seeds, directions, operator IDs/hashes, and selector coordinates in the host
+ledger. Compare active, operation-removed, and restored views at the same
+source pin against an equally informed exact-join control. Do not construct a
+BM25 index on the native arm. This establishes only that the staged route can
+be executed and its provenance checked. It does not qualify autonomous
+operation discovery, broad task competence, Gate 2a/2b/3, or latent benefit.
+Reject the route if handle choice requires exposing internal coordinates, if
+operation witnesses cannot become exact verified reads, or if removal and
+restoration fail to change the predicted result.
+
+#### Mission-bearing follow-through
+
+Passing that route check is only an interface prerequisite. The next research
+experiment must feed source revisions into one persistent versioned world,
+run maintenance before the late task is disclosed, and test a held-out
+composition whose useful weak bridge or conflict was not named by the task.
+The world must retain a witness and uncertainty/coverage state, expose the
+late consequence through the planner, then withdraw or revise it when a
+necessary source is removed or corrected while preserving unaffected history.
+At a fixed source pin, remove only the newly maintained operator and verify
+that the late result changes; restore it and verify recovery. Compare against
+the strongest incremental relational and text controls with identical inputs,
+revision history, and opportunities to cache/factor. Charge construction,
+maintenance, rejected work, update, query, verification, and fallback costs
+separately. This is the first mission-bearing test of a maintained latent
+world; passing the two-operation route alone is not.
+
 After Gate 2a, run the cheapest deterministic preflight through the actual
 registered planner schema and tokenizer, opening one root-pinned `WorldView`.
 Exercise the staged `resolve_need` path: typed need to pre-read address receipt,
