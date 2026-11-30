@@ -1170,12 +1170,15 @@ generation.
 The smallest public development proof is one freshly authored task with two
 query-blind installed operations, one applicable and one plausible alternative.
 The planner declares a typed need, receives per-episode opaque handles with
-non-sensitive scope summaries, chooses one, applies it through the host, then
-reopens and cites its exact witness spans through the ordinary verifier. Keep
-seeds, directions, operator IDs/hashes, and selector coordinates in the host
-ledger. Compare active, operation-removed, and restored views at the same
-source pin against an equally informed exact-join control. Do not construct a
-BM25 index on the native arm. This establishes only that the staged route can
+non-sensitive scope summaries. Randomize handle aliases and candidate order
+independently per episode; aliases must reveal no operator identity, latent
+coordinate, popularity, or installation order and expire with the pin. The
+planner chooses one, applies it through the host, then reopens and cites its
+exact witness spans through the ordinary verifier. Keep seeds, directions,
+operator IDs/hashes, and selector coordinates in the host ledger. Compare
+active, operation-removed, and restored views at the same source pin against
+an equally informed exact-join control. Do not construct a BM25 index on the
+native arm. This establishes only that the staged route can
 be executed and its provenance checked. It does not qualify autonomous
 operation discovery, broad task competence, Gate 2a/2b/3, or latent benefit.
 Reject the route if handle choice requires exposing internal coordinates, if
