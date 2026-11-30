@@ -1214,6 +1214,17 @@ as a strengthening of that design: the existing placebo tests false closure,
 while the crossover tests whether a correct answer flips with the source
 mapping in two intact, answerable worlds.
 
+Counterbalance mappings across independently authored source families and
+surface renderings; randomize chronology, record order, metadata, candidate
+order, and per-episode handle aliases independently so these fields do not
+predict the mapping. Keep source evidence available equally to all arms and
+audit the exact model-visible inputs, including scope summaries. Freeze the
+generic operation set before assigning mappings and use the same planner,
+evidence/cache rights, and budgets in the fixed-rule arm, with no gold mapping
+or answer-filtered candidates. Passing this crossover shows evidence-sensitive
+answer flips on these cases; it does not by itself establish reusable latent
+organization or broad task competence.
+
 Treat the twin-world crossover as a proposed robustness extension, not a
 silent change to the registered held panel. If accepted, freeze its sampling,
 randomization, controls, and scoring in a preregistered addendum before any
