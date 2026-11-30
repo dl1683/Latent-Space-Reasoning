@@ -576,21 +576,52 @@ downstream fact, the planner must identify the missing distinction and either
 retrieve evidence or report an unknown. Finalization checks each critical
 need, citations, current/historical pin, conflicts, and unresolved questions.
 
-The central learned interface is the map from a typed need plus a pinned
-WorldView to bounded operation/address hypotheses, source regions, or an
-explicit refusal. The result carries provenance and uncertainty. The caller
-may provide an ordinary task and access budget; it must not provide the
-operation address, numeric direction, endpoint, or answer label. The current
-RecurrentTaskBridge requires a verified source read and mention ordinal, and
-its readout direction and thresholds are trusted caller inputs. A
-caller-provided direction or threshold remains a test fixture until the
-planner can infer it from the task and world.
+The central learned interface is a versioned need-resolution protocol over
+one pinned WorldView, not a passage-return API. An ordinary task and typed
+need start a pre-read address stage; the planner inspects its receipt and
+selects a candidate; a retained world operation is then applied; and an
+evidence bridge selectively reopens exact source spans. Keep these stages
+separate so a successful address cannot be mistaken for reasoning and a
+computed answer cannot be mistaken for source support.
+
+The address stage receives the typed need, task context, WorldPin, and budget.
+It returns bounded opaque handles for candidate regions, relations, or
+maintained operations, with their applicable scope, source/rule pins,
+coverage, uncertainty, dependencies, and cost. It receives no source seed,
+evaluator route, endpoint, answer label, or numeric readout direction. The
+planner may select a returned candidate, refuse it, or refine the need. An
+empty candidate list is an unresolved address result, not evidence of
+absence.
+
+The apply stage consumes a selected handle from that address receipt and the
+same WorldPin. It runs the query-blindly maintained relation or computation
+over retained state and returns the resulting finding hypotheses, competing
+outcomes, uncertainty, operation/version, input and dependency witnesses,
+coverage state, exact source locator references, and measured cost. The
+planner then chooses which cited spans to verify through ordinary source
+reads. Those reads must match the operation receipt's source versions and
+scope. A stale pin, missing witness, incomplete coverage, or failed read keeps
+the finding provisional or unknown. Hypothetical edits run on disposable
+branches; they do not mutate the published world.
+
+This protocol is the target contract, not current implementation. The
+registered whole-world planner schemas expose search/read only. The
+conditional `TaskEpisode` `world_read` operation starts from a verified source
+read and mention ordinal, and `RecurrentTaskBridge` uses trusted construction-
+time readout direction and thresholds; it is a within-seed primitive, not
+global need resolution. The native p2 pilot performs a one-shot task-to-memory
+read and emits source selections only as an audit record after generating an
+answer; it missed one critical source and applied no derived step. Neither
+path supplies the staged address/select/apply/verify loop above. Fixed
+directions or other caller configuration remain test fixtures until task-
+derived selection is demonstrated.
 
 The bounded reasoning loop is: (1) draft and prioritize typed needs; (2) choose
-the next semantic world action by expected value of resolving material
-uncertainty under the remaining budget; (3) inspect its receipt and check source
-scope, origin independence, contradictions, and coverage; (4) refine needs or
-branch on alternatives and continue; and (5) finalize resolved findings while
+the next need-resolution stage by expected value of resolving material
+uncertainty under the remaining budget; (3) inspect its address/apply receipt
+and check source scope, origin independence, contradictions, revision pins,
+and coverage; (4) refine needs or branch on alternatives and continue; and
+(5) selectively verify cited spans and finalize supported findings while
 leaving uncovered or underdetermined needs unknown. A learned priority score
 may order work, but cannot certify truth or permit false closure. Stop when all
 critical needs meet their evidence condition or when the budget is exhausted;
