@@ -827,12 +827,18 @@ interface earns no credit from nominal factor size alone.
 
 ### Minimum research sequence
 
-A concrete independent consequence-oracle protocol is proposed in the
-[scope-discovery review follow-up](HYPOTHESIS_FIELD_SCOPE_DISCOVERY.md#review-follow-up-independent-consequence-oracle-protocol).
-It labels what is supportable from a pinned documentary world, preserves
-adjudicator disagreement and unknown coverage, and separates held labels from
-query-blind maintenance. It is design only: it creates no held packet or
-execution authority.
+The [scope-discovery comparison contract](HYPOTHESIS_FIELD_SCOPE_DISCOVERY.md#review-follow-up-oracle-comparison-contract)
+is paired with the [revision-oracle audit and blinded adjudication proposal](REVISION_ORACLE_ADJUDICATION.md).
+The evaluation target is a documentary consequence at a pinned source world;
+the protocol preserves adjudicator disagreement and unknown coverage and keeps
+held labels out of query-blind maintenance. Both documents are design only;
+they create no held packet or execution authority.
+
+The revision audit is a formal-source diagnostic, not the held unstructured
+study. It shows why the oracle must include identical old/new operands and a
+separate denominator for newly introduced rule regions: a perfect score on the
+intersection can hide a real semantic revision. Keep missing prior-version
+labels uncovered rather than counting them as preserved behavior.
 
 1. **Scope discovery:** use independently authored, versioned source histories.
    Freeze source-family splits and adjudication before model-specific
