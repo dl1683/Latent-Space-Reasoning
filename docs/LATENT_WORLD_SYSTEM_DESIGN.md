@@ -195,6 +195,17 @@ computation. It records:
 An operation's key or latent address is an implementation detail. It cannot
 stand in for its semantic contract, evidence, or applicability limits.
 
+Hypothesis generation and derivation support have separate semantics. A
+query-blind worker may retain cyclic candidate links as hypotheses, but a
+cycle cannot ground its own conclusion. A supported finding needs finite
+source/rule witnesses, or explicitly declared monotone least-fixed-point
+semantics over grounded source/rule seeds. On withdrawal, recompute affected
+regions from surviving anchors; mutually supporting links with no remaining
+anchor provide no support. Do not extend this reachability result to negation
+or probabilistic latent dynamics without separate semantics. Recursive Datalog
+and exact grounded closure are controls, not evidence of learned link
+discovery; see [the grouped-withdrawal diagnostic](RECURSIVE_GROUNDED_SUPPORT.md).
+
 ### 3.4 World version and task finding
 
 A world version pins the source revision, rule/operator generation, encoder
@@ -942,15 +953,19 @@ Check a composed finding with two alternative paths and a shared-origin
 control; remove and restore a used operation, withdraw one source while another
 path survives, then jointly withdraw all known support. If coverage is
 incomplete after the last known support disappears, require unknown rather
-than defeated. Also check a historical pin, an unrelated region, independent
-origins, a composed relation, and failed or truncated scans. See the [support
-redundancy diagnostic](ROUTE_REDUNDANCY_AND_CAUSAL_ATTRIBUTION.md) for the
-bounded graph control and its limitations. This is schema, reachability,
+than defeated. Also include a cyclic relation with two independent external
+anchors and a repeated-origin control: withdraw one anchor, then both, restore
+one, and verify the grounded least fixed point at each pin. A remaining cycle
+cannot preserve support after both anchors disappear; if coverage is
+incomplete, return unknown. Check a historical pin, an unrelated region,
+independent origins, a composed relation, and failed or truncated scans. See
+the [support-redundancy diagnostic](ROUTE_REDUNDANCY_AND_CAUSAL_ATTRIBUTION.md)
+and [grouped-withdrawal diagnostic](RECURSIVE_GROUNDED_SUPPORT.md) for the
+bounded graph controls and their limitations. This is schema, reachability,
 receipt, and budget evidence; it cannot establish learned planning or semantic
 support. A check using only `NativeTaskWorldPin` may establish child-level
-binding but cannot pass the root WorldPin integration gate. The
-compact-wire-v2 six-source script is not this preflight and is not a planner
-result.
+binding but cannot pass the root WorldPin integration gate. The compact-wire-v2
+six-source script is not this preflight and is not a planner result.
 
 ### Gate 3 — Small end-to-end addressing pilot
 
