@@ -273,7 +273,7 @@ measures and enforces them. Do not merge unlike quantities into one score.
 | Metadata | Root/child manifest bytes and bounded decoded-schema scratch | Bytes and fields parsed; reject oversized or malformed roots before opening children |
 | Source lineage | Epoch count, delta/checkpoint bytes, and replay records | Reserved and processed epochs/bytes; verified parent and head digests |
 | Corpus journal | Prefix event count and payload bytes, using SQL preflight before fetching BLOBs | Logical rows and payload bytes replayed; expected and verified journal digests |
-| Native store | File count/bytes, logical rows, shared references, and history records | Per-kind reads and processed rows; never infer SQLite page I/O from row counts |
+| Native store | File count/bytes, logical rows, shared references, history records, and simultaneous row buffers | Per-kind reads, processed rows, and peak overlapping buffers; never infer SQLite page I/O from row counts |
 | Restore memory | Final output bytes plus maximum block scratch from validated `D`, `w`, `k`, dtype, and algorithm | Reserved peak for this algorithm; measured process peak only when available |
 | Deterministic work | Projection multiply-accumulates, source-exclusion dot products, and a named selection/sort bound | Reserved and executed work by operation; not elapsed CPU time |
 | Runtime telemetry | No deterministic cap by default; declare any OS-enforced deadline or resource ceiling separately | Cold/warm elapsed time, process memory, CPU time, and page I/O when measured |
@@ -310,8 +310,19 @@ flat/shared factors are not safe for arbitrary `k/w`. The implementation
 target must block the whole row-building path, preallocate the final retained
 key/value outputs, and reserve those outputs plus maximum per-block
 quantization, projection, cast, and freezing scratch. A caller must be refused
-before row materialization if that reservation does not fit. Source-exclusion
-replay likewise needs a prospective charge for
+before row materialization if that reservation does not fit.
+
+The bound must also include work outside the derived projection. `_Rows.take`
+and `_bounded_rows` validate whole row groups with finite/range operations
+that create row-sized temporaries. `_read_sources` quantizes and freezes the
+source values group by group, so preflight its largest per-source span count
+or block that conversion too. For shared storage, `SharedNativeRows.read_rows`
+currently retains the verified block byte strings while `b"".join` creates
+the full payload; those buffers overlap. For serialized row bytes
+`R = S(8w + k) + 16Dw`, include the current shared-read overlap (about `2R`)
+or remove it with a streaming row reader. Reserve source-value outputs and
+derived key/value outputs separately from scratch. Source-exclusion replay
+likewise needs a prospective charge for
 each eligible dot product and selection/sort step, not only for bytes in its
 manifest. These deterministic work counts are resource proxies, not promised
 wall-clock bounds.

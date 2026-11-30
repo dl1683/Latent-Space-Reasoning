@@ -138,6 +138,16 @@ The root budget must separately charge projection work `D*w*k` and source
 exclusion scoring, which can scale as `E*T*S*k`, plus bounded selection/sort
 work. These are deterministic work counters, not CPU-time guarantees.
 
+The matrix path is still only part of the row bound. `_Rows.take` and
+`_bounded_rows` create whole-group finite/range validation temporaries;
+`_read_sources` quantizes and freezes each source's value rows; and
+`SharedNativeRows.read_rows` keeps the verified block buffers while joining a
+second full payload. For `R = S(8w + k) + 16Dw`, the current shared read can
+overlap about `2R` row bytes before restore arrays. Preflight the largest
+per-source group or chunk it, include source-value and derived key/value
+outputs separately, and account the simultaneous shared buffers or replace
+the join with a streaming reader before claiming a peak bound.
+
 The corpus side also needs the root manifest's expected journal digest before
 prefix payload materialization, followed by full parent-chain and final-digest
 verification before release. Validate bounded root fields and fixed digest
