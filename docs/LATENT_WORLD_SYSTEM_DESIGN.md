@@ -1110,7 +1110,8 @@ complete immutable source for every task span, and `NativeTaskWorldPin.bind`
 hashes each complete source again. The receipt separates stored bytes loaded
 from aggregate bytes verified in memory, but does not yet separate physical
 reads, full-source hash inputs, span-hash inputs, UTF-8 decoding, or index
-construction. See the [verification-once cost review](FROZEN_ROOT_VERIFY_ONCE_COST_REVIEW.md).
+construction. See the [verification-once cost review](FROZEN_ROOT_VERIFY_ONCE_COST_REVIEW.md)
+and [trusted capability boundary analysis](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
 Refusal tests cover absent and mismatched pins, digest and budget refusal,
 changed source size, no head lookup, and unchanged child files. Freeze the
 fixture before task exposure and exclude concurrent child writes.
@@ -1221,11 +1222,19 @@ per-episode handle aliases independently. Before task disclosure, classify
 every model-visible field as semantic evidence `E`, nuisance `N`, or host-only.
 A source-derived summary that conveys a relation or outcome belongs to `E`;
 preserve its provenance, charge its production, and give equivalent evidence
-to controls. Only declared mapping-invariant fields belong to `N`. Archive
-the exact model-visible inputs and action channels, including masks, counts,
-errors, truncations and retries, before unblinding. See the
+to controls. Only declared mapping-invariant fields belong to `N`. Enforce
+these labels at each producer boundary: freeze a schema per producer/version,
+assign every serialized field exactly one class, reject unknown or mixed-class
+fields, bind evidence to its source and transform provenance/cost, and record
+auditable dependencies for nuisance fields. Archive the exact model-visible
+inputs and action channels, including allowed-action masks, candidate counts,
+errors, truncations, retries, aliases, and cache-visible effects, before
+unblinding. See the
 [information-flow audit](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md)
-for the paired counterfactual contract. Freeze the generic operation set
+for the paired counterfactual contract. Under a fixed legal probe tape, flip
+the mapping with a shared nuisance seed and require the serialized `N` channel
+to remain identical; for stochastic producers, compare distributions. Freeze
+the generic operation set
 before assigning mappings and use the same planner, evidence/cache rights,
 and budgets in the fixed-rule arm, with no gold mapping or answer-filtered
 candidates.
