@@ -1,0 +1,171 @@
+{
+  "networkFactors": 37,
+  "originalCptMaxNormalizationError": 0.0000010000000000287557,
+  "panels": [
+    {
+      "name": "StrokeVolume",
+      "target": "BP",
+      "contexts": [
+        "PCWP",
+        "History"
+      ],
+      "tangentDimension": 8,
+      "baseRank": 8,
+      "partners": [
+        "LVFailure",
+        "Hypovolemia",
+        "PCWP"
+      ],
+      "alternatives": 0,
+      "activated": 0,
+      "maxJointError": 0,
+      "maxDirectError": 0,
+      "maxTV": 0,
+      "witness": null
+    },
+    {
+      "name": "VentLung",
+      "target": "ExpCO2",
+      "contexts": [
+        "SaO2",
+        "Press"
+      ],
+      "tangentDimension": 72,
+      "baseRank": 20,
+      "partners": [
+        "KinkedTube",
+        "VentTube",
+        "Intubation",
+        "SaO2"
+      ],
+      "alternatives": 12,
+      "activated": 7,
+      "maxJointError": 1.6653345369377348e-16,
+      "maxDirectError": 1.942890293094024e-16,
+      "maxTV": 0.4335876728932119,
+      "witness": {
+        "partner": "VentTube",
+        "state": 3,
+        "context": 11,
+        "contextMass": [
+          0.3894016574728427,
+          0.049720948746281086
+        ],
+        "baseJointMaxDifference": 1.6653345369377348e-16,
+        "afterJointMaxDifference": 0.3072001173991459,
+        "cptMaxDifference": 0.475,
+        "maxTV": 0.4335876728932119
+      },
+      "stackedTangentRank": 61
+    },
+    {
+      "name": "Catechol",
+      "target": "HRBP",
+      "contexts": [
+        "BP",
+        "History"
+      ],
+      "tangentDimension": 54,
+      "baseRank": 3,
+      "partners": [
+        "InsuffAnesth",
+        "SaO2",
+        "TPR",
+        "ArtCO2",
+        "BP"
+      ],
+      "alternatives": 14,
+      "activated": 8,
+      "maxJointError": 3.0531133177191805e-16,
+      "maxDirectError": 2.220446049250313e-16,
+      "maxTV": 0.4774513290039756,
+      "witness": {
+        "partner": "InsuffAnesth",
+        "state": 0,
+        "context": 4,
+        "contextMass": [
+          0.013365225860499787,
+          0.007660734961966609
+        ],
+        "baseJointMaxDifference": 8.326672684688674e-17,
+        "afterJointMaxDifference": 0.21804302421645805,
+        "cptMaxDifference": 0.9499999999999997,
+        "maxTV": 0.4774513290039756
+      },
+      "stackedTangentRank": 21
+    },
+    {
+      "name": "Intubation",
+      "target": "BP",
+      "contexts": [
+        "Press",
+        "HRBP"
+      ],
+      "tangentDimension": 2,
+      "baseRank": 2,
+      "partners": [
+        "Press"
+      ],
+      "alternatives": 0,
+      "activated": 0,
+      "maxJointError": 0,
+      "maxDirectError": 0,
+      "maxTV": 0,
+      "witness": null
+    },
+    {
+      "name": "LVFailure",
+      "target": "CO",
+      "contexts": [
+        "PCWP",
+        "History"
+      ],
+      "tangentDimension": 1,
+      "baseRank": 1,
+      "partners": [
+        "PCWP"
+      ],
+      "alternatives": 0,
+      "activated": 0,
+      "maxJointError": 0,
+      "maxDirectError": 0,
+      "maxTV": 0,
+      "witness": null
+    },
+    {
+      "name": "Shunt",
+      "target": "ArtCO2",
+      "contexts": [
+        "Press",
+        "HRSat"
+      ],
+      "tangentDimension": 6,
+      "baseRank": 3,
+      "partners": [
+        "PulmEmbolus",
+        "Intubation",
+        "Press"
+      ],
+      "alternatives": 9,
+      "activated": 1,
+      "maxJointError": 5.551115123125783e-17,
+      "maxDirectError": 2.220446049250313e-16,
+      "maxTV": 0.1925828811187692,
+      "witness": {
+        "partner": "PulmEmbolus",
+        "state": 0,
+        "context": 10,
+        "contextMass": [
+          0.0160706723485854,
+          0.027398546405269217
+        ],
+        "baseJointMaxDifference": 5.551115123125783e-17,
+        "afterJointMaxDifference": 0.23677760886324029,
+        "cptMaxDifference": 0.95,
+        "maxTV": 0.1925828811187692
+      },
+      "stackedTangentRank": 6
+    }
+  ],
+  "scope": "Author-designed CPT replacements; supplied scopes; development witness search, not held evaluation. Ranks numerical at relative 1e-11."
+}
