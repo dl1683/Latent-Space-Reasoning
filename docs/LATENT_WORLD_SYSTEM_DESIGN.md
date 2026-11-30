@@ -1,6 +1,7 @@
 # Persistent Latent World: System Design Proposal
 
-**Status:** design synthesis, not an implementation claim. 27 November 2026.
+**Status:** design synthesis, not an implementation claim.
+Core dated 27 November 2026; hypothesis-field addendum dated 30 November 2026.
 
 This document turns the repository goal, owner direction, existing architecture
 proposals, results, and failure ledger into one system design. It is meant to
@@ -16,11 +17,13 @@ the specific evidence behind decision gates.
 Build a task-time planner over one persistent, source-grounded world that is
 maintained without seeing future tasks. Treat a “large planning model” as the
 planner policy over this world; a larger prompt window alone is a baseline, not
-the design. Compare recurrence, joint-state revision, and a new
-action-conditioned predictive-state candidate under the same interfaces and
-costs. The new candidate asks whether the world can discover and preserve
-distinctions that become important under later source or rule edits. Its
-current evidence is mathematical only; there is no learned demonstration.
+the design. Compare recurrence, joint-state revision, an action-conditioned
+predictive-state candidate, and a hypothesis-field candidate under the same
+interfaces and costs. The predictive-state candidate asks whether the world
+can discover and preserve distinctions that become important under later
+source or rule edits. Its evidence remains mathematical only. The hypothesis-
+field pilots are narrow supervised component results, not a learned
+whole-world demonstration.
 
 The next work already in the registered path remains reader qualification,
 planner calibration, integration preflight, and then the held comparison. The
@@ -394,6 +397,13 @@ Keep one service and state contract while comparing distinct transitions:
   distinctions that today's answers alone would discard. This is a proposal
   from the [revision-conditioned predictive-state note](REVISION_CONDITIONED_PREDICTIVE_STATE.md),
   not a learned or held result.
+- **Positive compositional hypothesis field:** retain competing coherent
+  interpretations as a versioned field of nonnegative compatibility factors.
+  A late task or hypothetical edit conditions this field; a source correction
+  revises only its dependent factors. Region scopes and factor structure must
+  be learned from source-grounded co-observations rather than supplied by the
+  task or evaluator. This is a design candidate informed by narrow pilots, not
+  an established latent-world mechanism; see section 11.
 - **Exact incremental relation control:** maintain origin-aware joins over the
   same predicted observations and revisions. This is a strong conventional
   control, not a latent implementation.
@@ -755,3 +765,98 @@ registered budget. Details are in the [failure ledger](FAILURES.md#five-need-pla
 and [schema/token preflight](RESULTS.md#five-need-whole-world-schema-and-token-preflight).
 These are engineering and competence prerequisites; neither yet supplies the
 missing learned task-to-world addressing evidence.
+
+## 11. Hypothesis-field and positive-interface candidate
+
+This addendum incorporates two narrow component studies without changing the
+registered reader gate or claiming whole-world progress. The [hypothesis-field
+pilot](HYPOTHESIS_FIELD_LEARNING.md) found that choosing among coherent
+whole-group interpretations beat pair-trained partition MAP on one held-out
+package split (145/190 versus 130/190 groups), but not on the first split after
+joint consistency was enforced (52/77 for both). Joint conditional training
+did not improve the first split. The external candidate hypotheses were
+hand-designed, covered 189/190 groups in hindsight, and the exact compiler
+remains a stronger semantic solution. The evidence supports testing globally
+coherent alternatives; it does not show autonomous hypothesis invention.
+
+The [positive-interface pilot](LEARNED_HYPOTHESIS_INTERFACES.md) found one
+exact rank-four interface for a supplied ALARM-network panel, including its
+tested observation withdrawals. A first-stable-pivot control also succeeded;
+the supplied target has four configurations and explains the useful separator.
+The learner received region and target scopes, and the exact network was
+available to the evaluator. It acquired 572-582 joint cells for 504 nominal
+retained factor scalars. Other panels had many invalid distributions and
+frequent withdrawal failures. These were observation-mask changes inside a
+fixed probabilistic model, not source corrections or learned scope discovery.
+The result is a conditional structural clue, not an efficiency or revision
+result.
+
+### Representation hypothesis
+
+Treat a hypothesis field as a pinned collection of source-versioned factors
+over competing interpretations, rather than a single pooled vector, a
+forced maximum-scoring graph, or a fixed inventory of supplied operators. A
+candidate factorization can be written as
+`W_v(h) = product_j psi_j(h[S_j]; e_j)`, where `h` is a joint interpretation,
+`S_j` is a region scope, `e_j` is a provenance-bearing evidence/version event,
+and each compatibility factor `psi_j` is nonnegative. For a late query or
+hypothetical operation `q`, a reasoner combines the factors to compare
+consequences across supported interpretations, returning witnesses and
+unresolved alternatives.
+
+Nonnegative compatibility is a useful structural constraint because signed
+approximations can yield invalid mass. It is not, by itself, calibrated
+probability, semantic truth, or coverage. Normalize to a posterior only when
+the hypothesis space and factor semantics justify that interpretation and
+calibration is measured. If coverage is incomplete, retain an explicit
+uncovered/unknown possibility; never normalize a known subset and treat its
+silence as evidence of absence. A source correction creates a new factor
+version and invalidates its dependent computations. Removing an observation
+mask from a fixed model is a different operation and cannot substitute for
+revision, rollback, restoration, or historical reads.
+
+The field and operator bank address different layers. A factor/separator
+structure describes how regions preserve and exchange constraints; operators
+propose or apply transformations to that structure. Keep both composable
+candidates. Prefer discovered positive separators over merely growing a flat
+operator inventory as the *world-structure hypothesis*, but retain exact
+incremental inference as the incumbent. A conventional compiler that finds
+the same structure or answers at lower full-lifecycle cost wins that case.
+Configuration spaces can still grow exponentially, and an approximate
+interface earns no credit from nominal factor size alone.
+
+### Minimum research sequence
+
+1. **Scope discovery:** use independently authored, versioned source histories.
+   Hide region, target, and operation identities from the learned proposer.
+   Query-blind maintenance must infer candidate scopes from source-grounded
+   co-observations and counterexamples, preserve conflicting alternatives, and
+   record the evidence supporting each factor. The evaluator may know the
+   answer; the learner cannot receive task seeds, destinations, or target labels.
+2. **Late composition:** after maintenance is frozen, reveal held-out queries
+   and edits that combine at least three discovered regions, including a rare
+   incompatible outcome. Require a witness-bearing consequence or explicit
+   uncertainty. Add source correction, withdrawal, restoration, and serialized
+   restart at fixed world pins; test historical reads and unrelated predictions.
+3. **Matched comparison:** give the positive field, a flat learned-operator
+   bank, an exact incremental relation/factor/circuit compiler, and a competent
+   text/context system the same source bytes, labels/oracle rights, revision
+   schedule, cache and factoring opportunities, model work, memory, and
+   abstention rights. Keep the ordinary-reader qualification and held gate
+   separate; this addendum does not authorize either.
+4. **Full accounting and stop rule:** report discovered-scope recall before
+   queries, late-consequence accuracy and selective coverage, invalid mass,
+   low-probability failures, provenance, revision locality, regression rate,
+   rollback/restart fidelity, and setup/acquisition/update/query/storage costs.
+   Do not promote if the gain depends on supplied scopes or hand-authored
+   hypotheses, fails on source revision, disappears against the exact
+   incremental control, or costs more over the measured workload. If discovery
+   is promising but exact inference is cheaper, retain the learned proposer as
+   a research component and credit the compiler for reasoning.
+
+The main unresolved design question is now concrete: can source-only learning
+discover a compact positive separator structure and retain the distinctions
+needed for unseen compositions and source revisions, with a measurable
+quality or lifecycle advantage over strong incremental inference? Until that
+is answered, this remains a candidate architecture for the larger persistent
+latent world, not its implementation.
