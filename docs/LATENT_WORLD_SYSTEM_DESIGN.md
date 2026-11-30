@@ -540,6 +540,23 @@ can open the root store directly. The fault matrix must pause between SQL
 `COMMIT` and barrier completion and demonstrate that concurrent readers,
 successors, retries, and GC cannot observe or act on the candidate.
 
+The enforcement boundary is not implemented. The repository has no root
+coordinator or composed `WorldOpenReceipt`; `NativeTaskWorldPin` is a narrower
+child-level binding. A process-local lock coordinates only code paths that
+honor it. If the supported Windows claim must exclude other processes running
+as the same user, a candidate boundary is a separate owner service whose
+service SID alone can read the root and child stores, with clients using an
+explicitly ACLed IPC endpoint and receiving no database paths or raw handles.
+Windows supports service-SID access control for service-owned objects and
+security descriptors for named pipes, but the default named-pipe DACL grants
+read access to Everyone and anonymous users; the endpoint needs a deliberate
+DACL. See [service SID documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info)
+and [named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+This service/ACL boundary is only a candidate and may require privileged
+installation; it is not present or qualified. Treat any no-bypass guarantee
+as unmet until the owner boundary and its ACLs are implemented and tested.
+Administrators remain within the trusted machine-management boundary.
+
 The retry contract must survive a later successor, not only an immediate
 read-back. Give each publication request a durable unique ID bound to its exact
 parent pin and candidate-manifest digest, and record it in the same durable
