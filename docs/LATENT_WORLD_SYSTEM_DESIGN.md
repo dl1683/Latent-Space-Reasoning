@@ -827,8 +827,16 @@ interface earns no credit from nominal factor size alone.
 
 ### Minimum research sequence
 
+A concrete independent consequence-oracle protocol is proposed in the
+[scope-discovery review follow-up](HYPOTHESIS_FIELD_SCOPE_DISCOVERY.md#review-follow-up-independent-consequence-oracle-protocol).
+It labels what is supportable from a pinned documentary world, preserves
+adjudicator disagreement and unknown coverage, and separates held labels from
+query-blind maintenance. It is design only: it creates no held packet or
+execution authority.
+
 1. **Scope discovery:** use independently authored, versioned source histories.
-   Hide region, target, and operation identities from the learned proposer.
+   Freeze source-family splits and adjudication before model-specific
+   exploration. Hide region, target, and operation identities from the learned proposer.
    Query-blind maintenance must infer candidate scopes from source-grounded
    co-observations and counterexamples, preserve conflicting alternatives, and
    record the evidence supporting each factor. The evaluator may know the
