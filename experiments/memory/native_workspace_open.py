@@ -19,6 +19,7 @@ class NativeWorkspaceOpenReceipt:
     file_count: int
     file_bytes_by_kind: tuple[tuple[str, int], ...]
     numeric_bytes_reserved: int
+    logical_rows_reserved: int
     row_reference_entries_reserved: int
     history_rows_reserved: int
     replay_units: int
@@ -36,8 +37,8 @@ class NativeWorkspaceOpenBudget:
     """Reserve reads and replay work before opening any publication material."""
 
     def __init__(self, *, max_file_bytes, max_files, max_read_bytes, max_numeric_bytes,
-                 max_row_references, max_history_rows, max_replay_units):
-        caps = (max_file_bytes, max_files, max_read_bytes, max_numeric_bytes, max_row_references,
+                 max_logical_rows, max_row_references, max_history_rows, max_replay_units):
+        caps = (max_file_bytes, max_files, max_read_bytes, max_numeric_bytes, max_logical_rows, max_row_references,
                 max_history_rows, max_replay_units)
         if any(type(value) is not int or value < 0 for value in caps) or max_file_bytes < 1:
             raise ValueError("native open budgets must be nonnegative integers with a positive file cap")
@@ -45,6 +46,7 @@ class NativeWorkspaceOpenBudget:
         self.max_files = max_files
         self.max_read_bytes = max_read_bytes
         self.max_numeric_bytes = max_numeric_bytes
+        self.max_logical_rows = max_logical_rows
         self.max_row_references = max_row_references
         self.max_history_rows = max_history_rows
         self.max_replay_units = max_replay_units
@@ -52,6 +54,7 @@ class NativeWorkspaceOpenBudget:
         self.file_count = 0
         self.file_bytes_by_kind = {}
         self.numeric_bytes_reserved = 0
+        self.logical_rows_reserved = 0
         self.row_reference_entries_reserved = 0
         self.history_rows_reserved = 0
         self.replay_units = 0
@@ -87,6 +90,11 @@ class NativeWorkspaceOpenBudget:
             self.numeric_bytes_reserved, size * copies, self.max_numeric_bytes, "numeric_bytes",
         )
 
+    def reserve_logical_rows(self, count):
+        self.logical_rows_reserved = self._reserve(
+            self.logical_rows_reserved, count, self.max_logical_rows, "logical_rows",
+        )
+
     def reserve_row_references(self, count):
         self.row_reference_entries_reserved = self._reserve(
             self.row_reference_entries_reserved, count, self.max_row_references, "row_references",
@@ -114,6 +122,7 @@ class NativeWorkspaceOpenBudget:
         return NativeWorkspaceOpenReceipt(
             status, pin, self.file_bytes_reserved, self.file_count,
             tuple(sorted(self.file_bytes_by_kind.items())), self.numeric_bytes_reserved,
+            self.logical_rows_reserved,
             self.row_reference_entries_reserved, self.history_rows_reserved, self.replay_units,
             tuple(sorted(self.replay_units_by_kind.items())), self.reader_fingerprint_runs,
         )

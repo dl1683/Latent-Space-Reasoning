@@ -211,12 +211,13 @@ class NativeWorkspace:
                 raise ValueError("native workspace pin is not committed in this history")
         return self._read(self._objects / pin.publication_seal, reader, pin)
 
-    def attach_bounded(self, reader, *, pin=None, max_files, max_read_bytes, max_numeric_bytes,
+    def attach_bounded(self, reader, *, pin=None, max_files, max_read_bytes, max_numeric_bytes, max_logical_rows,
                        max_row_references, max_history_rows, max_replay_units):
         """Open one pin under cumulative read and replay limits, returning a refusal receipt on exhaustion."""
         budget = NativeWorkspaceOpenBudget(
             max_file_bytes=self._max_bytes, max_files=max_files, max_read_bytes=max_read_bytes,
-            max_numeric_bytes=max_numeric_bytes, max_row_references=max_row_references,
+            max_numeric_bytes=max_numeric_bytes, max_logical_rows=max_logical_rows,
+            max_row_references=max_row_references,
             max_history_rows=max_history_rows, max_replay_units=max_replay_units,
         )
         try:
@@ -245,9 +246,9 @@ class NativeWorkspace:
                 raise ValueError("native shared numeric store is missing")
             shared = shared if shared is not None else SharedNativeRows(self._blocks, self._max_bytes)
             memory = _read_native_publication(directory, reader, **options, read_rows=shared.read_rows,
-                                              budget=budget, numeric_copies=2)
+                                              budget=budget, numeric_copies=3)
         else:
-            memory = read_native_publication(directory, reader, **options, budget=budget)
+            memory = read_native_publication(directory, reader, **options, budget=budget, numeric_copies=2)
         gate = getattr(memory._selective, "operand_admission", None)
         operators = getattr(memory._selective, "operator_inventory", ())
         observations = getattr(memory._selective, "operand_observations", ())

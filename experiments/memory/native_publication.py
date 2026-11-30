@@ -405,6 +405,18 @@ def _between(value, lo, hi):
     return type(value) is int and lo <= value <= hi
 
 
+def _logical_open_rows(header):
+    documents, derived = header.get("documents"), header.get("derived")
+    if type(documents) is not list or type(derived) is not list:
+        raise ValueError("native publication directory is malformed")
+    total = len(derived)
+    for record in documents:
+        if type(record) is not list or len(record) != 2 or type(record[1]) is not list:
+            raise ValueError("native publication span inventory is invalid")
+        total += len(record[1])
+    return total
+
+
 class _Rows:
     def __init__(self, data):
         self.data = data
@@ -897,7 +909,7 @@ def _restore(header, reader, raw, seal, scope):
 
 
 def read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, budget=None,
-                           numeric_copies=1):
+                           numeric_copies=2):
     """Attach a trusted publication to a matching live reader without backbone work."""
     return _read_native_publication(directory, reader, seal=seal, source_seal=source_seal,
                                     runtime_sha256=runtime_sha256, max_bytes=max_bytes,
@@ -910,7 +922,7 @@ def _read_flat_rows(root, size, *, budget=None):
 
 
 def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sha256, max_bytes, read_rows,
-                             budget=None, numeric_copies=1):
+                             budget=None, numeric_copies=2):
     for digest in (seal, source_seal, runtime_sha256):
         require_digest(digest)
     _enforce_limit(max_bytes)
@@ -953,6 +965,7 @@ def _read_native_publication(directory, reader, *, seal, source_seal, runtime_sh
         if not _between(rows_bytes, 0, max_bytes - len(manifest)):
             raise ValueError("native publication exceeds its byte allowance")
         if budget is not None:
+            budget.reserve_logical_rows(_logical_open_rows(header))
             budget.reserve_numeric_bytes(rows_bytes, copies=numeric_copies)
             raw = read_rows(root, rows_bytes, budget=budget)
         else:

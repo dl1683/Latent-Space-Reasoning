@@ -105,8 +105,8 @@ documented in the system design. This follow-up adds `NativeWorkspace.attach_bou
 and carries one child-open budget through flat/shared row loading, publication
 restoration, reader fingerprinting, and the operator and operand-observation
 history checks. It preserves the existing per-record validation and returns no
-memory on budget exhaustion. The budget reports reserved file, numeric, history,
-reference, and replay work. This is a source-level implementation milestone,
+memory on budget exhaustion. The budget reports reserved file, numeric, logical
+row, history, reference, and replay work. This is a source-level implementation milestone,
 not verified behavior: it has not been regression-tested or connected to a root
 `WorldOpenReceipt`. It does not claim total RAM or SQLite page-I/O limits. The
 append-only first-seen source-ID index remains a possible later optimization;

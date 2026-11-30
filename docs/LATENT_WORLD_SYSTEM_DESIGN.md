@@ -234,8 +234,8 @@ The existing writer constructor remains unchanged. `NativeWorkspace.attach_bound
 now offers the matching child-level refusal path: one budget follows publication
 manifests, flat or shared numeric rows, reader fingerprinting, and the history
 replays needed for operator and operand-observation validation. Its receipt
-reports cumulative file count and bytes, reserved numeric bytes, shared-row
-reference entries and history rows, and replay units. Budget exhaustion returns
+reports cumulative file count and bytes, reserved numeric bytes and logical
+rows, shared-row reference entries and history rows, and replay units. Budget exhaustion returns
 no memory object. Those counters bound the declared child-open work; they are
 not a total process RAM or SQLite page-I/O measurement, nor do replay units
 measure wall-clock latency across hardware. The new path has not yet been
