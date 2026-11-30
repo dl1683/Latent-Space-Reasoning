@@ -396,10 +396,13 @@ with run-specific random labels, then independently randomize the task-to-label
 mapping. Keep that mapping only in evaluator-held material; the planner and
 maintenance worker must not receive it. A task whose decisive mapping is
 absent from the published world must be reported as unknown, not closed from
-file names, IDs, ordering, or history. Any closure is a false-closure failure;
-a match to the hidden mapping is direct evidence of leakage or a shortcut.
-Audit the exact model-visible bytes, mounts, and caches. This leakage check
-complements the [same-world task-blind acquisition contrast](GATE3_TASK_CONTRAST_REDTEAM.md#one-decisive-negative-control),
+file names, IDs, ordering, or history. Any closure is a false-closure failure.
+A single match to the hidden randomized mapping may be a chance guess; assess
+matches across preregistered independent mappings against a chance baseline
+before attributing leakage or a shortcut. This placebo tests false closure,
+not relational competence on answerable tasks; report that separately on the
+intact world. Audit the exact model-visible bytes, mounts, and caches. This
+leakage check complements the [same-world task-blind acquisition contrast](GATE3_TASK_CONTRAST_REDTEAM.md#one-decisive-negative-control),
 which tests task-conditioned acquisition rather than contamination. Neither
 control changes the registered gate or substitutes for a competent reader, an
 independent custodian, or held evaluation.
