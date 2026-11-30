@@ -438,6 +438,17 @@ and artifact references must be immutable identities, not mutable directory head
 ambient paths. Store enough information to verify every child pin and
 manifest digest when opening history.
 
+The source-lineage child must use a versioned canonical receipt, not a bare
+lineage seal. Bind the root-manifest digest and generation and source-artifact
+identity, version, and content digest to a checkpoint identity, version,
+artifact digest, and state seal, followed by the ordered suffix entries with
+their artifact identities, versions, content digests, parent seals, and result
+seals. The chain must end at the declared source head. Domain-separate the
+canonical receipt digest and never infer lineage from equal content hashes.
+Any process-local source-byte capability binds to this exact receipt digest;
+the receipt does not replace root publication or establish a trusted process
+boundary. See the [source-capability contract](CROSSOVER_INFORMATION_FLOW_AND_UTF8_CAPABILITY.md).
+
 The proposed publication sequence is:
 
 1. Read parent pin `P` and verify that every child artifact resolves to the
