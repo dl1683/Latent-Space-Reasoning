@@ -596,13 +596,18 @@ absence.
 The apply stage consumes a selected handle from that address receipt and the
 same WorldPin. It runs the query-blindly maintained relation or computation
 over retained state and returns the resulting finding hypotheses, competing
-outcomes, uncertainty, operation/version, input and dependency witnesses,
-coverage state, exact source locator references, and measured cost. The
-planner then chooses which cited spans to verify through ordinary source
-reads. Those reads must match the operation receipt's source versions and
-scope. A stale pin, missing witness, incomplete coverage, or failed read keeps
-the finding provisional or unknown. Hypothetical edits run on disposable
-branches; they do not mutate the published world.
+outcomes, uncertainty, operation/version, input witnesses, coverage state,
+exact source locator references, and measured cost. Keep four records distinct:
+the execution trace of what actually ran; an AND/OR support circuit for jointly
+required and alternative verified derivations; the invalidation footprint for
+source, operator, and coverage changes that require rechecking; and the cost
+receipt for execution and any replacement work. A flat dependency union cannot
+substitute for the support circuit, and neither proves that an operation was
+actually executed. The planner then chooses which cited spans to verify through
+ordinary source reads. Those reads must match the operation receipt's source
+versions and scope. A stale pin, missing witness, incomplete coverage, or failed
+read keeps the finding provisional or unknown. Hypothetical edits run on
+disposable branches; they do not mutate the published world.
 
 This protocol is the target contract, not current implementation. The
 registered whole-world planner schemas expose search/read only. The
@@ -865,19 +870,62 @@ For a fresh software preflight, pass `--output` with a new summary path to the
 Require parseable termination, no missing critical needs, correct citations,
 and justified unknowns. Do not count scripted calls as model competence.
 
+### Gate 2a — Qualify the atomic root WorldPin
+
+Before full world-operation integration, qualify one bounded root opener and
+publisher over public fixtures. The root manifest must bind the exact source
+head and recoverable lineage, corpus frame configuration and journal
+revision/digest, native generation and publication pin, encoder/model and
+operator generations, dependencies, coverage, uncertainty, and parent pin.
+Validate the bounded manifest and fixed lengths before reading child payloads;
+check expected digests, replay the complete source/journal chain, and return
+one `WorldView` plus `WorldOpenReceipt` or no usable view. The receipt records
+reserved/spent resource work and measured or explicitly unavailable telemetry.
+
+Publication must have one durable root visibility point. A stale writer or
+crash before root commit leaves the parent visible; a committed revision
+reopens its exact children at historical pins after later updates. Exercise
+missing or mismatched children, bad digests, budget refusal, stale writers,
+interrupted publication, and historical opens. A child-level `NativeTaskWorldPin`
+already binds one `TaskWorld` to one sealed `NativeSourceMemory` over matching
+source bytes; it is useful for task-level checks, but it does not replace the
+root manifest or pass this gate. The root `WorldOpenReceipt` composition and
+cross-child publication transaction remain unimplemented; see [section
+3.5](#35-one-shared-worldpin-and-worldview) and [the root publication
+protocol](#36-crash-consistent-root-publication-proposed-first-cut).
+
 ### Gate 2b — Static world-operation integration preflight
 
-Before asking a model to plan, run the cheapest deterministic preflight over
-the actual task-world adapter and its registered tokenizer. Confirm that a
-typed need can reach the intended world operation, that the operation accepts
-a task-derived input rather than a fixture-supplied operation ID or direction,
-that the receipt binds its result to exact sources and the pinned world, and
-that final answers can cite multiple independent origins and express unknowns.
-Exercise source withdrawal/restoration, an unrelated region, historical reads,
-and a failed/truncated scan. This is a schema, reachability, and token-budget
-check only; it cannot establish learned planning or semantic support. The
-existing compact-wire-v2 six-source script is not this preflight and is not a
-planner result.
+After Gate 2a, run the cheapest deterministic preflight through the actual
+registered planner schema and tokenizer, opening one root-pinned `WorldView`.
+Exercise the staged `resolve_need` path: typed need to pre-read address receipt,
+planner selection of a returned opaque handle, application of the maintained
+operation, then selective exact-span verification. Every stage receipt binds
+the same root pin. The address receipt records its typed need, searched scope,
+candidates, coverage, uncertainty, alternatives, dependencies, and resource
+cost. The apply receipt records the operation/version, source scope and
+versions, input witnesses, execution trace, support circuit, invalidation
+footprint, coverage, uncertainty, and measured cost. Its support circuit must
+distinguish jointly required evidence from alternative derivations, while
+grouping repeated occurrences by source origin for withdrawal checks. The
+verification receipt binds each reopened span, source version, scope, and
+result to the apply receipt. The planner cannot receive evaluator routes,
+endpoints, operation IDs, evaluator-authored proof circuits, or numeric
+directions as task-time inputs.
+
+Check a composed finding with two alternative paths and a shared-origin
+control; remove and restore a used operation, withdraw one source while another
+path survives, then jointly withdraw all known support. If coverage is
+incomplete after the last known support disappears, require unknown rather
+than defeated. Also check a historical pin, an unrelated region, independent
+origins, a composed relation, and failed or truncated scans. See the [support
+redundancy diagnostic](ROUTE_REDUNDANCY_AND_CAUSAL_ATTRIBUTION.md) for the
+bounded graph control and its limitations. This is schema, reachability,
+receipt, and budget evidence; it cannot establish learned planning or semantic
+support. A check using only `NativeTaskWorldPin` may establish child-level
+binding but cannot pass the root WorldPin integration gate. The
+compact-wire-v2 six-source script is not this preflight and is not a planner
+result.
 
 ### Gate 3 — Small end-to-end addressing pilot
 
@@ -918,6 +966,15 @@ findings before any evaluator checker responds. Any supplied route, task
 leakage, false closure, unsupported citation, or no effect under removal
 rejects the mechanism claim. This pilot can choose whether a mechanism
 deserves a held study; it cannot establish corpus-scale success.
+
+The preregistered single-removal/restoration criterion remains binding: a null
+answer change on that intervention does not pass the causal gate. Record the
+execution trace, whether a different verified support circuit preserved the
+answer, and the replacement cost so a null answer is not mislabeled as proof of
+unused computation. This accounting does not rescue a failed causal result.
+Conditional multi-removal interventions belong only in a separately
+preregistered future development panel, with contingencies fixed in advance
+and matched controls; never select them after viewing held outcomes.
 
 ### Gate 4 — Held revision-to-task comparison
 
