@@ -13,10 +13,31 @@ Three competing mechanisms: (1) private generations at unique final paths + expl
 * Microsoft [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) describes file-buffer flushes and a privileged volume-handle form. It does not supply an explicit portable equivalent of POSIX parent-directory fsync for arbitrary non-admin Windows applications. Opening a directory with BACKUP_SEMANTICS does not establish a crash-persistence guarantee. Volume flush is a candidate barrier, not a proved namespace guarantee.
 * [CreateFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilea) describes NTFS metadata flush for operations associated with write-through requests and warns that hardware may not honor hardware-cache write-through. Do not infer that opening one file write-through orders every later rename, ancestor-directory creation, or journal deletion. [File caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching) distinguishes file data and metadata.
 * [MoveFileEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa) explicitly describes the flush for copy-and-delete with WRITE_THROUGH. Avoid cross-volume copy, replace, and deferred moves. Root publication does not need a directory rename at all: reserve a unique generation ID, write directly to its final private path, close and seal; the root is the only visibility index. A same-volume rename if retained must occur before the namespace barrier and must not overwrite any retained object.
-* **SQLite VFS caveat:** the generic [synchronous matrix](https://www.sqlite.org/pragma.html#pragma_synchronous) says EXTRA adds a directory sync after DELETE-mode journal unlink. The Win32 VFS source is a separate contract: [SQLite source snapshot](https://github.com/sqlite/sqlite/blob/9b0f74e9615f1c79e43fa876b84f8a5952030e8a/src/os_win.c), see winDelete; an [independent SQLite bug report, Nov 15](https://sqlite.org/bugs/info/18763d52406038b85e81d0137cb680bcda59bd6c4a8c9fc5334f605a230a8f0b?t=c) identifies the ignored syncDir argument and missing creation-path directory sync, corroborated by the [older Chromium vendored SQLite source](https://chromium.googlesource.com/chromium/src/+/d298cced6cc286e96b181b2dca0f9affd9c6468d/third_party/sqlite/src/src/os_win.c). The forum report is not a vendor guarantee; inspect the actual pinned runtime source/VFS before choosing journal settings. Merely reading back synchronous=EXTRA cannot demonstrate that a directory barrier ran.
+* **SQLite VFS caveat:** the generic [synchronous matrix](https://www.sqlite.org/pragma.html#pragma_synchronous) says EXTRA adds a directory sync after DELETE-mode journal unlink. The Win32 VFS source is a separate contract: the [observed SQLite 3.50.4 source](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/os_win.c#L5346-L5358) marks `syncDir` unused in `winDelete`; a [later pinned source snapshot](https://github.com/sqlite/sqlite/blob/9b0f74e9615f1c79e43fa876b84f8a5952030e8a/src/os_win.c) has the same behavior. An [independent SQLite bug report, Nov 15](https://sqlite.org/bugs/info/18763d52406038b85e81d0137cb680bcda59bd6c4a8c9fc5334f605a230a8f0b?t=c) identifies the ignored `syncDir` argument and missing creation-path directory sync, corroborated by the [older Chromium vendored SQLite source](https://chromium.googlesource.com/chromium/src/+/d298cced6cc286e96b181b2dca0f9affd9c6468d/third_party/sqlite/src/src/os_win.c). The forum report is not a vendor guarantee; inspect the actual pinned runtime VFS before choosing journal settings. Merely reading back `synchronous=EXTRA` cannot demonstrate that a directory barrier ran.
 * [SQLite atomic commit assumptions](https://www.sqlite.org/atomiccommit.html) include truthful flushes and storage behavior; [WAL format](https://www.sqlite.org/walformat.html) describes checkpoint and sidecar deletion lifecycle. WAL/FULL is a candidate for root durability, not a magic barrier for external files or first-time WAL creation. Do not use TxF as a portability shortcut.
 
 Current code at reviewed head: native_workspace.py lines 149–154 opens rollback DELETE and sets FULL, and corpus_binding_journal.py lines 779–782/906–908 does the same; corpus bounded open lines 814–838. Existing child APIs can be used privately, not as the root authority. A child can lose its most recent commit before publication without harming P, provided it cannot mutate P and Q is not exposed; child state must be finalized, reopened and verified before root publication.
+
+### Current shell runtime probe (not Gate 2a qualification)
+
+On 30 November 2026, the checkout's default `python` resolved to CPython
+3.13.14. Its standard-library `sqlite3` reported SQLite 3.50.4 and source ID
+`2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45e20a3`,
+matching the [official 3.50.4 release record](https://www.sqlite.org/releaselog/3_50_4.html).
+The observed `python.exe` SHA-256 was
+`EF8F51028AC5329641985112F8EFB1C2D4C47C86B8011DDF7E6FAE21E2B4E5A1`; the
+`_sqlite3.pyd` SHA-256 was
+`FF76E7C20008FA59E8CD9C6BB8EC47F689A2CC2DC0C9B8AD9E19572B37B9D7DB`.
+Reported compile options included `MUTEX_W32`, `DEFAULT_SYNCHRONOUS=2`,
+`DEFAULT_WAL_SYNCHRONOUS=2`, and `DEFAULT_MMAP_SIZE=0`. The CPython
+3.13.14 binding calls `sqlite3_open_v2` with a null VFS name, leaving VFS
+selection to SQLite ([binding source](https://github.com/python/cpython/blob/v3.13.14/Modules/_sqlite/connection.c#L238-L245)).
+`sqlite3_vfs_find` was not exported from this `_sqlite3.pyd`, so this probe did
+not identify the selected VFS by runtime introspection. It queried only an
+in-memory connection; it did not open a child or root database, and it does
+not show the interpreter selected by a future runner or service. Pin the
+actual coordinator binary, VFS, root pragmas, and child connection settings
+when those components exist.
 
 ## Candidate protocol, conditional on qualified barriers
 
