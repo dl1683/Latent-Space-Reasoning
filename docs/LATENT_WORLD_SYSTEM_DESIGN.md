@@ -859,6 +859,19 @@ nonlexical bridge, a scope/conflict case, and a missing-premise case, plus an
 unrelated side finding. Compare maintained, worker-off RAG, exact join,
 fixed-operation, and no-world arms.
 
+Before interpreting a model miss, distinguish a short supported route known to
+the evaluator (a certificate) from whether any sound observation-contingent
+policy can discover the answer using the planner's legal observations and full
+resource budget. For public development tasks, use the
+[planner-policy feasibility diagnostic](PLANNER_POLICY_FEASIBILITY.md) to
+audit finite observation/receipt trees and report certificate feasibility,
+policy feasibility, and learned-policy performance separately. Keep evaluator
+routes out of planner and maintenance inputs. If no supported-finding policy
+fits the declared interface and budget, classify that as an interface/budget
+limitation and revise resources equally across arms before attributing a model
+failure. This is an attribution diagnostic, not a registered-gate change or
+authorization to access held inputs.
+
 For attribution, the first model-generated planner arm runs over the exact
 incremental world; scripted routes remain wire preflights only. This isolates
 task-need inference and semantic action selection from learned state dynamics.
