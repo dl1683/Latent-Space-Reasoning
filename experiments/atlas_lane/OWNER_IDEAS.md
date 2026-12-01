@@ -53,3 +53,8 @@
 - **Evaluate the harness+atlas LOOP on the final grounded answer,** not single-shot ranker recall at one budget. Single-measurement kill bars on one-shot retrieval are the wrong gate for this system.
 - **For E2E-0:** let the agent issue multiple atlas calls (multiple interpretations, iterative follow-ups) within a total budget. Report the answer quality per arm. The flat-search arm gets the same multi-call freedom, so the comparison stays fair.
 - **For the reader and other components:** judge them by whether they help the loop, for example by surfacing a different useful interpretation or a missed region. A component can be weak alone and still useful when called repeatedly.
+
+## 2026-12-01 ~10:15 EST: keep the multi-query idea SIMPLE (owner)
+- The atlas returns natural-language output to the harness.
+- The harness queries it 3–4 times, or with 3–4 alternative phrasings, to get multiple interpretations, then reconciles them.
+- That is all. No separate interpretation component, no latent-direction generation for this. Do not overcomplicate the build.
