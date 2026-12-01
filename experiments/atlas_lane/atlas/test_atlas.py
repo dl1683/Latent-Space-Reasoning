@@ -21,6 +21,7 @@ if str(ATLAS_LANE) not in sys.path:
 
 import atlas as atlas_pkg
 from atlas.core import (
+    _authority_gap_messages,
     Atlas,
     ENC_FULL_ROOT,
     IntegrityError,
@@ -72,6 +73,33 @@ class DeterministicTopicEncoder(BaseEncoder):
 
     def encode_units(self, texts):
         return self._encode(texts)
+
+
+class TestSampledAuthorityGaps(unittest.TestCase):
+    def run_statuses(self, statuses):
+        return _authority_gap_messages([{"region_id": "R001", "statuses": statuses}])
+
+    def test_no_markers(self):
+        for statuses in ({}, {"active": 1}, {"recorded": 1}, {"unspecified": 1},
+                         {"draft": 1}, {"withdrawn": 0}, {"unwithdrawn": 1}):
+            self.assertEqual(self.run_statuses(statuses), [])
+
+    def test_mixed(self):
+        self.assertIn("withdrawn", self.run_statuses({"active": 1, "withdrawn": 1})[0])
+
+    def test_derived(self):
+        self.assertIn("active; superseded (derived)",
+                      self.run_statuses({"active; superseded (derived)": 2})[0])
+
+    def test_case(self):
+        self.assertIn("REPEALED", self.run_statuses({"REPEALED": 1})[0])
+
+    def test_no_absence_claim(self):
+        for statuses in ({"withdrawn": 1, "unspecified": 2}, {"not withdrawn": 1},
+                         {"superseded": 2}):
+            msg = self.run_statuses(statuses)[0]
+            self.assertNotIn("only", msg)
+            self.assertIn("not a finding about replacement availability", msg)
 
 
 class TestDateNormalization(unittest.TestCase):
