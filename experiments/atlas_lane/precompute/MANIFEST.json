@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-01T20:25:35.306834+00:00",
+  "updated_utc": "2026-12-01T22:39:33.986285+00:00",
   "data_root": "C:/Users/devan/lsr_atlas_data/enc_full",
   "encoders": {
     "bge_isolated": {
@@ -1091,14 +1091,19 @@
     {
       "corpus": "icici_full",
       "encoder": "nomic_isolated",
-      "status": "in_progress",
+      "status": "complete",
       "documents": 17170,
       "units": 4732633,
-      "encoded_units": 2640536,
       "roster_sha256": "04b9c3e18af70558a123aad7d752177b58d827f4c987fb18a1909d7b4d810d9c",
       "roster_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/roster.jsonl",
       "array_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/nomic_isolated/vectors.npy",
-      "array_sha256": null,
+      "array_sha256": "8a8c2f18f68b17c56c5026da5c43f9d6370adb73fb8db34462e11cece2954de1",
+      "array_shape": [
+        4732633,
+        768
+      ],
+      "array_dtype": "float16",
+      "array_bytes": 7269324416,
       "settings": {
         "model": "nomic",
         "mode": "isolated",
@@ -1118,6 +1123,53 @@
         "max_batch_size": 256,
         "max_batch_tokens": 8192,
         "slice_units": 25000
+      },
+      "throughput": {
+        "units_per_s": 686.66,
+        "tokens_per_s": 12530.9,
+        "encode_wall_s": 6892.257,
+        "attended_tokens": 86366145,
+        "at_token_limit": 57,
+        "late_windows": 0,
+        "windowed_documents": 0,
+        "source_tokens": 0,
+        "units_over_isolated_cap": 0,
+        "peak_allocated_bytes": 1116874752,
+        "peak_reserved_bytes": 5448400896,
+        "chunk_count": 11,
+        "training_tokens": 0
+      }
+    },
+    {
+      "corpus": "icici_full",
+      "encoder": "nomic_late",
+      "status": "in_progress",
+      "documents": 17170,
+      "units": 4732633,
+      "encoded_units": 1416285,
+      "roster_sha256": "04b9c3e18af70558a123aad7d752177b58d827f4c987fb18a1909d7b4d810d9c",
+      "roster_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/roster.jsonl",
+      "array_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/nomic_late/vectors.npy",
+      "array_sha256": null,
+      "settings": {
+        "model": "nomic",
+        "mode": "late",
+        "repo": "nomic-ai/nomic-embed-text-v1.5",
+        "revision": "e9b6763023c676ca8431644204f50c2b100d9aab",
+        "code_revision": "7710840340a098cfb869c4f65e87cf2b1b70caca",
+        "model_dtype": "bfloat16",
+        "doc_prefix": "search_document: ",
+        "query_prefix": "search_query: ",
+        "pooling": "late_span_mean",
+        "max_positions": 2048,
+        "halo_fraction": "1/8",
+        "padding_side": "right",
+        "normalization": "l2_fp32",
+        "output_dtype": "float16",
+        "dim": 768,
+        "max_batch_windows": 32,
+        "max_batch_tokens": 8192,
+        "slice_target_windows": 500
       }
     }
   ]

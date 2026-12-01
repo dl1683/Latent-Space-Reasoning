@@ -9,7 +9,6 @@ from time import monotonic
 
 import numpy as np
 
-from orientation import NEIGHBOURS
 from stage0 import ATLAS, KEY_MATERIAL, digest, guard, read, words
 from schema import allowed
 
@@ -147,14 +146,6 @@ class ICICIWorld:
             scores = values.flatten().cpu().numpy()
         scores[~self.enabled] = -np.inf
         return scores, np.argsort(-scores, kind="stable")
-
-    def neighbourhood(self, query, vector):
-        with self.lock:
-            _, dense = self._dense(vector)
-            rows = dense[:NEIGHBOURS]
-            with self.torch.inference_mode():
-                vectors = self.vectors[self.torch.as_tensor(rows, device="cuda")].float().cpu().numpy()
-        return rows, vectors
 
     def order(self, arm, query, vector):
         if arm != "search":

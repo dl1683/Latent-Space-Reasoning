@@ -1,0 +1,71 @@
+{
+  "arms": [
+    "deterministic",
+    "hydrogen",
+    "neon",
+    "qwen3_1.7b",
+    "qwen3_4b"
+  ],
+  "atlas_pins": {
+    "dolphin_alex": "2faa471237373e2fa4fcfabd78e6fdf5899ef26d9b6a0f30dc5a90506c5da4a6",
+    "icici_full": "79ce10d2f3da8ec0a8c030ea12f2de21dd069c31cd0b255a68f607f7f5f56530",
+    "musique_dev_full": "61877346fa916e83a8331e71419298be66f95009e40a8d9f30d3335cde2f10bd",
+    "rfc_g0": "de38c4417a32d756a9c891c59ccc091c53496b2ff6d2d6d8e68c4f999aa5dee7",
+    "rfc_http_cache": "8cadc8a4197a915d58775480b5d2299949c31b47d7a03311f0e295df7da409fb"
+  },
+  "bundles_path": "C:\\Users\\devan\\lsr_atlas_data\\atlas_interpret_v1\\bundles.json",
+  "created_utc": "2026-12-01T22:43:34.341471+00:00",
+  "files": {
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\backends.py": "e7dbed4fb2dc8fb12cb10b4110c31207728eab40889932c15a5e415a31a3d5c9",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\benchmark.py": "f0a55c127b3d383cf993ecfbe22fb6c04117d05fdca405ca6e35da609e606bca",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\grade_maps.py": "37778497f260c0713ca17e68e91663e84fb18e3dc052ad6cc4246e780e984e6b",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\local_gpu.py": "a06b154bcd813be28208da60ffa09d5dc0d6dad94ba6ae18bc17a68f997af864",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\prompts.py": "2f5ac39a08aa54cc2685b1c96ce8a86941a5c4c1df81fdf849fc59ae05716fba",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\records.py": "43cd2541f40ce7196810ded0aa898787fd54b0f71d83402a7ff62a607474d17d",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\atlas\\interpret\\render.py": "8574f25b4bc415ff586ea12274d37649e63777c32710de7b516c2c666b9d7b36",
+    "C:\\Users\\devan\\lsr_atlas_data\\atlas_interpret_v1\\bundles.json": "08873a2cd2d25bd6f9318928b756b6a162e0040a7249d0aea7c4bb146fa45691"
+  },
+  "grader_model": "gemini-4-hydrogen-medium",
+  "local_models": {
+    "qwen3_1.7b": "Qwen/Qwen3-1.7B@70d244cc (nf4)",
+    "qwen3_4b": "Qwen/Qwen3-4B@1cfa9a72 (nf4)"
+  },
+  "notes": "20 distinct development tasks (5 Stage 0, 5 RFC lifecycle G0/hist-G0/G2-role/G4/G5, 10 ICICI). stage0/icici_rehearsal/24 uses Stage 0's exact question and 3 initial phrasings against the verified canonical A/atlas icici_full build and is disjoint from the 10 ICICI tasks. Strictly 0 raw text bytes read during bundle extraction; all 5 atlases prebuilt & verified. Rev2: qwen3_1.7b moved from bf16 (OOM at 4.75/5.03 GiB allowed under 6 GB eval guard on full-seq SDPA prefill) to 4-bit NF4 + exact lossless 512-token chunked prefill (logits_to_keep=1) for both local models.",
+  "phrasing_source_hashes": {
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\icici\\judge-items.json": "39c5cfbb7e7ac6040b7ff6e07d245a7e49cc83e981ec7279c1ad147dc3d0c4e6",
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\icici\\result.json": "017177fcfebe91871235445f39149d3cfabfeb2d3a734a9f16fdf3c494d53fb7",
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\stage0\\judge-items.json": "026e22bfe71d087316c62cb0a33faadd9781c3d692453a3a77453568762d2691",
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\stage0\\result.json": "dd2cf99ee4f369cb0c5060ac24998223096dcde7cf54019ae9926fc1075fc4c4",
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\stage1\\judge-items.json": "6cec27438a8f0ec1612c6876014913c23e9f06b9768cda93646278a23a3900ca",
+    "C:\\Users\\devan\\lsr_atlas_data\\e2e0\\owner-hydrogen-atlas-final-20261201\\stage1\\result.json": "ea250a3d273cc2d7c4c4f7a778f0e893c672693d9a84fa20d5c567f02ec81d5e"
+  },
+  "protocol": "atlas_interpret_phase_a_v1",
+  "strong_models": {
+    "hydrogen": "gemini-4-hydrogen-medium",
+    "neon": "gemini-4-neon-low"
+  },
+  "task_count": 20,
+  "task_ids": [
+    "stage0/dolphin_alex/alex/015",
+    "stage0/dolphin_alex/alex/032",
+    "stage0/musique_eval80/2hop__647996_551681",
+    "stage0/musique_eval80/2hop__776377_857193",
+    "stage0/icici_rehearsal/24",
+    "rfc/G0",
+    "rfc/historical-G0",
+    "rfc/G2-role",
+    "rfc/G4",
+    "rfc/G5",
+    "icici/q01",
+    "icici/q03",
+    "icici/q06",
+    "icici/q07",
+    "icici/q08",
+    "icici/q11",
+    "icici/q16",
+    "icici/q19",
+    "icici/q23",
+    "icici/q33"
+  ],
+  "training_tokens": 0
+}

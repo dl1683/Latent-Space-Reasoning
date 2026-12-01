@@ -5,7 +5,6 @@ import numpy as np
 
 from harness import BM25, flat_orders
 from judge import write
-from orientation import NEIGHBOURS
 from stage0 import MODEL, TOKEN, guard, read, smoke, words
 from revision import Workspace
 
@@ -46,10 +45,6 @@ class RFCWorld:
 
         dense = rank(self.vectors @ vector, self.keys)
         return dense if arm == "atlas_dense" else flat_orders(dense, self.lexical.score(query), self.keys)["rrf"]
-
-    def neighbourhood(self, query, vector):
-        rows = self.order("atlas_dense", query, vector)[:NEIGHBOURS]
-        return rows, self.vectors[rows]
 
     def location(self, row):
         locator = self.locators[row]

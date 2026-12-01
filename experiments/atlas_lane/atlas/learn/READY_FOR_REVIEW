@@ -1,0 +1,27 @@
+READY_FOR_REVIEW: A/atlas/learn Arm 2 Training Plan & Code
+Generated: 2026-12-01
+GPU-hours spent: 0.0 GPU-h (PLAN AND CODE ONLY; zero GPU training executed)
+
+Codex adversarial review status (gpt-6.2-sol, high reasoning):
+  - Review log: C:/Users/devan/lsr_atlas_data/atlas_learn/codex_review.md (27 findings)
+  - All 4 CRITICAL findings fixed in code (atomic lockfile budget reservation + finally accounting,
+    signed approval receipt + gpu_queue env + RAM/VRAM cap + fail-closed GPU thermal telemetry,
+    fold-local tr_tasks-only Arm 2(c) WSP init with zero val leakage, PriorScreen from immutable
+    dataset_tasks.json + Atlas title aliases + per-pair source audit).
+  - All HIGH & MEDIUM code findings fixed (bidirectional supersession Union-Find closure over all
+    envelopes, doc_cluster_id inner-CV isolation, OOF stacking on loop final Arm 1b refit, real
+    Iter-2 grade-*/graded.json ingestion, single-read zero-TOCTOU SHA-256 verification, MMR-aligned
+    Arm 1c promotion, exact listwise KL sum + graded pairwise weights, executable S0/S1 gates).
+
+Artifacts ready for Antigravity decision-maker & final verification:
+  - A/atlas/learn/TRAIN_PLAN.md
+  - A/atlas/learn/train_common.py
+  - A/atlas/learn/train_distill_selector.py  (Arm 2a: region & term selection distillation; does NOT duplicate A/atlas/interpret text rendering)
+  - A/atlas/learn/train_encoder_adapter.py   (Arm 2b identity-init & Arm 2c fold-local WSP-init contrastive latent adapter on corpus-internal positives)
+  - A/atlas/learn/test_learn.py              (CPU-only unit & boundary verification suite, 0.0 GPU-h)
+
+Required gates BEFORE any GPU launch:
+  [ ] 1. Antigravity decision-maker signs off on A/atlas/learn/TRAIN_PLAN.md and issues signed approval receipt JSON
+  [ ] 2. Final Codex verification pass confirms clean resolution of all blockers
+  [ ] 3. Sufficient multi-iteration loop supervision accumulated (>=120 supervised tasks for Arm 2a; Arm 2b/2c ready on persisted Atlases)
+  [ ] 4. Job queued exclusively via astra/lm/baseline/queue.txt with ASTRA_GPU_QUEUE_ACTIVE=1 and astra/tools/thermal_guard.py active
