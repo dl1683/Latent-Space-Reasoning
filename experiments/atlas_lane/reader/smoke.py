@@ -14,17 +14,28 @@ import time
 HERE = Path(__file__).resolve().parent
 SUTRA = Path("C:/Users/devan/Projects/AI Moonshots/moonshot-sutra")
 DATA = Path("C:/Users/devan/lsr_atlas_data")
-D2 = DATA / "probes/space/d2-v3"
-RUN = DATA / "reader/smoke-v1"
+D2_V3 = DATA / "probes/space/d2-v3"
+D2 = DATA / "probes/space/d2-v4"
+RUN = DATA / "reader/smoke-d2-v4"
 PANELS = ("dolphin_alex", "musique_eval80", "icici_rehearsal")
-PERCENTS = (1, 3, 5, 10)
+BUDGETS = (20, 50, 100, 250, 500)
+GATE_U = 100
+CONTROL_ROWS = ("flat_dense", "bm25", "dense_bm25_union", "dense_bm25_rrf")
+SMOKE = HERE / "SMOKE_D2_V4.json"
+FREEZE = HERE / "FREEZE_D2_V4.json"
+S0_RESULT = HERE / "s0_d2_v4_results.json"
+S1_RESULT = HERE / "s1_d2_v4_results.json"
 BENCH = HERE.parent / "bench"
 SPACE = HERE.parent / "probes/space"
-PANEL_FREEZE = SPACE / "FREEZE.json"
+PANEL_FREEZE = D2 / "FREEZE.json"
 
 sys.path[:0] = [str(path) for path in (BENCH, SPACE, SUTRA)]
-from build_panels import words
+from lexical import words, zero_overlap
 from schema import checked
+from score import bm25
+
+sys.path.insert(0, str(HERE.parents[2]))
+from experiments.memory.verified_source_tool import SourceSpan, VerifiedSourceTool
 
 
 def digest(path):
@@ -71,7 +82,7 @@ def write_freeze(path, files, **fields):
 
 
 def vector_paths(name):
-    root = Path(read_json(D2 / f"pointer-nomic-{name}.json")["path"])
+    root = Path(read_json(D2_V3 / f"pointer-nomic-{name}.json")["path"])
     checked(root, DATA / "enc" / name / "nomic")
     return root / "meta.json", root / "doc-mean.npy", root / "query-mean.npy"
 
@@ -85,15 +96,12 @@ def normalized(array):
 
 def input_panel(name):
     path = D2 / (name + ".json")
-    hashes = read_json(PANEL_FREEZE)["sha256"]
-    check_hash(path, hashes[path.as_posix()])
-    for source in (BENCH / "loaders.py", BENCH / "schema.py", SPACE / "build_panels.py"):
-        check_hash(source, hashes[source.as_posix()])
     panel = read_json(path)
     meta_path, docs_path, queries_path = vector_paths(name)
     meta = read_json(meta_path)
-    text = [row["text"] for row in panel["units"]]
-    questions = [row["question"] for row in panel["tasks"]]
+    previous = read_json(D2_V3 / (name + ".json"))
+    text = [row["text"] for row in previous["units"]]
+    questions = [row["question"] for row in previous["tasks"]]
     if [identity(text), identity(questions)] != meta["input_ids"]:
         raise ValueError(f"{name}: cache order/content differs from D2 panel")
     for file in (docs_path, queries_path):
@@ -102,14 +110,25 @@ def input_panel(name):
     queries = np.load(queries_path, allow_pickle=False).astype(np.float32)
     if vectors.shape != (len(text), 768) or queries.shape != (len(questions), 768):
         raise ValueError(f"{name}: cache dimensions differ from D2 panel")
-    return panel, normalized(vectors), normalized(queries)
+    # Exact ID and text join: ICICI v4 is explicitly permuted, and row count alone is insufficient.
+    old_units = {row["id"]: (i, row["text"]) for i, row in enumerate(previous["units"])}
+    old_tasks = {row["id"]: (i, row["question"]) for i, row in enumerate(previous["tasks"])}
+    def remap(rows, old, field):
+        if len(old) != len(rows) or {row["id"] for row in rows} != old.keys():
+            raise ValueError(f"{name}: cache ID set drift")
+        if any(old[row["id"]][1] != row[field] for row in rows):
+            raise ValueError(f"{name}: cache content drift")
+        return [old[row["id"]][0] for row in rows]
+    return (panel, normalized(vectors[remap(panel["units"], old_units, "text")]),
+            normalized(queries[remap(panel["tasks"], old_tasks, "question")]))
 
 
 def choose_tasks(name, panel):
     fit = set(panel["notes"].get("fit", ()))
     eligible = ((i, task) for i, task in enumerate(panel["tasks"]) if task["id"] not in fit)
-    return sorted(eligible, key=lambda pair: sha256(
-        f"atlas-reader-smoke-v1:{name}:{pair[1]['id']}".encode()).digest())[:24]
+    return sorted(eligible, key=lambda pair: (
+        name == "icici_rehearsal" and pair[1]["id"] not in {"21", "23", "24", "26", "27", "30"},
+        sha256(f"atlas-reader-smoke-v1:{name}:{pair[1]['id']}".encode()).digest()))[:24]
 
 
 def build_one(name):
@@ -127,16 +146,11 @@ def build_one(name):
     sums = np.zeros((count, vectors.shape[1]), dtype=np.float32)
     np.add.at(sums, assignments, vectors)
     means = sums / sizes[:, None].astype(np.float32)
-    unit_index, source_index = {}, defaultdict(list)
+    unit_index = {unit["id"]: i for i, unit in enumerate(panel["units"])}
+    source_index = defaultdict(list)
     for i, unit in enumerate(panel["units"]):
-        if unit["id"] in unit_index:
-            raise ValueError("Duplicate evidence unit")
-        unit_index[unit["id"]] = i
         source_index[unit["document_id"]].append(i)
-
-    def regions(indices):
-        return sorted({int(assignments[i]) for i in indices})
-
+    unit_words = [words(row["text"]) for row in panel["units"]]
     tasks = []
     for index, task in choose_tasks(name, panel):
         query_words = words(task["question"])
@@ -146,12 +160,12 @@ def build_one(name):
             local = [unit_index[uid] for uid in evidence["units"]]
             if not source or not set(local) <= set(source):
                 raise ValueError(f"{name}/{task['id']}: inconsistent source label")
-            groups["source"].append(regions(source))
-            groups["localized"].append(regions(local))
-            if zero := [i for i in local if not query_words & words(panel["units"][i]["text"])]:
-                groups["zero_overlap"].append(regions(zero))
-            if shared := [i for i in local if query_words & words(panel["units"][i]["text"])]:
-                groups["overlap"].append(regions(shared))
+            groups["source"].append(source)
+            groups["localized"].append(local)
+            if zero_overlap(query_words, (unit_words[i] for i in local)):
+                groups["zero_overlap"].append(local)
+            if evidence.get("authority"):
+                groups["authority"].append(local)
         tasks.append(dict(index=index, id=task["id"], question_sha256=identity(task["question"]),
                           groups=dict(groups)))
     if len(tasks) != 24:
@@ -171,14 +185,17 @@ def prepare():
 
     RUN.mkdir(parents=True, exist_ok=True)
     manifest = {name: build_one(name) for name in PANELS}
-    write_json(HERE / "SMOKE.json", manifest)
-    paths = [HERE / "smoke.py", HERE / "PROTOCOL.md", HERE / "SMOKE.json", PANEL_FREEZE,
-             BENCH / "loaders.py", BENCH / "schema.py", SPACE / "build_panels.py"]
+    write_json(SMOKE, manifest)
+    paths = [HERE / "smoke.py", HERE / "PROTOCOL_D2_V4.md", SMOKE, PANEL_FREEZE,
+             HERE / "ASSERTION_AUDIT.md", BENCH / "loaders.py", BENCH / "schema.py",
+             BENCH / "lexical.py", SPACE / "build_panels.py", SPACE / "score.py",
+             HERE.parents[2] / "experiments/memory/verified_source_tool.py"]
     for name in PANELS:
-        paths.extend((D2 / (name + ".json"), D2 / f"pointer-nomic-{name}.json", *vector_paths(name),
+        paths.extend((D2 / (name + ".json"), D2_V3 / (name + ".json"),
+                      D2_V3 / f"pointer-nomic-{name}.json", *vector_paths(name),
                       RUN / (name + ".npz")))
-    write_freeze(HERE / "FREEZE.json", paths, stage="SMOKE/S1", seed=371,
-                 libraries={name: version(name) for name in ("numpy", "scikit-learn")})
+    write_freeze(FREEZE, paths, stage="SMOKE/S1", seed=371, budgets=BUDGETS,
+                 gate_u=GATE_U, libraries={name: version(name) for name in ("numpy", "scikit-learn")})
 
 
 def whiten(vectors, queries, means):
@@ -190,75 +207,161 @@ def whiten(vectors, queries, means):
     return normalized((queries - center) @ transform), normalized((means - center) @ transform)
 
 
-def rank_cases(scores, entry, assignments):
-    ranks = np.empty(len(scores), dtype=np.int32)
-    order = np.argsort(-scores, kind="stable")
-    ranks[order] = np.arange(1, len(scores) + 1)
-    sizes = np.bincount(assignments)
-    group_ranks = {kind: [int(ranks[g].min()) if g else None for g in groups]
+def source_tool(panel, root=D2 / "sources"):
+    return VerifiedSourceTool(root, {key: row["version"] for key, row in panel["sources"].items()})
+
+
+def open_unit(tool, unit):
+    pointer = SourceSpan(unit["document_id"], unit["version"], unit["start_byte"],
+                         unit["end_byte"], unit["span_sha256"], unit["start"], unit["end"])
+    receipt = tool.verify(pointer)
+    if receipt["status"] != "VERIFIED_SOURCE_BYTES":
+        raise ValueError(f"{unit['id']}: {receipt['status']}")
+    return receipt
+
+
+def verify_candidates(panel, indices, tokenizer, accounting=None):
+    tool, units = source_tool(panel), panel["units"]
+    observed = [] if accounting is None else accounting
+    for i in indices:
+        unit = units[i]
+        row = open_unit(tool, dict(unit, version=panel["sources"][unit["document_id"]]["version"]))
+        if row["text"] != unit["text"]:
+            raise ValueError(f"Verified span differs from the embedding input: {unit['id']}")
+        observed.append((row["source_bytes_read"], row["returned_utf8_bytes"],
+                         len(tokenizer.encode(row["text"], add_special_tokens=False, verbose=False))))
+    return observed
+
+
+def stable_rank(scores):
+    return np.argsort(-scores, kind="stable")
+
+
+def union_prefix(dense, lexical):
+    # Balanced alternating union, deduplicated before opening. Prefixes give exact U.
+    return list(dict.fromkeys(int(i) for pair in zip(dense, lexical, strict=True) for i in pair))
+
+
+def flat_orders(dense_score, lexical_score):
+    dense, lexical = stable_rank(dense_score), stable_rank(lexical_score)
+    rank_dense, rank_lexical = dense.argsort() + 1, lexical.argsort() + 1
+    return dict(flat_dense=dense, bm25=lexical, dense_bm25_union=union_prefix(dense, lexical),
+                dense_bm25_rrf=stable_rank(1 / (60 + rank_dense) + 1 / (60 + rank_lexical)))
+
+
+def region_order(scores, assignments, dense_score):
+    # Rank regions first. Within an admitted region order its members by the
+    # same flat cosine. A large region may resume after the budget frontier.
+    rank = stable_rank(scores).argsort()
+    return np.lexsort((np.arange(len(assignments)), -dense_score, rank[assignments]))
+
+
+def complete_valid(groups, found):
+    return bool(groups) and all(not found.isdisjoint(group) for group in groups)
+
+
+def rank_cases(order, entry, panel, tokenizer):
+    max_units = min(max(BUDGETS), len(panel["units"]))
+    order = [int(i) for i in order[:max_units]]
+    if len(order) != max_units or len(set(order)) != max_units:
+        raise ValueError("Budgeted order must open unique units")
+    costs = np.asarray(verify_candidates(panel, order, tokenizer), dtype=np.int64).cumsum(axis=0)
+    members = {i: rank for rank, i in enumerate(order, 1)}
+    group_ranks = {kind: [min((members.get(i, max_units + 1) for i in g), default=None) for g in groups]
                    for kind, groups in entry["groups"].items()}
-    k_for_complete = {}
-    for kind, ranks_for_group in group_ranks.items():
-        valid = [rank for rank in ranks_for_group if rank is not None]
-        k_for_complete[kind] = dict(all=max(valid) if len(valid) == len(ranks_for_group) else None,
-                                    attainable=max(valid, default=None))
-    return dict(id=entry["id"], group_ranks=group_ranks, k_for_complete=k_for_complete,
-                opened_units={p: int(sizes[order[:math.ceil(p * len(scores) / 100)]].sum())
-                              for p in PERCENTS})
+    budgets = {}
+    for cap in BUDGETS:
+        count = min(cap, max_units)
+        source_bytes, span_bytes, tokens = map(int, costs[count - 1])
+        budgets[str(cap)] = dict(opened_units=count, source_bytes_read=source_bytes,
+                                 returned_bytes=span_bytes, returned_tokens=tokens)
+    return dict(id=entry["id"], group_ranks=group_ranks, budgets=budgets)
 
 
-def summarize(rows, regions, units):
-    def groups_at(kind, k):
-        lists = [row["group_ranks"].get(kind, []) for row in rows]
-        nonempty = [ranks for ranks in lists if ranks]
-        flat = [rank for ranks in nonempty for rank in ranks]
-        hit = sum(rank is not None and rank <= k for rank in flat)
-        complete = sum(all(rank is not None and rank <= k for rank in ranks)
-                       for ranks in nonempty)
-        return dict(hits=hit, total=len(flat), complete=complete, tasks=len(nonempty))
+def summarize(rows):
+    def measure(kind, cap):
+        groups = [r["group_ranks"].get(kind, []) for r in rows]
+        localized = [[rank for rank in rr if rank is not None] for rr in groups]
+        complete = [bool(rr) and all(rank <= cap for rank in rr) for rr in localized]
+        flat = [rank for rr in localized for rank in rr]
+        return dict(hits=sum(rank <= cap for rank in flat), total=len(flat),
+                    complete=sum(complete), tasks=sum(bool(rr) for rr in localized),
+                    complete_all=sum(ok and len(rr) == len(avail)
+                                     for ok, rr, avail in zip(complete, groups, localized, strict=True)),
+                    all_tasks=sum(bool(rr) for rr in groups),
+                    unlocalized=sum(len(rr) - len(avail)
+                                    for rr, avail in zip(groups, localized, strict=True)))
+    return {str(cap): dict(metrics={kind: measure(kind, cap)
+                     for kind in ("source", "localized", "zero_overlap", "authority")},
+                     cost={k: sum(row["budgets"][str(cap)][k] for row in rows)
+                           for k in rows[0]["budgets"][str(cap)]}) for cap in BUDGETS}
 
-    results = {}
-    for percent in (*PERCENTS, 100):
-        k = math.ceil(percent * regions / 100)
-        results[str(percent)] = dict(regions=k, metrics={
-            kind: groups_at(kind, k) for kind in ("source", "localized", "zero_overlap", "overlap")},
-            mean_unit_fraction=(float(np.mean([row["opened_units"][percent] for row in rows])) / units
-                                if percent != 100 else 1.0))
-    return results
+
+def paired(rows, controls):
+    def hits(row, kind, cap):
+        return {i for i, r in enumerate(row["group_ranks"].get(kind, []))
+                if r is not None and r <= cap}
+    def complete(row, cap):
+        ranks = [r for r in row["group_ranks"]["localized"] if r is not None]
+        return bool(ranks) and all(r <= cap for r in ranks)
+    result = {}
+    for name, reference in controls.items():
+        pairs = list(zip(rows, reference, strict=True))
+        if any(a["id"] != b["id"] for a, b in pairs):
+            raise ValueError("Paired tasks differ")
+        result[name] = {str(cap): [
+            dict(id=a["id"], complete_delta=int(complete(a, cap)) - int(complete(b, cap)),
+                 evidence={kind: dict(gained=sorted(hits(a, kind, cap) - hits(b, kind, cap)),
+                                      lost=sorted(hits(b, kind, cap) - hits(a, kind, cap)))
+                           for kind in ("localized", "zero_overlap", "authority")})
+            for a, b in pairs] for cap in BUDGETS}
+    return result
+
+
+def lexical_scores(panel, tasks):
+    return bm25([row["text"] for row in panel["units"]],
+                [panel["tasks"][entry["index"]]["question"] for entry in tasks])
 
 
 def score(expected):
-    verify_freeze(HERE / "FREEZE.json", expected)
-    manifest = read_json(HERE / "SMOKE.json")
-    s0 = read_json(HERE / "s0_results.json")
+    verify_freeze(FREEZE, expected)
+    manifest = read_json(SMOKE)
+    s0 = read_json(S0_RESULT)
     if not s0["passed"] or s0["smoke_freeze_sha256"] != expected:
         raise ValueError("S1 requires a passing S0 receipt on this SMOKE freeze")
+    from reader import load_tokenizer
+
+    tokenizer = load_tokenizer()
     results = {}
     start = time.monotonic()
     for name in PANELS:
-        _, vectors, queries = input_panel(name)
-        entry = manifest[name]
+        panel, vectors, queries = input_panel(name)
+        tasks = manifest[name]["tasks"]
         with np.load(RUN / (name + ".npz"), allow_pickle=False) as atlas:
             means, assignments = atlas["means"], atlas["assignments"]
-        query = queries[[task["index"] for task in entry["tasks"]]]
+        query = queries[[task["index"] for task in tasks]]
         white_query, white_means = whiten(vectors, query, means)
-        methods = {"cosine": (query, normalized(means)), "white_cosine": (white_query, white_means)}
-        results[name] = {}
-        for method, (left, right) in methods.items():
-            rows = [rank_cases(s, task, assignments)
-                    for s, task in zip(left @ right.T, entry["tasks"], strict=True)]
-            summary = summarize(rows, len(means), len(vectors))
-            source = summary["100"]["metrics"]["source"]
-            if source["hits"] != source["total"] or source["complete"] != 24:
-                raise ValueError(f"{name}: exhaustive region oracle missed a source obligation")
-            results[name][method] = dict(summary=summary, per_task=rows)
-            print(name, method, summary["5"], flush=True)
-    write_json(HERE / "s1_results.json", dict(freeze_sha256=expected, s0_sha256=digest(
-        HERE / "s0_results.json"), wall_s=time.monotonic()-start, gpu_s=0, training_tokens=0,
-        by_corpus=results))
+        dense, lexical = query @ vectors.T, lexical_scores(panel, tasks)
+        arms = defaultdict(list)
+        for task, d, b, raw, white in zip(tasks, dense, lexical, query @ normalized(means).T,
+                                         white_query @ white_means.T, strict=True):
+            orders = flat_orders(d, b)
+            orders["region_cosine"] = region_order(raw, assignments, d)
+            orders["region_white_cosine"] = region_order(white, assignments, d)
+            for method, order in orders.items():
+                arms[method].append(rank_cases(order, task, panel, tokenizer))
+        results[name] = {method: dict(summary=summarize(rows), per_task=rows,
+                                     paired=paired(rows, {key: arms[key] for key in CONTROL_ROWS
+                                                          if key != method}))
+                         for method, rows in arms.items()}
+        print(name, {key: arm["summary"][str(GATE_U)]["metrics"]["localized"]
+                     for key, arm in results[name].items()}, flush=True)
+    write_json(S1_RESULT, dict(passed=True, freeze_sha256=expected, s0_sha256=digest(S0_RESULT),
+                               wall_s=time.monotonic()-start, gpu_s=0, training_tokens=0,
+                               by_corpus=results))
 
 
-def cpu_guard(action):
+def cpu_guard(action, *, allow_gpu_overlap=False):
     import threading
     import psutil
     from astra.tools import cpu_lock
@@ -268,7 +371,7 @@ def cpu_guard(action):
         return vm.total - vm.available
 
     while used() + 8e9 > 50e9 or not cpu_lock.try_acquire_cpu_lock(
-            "atlas-reader", reap_stale=False, timeout=2):
+            "atlas-reader", allow_gpu_overlap=allow_gpu_overlap, reap_stale=False, timeout=2):
         print("Waiting for CPU lock and <=50 GB RAM admission", flush=True)
         time.sleep(10)
     stop = threading.Event()

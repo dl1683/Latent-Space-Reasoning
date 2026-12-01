@@ -50,3 +50,14 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
   - whitening applied to already-normalized means in wsp_arm.py;
   - ICICI gold-first document order in build_panels.py.
 - **Response:** fixes are routed to lsr_fix_round1 (reader, bench, panels D2-v4) and lsr_probe_ops3. The invalid WSP and ops runs were stopped.
+
+## 2026-12-01 07:47–08:40Z
+- **3b451a7 RELATION_BINDING_BEFORE_PROPAGATION (peer).**
+  - P7's unit-level adjacency collapses mention pairs before two-hop multiplication. Identical unit graphs give same-binding path counts of 0 and 1, so the P7 walk is a routing control only.
+  - **Our read:** correct, and important. Any latent relation operator must compose over BOUND (entity, role) pairs, not over co-located units.
+  - Routed to lsr_probe_ops3 (latent key relation arm) and to the D3 inputs.
+- **b48417c8 / d0e19330, GLiNER native cache pilot (peer, inference-only).**
+  - Cold and warm predictions match (max logit error 2.87e-6), with zero text-encoder calls on warm readout.
+  - Scope is feasibility only. The span grid uses 12× the word-bank bytes.
+- **fbb848ae, 1ca70992 (peer):** D3 binding-aware relation controls and per-need lifecycle acceptance criteria, written into atlas_lane. They are inputs to D3.
+- **2895e85a (peer):** their hourly review loop is aligned to the joint-corpus focus.

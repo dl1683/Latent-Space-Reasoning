@@ -31,6 +31,7 @@ Percent triples give micro recall at **5 / 20 / 100** reads. `k100` is the first
 | BGE + Qwen3-Embedding RRF | 53.8/67.5/88.1 | 69.2/80.8/97.5 | 6.4/25.5/55.3 | 28/233 | 45/647 | 61/80 | 90.6 |
 | BGE + pre-RoPE RRF | 23.1/58.1/79.4 | 26.7/72.5/91.7 | 10.6/12.8/38.3 | 48.5/604 | 175.5/1239 | 50/80 | 84.4 |
 | BM25 reference | 41.9/53.8/66.9 | 55.8/71.7/89.2 | 0.0/0.0/0.0 | 269/4732 | 3596/4995 | 32/80 | 76.2 |
+| BGE + BM25 RRF (post-freeze) | 49.4/59.4/83.8 | 65.8/79.2/98.3 | 0.0/0.0/34.0 | 48.5/421 | 191/1576 | 55/80 | 88.1 |
 
 ### DolphinBench Alex
 
@@ -52,6 +53,7 @@ Percent triples give micro recall at **5 / 20 / 100** reads. `k100` is the first
 | BGE + Qwen3-Embedding RRF | 41.7/64.9/83.7 | 42.1/65.4/84.4 | 0.0/0.0/0.0 | 14.5/250 | 2638/3150 | 160/200 | 83.7 |
 | BGE + pre-RoPE RRF | 7.9/30.8/65.4 | 7.9/31.0/65.9 | 0.0/0.0/0.0 | 69/756 | 3100/3287 | 114/200 | 65.4 |
 | BM25 reference | 44.0/64.4/88.5 | 44.4/64.9/89.2 | 0.0/0.0/0.0 | 10.5/163 | 5000/5003 | 171/200 | 88.5 |
+| BGE + BM25 RRF (post-freeze) | 40.7/66.2/89.3 | 41.0/66.7/90.0 | 0.0/0.0/0.0 | 12/172 | 3632/3661 | 167/200 | 89.3 |
 
 ### Loong paper development slice
 
@@ -73,6 +75,7 @@ Percent triples give micro recall at **5 / 20 / 100** reads. `k100` is the first
 | BGE + Qwen3-Embedding RRF | 33.3/55.6/55.6 | 42.9/71.4/71.4 | 0.0/0.0/0.0 | 118/3240 | 2957/3240 | 2/6 | 100.0 |
 | BGE + pre-RoPE RRF | 0.0/33.3/55.6 | 0.0/42.9/71.4 | 0.0/0.0/0.0 | 197/4948 | 4749/4948 | 2/6 | 100.0 |
 | BM25 reference | 44.4/55.6/55.6 | 57.1/71.4/71.4 | 0.0/0.0/0.0 | 361.5/9583 | 6076/9583 | 2/6 | 100.0 |
+| BGE + BM25 RRF (post-freeze) | 44.4/55.6/66.7 | 57.1/71.4/85.7 | 0.0/0.0/0.0 | 120/4553 | 3760.5/4553 | 3/6 | 95.0 |
 
 ### ICICI rehearsal
 
@@ -94,6 +97,7 @@ Percent triples give micro recall at **5 / 20 / 100** reads. `k100` is the first
 | BGE + Qwen3-Embedding RRF | 26.0/50.0/64.0 | 31.0/59.5/73.8 | 0.0/0.0/7.7 | 57/2317 | 2607.5/7645 | 15/28 | 100.0 |
 | BGE + pre-RoPE RRF | 6.0/24.0/54.0 | 7.1/28.6/64.3 | 0.0/0.0/0.0 | 144.5/7994 | 6030.5/16952 | 13/28 | 100.0 |
 | BM25 reference | 20.0/32.0/56.0 | 23.8/38.1/66.7 | 0.0/0.0/0.0 | 117/2416 | 2023/5368 | 13/28 | 100.0 |
+| BGE + BM25 RRF (post-freeze) | 20.0/40.0/64.0 | 23.8/47.6/76.2 | 0.0/0.0/0.0 | 81.5/3286 | 3162/4645 | 14/28 | 100.0 |
 
 ## Encoding cost
 
@@ -150,5 +154,8 @@ The curated Sutra board `42f4aec6` was listed, searched for coverage, codecs and
 **Next D3 test.** Use the missed ICICI status/edition spans and MuSiQue zero-overlap hops as development cases; freeze a disjoint evaluation set before tuning the relation walk. Compare BM25, BGE, a deduplicated and deterministically interleaved BM25 ∪ BGE candidate list, and BM25 + BGE RRF as distinct proposal baselines; set a common total opened-evidence-token budget as primary and report opened units, duplicate/parent context, and both gains and losses against each single-channel arm. Then compare the strongest flat proposal and a bounded source envelope against three separate relation controls: the existing unit walk as a routing arm, an exact same-information binding join, and lazy latent endpoint compatibility that retains mention/binding identity through composition. A walk that collapses mentions to units cannot claim a same-entity two-hop result; the counterexample and algebra are in [the binding derivation](../../derivations/RELATION_BINDING_BEFORE_PROPAGATION.md). For an edge `head → tail`, the latent join should compare the first edge's `tail` with the second edge's `head` (`K(t₁,h₂)`) and retain source witnesses. Require endpoint survival, exact deciding-span and valid supporting-path recovery separately from source reach. Include role swaps and ambiguous same-unit mentions, and check that a supersession changes the current result while the old source pin remains reproducible. Charge setup, update, repair, query and fallback work to each arm.
 
 **D3 scoring and lifecycle acceptance.** Score each evidence need separately, including gains, losses, and unresolved coverage; report latent confidence as uncalibrated unless calibration is measured, and do not let a weak route certify absence. Only exact reads of pinned source spans can close a need. Keep the exact same-information binding join explicit as the key-graph control, distinct from both the collapsed unit walk and lazy latent endpoint compatibility. Under a fixed corpus/source pin, remove and restore a relation contribution, then apply a source revision, removal, and restoration; require current results to follow the active revision while prior pins remain reproducible. Charge initialization/ingest, update, repair, query, and fallback work to every arm.
+
+**Post-freeze addendum (sentinel 2026-12-01T07:01Z, item 2).** The BGE + BM25 RRF rows were not in the frozen arm list. They come from a separate driver, `C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/addendum/rrf_bge_bm25.py`, which checks this freeze and every pinned input digest, then imports `score.py`'s unchanged `matrices`, `bm25`, `ranks` and `p1_metrics`. It applies the same RRF constant of 60 used for the other fused rows and the same calibration exclusion. The driver reproduced the published BGE and BM25 rows exactly on all four panels. It ran on the CPU with 4 threads at below-normal priority, without the CPU timing lock, because the lock refuses while the GPU queue is busy and the rescore reports no timings. Output `addendum/p1-rrf-bge-bm25.json`, SHA-256 `37239cf2411fbc3557ae0e253aead6bb4d7e015cbce34df805327d8ee19e24b3`. Treat the row as development evidence chosen after seeing the frozen results.
+
 
 Run receipts and the labelled corpus JSONs are under `C:/Users/devan/lsr_atlas_data/probes/space/d2-v3`. Encodings are under `C:/Users/devan/lsr_atlas_data/enc`. The [table renderer](result_tables.py) regenerates all tables from the measured artifacts. Freeze SHA-256 `0ad84a458c1b30a53aa084d04be6185a1ced6c36763d42dcb60cd8e3e5065cd2`. P1 result SHA-256 `4741e7b2fdb933729cd19c2a2f3ef55aa6b4c60ba7af126ec3d333da53fdd680`. P5 result SHA-256 `f9fcce949da5b4dc5e6ab9851da7b81a49ddf1a0c9eb95f645d680e264680015`.

@@ -6,20 +6,23 @@ import math
 import os
 from pathlib import Path
 import statistics
+import tempfile
 import time
 
-from smoke import (DATA, D2, HERE, PANELS, RUN, check_hash, identity, read_json,
-                   verify_freeze, write_freeze, write_json)
+from smoke import (DATA, D2, FREEZE, HERE, PANELS, RUN, SMOKE, S0_RESULT,
+                   SourceSpan, VerifiedSourceTool, check_hash, identity, input_panel,
+                   read_json, verify_candidates, verify_freeze, write_freeze, write_json)
 
 LAYA = DATA / "reader/laya-44240c3"
 WEIGHT_SHA = "891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c"
 MODERNBERT = DATA / "reader/modernbert-large"
 MAX_RAM = 8e9
 TASK_BUDGET = 128
+S0_FREEZE = HERE / "S0_D2_V4_B_FREEZE.json"
 
 
 def freeze(fallback):
-    common = (HERE / "reader.py", HERE / "PROTOCOL.md", HERE / "FREEZE.json",
+    common = (HERE / "reader.py", HERE / "PROTOCOL_D2_V4.md", HERE / "S0_ORDER_AMENDMENT.md", FREEZE,
               D2 / "icici-full-size.json")
     if fallback:
         model_files = tuple(MODERNBERT / name for name in
@@ -37,7 +40,7 @@ def freeze(fallback):
 
 
 def freeze_path(fallback):
-    return HERE / ("S0_FALLBACK_FREEZE.json" if fallback else "S0_FREEZE.json")
+    return HERE / "S0_FALLBACK_D2_V4_FREEZE.json" if fallback else S0_FREEZE
 
 
 def claim_ok():
@@ -54,11 +57,17 @@ def claim_ok():
         raise MemoryError("Host RAM admission exceeds 50 GB")
 
 
+def load_tokenizer():
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(LAYA / "tokenizer", local_files_only=True)
+
+
 def load_laya():
     from safetensors import safe_open
-    from transformers import AutoTokenizer, ModernBertConfig, ModernBertModel
+    from transformers import ModernBertConfig, ModernBertModel
 
-    tokenizer = AutoTokenizer.from_pretrained(LAYA / "tokenizer", local_files_only=True)
+    tokenizer = load_tokenizer()
     config = ModernBertConfig.from_pretrained(LAYA / "encoder", local_files_only=True,
                                               attn_implementation="sdpa")
     if config.model_type != "modernbert" or config.num_hidden_layers != 28:
@@ -82,68 +91,160 @@ def load_modernbert():
     return tokenizer, encoder.eval().to("cuda")
 
 
+def parallel_option_masks(attention_mask, position_ids, option_ids, global_tokens, sliding_window):
+    """Laya's per-option mask with Atlas-wide visibility for task tokens."""
+    keys = attention_mask.bool()[:, None, :]
+    left, right = option_ids[:, :, None], option_ids[:, None, :]
+    full = keys & ~((left > 0) & (right > 0) & (left != right))
+    near = (position_ids[:, :, None] - position_ids[:, None, :]).abs() <= sliding_window
+    globally_visible = global_tokens[:, :, None] | global_tokens[:, None, :]
+    return {"full_attention": full[:, None],
+            "sliding_attention": (full & (near | globally_visible))[:, None]}
+
+
+def canonical_order(options):
+    """Deterministic byte order for a set of real numeric rows.
+
+    Equal options are interchangeable. Sorting projected payload bytes is
+    independent of source IDs, labels and the physical ordering supplied.
+    """
+    import numpy as np
+
+    if not options.is_contiguous():
+        options = options.contiguous()
+    rows = options.reshape(len(options), -1).view(torch.uint8).detach().cpu().numpy()
+    keys = rows.view(np.dtype((np.void, rows.shape[-1]))).ravel()
+    order = np.argsort(keys, kind="stable")
+    return torch.from_numpy(order).to(options.device)
+
+
+def option_frame(prefix, options, suffix):
+    """Use shared RoPE positions per option; physical option order is irrelevant."""
+    device = prefix.device
+    n, slots, width = options.shape
+    length = prefix.shape[0]
+    mixed = torch.cat((prefix, options.reshape(n * slots, width), suffix), dim=0)[None]
+    positions = torch.cat((torch.arange(length, device=device),
+                           (length + torch.arange(slots, device=device)).repeat(n),
+                           torch.arange(length + slots, length + slots + len(suffix), device=device)))[None]
+    return mixed, positions
+
+
+def contextualize(encoder, prefix, options, suffix, *, independent=False):
+    """Joint Atlas or truly disjoint task/region sequences with separate prefix states."""
+    if independent:
+        count, slots, width = options.shape
+        mixed = torch.cat((prefix.expand(count, -1, -1), options, suffix.expand(count, -1, -1)), dim=1)
+        positions = torch.arange(mixed.shape[1], device=mixed.device)[None].expand(count, -1)
+    else:
+        mixed, positions = option_frame(prefix, options, suffix)
+    if mixed.shape[1] > encoder.config.max_position_embeddings:
+        raise ValueError("Atlas exceeds the encoder limit and needs hierarchical routing")
+    # In the joint view every atlas token belongs to the same option, task and
+    # suffix are global, and region positions differ by at most one. The Laya
+    # masks above are therefore all True. SDPA's None is the exact all-True
+    # representation and avoids materializing a quadratic mask at 8192 slots.
+    masks = {"full_attention": None, "sliding_attention": None}
+    return encoder(inputs_embeds=mixed, attention_mask=masks, position_ids=positions).last_hidden_state
+
+
 class AtlasReader:
-    """Frozen-backbone inference with a trainable bridge and independent region logits."""
+    """Frozen encoder with a numeric region slot and optional matching unit slot."""
 
     def __init__(self, tokenizer, encoder, seed):
         self.tokenizer = tokenizer
         self.encoder = encoder
+        device = next(encoder.parameters()).device
         width = encoder.config.hidden_size
-        self.projector = torch.nn.Linear(768, width, bias=False, device="cuda")
-        self.head = torch.nn.Linear(width, 1, device="cuda")
-        generator = torch.Generator(device="cuda").manual_seed(seed)
-        torch.nn.init.normal_(self.projector.weight, std=math.sqrt(768 / width),
+        self.projector = torch.nn.Linear(768, width, bias=False, device=device)
+        self.head = torch.nn.Linear(width, 1, device=device)
+        generator = torch.Generator(device=device).manual_seed(seed)
+        typical_norm = encoder.get_input_embeddings().weight.detach().float().norm(dim=1).median().item()
+        torch.nn.init.normal_(self.projector.weight, std=typical_norm / math.sqrt(width),
                               generator=generator)
         torch.nn.init.normal_(self.head.weight, std=width ** -0.5, generator=generator)
         torch.nn.init.zeros_(self.head.bias)
-        self.projector.to(torch.bfloat16)
-        self.head.to(torch.bfloat16)
+        self.projector.to(encoder.dtype)
+        self.head.to(encoder.dtype)
 
     def task_ids(self, task):
         ids = self.tokenizer(task, return_tensors="pt", add_special_tokens=True)["input_ids"]
         if not 0 < ids.shape[1] <= TASK_BUDGET:
             raise ValueError(f"Task length outside the {TASK_BUDGET}-token budget: {ids.shape[1]}")
-        return ids.to("cuda")
+        return ids.to(next(self.encoder.parameters()).device)
 
-    def score(self, ids, codes):
-        text = self.encoder.get_input_embeddings()(ids)
-        numeric = torch.nn.functional.normalize(codes.float()).to(text.dtype)
-        mixed = torch.cat((text, self.projector(numeric).unsqueeze(0)), dim=1)
-        if mixed.shape[1] > self.encoder.config.max_position_embeddings:
-            raise ValueError("Atlas exceeds the encoder limit and needs hierarchical routing")
-        hidden = self.encoder(inputs_embeds=mixed).last_hidden_state
-        return self.head(hidden[0, ids.shape[1]:]).squeeze(-1)
+    def embed_frame(self, ids):
+        embedding = self.encoder.get_input_embeddings()
+        tail = ids.new_tensor([self.tokenizer.sep_token_id])
+        return embedding(ids[0]), embedding(tail)
 
+    def score(self, ids, codes, witness=None, *, independent=False):
+        prefix, suffix = self.embed_frame(ids)
+        options = codes[:, None] if witness is None else torch.stack((codes, witness), dim=1)
+        numeric = torch.nn.functional.normalize(options.float(), dim=-1).to(prefix.dtype)
+        projected = self.projector(numeric)
+        if independent:
+            states = contextualize(self.encoder, prefix, projected, suffix, independent=True)
+            return self.head(states[:, ids.shape[1]]).squeeze(-1).float()
+        order = canonical_order(numeric)
+        states = contextualize(self.encoder, prefix, projected[order], suffix)
+        scores = self.head(states[0, ids.shape[1]:-1:options.shape[1]]).squeeze(-1).float()
+        return scores[order.argsort()]
 
-    def score_hierarchy(self, ids, parent_codes, child_codes, parent_of_child, child_budget):
-        """Score a coarse atlas, then all children of the top parents that fit a second pass."""
+    def score_hierarchy(self, ids, parent_codes, child_codes, parent_of_child, child_budget, *, offset=0):
+        """Resume the priority-ordered child stream across unequal parent sizes."""
         from astra.tools.thermal_guard import thermal_pace
 
-        capacity = self.encoder.config.max_position_embeddings - ids.shape[1]
+        capacity = self.encoder.config.max_position_embeddings - ids.shape[1] - 1
         if not 0 < child_budget <= capacity or len(parent_of_child) != len(child_codes):
             raise ValueError("Invalid child budget or parent membership")
+        if not 0 <= offset < len(child_codes):
+            raise ValueError("Invalid child resume offset")
         if not bool(((parent_of_child >= 0) & (parent_of_child < len(parent_codes))).all()):
             raise ValueError("Child membership falls outside the coarse atlas")
         coarse = self.score(ids, parent_codes)
-        order = coarse.argsort(descending=True, stable=True)
-        sizes = torch.bincount(parent_of_child, minlength=len(parent_codes))
-        if not bool((sizes > 0).all()):
-            raise ValueError("Every coarse region must have children")
-        keep = order[sizes[order].cumsum(dim=0) <= child_budget]
-        child_ids = torch.where(torch.isin(parent_of_child, keep))[0]
-        if not len(child_ids):
-            raise ValueError("Highest-scoring parent exceeds the child budget")
+        rank = coarse.argsort(descending=True, stable=True).argsort()
+        child_ids = rank[parent_of_child].argsort(stable=True)[offset:offset + child_budget]
         thermal_pace(target_c=82)
         return child_ids, self.score(ids, child_codes[child_ids])
 
 
-def open_top_regions(scores, assignments, units, count):
-    """Harness boundary: top region ranks become exact units in the external source panel."""
-    if len(assignments) != len(units) or not 0 < count <= len(scores):
-        raise ValueError("Atlas and exact source panel do not align")
-    order = scores.argsort(descending=True, stable=True)[:count].cpu().tolist()
-    chosen = set(order)
-    return [unit for region, unit in zip(assignments, units, strict=True) if region in chosen]
+def witness_indices(dense_scores, assignments, n_regions):
+    """Return the flat argmax unit per region, with stable ascending unit-ID ties."""
+    import numpy as np
+
+    best = np.full(n_regions, -np.inf, dtype=dense_scores.dtype)
+    np.maximum.at(best, assignments, dense_scores)
+    indices = np.full(n_regions, len(assignments), dtype=np.int64)
+    candidates = np.flatnonzero(dense_scores == best[assignments])
+    np.minimum.at(indices, assignments[candidates], candidates)
+    if (indices == len(assignments)).any():
+        raise ValueError("Empty atlas region has no witness")
+    return indices
+
+
+def verify_source_canaries():
+    from hashlib import sha256
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        leaves = root / "leaves"
+        leaves.mkdir()
+        old, new = "α café".encode(), "β café".encode()
+        pointers = [SourceSpan.from_characters("doc", blob, 0, 1) for blob in (old, new)]
+        tools = [VerifiedSourceTool(root, {"doc": p.version_sha256}) for p in pointers]
+        for raw, pointer in zip((old, new), pointers, strict=True):
+            (leaves / (pointer.version_sha256 + ".txt")).write_bytes(raw)
+        checks = [tools[i].verify(pointers[j])["status"] for i, j in ((0, 0), (1, 1), (0, 1), (1, 0))]
+        old_path = leaves / (pointers[0].version_sha256 + ".txt")
+        old_path.write_bytes(new)
+        checks.append(tools[0].verify(pointers[0])["status"])
+        missing = VerifiedSourceTool(root, {"doc": sha256(b"missing").hexdigest()})
+        checks.append(missing.verify(SourceSpan.from_characters("doc", b"missing", 0, 1))["status"])
+        if checks != ["VERIFIED_SOURCE_BYTES", "VERIFIED_SOURCE_BYTES",
+                      "STALE", "STALE", "SOURCE_CHANGED", "MISSING"]:
+            raise ValueError(f"Pinned source canaries failed: {checks}")
+        return checks
 
 
 def verify_scores(scores, count):
@@ -151,12 +252,12 @@ def verify_scores(scores, count):
         raise ValueError(f"Expected {count} finite atlas logits, got shape {tuple(scores.shape)}")
 
 
-def timed(reader, ids, codes):
+def timed(reader, ids, codes, witness=None):
     from astra.tools.thermal_guard import thermal_pace
 
     thermal_pace(target_c=82)
     start = time.perf_counter()
-    scores = reader.score(ids, codes)
+    scores = reader.score(ids, codes, witness)
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
     verify_scores(scores, len(codes))
@@ -172,21 +273,21 @@ def run(expected, fallback):
     from astra.tools.gpu_guard import gpu_guard
 
     config = verify_freeze(freeze_path(fallback), expected)
-    smoke_sha = config["sha256"]["FREEZE.json"]
-    verify_freeze(HERE / "FREEZE.json", smoke_sha)
+    smoke_sha = config["sha256"][FREEZE.name]
+    verify_freeze(FREEZE, smoke_sha)
+    import smoke as smoke_module
+    smoke_module.np = np
     torch.set_num_threads(4)
     torch.set_num_interop_threads(1)
     started = time.monotonic()
     result = dict(passed=False, freeze_sha256=expected, smoke_freeze_sha256=smoke_sha,
                   torch=str(torch.__version__), transformers=transformers.__version__,
                   training_tokens=0, sizes=[], corpora={})
-    model_loaded = False
     try:
         with gpu_guard(max_gb=6, name="atlas_reader_s0", host_gb=8, apply_torch=False), torch.inference_mode():
             torch.cuda.set_per_process_memory_fraction(
                 config["torch_device_cap_bytes"] / torch.cuda.get_device_properties(0).total_memory)
             tokenizer, encoder = load_modernbert() if fallback else load_laya()
-            model_loaded = True
             result.update(model="answerdotai/ModernBERT-large" if fallback else "convaiinnovations/laya",
                           revision=config["revision"],
                           encoder=type(encoder).__name__, parameters=sum(p.numel() for p in encoder.parameters()),
@@ -199,12 +300,13 @@ def run(expected, fallback):
             soft = encoder(inputs_embeds=encoder.get_input_embeddings()(ids)).last_hidden_state
             error = float((native.float() - soft.float()).abs().max())
             result["id_embedding_max_abs"] = error
+            result["source_canaries"] = verify_source_canaries()
             if error > 0.02 or not math.isfinite(error):
                 raise RuntimeError("Native ID/embedding parity failed")
             alternate = ids.clone()
             alternate[:, 3] = reader.task_ids("eclipse")[0, 1]
             random = torch.Generator(device="cuda").manual_seed(config["seed"])
-            vector_count = result["context"] - ids.shape[1]
+            vector_count = result["context"] - ids.shape[1] - 1
             bank = torch.randn((vector_count, 768), generator=random, device="cuda", dtype=torch.bfloat16)
             reference, _ = timed(reader, ids, bank[:512])
             changed, _ = timed(reader, alternate, bank[:512])
@@ -216,6 +318,35 @@ def run(expected, fallback):
                                            changed_position_abs=float((reference-replaced)[0].abs()))
             if min(result["conditioning"].values()) <= 0:
                 raise RuntimeError("Atlas scoring ignores an input intervention")
+
+            permutation = torch.randperm(512, generator=random, device="cuda")
+            witness = bank[512:1024]
+            invariance = {}
+            for kind, extra in (("centroid", None), ("witness", witness)):
+                original, _ = timed(reader, ids, bank[:512], extra)
+                shuffled, _ = timed(reader, ids, bank[permutation],
+                                    None if extra is None else extra[permutation])
+                invariance[kind] = float((original[permutation] - shuffled).abs().max())
+            if max(invariance.values()) > 0.01:
+                raise RuntimeError(f"Region permutation changed mapped logits: {invariance}")
+            result["permutation_max_abs"] = invariance
+            prefix, suffix = reader.embed_frame(ids)
+            _, positions = option_frame(prefix, reader.projector(bank[:4, None]), suffix)
+            option_ids = positions.new_ones(positions.shape)
+            global_tokens = option_ids.bool()
+            global_tokens[:, len(prefix):-1] = False
+            option_ids[global_tokens] = 0
+            masks = parallel_option_masks(torch.ones_like(option_ids), positions, option_ids,
+                                          global_tokens, 1)
+            if not all(bool(mask.all()) for mask in masks.values()):
+                raise RuntimeError("Joint mask does not expose task tokens across all layers")
+            independent = reader.score(ids, bank[:4], independent=True)
+            intervened = bank[:4].clone()
+            intervened[0].neg_()
+            independent_changed = reader.score(ids, intervened, independent=True)
+            if not torch.equal(independent[1:], independent_changed[1:]):
+                raise RuntimeError("Independent regions can communicate through shared state")
+            result["independent_unchanged_regions"] = 3
 
             for count in (512, 1024, 4096, 8000, vector_count):
                 print(f"S0 length {count} + {ids.shape[1]}", flush=True)
@@ -230,39 +361,47 @@ def run(expected, fallback):
                 result["sizes"].append(item)
                 print(item, flush=True)
 
-            grouped = bank[:48].reshape(8, 6, 768)
-            parents = torch.arange(8, device="cuda").repeat_interleave(6)
-            selected, scores = reader.score_hierarchy(ids, grouped.mean(dim=1), bank[:48], parents, 18)
+            parents = torch.tensor([0]*30 + [1]*5 + [2]*13, device=bank.device)
+            parent_codes = torch.stack([bank[:48][parents == i].mean(dim=0) for i in range(3)])
+            first, scores = reader.score_hierarchy(ids, parent_codes, bank[:48], parents, 18)
+            second, second_scores = reader.score_hierarchy(ids, parent_codes, bank[:48], parents, 18, offset=18)
             verify_scores(scores, 18)
-            if len(torch.unique(parents[selected])) != 3:
-                raise ValueError("Hierarchical drill-down did not open three complete parents")
-            result["forced_hierarchy"] = dict(parents=8, total_children=48, nominated_children=len(selected))
+            verify_scores(second_scores, 18)
+            if len(torch.unique(torch.cat((first, second)))) != 36:
+                raise ValueError("Hierarchical drill-down did not resume correctly")
+            result["forced_hierarchy"] = dict(parent_sizes=[30, 5, 13], nominated_children=36)
 
-            smoke = read_json(HERE / "SMOKE.json")
+            manifest = read_json(SMOKE)
             for name in PANELS:
                 print(f"S0 corpus {name}", flush=True)
-                panel = read_json(D2 / (name + ".json"))
+                panel, vectors, queries = input_panel(name)
                 with np.load(RUN / (name + ".npz"), allow_pickle=False) as atlas:
                     means, assignments = atlas["means"], atlas["assignments"]
                 codes = torch.from_numpy(means).to("cuda")
-                times, lengths, opened = [], [], []
+                times, witness_times, lengths, opened = [], [], [], []
+                accounting = []
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
-                for task in smoke[name]["tasks"]:
+                for task in manifest[name]["tasks"]:
                     current = panel["tasks"][task["index"]]
                     if current["id"] != task["id"] or identity(current["question"]) != task["question_sha256"]:
                         raise ValueError("SMOKE question drift")
                     ids = reader.task_ids(current["question"])
+                    dense = queries[task["index"]] @ vectors.T
+                    witnesses = witness_indices(dense, assignments, len(means))
                     scores, seconds = timed(reader, ids, codes)
-                    units = open_top_regions(scores, assignments, panel["units"], count=1)
-                    if not units or any(not u["text"] or u["end"] - u["start"] != len(u["text"]) for u in units):
-                        raise ValueError("Exact source handoff failed")
+                    _, witness_s = timed(reader, ids, codes, torch.from_numpy(vectors[witnesses]).to("cuda"))
+                    chosen = np.flatnonzero(assignments == int(scores.argmax()))
+                    verify_candidates(panel, chosen[:20], tokenizer, accounting)
                     times.append(seconds)
+                    witness_times.append(witness_s)
                     lengths.append(ids.shape[1])
-                    opened.append(len(units))
+                    opened.append(min(len(chosen), 20))
                 result["corpora"][name] = dict(tasks=len(times), regions=len(means),
                     min_task_tokens=min(lengths), max_task_tokens=max(lengths), median_ms=statistics.median(times)*1000,
-                    opened_units_min=min(opened), opened_units_max=max(opened),
+                    witness_median_ms=statistics.median(witness_times)*1000,
+                    opened_units=sum(opened), source_bytes_read=sum(x[0] for x in accounting),
+                    returned_bytes=sum(x[1] for x in accounting), returned_tokens=sum(x[2] for x in accounting),
                     peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                     peak_reserved_bytes=torch.cuda.max_memory_reserved())
             result["passed"] = True
@@ -271,9 +410,8 @@ def run(expected, fallback):
         raise
     finally:
         result["runner_wall_s"] = time.monotonic() - started
-        receipt = "s0_results.json" if model_loaded or fallback else "s0_laya_load_attempt.json"
-        write_json(HERE / receipt, result)
-    Path(os.environ["ASTRA_QUEUE_OUTCOME"]).write_text("ran " + str(HERE / "s0_results.json"), encoding="utf-8")
+        write_json(S0_RESULT, result)
+    Path(os.environ["ASTRA_QUEUE_OUTCOME"]).write_text("ran " + str(S0_RESULT), encoding="utf-8")
 
 
 def main():

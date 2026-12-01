@@ -68,6 +68,7 @@ class Document:
     text: str
     source: str
     title: str = ""
+    turn_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,40 @@ class Corpus:
             if not task.question.strip() or not (task.rubric or task.exact):
                 raise ValueError(f"{task.id}: missing question or grading contract")
             for group in task.evidence:
-                if (group.mode not in {"any", "all"} or len(set(group.ids)) != len(group.ids)
+                if (not group.ids or any(not uid for uid in group.ids) or group.mode not in {"any", "all"} or len(set(group.ids)) != len(group.ids)
                         or not set(group.ids) <= self.documents.keys()):
                     raise ValueError(f"{task.id}: invalid evidence group {group.label}")
+
+
+
+@dataclass(frozen=True)
+class Unit:
+    """A half-open Unicode span in the decoded source object."""
+
+    id: str
+    document_id: str
+    source: str
+    start: int
+    end: int
+    text: str
+
+
+# Newlines also preserve independent source rows in tables and bibliographies.
+_UNIT_BOUNDARY = re.compile(r"\r\n?|\n|(?<=[.!?。！？])(?:(?<=。)|(?<=！)|(?<=？)|[ \t]+(?=[A-Z0-9“\"(]))")
+
+
+def evidence_units(document: Document, *, turn=False):
+    text = document.text
+    if turn and document.turn_spans:
+        ranges = document.turn_spans
+    else:
+        cuts = list(_UNIT_BOUNDARY.finditer(text))
+        ranges = zip([0, *(m.end() for m in cuts)], [*(m.start() for m in cuts), len(text)])
+    for left, right in ranges:
+        body = text[left:right]
+        start = left + len(body) - len(body.lstrip())
+        end = left + len(body.rstrip())
+        if start < end and any(c.isalnum() for c in text[start:end]):
+            yield Unit(f"{document.id}:{start}:{end}", document.id, document.source,
+                       start, end, text[start:end])
 

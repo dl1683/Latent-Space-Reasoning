@@ -1,7 +1,17 @@
-Atlas Reader S2 plan ready for coordinator review
+Atlas Reader fix round 1 — code and data ready for review, GPU validation pending
 
-Plan SHA-256 491438142a44fe24263eaea26ea1e96420679a76862c6325f4342013efac9b72
-S0 passed on the frozen 72-task panel. S1 raw cosine recovered complete source sets on 68/72 tasks at 5% of regions, compared with 62/72 after whitening.
-Review the matched WSP, random-initialized SGD, and WSP-initialized SGD design in TRAIN_PLAN.md against the raw receipts and code.
-Pending before any SGD are the scored WSP delegate receipt, frozen training executable and data/admission audit, and full adversarial approval.
-No training run has been submitted.
+Fix map against the 07:12Z adversarial receipts and peer reader review
+- Agy §6.1.3 and Codex #1 — build_panels.py:103 preserves individual assertions while deduplicating identical localized sets. build_panels.py:214 interleaves ICICI documents and corrects sampled weak anchors. ASSERTION_AUDIT.md:1 records the assertion-level checks.
+- Agy §6.1.3 — bench/lexical.py:12 defines the shared D2-v4 content terms and zero-overlap rule. bench/schema.py:112 rejects empty or unknown evidence IDs. bench/loaders.py:279 indexes MuSiQue paragraphs by official IDs.
+- Agy §6.1.1, Codex #1–2 and peer matched controls — smoke.py:245 separates flat cosine, BM25, union and RRF. smoke.py:263 verifies unique opens at 20/50/100/250/500 units and charges full-source bytes, span bytes and tokens. smoke.py:281 preserves localized, zero-overlap, authority and unresolved denominators. smoke.py:300 emits paired per-task results.
+- Codex #3 — build_panels.py:55 writes source revision and span hashes. smoke.py:214 uses VerifiedSourceTool. reader.py:226 exercises stale, same-byte-length, Unicode and missing-source cases.
+- Agy §6.1.2, §6.2.3, Codex #6 and peer isolation — reader.py:94–133 adapts Laya parallel masks, pins RoPE positions and sorts numeric rows against BF16 order effects. reader.py:183 has a separate task/region sequence for independent processing. reader.py:194 resumes skewed parents. reader.py:212 selects exact top matching unit witnesses. reader.py:322 asserts mapped logit invariance.
+- Agy §6.1.1 and Codex #6 — smoke.py:201 whitens raw means. wsp/wsp_arm.py uses official train and Morgan/Riley with disjointness checks at lines 79, 126 and 193. Contextual hidden targets and fitted heads are at lines 279 and 388. Same-slot random, pass-through and norm-matched shuffled controls start at line 346. Fidelity shares terminal SEP at line 414. The native graft uses choice type 0 at line 559. The root entry point dispatches to this runner.
+- Peer initialization attribution — TRAIN_PLAN.md fixes the parameter roster, split and stop rule across all three arms, each capped at one GPU-hour. SGD remains gated.
+
+Freeze
+- SMOKE d73f04110274481260d2d4e08e5ef93c21eeec0ad601a5a34849a8b47e50bb4f
+- S0 amended eaf19c960ec42e1db42da384bca97454025db452aadd8507717f60d2cb6a290e
+- Official S1 and WSP depend on prior passing receipts.
+
+Main-worker status — amended S0 is pending behind the active full-corpus Ops encode. Frozen CPU canaries passed on the pinned model and actual panel imports. No staged quality receipt is available yet.

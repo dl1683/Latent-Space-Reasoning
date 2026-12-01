@@ -40,18 +40,22 @@ def yaml_file(path: Path):
     return yaml.load(read(path), Loader=getattr(yaml, "CBaseLoader", yaml.BaseLoader))
 
 
-def dolphin(root: Path):
-    for persona in PERSONAS:
+def dolphin(root: Path, personas=PERSONAS):
+    for persona in personas:
         registry = root / "registry" / "personas" / persona
         sessions = yaml_file(registry / "life_sim.yaml")["sessions"]
         documents = {}
         for s in sessions:
             sid = str(s["id"]).zfill(6)
-            text = "\n".join(m if isinstance(m, str) else str(m.get("content", ""))
-                             for m in s["messages"])
+            turns = [m if isinstance(m, str) else str(m.get("content", "")) for m in s["messages"]]
+            text = "\n".join(turns)
             if text.strip():
+                start, spans = 0, []
+                for turn in turns:
+                    spans.append((start, start + len(turn)))
+                    start += len(turn) + 1
                 documents[sid] = Document(sid, text, f"registry/personas/{persona}/life_sim.yaml#{sid}",
-                                           s.get("narrative_date", ""))
+                                           s.get("narrative_date", ""), tuple(spans))
         facts = {str(f["id"]): f for f in yaml_file(registry / "facts.yaml")["facts"]}
         tasks = []
         for i in range(1, 201):
@@ -72,22 +76,28 @@ def dolphin(root: Path):
         yield Corpus(f"dolphin/{persona}", documents, tasks)
 
 
-def loong(root: Path):
+def loong(root: Path, *, select=None, limit=None, question_only=False):
     domains = {}
-    for row in json_lines(root / "loong.jsonl"):
+    admitted = 0
+    for line_number, row in enumerate(json_lines(root / "loong.jsonl"), 1):
+        if select is not None and not select(row):
+            continue
+        if limit is not None and admitted >= limit:
+            break
+        admitted += 1
         domain = row["type"]
         corpus = domains.setdefault(domain, Corpus(f"loong/{domain}", {}, []))
         ids = []
-        for body in row["doc"]:
+        for doc_index, body in enumerate(row["doc"]):
             key = hashlib.sha256(body.encode()).hexdigest()
             if key not in corpus.documents:
-                corpus.documents[key] = Document(key, body, f"loong.jsonl#{key}",
+                corpus.documents[key] = Document(key, body, f"loong.jsonl#row-{line_number}/doc/{doc_index}",
                                                  body.split("\n", 1)[0][:160])
             ids.append(key)
         gold = row["answer"]
         rubric = (GROUNDING + "\nCheck every required item, relationship and calculation "
                   "against the supplied answer facts. Equivalent format and reasoning are valid.")
-        question = f"{row['instruction']}\n\n{row['question']}"
+        question = row["question"] if question_only else f"{row['instruction']}\n\n{row['question']}"
         corpus.tasks.append(Task(row["id"], question,
                                  (Evidence("instance documents", tuple(dict.fromkeys(ids))),),
                                  rubric, gold=gold, tags=(row["language"], f"level-{row['level']}")))
@@ -214,8 +224,8 @@ def filing_evidence(domain, label, docs, meta):
         return [group(label, [key for key, row in meta.items()
                               if row.get("form") == form.group(1)
                               and (row["filingDate"] == date.group() if date else
-                                   (row["reportDate"] if form.group(1) == "10-K" else
-                                    row["filingDate"]).startswith(year))])]
+                                   (year is None or (row["reportDate"] if form.group(1) == "10-K" else
+                                    row["filingDate"]).startswith(year)))])]
     if "Form 8-K" in label:
         return [group(label, [key for key, row in meta.items() if row.get("form") == "8-K"
                               and row["filingDate"] in {"2026-04-01", "2026-04-22"}])]
@@ -248,4 +258,61 @@ def filing_evidence(domain, label, docs, meta):
     return [group(f"{label} — {sub}", [key for key in docs if key.startswith("ir/")
                                        and re.search(pattern, key, re.I)])
             for sub, pattern in rules[label].items()]
+
+
+
+MUSIQUE_DEV_SHA256 = "15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b"
+
+
+def musique_eval80(path: Path):
+    """Source pool of the historical DEV20/EVAL80 panel."""
+    source = checked(path)
+    if hashlib.sha256(source.read_bytes()).hexdigest() != MUSIQUE_DEV_SHA256:
+        raise ValueError("Unexpected MuSiQue development snapshot")
+    from itertools import islice
+
+    rows = islice((r for r in json_lines(source) if r["id"].startswith("2hop")), 100)
+    corpus = Corpus("musique/eval80", {}, [])
+    hops = {}
+    for row in rows:
+        ids = {}
+        paragraphs = {p["idx"]: p for p in row["paragraphs"]}
+        if len(paragraphs) != len(row["paragraphs"]):
+            raise ValueError(f"{row['id']}: duplicate paragraph index")
+        for p in paragraphs.values():
+            body = p["paragraph_text"]
+            title = p["title"]
+            key = hashlib.sha256((title + "\n" + body).encode()).hexdigest()
+            ids[p["idx"]] = key
+            corpus.documents.setdefault(key, Document(
+                key, body, f"{path.name}#{row['id']}/paragraphs/{p['idx']}/paragraph_text", title))
+        groups = tuple(Evidence(f"support paragraph {i}", (ids[i],))
+                       for i in ids if paragraphs[i]["is_supporting"])
+        for hop in row["question_decomposition"]:
+            hops[row["id"], ids[hop["paragraph_support_idx"]]] = hop["answer"]
+        if len(groups) != 2:
+            raise ValueError(f"{row['id']}: expected two supports")
+        corpus.tasks.append(Task(row["id"], row["question"], groups, GROUNDING))
+    if len(corpus.tasks) != 100:
+        raise ValueError("Incomplete MuSiQue panel")
+    return corpus, hops
+
+
+def icici_rehearsal(root: Path, questions: Path):
+    """Expose the published rehearsal prompts and manifest separately."""
+    rows = {}
+    for line in read(questions).splitlines():
+        match = re.fullmatch(r"\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|.*", line)
+        if match:
+            number, prompt = match.groups()
+            rows[int(number)] = prompt.replace("**", "")
+    if set(rows) != set(range(1, 32)):
+        raise ValueError("Unexpected rehearsal question bank")
+    return rows, {r["doc_id"]: r for r in json_lines(root / "manifest.jsonl")}
+
+
+def icici_document(root: Path, row):
+    source = checked(root / row["text_path"], root)
+    return Document(row["doc_id"], source.read_bytes().decode("utf-8-sig"),
+                    source.relative_to(root.resolve()).as_posix(), row["title"])
 

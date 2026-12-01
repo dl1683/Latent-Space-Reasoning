@@ -1,0 +1,42 @@
+{
+  "train_sha256": {
+    "C:\\Users\\devan\\.cache\\huggingface\\hub\\datasets--voidful--MuSiQue\\snapshots\\a7d9f9adf6191604fc67cde318ee1a86fcf7babc\\musique_ans_v1.0_train.jsonl": "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a",
+    "C:\\Users\\devan\\Projects\\benchmarks\\dolphinbench\\registry\\personas\\morgan\\facts.yaml": "7411cff08535c5f9f10f5944a49f53f1fd282de18b208e98bf75ffe991f82172",
+    "C:\\Users\\devan\\Projects\\benchmarks\\dolphinbench\\registry\\personas\\morgan\\life_sim.yaml": "e1eff9dec21a9896890fab0ea0e33fc0aa0ebcfb340718bd6444a4643d39a51e",
+    "C:\\Users\\devan\\Projects\\benchmarks\\dolphinbench\\registry\\personas\\riley\\facts.yaml": "765d079624b8e302368e07ebdd0363a7e52f83929346220e1603252f5422e232",
+    "C:\\Users\\devan\\Projects\\benchmarks\\dolphinbench\\registry\\personas\\riley\\life_sim.yaml": "5dde4904996511a29532e333eebb7626b70ecbee66f1e35dfc48edd59feef8e7"
+  },
+  "train_worlds": {
+    "dolphin_morgan": {
+      "tasks": 32,
+      "units": 3400,
+      "sources": 3400
+    },
+    "dolphin_riley": {
+      "tasks": 32,
+      "units": 5128,
+      "sources": 5128
+    },
+    "musique_train": {
+      "tasks": 32,
+      "units": 1833,
+      "sources": 561
+    }
+  },
+  "bridge_pairs": 1536,
+  "intersections": {
+    "units": 0,
+    "questions": 0,
+    "docs": 0,
+    "titles": 0,
+    "origins": 0
+  },
+  "exclusions": {
+    "morgan_excluded_question": 1,
+    "riley_excluded_question": 1,
+    "musique_excluded_paragraph": 27,
+    "musique_excluded_localization": 2
+  },
+  "training_tokens": 0,
+  "prepare_cpu_wall_s": 96.15091640001629
+}
