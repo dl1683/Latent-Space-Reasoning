@@ -1,5 +1,11 @@
 # Atlas lane: a whole-corpus latent map that guides a harness (coordinator lane, started 2026-12-01)
 
+**Historical plan.** The later [design program](DESIGN_PROGRAM.md) supersedes
+the build order below: full system construction waits for D5, internal controls
+run continuously, and the Atlas Reader is a separate fast-track design probe.
+Its training still requires the independent adversarial review rounds and
+budget limits in that program. Retain this file as context, not launch authority.
+
 **The owner's framing (2026-12-01):**
 - The latent system does not have to do everything. It works WITH a harness (an agent).
 - The easiest useful thing: ingest the ENTIRE corpus, even as a high-level approximation, so the harness can (a) skip the irrelevant and (b) find relevant evidence that brute-force search misses, including evidence that does not share the task's words.
@@ -30,7 +36,7 @@
 
 **Baselines:** the same harness and budget with strong BM25+dense search, and with an iterative RAG agent.
 
-## Steps (reordered by the owner, 2026-12-01: build the FULL system end to end first; baselines and comparisons LAST)
+## Historical steps (superseded by DESIGN_PROGRAM.md)
 1. Build the full system end to end (codex-full, lsr_build): ingest the whole corpus, build the map, expose harness tools, run an agent loop, and work on at least three real corpora.
 2. A design sprint: independent derivations of the simplest useful whole-corpus map (codex, agy, opus and the coordinator).
 3. Build the smallest map that can fail, using a pretrained encoder plus whole-corpus structure (themes, bridges, conflicts, neighbours) plus "where to look next" guidance for the harness.
