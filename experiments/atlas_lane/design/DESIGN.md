@@ -13,23 +13,25 @@ Phase D3 of [DESIGN_PROGRAM.md](../DESIGN_PROGRAM.md). Written 2026-12-01 by the
    - **Sound region skipping:** never saves flops (`probes/ops/REPORT.md:78-79`).
 2. **One relation result is real, and it is exact identity, not latent semantics.** On MuSiQue, an entity-identity bridge takes complete@20 from 29/80 to 56/80 (+27/−0, `probes/ops/REPORT.md:20-21`).
    - The contextual-vector version (55/80) gets there by reproducing that exact join. 60% of its links are same-key strings.
-   - Deleting its different-key edges *raises* it to 59/80, and 0/5 of its unique rescues were semantic aliases (`reviews/agy_review_20261201T1011Z.md:15, 33-51`; agy-only, **not yet sentinel-recomputed**).
+   - The sentinel confirms a fixed-eligibility same-key mask at 59/80, but rebuilding same-key eligibility gives 54/80; the 59 result also reflects eligibility/normalization. The reported 0/5 semantic-alias rescues remains agy-only (`sentinel/SENTINEL_20261201T1045Z.md:57-71`; `reviews/agy_review_20261201T1011Z.md:33-51`).
    - It does nothing on ICICI or Loong and costs −4 on Dolphin (`probes/ops/REPORT.md:57-61`).
 3. **The large measured headroom is NOT in vector fidelity.** It is in:
    - **Multi-step need formation.** Once the next need is known, plain dense finds 96% of MuSiQue misses and 84% of Dolphin misses in its top 20 (`probes/ops/REPORT.md:93-94`).
-   - **Document context lost at sentence encoding.** The ICICI withdrawal lines sit at ranks 1,575 and 3,713 while their circular titles sit at ranks 1 and 2 (`probes/space/REPORT.md:10`).
+   - **Document context lost at sentence encoding.** The ICICI withdrawal lines sit at ranks 1,575 and 3,713 while their circular titles sit at ranks 1 and 2 (`probes/space/REPORT.md:10`). P10 late chunking partly improves source-context retrieval at U=100, but loses at U=20 and fixed-token completeness (`probes/envelope/REPORT.md:1-27`).
    - **Authority and standing facts** that no query resembles. The ICICI withdrawal obligations stay at 2/4 and the latest-version obligation at 0/1 in all 14 P7 arms (`reviews/agy_review_20261201T1011Z.md:128`).
 4. **The design below commits only to mechanisms with measured value.** It is a source-pinned numerical **observation world** made of:
-   - dense unit vectors, with document envelopes as a frozen test;
+   - dense unit vectors, with isolated encoding as the baseline and late chunking as an unadopted candidate;
    - an exact typed-key channel;
    - an occurrence bank with a **bound** identity join;
    - a query-blind authority register;
    - per-need declared-frontier coverage;
    - WorldPin revision.
 
+   P10 makes late chunking worth carrying forward: Nomic reached 42/72 complete tasks at U=100 versus 38/72 isolated, but fell to 23 versus 28 at U=20 and to 4 versus 6 complete ICICI sets at 2,048 delivered tokens. The provenance-prefix arms failed their frozen gate. P10 measured unit retrieval with context from each source, not a joint-corpus index, relation binding or revision; isolated retrieval remains the default until a matched index test passes (`probes/envelope/REPORT.md:1-27`).
+
    Everything else is a ranked direction with a kill test (§4).
-5. **Next build step: the smallest end-to-end loop (§3), with no new mechanism.** A fixed agent harness answers the 72 SMOKE tasks:
-   - **three arms:** flat search tools, atlas tools, and no corpus;
+5. **Next discriminating test: qualify the joint corpus index.** Build isolated and late-chunked banks on the same pinned corpus, compare the retrieval and endpoint-binding controls in §4 at matched unit and token budgets, and measure per-need outcomes, complete answers, uncertainty and lifecycle cost. P10's component result is not a joint-index result. Use the fixed E2E harness in §3 as the answer and groundedness layer for this comparison, not as a substitute for the matched controls:
+   - **arms:** flat search tools, atlas tools, and no corpus, with the dense-only atlas ablation;
    - **grading:** blind and reference-free, with exact-citation reopening;
    - **revision:** one query-blind revision stream applied before the tasks are released.
 
@@ -55,10 +57,11 @@ Phase D3 of [DESIGN_PROGRAM.md](../DESIGN_PROGRAM.md). Written 2026-12-01 by the
 | `probes/low_rank_operator_and_stopping/REPORT.md` | Compressed operators; residual stopping falsified |
 | `probes/extract_decide/REPORT.md` | P7 extractors, P8 Laya medoids, P9 reader shape |
 | `probes/gliner_native_cache/REPORT.md`, `probes/packed_native_span_bank/README.md` | Cold/warm span-cache parity; source-free packed bank seam |
+| `probes/envelope/REPORT.md` | P10: late chunking improves some U=100 retrieval strata, loses at U=20 and fixed-token completeness; provenance prefixes fail the gate |
 | `reader/FIX_ROUND2.md`, `reader/PROGRESS.md` | S0/S1/WSP receipts on SMOKE |
 | `reviews/codex_review_20261201T1011Z.md`, `reviews/agy_review_20261201T1011Z.md` | The 10:11Z pair: label coupling, Hs/Hd, WSP fidelity, drift |
-| `sentinel/SENTINEL_20261201T0946Z.md` | Independent recomputation of P7 CPU and ops numbers |
-| `PEERS.md`, issue #6 through 10:46Z, `origin/research-review` to `26465a58` | Peer slices joint_corpus_v0/v1, joint_prose_v1, transport kernel |
+| `sentinel/SENTINEL_20261201T0946Z.md`, `sentinel/SENTINEL_20261201T1045Z.md` | Independent recomputation of P7 CPU and ops numbers; confirms the ctx3 same-key mask and rebuild distinction |
+| `PEERS.md`, issue #6 through 11:46Z, `research-review` through `f6caf48` | Peer slices joint_corpus_v0/v1, joint_prose_v1, transport kernel, revision backbone, RFC diagnostic and P10 results |
 | Sutra `astra/aof2/experiments/f2_hybrid_memory/REPORT.md`, `f3_pretrained_codec/REPORT.md` | Gist loses particulars (0/18); pretrained codecs carry meaning at zero SGD |
 
 **Curated board.** I listed board `42f4aec6`. A search found e619 ("selection of the right evidence is largely solved; using it is not"), which is the same lesson as §3. The board's `bb_synthesis` output was 94.6 KB, so I grep-read it for evidence-use, gist and exact-row entries (e618, e619, e661) and did **not** read it in full. No board entry covers atlas relations or binding.
@@ -139,17 +142,16 @@ Owner rule "failure means go deeper": each kill names the assumption that failed
 - **Claim under test.** The contextual layer-3 span relation keeps 96% of the explicit key graph's gain: 55/80 against 56/80, with all shuffles at 27–30 (`probes/ops/REPORT.md:20-31`). The sentinel recomputed these numbers exactly (`sentinel/SENTINEL_20261201T0946Z.md:66-75`).
 - **What broke.**
   - **Same-key links.** 60.0% (42,594/70,942) of ctx3's links connect identical `KEY_RE` strings.
-  - **Different-key edges hurt.** Masking all 28,348 different-key edges *raises* ctx3 from 55/80 to 59/80, while different-key edges alone give 35/80.
-  - **No semantic rescues.** Of the 5 ctx3-only rescues, 4 already had the exact-key bridge, and the fifth is "bohol province ↔ bohol island", which shares the literal "bohol" (`reviews/agy_review_20261201T1011Z.md:28-51`).
+  - **Same-key attribution.** Masking all 28,348 different-key edges with original eligibility gives 59/80; rebuilding eligibility from same-key edges gives 54/80, and different-key edges alone give 35/80. The 10:45Z sentinel recomputed all three. The mask/rebuild gap means 59/80 is not an edge-scoring-only effect (`sentinel/SENTINEL_20261201T1045Z.md:57-71`).
+  - **Semantic rescues remain unverified.** Agy reports that 4 of 5 ctx3-only rescues already had the exact-key bridge and the fifth is "bohol province ↔ bohol island", sharing the literal "bohol"; the sentinel did not independently audit that alias classification (`reviews/agy_review_20261201T1011Z.md:28-51`).
   - **The gain is one hop.** The headline arms select decay=0 (`reviews/codex_review_20261201T1011Z.md:25`).
   - **Label coupling.** The labels reward literal hop-answer mentions, which is exactly what a key join links (`reviews/codex_review_20261201T1011Z.md:19`).
   - **"No strings are kept" was false** of the persisted artifact (`derivations/MID_LAYER_RELATION_ATTRIBUTION_REVIEW.md:24`).
-  - **Status:** the Hs/Hd table is agy's own rescoring. It has **not** yet been independently recomputed, and that recomputation is the first item for the next sentinel.
+  - **Status:** the Hs/Hd and same-key mask/rebuild counts have been independently recomputed. Do not repeat that attribution check; the open question is latent value on an independently identified alias-rich panel.
 - **Assumption that broke.** That contextual similarity between entity mentions supplies *alias and semantic* bridges beyond surface identity.
 - **What survives.** Cross-document bridging by entity identity is a real, large effect on multi-hop tasks (+27/−0, p=1.5e-8, `probes/ops/REPORT.md:21`). It survives the binding shuffle, which falls to 29/80 (`probes/ops/REPORT.md:22`). What it buys is *identity*, not semantics. On direct-lookup persona tasks it is mildly harmful: −4 on Dolphin Alex (`probes/ops/REPORT.md:59`).
 - **Direct test of the property (two parts).**
-  1. **Sentinel recomputation of the Hs/Hd table.** If it holds, the identity primitive is the exact (hashed) occurrence join, kept explicit as [X].
-  2. **An alias-rich panel**, which is the only place a latent identity channel *could* earn its keep. Use pairs where the same entity appears under different surface forms (abbreviations, transliterations, "the Bank" ↔ "RBI", surname-only references). Build the gold identities independently, before scoring. Compare the exact join against the bound latent compatibility (§4 D-4) at equal budget. MuSiQue literal-proxy labels cannot answer this question, because they reward exactly the surface match.
+  1. **An alias-rich panel**, which is the only place a latent identity channel *could* earn its keep. Use pairs where the same entity appears under different surface forms (abbreviations, transliterations, "the Bank" ↔ "RBI", surname-only references). Build the gold identities independently, before scoring. Compare the exact join against the bound latent compatibility (§4 D-4) at equal budget. MuSiQue literal-proxy labels cannot answer this question, because they reward exactly the surface match.
 
 ### 1.6 Other closed routes, kept so they are not repeated
 
@@ -181,9 +183,7 @@ Components that are numeric and exact but fail condition 3 are labelled **[X] ex
 
 1. **Pin the source.** Content-address every source byte (WorldPin; `derivations/DERIVE_agy_v2.md` §3.5; `docs/LATENT_WORLD_SYSTEM_DESIGN.md` §3.5). [S]
 2. **Segment** into sentence or turn units with half-open byte spans: one turn per unit for chat logs, sentences for prose. This matches the P1/S1 panels (`probes/space/REPORT.md:145-148`). Record every byte range consumed. A parser failure falls back to byte windows with an explicit `unsupported` flag (`derivations/DERIVE_codex.md` §3.2).
-3. **Attach a document envelope** to each unit: title, document ID, date or edition, status line and section path. Encode the unit text **with the envelope prepended**, while the exact byte span still points to the unit alone.
-   - *Status:* a frozen hypothesis, not a measured win. It is the cheapest test in §4 (D-2). The motivation is measured: the ICICI deciding lines are far below their titles (`probes/space/REPORT.md:10`), and the whole-region oracle is capped at 15/24 on ICICI (`reviews/agy_review_20261201T1011Z.md:127`).
-   - *Adoption:* only if D-2 passes. Otherwise units are encoded bare, as now.
+3. **Contextual encoding candidate.** Keep isolated unit encoding as the v1 baseline. P10's source-context late-chunked banks are candidates for a joint-index rebuild, not an adopted default: Nomic improved from 38 to 42/72 at U=100 and from 6/24 to 10/24 ICICI complete sets, but fell from 28 to 23/72 at U=20 and from 6 to 4/24 ICICI complete sets at 2,048 delivered tokens. The Nomic provenance-prefix arm reached 8/24 ICICI complete sets but did not pass the frozen gate; no prefix arm is adopted. P10 provides retrieval evidence only, uses context within each source, and does not test cross-unit relation composition or answer quality (`probes/envelope/REPORT.md:1-27`). D-2 must rebuild the index on the candidate bank and compare it to matched controls before any adoption.
 4. **Dense channel.** Encode every unit in one pass and store it as int8 with per-row scale.
    - *Default encoder:* BGE-small. It costs 3,513 units/s on the ICICI slice, about 22 min and 3.63 GB FP16 for the full 4.73M-unit ICICI snapshot (`probes/space/REPORT.md:3`).
    - *Development comparator:* Nomic, the stronger flat channel. It reaches 507/612 localized@100 against BGE's 486, but costs 5.97 h on full ICICI (`probes/space/REPORT.md:7, 108`).
@@ -199,7 +199,8 @@ Components that are numeric and exact but fail condition 3 are labelled **[X] ex
    - the layer-3 contextual span state [latent candidate]. Layer 3 is the best identity-separating layer measured (`probes/ops/REPORT.md:47`).
    - *Coverage checks:* store per-occurrence attended-token coverage and refuse rows truncated by the encoder (`reviews/codex_review_20261201T1011Z.md:33`). The debug key-string table lives in a separate evaluation-only artifact (`derivations/MID_LAYER_RELATION_ATTRIBUTION_REVIEW.md:24`).
 7. **Authority and standing register (query-blind, small).** For each document, detect status, withdrawal, supersession, effective-date and edition lines, plus corpus-level standing rules such as a persona's standing instructions. Store per document:
-   - (doc handle, effective interval, observed time, status ∈ {active, superseded, withdrawn, unknown}, a successor handle where stated);
+   - (doc handle, effective interval, observed time, authority status ∈ {active, superseded, withdrawn, unknown}, a successor handle where stated);
+   - source availability at the current pin, separately from the authority status and selection;
    - the dense vectors of the deciding lines.
    - *Purpose:* it attaches to any retrieved document regardless of query similarity.
    - *Status:* untested (§4 D-3). Detection starts as the pattern rules on status lines, labelled scaffolding, and the dense vector of each status line is the latent part.
@@ -260,10 +261,13 @@ The design adopts the three-way separation in Codex §3.4 and agy v2 §3.4 (`der
 
 ### 2.6 Revision and withdrawal
 
-This copies joint_corpus_v0's proven pattern: a hypothetical withdrawal revised 24 queries (`PEERS.md:13`), and joint_prose_v1 revised 53 with every revised output correct (`PEERS.md:20`). The operations, on the agy v2 §3.5 WorldPin discipline:
-- **Add or edit a document** creates a child pin. Re-segment and re-encode only that document (with its envelope), append the dense, key, occurrence and register rows, and update region counts. Exhaustive scoring means there is no index rebuild.
-- **Withdraw** clears the live bit in the new pin. Rows touching the document are excluded from current views, and the old pin stays reproducible bit for bit. Authority successors are recomputed from surviving sources.
-- **Supersede** inserts the new document and sets the old one's register status and successor. Nothing is deleted.
+This copies joint_corpus_v0's proven pattern: a hypothetical withdrawal revised 24 queries (`PEERS.md:13`), and joint_prose_v1 revised 53 with every revised output correct (`PEERS.md:20`). The operations follow the agy v2 §3.5 WorldPin discipline and the end-to-end backbone (`derivations/FIRST_END_TO_END_REVISION_BACKBONE.md`):
+- **Add or edit a source** creates a child pin. For a joint-context observation bank, any source revision invalidates the joint bank S and dependent relation state R: rebuild them together and publish one new generation. Do not append only the edited document when other rows or fitted corpus coordinates can depend on the changed source. An incremental update is admissible only for a separately specified independent encoding whose untouched-row invariance is verified.
+- **Publish with an expected-parent check.** Stage and verify candidate S, R, locators and source hashes, then publish only if the head still matches the expected parent. A stale writer is rejected; immutable prior generations remain readable. Do not use an unconditional CURRENT replacement.
+- **Remove source availability** by changing the live bit in the new pin; rows touching that source are unavailable in the current view, and the old pin remains reproducible. This does not change authority selection or reinstate an older rule. If the selected current authority's evidence is unavailable, report unresolved/abstain. Recompute authority only from an explicit, source-supported authority update, not from the set of surviving files.
+- **Supersede or roll back authority** as a separate explicit policy event, pinned to its evidence. A supersession records the new source and the prior source's authority status; a policy rollback is not implied by source removal. A historical request may use historical bytes only when that exact pinned source remains available.
+- **Restore source availability** only through a newly verified publication. Restoration makes bytes available under a new pin; it does not silently select an obsolete edition or undo a policy change.
+- **Fixed-source relation maintenance** may update R while S stays immutable, but the candidate relation must be validated against pinned witnesses and published through the same expected-parent check.
 - **Metric statistics** use the exact covariance update and downdate (relative error 7.6e-9, `probes/ops/REPORT.md:105`). This only matters if a metric is ever adopted; no metric is adopted in v1.
 - **Readout must verify the pin, revision, content digest and offsets** before showing any text. The stale-preview bug in `joint_corpus_v1/atlas_cli.py:38-62` returned replacement text for an old pointer (`reviews/codex_review_20261201T1011Z.md:31`). That is a correctness requirement, not polish.
 
@@ -321,7 +325,7 @@ At SMOKE scale (5,011 / 5,374 / 20,391 units, `reader/PROGRESS.md:27-29`) the wh
 | Element | Specification |
 |---|---|
 | Tasks | The 72 SMOKE tasks (24 Dolphin Alex, 24 MuSiQue, 24 ICICI) with Round 2 adjudicated OR-of-sufficient-sets labels and 261 source-verified spans (`reader/FIX_ROUND2.md:10`). **Restore** the Dolphin alex/057 standing-signature need dropped in Round 2 (`reviews/agy_review_20261201T1011Z.md:77`), as an explicit label amendment before freezing |
-| Worlds | Built once per corpus from the cached encodings: dense BGE (with Nomic as a second build), key channel, occurrence bank with exact identity, overview regions. No envelopes or register in E2E-0; those are D-2/D-3 deltas measured *on this loop* |
+| Worlds | Built once per corpus from the cached encodings: dense BGE (with Nomic as a second build), key channel, occurrence bank with exact identity, overview regions. No late-chunked candidate bank or authority register in the isolated baseline; D-2/D-3 are deltas measured *on this loop* |
 | Harness | One fixed cheap agent, identical across arms: same model, system prompt, ≤12 tool calls, ≤6,000 opened evidence tokens per task, temperature 0. It answers with citations to handles |
 | Arm A, text search | Tools: BM25 search, dense search and `read_exact` over the same units and budget (the strong text-agent control, GOAL.md:46-49) |
 | Arm B, atlas | Tools: `atlas_overview`, `orient`, `advance`, `read_exact`, `status` (§2.7) |
@@ -342,14 +346,14 @@ At SMOKE scale (5,011 / 5,374 / 20,391 units, `reader/PROGRESS.md:27-29`) the wh
 
 ## 4. Live directions, ranked by expected value, each with a kill test
 
-**How each direction is judged.** Every one is run as a **delta on the E2E-0 loop** (graded answers, groundedness, cost) *and* as its own mechanism-level property test. The mechanism test runs first, because it is cheap and diagnostic.
+**How each direction is judged.** Every one is run as a **delta on the E2E-0 loop** (graded answers, groundedness, cost) *and* as its own mechanism-level property test. The mechanism test runs first, because it is cheap and diagnostic. For the current joint-index question, keep BM25, dense, deduplicated union, RRF, exact-key graph, unbound unit walk and bound endpoint composition as separate rows at the same opened-token budgets. Preserve endpoint identity through both transitions; report per-need evidence gains/losses, complete answers, source pins, removal/restoration and full construction, maintenance and query cost. P10's ranking change alone is not an index or relation result.
 
 | Rank | Direction | Why this EV | Property test first | Kill test |
 |---|---|---|---|---|
 | **D-1** | **Multi-step need formation**: open, condition, re-query; harness-stated needs plus atlas bridge suggestions | Largest measured headroom. With an oracle next need, dense top-20 holds 96% of MuSiQue misses and 84% of Dolphin Alex misses (`probes/ops/REPORT.md:93-94`). Costs nothing to build. It also tests GOAL's "infer evidence needs" capability directly | Replace the oracle need text with harness-formed needs (arm B, with `advance` after hop 1) on the P4 miss sets. Measure the share of N_any-recoverable misses recovered at matched reads | Harness-formed needs recover <50% of N_any-recoverable misses, **or** add no graded-answer gain on multi-hop tasks against single-shot arm B at equal tokens |
-| **D-2** | **Document-enveloped encoding** | Targets the largest localized deficit: ICICI flat dense completes 6/24 (`reviews/agy_review_20261201T1011Z.md:111`), and deciding lines sit at dense ranks 1,575, 3,713 and 4,954 (`probes/space/REPORT.md:10`; `reviews/agy_review_20261201T1011Z.md:127`). Cost is one re-encode, minutes at SMOKE scale. Supported by the F1 lesson in Opus v2 §3.1, `derivations/DERIVE_opus_v2.md:92` (independent chunks 41.7% against sequential 87.5%) | Re-encode SMOKE with `title | doc_id | date | section` prepended. Measure the localized rank of the ICICI deciding lines and the complete@U100 / @2,048 tokens against bare units, with the same encoder | ICICI localized complete sets rise by <3/24, **or** Dolphin plus MuSiQue lose more complete sets than ICICI gains (envelopes can drown short turns) |
+| **D-2** | **Joint-index late-chunked unit bank** | P10's Nomic late bank reaches 42/72 vs 38/72 and 10/24 vs 6/24 ICICI complete at U=100, but loses at U=20 (23 vs 28) and fixed 2,048-token ICICI completeness (4 vs 6). Provenance prefixes fail the frozen gate (`probes/envelope/REPORT.md:1-27`). A better unit representation could improve the usable corpus index, but P10 did not test joint-index integration or relations | Rebuild the same pinned corpus atlas from late-chunked units and the isolated baseline. Compare paired per-need recall and complete tasks at U=20/100 and fixed tokens, with BM25, dense, deduplicated union and RRF reported separately; report uncertainty and full lifecycle cost. Reuse or coordinate with the assigned ops3 bound-endpoint pilot for the isolated bank, and add only the late-bank delta if it changes the representation. Do not repeat that pilot. The comparison must include exact-key graph, unbound unit walk, exact bound join and two bound latent endpoint transitions, using matched observations, opened-token budgets and source pins; grade final answers too | Do not adopt if gains vanish against the matched dense/union/RRF controls, fail at the fixed-token budget, or fail to preserve bound endpoint identity and improve multi-hop evidence/answers over the exact join; any component-only recall gain remains a component result |
 | **D-3** | **Standing-fact and authority register** | Targets misses no similarity method can fix: withdrawal 2/4 and latest 0/1 across all P7 arms, and standing-rule facts with zero overlap to routine queries (`reviews/agy_review_20261201T1011Z.md:128`). It is also the natural home of query-blind maintenance and the E2E-0 revision stream | Measure the precision and recall of the query-blind detector on the ICICI status and edition lines in the adjudicated labels. Check that attachment delivers the withdrawal line and successor whenever the base document is read | Detector recall on adjudicated status lines is <80%, **or** the revision tasks in E2E-0 show no graded gain from attachment against arm B without it. *Denominator warning:* ICICI has only 4 withdrawal obligations natively (`probes/extract_decide/REPORT.md:22`); the 12 planted revision tasks are needed for any signal |
-| **D-4** | **Binding-aware relation**: occurrence-level exact join first, then latent K(t₁,h₂) for aliases | The one real relation effect (+27/−0) lives here, but its latent part is unproven (§1.5). The bound form also unlocks genuine multi-hop beyond one step (`derivations/RELATION_BINDING_BEFORE_PROPAGATION.md:21`) | (a) Sentinel recomputation of the Hs/Hd table. (b) The ops3 bound-endpoint comparison with the counterexample unit test (path counts 0 against 1), role swaps and restoration (`probes/ops/REPORT.md:160-164`). (c) An identity-separation margin on layer-3 occurrence states. (d) An alias-rich panel with independently built identities | Exact: the bound join loses the unit version's MuSiQue gain (<50/80 at 20). Latent: K adds 0 verified alias rescues over the exact join on the alias-rich panel, so the exact join stays the primitive (`reviews/codex_review_20261201T1011Z.md:42`), and the latent relation is reported as unproven |
+| **D-4** | **Binding-aware relation**: occurrence-level exact join first, then latent K(t₁,h₂) for aliases | The one real relation effect (+27/−0) lives here, but its latent part is unproven (§1.5). The bound form also unlocks genuine multi-hop beyond one step (`derivations/RELATION_BINDING_BEFORE_PROPAGATION.md:21`) | (a) Use the sentinel-confirmed Hs/Hd and mask/rebuild results; do not rerun that attribution. (b) Coordinate with the assigned ops3 pilot: on the same pinned panel and budget, compare exact-key graph, unbound unit walk, exact typed endpoint join and two bound latent transitions; keep BM25, dense, deduplicated union and RRF separate. (c) Use same-information teacher observations, role/authority permutation and endpoint-binding counterexamples. (d) Score sufficient evidence and final answers per need with paired uncertainty; include query-blind maintenance, removal/restoration, pins and full lifecycle cost. (e) Verify layer-3 identity separation and independently built aliases. The RFC diagnostic is a public development sanity check, not held evaluation (`derivations/RFC_AUTHORITY_ROLE_REVISION_DIAGNOSTIC.md:28, 77-84`) | Exact: the bound join loses the unit version's MuSiQue gain (<50/80 at 20). Latent: K adds 0 verified alias rescues over the exact join on the alias-rich panel, or fails to beat the matched retrieval controls on multi-hop outcomes; then retain exact identity as the simpler primitive and report latent relation value as unproven |
 | **D-5** | **SGD-trained Atlas Reader** (and its WSP-initialized variant) | The owner's lead idea. Headroom exists: an oracle region with the current lift gets 54/72 against flat 38/72 (`reviews/agy_review_20261201T1011Z.md:122`). But the zero-SGD representation failed at its root (§1.1); TRAIN has 50 tasks against a 60 floor (`reader/FIX_ROUND2.md:80`); and the reader's inputs carry no identity | Witness-identity discrimination (§1.1) on pooled, multi-slot and token-excerpt codes, at zero SGD. Then fix the Voronoi and granularity mismatch and the rank-based causal gate (`reviews/agy_review_20261201T1011Z.md:153-154`). Then full adversarial review rounds (`DESIGN_PROGRAM.md:49`) | No code variant reaches ≥80% identity discrimination at zero SGD, so **do not train** and move to the iterative reader under D-1. Or a ≤1 GPU-h trained run fails to beat flat dense 38/72 at U=100 on SMOKE, or fails to beat its random-init twin |
 | D-6 | Conflict and contradiction detection | GOAL.md:13-14 requires conflicts. No probe has touched it, and agy v2 shows a sibling-scope false-conflict trap (`derivations/DERIVE_agy_v2.md:18, 92`) | Plant number, date and polarity twins in the E2E-0 revision stream. Measure detection by pairs close in dense space but differing in typed key coordinates (Opus v2 §3.2 item 4) | Precision <50% on planted twins, or no graded change on conflict-bearing tasks |
 | D-7 | A dense-channel upgrade (Nomic or BGE+Qwen RRF over BGE) | +21 localized@100 overall (`probes/space/REPORT.md:7`), but 16× encode cost. Decided purely by E2E-0's two world builds | E2E-0 arm B on BGE against Nomic worlds | Graded gain is below run-to-run noise, so keep BGE for cost |
@@ -379,17 +383,14 @@ Reopening any of them requires naming the new property evidence that changes §1
   - extractor embeddings: they encode type, not identity;
   - low-rank relation maps;
   - geometric skipping.
-- The best relation result turns out to be exact name matching expressed in vectors. Removing its "semantic" links makes it better (agy's finding, pending our sentinel's recomputation).
+- The best relation result is exact identity carried through vectors. The sentinel confirmed that a fixed-eligibility same-key mask reaches 59/80, while rebuilding same-key eligibility reaches 54/80; this sensitivity limits the attribution. Latent alias value remains unproven.
 - By the strict test you set, the persistent structure that has *proven* value is a latent dense field plus exact identity. The latent-semantic part is not yet shown.
 - We have not run the thing you asked for first: an agent answering real tasks with the atlas, graded without references, after the corpus changed. Zero such runs exist.
 
 **What's next**
-1. **Build E2E-0 (§3):** the same agent with search tools, with atlas tools, and with nothing, on 72 tasks, graded blind, plus 12 tasks that only a query-blind revision can answer. It needs no training and no new mechanism. From then on, every idea is judged by better answers or lower cost, not by retrieval recall alone.
-2. **Then test the cheapest high-value deltas on that loop:**
-   - multi-step need formation (the measured headroom is 84–96% of misses);
-   - document envelopes, which address the ICICI context loss;
-   - a standing-fact and authority register for withdrawals and standing rules.
-3. **Run the binding and alias test.** It decides whether a genuinely latent relation can beat exact identity. If it cannot, we will say so.
+1. **Qualify the joint index (D-2/D-4):** compare isolated and late-chunked banks and the retrieval and endpoint-binding controls on one pinned panel at matched budgets. No training; P10 alone does not pass this gate.
+2. **Run E2E-0 (§3) on those banks:** use the same agent with search tools, atlas tools or no corpus on 72 tasks, plus the query-blind revision tasks. Grade blind with exact-citation reopening and report per-need outcomes, uncertainty and full lifecycle cost.
+3. **Only then pursue adjacent deltas**, such as multi-step need formation or a standing-fact register, if the measured failures require them.
 4. **Keep reader SGD gated** behind a zero-cost identity test. Training is not authorized by this document.
 
 **The decision we need from you:** accept "latent dense field plus exact numerical identity, with semantic latent relations as an open test" as the honest v1 framing. The alternative is to tell us that exact identity channels may not count toward the latent requirement. In that case D-4 becomes the lane's only critical path.
@@ -398,12 +399,11 @@ Reopening any of them requires naming the new property evidence that changes §1
 
 ## 6. Open items for D4 reviewers
 
-1. **Sentinel recomputation of agy's Hs/Hd table.** `reviews/agy_review_20261201T1011Z.md:33-45` is unverified by a second party. If it fails, §1.5 and D-4 change.
-2. **Label coupling on MuSiQue.** The literal hop-answer proxy can credit irrelevant sentences and miss deciding ones (`reviews/codex_review_20261201T1011Z.md:19`). E2E-0's graded answers partly bypass this, but the evidence-delivery diagnostic still inherits it.
-3. **Zero-overlap definitions differ** across P1 (47), ops (36 and 40) and shared lexical (`reviews/codex_review_20261201T1011Z.md:21`). E2E-0 must use one normalizer, and the design does not report a zero-overlap claim until then.
-4. **The grader is unqualified on this domain.** `grade.sh` warns: "check a sample against a stronger judge before relying on it". E2E-0 needs a 20-item strong-judge agreement check.
-5. **The 12 planted revision tasks** are a small, constructed denominator. They are a diagnostic, not natural generalization.
-6. **Audit-only sidecars.** The scope distinction between locators and "all persistent state latent" remains unresolved (`probes/packed_native_span_bank/README.md:27`). §2.0 and §2.8 state our position; the owner decides.
+1. **Label coupling on MuSiQue.** The literal hop-answer proxy can credit irrelevant sentences and miss deciding ones (`reviews/codex_review_20261201T1011Z.md:19`). E2E-0's graded answers partly bypass this, but the evidence-delivery diagnostic still inherits it.
+2. **Zero-overlap definitions differ** across P1 (47), ops (36 and 40) and shared lexical (`reviews/codex_review_20261201T1011Z.md:21`). E2E-0 must use one normalizer, and the design does not report a zero-overlap claim until then.
+3. **The grader is unqualified on this domain.** `grade.sh` warns: "check a sample against a stronger judge before relying on it". E2E-0 needs a 20-item strong-judge agreement check.
+4. **The 12 planted revision tasks** are a small, constructed denominator. They are a diagnostic, not natural generalization.
+5. **Audit-only sidecars.** The scope distinction between locators and "all persistent state latent" remains unresolved (`probes/packed_native_span_bank/README.md:27`). §2.0 and §2.8 state our position; the owner decides.
 
 ---
 
