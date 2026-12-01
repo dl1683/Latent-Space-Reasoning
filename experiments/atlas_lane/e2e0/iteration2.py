@@ -315,7 +315,8 @@ def grade_pool(directory, panels, workers=2):
     write(output / "graded.json", result)
 
 
-def execute(directory, panel, groups, summarizer, writer):
+def execute(directory, panel, groups, summarizer, writer, *, episode_runner=run_episode,
+            prepare_pair=None):
     transport = claude if writer == WRITER else neon_writer
     meter = Tokenizer.from_file(str(TOKENIZER))
     count = lambda text: len(meter.encode(text, add_special_tokens=False).ids)
@@ -325,13 +326,14 @@ def execute(directory, panel, groups, summarizer, writer):
     rows = []
     wall = monotonic()
 
-    def one(task, arm, world, at, first, shared_usage):
+    def one(task, arm, world, at, first, shared_usage, episode_kwargs):
         key = sha256(encode([panel, task["panel"], task["id"], arm]).encode()).hexdigest()[:14]
         episode_dir = receipts / key
         row = {"task": task["id"], "arm": arm, "world": task["panel"], "key": key}
         try:
-            row.update(run_episode(arm, world, at, count, task, first, episode_dir,
-                                   transport=transport, writer_model=writer, summarizer=summarizer))
+            row.update(episode_runner(arm, world, at, count, task, first, episode_dir,
+                                      transport=transport, writer_model=writer, summarizer=summarizer,
+                                      **episode_kwargs))
             row.update(question=task["question"], packet=task["packet"], rubric=task.get("rubric"),
                        writer_usage=measured_writer_usage(episode_dir, writer),
                        shared_initial_usage=shared_usage)
@@ -352,9 +354,11 @@ def execute(directory, panel, groups, summarizer, writer):
             return transport(writer, prompt, shared / f"{stage}.json", max_cost=.15, schema=schema)
 
         try:
-            return task, queries("initial", task["question"], [], {}, invoke), measured_writer_usage(shared, writer), None
+            first = queries("initial", task["question"], [], {}, invoke)
+            episode_kwargs = prepare_pair(world, count, task, first, invoke) if prepare_pair else {}
+            return task, first, measured_writer_usage(shared, writer), episode_kwargs, None
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-            return task, None, None, error
+            return task, None, None, None, error
 
     for world, at, tasks in groups:
         order = list(tasks)
@@ -363,12 +367,13 @@ def execute(directory, panel, groups, summarizer, writer):
             for offset in range(0, len(order), 2):
                 prompts = pool.map(lambda task: pair(task, world, at), order[offset:offset + 2])
                 jobs = []
-                for task, first, shared_usage, error in prompts:
+                for task, first, shared_usage, episode_kwargs, error in prompts:
                     if error:
                         rows.extend({"task": task["id"], "world": task["panel"], "arm": arm,
                                      "error": type(error).__name__, "message": str(error)} for arm in ARMS)
                     else:
-                        jobs.extend(pool.submit(one, task, arm, world, at, first, shared_usage) for arm in ARMS)
+                        jobs.extend(pool.submit(one, task, arm, world, at, first, shared_usage, episode_kwargs)
+                                    for arm in ARMS)
                 rows.extend(job.result() for job in jobs)
         at.close()
     write(directory / "result.json", {"panel": panel, "writer": writer, "results": rows, "training_tokens": 0,

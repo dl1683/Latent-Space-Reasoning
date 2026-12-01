@@ -48,6 +48,7 @@ DEFAULT_INTERP_ATLAS = Path("C:/Users/devan/lsr_atlas_data/atlas_interpret_v1/at
 DEFAULT_LEARN_DATA = Path("C:/Users/devan/lsr_atlas_data/atlas_learn")
 
 _PTR_SPAN_RE = re.compile(r"^(.+?)@(\d+)[–-](\d+)$")
+_LOOP_GRADE_ID_RE = re.compile(r"^iter(?P<iteration>[2-9]\d*|1\d+):(?P<key>.+)$")
 _REGION_ID_RE = re.compile(r"\bR(\d{3})\b")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
@@ -140,7 +141,7 @@ def _parse_grade(grade: Mapping[str, Any] | None, *, schema: str) -> dict[str, A
         grounded = float(grade.get("grounded", score))
         reasonable = float(grade.get("reasonable", score))
         expert = float(grade.get("expert_quality", score))
-        cits_ok = grade.get("citations_check_out", True) is not False
+        cits_ok = grade.get("citations_check_out", True) is not False and not grade.get("citation_issues")
         high = bool(score >= 7.0 and grounded >= 7.0 and cits_ok)
         q_norm = max(0.0, min(1.0, (0.5 * score + 0.3 * grounded + 0.2 * expert - 5.0) / 5.0))
         return {
@@ -279,8 +280,11 @@ def _discover_iter2_run_episodes(run_dir: Path) -> tuple[list[dict[str, Any]], l
         added_any = False
         for g in graded_doc.get("grades") or ():
             gid = str(g.get("id") or "")
-            if gid.startswith("iter2:"):
-                grades_by_id[gid] = dict(g)
+            if match := _LOOP_GRADE_ID_RE.fullmatch(gid):
+                key = match["key"]
+                if key in grades_by_id:
+                    raise ValueError(f"Duplicate grade ID in {run_dir}: {gid}")
+                grades_by_id[key] = {**g, "iteration": int(match["iteration"])}
                 added_any = True
         if added_any:
             pinned.append(gp)
@@ -300,8 +304,7 @@ def _discover_iter2_run_episodes(run_dir: Path) -> tuple[list[dict[str, Any]], l
             if "answer" not in row or "error" in row:
                 continue
             key = str(row.get("key") or "")
-            gid = f"iter2:{panel_name}:{key}"
-            grade_row = grades_by_id.get(gid)
+            grade_row = grades_by_id.get(f"{panel_name}:{key}")
             if grade_row is None:
                 continue
             world = str(row.get("world") or panel_name)
@@ -309,7 +312,11 @@ def _discover_iter2_run_episodes(run_dir: Path) -> tuple[list[dict[str, Any]], l
             question = str(row.get("question") or "").strip()
             if not question:
                 continue
-            check_text_safe(question, label=f"iter2:{panel_name}:{task_id}")
+            iteration = grade_row["iteration"]
+            check_text_safe(question, label=f"iter{iteration}:{panel_name}:{task_id}")
+            snapshot = row.get("atlas_snapshot")
+            if iteration >= 3 and not isinstance(snapshot, Mapping):
+                raise ValueError(f"Missing fitted Atlas provenance for {run_dir}/{panel_name}/{key}")
 
             ref_to_row: dict[str, int] = {}
             for step in row.get("tool_trace") or ():
@@ -321,14 +328,27 @@ def _discover_iter2_run_episodes(run_dir: Path) -> tuple[list[dict[str, Any]], l
             shown_reps: list[dict[str, Any]] = []
             shown_region_ids_explicit: list[int] = []
             map_texts: list[str] = []
-            map_obj = row.get("map")
-            if isinstance(map_obj, Mapping) and map_obj.get("text"):
+            for field, stage in (("map", "final"), ("planner_map", "followup_atlas")):
+                map_obj = row.get(field)
+                if not isinstance(map_obj, Mapping) or not map_obj.get("text"):
+                    continue
+                if iteration >= 3:
+                    serialized = json.dumps(map_obj, ensure_ascii=False, sort_keys=True,
+                                            separators=(",", ":"), allow_nan=False).encode("utf-8")
+                    actual = (row.get("request_receipts") or {}).get(stage, {}).get("map_sha256")
+                    if not actual:
+                        continue
+                    if sha256(serialized).hexdigest() != actual:
+                        raise ValueError(f"Serialized {stage} map hash mismatch for {key}")
                 mtxt = str(map_obj["text"])
                 map_texts.append(mtxt)
-                for m in _REGION_ID_RE.finditer(mtxt):
-                    shown_region_ids_explicit.append(int(m.group(1)))
+                if iteration == 2:
+                    for m in _REGION_ID_RE.finditer(mtxt):
+                        shown_region_ids_explicit.append(int(m.group(1)))
                 try:
                     parsed_map = json.loads(mtxt)
+                    if iteration >= 3 and parsed_map.get("pin") != snapshot["pin"]:
+                        raise ValueError(f"Atlas map and recorded snapshot pin diverged for {key}")
                     for reg in parsed_map.get("regions") or ():
                         rid_s = str(reg.get("region_id") or "")
                         mm = re.fullmatch(r"R(\d+)", rid_s)
@@ -338,12 +358,15 @@ def _discover_iter2_run_episodes(run_dir: Path) -> tuple[list[dict[str, Any]], l
                             shown_reps.append(dict(rep))
                     for aw in parsed_map.get("authority_witnesses") or ():
                         shown_reps.append(dict(aw))
-                except ValueError:
-                    pass
+                except json.JSONDecodeError:
+                    if iteration >= 3:
+                        raise
 
             episodes.append(
                 {
                     "schema": "iter2",
+                    "iteration": iteration,
+                    "atlas_snapshot": snapshot,
                     "run_id": f"{run_dir.name}/{panel_name}",
                     "run_dir": str(run_dir),
                     "episode_key": key,
@@ -612,7 +635,14 @@ def build_dataset(
     atlas_dirs_needed: dict[tuple[str, str | None], Path] = {}
 
     for ep in episodes:
-        spec = resolve_atlas_spec(ep["panel"], run_dir=Path(ep["run_dir"]))
+        if snapshot := ep.get("atlas_snapshot"):
+            pin = str(snapshot["pin"])
+            if not re.fullmatch(r"[a-f0-9]{64}", pin):
+                raise ValueError(f"Invalid recorded Atlas pin for {ep['task_id']}")
+            atlas_path = checked_path(Path(snapshot["path"]), DEFAULT_E2E_ROOT.parent, must_exist=True)
+            spec = (str(snapshot["corpus_id"]), atlas_path, pin)
+        else:
+            spec = resolve_atlas_spec(ep["panel"], run_dir=Path(ep["run_dir"]))
         if spec is None:
             skipped_unmapped += 1
             continue
@@ -666,8 +696,8 @@ def build_dataset(
             pos_region_weights: Counter[int] = Counter()
             pos_doc_ids: set[str] = set()
             pos_unit_ids: set[int] = set()
-            shown_region_ids: set[int] = set()
             opened_region_ids: set[int] = set()
+            legacy_shown_region_ids: set[int] = set()
             high_cited_texts_low: list[str] = []
             high_cited_tok_sets: list[set[str]] = []
             high_followup_texts_low: list[str] = []
@@ -713,17 +743,19 @@ def build_dataset(
                     if rid >= 0:
                         opened_region_ids.add(rid)
 
-                for sr in e["shown_region_ids_explicit"]:
-                    if 0 <= sr < a.hierarchy.k_fine:
-                        shown_region_ids.add(sr)
+                episode_shown = {sr for sr in e["shown_region_ids_explicit"] if 0 <= sr < a.hierarchy.k_fine}
                 for rep in e["shown_reps"]:
                     _env, _uid, rid = lookup.resolve_unit_and_region(rep)
                     if rid >= 0:
-                        shown_region_ids.add(rid)
+                        episode_shown.add(rid)
+                if e.get("iteration", 1) < 3:
+                    legacy_shown_region_ids.update(episode_shown)
 
                 ep_summaries.append(
                     {
                         "run_id": e["run_id"],
+                        "iteration": e.get("iteration", 1),
+                        "shown_region_ids": sorted(episode_shown),
                         "panel": e["panel"],
                         "task_id": e["task_id"],
                         "arm": e["arm"],
@@ -736,7 +768,7 @@ def build_dataset(
                 )
 
             pos_region_ids = sorted(pos_region_weights.keys())
-            shown_neg_region_ids = sorted(shown_region_ids - set(pos_region_ids))
+            shown_neg_region_ids = sorted(legacy_shown_region_ids - set(pos_region_ids))
             opened_uncited_region_ids = sorted(opened_region_ids - set(pos_region_ids))
 
             # Query-derived Atlas map_many (ZERO raw text reads, ZERO oracle peeking!).

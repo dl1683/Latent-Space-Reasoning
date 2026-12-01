@@ -13,6 +13,7 @@ import numpy as np
 
 from experiments.atlas_lane import atlas
 from experiments.atlas_lane.atlas.core import _read_manifest
+from experiments.atlas_lane.atlas.encoders import LocalHFEncoder
 from experiments.atlas_lane.atlas.safety import checked_path
 from experiments.atlas_lane.tasks.code import tasks as code
 from experiments.atlas_lane.tasks.dolphin import tasks as dolphin
@@ -48,7 +49,7 @@ def checked_digest(path):
     return digest(checked_path(path, must_exist=True))
 
 
-def freeze(directory, writer):
+def freeze(directory, writer, *, finalize=None):
     old = read(PRIOR / "FREEZE.json")
     prepared, fixture, icici = (Path(old[key]) for key in ("prepared", "fixture", "icici"))
     paths = [
@@ -100,15 +101,18 @@ def freeze(directory, writer):
         generation = DATA / "tasks/irys" / corpus / irys_manifest[corpus]["staged_generation"]
         paths.extend(generation / name for name in ("documents.jsonl", "file_manifest.json"))
     files = {str(p): checked_digest(p) for p in dict.fromkeys(paths)}
-    directory.mkdir()
-    write(directory / "FREEZE.json", {
+    spec = {
         "files": files,
         "prepared": str(prepared), "fixture": str(fixture), "icici": str(icici),
         "persisted_atlases": metas, "reuse_builds": reuse, "summary_backend": impl, "writer": writer, "host_gb": 8, "vram_gb": 6,
         "code_panel": CODE_PANEL, "code_per_family": CODE_PER_FAMILY, "irys": PUBLIC_IRYS,
         "dolphin": DOLPHIN_SAMPLE, "training_tokens": 0, "threads": 4, "search_pairs": [2, 2, 2, 3, 3, 3],
         "evidence_tokens": 2048, "map_tokens": 900, "source_bytes": 32 * 1024 * 1024,
-    })
+    }
+    if finalize:
+        finalize(spec)
+    directory.mkdir()
+    write(directory / "FREEZE.json", spec)
     print(digest(directory / "FREEZE.json"), flush=True)
 
 
@@ -218,21 +222,21 @@ class AtlasFlat:
                 "status": env.status, "text": span.text, "offset": [start, stop], "pin": self.at.pin}, env.bytes
 
 
-def make_atlas(directory, name, source, *, reuse=None, **kwargs):
+def make_atlas(directory, name, source, *, reuse=None, device="cuda", **kwargs):
     if reuse:
         at = atlas.load(Path(reuse["directory"]), pin=reuse["pin"], verify_hashes=True,
-                        verify_vectors=True, device="cuda")
+                        verify_vectors=True, device=device)
         print(f"Reused {name}: {at.pin}", flush=True)
         return at
     (directory / "atlases").mkdir(exist_ok=True)
-    at = atlas.build(source, directory / "atlases" / name, device="cuda", **kwargs)
+    at = atlas.build(source, directory / "atlases" / name, device=device, **kwargs)
     print(f"Built {name}: {at.pin}", flush=True)
     return at
 
 
 def get_atlas(name, spec):
     at = atlas.load(ATLAS_READY / name, pin=spec["persisted_atlases"][name],
-                    verify_hashes=True, verify_vectors=True, device="cuda")
+                    verify_hashes=True, verify_vectors=True, device=spec.get("device", "cuda"))
     print(f"Loaded {name}: {at.pin}", flush=True)
     return at
 
@@ -250,20 +254,35 @@ def bounded_ranges(text, width=SECTION_BYTES):
         start = end
 
 
+def flat_query_encoder(device):
+    if device == "cpu":
+        encoder = LocalHFEncoder("nomic_isolated", device="cpu")
+
+        def encode_one(query):
+            # Preserve the original normalized FP16 vector interface.
+            vector = encoder.encode_queries([query])[0].astype(np.float16).astype(np.float32)
+            return smoke.normalized(vector)
+        return encode_one
+    encoder = QueryEncoder()
+    encoder.load()
+    return encoder
+
+
 def stage0_groups(directory, spec):
     sys.path.insert(0, str(LANE / "probes/envelope"))
     from p10 import verified_documents
     from live import document_type
 
-    enc = QueryEncoder()
-    enc.load()
+    device = spec.get("device", "cuda")
+    enc = flat_query_encoder(device)
     prepared = Path(spec["prepared"])
     tasks = read(prepared / "assessor.json")
-    for name in TASK_IDS:
+    for name in spec.get("stage0_corpora", TASK_IDS):
         panel = read(smoke.D2 / f"{name}.json")
         base = StageWorld(name, panel, LatentBank(prepared / f"{name}.npz"))
         if name == "dolphin_alex":
-            at = make_atlas(directory, name, name, encoder="nomic_isolated")
+            at = make_atlas(directory, name, name, encoder="nomic_isolated",
+                            reuse=spec.get("reuse_builds", {}).get(name), device=device)
             if set(at.env_by_doc_id) != set(panel["sources"]):
                 raise ValueError("Stage 0 Alex atlas and flat roster differ")
         else:
@@ -273,7 +292,8 @@ def stage0_groups(directory, spec):
                 docs.append({"doc_id": doc_id, "text": body, "title": meta["title"], "date": meta["date"],
                              "status": meta["status"], "doc_type": document_type(name, doc_id),
                              "turn_spans": tuple(bounded_ranges(body))})
-            at = make_atlas(directory, name, docs, corpus_id=name, encoder="nomic_isolated")
+            at = make_atlas(directory, name, docs, corpus_id=name, encoder="nomic_isolated",
+                            reuse=spec.get("reuse_builds", {}).get(name), device=device)
         notice_text = None
         if name == "icici_rehearsal":
             notice_text = lambda row: base.units[row]["text"].encode("utf-8")
@@ -283,15 +303,18 @@ def stage0_groups(directory, spec):
 
 
 def rfc_groups(directory, spec):
-    enc = QueryEncoder()
-    enc.load()
+    device = spec.get("device", "cuda")
+    enc = flat_query_encoder(device)
     fixture = Path(spec["fixture"])
     work = directory / "rfc-search-bank"
     work.mkdir()
-    worlds = rfc_worlds(fixture, enc, work)
+    cached = Path(spec["rfc_search_cache"]) if "rfc_search_cache" in spec else None
+    worlds = rfc_worlds(fixture, enc, work, cached_bank=cached)
     all_tasks = rfc_tasks(worlds)
     for label, base in worlds.items():
-        at = make_atlas(directory, f"rfc_{label}", fixture, rfc_pin=label, encoder="nomic_isolated")
+        name = f"rfc_{label}"
+        at = make_atlas(directory, name, fixture, rfc_pin=label, encoder="nomic_isolated",
+                        reuse=spec.get("reuse_builds", {}).get(name), device=device)
         aliases = {"old-rule": "supersession"} if "supersession" in base.active else {}
         def notice_text(row):
             if base.locators[row]["id"] != "supersession":
@@ -412,7 +435,7 @@ def irys_groups(directory, spec):
                  "turn_spans": tuple(bounded_ranges(doc.text))} for doc in corpus.documents.values()]
         corpus_name = "irys_" + name
         at = make_atlas(directory, corpus_name, docs, corpus_id=corpus_name, encoder="bge_isolated",
-                        reuse=spec.get("reuse_builds", {}).get(corpus_name))
+                        reuse=spec.get("reuse_builds", {}).get(corpus_name), device=spec.get("device", "cuda"))
         tasks = []
         for task in corpus.tasks:
             packet = []
@@ -439,7 +462,7 @@ def code_groups(directory, spec):
         spans = [(int(offsets[i]), int(offsets[min(len(lines), i + 6)])) for i in range(0, len(lines), 4)]
         docs.append({"doc_id": doc_id, "text": body, "title": doc_id, "turn_spans": spans})
     at = make_atlas(directory, "code_public_lsr", docs, corpus_id="code_public_lsr", encoder="bge_isolated",
-                    reuse=spec.get("reuse_builds", {}).get("code_public_lsr"))
+                    reuse=spec.get("reuse_builds", {}).get("code_public_lsr"), device=spec.get("device", "cuda"))
     tasks = []
     for family in sorted({row["family"] for row in corpus.tasks}):
         available = (row for row in corpus.tasks if row["family"] == family and all(

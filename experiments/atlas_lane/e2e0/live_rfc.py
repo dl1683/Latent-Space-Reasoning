@@ -71,10 +71,8 @@ class RFCWorld:
                 "offset": [value["start"], value["stop"]]}, size
 
 
-def rfc_worlds(fixture, encoder, output):
+def rfc_worlds(fixture, encoder, output, *, cached_bank=None):
     """Encode source-only paragraphs once per digest, then construct pinned views."""
-    from encode import encode as encode_vector
-
     start = monotonic()
     workspace = Workspace(fixture / "publications.sqlite3")
     pins = {row["label"]: row["pin"] for row in read(fixture / "receipt.json")["pins"]}
@@ -86,6 +84,14 @@ def rfc_worlds(fixture, encoder, output):
                 witnesses[locator["sha256"]] = workspace.open(
                     pins[label], locator["id"], span=locator)["text"]
     keys = list(witnesses)
+    if cached_bank is not None:
+        receipt = read(cached_bank / "rfc_bank.json")
+        if receipt["row_sha256"] != keys or receipt["pins"] != pins:
+            raise ValueError("RFC vector cache differs from the pinned paragraph roster")
+        return rfc_views(workspace, pins, locators, keys, cached_bank / "rfc_vectors.npy")
+
+    from encode import encode as encode_vector
+
     arrays, tokens, seconds = [], 0, 0.0
     for start_row in range(0, len(keys), 32):
         guard()
@@ -106,7 +112,15 @@ def rfc_worlds(fixture, encoder, output):
     write(output / "rfc_bank.json", {"paragraphs": len(keys), "tokens": tokens,
           "gpu_encode_seconds": seconds, "wall_seconds": monotonic() - start,
           "row_sha256": keys, "pins": pins, "training_tokens": 0})
-    return worlds
+    return rfc_views(workspace, pins, locators, keys, bank)
+
+
+def rfc_views(workspace, pins, locators, keys, bank):
+    vectors = np.load(bank, allow_pickle=False)
+    row_ids = {key: i for i, key in enumerate(keys)}
+    return {label: RFCWorld(workspace, pins[label], rows,
+                           vectors[[row_ids[row["sha256"]] for row in rows]])
+            for label, rows in locators.items()}
 
 
 def rfc_tasks(worlds):

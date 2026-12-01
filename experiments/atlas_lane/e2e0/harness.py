@@ -91,6 +91,7 @@ class Episode:
     spent: int = 0
     calls: int = 0
     verified_bytes: int = 0
+    evidence_cap: int = EVIDENCE_CAP
 
     def call(self, tool):
         if self.calls == CALL_CAP:
@@ -108,7 +109,7 @@ class Episode:
         if witness is None:
             return None
         total = self.count_tokens(encode([*self.evidence(), witness]))
-        if total > EVIDENCE_CAP:
+        if total > self.evidence_cap:
             return None
         cost = total - self.spent
         self.spent = total
