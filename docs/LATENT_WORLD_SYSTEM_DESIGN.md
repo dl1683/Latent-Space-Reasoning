@@ -240,9 +240,10 @@ operations include need-linked search, exact source open, relation or coverage
 probe, bounded composition, hypothesis branch, history lookup, and explicit
 refusal. Each receipt binds the task need, WorldPin, source/version witnesses,
 latent operation and dependencies where applicable, coverage status, exact
-bytes opened, and charged work. Operation IDs remain internal capabilities;
-the task planner chooses a meaning or relation from the task, not an opaque
-ID or coordinate from the caller.
+bytes opened, and charged work. Stable operation IDs and coordinates remain
+internal; the planner chooses a task-relevant candidate from returned,
+need-linked opaque handles. It cannot submit an internal ID, coordinate, or
+caller-chosen readout.
 
 Opening the view also returns a `WorldOpenReceipt`, before any task action.
 It binds the requested `WorldPin` and records the source head, checkpoint and
@@ -271,6 +272,34 @@ change, or incomplete delta requires coverage revalidation even when old
 positive witnesses are unchanged. If the obligation's value stays constant
 while its support changes, preserve it only after refreshing and verifying its
 provenance. This is a target contract, not an implemented receipt.
+
+Macro certificates are obligation-relative. A pre-task manifest binds a
+world-invariant typed projection grammar over the macro's declared outputs
+(including value, provenance granularity, and coverage/completeness), together
+with proof rules and counterfactual scope schemas. The grammar may be
+compositional, but its inventory, schema shape, and ordering must be identical
+across paired worlds; it must not expose outcome-dependent branches, witness
+identities, certificate widths, or projection availability before selection.
+The planner selects the registered projection from the task need before seeing
+the operation result. Its scope is anchored to that need, WorldPin, and
+intervention view; neither planner nor host may narrow it after observing a
+branch or substitute a weaker projection.
+
+For a finite, sound, coverage-complete scope X, a certificate for projection F
+must distinguish the actual world from every feasible world with a different
+F outcome, retaining joint constraints. Thus exact provenance can require more
+observations than value alone, while an invariant F outcome can be certified
+without identifying a unique branch. A sound outer approximation may provide
+a conservative certificate. If coverage or a bounded proof search cannot
+establish sufficiency, return unknown/refusal. This certificate proves only
+the declared projection under the registered computation; it does not prove
+that the projection captures the user's natural-language intent or that the
+computation models the source semantics faithfully.
+
+See the [adaptive-depth analysis](LATENT_ADAPTIVE_ROUND_DEPTH.md) and
+[obligation-certificate note](LATENT_MACRO_OBLIGATION_CERTIFICATES.md) for the
+finite scheduling and marker diagnostics behind this contract. They do not
+establish learned planner or latent-world performance.
 
 Mark physical page I/O, peak process memory, and elapsed CPU as measured or
 unavailable unless the opener enforces them. Charge setup cost to the task and
@@ -823,7 +852,15 @@ coverage, uncertainty, dependencies, and cost. It receives no source seed,
 evaluator route, endpoint, answer label, or numeric readout direction. The
 planner may select a returned candidate, refuse it, or refine the need. An
 empty candidate list is an unresolved address result, not evidence of
-absence.
+absence. Stable operation identities remain internal; returned handles are
+randomized, need- and pin-bound capabilities that expire with the view. The
+planner sees the generic projection grammar and task-relevant scope classes,
+but not branch labels, outcome values, witness identities, certificate widths,
+or outcome-conditioned projection availability before it chooses an obligation
+and handle. Candidate counts, ordering, empty/error responses, and timing are
+also possible side channels: the public paired-world preflight must match
+these channels or measure their predictive leakage. Random aliases alone do
+not close them.
 
 The apply stage consumes a selected handle from that address receipt and the
 same WorldPin. It runs the query-blindly maintained relation or computation
@@ -835,11 +872,21 @@ required and alternative verified derivations; the invalidation footprint for
 source, operator, and coverage changes that require rechecking; and the cost
 receipt for execution and any replacement work. A flat dependency union cannot
 substitute for the support circuit, and neither proves that an operation was
-actually executed. The planner then chooses which cited spans to verify through
-ordinary source reads. Those reads must match the operation receipt's source
-versions and scope. A stale pin, missing witness, incomplete coverage, or failed
-read keeps the finding provisional or unknown. Hypothetical edits run on
-disposable branches; they do not mutate the published world.
+actually executed. The planner chooses any task-dependent or decisive evidence
+spans through ordinary source reads. For a selected operation whose pre-task
+manifest declares a mandatory witness group for the requested projection, the
+host may reopen that group automatically and co-return its verification
+receipts with the apply result. This is one outward response but two separately
+attributed internal events: model-selected operation execution and mechanical
+source verification. The latter uses the same pinned verifier and byte
+accounting as an ordinary read, and only its ordinary verified-read IDs may be
+cited; a macro result or candidate locator is never itself a verified citation.
+If witness choice is semantic, it remains a separate planner action. The
+verifier establishes bytes, pins, and declared coverage conditions, not that
+the computation entails a natural-language finding. A stale pin, missing
+witness, incomplete coverage, or failed read keeps the finding provisional or
+unknown. Hypothetical edits run on disposable branches; they do not mutate the
+published world.
 
 This protocol is the target contract, not current implementation. The
 registered whole-world planner schemas expose search/read only. The
@@ -1235,6 +1282,27 @@ operation discovery, broad task competence, Gate 2a/2b/3, or latent benefit.
 Reject the route if handle choice requires exposing internal coordinates, if
 operation witnesses cannot become exact verified reads, or if removal and
 restoration fail to change the predicted result.
+
+#### Adaptive-depth and projection-certificate extension
+
+After this one-operation wiring check, add a public two-step case whose second
+address is genuinely contingent on the first result. Include value-only and
+provenance-required projections, a same-value/different-provenance branch, a
+stale or missing guard, and a jointly constrained outcome invariant across
+unresolved branches. Require a certificate for the requested projection over
+the complete feasible scope; a value certificate must not discharge a
+provenance obligation. Compare explicit apply-then-verify with co-returned
+mandatory verification only when the full witness group fits every action,
+page, read, and byte limit. Record the external rounds and every internal
+branch, verifier call, source byte, and certificate-search cost. Missing or
+over-budget proof means unknown/refusal.
+
+Keep the existing five-round envelope. A three-step serial route that cannot
+fit must refuse unless a prepublished conditional macro genuinely shortens
+external deliberation; charge its full internal execution, maintenance, and
+fallback. Give an equally informed exact conditional compiler and iterative
+text control the same source access and resource rights. This is a development
+preflight, not a new registered gate or authority to change held protocols.
 
 #### Adversarial extension to the registered mission gates
 
