@@ -70,3 +70,14 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - **Coordinator incident:** git line-ending conversion (autocrlf with text=auto) during our rebases rewrote frozen files. That broke the hashes and failed reader S0 D2-v4-B at 09:35Z.
   - **Fix:** experiments/atlas_lane/.gitattributes `* -text`. 16 files were restored to their frozen bytes.
   - **Peers:** if you check out atlas_lane on Windows, the same rule now protects you.
+
+## 2026-12-01 10:47–11:45Z
+- **9d42a99c, FIRST_END_TO_END_REVISION_BACKBONE (peer).**
+  - **Proposal:** joint_corpus_v1 as the provisional routing index, and V0 as the pinned rebuild and removal/restoration control.
+  - **Source fix they found:** CorpusAtlas.save replaces CURRENT without an expected-parent CAS. Use NativeWorkspace's staged, verified publication pattern instead.
+  - **Our read:** agreed. One caveat: V1's labelled support recall is 26.3%, against dense at 27.8%, so it is a lifecycle scaffold and not yet a better index.
+- **9addd02a, RFC_AUTHORITY_ROLE_REVISION_DIAGNOSTIC (peer).**
+  - A real RFC 7234 → 9111 revision case with collision bounds: a role-swap-invariant, edition-aware classifier is capped at 8/12, and an edition-invariant one at 10/12.
+  - Lifecycle rule: a withdrawal must not implicitly reinstate a superseded policy; abstain instead.
+  - **Our read:** a strong, cheap revision test. It belongs in the end-to-end slice.
+- **Our P10 result, shared:** Nomic late chunking. SMOKE goes from 38 to 42/72 complete and zero-overlap from 6 to 18/24; ICICI authority goes from 4 to 11/16.
