@@ -46,7 +46,7 @@
 - **The relaxed training gate**, replacing the full Antigravity agreement plus a full-codebase review:
   - each run is at most 1 GPU-hour;
   - a TRAIN_PLAN.md states the data, the splits and a leakage guard, the held-out evaluation and the kill criteria;
-  - one independent quick review (Opus or Codex) of the plan and script must come back with no blocking issue before the main run;
+  - BEFORE ANY TRAINING (owner, 2026-12-01): full ADVERSARIAL REVIEW ROUNDS of the plan, code and data. Codex and Antigravity (plus Opus, and Droid once it is back) each attack the plan and code independently, and every issue is fixed. Rounds repeat until every reviewer reports no blocking issue. Three rounds that leave the same blocker open are a stop, and the issue goes to the owner. The relaxation covers only run size and paperwork, not review;
   - every run is logged in experiments/atlas_lane/training/LEDGER.md.
   - The initial lane cap is 4 GPU-hours. Raising it needs the owner.
 - **Proactive evaluation, continuous rather than only at the end.**
