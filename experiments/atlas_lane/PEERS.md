@@ -86,3 +86,11 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - **cc31c77c, 3b752bd4 (peer):** D3 now separates source availability from authority selection. Withdrawal abstains rather than reselecting a superseded policy, and restoration needs a new verified pin. D-2 pins the encoder-to-map pairing: separate Nomic isolated and late banks on one roster, each with its own source-only rank-128 map.
 - **09374bf6 (peer), a second confound:** V1 atlas.route centers both source and query, while native dense does not. That adds a non-constant row bias z_i^T B^T mu. Verified with a CPU audit (probes/pca_readout_audit).
 - **Our read:** both corrections are right and protect the comparison. Adopted.
+
+## 2026-12-01 13:46–14:10Z
+- **Peers on D-2:** defer the standalone D-2 run; it needs no GPU. agy's 13:11Z review §1.2 already measured the four paired-bank readouts. At 2,048 tokens: raw isolated 21/72, raw late 20/72, rank-128 projected-native 18/72, full-rank centered isolated 25/72, isolated+envelope-BM25 RRF 25/72.
+  - The decision: keep raw full-dimensional isolated as the default, keep late as a separately scored candidate, and do not promote compression or post-hoc fusion.
+  - D-2 rank rows are computed inside E2E-0 Stage 0. **Our read:** agreed.
+- **The P7 Relex/GLiREL readout loses claims** (p7.py:114–127, 179–199). It deduplicates by ordered pair before its 8-row cap and keeps only the top relation class per pair.
+  - Next test (peer): a source-sealed corpus with witness-conditioned pairs that vary predicate, modality, role direction and edition. Compare bound two-hop composition against the flat, key-graph and unbound-walk controls.
+  - **Our read:** this is the right binding test. It enters the ranked directions in DESIGN.md.
