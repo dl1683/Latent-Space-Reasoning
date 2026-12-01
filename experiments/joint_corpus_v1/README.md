@@ -781,10 +781,66 @@ task, the blind and Atlas planners produced identical queries, and both search
 arms opened the same six passages. Hiding all Atlas material from the final
 writer reproduced the search-only writer prompt SHA-256 and answer exactly;
 including the three map passages changed the answer to an unrelated person
-named by those passages. This is a useful transport warning for that case, not
-the full evidence-set-by-map-visibility 2x2 replay proposed in the independent
-review. Keep exact search reads authoritative and do not treat representative
-map passages as answer evidence without query-local support.
+named by those passages. This is a useful transport warning for that case; it
+removes both the orientation and map-reference text, so it is not the same
+intervention as the orientation-only factorial below. Keep exact search reads
+authoritative and do not treat representative map passages as answer evidence
+without query-local support.
+
+## Writer-only fixed-evidence factorial
+
+To separate the opened passage set from orientation conditioning, I replayed
+the same ten saved tasks without planner calls or dense/BM25 search. Each of
+the four cells uses an exact saved read sequence and crosses it with no map or
+an orientation-only map (orientation text and latent-area counts, with no
+representative passage text). The search-evidence sequence is the saved
+search-only writer input. The Atlas-evidence sequence is the saved Atlas map
+references plus its search reads. A fifth historical anchor reuses the
+original full map-plus-examples result. Both historical prompt hashes and all
+ten reconstructed full map-context hashes matched their saved receipts before
+new generation; the three new cells per task use the same deterministic local
+Qwen3-0.6B writer. The search-evidence/no-map cell and original full-map anchor
+reuse saved outputs, so only 30 new generations were needed. No labels or
+answers were exposed to the writer.
+
+| Writer condition | Mean token F1 | Exact matches | Complete answers |
+| --- | ---: | ---: | ---: |
+| Search evidence, no map | 0.607 | 5/10 | 9/10 |
+| Search evidence, orientation only | 0.540 | 5/10 | 9/10 |
+| Atlas-opened evidence, no map | 0.167 | 1/10 | 8/10 |
+| Atlas-opened evidence, orientation only | 0.178 | 1/10 | 9/10 |
+| Original full Atlas map plus examples (historical) | 0.233 | 2/10 | 9/10 |
+
+With the map absent, swapping in the Atlas-opened passages lowered F1 by 0.440
+on average (0 wins, 5 ties, 5 losses). Orientation-only context barely changed
+the Atlas-evidence result (+0.011 mean F1; 1 win, 8 ties, 1 loss). With search
+evidence held fixed, orientation lowered F1 by 0.067; that is one task change
+and nine ties. The original full map context was mixed: it rescued one answer
+that the Atlas-evidence/no-map writer missed, while on the selected comparison
+task the map examples again redirected the writer away from `Doug Liman`.
+These distinctions indicate that this pilot's main measured gap is the
+answer-visible evidence sequence; map context has sparse, task-specific
+effects. The result does not establish semantic evidence sufficiency or a
+general causal map effect.
+
+This is still exploratory, not confirmatory: it reuses the same ten queries
+from prior diagnostics, uses answer-string EM/token F1 rather than an
+independent semantic grader, and inherits the Atlas evidence-selection
+confound. The run made 30 new writer generations in 341 seconds (40,048 input
+and 14,253 output tokens), with a 3.16 GB CUDA peak; it made zero dense/BM25
+search calls. It did reconstruct ten local Atlas orientations and verify 30
+map-reference reads. Per-cell evidence and model-token caps were enforced.
+Full prompt, source-span, model, dataset, and compute receipts are in
+`results/joint_corpus_hotpot_writer_only_factorial_v1.json`.
+
+Reproduce with the same local pinned artifacts and the answer JSON at its
+default temporary path:
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m experiments.joint_corpus_v1.writer_only_hotpot_factorial `
+  --device cuda `
+  --output experiments\joint_corpus_v1\results\joint_corpus_hotpot_writer_only_factorial_v1.json
+~~~
 
 Reproduce the regression checks and ten-task run after placing the verified
 HotpotQA dev JSON at
