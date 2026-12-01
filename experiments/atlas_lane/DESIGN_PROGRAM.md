@@ -40,3 +40,17 @@
 - Codex, Antigravity and Opus subagents write the derivations, probes, synthesis and reviews.
 - The coordinator (Claude) only runs operations: it launches the right agent, keeps work flowing, checks outputs and failures, commits, and syncs issue #6. It writes no designs. COORDINATOR.md is a seed note only.
 - Droid is out of quota until about 2026-12-02 and joins as a reviewer once it returns.
+
+## Fast track and evaluation policy (owner, 2026-12-01, later)
+- **Fast track.** The Atlas Reader (OWNER_IDEAS.md) starts NOW as the smallest thing that can fail. It runs in parallel with the design program, and its results feed DESIGN.md.
+- **The relaxed training gate**, replacing the full Antigravity agreement plus a full-codebase review:
+  - each run is at most 1 GPU-hour;
+  - a TRAIN_PLAN.md states the data, the splits and a leakage guard, the held-out evaluation and the kill criteria;
+  - one independent quick review (Opus or Codex) of the plan and script must come back with no blocking issue before the main run;
+  - every run is logged in experiments/atlas_lane/training/LEDGER.md.
+  - The initial lane cap is 4 GPU-hours. Raising it needs the owner.
+- **Proactive evaluation, continuous rather than only at the end.**
+  - Every component must pass a fixed small SMOKE evaluation as soon as it exists. SMOKE is about 50–100 development tasks from DolphinBench, MuSiQue and ICICI with labelled evidence.
+  - Every run has staged checkpoints (feasibility, smoke, development), and a run is killed at the first checkpoint it fails.
+  - Every hour an independent eval sentinel re-runs or recomputes the newest claimed numbers, checks for leakage and wasted effort, and flags anything not worth continuing.
+  - Internal controls are not deferred baselines; they are required to know a part works. Examples are the same atlas scored by plain cosine, and a random-projection reader.

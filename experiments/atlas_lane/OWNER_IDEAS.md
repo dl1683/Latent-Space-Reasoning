@@ -11,3 +11,14 @@
    - **The owner's idea:** use one as the fast "should I evaluate this?" decider over the map. Ideally the decider ingests the latent index itself and decides which regions or units a task needs.
    - **Caveat on its own model card:** "a fast base to specialise, not a zero-shot decision engine". Its context is 512–1k tokens, so a whole index cannot fit as text. The latent-native version would need the index in as soft tokens (xRAG-style projected embeddings), which needs training and is GATED.
    - **A calibrated decider** might also give recall-safe skipping, via conformal thresholds over region decisions.
+
+## 2026-12-01, later: THE LEAD IDEA, the Atlas Reader
+- **The idea.** A decision model (Laya, built on a ModernBERT encoder) works ONLY in embedding space:
+  - there is no text input for the corpus;
+  - the ENTIRE latent atlas goes in at once, as soft tokens (region codes, projected into the model's input space), together with the task;
+  - the model's head marks which regions or units are most useful, and so decides what to open.
+- **Why it suits this design.**
+  - Bidirectional attention across all region tokens means the model reasons over the whole atlas jointly, in latent space.
+  - A per-token head scores every region in one forward pass.
+- **The owner accepts some performance drop**, as long as it is clean and works well.
+- **Training bars are relaxed (owner):** small, fast training runs are allowed to move quickly. See DESIGN_PROGRAM.md for the gate.
