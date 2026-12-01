@@ -102,6 +102,18 @@ class TestSampledAuthorityGaps(unittest.TestCase):
             self.assertIn("not a finding about replacement availability", msg)
 
 
+    def test_exact_witness_preserved(self):
+        witness = {"doc_id": "notice", "pointer": "notice@0-15"}
+        for statuses in ({"active": 1, "withdrawn": 1}, {"active": 1}, {"superseded": 1}):
+            msg = _authority_gap_messages([{"region_id": "R001", "statuses": statuses,
+                                            "authority_witnesses": [witness]}])[0]
+            self.assertIn("notice@0-15", msg)
+            self.assertIn("not a finding about replacement availability", msg)
+
+    def test_region_status_does_not_measure_successor_coverage(self):
+        self.assertNotIn("not found", self.run_statuses({"withdrawn": 1})[0])
+
+
 class TestDateNormalization(unittest.TestCase):
     def test_dates_never_truncate_month_names(self) -> None:
         self.assertEqual(normalize_date("November 16, 2021"), "2021-11-16")
