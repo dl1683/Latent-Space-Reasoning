@@ -1,17 +1,16 @@
-Atlas Reader fix round 1 — code and data ready for review, GPU validation pending
+Atlas Reader Round 2 review packet
 
-Fix map against the 07:12Z adversarial receipts and peer reader review
-- Agy §6.1.3 and Codex #1 — build_panels.py:103 preserves individual assertions while deduplicating identical localized sets. build_panels.py:214 interleaves ICICI documents and corrects sampled weak anchors. ASSERTION_AUDIT.md:1 records the assertion-level checks.
-- Agy §6.1.3 — bench/lexical.py:12 defines the shared D2-v4 content terms and zero-overlap rule. bench/schema.py:112 rejects empty or unknown evidence IDs. bench/loaders.py:279 indexes MuSiQue paragraphs by official IDs.
-- Agy §6.1.1, Codex #1–2 and peer matched controls — smoke.py:245 separates flat cosine, BM25, union and RRF. smoke.py:263 verifies unique opens at 20/50/100/250/500 units and charges full-source bytes, span bytes and tokens. smoke.py:281 preserves localized, zero-overlap, authority and unresolved denominators. smoke.py:300 emits paired per-task results.
-- Codex #3 — build_panels.py:55 writes source revision and span hashes. smoke.py:214 uses VerifiedSourceTool. reader.py:226 exercises stale, same-byte-length, Unicode and missing-source cases.
-- Agy §6.1.2, §6.2.3, Codex #6 and peer isolation — reader.py:94–133 adapts Laya parallel masks, pins RoPE positions and sorts numeric rows against BF16 order effects. reader.py:183 has a separate task/region sequence for independent processing. reader.py:194 resumes skewed parents. reader.py:212 selects exact top matching unit witnesses. reader.py:322 asserts mapped logit invariance.
-- Agy §6.1.1 and Codex #6 — smoke.py:201 whitens raw means. wsp/wsp_arm.py uses official train and Morgan/Riley with disjointness checks at lines 79, 126 and 193. Contextual hidden targets and fitted heads are at lines 279 and 388. Same-slot random, pass-through and norm-matched shuffled controls start at line 346. Fidelity shares terminal SEP at line 414. The native graft uses choice type 0 at line 559. The root entry point dispatches to this runner.
-- Peer initialization attribution — TRAIN_PLAN.md fixes the parameter roster, split and stop rule across all three arms, each capped at one GPU-hour. SGD remains gated.
+TRAINING_READY: NO
 
-Freeze
-- SMOKE d73f04110274481260d2d4e08e5ef93c21eeec0ad601a5a34849a8b47e50bb4f
-- S0 amended eaf19c960ec42e1db42da384bca97454025db452aadd8507717f60d2cb6a290e
-- Official S1 and WSP depend on prior passing receipts.
+S0 and S1 passed on the main worker. The zero-SGD WSP quality gate failed at 28/72 complete tasks, versus 27/72 matched independent and 38/72 flat dense at 100 opened units. At 2,048 delivered tokens the matched WSP arms tied at 17/72. The first WSP run saved its fit, and an immutable scoring-only amendment recovered the scorer. The authoritative training ledger shows 0 attempts and 0 GPU-hours charged.
 
-Main-worker status — amended S0 is pending behind the active full-corpus Ops encode. Frozen CPU canaries passed on the pinned model and actual panel imports. No staged quality receipt is available yet.
+Start with FIX_ROUND2.md for the result, all 23 original blocker IDs, file and line references, tests, and the four exact attempt receipts. Review ROUND2_PROTOCOL.md, WSP_ROUND2_AMENDMENT.md, WSP_R2_SCORER_AMENDMENT.md and TRAIN_PLAN.md. The Round 2 code and data closure is pinned by the S0, S1 and WSP manifests. Scored artifacts are in C:/Users/devan/lsr_atlas_data/reader/round2/.
+
+Review scope
+- Bound option input, unit-level readout, frozen evidence labels, matched joint and independent controls, and fixed-query partner intervention.
+- train.py implements random-init and WSP-init SGD in both joint and independent modes behind the reviewed queue reservation. r2_cohort.py uses fresh development loss to select a common checkpoint and freezes that choice before SMOKE.
+- Ten CPU engineering tests passed, including actual backend masks, no-update gradients through all six affine tensors, exact coefficient reload, fixed-focal scoring, and refusal on unreserved entry.
+
+Training gates
+- WSP failed the first quality checkpoint. Fifty audited and numerically eligible fit tasks remain below the prospective 60-task floor.
+- Fresh-development semantic adjudication and the exact reviewed production reservation are open. Full-scale backward, real optimizer deltas and real resume parity remain unmeasured. No SGD was approved or run.

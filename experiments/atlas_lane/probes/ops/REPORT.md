@@ -4,9 +4,14 @@ Design instrument, not a baseline or a claim. Development splits only. Protocol:
 
 ## Result first
 
-**1. A latent encoding of the key relation keeps the MuSiQue multi-hop gain.**
+**1. On MuSiQue multi-hop only, a latent encoding of the key relation keeps the gain of the explicit key graph.**
 
 The relation is stored as entity-span vectors and linked by cosine. No strings are kept.
+
+**Scope.**
+- The claim is limited to MuSiQue hop-answer literal-proxy labels, because `KEY_RE` aligns with the label rule.
+- Elsewhere the relation gives +0/−0 on ICICI and Loong and −4 tasks on Dolphin Alex (point 3).
+- ctx3 is **the best of six fit-selected latent families**. Across the families' fit-tied picks the median is 52.5/80 complete@20, with a range of 35–56.
 
 Setup: MuSiQue, bge-small, raw space, the 80 test tasks. "Complete@20" means every localized group is found within 20 units. D2-v3 and D2-v4 give identical numbers.
 
@@ -24,6 +29,11 @@ Setup: MuSiQue, bge-small, raw space, the 80 test tasks. "Complete@20" means eve
 
 - **Gain retention.** The layer-3 latent relation keeps 96% of the explicit graph's R@20 gain: (0.806 − 0.644) / (0.812 − 0.644).
 - **Shuffle controls.** All 14 shuffled latent controls and the shuffled exact key graph stay within 27–30/80. The gain needs the unit↔entity binding; graph density alone does not produce it.
+- **Zero-overlap stratum.** It uses the shared `bench/lexical.py` `zero_overlap` (`results/zero_overlap_shared_def_musique_bge-small.json`).
+  - It covers 40 of the test groups (45 over all 88 tasks). P1 reports 47 obligations; the difference comes from the panel scope and localized groups, and is unresolved.
+  - R@20 is: off 12/40; explicit key 24/40; ctx3@0.7 22/40; both shuffled controls 12/40.
+  - R@100 is: off 27; key 34; ctx3 37.
+  - The probe's own older tokenizer gives n=36 with the same direction (0.333 → 0.583 key, 0.500 ctx3).
 - **Parity check.** The iso latent graph at θ=0.999 reproduces the exact key graph edge for edge (36,882 edges, overlap 1.0 in both directions), and its results equal T=key.
 
 **2. Why the layer matters, and the mechanism.**
@@ -125,7 +135,11 @@ At 20 plain reads (bge-small, test split):
 - **nomic's fit picked `center` on MuSiQue,** and that suppresses the key gain in that space.
 - **P3 and P4x are CPU Python.** Flop counts are the cost measure; no wall-clock claim. P4x is post-hoc.
 - **N_any uses oracle need texts.** It is an upper bound, never a task-time score.
-- **P6 timing is pending** on the CPU lock. A stale pre-amendment P6 process (PID 21612, started by this task's earlier attempt) is also waiting on that lock. If it runs, its output `results/p6_icici_bge-small.json` uses the old buggy code and should be ignored. The fixed run writes to `results/a8_p6/`.
+- **P6 timing is pending** on the CPU lock.
+  - **Ignore `p6_icici_bge-small.json`.** A stale pre-amendment P6 process (PID 21612, from this task's earlier attempt) got the lock at 04:46 local and wrote it with the old code: the `* 0` full product and no covariance downdate. The file now sits in `results/receipts_pre_amend8_20261201T0750Z/`.
+  - **The fixed timing run was stopped while still waiting for the lock.** The coordinator put the binding comparison ahead of P6. Rerun it with `OPS_RES=results/a8_p6 python ops_probe.py p6 --encoders bge-small`; ICICI is bound, so it will run.
+  - **The first fixed attempt refused to run** because the ops-native ICICI cache had no binding receipt; this is the new guard working as intended. ICICI is now bound (`results/binding_icici_bge-small.json`: spot re-encode min cosine 0.99999, shifted control 0.52–0.64).
+  - **The fixed run** (`logs/a8_p6_retry.log`) is waiting on the lock again and writes to `results/a8_p6/`.
 - **Freeze impact on extract_decide.** `ops_probe.py` changed (sha `b9fa8d64…`). `kmeans` and `region_bounds` are byte-identical, but `extract_decide/FREEZE_P8.json` still pins an old file hash.
 
 ## Predictions (amendment 8) against outcomes
@@ -143,7 +157,13 @@ At 20 plain reads (bge-small, test split):
 
 ## Next step
 
-The latent relation works when it is read from mid-layer span states. Two things should be tested next:
+**Routed by the coordinator** (sentinel 0946Z item 4, `SENTINEL_0946_FIXES.md`), ahead of P6:
+- Run the **binding comparison** from the peer derivation `RELATION_BINDING_BEFORE_PROPAGATION.md`: directed endpoint compatibility against the canonical-key join, with role swaps and restoration, including the same-unit counterexample.
+- Queue nothing on the GPU ahead of the re-frozen reader S0.
+
+This task did not run the binding comparison; it is open for the next ops owner.
+
+Beyond that, the latent relation works when it is read from mid-layer span states. Two things should be tested next:
 - a span-free latent relation, for example tokens selected by latent rarity, or GLiNER spans in place of `KEY_RE`;
 - reading the relation inside the reader rather than as a ranking propagator.
 

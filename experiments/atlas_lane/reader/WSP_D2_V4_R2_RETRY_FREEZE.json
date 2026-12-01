@@ -1,0 +1,29 @@
+{
+  "runtime": {
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.3.5",
+    "torch": "2.12.0.dev20260408+cu128",
+    "transformers": "5.12.1",
+    "tokenizers": "0.22.2",
+    "safetensors": "0.8.0",
+    "scikit-learn": "1.7.2",
+    "psutil": "6.1.1",
+    "threadpoolctl": "3.6.0"
+  },
+  "parents": [
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\WSP_D2_V4_R2_FREEZE.json"
+  ],
+  "stage": "wsp",
+  "previous_hash": "52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7",
+  "s1_hash": "6b57d7ad3b24ab8867936415d55b2bc763f518337a983f740d323fcc130a013b",
+  "s1_manifest": "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\S1_D2_V4_R2_FREEZE.json",
+  "wall_seconds": 3446.4463004000136,
+  "sha256": {
+    "wsp_round2_retry.py": "bfafcf2853469a619cf627b3e391b6b0e316b6cefe058bf156e00eb690518bd9",
+    "WSP_R2_SCORER_AMENDMENT.md": "029cd3842670096a132da9eca14d3228f0dc80a6981029e1f70142927c959b37",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/wsp-52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7.json": "e1aa05df5a9de1c571f17b4cfbfe7f733ba4d5ba9d37ca274b7933457dbdf050",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/train-vectors-52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7.npz": "43526ac5a0f8b1e6e2fbca032bc5aa70628e82aacb10e8e394341d24ebc91d6c",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/wsp-coefficients-52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7.npz": "d0649787d9b868960c29519962363f7e40e44aee8e7841359575215ebf7e9491",
+    "WSP_D2_V4_R2_FREEZE.json": "52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7"
+  }
+}

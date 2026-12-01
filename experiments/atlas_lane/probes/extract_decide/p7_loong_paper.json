@@ -1,10 +1,84 @@
 {
- "cost": {},
+ "cost": {
+  "gliner": {
+   "units": 12120,
+   "wall_s": 276.10485259999405,
+   "batch_call_s": 92.09802799945464,
+   "wall_units_per_s": 43.89636721654729,
+   "batch_call_units_per_s": 131.59890893724423,
+   "peak_allocated": 1945432064,
+   "peak_reserved": 2577399808,
+   "spans": 20212,
+   "pairs": 0
+  },
+  "glirel": {
+   "units": 12120,
+   "wall_s": 355.9727780999965,
+   "batch_call_s": 129.80158219946316,
+   "wall_units_per_s": 34.04754730035948,
+   "batch_call_units_per_s": 93.37328401263608,
+   "peak_allocated": 2657680384,
+   "peak_reserved": 4328521728,
+   "spans": 0,
+   "pairs": 2801
+  },
+  "relex": {
+   "units": 12120,
+   "wall_s": 664.2162025000143,
+   "batch_call_s": 402.96084250035346,
+   "wall_units_per_s": 18.247070689305772,
+   "batch_call_units_per_s": 30.0773641547798,
+   "peak_allocated": 1983895040,
+   "peak_reserved": 4861198336,
+   "spans": 52508,
+   "pairs": 12112
+  }
+ },
  "graph": {
   "knn": {
-   "links": 81924,
+   "links": 81963,
    "different_surface": 0,
-   "fit_s": 1.5711645999981556
+   "fit_s": 1.31046239999705
+  },
+  "gliner_spans_latent": {
+   "links": 67293,
+   "different_surface": 52727,
+   "fit_s": 1.3403204000205733
+  },
+  "gliner_spans_exact": {
+   "links": 40193,
+   "different_surface": 0,
+   "fit_s": 0.17041799999424256
+  },
+  "glirel_pairs_latent": {
+   "links": 8053,
+   "different_surface": 7834,
+   "fit_s": 0.2592976000159979
+  },
+  "glirel_pairs_exact": {
+   "links": 565,
+   "different_surface": 0,
+   "fit_s": 0.030626599997049198
+  },
+  "relex_spans_latent": {
+   "links": 91411,
+   "different_surface": 71084,
+   "fit_s": 4.807463800010737
+  },
+  "relex_spans_exact": {
+   "links": 79455,
+   "different_surface": 0,
+   "fit_s": 0.4471793999837246
+  },
+  "relex_pairs_latent": {
+   "links": 35325,
+   "different_surface": 33887,
+   "fit_s": 0.8396280000160914
+  },
+  "relex_pairs_exact": {
+   "links": 3483,
+   "different_surface": 0,
+   "fit_s": 0.06002609999268316
   }
  },
  "results": {
@@ -165,6 +239,1290 @@
      "tasks": 2,
      "gained_vs_dense": 0,
      "lost_vs_dense": 0
+    }
+   }
+  },
+  "gliner_spans_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "gliner_spans_exact": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "glirel_pairs_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "pipeline_joint_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "glirel_pairs_exact": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "pipeline_joint_exact": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_spans_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_spans_exact": {
+   "all": {
+    "5": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 1,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 32,
+     "labels": 40,
+     "complete": 2,
+     "complete_all_labels": 2,
+     "tasks": 8,
+     "gained_vs_dense": 2,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 4
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_pairs_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_joint_latent": {
+   "all": {
+    "5": {
+     "hits": 3,
+     "labels": 9,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 30,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 6
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_pairs_exact": {
+   "all": {
+    "5": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 1,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 31,
+     "labels": 40,
+     "complete": 1,
+     "complete_all_labels": 1,
+     "tasks": 8,
+     "gained_vs_dense": 2,
+     "lost_vs_dense": 1,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 5
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   }
+  },
+  "relex_joint_exact": {
+   "all": {
+    "5": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 1,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 4,
+     "labels": 9,
+     "complete": 1,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 1
+    },
+    "100": {
+     "hits": 5,
+     "labels": 9,
+     "complete": 2,
+     "complete_all_labels": 0,
+     "tasks": 6,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 33,
+     "labels": 40,
+     "complete": 3,
+     "complete_all_labels": 3,
+     "tasks": 8,
+     "gained_vs_dense": 3,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 3
+    },
+    "20": {
+     "hits": 36,
+     "labels": 40,
+     "complete": 4,
+     "complete_all_labels": 4,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 40,
+     "labels": 40,
+     "complete": 8,
+     "complete_all_labels": 8,
+     "tasks": 8,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "20": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
+    },
+    "100": {
+     "hits": 0,
+     "labels": 2,
+     "complete": 0,
+     "complete_all_labels": 0,
+     "tasks": 2,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 0,
+     "gained_vs_knn": 0,
+     "lost_vs_knn": 0
     }
    }
   },

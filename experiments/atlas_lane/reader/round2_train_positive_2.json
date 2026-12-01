@@ -1,0 +1,265 @@
+{
+  "2hop__484058_736878": {
+    "admit": true,
+    "reason": "Ellingen is placed in Brandenburg, and Agnes of Brandenburg is explicitly said to have died at Amt Neuhaus.",
+    "verified_negatives": [
+      "24ea4e6083094b6b1067768af93dac983494bc8e80022f3bea8696545f946a07",
+      "6d6da7007ff6ea10f8eac4348df76660aaaef7447a61a0de2f36831ee0772f24"
+    ]
+  },
+  "2hop__129370_607800": {
+    "admit": true,
+    "reason": "The station is explicitly in Kansas, and the Moran paragraph places that same Kansas city in Allen County.",
+    "verified_negatives": [
+      "2aa32e3b1403106cd8239a762f3f590fd491eda00be5b792927744b49597eda9",
+      "365c22e31c5a908ff98734b07667d59c308087404c9704384ed3cc4f97cfc54f",
+      "40c867411dbd61024d203a55fae009d2a7d811ba8e8f5ecc0a8443042b6b1ea9",
+      "4d145107e7a993a3932a8376e662880a29989285dc78e50c6da58f12b360399d",
+      "57e0fe51be5981f74ef26e974d0f5b69cee65c70f6ae40f6297e8ab02bc78efd",
+      "6bbb472f885d4a67c69505532097ca3645718e0df575f51b3caa4d42b592841d"
+    ]
+  },
+  "2hop__500350_166009": {
+    "admit": true,
+    "reason": "Reese was born in Madison, Georgia, and that Madison is explicitly in Morgan County.",
+    "verified_negatives": [
+      "2423787c3a026ecc7fbe40143576ad3e489a87c330ec3b1f01163e7512cf2e31",
+      "cffa24c97a2e07abbed1ca3f87e92b6f88d1ab01bff00b2159cc14bc98450078"
+    ]
+  },
+  "2hop__78663_72667": {
+    "admit": true,
+    "reason": "David succeeds Saul and is described as an ideal king, then the statue paragraph dates its move from the piazza to the gallery to 1873.",
+    "verified_negatives": [
+      "2cf679218c0f65c5faf922ebf8b621745b820f00d09a5ecdc1182d7726202e24",
+      "49a742bf4b4c02d109e83e662f2303b5f298fa191b44053d5a2cfaf77cdd4bea",
+      "98bbab781460242428deece99efe6af37c31b1c6bb31f3f44e489c3a25535da1",
+      "c3ad8489aee286ca99ce4ff9b3cfdb52f12e641d6d8d2f97bf49e696407cbf3c",
+      "ee29f97fcf173dd58ee7837ba1a8125a829e966c176e764331f509ed9c45b450"
+    ]
+  },
+  "2hop__108603_170204": {
+    "admit": true,
+    "reason": "The painting is attributed to Giorgio de Chirico, and Alberto Savinio is explicitly identified as his younger brother.",
+    "verified_negatives": [
+      "2470334e850188114542b33f47e6739a9bb0c501af4f96934a79a3147b8d4c04",
+      "34cf5fa0989835779ff59e958ba81db7cbaad78848f53d50d6ce26648c1d002f",
+      "3fd8b7bec0ec7f186c7c8c9c4debb7c7c76fca8cab97007e9bfbebbc75b60f06",
+      "56f5c64cc09a80290f2fe6d6ca9281aa5ffd4b766c369d25b95e0f36c3adf5ce",
+      "570732387b99a5c26f95513646108635c5ad43235b5db5615c105733d926d809",
+      "6e3eebc21af5d86cd476bad5553deaabd4c90438c0c17b08bb6b00bb27ed632a"
+    ]
+  },
+  "2hop__753498_471321": {
+    "admit": false,
+    "reason": "The employer paragraph specifies the University of Kansas Medical Center. The second places the University of Kansas in Lawrence without establishing the location of the Medical Center.",
+    "verified_negatives": []
+  },
+  "2hop__728791_64214": {
+    "admit": true,
+    "reason": "The first paragraph explicitly credits George Harrison on vocals, and Pattie Boyd says Harrison told her he wrote Something for her.",
+    "verified_negatives": [
+      "00eb8bf67357bbca764921688ab27d371456dcb4440746dd6996f71262dd337f",
+      "02fc7575ab447690b624e9b674e4750362c0c44d8c2482f63f539f5e337a5811",
+      "10aa5e89d6fa1cfab863b89cc7109f082e7c133cb42341516dc4b3888df405a1",
+      "17a5de659cde7b2c896f82d6bc1d922312db5b2bd69946aea8f637832bc4ccad",
+      "34947a546bf9806fa0e41f31b7470129da1f4160eac3bcfb4934fcb6f303601f",
+      "4e54d5ce81fb1c9e86b71531b507bf993c46a77833ede9b83f1b7bd2c0b3f729"
+    ]
+  },
+  "2hop__108928_46285": {
+    "admit": false,
+    "reason": "The first paragraph identifies Monet, but the second locates the garden depicted by the series and leaves the specific water-lily pond unstated.",
+    "verified_negatives": []
+  },
+  "2hop__117333_421693": {
+    "admit": true,
+    "reason": "The film paragraph credits Dev Anand as director, and the second explicitly identifies Suneil Anand as his son.",
+    "verified_negatives": [
+      "0391feb75cf042446154749ed77cee079e0d2f07526d9bb302cb211b1feb4787",
+      "1c232db6f8c5806e66fe3c6e8950b867828fa88821c118277917e3d3761072b4",
+      "3c3a3369c6c813a2716af7dcc004c173cff2c814350d07ac5bd54d9b36a9bf22",
+      "5154f0b00da0dd759a21bee56e422408c12a1410f7ddac4b3bd45f26bc4c2676",
+      "52c364680e729f437b4a82de5fda8a1bf1d008a582e7add315ccf164397805a8",
+      "792bd76b7875a5a679a38199dd0037b298160bc85495ee1499abe2f809725537"
+    ]
+  },
+  "2hop__831380_135045": {
+    "admit": true,
+    "reason": "Sophie Ellis-Bextor recorded Get Over You, and the biography identifies Janet Ellis as her mother.",
+    "verified_negatives": [
+      "2e0d5de31fe391edcc7e70dd87d13240282477aca5fd492aceda66b43b9aa6e9",
+      "4f00f646b5fef517b50596ad0b1f538b92b54fb136aec40e1287a2dd48d3e397",
+      "acca90881ac8c6b977ce55e756880cbb568363697315524d3de527462a3697bd",
+      "d48ebce93355864d6727509410dc2030223102e3191d79c81e49f3aacc6ebe77",
+      "e52e2055227727a29535105a37f57c0d734b5f9fc9b916cb6044425f03d0cd2a",
+      "e6aae86e5e30df31e27d8b228fc46422eca0665ca1e746cf82e5ff0c774a5dbe"
+    ]
+  },
+  "2hop__129710_87516": {
+    "admit": false,
+    "reason": "The second paragraph establishes National Park Service administration of a historic district. It leaves the Mother Lode Mine unnamed and its ownership unestablished.",
+    "verified_negatives": []
+  },
+  "2hop__200951_31101": {
+    "admit": true,
+    "reason": "The book is attributed to Bertrand Russell, and the conventional lifespan dates beside his full name identify 1872 as his birth year.",
+    "verified_negatives": [
+      "0503107c858883e1fd1888ed2a05779730447124b5aa0ed915c27ff7de164a47",
+      "07e216d7be5a67e7c79dbbb7aab783b680468adad39230b6e99924a6888e3bf2",
+      "1126a652a6ba7769f0d57699bec23a3cf5604eac4bcdde571cbfdaec72c56f55",
+      "1620f8d4396a53ce1ee79ba47dd2f786ec3122d69ff65f6da3f60faa3df57198",
+      "2609500324b12b77432826c350a77f798edc487a0b0d28bcc43e200a9c12b8b1",
+      "2796d7106b230a7976d6318792c9262f85468663a61aaef4fda150f06e3c6d47"
+    ]
+  },
+  "2hop__407012_699835": {
+    "admit": true,
+    "reason": "STX Europe built the ferry in Finland, and the company paragraph explicitly locates its headquarters in Oslo, Norway.",
+    "verified_negatives": [
+      "0725130fa21aa340d7707189ab59937e50ca2e3313446cb6a49711681befc3b0",
+      "206f2669d8502b2980421f9eb34ab09ac31ced084c7db493b5da8d1d4350075f",
+      "33b0741f0b9f3b84bc041c4f423d9a97f83ce5f7f1c767640fbad71a2a6e23a0",
+      "4e4dcf833ce9f2b2f04d44ea90cbb91f877fec88744318dd2c99dbd8e759f618",
+      "6cd9b2baef3a12c77449ed32fd8bbfc5a0d17814397f3e83738ea23a76e461e9",
+      "8946b13eabdcfe1482aa27b7ef78e11ed94cceb4abb4eaa351917b428d6d25c9"
+    ]
+  },
+  "2hop__160214_334142": {
+    "admit": false,
+    "reason": "The first paragraph credits Donny Osmond, and the second identifies Donny and Marie as co-hosts while leaving their sibling relationship unstated.",
+    "verified_negatives": []
+  },
+  "2hop__59033_69489": {
+    "admit": false,
+    "reason": "The roster lists Iowa in the college field. The second paragraph describes a specific historical permit requirement with exceptions, leaving the unqualified purchase question unsupported.",
+    "verified_negatives": []
+  },
+  "2hop__775402_264298": {
+    "admit": true,
+    "reason": "Where I Live premiered in the ABC lineup, and the branded PGA Tour telecasts are explicitly attributed to American Broadcasting Company.",
+    "verified_negatives": [
+      "06031b2255c6c4604483db0af371b9d234b3b8e2e70ba40bda5f7104f6814b0a",
+      "069ee2e0936f20424c6cba81a43f111a6ba41b10e0d512387f56f44603b979f6",
+      "4c4d913b9ddddc905af4f992aab7ddf9d023ccd7346fd9df3e4e308a98ac00ca",
+      "4e571386517343d1daa725b25039288562a8b930b264367fad4346e35b6f40cf",
+      "587d567849a355c6b9a37acd3d267882305e1bfe5b21109833393d852d3d8060",
+      "5d7b2c964cf690a6bf5600e0193134bc3cdc1aafc5c66febd051e83c00dfe0df"
+    ]
+  },
+  "2hop__82675_500443": {
+    "admit": false,
+    "reason": "The first paragraph credits Neil Young as performer and lists compilation appearances. It leaves the song's hit status unstated, though the second paragraph establishes the sibling link through a shared father.",
+    "verified_negatives": []
+  },
+  "2hop__568659_131886": {
+    "admit": false,
+    "reason": "The second paragraph places the historic kingdom across the Irish Sea. It leaves the modern county's relationship to that body of water ambiguous.",
+    "verified_negatives": []
+  },
+  "2hop__228219_62031": {
+    "admit": true,
+    "reason": "Mazowe District is in Zimbabwe, and Victoria Falls is explicitly on the Zambia-Zimbabwe border.",
+    "verified_negatives": [
+      "09144cbed0cf247ed0d16082a897c3618a3d9bf08f183919a7b508d95765116a",
+      "0b01e1d5aa375821963c1d9da6bf981463cdab1e357f59ba3c5c402dba85a6b2",
+      "0c07adf14da1e189ce74100e62153bf0adc97743debe33ce411934af25d7a3f1",
+      "1e5ea54b2aefc23c166fc74730637086723bde459668cef6fbb8d86dbb20008d",
+      "2cfd691c4a125c2727661a215fe085c119231885e98e675bb4bcfe85a1ac0a48",
+      "3248888ffb45006a9b7cb646ff51b6dbca9e6246d18054aaf65cf53f93389b9b"
+    ]
+  },
+  "2hop__101928_81270": {
+    "admit": false,
+    "reason": "The first paragraph places Dunlop in Northern Ireland and gives his birthplace, leaving Irish citizenship unestablished. The second concerns the ban in Ireland.",
+    "verified_negatives": []
+  },
+  "2hop__696689_673383": {
+    "admit": false,
+    "reason": "The first paragraph credits Pickford as producer of a film released by United Artists. It does not establish that she founded United Artists, although the second identifies her brother.",
+    "verified_negatives": []
+  },
+  "2hop__95281_568514": {
+    "admit": false,
+    "reason": "The second paragraph lists Marceau and Lambert as co-stars. Its reference to a wife describes the plot and establishes no real-life marriage.",
+    "verified_negatives": []
+  },
+  "2hop__373779_57673": {
+    "admit": true,
+    "reason": "Van Halen is named as the album artist. Its discography gives thirteen number-one hits on the Billboard Mainstream Rock chart as of 2007.",
+    "verified_negatives": [
+      "0a6d3e363aa9cebbfb169b0614aa196b7173140ad39076256279860d9ac6b4d7",
+      "1d72b6f20d4a20ffc5c4bbb8336203e966446db3bf24da878338f29a6b5bf9dd",
+      "1dbdc11bc5aaadc748ca7ee6070493fe83ea272b2e686f681f6c5bfe8c8e51ca",
+      "28b866a8b8ee766032dd08eca4e7d97294d459e5eba73ed003cd6c7319219341",
+      "3050cf182f30931823318cf3388d060060abb2c3674bd7a72c0707a3dd1adcd3",
+      "3ba9a9df3e7ade375892248f105276d3b7f860647250ed1b8964fba096c90cc0"
+    ]
+  },
+  "2hop__96274_201791": {
+    "admit": true,
+    "reason": "The first paragraph names Pauline Frederick as a star, and the second identifies Willard Mack as her husband at the time of the 1919 film.",
+    "verified_negatives": [
+      "018ca1dfe35f0ee50b7729ca8b0da587d080a9f45bdacdfc1cbdb6975a8ec031",
+      "0901eea67c45ba56e9d593cc4d777f8c24654db4aecc4449e8a74ec873de56be",
+      "3b237931494607716172da6cc0c19040714c8e26b41d62718d6932edf3036719",
+      "46a8ae2d5dfab64f9437224836a8ee032b9e8e70ab2e404e50c5a4c1504611ba",
+      "4d1c4cd2e7266327ae9f70dda9e1f720aabf6b664448ed19f944cf1f15470d97",
+      "670260fe0926cd89146925686ff61c7ce611cb2c03b12b1e387965336fae6c22"
+    ]
+  },
+  "2hop__544332_91717": {
+    "admit": false,
+    "reason": "The WRIU paragraph describes the format as unique in Rhode Island but never clearly places the station or its broadcast footprint there.",
+    "verified_negatives": []
+  },
+  "2hop__861344_79705": {
+    "admit": false,
+    "reason": "A dormitory named for Irish does not establish that Arizona State University employed him. The enrollment paragraph only supports the second hop.",
+    "verified_negatives": []
+  },
+  "2hop__94390_268324": {
+    "admit": true,
+    "reason": "The building paragraph names William Pereira as designer, and his biography singles out the Transamerica Pyramid among his landmark designs.",
+    "verified_negatives": [
+      "1276f184a59b5da67910d829c0cbd950f08237ca76ce09149c5b73bb8067002c",
+      "22cd4a9846884962a34397cfa6298aa8c1b297494c75bd76a229aa494db27b74",
+      "3d7832a907c158ad3547a9a1cfebf3f10f0690e747ef8a8cc2f1c3c32b4a4251",
+      "4477c28dd6aa04dc0b3f4db0bc9c897521e328be3bacca24327e357208d41804",
+      "525847e0865852f1b4b6efc5ea121416b69403e7bbf0616a45ef6c58f1c0c420",
+      "740a99861c0ef0a7d4cb0e80ccf1c79f7d969a458dfbad29b67c47e2723e4220"
+    ]
+  },
+  "2hop__392298_635722": {
+    "admit": false,
+    "reason": "The second paragraph calls Kay Tse a Hong Kong recording artist. It leaves her place of birth unestablished.",
+    "verified_negatives": []
+  },
+  "2hop__831672_285802": {
+    "admit": true,
+    "reason": "The song is credited as a James Blunt single, and the documentary identifies him as a former British Army captain.",
+    "verified_negatives": [
+      "0228678c074b7c59177d656b48348b14a057ee80a8b225def84173c1213da9ff",
+      "08bccbff7543b57e48605caaae513807e0ee7b1a2938a37386570dc1b5bcaac2",
+      "10832b0c8c4f5afb4b11231e5401957d8327f4b80a28c95d944f47106db2cca6",
+      "14f571f7dd6c4fa4f78e4c2afd47421ad4701e536c717cae0eebf789d1509e85",
+      "1f1c0a38b3ddc07d744ffa60a5f6f614227b74709d48b935c6c21436a4184235",
+      "4a84d36d1d2058e93dbbf46387af41b465c7b1d65489ad17f7b0f94f9f8d76fa"
+    ]
+  },
+  "2hop__124719_533073": {
+    "admit": false,
+    "reason": "The first paragraph establishes Apollo as the father. The second calls the figure an early form of the Apollo Citharoedus type and identifies a supposed Greek original as the model for the copies.",
+    "verified_negatives": []
+  },
+  "2hop__105938_140895": {
+    "admit": false,
+    "reason": "The paragraphs identify Scotland as the origin of the soup and name the producer of Scotland Today, but the decomposed broadcast hop asks who aired it and the station is identified as producer.",
+    "verified_negatives": []
+  },
+  "2hop__134091_278446": {
+    "admit": false,
+    "reason": "The club paragraph identifies the suburb the club originally represented. It does not explicitly establish the origin of the name.",
+    "verified_negatives": []
+  }
+}

@@ -1,0 +1,42 @@
+[
+  {
+    "log": "laya.queue.log",
+    "rc": 0,
+    "wall_s": 1077.8,
+    "active_gpu_s": 479.8,
+    "worker": "main",
+    "utc": "2026-12-01T07:19:23Z"
+  },
+  {
+    "log": "gliner.padfixed.queue.log",
+    "rc": 0,
+    "wall_s": 1019.3,
+    "active_gpu_s": 810.4,
+    "worker": "main",
+    "utc": "2026-12-01T09:06:45Z"
+  },
+  {
+    "log": "glirel.padfixed.queue.log",
+    "rc": 0,
+    "wall_s": 1480.7,
+    "active_gpu_s": 1044.6,
+    "worker": "main",
+    "utc": "2026-12-01T09:31:27Z"
+  },
+  {
+    "log": "relex.padfixed.queue.log",
+    "rc": 1,
+    "wall_s": 221.2,
+    "active_gpu_s": 221.2,
+    "worker": "main",
+    "utc": "2026-12-01T09:35:08Z"
+  },
+  {
+    "log": "relex.bounded.queue.log",
+    "rc": 0,
+    "wall_s": 2193.3,
+    "active_gpu_s": 2023.6,
+    "worker": "main",
+    "utc": "2026-12-01T10:17:23Z"
+  }
+]

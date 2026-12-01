@@ -8,7 +8,6 @@
   "PROTOCOL.md": "9c78de731573bb101cefb04f45b4cbfe088ce9d938538a792a4de254b0dcf173",
   "P9_PROPOSAL.md": "43c7a555cbda5bbc95b6a37cd92cd0fa84a7da425ead12c41435af2b75c0dc6f",
   "common.py": "92c3e94157e0b41b18061c27d0c7b3ada2df0fb333ef2c22ead24d34b107a944",
-  "p7.py": "e52d0688725109bc1f1c4a252c651f5574e55832206dc27c30d6311a08545d56",
   "p8.py": "8f89679f8751fc816879787b9c8010c3be287df40fe817311fce0f7128706e87",
   "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/icici-full-size.json": "39d61cbd5f45dc8898fa5cf38d376d6ad05ad132d64e03c9b8a700ebe4d89922",
   "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/musique_eval80.json": "999ddac67bd0682676197ee0a5449c24f726628c2de3807a9b833648f3650f50",
@@ -100,5 +99,5 @@
   "seqeval": "1.2.2"
  },
  "prior_freeze": "0bd99971e4d884be60e2d093ca600aeac053efd0228d4661c8732da34d98b474",
- "changes": "Stable isolated executable with exact restored P1 lexical definition; current runner/data pins after shared checkout newline conversion. P8 replays the P3 functions locally. Frozen scores and data unchanged."
+ "changes": "P8 replay pins only its own numerical runner, common code and source data. The two P3 helpers are local copies. Historical P8 and V1 execution manifests are preserved."
 }

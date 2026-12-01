@@ -1,0 +1,507 @@
+{
+  "2hop__819974_129669": [
+    {
+      "label": "Póvoa de Santa Iria is in Vila Franca de Xira through the merged parish (MuSiQue support paragraph 17)",
+      "alternatives": [
+        [
+          "2b6fda441b58d3f52bd717740068c4efbd784976d7e881a8ca8f684cd6a41033:0:107",
+          "2b6fda441b58d3f52bd717740068c4efbd784976d7e881a8ca8f684cd6a41033:108:205"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Vila Franca de Xira is in Lisbon District (MuSiQue support paragraph 13)",
+      "alternatives": [
+        [
+          "73cbbf235ccfff6a86a20247e0640a199adc8a1fe6d3a9b0485e36188bed1bcb:0:76"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__175175_347233": [
+    {
+      "label": "Snappy Tomato Pizza started in Fort Mitchell, Kentucky (MuSiQue support paragraph 8)",
+      "alternatives": [
+        [
+          "5dad60a4f8846b32e6c3cf6b020edde9fcb3574ccb037a1dca6ecb47c816a8b3:0:115"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Fort Mitchell is in Kenton County (MuSiQue support paragraph 4)",
+      "alternatives": [
+        [
+          "1c76e44bc0c37362c1d7c20746ee9205c0095c8eb0998772133b99ba9d73c1dd:0:89"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__549146_223121": [
+    {
+      "label": "The Bruce Lee Band comprises releases by Mike Park and his backing band (MuSiQue support paragraph 9)",
+      "alternatives": [
+        [
+          "dcb497070f7572901f7739dc0c57d34f159d85f232c9df204ec188fa7f7fc64b:0:25",
+          "dcb497070f7572901f7739dc0c57d34f159d85f232c9df204ec188fa7f7fc64b:26:164"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Mike Park started the record label associated with Asian Man Records (MuSiQue support paragraph 18)",
+      "alternatives": [
+        [
+          "a141117cb8e0cf1c4de7b5514aaa5345c6e441332e5f8043f92a0b8dbea7dde1:0:85",
+          "a141117cb8e0cf1c4de7b5514aaa5345c6e441332e5f8043f92a0b8dbea7dde1:86:223"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__235471_565925": [
+    {
+      "label": "The Place and the Time compiles songs performed by Moby Grape (MuSiQue support paragraph 0)",
+      "alternatives": [
+        [
+          "f3acb88e0f7591710d1c802595bfa23159fe9cc314e14ea24e002681fb8a8e0a:0:193"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Moby Grape '69 was one of Moby Grape's Columbia Records albums (MuSiQue support paragraph 6)",
+      "alternatives": [
+        [
+          "c3c4972999e39b71d802b31371dbfeb4f1e5e8690a519baa5009d9df3822fbef:0:179"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__776377_857193": [
+    {
+      "label": "Bartram's Covered Bridge crosses Crum Creek (MuSiQue support paragraph 18)",
+      "alternatives": [
+        [
+          "63bae1a297494bdd02c47df9aa0704b0980e423bc1ad32565ee7a55ee7a9893a:0:203"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Crum Creek empties into the Delaware River (MuSiQue support paragraph 9)",
+      "alternatives": [
+        [
+          "0e0eed48bba3bd9de4cd8056c4a2fbe95f8db212f9c030beccac8753ece47250:0:240"
+        ],
+        [
+          "0e0eed48bba3bd9de4cd8056c4a2fbe95f8db212f9c030beccac8753ece47250:530:587"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__709357_136043": [
+    {
+      "label": "Nina Sky recorded Move Ya Body (MuSiQue support paragraph 7)",
+      "alternatives": [
+        [
+          "e4d4da84e3cc4929889241cf1b29fcd4411226fdaf8845e42507a88c90819765:0:59"
+        ],
+        [
+          "e4d4da84e3cc4929889241cf1b29fcd4411226fdaf8845e42507a88c90819765:240:481"
+        ],
+        [
+          "77e912dcc6f5c5d3b0a8924c5a0a59b0df0d5f1e9f69da86dccb9a92c2c05d0c:0:134",
+          "77e912dcc6f5c5d3b0a8924c5a0a59b0df0d5f1e9f69da86dccb9a92c2c05d0c:135:283"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Natalie Albino is a namesake of Nina Sky (MuSiQue support paragraph 9)",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "2hop__133241_33564": [
+    {
+      "label": "The Defence Research and Development Organisation developed Agni-V (MuSiQue support paragraph 2)",
+      "alternatives": [
+        [
+          "d12166f17738ff95ec6ea1599efd0f5c80eae0c399891efdbb37eeeb6d066caf:0:127"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "The Defence Research and Development Organisation was established in Hyderabad during the 1950s to the 1970s (MuSiQue support paragraph 6)",
+      "alternatives": [
+        [
+          "4389ef51ea52b3ef7b3e15c44c1a4add52ed9f47a5339525059f276020ee8aca:312:837"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__821197_368148": [
+    {
+      "label": "Southern Maryland Electric Cooperative is headquartered in Hughesville, Maryland (MuSiQue support paragraph 3)",
+      "alternatives": [
+        [
+          "1361f10f1aa8377b73c3487e7d829826175fc7f97872781a6359544cb05ddc45:0:139"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Hughesville is in Charles County (MuSiQue support paragraph 7)",
+      "alternatives": [
+        [
+          "99b19931f5a33e9e0746522c1e8a8855037b7cd0a73481c7db062531281fb127:0:90"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__132909_33564": [
+    {
+      "label": "The Defence Research and Development Organisation developed Nirbhay (MuSiQue support paragraph 6)",
+      "alternatives": [
+        [
+          "d27013476721da2994b6849da2ca7a50553b9d21190f49d2f9aa4e668b06597f:0:179"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "The Defence Research and Development Organisation was established in Hyderabad during the 1950s to the 1970s (MuSiQue support paragraph 7)",
+      "alternatives": [
+        [
+          "4389ef51ea52b3ef7b3e15c44c1a4add52ed9f47a5339525059f276020ee8aca:312:837"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__231890_595414": [
+    {
+      "label": "Lloyd Dane was born in Eldon, Missouri (MuSiQue support paragraph 18)",
+      "alternatives": [],
+      "authority": false
+    },
+    {
+      "label": "Eldon is in Miller County (MuSiQue support paragraph 0)",
+      "alternatives": [
+        [
+          "c42b6c04f71e1705d76dd58d548d39442b2964e5ec51f3083e01bfe710909659:0:108"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__497191_129669": [
+    {
+      "label": "Alhandra the footballer was born in Vila Franca de Xira (MuSiQue support paragraph 19)",
+      "alternatives": [
+        [
+          "c7600993e6968a94de951de25a16e2c0fd50185a9c0ada357c675d137266994e:0:207"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Vila Franca de Xira is in Lisbon District (MuSiQue support paragraph 3)",
+      "alternatives": [
+        [
+          "73cbbf235ccfff6a86a20247e0640a199adc8a1fe6d3a9b0485e36188bed1bcb:0:76"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__648648_173389": [
+    {
+      "label": "Broadhurst Park is in Moston, Manchester (MuSiQue support paragraph 11)",
+      "alternatives": [
+        [
+          "28c236227abf0262cb60d1b15641e129e45ed859971b6d0d7128eb3c53f065d3:0:68"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Moston shares a border with Middleton (MuSiQue support paragraph 6)",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "2hop__411091_625230": [
+    {
+      "label": "Mark Dismore was born in Greenfield, Indiana (MuSiQue support paragraph 13)",
+      "alternatives": [
+        [
+          "3b1700398625a563a51983905119d1a5c54f8f2d14ce05382c88dc6cd59970ef:0:288"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Greenfield is in Hancock County (MuSiQue support paragraph 10)",
+      "alternatives": [
+        [
+          "c55fd7db82d0e77804f74b41f6ca76b5616cc6a1a7d06e1c777934332a534fd7:0:136"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__832795_350510": [
+    {
+      "label": "Be the One is an album by Jackie Jackson (MuSiQue support paragraph 8)",
+      "alternatives": [
+        [
+          "eaf63b3cf9ea43834037efd7bf4a6622ce8372a648710863201d16ec7dc9f7bd:0:87"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Jackie Jackson was a member of The Jackson 5 (MuSiQue support paragraph 17)",
+      "alternatives": [
+        [
+          "dbeb7ec7b894976044a953317aa3c22311130205d12db4ea0bd9fd477aad7213:0:130"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__29367_29376": [
+    {
+      "label": "Robert Menzies was the Liberal Party of Australia's longest-serving leader (MuSiQue support paragraph 10)",
+      "alternatives": [
+        [
+          "c38759c70ccd8347152a9b77d4bf24f13afc67b9ebf4a9836c139c31c4d4d069:404:539"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Joseph Lyons' death in 1939 led to Robert Menzies becoming Prime Minister (MuSiQue support paragraph 17)",
+      "alternatives": [
+        [
+          "3d4e18359ff3932fe4e4ff444cd3fd3329a3a196acd3cd352bd2eae00d7d54fc:697:785"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__647996_551681": [
+    {
+      "label": "Gotthold Ephraim Lessing wrote Miss Sara Sampson (MuSiQue support paragraph 15)",
+      "alternatives": [
+        [
+          "4f3f8fdecfaf5033f0369eecd3c42cf2214ade2e1905b68d73adc9a6d79739cf:0:126"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Emilia Galotti is a notable play by Gotthold Ephraim Lessing (MuSiQue support paragraph 17)",
+      "alternatives": [
+        [
+          "f29b6a508b83d7b3cabc8c05916ff9a3bef2947f3485ef85098b04ccf9cd908a:0:151"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__471509_136043": [
+    {
+      "label": "Nicole and Natalie is an album by Nina Sky (MuSiQue support paragraph 19)",
+      "alternatives": [
+        [
+          "55b0a0d66069bf5944e3a428f754c08b36d5a29ceec2e55a7a3ce3aaaf74ccb2:0:86"
+        ],
+        [
+          "55b0a0d66069bf5944e3a428f754c08b36d5a29ceec2e55a7a3ce3aaaf74ccb2:368:483"
+        ],
+        [
+          "77e912dcc6f5c5d3b0a8924c5a0a59b0df0d5f1e9f69da86dccb9a92c2c05d0c:0:134",
+          "77e912dcc6f5c5d3b0a8924c5a0a59b0df0d5f1e9f69da86dccb9a92c2c05d0c:284:350"
+        ],
+        [
+          "1254ff1473a4cd03d256da9b955b075f550e1ee3d088ae24dde0974f423b5d7f:0:53",
+          "1254ff1473a4cd03d256da9b955b075f550e1ee3d088ae24dde0974f423b5d7f:54:157"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Natalie Albino is a namesake of Nina Sky (MuSiQue support paragraph 5)",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "2hop__61318_362941": [
+    {
+      "label": "Alice Paul submitted the first version of the Equal Rights Amendment to Congress in 1923 (MuSiQue support paragraph 0)",
+      "alternatives": [],
+      "authority": false
+    },
+    {
+      "label": "Alice Paul was born at Paulsdale in Mount Laurel Township (MuSiQue support paragraph 18)",
+      "alternatives": [
+        [
+          "96f4f83a63915a332ac7df93039a0e0b3c0f1f410813e36e31d624e14225437a:0:171"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__765678_310556": [
+    {
+      "label": "Valerie Hobson starred in the 1936 film No Escape (MuSiQue support paragraph 19)",
+      "alternatives": [
+        [
+          "f843af54860928028383e9ead58d409030b0511a810c766be2a9f9c68f0bd8da:0:128"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "John Profumo was married to Valerie Hobson (MuSiQue support paragraph 5)",
+      "alternatives": [
+        [
+          "4a8be03b983693f415b8a8adf9a4f90adeac33df363d6ba01878e80d663edf18:0:124"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__860241_766393": [
+    {
+      "label": "Patrick Modiano wrote the novel Missing Person (MuSiQue support paragraph 0)",
+      "alternatives": [
+        [
+          "24ee9f5b047cfec88cc47db01d1dbb36f5305c40d1e9c42730b7b949108c2888:0:137"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Patrick Modiano received the Nobel Prize in Literature (MuSiQue support paragraph 16)",
+      "alternatives": [
+        [
+          "599201756f10a26edc610440b93998db484dd5e931b3cfd3c135d45f5680357f:0:153"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__628752_538661": [
+    {
+      "label": "The United States Naval Institute published In the Shadow of Greatness (MuSiQue support paragraph 5)",
+      "alternatives": [
+        [
+          "228d1ee6b81e7424b232fc1d0ac08efc0235177f29e2a45614e0e3bf318780e1:0:164"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "The United States Naval Institute is based in Annapolis, Maryland (MuSiQue support paragraph 4)",
+      "alternatives": [
+        [
+          "bf11003aadf8b384563b6160f5bfbbcdcc0feb01d1d695d81e9a9b2c70075bff:0:235"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__77601_814677": [
+    {
+      "label": "Osiris is the ancient Egyptian god of the underworld (MuSiQue support paragraph 11)",
+      "alternatives": [
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:0:229"
+        ],
+        [
+          "863aeb4dfa9f44867f4b29a484dbffd1f7b3aab04832e75e63e53957dc9f410d:202:357"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:715:866"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:867:1013"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Osiris is a deity in ancient Egyptian religion (MuSiQue support paragraph 10)",
+      "alternatives": [
+        [
+          "45df9bd3d44f65923d0660fe9715357a35be5cc0e34a91fc1da5ec361d7767e3:0:188"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:0:229"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__557411_652060": [
+    {
+      "label": "Fran Drescher created The Nanny Reunion: A Nosh to Remember (MuSiQue support paragraph 11)",
+      "alternatives": [],
+      "authority": false
+    },
+    {
+      "label": "Fran Drescher and Peter Marc Jacobson were married before their divorce (MuSiQue support paragraph 19)",
+      "alternatives": [
+        [
+          "70cc10081544a8e4f9d3617e5cdaf06641d3cb9e50027eabd58f2e3737914bc1:0:146",
+          "70cc10081544a8e4f9d3617e5cdaf06641d3cb9e50027eabd58f2e3737914bc1:515:608"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "2hop__29752_814677": [
+    {
+      "label": "Osiris was the ruler of the underworld in ancient Egypt (MuSiQue support paragraph 9)",
+      "alternatives": [
+        [
+          "863aeb4dfa9f44867f4b29a484dbffd1f7b3aab04832e75e63e53957dc9f410d:202:357"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:0:229"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:715:866"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:867:1013"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Osiris is a deity in ancient Egyptian religion (MuSiQue support paragraph 17)",
+      "alternatives": [
+        [
+          "45df9bd3d44f65923d0660fe9715357a35be5cc0e34a91fc1da5ec361d7767e3:0:188"
+        ],
+        [
+          "e0681fd7d04917a8b60a949fd6172b58a71a35eab0f1a3699f92dcfb55146103:0:229"
+        ]
+      ],
+      "authority": false
+    }
+  ]
+}

@@ -1,5 +1,11 @@
 # D2 atlas probes P7–P9
 
+## Decision for DESIGN.md
+
+- **P7.** Keep exact-key span routing as a benchmark control and a candidate for the bounded routing comparison. The raw span and pair embedding operators failed the promotion rule. Advance the separately owned, directed endpoint-binding test against an equally informed canonical-key join. Require source-pinned evidence for dated authority and supersession.
+- **P8.** Keep text-medoid Laya as a measured comparator. The matched dense sphere ranking is the stronger scheduling reference here. Preserve unresolved obligations after any probabilistic skip.
+- **P9.** Carry the joint soft-token reader forward as a gated relevance experiment. Use the verified input interface, same-code cosine and independent-region comparisons, and the three WSP/SGD initialization arms. Require reviewed source-disjoint data, useful complete-evidence recall and end-to-end cost before promoting it. This task used zero training.
+
 ## Inputs and evidence boundaries
 
 P7 and P8 reuse the development panels built by [P1](../space/PROTOCOL.md) with the shared [bench adapters](../../bench/loaders.py), and pin unit order, vectors, source and model bytes in the [P7 freeze](FREEZE.json) and [P8 freeze](FREEZE_P8.json). Qwen3-Embedding-0.6B last-token cosine is the direct control. Thresholds and decision rules are in [PROTOCOL.md](PROTOCOL.md). The first freeze, recorded in [FREEZE_V1.json](FREEZE_V1.json), was used for the standalone dense P8 reference. It preceded its scores. The P8 freeze adds per-corpus restart switches, public alias audit serialization and the current P9 governance. Initial P7 launches refused at preflight when the separate ops runner changed. The next P7 queue lines were parked before launch after a shared commit converted line endings and the live P1 builder changed. The current P7 execution uses an isolated byte-pinned copy in the data workspace, with the matching original P1 lexical feature definition embedded in common.py and the same panels and metrics. The historical P8 and V1 manifests refer to the former ops runner and remain execution receipts. The [P8 replay freeze](FREEZE_P8_REPLAY.json) isolates the two P3 numerical helper functions. Replayed P8 memberships, medoids, score tables and ECE from the saved raw probabilities and matched all four original panels.
@@ -15,9 +21,55 @@ MuSiQue P7 uses the 80 historical evaluation rows of the public development pane
 
 ICICI Q23–24 supply four localized groups, an original provision and withdrawal notice for each of two circulars. Both groups for a circular are from the same source document. Q26 supplies a separate current-version anchor. The derived supersession inventory has 1,074 unique old-to-new links from 1,015 rows. Seven source ends and zero complete old-to-new pairs appear in the shared rehearsal subset. These recall numbers therefore test finding withdrawal evidence, with cross-document successor linkage still an open test. No supersession metadata entered the extractors.
 
+## P7 result — extraction works and the tested latent operators miss the gate
+
+**At 20 reads, no latent arm beat both baselines on MuSiQue localized and zero-overlap recall.** Both joint latent arms recovered 105/160 localized obligations and 11/47 zero-overlap obligations, matching direct dense. The strongest exact-string ablation recovered 119/160 and 17/47, gaining 14 localized obligations and losing zero against direct dense. All arms recovered 2/4 exact withdrawal obligations on the ICICI rehearsal panel.
+
+| Arm | MuSiQue localized /160 | MuSiQue complete tasks /80 | MuSiQue zero overlap /47 | ICICI localized /50 | ICICI zero overlap /13 | ICICI withdrawal /4 | Dolphin localized /393 | Loong localized /9 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Direct dense | 105 | 30 | 11 | 25 | 1 | 2 | 251 | 4 |
+| Dense kNN diffusion | 106 | 31 | 10 | 25 | 1 | 2 | 249 | 5 |
+| GLiNER latent spans | 105 | 30 | 11 | 24 | 1 | 2 | 251 | 4 |
+| GLiNER exact spans | 119 | 43 | 17 | 27 | 1 | 2 | 253 | 4 |
+| GLiREL latent pairs | 105 | 30 | 11 | 25 | 1 | 2 | 251 | 4 |
+| GLiREL exact triples | 107 | 32 | 12 | 25 | 1 | 2 | 251 | 4 |
+| GLiNER + GLiREL latent | 105 | 30 | 11 | 24 | 1 | 2 | 251 | 4 |
+| GLiNER + GLiREL exact | 118 | 42 | 16 | 27 | 1 | 2 | 253 | 4 |
+| Relex latent spans | 105 | 30 | 11 | 25 | 1 | 2 | 251 | 4 |
+| Relex exact spans | 111 | 35 | 14 | 25 | 1 | 2 | 250 | 4 |
+| Relex latent pairs | 106 | 30 | 11 | 25 | 1 | 2 | 251 | 4 |
+| Relex exact triples | 110 | 34 | 11 | 25 | 1 | 2 | 251 | 4 |
+| Relex joint latent | 105 | 30 | 11 | 25 | 1 | 2 | 251 | 4 |
+| Relex joint exact | 113 | 37 | 14 | 25 | 1 | 2 | 252 | 4 |
+
+At five reads in MuSiQue, direct dense, dense kNN, exact GLiNER spans, the GLiREL joint latent arm and Relex joint latent got 85, 84, 91, 83 and 82 localized hits. At 100 reads they got 129, 131, 135, 131 and 129. GLiREL relation-only reached 131/160 and 24/47 at 100, tying dense kNN. On ICICI at 100 reads, dense kNN recovered 5/13 zero-overlap groups, versus 2/13 for direct dense and either joint latent operator. At 20 reads, all arms got 4/4 withdrawal document groups and 0/2 complete withdrawal task sets. Reaching the right circulars did not locate both deciding passages. [MuSiQue](p7_musique_eval80.json) · [ICICI](p7_icici_rehearsal.json) · [Dolphin](p7_dolphin_alex.json) · [Loong](p7_loong_paper.json)
+
+**Alias and paraphrase audit.** On MuSiQue, the latent GLiNER span graph kept 38,734 different-surface witnesses among 41,248 edges. The GLiREL pair graph had 20,505 among 20,805, and Relex had 38,210 among 42,552 span edges and 33,327 among 33,824 pair edges. These are counts of surface differences. Source checks of plausible or ambiguous samples found type similarity and distinct facts, including different years at cosine .9989 and different rail or geographic endpoints with the same predicate. The broad category “created by” can link different works and creators without recovering an alias or a paraphrase of the same fact. Few verified identity labels are available for these edge samples. The exact-string recall advantage and these counterexamples give no basis for promoting raw cosine as a cross-document identity test.
+
+### Extraction cost and provenance
+
+| Extractor | MuSiQue / ICICI / Dolphin / Loong wall units/s | Max Torch allocated / reserved GB | ICICI spans / pairs | Projected full ICICI wall h |
+|---|---:|---:|---:|---:|
+| GLiNER | 85.7 / 46.5 / 25.0 / 43.9 | 2.11 / 4.86 | 21,939 / 0 | 28.3 |
+| GLiREL stage | 19.8 / 44.9 / 13.7 / 34.0 | 3.06 / 4.33 | 0 / 5,624 | 29.2 |
+| Bounded Relex | 28.5 / 23.4 / 11.4 / 18.2 | 2.36 / 4.88 | 63,608 / 22,697 | 56.1 |
+
+Three successful main-worker inference jobs each consumed 42,896 source units. Their queue receipts total **4,693.3 s wall** and **3,878.6 s thermally unpaused**. The failed Relex allocator attempt cost an additional 221.2 s wall and produced no scored arm. The projection uses 4,732,633 eligible P1 sentence units at the observed ICICI rehearsal wall rate. The two-stage pipeline is **57.5 hours**. Relex uses its standalone estimate. The projection excludes graph construction, source verification, and any batching or corpus-shape changes. GLiREL's rate includes units that did not have an eligible pair. [Terminal queue receipts](QUEUE_RECEIPTS.json)
+
+The native Relex path exceeded its allocator allowance while scoring all provisional pairs. The retried code applies the same native flat decoder and retains the same eight endpoints before computing up to 56 directed pairs. Short-case parity covered 24 inputs, with identical selected labels and exact FP16 feature agreement. Eight longest-unit CPU checks completed, and the bounded GPU path finished all four panels. GLiNER logged word truncation on a few long Dolphin inputs; attended subword coverage was not audited. Treat the model outputs as a thresholded, capacity-limited proposal bank. GLiNER/GLiREL used the [core freeze](FREEZE_P7_CORE.json) and Relex the [bounded retry freeze](FREEZE.json).
+
+| Role | Hugging Face checkpoint | Revision | Weight license | Python package |
+|---|---|---|---|---|
+| gliner | [urchade/gliner_medium-v2.1](https://huggingface.co/urchade/gliner_medium-v2.1/tree/40ec419335d09393f298636f471328b722c6da9e) | `40ec419335d09393f298636f471328b722c6da9e` | Apache-2.0 | GLiNER 0.2.26 |
+| glirel | [jackboyla/glirel-large-v0](https://huggingface.co/jackboyla/glirel-large-v0/tree/40a523e12a8432d6da364cf2a195a28755ff04d3) | `40a523e12a8432d6da364cf2a195a28755ff04d3` | CC-BY-NC-SA-4.0 | GLiREL 1.2.1 |
+| relex | [knowledgator/gliner-relex-base-v1.0](https://huggingface.co/knowledgator/gliner-relex-base-v1.0/tree/e6a880049a19c5cc222a7a479c32e84b0d8cdd9a) | `e6a880049a19c5cc222a7a479c32e84b0d8cdd9a` | Apache-2.0 | GLiNER 0.2.26 |
+| laya | [convaiinnovations/laya-typed-decisions](https://huggingface.co/convaiinnovations/laya-typed-decisions/tree/a4c1ed4979ae6b81cff21b926a801b5b8b4597a3) | `a4c1ed4979ae6b81cff21b926a801b5b8b4597a3` | Apache-2.0 | Laya 0.5.10 |
+
+The GLiREL card lists CC BY-NC-SA 4.0 in its licensing text. All four checkpoints were downloaded and their model-file SHA-256 values are recorded in the freezes. PyTorch 2.12.0.dev20260408+cu128, Transformers 5.12.1 and Faiss 1.12.0 were used. Torch, BLAS and Faiss were configured for four threads. Construction and scoring used zero training tokens.
+
 ## P7 CPU diagnostic and adapter qualification
 
-A label-blind smoke selected 24 nonempty source units per corpus by seeded unit-ID hash. It found that GLiREL's collator can leave padded `(-1, -1)` endpoints in its pair tensor. The final freeze masks them before relation selection. After the fix, all three models processed 96/96 smoke units and returned 246 GLiNER spans, 125 GLiREL pairs, and 479 Relex spans and 204 Relex pairs. These counters test executable extraction and span alignment.
+A label-blind smoke selected 24 nonempty source units per corpus by seeded unit-ID hash. It found that GLiREL's collator can leave padded `(-1, -1)` endpoints in its pair tensor. The core freeze masks them before relation selection. After the fix, all three models processed 96/96 smoke units and returned 246 GLiNER spans, 125 GLiREL pairs, and 479 Relex spans and 204 Relex pairs. These counters test executable extraction and span alignment.
 
 During the main-worker backlog, the CPU diagnostic extracted GLiNER spans from the full 5,374-unit MuSiQue panel at four CPU threads and scored the same frozen graph. At 20 unit reads, dense got 105/160 localized obligations (30/80 complete), dense kNN diffusion 106/160 (31/80), latent span diffusion 105/160 (30/80), and exact normalized span matching 119/160 (43/80). On the 47 zero-overlap obligations, the four arms got 11, 10, 11 and 17. Exact matching gained 14 and lost zero localized obligations versus dense. The latent graph's 38,733 different-surface edges out of 41,248 mostly linked related types rather than real aliases. Examples include 1983 and 1989 at cosine .9989, and Mexico and Malabo at .9943. An 80-edge public sample and source checks of ambiguous cases found no verified identity alias in these selected edges. This does not rule out aliases anywhere in the graph. The CPU GPU-overlapped extraction took 660.9 reported seconds and produced 17,768 span vectors. It is a diagnostic elapsed time. The CPU diagnostic stopped after the GLiNER checkpoint to free the timing lock for the main worker. [CPU metrics](p7_cpu_musique_eval80.json) · [CPU freeze](FREEZE_P7_CPU.json)
 

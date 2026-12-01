@@ -1,0 +1,634 @@
+{
+  "alex/006": [
+    {
+      "label": "Identify quarterly observations by team, release candidate, and canonical-package version, preserving distinct candidates and versions.",
+      "alternatives": [
+        [
+          "004347:0:624"
+        ],
+        [
+          "004318:0:794"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Upsert the observation so retries update rather than increment the count, retaining operational failure details without a member identifier.",
+      "alternatives": [
+        [
+          "004347:0:624"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Use the 300 retry injections as evidence that repetition adds no count.",
+      "alternatives": [
+        [
+          "004347:0:624"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/057": [
+    {
+      "label": "At the June 16, 2023 kickoff, Project Lantern reported through Hema, with Alex co-leading infrastructure and architecture and Iris co-leading UI.",
+      "alternatives": [
+        [
+          "000237:0:188"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/015": [
+    {
+      "label": "Use INC-2023-04-18-001 as the canonical title for the April 18 shard-keeper outage entry.",
+      "alternatives": [
+        [
+          "000103:0:619"
+        ],
+        [
+          "000104:0:319"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/048": [
+    {
+      "label": "Anya personally signed and granted North Pier a limited recording license, allowing preparation of the bounded edit.",
+      "alternatives": [
+        [
+          "002301:0:565"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "The edit is at most 45 minutes for a 12-month term in North Pier's public resource library, with attribution, no sublicensing, and a $175 reuse fee.",
+      "alternatives": [
+        [
+          "002291:0:661"
+        ],
+        [
+          "002301:0:565"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Publication requires Anya's written final-edit approval and caption review. After written takedown notice, disable public access within one business day and remove it permanently within five business days.",
+      "alternatives": [
+        [
+          "002291:0:661"
+        ]
+      ],
+      "authority": true
+    }
+  ],
+  "alex/124": [
+    {
+      "label": "Alex's legal status is married, effective November 12, 2025, when the civil ceremony and marriage record were completed.",
+      "alternatives": [
+        [
+          "003303:0:838"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/101": [
+    {
+      "label": "Resolve using tenant-scoped published aliases covering the source event time with inclusive endpoints, resolving multiple qualifying rows for the same canonical service only once.",
+      "alternatives": [
+        [
+          "003461:0:1247"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Qualifying aliases for distinct canonical services must keep signals separate and render ownership explicit unknown irrespective of storage order.",
+      "alternatives": [
+        [
+          "003461:0:1247"
+        ],
+        [
+          "003458:0:613",
+          "003459:0:397"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Absent or out-of-interval published aliases also keep signals separate with explicit unknown ownership, with no heuristic identity inference.",
+      "alternatives": [
+        [
+          "003428:0:1206"
+        ],
+        [
+          "003436:0:1225"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/040": [
+    {
+      "label": "Compare the posted individual HDHP and PPO premiums, deductibles, post-deductible coinsurance, preventive coverage, and HSA eligibility.",
+      "alternatives": [
+        [
+          "003541:0:504"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Show the employer's $900 HSA funding and four $225 deposits separately from medical coverage.",
+      "alternatives": [
+        [
+          "003541:0:504"
+        ],
+        [
+          "003568:0:652"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Use 26 paychecks for annual payroll premiums of $2,548 for the HDHP and $4,264 for the PPO.",
+      "alternatives": [
+        [
+          "003541:0:504",
+          "003542:0:247"
+        ],
+        [
+          "003541:0:504",
+          "003568:0:652"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Give the October 23, 2026, 5:00 p.m. Eastern enrollment deadline.",
+      "alternatives": [
+        [
+          "003541:0:504"
+        ],
+        [
+          "003553:0:428"
+        ],
+        [
+          "003562:0:474"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/141": [
+    {
+      "label": "Route the named-room proposal to Iris Kemper, who has ordinary Lantern admission authority. Alex is an exception reviewer for data-contract, failure-mode, or provenance issues.",
+      "alternatives": [
+        [
+          "001073:0:668"
+        ],
+        [
+          "001119:0:713"
+        ],
+        [
+          "001270:0:692"
+        ]
+      ],
+      "authority": true
+    }
+  ],
+  "alex/099": [
+    {
+      "label": "Apply the approved 2,048-batch global pending cap, 64-batch tenant cap, and existing retryable refusal before acceptance for excess work.",
+      "alternatives": [
+        [
+          "003171:0:1091"
+        ],
+        [
+          "003275:0:1662"
+        ],
+        [
+          "003349:0:1948"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Ground the review in the candidate's tenant and global reservations, acceptance after successful enqueue, and exactly-once release on failure or cancellation.",
+      "alternatives": [
+        [
+          "003179:0:490"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Require evidence for concurrent caps, rollback and cancellation slot release, nonstarvation of other tenants, zero counters at drain, and exactly one terminal outcome for every accepted batch.",
+      "alternatives": [
+        [
+          "003192:0:625"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/125": [
+    {
+      "label": "Q2 frozen report records 26 pre-ship drift catches and seven post-generation handoff corrections.",
+      "alternatives": [
+        [
+          "004318:0:794"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Q3 frozen report records 31 pre-ship drift catches and six deduplicated post-generation handoff corrections.",
+      "alternatives": [
+        [
+          "004716:0:506"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Q4 basis for interpreting partial or provisional figures is to freeze only after quarter close and reserve linked amendments for later corrections.",
+      "alternatives": [
+        [
+          "005002:0:365"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Locate the final Q4 2027 North Pier design-system health report and verify its pre-ship drift catches and post-generation handoff corrections.",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "alex/112": [
+    {
+      "label": "Verify the full deposit return without deductions and the closed Park Slope account with zero balance and no condition claim.",
+      "alternatives": [
+        [
+          "002000:0:395"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Identify the newest former Park Slope management email asserting a repair deduction so the in-thread reply targets the correct notice.",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "alex/031": [
+    {
+      "label": "Legacy-aggregator is archived after mirrored writes stopped. It is unavailable for live fallback, production rollback, or active replay.",
+      "alternatives": [
+        [
+          "000871:0:745"
+        ],
+        [
+          "000872:0:1606"
+        ],
+        [
+          "000873:0:419"
+        ],
+        [
+          "000886:0:886"
+        ],
+        [
+          "000913:0:1078"
+        ],
+        [
+          "001012:0:916"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Use OTel/Prometheus and applicable Cardinality Guardrails fixtures for validation, and the affected live service's deploy-pipeline rollback path where a rollback is required.",
+      "alternatives": [
+        [
+          "001012:0:916"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/132": [
+    {
+      "label": "Wes handled his first real solo overnight well, including the metrics-router blip and the correctly timed escalation about 40 minutes in.",
+      "alternatives": [
+        [
+          "000251:0:412"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Hema called the shift growth, and Alex agreed while avoiding a broad conclusion from one clean shift.",
+      "alternatives": [
+        [
+          "000251:0:412"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/162": [
+    {
+      "label": "Keep internal owner-map and Cardinality Guardrails navigation out of both Harbor Health and Mosaic Commerce customer paths.",
+      "alternatives": [
+        [
+          "003917:0:1643"
+        ],
+        [
+          "003918:0:755"
+        ],
+        [
+          "003934:0:589"
+        ],
+        [
+          "004252:0:727"
+        ],
+        [
+          "004706:0:512"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "If either excluded link reaches either path, immediately suspend both accounts until correction and a successful affected safety rerun.",
+      "alternatives": [
+        [
+          "003917:0:1643"
+        ],
+        [
+          "003918:0:755"
+        ]
+      ],
+      "authority": true
+    }
+  ],
+  "alex/032": [
+    {
+      "label": "The June 20, 2024 formal review reported three completed release cycles without Figma-to-repository drift, one blocked Figma-only rename, reproducible downstream files, and adoption for ongoing work.",
+      "alternatives": [
+        [
+          "001571:0:655"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Change the canonical versioned token package and regenerate Android as a downstream output, preserving canonical identity instead of making independent platform or Figma edits.",
+      "alternatives": [
+        [
+          "001644:0:574"
+        ],
+        [
+          "001344:0:1222",
+          "001482:0:1037"
+        ],
+        [
+          "001596:0:730",
+          "003555:0:826"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Use automated regeneration and drift validation to block publication on generator failure, incomplete output, or a mismatch with the committed representations.",
+      "alternatives": [
+        [
+          "001344:0:1222"
+        ],
+        [
+          "001571:0:655",
+          "003555:0:826"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/136": [
+    {
+      "label": "Compute the 24-hour explanation window from elapsed source instants, with the exact 24-hour endpoint included and a 24-hour-plus-one-second spread separated.",
+      "alternatives": [
+        [
+          "002608:0:462"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Test midnight crossings and both daylight-saving offset directions as well as the exact and just-over boundary.",
+      "alternatives": [
+        [
+          "002608:0:462"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/106": [
+    {
+      "label": "Use the usual short Hema prep format with three to four bullets at most and a 30-minute lead time.",
+      "alternatives": [
+        [
+          "000178:0:176"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Read the January 5, 2028 Hema 1:1 event for its exact start time and agenda, the only permitted source for prep topics.",
+      "alternatives": [],
+      "authority": false
+    }
+  ],
+  "alex/173": [
+    {
+      "label": "The completed March 10–April 8 closeout recorded 326 sessions and 61 explanation requests, with 39 eligible combined, 14 valid requests separated, eight unknown, no eligible renderer failures, no automatic stops, and both accounts requesting continuation.",
+      "alternatives": [
+        [
+          "002638:0:533"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Hema and Theo authorized uninterrupted read-only access only for Harbor Health and Mosaic Commerce from April 9 through June 30, 2025, under the existing data and explanation boundary.",
+      "alternatives": [
+        [
+          "002642:0:1191"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Identify the unchanged authorized customer fields and shared wrapper together with the continuation decision and unchanged explanation scope.",
+      "alternatives": [
+        [
+          "002480:0:1123",
+          "002642:0:1191"
+        ]
+      ],
+      "authority": true
+    }
+  ],
+  "alex/184": [
+    {
+      "label": "Full production synthetic revocations preserved one serving holder, closed the old gate before another routing response, and yielded no stale reads, with transient p99 and errors returning to baseline without restarts.",
+      "alternatives": [
+        [
+          "001614:0:739"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Preserve notification-driven serving-gate closure before another routing response, with periodic polling only as a backup detector.",
+      "alternatives": [
+        [
+          "001614:0:739"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Require production evidence for serving-holder count, gate-close latency, stale responses, replacement acquisition, request p99, errors, and restarts.",
+      "alternatives": [
+        [
+          "001614:0:739"
+        ],
+        [
+          "001592:0:610"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/192": [
+    {
+      "label": "Kibo's accepted online renewal was $8.50 and the one-year term runs July 1, 2027 through June 30, 2028 without a gap.",
+      "alternatives": [
+        [
+          "004099:0:375"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "The existing rabies certificate is valid through August 14, 2029, and no extra veterinary visit or certificate is required.",
+      "alternatives": [
+        [
+          "004099:0:375"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/098": [
+    {
+      "label": "Production dispatch must enforce an eight-waiting-per-tenant cap, immediate insertion of newly queued tenants, work-conserving scheduling, and removal when cancellation empties a tenant queue.",
+      "alternatives": [
+        [
+          "001621:0:680"
+        ],
+        [
+          "001618:0:757"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Queue-cap refusals retain Retry-After, with the existing four-active-per-pod and two-active-per-tenant limits, bounded decompression, and clean acceptance, drops, and restart checks.",
+      "alternatives": [
+        [
+          "001621:0:680"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/010": [
+    {
+      "label": "Identify product engineer Iris Kemper as the fit for an informal Figma-heavy UI critique, backed by prior Figma experience.",
+      "alternatives": [
+        [
+          "000188:0:236"
+        ],
+        [
+          "000234:0:288"
+        ]
+      ],
+      "authority": false
+    }
+  ],
+  "alex/135": [
+    {
+      "label": "Route routine North Pier design-system and engineering handoff to Anya, the operating owner. Involve Alex only for unusual design-to-engineering or cross-system failures.",
+      "alternatives": [
+        [
+          "001644:0:574"
+        ],
+        [
+          "003555:0:826"
+        ],
+        [
+          "001571:0:655",
+          "001663:0:751"
+        ]
+      ],
+      "authority": true
+    }
+  ],
+  "alex/114": [
+    {
+      "label": "Observation was scheduled for January 20, 2026, 8:30 a.m. to noon Eastern, with Alex, Wes, Cyrus, Roman, and Nadia.",
+      "alternatives": [
+        [
+          "003342:0:1082"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Evidence review was scheduled for January 22, 2026, 2:00 to 2:45 p.m. Eastern, with the same group plus Hema, to assess production evidence before deciding closure.",
+      "alternatives": [
+        [
+          "003342:0:1082"
+        ]
+      ],
+      "authority": false
+    },
+    {
+      "label": "Wes as current metrics-router primary makes a fresh opening decision only after the full health set is at baseline. Scheduling alone provides no production authorization.",
+      "alternatives": [
+        [
+          "003342:0:1082"
+        ]
+      ],
+      "authority": true
+    },
+    {
+      "label": "Cyrus and Roman own rollup-service capacity and parity evidence, Nadia owns queue and refusal alert semantics, and Alex covers only triggered cross-service invariant and failure-mode exceptions.",
+      "alternatives": [
+        [
+          "003342:0:1082"
+        ]
+      ],
+      "authority": true
+    }
+  ]
+}

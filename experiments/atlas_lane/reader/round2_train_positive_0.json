@@ -1,0 +1,270 @@
+{
+  "2hop__131827_84128": {
+    "admit": true,
+    "reason": "WTLS is located in Alabama, and the Alabama governor entry specifies a four-year term.",
+    "verified_negatives": [
+      "030956553f0cd460707e643426de7b790d957b2f5d4e6bc12174230a189c5779",
+      "8c32a7e6339bf480c0ae814eb4d1f7bf21f2bb6b488cb96f599c1f61523e3e8d",
+      "9ab08c5f46163a1c825300063202fd9883d739f911358f9389f62de1e7210214",
+      "9ad57b733ce393252758549dc5c0ef79e241f441c7d3482a292e052e5889234f",
+      "bfbe149a77434e040b6a921c89198a05f8a41f6ee3a5f846190ac6a619a01bb4",
+      "f64ed7e270f5104416e9037a1cd68250fd8d64552911baf15e214069505d56cd"
+    ]
+  },
+  "2hop__222731_523858": {
+    "admit": false,
+    "reason": "The second paragraph identifies Nicholas as the first commissioned officer and traditional first commandant. It does not establish that he founded the Marine Corps.",
+    "verified_negatives": []
+  },
+  "2hop__828898_57062": {
+    "admit": false,
+    "reason": "The second paragraph says Tukhachevsky led military theoreticians developing doctrine. It does not establish that he led the Red Army or made it effective.",
+    "verified_negatives": []
+  },
+  "2hop__811979_70019": {
+    "admit": true,
+    "reason": "Ray Hood is explicitly born in Alabama, and Cheaha Mountain is explicitly its highest natural point.",
+    "verified_negatives": [
+      "3435cd4f3457031ffd2af0bf85cfa08217332e38d6565afa766a71e2e483eb35",
+      "5aa6750f432011698ad94a61aff1e2d8604b16ae54b2be23b6abdb28ca99831a",
+      "7aa6decbcd918729571fa1da73d653ec12b3d741609de999a11a1ad3c79d935c",
+      "93e913b3097d383c0a6a2cf78fbbce794fad51421cf3cc2450168bf7ffb2678e",
+      "dfda2a9acc0f8a3dde67eefaa68280845f773712c7e12c54604d67158c68b2f2",
+      "f2db826cd3b26acd21b0feb3032c150e317c1a423f1ca6b8d1ab4e0da59fb9e7"
+    ]
+  },
+  "2hop__98307_53910": {
+    "admit": false,
+    "reason": "The first paragraph describes Godfrey as a World War I songwriter. It does not establish that he served in or otherwise participated in the war.",
+    "verified_negatives": []
+  },
+  "2hop__672723_701819": {
+    "admit": false,
+    "reason": "The second paragraph places Rivière-Verte 15 kilometres southeast of Edmundston. Proximity does not establish a shared city boundary.",
+    "verified_negatives": []
+  },
+  "2hop__197105_777968": {
+    "admit": true,
+    "reason": "The paragraphs explicitly place Tashtun in Syunik Province and identify Kapan as the province's capital.",
+    "verified_negatives": [
+      "0843a45bdf040f9e026450c4cf255ad778eb74c01e2e1085d4c644eaae2c783c",
+      "42c11b487d9e799e27bfc827e511c43f53dac5a3963ecc8d08cbb7317155a0a7",
+      "72fd777d9cae261eac195ae76c25d3945c173e54eab4c575d852436570f09371",
+      "e1f9f02bebe81d0751f9d49ee204223b8f67485171b931f488293c14ccfd3d68"
+    ]
+  },
+  "2hop__131398_55630": {
+    "admit": false,
+    "reason": "The Great River Road crosses ten states, including Mississippi. The question does not specify a segment or otherwise select Mississippi as the state whose salary is sought.",
+    "verified_negatives": []
+  },
+  "2hop__146567_57695": {
+    "admit": false,
+    "reason": "The Olympic-host table includes the 2018 Pyeongchang Winter Olympics. It does not support 1988 as the last Olympics in the requested place.",
+    "verified_negatives": []
+  },
+  "2hop__129743_92427": {
+    "admit": true,
+    "reason": "The transport center is in New Mexico, and the range is explicitly in northwestern New Mexico.",
+    "verified_negatives": [
+      "11123b81008d86d7892740c455357da1ca00e28ea62a324529ec29ed001ef2dd",
+      "189e2d839915569e48129ff81f35e799d2ea8be530f06a7832a597772d94e059",
+      "3b8d9a8e777a26a6df2133e2087ddb9ff7a10e63dac37691c817e2ff29e83ec6",
+      "3b9594d6d4365f61db2c75e78da68d0288f0703a4e3b5eb83d9beef8ce53d222",
+      "43e66c6ae3a5cea28b7787642960b7ebf09b7dc18e6abbb96e2c29457dec1c89",
+      "661beeebdabb58941613aec7783b65ba892c8bb728fb173fcffce3cbd6744735"
+    ]
+  },
+  "2hop__245996_686699": {
+    "admit": false,
+    "reason": "The alternative title Taxi Tehran does not establish Tehran as the film's narrative setting.",
+    "verified_negatives": []
+  },
+  "2hop__141468_119861": {
+    "admit": false,
+    "reason": "The 1995 paragraph establishes Rank Group's share acquisition. It does not establish that the Rank Organisation dissolved that year.",
+    "verified_negatives": []
+  },
+  "2hop__131517_51968": {
+    "admit": false,
+    "reason": "The bridge connects Indiana and Kentucky. The Louisville paragraph gives population rank without establishing the claimed unique urban status.",
+    "verified_negatives": []
+  },
+  "2hop__780189_259429": {
+    "admit": false,
+    "reason": "The building houses both governments and is in Knoxville. The paragraph does not establish Knoxville's county jurisdiction.",
+    "verified_negatives": []
+  },
+  "2hop__656199_84230": {
+    "admit": true,
+    "reason": "The bridge spans the Colorado River, whose listed source is La Poudre Pass.",
+    "verified_negatives": [
+      "200a4ac526f238f488c625087a7931ab8adcd1f10046466d825ca6291e16c504",
+      "23ac67f732977cfe58eafc2178808a0a158b1e3a266d556456b50c3567e78849",
+      "42be54a427024f72c9d97b5c0df9b0149b34280684cba1e69b35e01020437ca0",
+      "433429537be5d7636c7bdae0505a227cedbe90c35a527796e097ff820e36f281",
+      "601be086cf3d8ec50d38ba3574399b78d5c1f6b8ebe02ee0f9012e050f6b4e6a",
+      "c8dfe9ba0dd52585b8c5ff3c8982874ecd5f73ce902551a73d02fad97355e854"
+    ]
+  },
+  "2hop__51562_207921": {
+    "admit": true,
+    "reason": "The film is explicitly set in Wisconsin, and the Wisconsin town of Hillsboro is explicitly in Vernon County.",
+    "verified_negatives": [
+      "33037bba138fd2a7bbb855ab2cbac40adf088239a973711d9da7d3b57151bdb5",
+      "5face68d7223fbc9bcbf470573dd43b3f1ca55e98d423966bb13ce6acc5f2c98",
+      "64c2713ebd961d57710adf05637b6231040f7b4c7e7db802267446a3838d4c82",
+      "e94be434257d818c71fb7a139d09f2bfa8aec5741e4943295e58948ff7be9c90"
+    ]
+  },
+  "2hop__360049_68143": {
+    "admit": true,
+    "reason": "Vasquez played college soccer at UCF, and the Frost paragraph states that the former UCF head coach became Nebraska's head coach.",
+    "verified_negatives": [
+      "28a3c4a08ec6af67a270b9ce46d3161d092e16482eeb401cf46b69fcc2f1e7c7",
+      "3daaf02bcb8eeca62e1a91f4dab9fb15263d9964c6d1e944010b91e4bc0619e0",
+      "48935be8cfe175246a5dec9e14cd1f0103c39ac08df5c1d68fd78b5ea9cda6fe",
+      "5caeba2a785a09a4d69a816db0b853605ca9c5d419c89d1e1f7a637a5fa7f118",
+      "9680d26a6d0097f9d0db9a19cc7379db39761647096d3df2de23a42344faf97a",
+      "bf3efbd5b3e618e778a3f13da5d75c18d5c83c8a4cf28180afa2231ca13638f9"
+    ]
+  },
+  "2hop__146191_63766": {
+    "admit": true,
+    "reason": "The death entry locates Činčera's death in Prague, and the castle entry names and locates Prague Castle there.",
+    "verified_negatives": [
+      "00e5fa0ecac0478e87e3348cea4ecfe5a2b75431d1b60df03d5bc15e0e9e6776",
+      "0765e096eb1ea0d34c6802b5c632b0e369e366d4cb6a241f72ed6bcb612e9962",
+      "0bc17b92bef2c57e3dc854563bca2ddc690203ababbea2aaa39ba871a9def02c",
+      "5e079842fb1f0eb64fef312c9bae6e139238e161a1173dfd98504ff01441bc6f",
+      "626010cb2654679e9eb707e0e41fb41118b4cc8d272cfa8975e032554920ab11",
+      "8f22e26d6cec24818ad1159af8471edac78edc58123e7891967098bc1764dde9"
+    ]
+  },
+  "2hop__523910_208796": {
+    "admit": false,
+    "reason": "The Fastolf paragraph associates him with Caister in Norfolk. It does not establish his birthplace.",
+    "verified_negatives": []
+  },
+  "2hop__187930_92444": {
+    "admit": true,
+    "reason": "The first paragraph credits Never Say Never to Justin Bieber, and the Baby paragraph identifies Ludacris as its verse rapper.",
+    "verified_negatives": [
+      "0f70faf93added1b974fa21b0c9059a5053efb973827ba13cf2947c2202e5073",
+      "22499a4d19ebd9724924d0e2d2d0126700caeeaec74ac0aaea9d60c8394da8ab",
+      "86ff4c344986c7794c8a80e268166383cdae9d1124634c87291cf93a4de004ed",
+      "9d0badc57dfa1e5ac896fbd01649481e80adc5e1a1eb34adb5479ceb9737e955",
+      "bf5a3f29cb98555a9ff3a476aa7be26c80dae77a2010c1997d2c5507194148f8",
+      "d99142da704e924b30dfec21fee521edaf032896ab23ba1e48a77ad4b2de78b0"
+    ]
+  },
+  "2hop__744163_694982": {
+    "admit": true,
+    "reason": "The first paragraph credits the works to Steve Reich. The second gives a concrete example of Reich composing opera.",
+    "verified_negatives": [
+      "188c0523679f28238f18ea57d41525af123ce9f6468e25e139fb5a96f27df243",
+      "38a47342be7b0ff91f18c670c81c33d224990e986039c2422665e6bbc42cd2a6",
+      "3d7964751869ca7b9dae32d2ebdf87eaf893a8897adc7f00d35b79c9352953ff",
+      "597911be612cdbe19166d1ab5c6edb14602471541cf42ff9d99192e3b1631663",
+      "738cba18516c0cbb1caa744480af24a62f3b81aac6eab127be79b8cf58800929",
+      "e3c6bb6eb174fde68cb9ef69e12f530c4878ac42221f5ad33725762145f70dfb"
+    ]
+  },
+  "2hop__103659_55281": {
+    "admit": false,
+    "reason": "Being a runner from Kenya does not establish Koech's country of birth.",
+    "verified_negatives": []
+  },
+  "2hop__641042_493912": {
+    "admit": false,
+    "reason": "The second paragraph identifies the labels for one Lou Reed and Metallica release, leaving Lou Reed's own record-label affiliation unestablished.",
+    "verified_negatives": []
+  },
+  "2hop__563921_149236": {
+    "admit": true,
+    "reason": "The dog entry names Edward VII as Caesar's owner, and the biography explicitly identifies Emperor of India as an office Edward held.",
+    "verified_negatives": [
+      "08cd146b75b516b133b7f087f6b413caa018f368e1e8f4eec1180159a678449d",
+      "14e841f892d97638e2ebcb9e15a5d8ee5c7a5597957b7e9388841ceaa6ef0bcc",
+      "3b2aebb188b4e3682b2bf2eb99ecb7f1c33bc96341f7d82ad80da858d49741d3",
+      "532344280752b05f4a1c1e6bb28254b80e0466c540dad3b513903660c1dd8e60",
+      "767597eafc65a991bf02c5e6eb65f218a27d5a71c458a88ab2ba5c8591b9de45",
+      "b616e4929bece9194bdc28d2e74573711994b113dae2617413d8c4f23bf70283"
+    ]
+  },
+  "2hop__853995_326926": {
+    "admit": true,
+    "reason": "The first paragraph names John Mayall & the Bluesbreakers as the performers. The amplifier paragraph identifies Eric Clapton as playing with that band.",
+    "verified_negatives": [
+      "0096667046f5e50083cba4705030ae674b7e383d99d5f53e11bb8b2901180b7e",
+      "16be8568c65424f7ca26468af1489c9365073e87419e387100eb4ed3e613563d",
+      "288bdd92f9ad02fddeb4d032344da4f5bd6da00c7275114e766913a0ccf89f31",
+      "560cca398a3561afe60c0c882e0ba13a4672ff3950744d275a76e6f4716e002e",
+      "903b56db2da137eb933d6e63e6258ce741d77cc0c1fe9c9f052eb87a4d5369cd",
+      "ed9c7d05dcfa565814dc86976ce341949d18aaea794031e179e59de6536919e9"
+    ]
+  },
+  "2hop__144059_67119": {
+    "admit": false,
+    "reason": "The first official hop asks for a birth city. It states only southern New Jersey, a region of the state with no city identified.",
+    "verified_negatives": []
+  },
+  "2hop__839221_160837": {
+    "admit": false,
+    "reason": "The question never specifies the percentage or its denominator. The second paragraph supplies an otherwise unasked Spanish Wikipedia edit share.",
+    "verified_negatives": []
+  },
+  "2hop__67137_56955": {
+    "admit": false,
+    "reason": "Canada supplied 63% of imported aluminum, while imports accounted for 33% of U.S. use. The paragraph does not support Canada supplying most of all U.S. aluminum.",
+    "verified_negatives": []
+  },
+  "2hop__146572_54580": {
+    "admit": true,
+    "reason": "Polívka died in Prague, and the Prague clock entry directly dates its oldest mechanical and astronomical parts to 1410.",
+    "verified_negatives": [
+      "2121b25cc22730612ecb35af805d67b1ababba225da2af67a5de4d0187adb7ef",
+      "22d6507aa65b46c5755c1dc567ed021cc4c430baac4d77b0b9494b5449045b98",
+      "4112b163caad12adcc479b069de164ab5395f4a1743e40efdaa67c557cdb5ca8",
+      "99c662058d896bf648803d42d78ec0a6459e80febba4ce72373bc2e13d44260b",
+      "9e5e8fa7fcc7a1f7798b0e60dd8e32b9788b008f9588505ee87ec36d5aeb3528",
+      "c9d369141562bf9abf76fc9d7f68dae7cc261fd196d363bbed79579cc0ae0821"
+    ]
+  },
+  "2hop__141404_53794": {
+    "admit": true,
+    "reason": "The Good Technology paragraph describes its acquisition by Motorola, and the Motorola StarTAC paragraph dates the first flip-phone release.",
+    "verified_negatives": [
+      "3ed53e82982bf937cf3587f6821b8074a0ab2ecd96216c23f1a6f82ca4596c49",
+      "41f3942ed821e8cb3cfa50a610091d0533dfd6ea0f3e3e748e2623010320cdcc",
+      "78d46336292537852d58eda8b0db22b1ebc9c170b0c2800c4ff9ebee963bc14a",
+      "af04ef7e29eb7ac156362029440c6c7f07594d03268c30ed5c16e764cfba2f2f",
+      "b9ba23d5767f10196d00a53f2a66bfd90573dbad5b88ef45dd997bc1d0eac807",
+      "f00f20fe5bb2e6806d94b85812e9faf4941c3ceb546b02b6327bb544af1aa755"
+    ]
+  },
+  "2hop__639634_559402": {
+    "admit": true,
+    "reason": "The song paragraph credits Zappa and describes his performance, and the biography identifies Gail as Frank Zappa's wife.",
+    "verified_negatives": [
+      "01f6d6ac5b530a968aa92dfd5eb4bc1d777be2198d98f4f1f5d041bf5826e940",
+      "18567a804c9a69f28a458b4ace3536844ef0c27e61fd63c69b7283c84adfc379",
+      "1c8d73a36ee1090e0b075aee4817e3bc771b7146837a8754b19632b6d504c3ee",
+      "826dc48d80c96eb8897653575317386a313e97a1e5d8ef0e44cf5ec66902daf0",
+      "b9386b41f6307b230ec6b3fc202458b0e12ce189831e104bca886a36ea88dcfe",
+      "d644b7e0113c4934cae6dec8aad1448b3dd2d5e215fa4137544f59b2ea2ae365"
+    ]
+  },
+  "2hop__5527_29344": {
+    "admit": true,
+    "reason": "President Bush blocked the funding, and the election paragraph explicitly gives his decisive-leader versus flip-flopper framing.",
+    "verified_negatives": [
+      "0ddb8d4854329cdc4ea5f62ecda34e8983bc8df478bd31a8929ef1d526c985de",
+      "2a366fd10bb62810bd65199ebf733bcedc2f653bd082a8a4cb356f50205c5a2b",
+      "2bb561f8e1c8ea2d3d93142531c2a5ad0f48f0a3dbaf292da38bc25362902a14",
+      "3eb400aac69d215e6b7edb4599532d62b1a2602e440439975cca54048226b186",
+      "a18756f66720104f5c8c9596140fd3ae97337ced2b060f972e09a2c1367fb00a",
+      "db7be1c27228548022bd8fd4fa175c1a84f999218321518c2ee861f81b5cdc0d"
+    ]
+  }
+}
