@@ -479,6 +479,28 @@ counts and both arms are in `results/joint_corpus_atlas_rank_sweep_v2.json`;
 bootstrap estimates and artifact hashes are in
 `results/joint_corpus_atlas_rank_sweep_v2_bootstrap.json`.
 
+To check whether the single seed-31 random control drives the PCA gap, I
+evaluated 100 independent random maps per rank on the same fixed queries and
+qrels. Every random map had lower positive-qrel recall than PCA at every rank.
+The table gives the across-seed mean, population SD and 5th–95th percentile
+range; these are random-map seed distributions, not confidence intervals.
+The `Seeds ≥ PCA` column is a count among these 100 maps, not a p-value or an
+estimated tail probability.
+
+| Rank | PCA qrel recall@100 | Random mean ± SD | Random seed 5–95% | Seeds ≥ PCA |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 19.1% | 12.50 ± 0.58% | 11.67–13.51% | 0/100 |
+| 64 | 24.6% | 18.07 ± 0.62% | 17.14–19.18% | 0/100 |
+| 128 | 26.3% | 21.95 ± 0.47% | 21.19–22.65% | 0/100 |
+| 256 | 26.7% | 24.40 ± 0.33% | 23.88–24.94% | 0/100 |
+| 512 | 26.7% | 25.86 ± 0.22% | 25.49–26.22% | 0/100 |
+
+For zero-overlap qrel recall, 3/100 random rank-512 maps reached or exceeded
+PCA; none did at lower ranks. This supports a stable PCA-over-random qrel
+advantage on this fixed test set, not generalization across corpora or evidence
+of answer quality. Seed-31 reproduction checks and every per-seed map hash are
+in `results/joint_corpus_atlas_random_projection_seed_sensitivity_v1.json`.
+
 Reproduce the sweep from the pinned v2 caches:
 
 ~~~powershell
@@ -494,11 +516,21 @@ Then reproduce the paired bootstrap against the saved temporary rank maps:
   --replicates 10000
 ~~~
 
-The script writes intermediate rank-specific maps and Atlas generations under
-the system temporary directory. Generate the v2 caches first with
+Measure random-control seed sensitivity on the same caches and queries:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.random_projection_sensitivity `
+  --seed-count 100
+~~~
+
+`rank_sweep.py` writes intermediate rank-specific maps and Atlas generations
+under the system temporary directory; `rank_sweep_bootstrap.py` reuses those
+generations. Generate the v2 caches first with
 `atlas_eval.run(embed_batch_size=4, embed_shard_size=128, ...)`; its
 `result_path` argument lets the caller keep that receipt separate from the
-historical rank-128 result.
+historical rank-128 result. The random-projection seed sweep needs the pinned
+cache files and rank-sweep result JSON but does not read those temporary Atlas
+generations.
 
 A multi-call smoke against the fresh rank-128 generation routed two query
 views and reopened one pinned representative span for each. It used four tool
