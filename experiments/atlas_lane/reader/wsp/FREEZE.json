@@ -1,0 +1,40 @@
+{
+  "stage": "WSP arm zero SGD",
+  "seed": 371,
+  "layers": [
+    7,
+    14,
+    21
+  ],
+  "lambdas": [
+    0.001,
+    0.01,
+    0.1,
+    1.0
+  ],
+  "task_tokens": 128,
+  "sha256": {
+    "wsp/wsp_arm.py": "5be52cc6345f86ccb538482434c3e806564173dd89e1cfc2560784fae27db741",
+    "wsp/PROTOCOL.md": "5bed932fd7b1bacff75e9bf94c69ef6d82ea4221be74075d6537ada2e0ccc7e5",
+    "FREEZE.json": "e9f871a59956e11fc4de473d9f01b262186f21930216d97bb0a7ef37d4ff5752",
+    "SMOKE.json": "25e08f9b25e049f056c1ce79986ed4992dce9dbdcf014bd7e31d771d9934681f",
+    "smoke.py": "b74b8ba988ae976bfff8d9eee0d8af05f98783f58decc6dfb06c6acacaeb1fc3",
+    "reader.py": "7b62349d142167a33f1977b69d0c1a5f3f5e35a8ddcbd423da8c5632a1ec0b75",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/model.safetensors": "891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/encoder/config.json": "bf3ab80598fdccf414855a2ce80f22859e4492d06ca8a62ddd1cfb63972f8979",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/tokenizer/tokenizer.json": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/space/encode.py": "7be85f15b42f7807b680e8ab156353634d3074e26393162d674b813deafe7778",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/run1/p8_dolphin_alex.npz": "226c8cb001c0896a5c8203f01390af92a913152f3fce06ef6ee0522e0f83be84",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/run1/p8_icici_rehearsal.npz": "24e17a3e6a6a7f4f49d491e85584789d92da5d8c2ac817f27cd3e0f4daffffaa",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/run1/p8_loong_paper.npz": "209cfcd947ac988f20d5c7eb1dee21634dfce58bde21c7bc8c3f8777a81b251e",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/run1/p8_musique_eval80.npz": "35e448bc3de593c1fc585db704e038564ef7547c8cab6b685585a519024f9c9c",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_dense_dolphin_alex.json": "d161cf319505d51eadadc5b83b6ad4cb443d29c7bcfd05f5f2d9538ef124da12",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_dense_icici_rehearsal.json": "6b13e0ffc3bf35765e3ebeeef08c4b4b7613dee229be59bdb341941ca96f587b",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_dense_loong_paper.json": "f94cbeb123b8a4e36b9f0355978681efa4733d6b5c90b6de9495406b438cbe03",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_dense_musique_eval80.json": "0e21fd23a6ee4d392dba2d80ea40901db93dd84980a4cd521fa723c00bfe2cdf",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_dolphin_alex.json": "348856bbed3f19beae2eb53616a626ade28fff73b56902e021f247344d0cdceb",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_icici_rehearsal.json": "50f5fd8f1e1b6b8238b37aa444f46ba8d178b29fa016d06dba31d133ab0e3afe",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_loong_paper.json": "ca630c3f637d0260d930dda155ef01553ab3cc2aa0aedcbe4f973e8b3373765e",
+    "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/probes/extract_decide/p8_musique_eval80.json": "7975d53bafecc85303c144268ba0f38e5e520d96153363bbc6ee2012661a8170"
+  }
+}

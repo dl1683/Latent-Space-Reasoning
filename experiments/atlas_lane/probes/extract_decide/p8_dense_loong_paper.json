@@ -1,0 +1,197 @@
+{
+ "tasks": 8,
+ "calibration_tasks": 1,
+ "evaluation_tasks": 5,
+ "evaluation_tasks_sharing_fit_gold_source": 0,
+ "regions": 189,
+ "missing_eval_localizations": 18,
+ "finite_sample_resolution": 0.5,
+ "arms": {
+  "sphere": {
+   "conformal_99": {
+    "threshold": null,
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.0,
+    "units_skipped": 0.0
+   },
+   "conformal_100": {
+    "threshold": null,
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.0,
+    "units_skipped": 0.0
+   },
+   "observed_calibration_min": {
+    "threshold": 0.3229046331176757,
+    "hits": 6,
+    "labels": 7,
+    "recall": 0.8571428571428571,
+    "complete_localized": 4,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.8656084656084656,
+    "units_skipped": 0.8202145214521452
+   },
+   "rank_skip_0.10": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.09523809523809523,
+    "units_skipped": 0.058597359735973686
+   },
+   "rank_skip_0.25": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.24867724867724872,
+    "units_skipped": 0.15623762376237627
+   },
+   "rank_skip_0.50": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.4973544973544973,
+    "units_skipped": 0.3762706270627062
+   },
+   "rank_skip_0.75": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.746031746031746,
+    "units_skipped": 0.6626237623762377
+   },
+   "rank_skip_0.90": {
+    "hits": 6,
+    "labels": 7,
+    "recall": 0.8571428571428571,
+    "complete_localized": 4,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.8994708994708995,
+    "units_skipped": 0.8567821782178218
+   }
+  },
+  "exact_max": {
+   "conformal_99": {
+    "threshold": null,
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.0,
+    "units_skipped": 0.0
+   },
+   "conformal_100": {
+    "threshold": null,
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.0,
+    "units_skipped": 0.0
+   },
+   "observed_calibration_min": {
+    "threshold": -0.38378071784973145,
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.8306878306878307,
+    "units_skipped": 0.7574917491749176
+   },
+   "rank_skip_0.10": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.09523809523809523,
+    "units_skipped": 0.058580858085808596
+   },
+   "rank_skip_0.25": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.24867724867724872,
+    "units_skipped": 0.17610561056105611
+   },
+   "rank_skip_0.50": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.4973544973544973,
+    "units_skipped": 0.39125412541254123
+   },
+   "rank_skip_0.75": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.746031746031746,
+    "units_skipped": 0.6515676567656765
+   },
+   "rank_skip_0.90": {
+    "hits": 7,
+    "labels": 7,
+    "recall": 1.0,
+    "complete_localized": 5,
+    "tasks_localized": 5,
+    "complete_all_labels": 0,
+    "tasks": 5,
+    "regions_skipped": 0.8994708994708995,
+    "units_skipped": 0.8396699669966996
+   }
+  }
+ }
+}

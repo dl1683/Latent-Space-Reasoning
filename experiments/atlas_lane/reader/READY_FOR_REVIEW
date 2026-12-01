@@ -1,0 +1,7 @@
+Atlas Reader S2 plan ready for coordinator review
+
+Plan SHA-256 491438142a44fe24263eaea26ea1e96420679a76862c6325f4342013efac9b72
+S0 passed on the frozen 72-task panel. S1 raw cosine recovered complete source sets on 68/72 tasks at 5% of regions, compared with 62/72 after whitening.
+Review the matched WSP, random-initialized SGD, and WSP-initialized SGD design in TRAIN_PLAN.md against the raw receipts and code.
+Pending before any SGD are the scored WSP delegate receipt, frozen training executable and data/admission audit, and full adversarial approval.
+No training run has been submitted.

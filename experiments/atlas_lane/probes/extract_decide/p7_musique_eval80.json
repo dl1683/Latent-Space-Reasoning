@@ -1,0 +1,175 @@
+{
+ "cost": {},
+ "graph": {
+  "knn": {
+   "links": 42992,
+   "different_surface": 0,
+   "fit_s": 0.7180793999868911
+  }
+ },
+ "results": {
+  "dense": {
+   "all": {
+    "5": {
+     "hits": 85,
+     "labels": 160,
+     "complete": 16,
+     "complete_all_labels": 16,
+     "tasks": 80
+    },
+    "20": {
+     "hits": 105,
+     "labels": 160,
+     "complete": 30,
+     "complete_all_labels": 30,
+     "tasks": 80
+    },
+    "100": {
+     "hits": 129,
+     "labels": 160,
+     "complete": 50,
+     "complete_all_labels": 50,
+     "tasks": 80
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 96,
+     "labels": 160,
+     "complete": 24,
+     "complete_all_labels": 24,
+     "tasks": 80
+    },
+    "20": {
+     "hits": 118,
+     "labels": 160,
+     "complete": 39,
+     "complete_all_labels": 39,
+     "tasks": 80
+    },
+    "100": {
+     "hits": 135,
+     "labels": 160,
+     "complete": 55,
+     "complete_all_labels": 55,
+     "tasks": 80
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 4,
+     "labels": 47,
+     "complete": 4,
+     "complete_all_labels": 0,
+     "tasks": 42
+    },
+    "20": {
+     "hits": 11,
+     "labels": 47,
+     "complete": 10,
+     "complete_all_labels": 0,
+     "tasks": 42
+    },
+    "100": {
+     "hits": 22,
+     "labels": 47,
+     "complete": 20,
+     "complete_all_labels": 2,
+     "tasks": 42
+    }
+   }
+  },
+  "knn": {
+   "all": {
+    "5": {
+     "hits": 84,
+     "labels": 160,
+     "complete": 16,
+     "complete_all_labels": 16,
+     "tasks": 80,
+     "gained_vs_dense": 4,
+     "lost_vs_dense": 5
+    },
+    "20": {
+     "hits": 106,
+     "labels": 160,
+     "complete": 31,
+     "complete_all_labels": 31,
+     "tasks": 80,
+     "gained_vs_dense": 3,
+     "lost_vs_dense": 2
+    },
+    "100": {
+     "hits": 131,
+     "labels": 160,
+     "complete": 52,
+     "complete_all_labels": 52,
+     "tasks": 80,
+     "gained_vs_dense": 3,
+     "lost_vs_dense": 1
+    }
+   },
+   "all_doc": {
+    "5": {
+     "hits": 97,
+     "labels": 160,
+     "complete": 25,
+     "complete_all_labels": 25,
+     "tasks": 80,
+     "gained_vs_dense": 4,
+     "lost_vs_dense": 3
+    },
+    "20": {
+     "hits": 117,
+     "labels": 160,
+     "complete": 40,
+     "complete_all_labels": 40,
+     "tasks": 80,
+     "gained_vs_dense": 2,
+     "lost_vs_dense": 3
+    },
+    "100": {
+     "hits": 138,
+     "labels": 160,
+     "complete": 58,
+     "complete_all_labels": 58,
+     "tasks": 80,
+     "gained_vs_dense": 3,
+     "lost_vs_dense": 0
+    }
+   },
+   "all_zero": {
+    "5": {
+     "hits": 4,
+     "labels": 47,
+     "complete": 4,
+     "complete_all_labels": 0,
+     "tasks": 42,
+     "gained_vs_dense": 1,
+     "lost_vs_dense": 1
+    },
+    "20": {
+     "hits": 10,
+     "labels": 47,
+     "complete": 9,
+     "complete_all_labels": 0,
+     "tasks": 42,
+     "gained_vs_dense": 0,
+     "lost_vs_dense": 1
+    },
+    "100": {
+     "hits": 24,
+     "labels": 47,
+     "complete": 22,
+     "complete_all_labels": 2,
+     "tasks": 42,
+     "gained_vs_dense": 3,
+     "lost_vs_dense": 1
+    }
+   }
+  },
+  "missing_unit_localizations": {
+   "all": 0
+  }
+ }
+}

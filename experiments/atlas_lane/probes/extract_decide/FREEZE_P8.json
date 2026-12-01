@@ -1,0 +1,109 @@
+{
+ "protocols": [
+  "P7",
+  "P8",
+  "P9"
+ ],
+ "date": "2026-12-01",
+ "sha256": {
+  "RESEARCH.md": "f72ff36f0cb447263e432d97b751abde0372a2b149888f3c7e76463b8da9519a",
+  "PROTOCOL.md": "9c78de731573bb101cefb04f45b4cbfe088ce9d938538a792a4de254b0dcf173",
+  "P9_PROPOSAL.md": "43c7a555cbda5bbc95b6a37cd92cd0fa84a7da425ead12c41435af2b75c0dc6f",
+  "common.py": "adefaf25e85d751030dfe9d8936c74e75acdbe651b3d9559b157ac625b5129b1",
+  "p7.py": "e52d0688725109bc1f1c4a252c651f5574e55832206dc27c30d6311a08545d56",
+  "p8.py": "26260fb0064cb8e10228e05f4389a195d8e46eaae7982f60e2f0d07805ce7b8c",
+  "../space/build_panels.py": "90362cb56e58395cf2346cb2b325ab69d68a60da1485a37e1da53f4e0d17824a",
+  "../space/FREEZE.json": "0ad84a458c1b30a53aa084d04be6185a1ced6c36763d42dcb60cd8e3e5065cd2",
+  "../ops/ops_probe.py": "726bca211df3bcbd380864e89f7d1408324841e8b7aed5c0b391ff740cae1de3",
+  "../../../../../../lsr_atlas_data/probes/space/d2-v3/icici-full-size.json": "39d61cbd5f45dc8898fa5cf38d376d6ad05ad132d64e03c9b8a700ebe4d89922",
+  "../../../../../../lsr_atlas_data/probes/space/d2-v3/musique_eval80.json": "999ddac67bd0682676197ee0a5449c24f726628c2de3807a9b833648f3650f50",
+  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/meta.json": "af9ec3aabae08b485b7cc861927e40380f2e7362e70fc8b91a7db385eeb31efb",
+  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/doc-last.npy": "e2b7a23ef3470c4632aee8d2da11b09c108b7acabd4c67f4632c51a4231b27c5",
+  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/query-last.npy": "2ecca1661ca3d042d05465474dee693d77b28512a39e523fd367f9941549a15a",
+  "../../../../../../lsr_atlas_data/probes/space/d2-v3/icici_rehearsal.json": "5e13cbb9edf869e507f9dbf15d50f9528560c3a3caeb42a0a39203653b7020d6",
+  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/meta.json": "72d0a9dc5b20b810641f9a7236f62ec70243f05863969151c58c53f64603aaa6",
+  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/doc-last.npy": "b0d576a7b1e16472de93ae362d93f72e4738e7b3dadeb33977909ed634428c16",
+  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/query-last.npy": "a7b89be78809724d6be552e65b2e5fd0554691253d9e12ccdf7201d2ef9297ea",
+  "../../../../../../lsr_atlas_data/probes/space/d2-v3/dolphin_alex.json": "de9215fc53f8bc3e42004333bc254d1283721e163abddba41b08f887e2068053",
+  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/meta.json": "7726a7845d6c4cab65e26976da6b3ee57349041a484316a02f4d3de662e54bee",
+  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/doc-last.npy": "23eaca26a778c3d40ceb13434c530b2aedf4948aff599a77448519b5c0bc6bbc",
+  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/query-last.npy": "00efcdd18721050cd8980cebc0bb6143f40d2790c0a47cef7f1fce150189fb74",
+  "../../../../../../lsr_atlas_data/probes/space/d2-v3/loong_paper.json": "13402b26e387abf4735474412205c503d8a9d0b4b66e77fcf935442f52c4daaf",
+  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/meta.json": "fd09076a4ac8046c511f66a687e39f9f48d22ef4a8a631e4452e7520b245218c",
+  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/doc-last.npy": "9846e38d8c247b799f4741992012177b61dcc303c7060438d47d4835d42c7e47",
+  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/query-last.npy": "4d389bfc55da94340770a49a83939a6c89b27cba89c217094fd5d25f217fb23f"
+ },
+ "models": {
+  "gliner": {
+   "repo": "urchade/gliner_medium-v2.1",
+   "revision": "40ec419335d09393f298636f471328b722c6da9e",
+   "license": "Apache-2.0",
+   "files": {
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-base/snapshots/8ccc9b6f36199bec6961081d44eb72fb3f7353f3/config.json": "649f6a1ec33c6bdd9a6486d5c66019d461139e54957073eafe9bbc2d34c75b0b",
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-base/snapshots/8ccc9b6f36199bec6961081d44eb72fb3f7353f3/spm.model": "c679fbf93643d19aab7ee10c0b99e460bdbc02fedf34b92b05af343b4af586fd",
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-base/snapshots/8ccc9b6f36199bec6961081d44eb72fb3f7353f3/tokenizer_config.json": "3f3978e0c036f2c2588cac34a6047cbb0af0b0dc1814254e291028529805496d",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/gliner/gliner_config.json": "a8f3c2ecc57deb70077be6940962aa60e82d861a153a5cd2839b91795968ae7d",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/gliner/model.safetensors": "922214c0c60f7835bb5c00f52ad1769d38518d5183f85de7bc03893a8403c023",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/gliner/README.md": "c348ab02b410cf00b1b250fede28edbfaf992291c0c06ca26e9e824478ce7e56"
+   }
+  },
+  "glirel": {
+   "repo": "jackboyla/glirel-large-v0",
+   "revision": "40a523e12a8432d6da364cf2a195a28755ff04d3",
+   "license": "CC-BY-NC-SA-4.0",
+   "files": {
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-large/snapshots/64a8c8eab3e352a784c658aef62be1662607476f/config.json": "ddec8b81d079d218ce9e54fc0af5d1d5937d6d53b5d42e70c1f251a1cebc830d",
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-large/snapshots/64a8c8eab3e352a784c658aef62be1662607476f/pytorch_model.bin": "dd5b5d93e2db101aaf281df0ea1216c07ad73620ff59c5b42dccac4bf2eef5b5",
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-large/snapshots/64a8c8eab3e352a784c658aef62be1662607476f/spm.model": "c679fbf93643d19aab7ee10c0b99e460bdbc02fedf34b92b05af343b4af586fd",
+    "C:/Users/devan/.cache/huggingface/hub/models--microsoft--deberta-v3-large/snapshots/64a8c8eab3e352a784c658aef62be1662607476f/tokenizer_config.json": "3f3978e0c036f2c2588cac34a6047cbb0af0b0dc1814254e291028529805496d",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/glirel/glirel_config.json": "207bc889320c2369061b51ab2ff399967ce0629e62d6e1dc2d3b761ccbb86e7b",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/glirel/pytorch_model.bin": "840aa21bb68a676ebe17451aa2ce8a7e5b987af8db1c0e28850bf0e395b713de",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/glirel/README.md": "9d2be99ab5df0b8745392e2edd9e8d0023714305e398428c66d23861061b9a7b"
+   }
+  },
+  "relex": {
+   "repo": "knowledgator/gliner-relex-base-v1.0",
+   "revision": "e6a880049a19c5cc222a7a479c32e84b0d8cdd9a",
+   "license": "Apache-2.0",
+   "files": {
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/added_tokens.json": "14fedd7e9f345ea45fd9b74245468121d5ccac83e523cad1680529d00bb0e8e8",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/gliner_config.json": "213c70e4edcc05efb4ae86134b33b3172959e9adcfc2f760bc007a921bd2f920",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/model.safetensors": "7186a83eb61b067bfc9fdfbe542a07c69cd39a446be0cfec170bd83f8a5b12b5",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/README.md": "e27c47f3a3a58bc07386ae3efd2ecc38547838da190a1a70c72d8b9b873c58e3",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/special_tokens_map.json": "b2f1b2f15f29a6b6d9d6ea4eca1675d2c231a71477f151d48f79cc83a625ba21",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/tokenizer.json": "d9f64f3126faa24e3ef6bdc47e7120eef528a49cd8b447bdd6865bcf2043cd65",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/tokenizer_config.json": "ee20eaa4db6f56045339841383f83e98cb79f1672a93bb76a9735243ca65d0fa",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/relex/trainer_state.json": "1142b149e002c922941f10046287089548b836c59f6d9de4d31c80ae104ab1f0"
+   }
+  },
+  "laya": {
+   "repo": "convaiinnovations/laya-typed-decisions",
+   "revision": "a4c1ed4979ae6b81cff21b926a801b5b8b4597a3",
+   "license": "Apache-2.0",
+   "files": {
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/config.json": "7add7c041b53f7091e65908553af79ab3f077946e5f2312d510ae13b17c7c134",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/encoder/config.json": "5268d24ad3b77c8151de5dcb0762ba4391619aad9ab0bda33e36fb083cfeae6d",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/model.safetensors": "4fa56de72383a9d3efa9cfa78955733c81b9fc8067a587ca4beb82c78107a24e",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/README.md": "db05819e1197702b6ff5d39520364c5af577bd72aa66892904d9cec274c1ebb7",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/rl_agent_config.json": "ebf0cd524d92342a6be5e48e9fca3d7c2babfb5a56ccd79d2171ef5d8c7f7be8",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/tokenizer/tokenizer.json": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+    "C:/Users/devan/lsr_atlas_data/probes/extract_decide/models/laya/tokenizer/tokenizer_config.json": "08d4cf3ac4dca381759441b85b91a6d40e688471dcd33d15d6649eb0a9a854d1"
+   }
+  }
+ },
+ "runtime": {
+  "numpy": "2.3.5",
+  "torch": "2.12.0.dev20260408+cu128",
+  "transformers": "5.12.1",
+  "huggingface-hub": "1.20.1",
+  "gliner": "0.2.26",
+  "faiss-cpu": "1.12.0"
+ },
+ "isolated_packages": {
+  "glirel": "1.2.1",
+  "laya": "0.5.10",
+  "seqeval": "1.2.2"
+ },
+ "prior_freeze": "72dbf64aaf2e563cea3c837c0d737e17ade219ef050c4b1eb13304bc8aaf2ac9",
+ "changes": "P7 alias JSON serialization and public audit sampling; per-corpus retry switches; P9 policy synchronized with cbf34a49. All scoring functions unchanged."
+}

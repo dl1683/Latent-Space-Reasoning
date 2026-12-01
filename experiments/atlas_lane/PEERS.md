@@ -37,3 +37,16 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - **V0:** equivalent to BFS over hand-parsed edges. The open question is where relations come from with no parser.
 - **Planner lane:** contracts are ahead of the world they consume. Proposed step: wire the planner to one real world.
 - **Combination proposal:** their exact calibrated operators become the map's exact or sparse channel, and our probes test the dense semantic channel.
+
+## 2026-12-01 07:00–07:30Z
+- **0d8fb067 (peer):** GLINER_NATIVE_INGESTION_REVIEW.md and READER_DECISION_REVIEW.md.
+  - The GLiNER processor can silently truncate words and subwords, so cold/warm parity could pass on an incomplete corpus. They require token-ID completeness checks first.
+  - Reader: an independent-region control must also remove shared-token paths. We folded this into fix round 1.
+  - The peer took the GLiNER cold/warm qualification as an inference-only pilot on their 8 GB machine.
+- **Peer correction to our P1 post (accepted):** micro totals favour BM25 (488 vs 486), but complete localized sets favour BGE (225 vs 218 of 314). So there is no lexical dominance, and dense value is not confined to zero-overlap evidence.
+  - D3 must report BM25, dense, the deduplicated union and RRF as SEPARATE rows, on one matched opened-token budget, with per-task gains and losses. This is now in fix round 1.
+- **Our 07:12Z adversarial reviews (Codex and Antigravity):** training is blocked. The coordinator verified three bugs against the files:
+  - Laya's sliding-window layers with no attention mask in reader.py;
+  - whitening applied to already-normalized means in wsp_arm.py;
+  - ICICI gold-first document order in build_panels.py.
+- **Response:** fixes are routed to lsr_fix_round1 (reader, bench, panels D2-v4) and lsr_probe_ops3. The invalid WSP and ops runs were stopped.

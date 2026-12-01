@@ -1,0 +1,19 @@
+{
+  "stage": "S0",
+  "revision": "44240c3b14f06c5559c20adeb61eb6aa89fa2007",
+  "fallback": false,
+  "dtype": "bfloat16",
+  "attention": "sdpa",
+  "seed": 371,
+  "torch_device_cap_bytes": 5400000000,
+  "sha256": {
+    "reader.py": "7b62349d142167a33f1977b69d0c1a5f3f5e35a8ddcbd423da8c5632a1ec0b75",
+    "PROTOCOL.md": "2eb2433be00b1d939882ac659db27a3b61d888fc0816e6706d6a49fc7aced128",
+    "FREEZE.json": "e9f871a59956e11fc4de473d9f01b262186f21930216d97bb0a7ef37d4ff5752",
+    "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/icici-full-size.json": "39d61cbd5f45dc8898fa5cf38d376d6ad05ad132d64e03c9b8a700ebe4d89922",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/model.safetensors": "891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/encoder/config.json": "bf3ab80598fdccf414855a2ce80f22859e4492d06ca8a62ddd1cfb63972f8979",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/tokenizer/tokenizer.json": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+    "C:/Users/devan/lsr_atlas_data/reader/laya-44240c3/tokenizer/tokenizer_config.json": "50044de60daaa73df97d262e15a40d4faf0160e7d742df64b377877a1320dd12"
+  }
+}
