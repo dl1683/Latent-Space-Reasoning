@@ -463,14 +463,21 @@ with zero exact query-token overlap:
 Dense Qwen scores 27.8% qrel recall and 6.6% zero-overlap recall at 100. The
 fitted subspace clearly beats random at rank 32, but the gap narrows at high
 rank: rank 512's random control gets 25.8% qrel recall versus 26.7% for PCA.
-Increasing rank from 128 to 256 nearly doubles the payload for only a 0.4
-percentage-point qrel-recall gain; rank 512 approaches dense candidate
-retention but still does not beat dense evidence recall. Zero-overlap recall
-peaks at rank 128 and then declines slightly; no rank beats dense. These are
-exploratory point estimates without bootstrap intervals. The sweep measures
-index retrieval and does not score latent reasoning or answers. Full
-per-collection counts and both arms are in
-`results/joint_corpus_atlas_rank_sweep_v2.json`.
+Increasing rank from 128 to 256 nearly doubles the payload for a 0.38
+percentage-point qrel-recall gain. A paired, collection-stratified bootstrap
+(10,000 query-cluster replicates) gives a conditional 95% interval of
+0.08–0.66 points for that gain; the dense top-10 retention gain is 0.97 points
+(0.81–1.14), while the zero-overlap change is −0.21 points (−0.54–0.10).
+Rank 512 gains 0.36 qrel-recall points over rank 128 (0.01–0.71), while
+zero-overlap recall falls by 0.43 points (−0.91–−0.02). These intervals
+condition on the fixed embeddings and fitted maps, one random projection per
+rank, and the four collections; they do not account for rank selection or
+multiple comparisons. NanoHotpotQA has only 10 held-out queries, so treat the
+intervals as descriptive rather than confirmatory. The sweep measures index
+retrieval and does not score latent reasoning or answers. Full per-collection
+counts and both arms are in `results/joint_corpus_atlas_rank_sweep_v2.json`;
+bootstrap estimates and artifact hashes are in
+`results/joint_corpus_atlas_rank_sweep_v2_bootstrap.json`.
 
 Reproduce the sweep from the pinned v2 caches:
 
@@ -478,6 +485,13 @@ Reproduce the sweep from the pinned v2 caches:
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.rank_sweep `
   --cache-dir "$env:TEMP\lsr_joint_corpus_v2_cache" `
   --output experiments\joint_corpus_v1\results\joint_corpus_atlas_rank_sweep_v2.json
+~~~
+
+Then reproduce the paired bootstrap against the saved temporary rank maps:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.rank_sweep_bootstrap `
+  --replicates 10000
 ~~~
 
 The script writes intermediate rank-specific maps and Atlas generations under
