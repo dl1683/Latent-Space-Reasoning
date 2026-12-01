@@ -43,3 +43,7 @@ There is no separate interpretation-generation component and no latent-direction
 - the queries the harness issued after seeing the map, compared with the blind queries;
 - the evidence found;
 - tokens.
+
+## Owner, ~10:25 EST
+- **DROP the no-corpus arm.** We already know the model alone is poor for these use cases. E2E-0 has two arms: SEARCH-ONLY (blind) and ATLAS-THEN-SEARCH.
+- **Later option, not now:** if the atlas's natural-language output is not good enough out of the box, a small efficient model can act as the "interpretation agent" that reads the latent atlas and writes the natural-language map. Candidates are the small donors from the Sutra work (granite-4.0-h-tiny, granite-h-1b, Qwen3 small) or the Laya encoder. It would be trained or programmed later, under the review gates.

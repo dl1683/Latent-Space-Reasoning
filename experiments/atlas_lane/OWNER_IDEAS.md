@@ -63,3 +63,7 @@
 - The atlas gives the harness a big approximation of what knowledge the corpus contains and how it is organized.
 - After 3–4 atlas queries the harness KNOWS WHAT TO SEARCH FOR, so it is not searching blind. That is why it grounds better.
 - The test is SEARCH-ONLY (blind) against ATLAS-THEN-SEARCH: the same search tools, the same budget, and the final answers graded.
+
+## 2026-12-01 ~10:25 EST (owner)
+- **No no-corpus arm.** It is known to be poor for our use cases. The comparison is search-only against atlas-then-search.
+- **Fallback, later:** a small efficient model can be the interpretation agent that turns the latent atlas into the natural-language map, if the system does not work immediately. Candidates: the Sutra small donors, the Laya encoder.
