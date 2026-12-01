@@ -1,0 +1,222 @@
+{
+  "networkx": {
+    "documents": 998,
+    "queries": 339,
+    "labels": 710,
+    "pin": "73259aef45f7da0f841b5c894d469449c49e56702c54f537c270af8abe9ac57f",
+    "version": "3.6.1",
+    "zero_queries": 2,
+    "single_5": {
+      "direct_labels": 449,
+      "transport_labels": 459,
+      "direct_all": 186,
+      "transport_all": 190,
+      "gained_labels": 17,
+      "lost_labels": 7
+    },
+    "single_10": {
+      "direct_labels": 527,
+      "transport_labels": 537,
+      "direct_all": 234,
+      "transport_all": 241,
+      "gained_labels": 14,
+      "lost_labels": 4
+    },
+    "single_20": {
+      "direct_labels": 602,
+      "transport_labels": 617,
+      "direct_all": 268,
+      "transport_all": 272,
+      "gained_labels": 20,
+      "lost_labels": 5
+    },
+    "compound_10": {
+      "tasks": 169,
+      "labels": 694,
+      "pooled_labels": 429,
+      "pooled_all": 44,
+      "separate_direct_labels": 438,
+      "separate_direct_all": 50,
+      "separate_transport_labels": 448,
+      "separate_transport_all": 53,
+      "transport_gained_vs_separate": 17,
+      "transport_lost_vs_separate": 7
+    }
+  },
+  "scipy": {
+    "documents": 1645,
+    "queries": 521,
+    "labels": 1445,
+    "pin": "8168656962e3e4a4f9d94f8f43b2644aa315c60f2d884a18586b812c17b9a69d",
+    "version": "1.17.0",
+    "zero_queries": 0,
+    "single_5": {
+      "direct_labels": 651,
+      "transport_labels": 644,
+      "direct_all": 168,
+      "transport_all": 158,
+      "gained_labels": 31,
+      "lost_labels": 38
+    },
+    "single_10": {
+      "direct_labels": 931,
+      "transport_labels": 931,
+      "direct_all": 255,
+      "transport_all": 249,
+      "gained_labels": 22,
+      "lost_labels": 22
+    },
+    "single_20": {
+      "direct_labels": 1147,
+      "transport_labels": 1158,
+      "direct_all": 334,
+      "transport_all": 340,
+      "gained_labels": 24,
+      "lost_labels": 13
+    },
+    "compound_10": {
+      "tasks": 260,
+      "labels": 1433,
+      "pooled_labels": 620,
+      "pooled_all": 21,
+      "separate_direct_labels": 649,
+      "separate_direct_all": 24,
+      "separate_transport_labels": 643,
+      "separate_transport_all": 23,
+      "transport_gained_vs_separate": 31,
+      "transport_lost_vs_separate": 37
+    }
+  },
+  "sklearn": {
+    "documents": 798,
+    "queries": 348,
+    "labels": 979,
+    "pin": "1c0d0ceb7b0f1bec5ed12ab312bdaf7967a4e332d1387b93eccff810fa15bd25",
+    "version": "1.8.0",
+    "zero_queries": 0,
+    "single_5": {
+      "direct_labels": 481,
+      "transport_labels": 501,
+      "direct_all": 132,
+      "transport_all": 135,
+      "gained_labels": 36,
+      "lost_labels": 16
+    },
+    "single_10": {
+      "direct_labels": 623,
+      "transport_labels": 636,
+      "direct_all": 178,
+      "transport_all": 186,
+      "gained_labels": 26,
+      "lost_labels": 13
+    },
+    "single_20": {
+      "direct_labels": 739,
+      "transport_labels": 757,
+      "direct_all": 223,
+      "transport_all": 229,
+      "gained_labels": 23,
+      "lost_labels": 5
+    },
+    "compound_10": {
+      "tasks": 174,
+      "labels": 971,
+      "pooled_labels": 479,
+      "pooled_all": 23,
+      "separate_direct_labels": 482,
+      "separate_direct_all": 22,
+      "separate_transport_labels": 503,
+      "separate_transport_all": 23,
+      "transport_gained_vs_separate": 37,
+      "transport_lost_vs_separate": 16
+    }
+  },
+  "pandas": {
+    "documents": 657,
+    "queries": 46,
+    "labels": 92,
+    "pin": "85bb1296ce84f70e0e356bfb54269cff60499df8a15ccd14daec59e67eb35cf4",
+    "version": "2.2.3",
+    "zero_queries": 0,
+    "single_5": {
+      "direct_labels": 38,
+      "transport_labels": 39,
+      "direct_all": 15,
+      "transport_all": 17,
+      "gained_labels": 3,
+      "lost_labels": 2
+    },
+    "single_10": {
+      "direct_labels": 49,
+      "transport_labels": 50,
+      "direct_all": 23,
+      "transport_all": 22,
+      "gained_labels": 3,
+      "lost_labels": 2
+    },
+    "single_20": {
+      "direct_labels": 60,
+      "transport_labels": 65,
+      "direct_all": 28,
+      "transport_all": 30,
+      "gained_labels": 5,
+      "lost_labels": 0
+    },
+    "compound_10": {
+      "tasks": 23,
+      "labels": 90,
+      "pooled_labels": 33,
+      "pooled_all": 3,
+      "separate_direct_labels": 39,
+      "separate_direct_all": 3,
+      "separate_transport_labels": 41,
+      "separate_transport_all": 4,
+      "transport_gained_vs_separate": 4,
+      "transport_lost_vs_separate": 2
+    }
+  },
+  "matplotlib": {
+    "documents": 475,
+    "queries": 23,
+    "labels": 48,
+    "pin": "5d89e8b384654d54f4984654c7aac402f3b5b08725b1d2e80e72f71be685c1a1",
+    "version": "3.10.8",
+    "zero_queries": 0,
+    "single_5": {
+      "direct_labels": 29,
+      "transport_labels": 33,
+      "direct_all": 14,
+      "transport_all": 15,
+      "gained_labels": 4,
+      "lost_labels": 0
+    },
+    "single_10": {
+      "direct_labels": 37,
+      "transport_labels": 37,
+      "direct_all": 16,
+      "transport_all": 16,
+      "gained_labels": 0,
+      "lost_labels": 0
+    },
+    "single_20": {
+      "direct_labels": 38,
+      "transport_labels": 38,
+      "direct_all": 17,
+      "transport_all": 17,
+      "gained_labels": 0,
+      "lost_labels": 0
+    },
+    "compound_10": {
+      "tasks": 11,
+      "labels": 41,
+      "pooled_labels": 29,
+      "pooled_all": 4,
+      "separate_direct_labels": 28,
+      "separate_direct_all": 4,
+      "separate_transport_labels": 32,
+      "separate_transport_all": 6,
+      "transport_gained_vs_separate": 4,
+      "transport_lost_vs_separate": 0
+    }
+  }
+}
