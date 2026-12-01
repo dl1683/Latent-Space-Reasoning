@@ -1,0 +1,21 @@
+# Atlas lane: large data, encodings and indexes belong in C:/Users/devan/lsr_atlas_data/, not git.
+# (Root .gitignore already covers __pycache__, *.log, *.pt, *.safetensors, *.npy, *.npz, *.sqlite*, *.db.)
+*.pkl
+*.pickle
+*.parquet
+*.arrow
+*.feather
+*.h5
+*.hdf5
+*.bin
+*.faiss
+*.index
+*.hnsw
+*.mmap
+*.memmap
+*.onnx
+*.zst
+*.gz
+*.tar
+*.zip
+logs/

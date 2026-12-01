@@ -1,0 +1,19 @@
+{
+ "missed": 19,
+ "expansion_X(m)": 10,
+ "plain_next_m": 12,
+ "X_top20_by_score": 0,
+ "plain_next_20": 1,
+ "X_top50_by_score": 2,
+ "plain_next_50": 2,
+ "X_top100_by_score": 5,
+ "plain_next_100": 2,
+ "found_in_reads": 17,
+ "operator": "M=center | T=off",
+ "metric": "center",
+ "first": 20,
+ "m_median": 229.0,
+ "m_mean": 267.3157894736842,
+ "n_units": 20391,
+ "posthoc": true
+}

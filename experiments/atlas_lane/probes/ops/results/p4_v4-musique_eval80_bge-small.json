@@ -1,0 +1,270 @@
+{
+ "metric": "raw",
+ "operator": "M=raw | T=key",
+ "budget": 100,
+ "binding": {
+  "cache": "C:\\Users\\devan\\lsr_atlas_data\\enc\\musique_eval80\\bge\\a4248bd0b1afcbc7203908",
+  "input_ids": [
+   "2f874cec60f5e559d162bc221e5ffdc6462586e251e9d3d67c038ded27695c3c",
+   "83a65612a746b56c11bae794c6be21c71e406f5d1da80bdfae41055f8d530ef5"
+  ],
+  "model": [
+   "BAAI/bge-small-en-v1.5",
+   "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+  ],
+  "pooling": "cls",
+  "array_sha256": {
+   "doc-cls.npy": "3b8eebf5732694e609f61ae7a279c7d1f27c73ce236e4ebd4826d3b34166ec6f",
+   "query-cls.npy": "eb29313b74f5d8dad60446454d72345f2ec21698368393575e97e8d863134bd0"
+  },
+  "model_code": "7be85f15b42f7807b680e8ab156353634d3074e26393162d674b813deafe7778",
+  "token_limit": 256,
+  "unit_rows_permuted_from": null
+ },
+ "orderings": {
+  "plain": {
+   "tasks_complete_within_budget": 0.9125,
+   "reads_to_100pct_median(complete only)": 7.0,
+   "reads_to_100pct_mean(incomplete=budget)": 24.5,
+   "group_recall@10": 0.70625,
+   "group_recall@20": 0.8125,
+   "group_recall@50": 0.89375,
+   "group_recall@100": 0.94375
+  },
+  "mmr0.7": {
+   "tasks_complete_within_budget": 0.8375,
+   "reads_to_100pct_median(complete only)": 8.0,
+   "reads_to_100pct_mean(incomplete=budget)": 31.2625,
+   "group_recall@10": 0.64375,
+   "group_recall@20": 0.75625,
+   "group_recall@50": 0.8625,
+   "group_recall@100": 0.90625
+  },
+  "residual": {
+   "tasks_complete_within_budget": 0.225,
+   "reads_to_100pct_median(complete only)": 11.5,
+   "reads_to_100pct_mean(incomplete=budget)": 82.7125,
+   "group_recall@10": 0.48125,
+   "group_recall@20": 0.50625,
+   "group_recall@50": 0.55625,
+   "group_recall@100": 0.575
+  },
+  "residual+T": {
+   "tasks_complete_within_budget": 0.8125,
+   "reads_to_100pct_median(complete only)": 12.0,
+   "reads_to_100pct_mean(incomplete=budget)": 36.1375,
+   "group_recall@10": 0.61875,
+   "group_recall@20": 0.70625,
+   "group_recall@50": 0.83125,
+   "group_recall@100": 0.9
+  }
+ },
+ "stopping": {
+  "plain": {
+   "score<top1-0.05": {
+    "fit": {
+     "mean_reads": 3.875,
+     "false_stop_rate_all": 1.0,
+     "false_stop_rate_among_completable": 1.0,
+     "group_recall_at_stop": 0.3125
+    },
+    "test": {
+     "mean_reads": 2.7375,
+     "false_stop_rate_all": 0.9625,
+     "false_stop_rate_among_completable": 0.958904109589041,
+     "group_recall_at_stop": 0.33125
+    }
+   },
+   "score<top1-0.1": {
+    "fit": {
+     "mean_reads": 18.125,
+     "false_stop_rate_all": 0.5,
+     "false_stop_rate_among_completable": 0.42857142857142855,
+     "group_recall_at_stop": 0.5625
+    },
+    "test": {
+     "mean_reads": 7.0875,
+     "false_stop_rate_all": 0.8375,
+     "false_stop_rate_among_completable": 0.821917808219178,
+     "group_recall_at_stop": 0.43125
+    }
+   },
+   "score<top1-0.15": {
+    "fit": {
+     "mean_reads": 39.0,
+     "false_stop_rate_all": 0.375,
+     "false_stop_rate_among_completable": 0.2857142857142857,
+     "group_recall_at_stop": 0.75
+    },
+    "test": {
+     "mean_reads": 17.1375,
+     "false_stop_rate_all": 0.75,
+     "false_stop_rate_among_completable": 0.726027397260274,
+     "group_recall_at_stop": 0.54375
+    }
+   },
+   "score<top1-0.2": {
+    "fit": {
+     "mean_reads": 53.375,
+     "false_stop_rate_all": 0.375,
+     "false_stop_rate_among_completable": 0.2857142857142857,
+     "group_recall_at_stop": 0.75
+    },
+    "test": {
+     "mean_reads": 29.325,
+     "false_stop_rate_all": 0.525,
+     "false_stop_rate_among_completable": 0.4794520547945205,
+     "group_recall_at_stop": 0.66875
+    }
+   },
+   "score<top1-0.3": {
+    "fit": {
+     "mean_reads": 80.125,
+     "false_stop_rate_all": 0.25,
+     "false_stop_rate_among_completable": 0.14285714285714285,
+     "group_recall_at_stop": 0.8125
+    },
+    "test": {
+     "mean_reads": 47.5,
+     "false_stop_rate_all": 0.35,
+     "false_stop_rate_among_completable": 0.2876712328767123,
+     "group_recall_at_stop": 0.7625
+    }
+   },
+   "fixed_5": {
+    "fit": {
+     "mean_reads": 5.0,
+     "false_stop_rate_all": 0.75,
+     "false_stop_rate_among_completable": 0.7142857142857143,
+     "group_recall_at_stop": 0.5
+    },
+    "test": {
+     "mean_reads": 5.0,
+     "false_stop_rate_all": 0.6625,
+     "false_stop_rate_among_completable": 0.6301369863013698,
+     "group_recall_at_stop": 0.59375
+    }
+   },
+   "fixed_10": {
+    "fit": {
+     "mean_reads": 10.0,
+     "false_stop_rate_all": 0.375,
+     "false_stop_rate_among_completable": 0.2857142857142857,
+     "group_recall_at_stop": 0.75
+    },
+    "test": {
+     "mean_reads": 10.0,
+     "false_stop_rate_all": 0.4875,
+     "false_stop_rate_among_completable": 0.4383561643835616,
+     "group_recall_at_stop": 0.70625
+    }
+   },
+   "fixed_20": {
+    "fit": {
+     "mean_reads": 20.0,
+     "false_stop_rate_all": 0.25,
+     "false_stop_rate_among_completable": 0.14285714285714285,
+     "group_recall_at_stop": 0.8125
+    },
+    "test": {
+     "mean_reads": 20.0,
+     "false_stop_rate_all": 0.3,
+     "false_stop_rate_among_completable": 0.2328767123287671,
+     "group_recall_at_stop": 0.8125
+    }
+   },
+   "fixed_30": {
+    "fit": {
+     "mean_reads": 30.0,
+     "false_stop_rate_all": 0.25,
+     "false_stop_rate_among_completable": 0.14285714285714285,
+     "group_recall_at_stop": 0.8125
+    },
+    "test": {
+     "mean_reads": 30.0,
+     "false_stop_rate_all": 0.2625,
+     "false_stop_rate_among_completable": 0.1917808219178082,
+     "group_recall_at_stop": 0.8375
+    }
+   },
+   "fixed_40": {
+    "fit": {
+     "mean_reads": 40.0,
+     "false_stop_rate_all": 0.25,
+     "false_stop_rate_among_completable": 0.14285714285714285,
+     "group_recall_at_stop": 0.8125
+    },
+    "test": {
+     "mean_reads": 40.0,
+     "false_stop_rate_all": 0.2,
+     "false_stop_rate_among_completable": 0.1232876712328767,
+     "group_recall_at_stop": 0.86875
+    }
+   },
+   "fixed_50": {
+    "fit": {
+     "mean_reads": 50.0,
+     "false_stop_rate_all": 0.125,
+     "false_stop_rate_among_completable": 0.0,
+     "group_recall_at_stop": 0.875
+    },
+    "test": {
+     "mean_reads": 50.0,
+     "false_stop_rate_all": 0.175,
+     "false_stop_rate_among_completable": 0.0958904109589041,
+     "group_recall_at_stop": 0.89375
+    }
+   },
+   "fixed_75": {
+    "fit": {
+     "mean_reads": 75.0,
+     "false_stop_rate_all": 0.125,
+     "false_stop_rate_among_completable": 0.0,
+     "group_recall_at_stop": 0.875
+    },
+    "test": {
+     "mean_reads": 75.0,
+     "false_stop_rate_all": 0.1125,
+     "false_stop_rate_among_completable": 0.0273972602739726,
+     "group_recall_at_stop": 0.93125
+    }
+   },
+   "fixed_90": {
+    "fit": {
+     "mean_reads": 90.0,
+     "false_stop_rate_all": 0.125,
+     "false_stop_rate_among_completable": 0.0,
+     "group_recall_at_stop": 0.875
+    },
+    "test": {
+     "mean_reads": 90.0,
+     "false_stop_rate_all": 0.1,
+     "false_stop_rate_among_completable": 0.0136986301369863,
+     "group_recall_at_stop": 0.9375
+    }
+   },
+   "fixed_100": {
+    "fit": {
+     "mean_reads": 100.0,
+     "false_stop_rate_all": 0.125,
+     "false_stop_rate_among_completable": 0.0,
+     "group_recall_at_stop": 0.875
+    },
+    "test": {
+     "mean_reads": 100.0,
+     "false_stop_rate_all": 0.0875,
+     "false_stop_rate_among_completable": 0.0,
+     "group_recall_at_stop": 0.94375
+    }
+   }
+  }
+ },
+ "anatomy": {
+  "found": 130,
+  "C": 30,
+  "C1 (1-hop subset of C)": 26,
+  "chance_reach1_frac": 0.05695013025679194,
+  "chance_reach2_frac": 0.49542007815407524,
+  "definition": "missed@20 by plain ordering; C = a unit of the group lies within 2 hops (key+knn+succ graph) of the 20 reads (C1: 1 hop); N = not C and the oracle need text (curator fact statement / MuSiQue sub-question with prior answers substituted; diagnostic only) ranks it in top-20; S = rest"
+ }
+}

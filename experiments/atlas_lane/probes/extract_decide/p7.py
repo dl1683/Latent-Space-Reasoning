@@ -46,6 +46,45 @@ class Gliner:
         if self.relex:
             capture_slots(m, self.slots, "out")
             capture_slots(m.pair_rep_layer, self.slots, "pair", selection=lambda out: out.detach())
+            self.bound_relex_pairs(m)
+
+    def bound_relex_pairs(self, model):
+        import torch
+        from gliner.decoding.decoder import TokenDecoder
+
+        original = model.represent_spans
+        decoder = TokenDecoder(self.model.config)
+
+        def input_metadata(_, args, kwargs):
+            self.slots["decode_metadata"] = kwargs["tokens"], kwargs["id_to_classes"]
+
+        def represent(*args, **kwargs):
+            scores, vectors, mask, indices = original(*args, **kwargs)
+            tokens, id_to_classes = self.slots.pop("decode_metadata")
+            decoded = decoder.decode(tokens, id_to_classes, scores,
+                                     flat_ner=True, threshold=THRESHOLD, multi_label=False)
+            spans = indices.cpu().tolist()
+            valid = mask.cpu().tolist()
+            kept_indices = []
+            for positions, validity, candidates in zip(spans, valid, decoded, strict=True):
+                by_pos = {tuple(pos): i for i, pos in reversed(list(enumerate(positions))) if validity[i]}
+                wanted = sorted(candidates, key=lambda span: -span.score)[:LIMIT]
+                kept_indices.append(sorted({by_pos[span.start, span.end] for span in wanted}))
+            # Preserve original pair order and pointwise scoring on exactly the
+            # admitted spans. The upstream pair head needs O(E^2) states.
+            kept = torch.zeros((len(decoded), LIMIT), dtype=torch.long, device=vectors.device)
+            active = torch.zeros_like(kept, dtype=torch.bool)
+            for i, row in enumerate(kept_indices):
+                if row:
+                    kept[i, :len(row)] = torch.tensor(row, device=vectors.device)
+                    active[i, :len(row)] = True
+            batch = torch.arange(len(decoded), device=vectors.device)[:, None]
+            selected = vectors[batch, kept]
+            self.slots["span"] = selected.detach()
+            return scores, selected, active, indices[batch, kept]
+
+        model.register_forward_pre_hook(input_metadata, with_kwargs=True)
+        model.represent_spans = represent
 
     def __call__(self, texts):
         _, starts, ends = self.model.prepare_inputs(texts)
@@ -142,10 +181,12 @@ class Glirel:
         pair_rep, type_rep = self.slots.pop("re")
         probs, types = logits.sigmoid().max(dim=2)
         for j, i in enumerate(subset):
-            p = len(x["relations_idx"][j])
-            eligible = torch.where(probs[j, :p] > THRESHOLD)[0]
+            pairs = x["relations_idx"][j]
+            p = len(pairs)
+            valid = pairs.ge(0).flatten(1).all(dim=1).to(probs.device)
+            eligible = torch.where((probs[j, :p] > THRESHOLD) & valid)[0]
             ordered = eligible[torch.argsort(-probs[j, eligible], stable=True)[:LIMIT]]
-            indices = x["relations_idx"][j][ordered.to(x["relations_idx"][j].device)].cpu().tolist()
+            indices = pairs[ordered.to(pairs.device)].cpu().tolist()
             best_types = types[j, ordered]
             names = list(x["classes_to_id"][j])
             relation_rows = []

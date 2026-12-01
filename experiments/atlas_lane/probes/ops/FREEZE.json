@@ -1,0 +1,115 @@
+{
+ "probe": "atlas D2 ops probes P2/P3/P4/P6",
+ "frozen_at": "2026-12-01T01:26:11-05:00",
+ "code": "ops_probe.py",
+ "code_sha256": "b9fa8d64e31ecceee92331fd3b7c2314f10f9846d31894cebbfdde5a9f3a0ede",
+ "data": {
+  "dolphin-{alex,morgan,riley}": "loaders.dolphin; unit=session chunk<=1500 chars; group=each labelled source session (any chunk); fit/test by sha256(task id) parity",
+  "musique-dev500": "public MuSiQue-Ans dev (dgslibisey/MuSiQue), first 200 2hop + 150 3hop + 150 4hop in file order; paragraphs pooled+deduped; group=each supporting paragraph (hop index kept)",
+  "icici": "C:/corpus-data/icici-demo text, chunks<=1500 chars; 21 demo questions curated to doc-family patterns from research/DEMO_QUESTIONS.md (doc-level groups, any chunk); tiny n"
+ },
+ "encoders": [
+  "bge-small-en-v1.5 (primary)",
+  "nomic-embed-text-v1.5"
+ ],
+ "selection": "metric M and operator (T set, beta, decay) chosen on FIT tasks by group R@20; all reported numbers on TEST tasks",
+ "P2": "M in {raw, center, ABTT(d/100), ZCA-whiten eps in {0.01,0.1,1,3}*mean eig, half-view CCA projection r=d/2}; T in subsets of {kNN(10, cross-doc, in M), shared rare key (doc-df 2..20, unit-df<=60, idf, top10), succession}; r=s0+beta*sum_k a^(k-1) T^k seed(top50), k<=3; low-rank L=(Z'Z+lam I)^-1 Z'TZ at ranks 16/64/d vs sparse T linear on full s0",
+ "P3": "single-level k-means leaves of ~16/64/256 units; bounds: centroid-sphere, subspace(r=8,32)+box+residual-norm (sound), centroid scoring (heuristic); threshold tau=top1(r)-delta with delta calibrated on fit for 100%/99% group recall, plus oracle per-task tau; bound includes exact max of propagated term per region",
+ "P4": "read orderings plain / MMR(0.7) / residual projection / residual+T over top-2000 candidates, budget 100; stopping rules residual-norm, score-drop, fixed; miss anatomy at 20 reads: C (2-hop graph reach, with chance base rate), N (oracle need text, diagnostic), S",
+ "P6": "ICICI full, 4 threads: metric fit, key graph, exact flat kNN, k-means, region bounds, storage, incremental add 1000 / remove 500, bound soundness after add",
+ "predictions_before_scored_run": [
+  "P2a corpus whitening beats raw cosine on R@20 (seen already on the dolphin-morgan CPU debug run: 0.39->0.52; other corpora blind)",
+  "P2b T adds little on direct (Dolphin) tasks and most on MuSiQue later hops / zero-overlap groups",
+  "P2c the low-rank latent L cannot represent specific links (relative fit error >0.5) and gives ~no gain over T off; sparse T stays",
+  "P3 sound bounds skip <5% of units at 100% group recall; skipping is limited first by score calibration (exact-scan ceiling), second by bound looseness",
+  "P4 residual-projection ordering is worse than plain ranking; residual-norm stopping is no better than a fixed budget at equal mean reads"
+ ],
+ "debug_disclosure": "a CPU-encoded debug copy of dolphin-morgan/bge-small was analysed before freezing (lsr_atlas_data/ops_debug); it is not reported as a result",
+ "amendments": [
+  {
+   "before_any_scored_run": true,
+   "change": "P6 entry acquires the shared CPU timing lock; no analysis change",
+   "old_code_sha256": "c62bca0c9446eafe22b8ed8871247fa96baa2e3079c1c29a7a99f96bacdbbd40"
+  },
+  {
+   "before_any_scored_run": true,
+   "change": "load_corpus splits units.jsonl on \n only (U+2028 inside strings broke splitlines); no analysis change",
+   "old_code_sha256": "726bca211df3bcbd380864e89f7d1408324841e8b7aed5c0b391ff740cae1de3"
+  },
+  {
+   "before_any_scored_run": true,
+   "change": "load_corpus splits units.jsonl on newline only (U+2028 inside strings broke splitlines); no analysis change",
+   "old_code_sha256": "fc82bf289fecb2e6760ba55ed902215cf7ee9950b77ac2100c7539319d7864aa"
+  },
+  {
+   "after_scored_run": "bge-small P2/P3/P4 on dolphin x3 + musique",
+   "change": "P4 adds fixed-budget rules at 5..100 reads (equal-read comparison to residual-norm stopping) and an N_any anatomy count; existing outputs unchanged; P4 rerun for all corpora",
+   "old_code_sha256": "f5da10c9805726076e84a757190f7a959cf33ed0dce9c9707fc7de9cb97fb89e"
+  },
+  {
+   "after_scored_run": "bge-small P2/P3/P4 on dolphin x3 + musique-dev500 (ops panels)",
+   "before_any_scored_run_of_new_arms": true,
+   "source": "sentinel SENTINEL_20261201T0701Z.md items 10-11",
+   "change": "(1) P4 residual-norm stopping arm STOPPED (peer-falsified twice: probes/low_rank_operator_and_stopping, b77b77d8); residual/residual+T orderings, score-drop and fixed-budget rules on plain ordering, and C/N/S miss anatomy at 20 reads kept. (2) P2c adds matched-rank controls at ranks 16/64: PCA basis of Z_M (label-free) and random-orthonormal bases (seeds 1000-1002), both as P L P restrictions of the closed-form operator L and as a compressed store (scores in the rank-r basis, T off); per-variant relative fit error. (3) Corpora v3-{musique_eval80,icici_rehearsal,dolphin_alex,loong_paper}: the four D2-v3 panels read from the shared cache (bge = bge-small CLS, nomic = mean) with sha256 and input-identity checks, no re-encode; localized labels only; split = notes.fit (MuSiQue) else sha256 parity (as P8); succ = within-document adjacency; CCA metric unavailable (no half-views); N anatomy unavailable (no need texts). (4) P6 falls back to seeded synthetic d=384 vectors if the ICICI encode is still queued (labelled SYNTHETIC; key graph from real text). Earlier outputs for metric/operators should reproduce exactly on rerun.",
+   "old_code_sha256": "407a2a5d99367baef24a7c2ef9d749dec2da522b3a113e89a205a1e6e68b7093",
+   "predictions": [
+    "compressed store: PCA rank 64 within 0.05 R@20 of full; rank 16 loses >0.1; random bases lose far more than PCA at both ranks",
+    "L operator: rank-16/64 SVD, PCA and random restrictions all within +-0.02 R@20 of T off, i.e. the latent low-rank operator carries no recall",
+    "D2-v3: sparse key/succ T gives small gains (<=+0.05 R@20) except possibly Loong (within-doc succession); whitening helps MuSiQue, not ICICI",
+    "P3 sound bounds on D2-v3 skip <25% at 100% recall (P8 fixed-skip bar 25%)"
+   ]
+  },
+  {
+   "after_scored_run": "v3 P2 (all four panels, bge-small+nomic)",
+   "change": "P2c controls/low-rank L were gated on selected metric != raw, so they were silently skipped where the fit selected raw (v3 bge MuSiQue/ICICI/Loong). Gate is now 'selected-metric iteration' (runs also when raw). Metric/operator outputs unchanged; P2 rerun for the affected panels; P3/P4 inputs unchanged.",
+   "old_code_sha256": "19043263e15e7a05c5223fc431baa98143ca6a6e44dd45e0d1e0cddf77976455",
+   "disclosure": "the T-off/T-on numbers of those panels were seen before this fix; the low-rank/compressed-store controls were not"
+  },
+  {
+   "after_scored_run": "P4 anatomy on all panels",
+   "posthoc": true,
+   "change": "adds p4x: matched-budget test of 1-hop graph expansion of the first 20 reads vs the next m plain-ranked reads (and score-ordered expansion vs plain at budgets 20/50/100). Labelled POST-HOC; no other code path changed.",
+   "old_code_sha256": "ee392f4ee905e3b68592def9cfd9eb504a55322554f95a49c579c3fd82263842"
+  },
+  {
+   "amendment": 8,
+   "frozen_at": "2026-12-01T08:25Z",
+   "after_scored_run": "v3 P2/P3/P4/P4x (bge-small+nomic) and ops-native P2/P3/P4 (bge-small); receipts preserved in results/receipts_pre_amend8_20261201T0750Z/",
+   "sources": [
+    "reviews/codex_review_20261201T0712Z.md blockers 4-5",
+    "reviews/agy_review_20261201T0712Z.md table rows ops_probe.py:660/688/701, :885, :1125/:1156, :586/655/674/731/750/834",
+    "sentinel/SENTINEL_20261201T0701Z.md items 10-11 (kept)"
+   ],
+   "changes": [
+    "Split: source-grouped (tasks sharing any gold source document are one component; component side = sha256 parity of its smallest task id) for every panel without panel notes.fit, and for ops-native corpora; leakage count reported. The 'fit or test' fallback is removed everywhere: with no fit tasks P2 records the panel as skipped and P3/P4/P4x skip it.",
+    "Cache binding: D2 panels pick the shared cache whose input_ids (ordered unit texts + task questions) equal the prepared panel, check array sha256, model identity (named hub model) and row counts; ops-native caches require a `bind` receipt (ordered-input digests, array digests, model snapshot revision, encode settings, and a CPU fp32 spot re-encode of 32 rows per array with min cosine >= 0.99 plus a shifted-row control).",
+    "Graph cache keyed by metric tag (was id(ZM)).",
+    "P2: per-hop operator fit error ||Z L^k - T^k Z||/||T^k Z|| for k=1..3 for every low-rank/PCA/random variant (rank 16/64/d SVD, PCA and 3 random-orthonormal seeds, as before). Raw metric no longer iterated twice.",
+    "P2 NEW ARM (the open question: does a LATENT encoding of the key relation keep the explicit key-graph gain?): latent_key_graph links two units (different documents) when entity-span vectors are within cosine theta; latent df from theta-neighbour documents, same df/unit-df caps and idf weighting as key_graph; candidate spans = the same KEY_RE proposals with offsets. Span vectors: iso = the normalized key string encoded alone (bge-small CLS); ctx<L> = mean of layer-L token states over the span inside the unit's own encoding (L in 1,3,6,12; bge-small pinned 5c38ec7c, CPU fp32, stored fp16); ctx12r = last-layer span state minus the unit's mean token state, ZCA-whitened over corpus spans (label-free). Theta grid fixed BEFORE any scoring from a label-free identity diagnostic on MuSiQue spans (no task labels): iso {0.999,0.95,0.9,0.85}, ctx1 {0.9,0.85,0.8}, ctx3/ctx6 {0.85,0.8,0.7}, ctx12 {0.8,0.7}, ctx12r {0.6,0.5}. Controls: key-shuf (exact key graph with unit->key-set binding permuted, seed 2000) and every ctx graph with the same unit relabelling (-shuf). Each is a single-T operator selected on fit (beta, decay) like the others; all settings' test R@20 reported. Parity check done before freezing: iso@0.999 reproduces the exact key graph edge-for-edge on v3-musique_eval80 (36,882 edges, overlap 1.0 both ways).",
+    "P3 now actually skips: best-first branch and bound per test query (stage A: exact top-51 seeds of s0 by region bounds; propagated term computed sparsely from the seeds; stage B: regions in descending bound+exact sparse prop max until bound < running best - delta). Reports scored fraction, flop fraction vs full scan (bounds + dots + graph entries), recall, and soundness against the full exact scan (evaluation only). Centroid heuristic uses a unit->compact-region map (fixes raw Faiss id indexing of compacted region_bounds output). kmeans/region_bounds byte-identical (P8 imports them).",
+    "P3/P4/P4x choose the operator only from the frozen explicit family (T_SETS), not the new latent arms.",
+    "P6: covariance update and downdate from sufficient statistics (sum, sum of outer products), O(batch d^2); removes the full O(N d^2) product multiplied by zero and adds the missing C downdate with its relative error; kNN insert repairs reverse neighbour lists and reports exactness vs a fresh search; removal reports lists touching tombstoned units.",
+    "P4: residual-norm stopping stays stopped; N anatomy (oracle need) remains a diagnostic upper bound, never a task-time score."
+   ],
+   "predictions": [
+    "iso@0.999 gives exactly the T=key numbers (parity).",
+    "MuSiQue (bge-small): iso@0.9-0.95 within 0.03 R@20 of T=key; ctx1/ctx3/ctx6 keep >= 2/3 of the T=key R@20 gain over T=off; ctx12 (raw last layer) keeps < 1/3; ctx12r between.",
+    "Every -shuf control and key-shuf: within +0.02 R@20 of T=off.",
+    "ICICI/Loong: no T (explicit or latent) gains > 0.02 R@20.",
+    "P3 branch and bound: 0 unsound tasks; at the 100% fit-calibrated target, scored fraction >= 0.75 (skip < 25%) on every panel; oracle tau skips more.",
+    "P6: cov update/downdate rel err < 1e-6."
+   ],
+   "old_code_sha256": "7b834c8c31aa390647ba3b06d6fdc4f516bdf82bfc93ebedf1f0df16b22ff5b0",
+   "new_code_sha256": "f3ef8e1ecfafae4115759023b8fbfe97346771bbc7b46fbdc6e3dc5ecfbe8a1f"
+  },
+  {
+   "amendment": 9,
+   "frozen_at": "2026-12-01T08:50Z",
+   "after_scored_run": "amendment-8 P2 on v3-musique_eval80/bge-small only (v3 chain for other panels running on the amendment-8 code path; this change does not alter any v3 computation)",
+   "before_any_scored_run_of": "D2-v4 panels",
+   "change": "D2-v4 rescoring: panels v4-<name> read from probes/space/d2-v4 (fix_round1). A v4 panel binds to the shared cache whose input_ids match; v4 ICICI (deterministic document shuffle, no re-encode published) binds to the v3 cache by unit id with a per-unit identical-text check and question-list identity, rows permuted (verified row-for-row equal to the v3 vectors). Units now carry their panel unit id. Span caches are encoded per v4 panel with the same spans() code. Predictions as amendment 8, plus: MuSiQue/Loong v4 equal v3 (identical units, questions and labels); Dolphin v4 dedup changes group counts (393 -> 245) but not the direction of any T effect.",
+   "old_code_sha256": "f3ef8e1ecfafae4115759023b8fbfe97346771bbc7b46fbdc6e3dc5ecfbe8a1f",
+   "new_code_sha256": "b9fa8d64e31ecceee92331fd3b7c2314f10f9846d31894cebbfdde5a9f3a0ede"
+  }
+ ]
+}

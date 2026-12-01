@@ -1,34 +1,31 @@
 {
  "protocols": [
-  "P7",
-  "P9"
+  "P7-Relex-retry"
  ],
  "date": "2026-12-01",
  "sha256": {
-  "RESEARCH.md": "f72ff36f0cb447263e432d97b751abde0372a2b149888f3c7e76463b8da9519a",
+  "RESEARCH.md": "25a6b4e34be8eca23e1388acace48b4c166001692b1fa3e00541aaa5d4d5c91c",
   "PROTOCOL.md": "9c78de731573bb101cefb04f45b4cbfe088ce9d938538a792a4de254b0dcf173",
   "P9_PROPOSAL.md": "43c7a555cbda5bbc95b6a37cd92cd0fa84a7da425ead12c41435af2b75c0dc6f",
-  "common.py": "adefaf25e85d751030dfe9d8936c74e75acdbe651b3d9559b157ac625b5129b1",
-  "p7.py": "e52d0688725109bc1f1c4a252c651f5574e55832206dc27c30d6311a08545d56",
-  "../space/build_panels.py": "90362cb56e58395cf2346cb2b325ab69d68a60da1485a37e1da53f4e0d17824a",
-  "../space/FREEZE.json": "0ad84a458c1b30a53aa084d04be6185a1ced6c36763d42dcb60cd8e3e5065cd2",
-  "../../../../../../lsr_atlas_data/probes/space/d2-v3/icici-full-size.json": "39d61cbd5f45dc8898fa5cf38d376d6ad05ad132d64e03c9b8a700ebe4d89922",
-  "../../../../../../lsr_atlas_data/probes/space/d2-v3/musique_eval80.json": "999ddac67bd0682676197ee0a5449c24f726628c2de3807a9b833648f3650f50",
-  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/meta.json": "af9ec3aabae08b485b7cc861927e40380f2e7362e70fc8b91a7db385eeb31efb",
-  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/doc-last.npy": "e2b7a23ef3470c4632aee8d2da11b09c108b7acabd4c67f4632c51a4231b27c5",
-  "../../../../../../lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/query-last.npy": "2ecca1661ca3d042d05465474dee693d77b28512a39e523fd367f9941549a15a",
-  "../../../../../../lsr_atlas_data/probes/space/d2-v3/icici_rehearsal.json": "5e13cbb9edf869e507f9dbf15d50f9528560c3a3caeb42a0a39203653b7020d6",
-  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/meta.json": "72d0a9dc5b20b810641f9a7236f62ec70243f05863969151c58c53f64603aaa6",
-  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/doc-last.npy": "b0d576a7b1e16472de93ae362d93f72e4738e7b3dadeb33977909ed634428c16",
-  "../../../../../../lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/query-last.npy": "a7b89be78809724d6be552e65b2e5fd0554691253d9e12ccdf7201d2ef9297ea",
-  "../../../../../../lsr_atlas_data/probes/space/d2-v3/dolphin_alex.json": "de9215fc53f8bc3e42004333bc254d1283721e163abddba41b08f887e2068053",
-  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/meta.json": "7726a7845d6c4cab65e26976da6b3ee57349041a484316a02f4d3de662e54bee",
-  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/doc-last.npy": "23eaca26a778c3d40ceb13434c530b2aedf4948aff599a77448519b5c0bc6bbc",
-  "../../../../../../lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/query-last.npy": "00efcdd18721050cd8980cebc0bb6143f40d2790c0a47cef7f1fce150189fb74",
-  "../../../../../../lsr_atlas_data/probes/space/d2-v3/loong_paper.json": "13402b26e387abf4735474412205c503d8a9d0b4b66e77fcf935442f52c4daaf",
-  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/meta.json": "fd09076a4ac8046c511f66a687e39f9f48d22ef4a8a631e4452e7520b245218c",
-  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/doc-last.npy": "9846e38d8c247b799f4741992012177b61dcc303c7060438d47d4835d42c7e47",
-  "../../../../../../lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/query-last.npy": "4d389bfc55da94340770a49a83939a6c89b27cba89c217094fd5d25f217fb23f"
+  "common.py": "92c3e94157e0b41b18061c27d0c7b3ada2df0fb333ef2c22ead24d34b107a944",
+  "p7.py": "6a8d5f2641249ada77ab886ac7c49ee94179d6e6ef7debd173b368292f6dce23",
+  "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/icici-full-size.json": "39d61cbd5f45dc8898fa5cf38d376d6ad05ad132d64e03c9b8a700ebe4d89922",
+  "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/musique_eval80.json": "999ddac67bd0682676197ee0a5449c24f726628c2de3807a9b833648f3650f50",
+  "C:/Users/devan/lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/meta.json": "af9ec3aabae08b485b7cc861927e40380f2e7362e70fc8b91a7db385eeb31efb",
+  "C:/Users/devan/lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/doc-last.npy": "e2b7a23ef3470c4632aee8d2da11b09c108b7acabd4c67f4632c51a4231b27c5",
+  "C:/Users/devan/lsr_atlas_data/enc/musique_eval80/qwenembed/72f26e752715f33cd08cc4/query-last.npy": "2ecca1661ca3d042d05465474dee693d77b28512a39e523fd367f9941549a15a",
+  "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/icici_rehearsal.json": "5e13cbb9edf869e507f9dbf15d50f9528560c3a3caeb42a0a39203653b7020d6",
+  "C:/Users/devan/lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/meta.json": "72d0a9dc5b20b810641f9a7236f62ec70243f05863969151c58c53f64603aaa6",
+  "C:/Users/devan/lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/doc-last.npy": "b0d576a7b1e16472de93ae362d93f72e4738e7b3dadeb33977909ed634428c16",
+  "C:/Users/devan/lsr_atlas_data/enc/icici_rehearsal/qwenembed/b2c125e2a222a999f51990/query-last.npy": "a7b89be78809724d6be552e65b2e5fd0554691253d9e12ccdf7201d2ef9297ea",
+  "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/dolphin_alex.json": "de9215fc53f8bc3e42004333bc254d1283721e163abddba41b08f887e2068053",
+  "C:/Users/devan/lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/meta.json": "7726a7845d6c4cab65e26976da6b3ee57349041a484316a02f4d3de662e54bee",
+  "C:/Users/devan/lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/doc-last.npy": "23eaca26a778c3d40ceb13434c530b2aedf4948aff599a77448519b5c0bc6bbc",
+  "C:/Users/devan/lsr_atlas_data/enc/dolphin_alex/qwenembed/f02bb9f4d6aee7d546f2ae/query-last.npy": "00efcdd18721050cd8980cebc0bb6143f40d2790c0a47cef7f1fce150189fb74",
+  "C:/Users/devan/lsr_atlas_data/probes/space/d2-v3/loong_paper.json": "13402b26e387abf4735474412205c503d8a9d0b4b66e77fcf935442f52c4daaf",
+  "C:/Users/devan/lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/meta.json": "fd09076a4ac8046c511f66a687e39f9f48d22ef4a8a631e4452e7520b245218c",
+  "C:/Users/devan/lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/doc-last.npy": "9846e38d8c247b799f4741992012177b61dcc303c7060438d47d4835d42c7e47",
+  "C:/Users/devan/lsr_atlas_data/enc/loong_paper/qwenembed/9d939b4082e9fa9fa0bd75/query-last.npy": "4d389bfc55da94340770a49a83939a6c89b27cba89c217094fd5d25f217fb23f"
  },
  "models": {
   "gliner": {
@@ -101,6 +98,6 @@
   "laya": "0.5.10",
   "seqeval": "1.2.2"
  },
- "prior_freeze": "a3a8bdf6fdb3a927a3a516ac3c206b682cb153b81d0bdf7fe6a7c9101cd15859",
- "changes": "P7 preflight retry after concurrent ops_probe.py edit. Remove the unused P8-only dependencies from the P7 freeze. P7 protocol, runner, data, checkpoints and metrics unchanged."
+ "prior_freeze": "3c09dbcede5821b66f3789206848b200f85dc55b6254f7a9631a1d1bf46f420a",
+ "changes": "After Relex OOM before scores, use native token decoder to select the already frozen top 8 flat spans before the same directed pointwise pair head. Preserve original pair order and selected spans/relations. Same models, data, thresholds, batch size and scoring."
 }

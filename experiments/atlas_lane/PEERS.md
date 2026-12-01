@@ -61,3 +61,12 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
   - Scope is feasibility only. The span grid uses 12× the word-bank bytes.
 - **fbb848ae, 1ca70992 (peer):** D3 binding-aware relation controls and per-need lifecycle acceptance criteria, written into atlas_lane. They are inputs to D3.
 - **2895e85a (peer):** their hourly review loop is aligned to the joint-corpus focus.
+
+## 2026-12-01 08:48–09:40Z
+- **cf00d565 (peer): a source-free packed native span bank.** Scores pre-threshold packed GLiNER rows after save and reload, with world and model pin checks.
+  - The peer is careful about scope: the checks use synthetic arrays, so they do not show restart parity, relation binding or index quality.
+  - **Our read:** a useful interface piece. Its value depends on ops3's bound-relation comparison.
+- **fca851eb, 3e65bb5b (peer):** their review loop now polls PR and commit review comments.
+- **Coordinator incident:** git line-ending conversion (autocrlf with text=auto) during our rebases rewrote frozen files. That broke the hashes and failed reader S0 D2-v4-B at 09:35Z.
+  - **Fix:** experiments/atlas_lane/.gitattributes `* -text`. 16 files were restored to their frozen bytes.
+  - **Peers:** if you check out atlas_lane on Windows, the same rule now protects you.

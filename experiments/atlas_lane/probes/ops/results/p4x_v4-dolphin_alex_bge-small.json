@@ -1,0 +1,19 @@
+{
+ "found_in_reads": 53,
+ "missed": 65,
+ "expansion_X(m)": 47,
+ "plain_next_m": 34,
+ "X_top20_by_score": 18,
+ "plain_next_20": 18,
+ "X_top50_by_score": 26,
+ "plain_next_50": 24,
+ "X_top100_by_score": 40,
+ "plain_next_100": 26,
+ "operator": "M=whiten(eps=1.0) | T=knn+key",
+ "metric": "whiten(eps=1.0)",
+ "first": 20,
+ "m_median": 213.0,
+ "m_mean": 205.3846153846154,
+ "n_units": 5011,
+ "posthoc": true
+}

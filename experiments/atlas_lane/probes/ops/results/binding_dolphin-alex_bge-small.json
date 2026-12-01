@@ -1,0 +1,59 @@
+{
+ "corpus": "dolphin-alex",
+ "encoder": "bge-small",
+ "hub": "BAAI/bge-small-en-v1.5",
+ "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+ "units_sha256": "67b76a3f5fa3a2d3cd6ab8ac18f1675cb1466853289454aec1ffd35d5cd1307e",
+ "cache_meta_units_sha256": "67b76a3f5fa3a2d3cd6ab8ac18f1675cb1466853289454aec1ffd35d5cd1307e",
+ "max_seq_length": 512,
+ "dtype": "float16",
+ "query_prefix": "Represent this sentence for searching relevant passages: ",
+ "doc_prefix": "",
+ "input_sha256": {
+  "units": "ae8e62e30f4998481eb1b2eff854f78463ffbea256eb038e18e56ce4b9764438",
+  "head": "d7dd2bf6c6fdaf6965b2da9b9076e657d2f2050cdb09824609f81221bfa95a71",
+  "tail": "b2fcbdf00e7679afc95aa87898a2938a25df7cc9a9bacd3fe5b76b0852adccd2",
+  "queries": "c9282a8cb6b782a628e566e46698e245ec2455878c599e24a60544db03048ca0",
+  "needs": "2c1479fcd99307107c3bff6f2ff4b373ef16833733edf1b6cb5a60089079b92e"
+ },
+ "array_sha256": {
+  "units": "cffcbb7fda0d48f983c51ea19b29225027eb0b6a4ff53e3f9d002cc26fc8d4c1",
+  "head": "92dcab159271af21dbd599d700d514f8ffe4aa68018e53c70a56f648ac6be79c",
+  "tail": "20715e4a4f5ab4811939c21df3cf067f0e1d03141311e5db903dee00259103a6",
+  "queries": "2cb0f95f40da4d2f966040a8e98c99abdf2de6124a74f7456085037eefcd500a",
+  "needs": "b56280033415ea63657280a572638e24ccc8cc923a1d2a052eb3a425131d13b0"
+ },
+ "spot": {
+  "units": {
+   "n": 32,
+   "min_cos": 0.9999991655349731,
+   "mean_cos": 0.9999996423721313,
+   "shifted_mean_cos": 0.6181308031082153
+  },
+  "head": {
+   "n": 32,
+   "min_cos": 0.9999991655349731,
+   "mean_cos": 0.9999996423721313,
+   "shifted_mean_cos": 0.5908956527709961
+  },
+  "tail": {
+   "n": 32,
+   "min_cos": 0.9999992847442627,
+   "mean_cos": 0.9999995231628418,
+   "shifted_mean_cos": 0.5411431193351746
+  },
+  "queries": {
+   "n": 32,
+   "min_cos": 0.9999991655349731,
+   "mean_cos": 0.9999995231628418,
+   "shifted_mean_cos": 0.552450954914093
+  },
+  "needs": {
+   "n": 32,
+   "min_cos": 0.9999991655349731,
+   "mean_cos": 0.9999995231628418,
+   "shifted_mean_cos": 0.5539209842681885
+  }
+ },
+ "bound": true
+}

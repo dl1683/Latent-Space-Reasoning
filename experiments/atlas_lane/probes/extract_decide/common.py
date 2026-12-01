@@ -7,6 +7,7 @@ from pathlib import Path
 import json
 import math
 import os
+import re
 import sys
 
 for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -19,8 +20,7 @@ DATA = Path("C:/Users/devan/lsr_atlas_data")
 WORK = DATA / "probes/extract_decide"
 PANELS = DATA / "probes/space/d2-v3"
 SUTRA = Path("C:/Users/devan/Projects/AI Moonshots/moonshot-sutra")
-sys.path[:0] = [str(HERE.parent / "space"), str(HERE.parent / "ops"), str(SUTRA)]
-from build_panels import words
+sys.path.insert(0, str(SUTRA))
 
 NAMES = ("musique_eval80", "icici_rehearsal", "dolphin_alex", "loong_paper")
 VECTORS = ("doc-last.npy", "query-last.npy")
@@ -63,8 +63,8 @@ def put(path, obj):
     tmp.replace(path)
 
 
-def verify(expected):
-    path = HERE / "FREEZE.json"
+def verify(expected, manifest_name="FREEZE.json"):
+    path = HERE / manifest_name
     if hash_file(path) != expected:
         raise ValueError("Incorrect freeze digest")
     manifest = load(path)
@@ -161,3 +161,17 @@ def keep_all_threshold(calibration, target):
     if k == 0:
         return None
     return float(np.partition(calibration, k - 1)[k - 1])
+
+
+# Exact P1 tokenization from research-review 1ae9ee9.
+TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+STOP = frozenset("""a an and are as at be been being but by can could did do does doing for
+from had has have how i if in into is it its may me might more most must my no of on once
+or our out over same shall she should so some than that the their them then there these
+they this those to too under up us very via was we were what when where which who whom
+why will with would you your he his her him not about before after all any only also""".split())
+
+
+def words(text):
+    return {m.group().casefold() for m in TOKEN.finditer(text)
+            if len(m.group()) >= 2 and m.group().casefold() not in STOP}

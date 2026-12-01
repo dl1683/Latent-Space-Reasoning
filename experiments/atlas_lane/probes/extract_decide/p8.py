@@ -21,9 +21,37 @@ def split(task):
     return int(sha256(task["id"].encode()).hexdigest()[:8], 16) % 2
 
 
+# P3 clustering and bound constructors, isolated for the P8 replay.
+def kmeans(X, k, seed=0):
+    import faiss
+    km = faiss.Kmeans(X.shape[1], k, niter=20, seed=seed, verbose=False, spherical=False)
+    km.train(np.ascontiguousarray(X, dtype=np.float32))
+    _, a = km.index.search(np.ascontiguousarray(X, dtype=np.float32), 1)
+    return a.ravel()
+
+
+def region_bounds(ZM, assign, rank):
+    regions = []
+    for r in np.unique(assign):
+        ids = np.where(assign == r)[0]
+        X = ZM[ids]
+        c = X.mean(0)
+        D = X - c
+        R = float(np.linalg.norm(D, axis=1).max())
+        reg = dict(ids=ids, c=c, R=R)
+        if rank:
+            rr = min(rank, len(ids))
+            _, _, Vt = np.linalg.svd(D, full_matrices=False)
+            U = Vt[:rr].T
+            Y = D @ U
+            res = D - Y @ U.T
+            reg.update(U=U, lo=Y.min(0), hi=Y.max(0), Rres=float(np.linalg.norm(res, axis=1).max()))
+        regions.append(reg)
+    return regions
+
+
 def setup(name):
     import faiss
-    from ops_probe import kmeans, region_bounds
 
     panel = source(name)
     z, q = dense(name, panel)
@@ -176,6 +204,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", default="run1")
     parser.add_argument("--corpus", action="append", choices=NAMES)
     args = parser.parse_args()
-    args.manifest = verify(args.freeze)
+    args.manifest = verify(args.freeze, "FREEZE_P8_REPLAY.json")
     run(args)
 
