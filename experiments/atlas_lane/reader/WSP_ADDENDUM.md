@@ -8,4 +8,4 @@ Run it on SMOKE against the cosine control, and report two things:
 - **fidelity:** soft-token against text-token hidden-state agreement;
 - **recall.**
 
-Propose SGD in TRAIN_PLAN.md only for the parts where WSP measurably fails, and diagnose why. See OWNER_IDEAS.md (WSP section).
+UPDATE (owner): run BOTH. TRAIN_PLAN.md includes the SGD arm as well as the WSP arm, plus a WSP-initialized SGD arm. Compare all of them on SMOKE. Training still needs the full adversarial review rounds. See OWNER_IDEAS.md (WSP section).

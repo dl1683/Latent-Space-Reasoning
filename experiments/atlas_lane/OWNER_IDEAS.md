@@ -40,6 +40,6 @@
 - **Graded tests:**
   - **fidelity:** does a soft token behave like its text? Compare hidden-state agreement against the text-input run;
   - **SMOKE recall:** compare against the cosine control.
-- **The SGD arm runs only if the WSP arm fails,** with a diagnosis of why it failed. Training needs the full adversarial review rounds.
+- **Run BOTH arms (owner, 2026-12-01 later):** the WSP arm AND a trained (SGD) arm, in parallel, so each can be compared with the other and they can be combined (for example a WSP-initialized projector fine-tuned by SGD). Training still needs the full adversarial review rounds.
 
 **Elsewhere:** relation operators and the corpus metric are already closed-form fits. Keep them that way unless a probe shows SGD is needed.
