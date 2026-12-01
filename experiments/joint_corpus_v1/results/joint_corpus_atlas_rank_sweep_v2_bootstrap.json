@@ -3,7 +3,7 @@
     "analysis_implementation": {
       "file": "rank_sweep_bootstrap.py",
       "numpy_version": "2.3.5",
-      "sha256": "d9d2f7d87aa35d4a78a52e079506072f414efad084f75c0533add633ca1d34d9",
+      "sha256": "2de8628b60d10f4df9052df9161833e9e8fc4adcb4f44fedd4fa061a8660894d",
       "torch_version": "2.12.0+cu130"
     },
     "cache_directory_name": "lsr_joint_corpus_v2_cache",
@@ -106,6 +106,13 @@
         ],
         "estimate": 0.37604654462892184
       },
+      "pca_mean_collection_micro_qrel_delta_percentage_points": {
+        "ci95_percentile": [
+          0.0020098765694237563,
+          0.5704494872591697
+        ],
+        "estimate": 0.27405089718104403
+      },
       "pca_zero_overlap_recall_at_100_delta_percentage_points": {
         "ci95_percentile": [
           -0.5402993005872824,
@@ -128,6 +135,13 @@
           0.7063212963343141
         ],
         "estimate": 0.3618561089825445
+      },
+      "pca_mean_collection_micro_qrel_delta_percentage_points": {
+        "ci95_percentile": [
+          -0.03276781927072674,
+          0.6861442728829645
+        ],
+        "estimate": 0.31744950043960385
       },
       "pca_zero_overlap_recall_at_100_delta_percentage_points": {
         "ci95_percentile": [
@@ -205,9 +219,11 @@
     "limitations": [
       "Bootstrap intervals do not include map fitting, random projection seed, corpus sampling, or embedding uncertainty.",
       "NanoHotpotQA contributes only 10 held-out queries, so its stratum is especially unstable.",
+      "No equal-collection zero-overlap mean is reported: ArguAna and NanoHotpotQA have no zero-overlap support, and SciFact contributes only two such rows.",
       "The rank and metric family was inspected before this post-hoc bootstrap; intervals are descriptive and do not correct rank selection or multiple comparisons.",
       "The four public retrieval collections do not establish performance on arbitrary private corpora or answer quality."
     ],
+    "mean_collection_micro_qrel": "within each bootstrap replicate compute each collection's micro qrel ratio, then average the four ratios with equal collection weight; same query draws across arms/ranks",
     "paired_delta_units": "percentage points",
     "pairing": "same within-collection query draws are reused for all ranks, PCA, random, and dense arms",
     "qrel_metrics": "ratio of summed retrieved positive qrel rows to summed positive qrel rows; query-cluster draws, then recompute the ratio",
@@ -238,6 +254,89 @@
             0.08141675047727737
           ],
           "estimate": 0.06577392674281213
+        }
+      },
+      "mean_collection_micro_qrel_recall_at_100": {
+        "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+        "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+        "dense_baseline": {
+          "ci95_percentile": [
+            0.7713196072245461,
+            0.7881319747692965
+          ],
+          "estimate": 0.7795828404769052
+        },
+        "pca": {
+          "ci95_percentile": [
+            0.762513933464129,
+            0.7801871498218194
+          ],
+          "estimate": 0.7712929249900824
+        },
+        "pca_delta_vs_dense_percentage_points": {
+          "ci95_percentile": [
+            -1.3549970977232049,
+            -0.332938934921696
+          ],
+          "estimate": -0.8289915486822785
+        },
+        "pca_delta_vs_random_percentage_points": {
+          "ci95_percentile": [
+            2.676666184979958,
+            9.041393810070408
+          ],
+          "estimate": 5.483351449747575
+        },
+        "per_collection": {
+          "arguana": {
+            "dense_recall": 0.9971448965024983,
+            "pca_recall": 0.9892933618843683,
+            "positive_qrel_rows": 1401,
+            "random_orthogonal_recall": 0.9835831548893648
+          },
+          "nano_hotpotqa": {
+            "dense_recall": 1.0,
+            "pca_recall": 1.0,
+            "positive_qrel_rows": 20,
+            "random_orthogonal_recall": 0.9
+          },
+          "nfcorpus": {
+            "dense_recall": 0.1772336630452408,
+            "pca_recall": 0.16077509323820335,
+            "positive_qrel_rows": 12334,
+            "random_orthogonal_recall": 0.11204799740554565
+          },
+          "scifact": {
+            "dense_recall": 0.943952802359882,
+            "pca_recall": 0.9351032448377581,
+            "positive_qrel_rows": 339,
+            "random_orthogonal_recall": 0.8702064896755162
+          }
+        },
+        "random_orthogonal": {
+          "ci95_percentile": [
+            0.6805162545613053,
+            0.7452195574111666
+          ],
+          "estimate": 0.7164594104926066
+        },
+        "support": {
+          "arguana": {
+            "positive_qrel_rows": 1401,
+            "queries": 1401
+          },
+          "nano_hotpotqa": {
+            "positive_qrel_rows": 20,
+            "queries": 10
+          },
+          "nfcorpus": {
+            "positive_qrel_rows": 12334,
+            "queries": 323
+          },
+          "scifact": {
+            "positive_qrel_rows": 339,
+            "queries": 300
+          }
         }
       },
       "pca": {
@@ -337,6 +436,89 @@
           "estimate": 0.06577392674281213
         }
       },
+      "mean_collection_micro_qrel_recall_at_100": {
+        "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+        "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+        "dense_baseline": {
+          "ci95_percentile": [
+            0.7713196072245461,
+            0.7881319747692965
+          ],
+          "estimate": 0.7795828404769052
+        },
+        "pca": {
+          "ci95_percentile": [
+            0.7654232796124292,
+            0.7828019815041234
+          ],
+          "estimate": 0.7740334339618928
+        },
+        "pca_delta_vs_dense_percentage_points": {
+          "ci95_percentile": [
+            -1.0406164429159097,
+            -0.07832258983148038
+          ],
+          "estimate": -0.5549406515012345
+        },
+        "pca_delta_vs_random_percentage_points": {
+          "ci95_percentile": [
+            0.7379444422696377,
+            1.7023836673545223
+          ],
+          "estimate": 1.204524353358838
+        },
+        "per_collection": {
+          "arguana": {
+            "dense_recall": 0.9971448965024983,
+            "pca_recall": 0.9935760171306209,
+            "positive_qrel_rows": 1401,
+            "random_orthogonal_recall": 0.9942897930049964
+          },
+          "nano_hotpotqa": {
+            "dense_recall": 1.0,
+            "pca_recall": 1.0,
+            "positive_qrel_rows": 20,
+            "random_orthogonal_recall": 1.0
+          },
+          "nfcorpus": {
+            "dense_recall": 0.1772336630452408,
+            "pca_recall": 0.16450462137181773,
+            "positive_qrel_rows": 12334,
+            "random_orthogonal_recall": 0.13920869142208528
+          },
+          "scifact": {
+            "dense_recall": 0.943952802359882,
+            "pca_recall": 0.9380530973451328,
+            "positive_qrel_rows": 339,
+            "random_orthogonal_recall": 0.9144542772861357
+          }
+        },
+        "random_orthogonal": {
+          "ci95_percentile": [
+            0.7528596190932211,
+            0.771373610085029
+          ],
+          "estimate": 0.7619881904283045
+        },
+        "support": {
+          "arguana": {
+            "positive_qrel_rows": 1401,
+            "queries": 1401
+          },
+          "nano_hotpotqa": {
+            "positive_qrel_rows": 20,
+            "queries": 10
+          },
+          "nfcorpus": {
+            "positive_qrel_rows": 12334,
+            "queries": 323
+          },
+          "scifact": {
+            "positive_qrel_rows": 339,
+            "queries": 300
+          }
+        }
+      },
       "pca": {
         "dense_top10_candidate_recall_at_100": {
           "ci95_percentile": [
@@ -432,6 +614,89 @@
             0.08141675047727737
           ],
           "estimate": 0.06577392674281213
+        }
+      },
+      "mean_collection_micro_qrel_recall_at_100": {
+        "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+        "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+        "dense_baseline": {
+          "ci95_percentile": [
+            0.7713196072245461,
+            0.7881319747692965
+          ],
+          "estimate": 0.7795828404769052
+        },
+        "pca": {
+          "ci95_percentile": [
+            0.5547063134832058,
+            0.6344790048598776
+          ],
+          "estimate": 0.5956409258439984
+        },
+        "pca_delta_vs_dense_percentage_points": {
+          "ci95_percentile": [
+            -22.421923303006796,
+            -14.511294304509004
+          ],
+          "estimate": -18.394191463290678
+        },
+        "pca_delta_vs_random_percentage_points": {
+          "ci95_percentile": [
+            4.493413271848109,
+            14.505621549898931
+          ],
+          "estimate": 9.507379335686606
+        },
+        "per_collection": {
+          "arguana": {
+            "dense_recall": 0.9971448965024983,
+            "pca_recall": 0.6409707351891506,
+            "positive_qrel_rows": 1401,
+            "random_orthogonal_recall": 0.708779443254818
+          },
+          "nano_hotpotqa": {
+            "dense_recall": 1.0,
+            "pca_recall": 0.8,
+            "positive_qrel_rows": 20,
+            "random_orthogonal_recall": 0.7
+          },
+          "nfcorpus": {
+            "dense_recall": 0.1772336630452408,
+            "pca_recall": 0.12153397113669531,
+            "positive_qrel_rows": 12334,
+            "random_orthogonal_recall": 0.03891681530728069
+          },
+          "scifact": {
+            "dense_recall": 0.943952802359882,
+            "pca_recall": 0.8200589970501475,
+            "positive_qrel_rows": 339,
+            "random_orthogonal_recall": 0.5545722713864307
+          }
+        },
+        "random_orthogonal": {
+          "ci95_percentile": [
+            0.44494177555948156,
+            0.5514115484379705
+          ],
+          "estimate": 0.5005671324871324
+        },
+        "support": {
+          "arguana": {
+            "positive_qrel_rows": 1401,
+            "queries": 1401
+          },
+          "nano_hotpotqa": {
+            "positive_qrel_rows": 20,
+            "queries": 10
+          },
+          "nfcorpus": {
+            "positive_qrel_rows": 12334,
+            "queries": 323
+          },
+          "scifact": {
+            "positive_qrel_rows": 339,
+            "queries": 300
+          }
         }
       },
       "pca": {
@@ -531,6 +796,89 @@
           "estimate": 0.06577392674281213
         }
       },
+      "mean_collection_micro_qrel_recall_at_100": {
+        "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+        "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+        "dense_baseline": {
+          "ci95_percentile": [
+            0.7713196072245461,
+            0.7881319747692965
+          ],
+          "estimate": 0.7795828404769052
+        },
+        "pca": {
+          "ci95_percentile": [
+            0.7659477542832464,
+            0.7833211351001431
+          ],
+          "estimate": 0.7744674199944784
+        },
+        "pca_delta_vs_dense_percentage_points": {
+          "ci95_percentile": [
+            -0.9023137509744616,
+            -0.1487404453671612
+          ],
+          "estimate": -0.5115420482426747
+        },
+        "pca_delta_vs_random_percentage_points": {
+          "ci95_percentile": [
+            -0.00939579771747856,
+            0.8444094535683354
+          ],
+          "estimate": 0.4081692575827134
+        },
+        "per_collection": {
+          "arguana": {
+            "dense_recall": 0.9971448965024983,
+            "pca_recall": 0.9957173447537473,
+            "positive_qrel_rows": 1401,
+            "random_orthogonal_recall": 0.9942897930049964
+          },
+          "nano_hotpotqa": {
+            "dense_recall": 1.0,
+            "pca_recall": 1.0,
+            "positive_qrel_rows": 20,
+            "random_orthogonal_recall": 1.0
+          },
+          "nfcorpus": {
+            "dense_recall": 0.1772336630452408,
+            "pca_recall": 0.16409923787903358,
+            "positive_qrel_rows": 12334,
+            "random_orthogonal_recall": 0.15509972433922492
+          },
+          "scifact": {
+            "dense_recall": 0.943952802359882,
+            "pca_recall": 0.9380530973451328,
+            "positive_qrel_rows": 339,
+            "random_orthogonal_recall": 0.9321533923303835
+          }
+        },
+        "random_orthogonal": {
+          "ci95_percentile": [
+            0.7617037364689496,
+            0.7793488795334798
+          ],
+          "estimate": 0.7703857274186513
+        },
+        "support": {
+          "arguana": {
+            "positive_qrel_rows": 1401,
+            "queries": 1401
+          },
+          "nano_hotpotqa": {
+            "positive_qrel_rows": 20,
+            "queries": 10
+          },
+          "nfcorpus": {
+            "positive_qrel_rows": 12334,
+            "queries": 323
+          },
+          "scifact": {
+            "positive_qrel_rows": 339,
+            "queries": 300
+          }
+        }
+      },
       "pca": {
         "dense_top10_candidate_recall_at_100": {
           "ci95_percentile": [
@@ -628,6 +976,89 @@
           "estimate": 0.06577392674281213
         }
       },
+      "mean_collection_micro_qrel_recall_at_100": {
+        "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+        "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+        "dense_baseline": {
+          "ci95_percentile": [
+            0.7713196072245461,
+            0.7881319747692965
+          ],
+          "estimate": 0.7795828404769052
+        },
+        "pca": {
+          "ci95_percentile": [
+            0.7032983486813678,
+            0.7518855062178964
+          ],
+          "estimate": 0.7315905121666255
+        },
+        "pca_delta_vs_dense_percentage_points": {
+          "ci95_percentile": [
+            -7.542053156928927,
+            -2.976144508531013
+          ],
+          "estimate": -4.799232831027966
+        },
+        "pca_delta_vs_random_percentage_points": {
+          "ci95_percentile": [
+            5.006464330617681,
+            12.401258931654201
+          ],
+          "estimate": 8.447373982411065
+        },
+        "per_collection": {
+          "arguana": {
+            "dense_recall": 0.9971448965024983,
+            "pca_recall": 0.9336188436830836,
+            "positive_qrel_rows": 1401,
+            "random_orthogonal_recall": 0.9129193433261956
+          },
+          "nano_hotpotqa": {
+            "dense_recall": 1.0,
+            "pca_recall": 0.95,
+            "positive_qrel_rows": 20,
+            "random_orthogonal_recall": 0.8
+          },
+          "nfcorpus": {
+            "dense_recall": 0.1772336630452408,
+            "pca_recall": 0.14893789524890547,
+            "positive_qrel_rows": 12334,
+            "random_orthogonal_recall": 0.09088697908221177
+          },
+          "scifact": {
+            "dense_recall": 0.943952802359882,
+            "pca_recall": 0.8938053097345132,
+            "positive_qrel_rows": 339,
+            "random_orthogonal_recall": 0.7846607669616519
+          }
+        },
+        "random_orthogonal": {
+          "ci95_percentile": [
+            0.6060567874964382,
+            0.6858319967733375
+          ],
+          "estimate": 0.6471167723425149
+        },
+        "support": {
+          "arguana": {
+            "positive_qrel_rows": 1401,
+            "queries": 1401
+          },
+          "nano_hotpotqa": {
+            "positive_qrel_rows": 20,
+            "queries": 10
+          },
+          "nfcorpus": {
+            "positive_qrel_rows": 12334,
+            "queries": 323
+          },
+          "scifact": {
+            "positive_qrel_rows": 339,
+            "queries": 300
+          }
+        }
+      },
       "pca": {
         "dense_top10_candidate_recall_at_100": {
           "ci95_percentile": [
@@ -713,7 +1144,7 @@
     "cuda_device": "NVIDIA GeForce RTX 5070 Laptop GPU",
     "cuda_peak_allocated_bytes": 361653760,
     "device": "cuda",
-    "elapsed_seconds": 5.160934499988798,
+    "elapsed_seconds": 5.814434599946253,
     "torch": "2.12.0+cu130"
   },
   "schema": "lsr-joint-corpus-rank-sweep-query-bootstrap-v1"

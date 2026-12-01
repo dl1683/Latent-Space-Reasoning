@@ -4,7 +4,11 @@ import unittest
 
 import numpy as np
 
-from experiments.joint_corpus_v1.rank_sweep_bootstrap import _bootstrap, _point_metrics
+from experiments.joint_corpus_v1.rank_sweep_bootstrap import (
+    _bootstrap,
+    _mean_collection_micro_qrel,
+    _point_metrics,
+)
 
 
 def _row(
@@ -44,6 +48,19 @@ class RankSweepBootstrapTests(unittest.TestCase):
         self.assertAlmostEqual(result["pca"]["gold_micro_recall_at_100"], 6 / 12)
         self.assertAlmostEqual(result["pca"]["zero_overlap_gold_recall_at_100"], 4 / 10)
 
+    def test_mean_collection_micro_qrel_gives_each_collection_equal_weight(self) -> None:
+        first = _row(
+            candidate=[0], gold_total=[10], gold_hits=[6], zero_total=[0], zero_hits=[0],
+            dense_gold_hits=[7], dense_zero_hits=[0],
+        )
+        second = _row(
+            candidate=[0], gold_total=[1], gold_hits=[0], zero_total=[0], zero_hits=[0],
+            dense_gold_hits=[1], dense_zero_hits=[0],
+        )
+        result = _mean_collection_micro_qrel({"large": first, "small": second})
+        self.assertAlmostEqual(result, ((6 / 10) + 0) / 2)
+        self.assertNotAlmostEqual(result, 6 / 11)
+
     def test_shared_draws_make_identical_paired_arms_have_zero_delta(self) -> None:
         rows = {
             "scifact": _row(
@@ -65,6 +82,9 @@ class RankSweepBootstrapTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(result["rank32.pca_minus_random.gold"], 0)
         np.testing.assert_array_equal(result["rank32.pca_minus_random.zero"], 0)
+        np.testing.assert_array_equal(
+            result["rank32.mean_collection_micro_qrel.pca_minus_random"], 0
+        )
         np.testing.assert_array_equal(result["rank32.pca.candidate"], result["rank32.random_orthogonal.candidate"])
 
         repeat = _bootstrap(

@@ -191,6 +191,22 @@ def _point_metrics(stats: dict[str, dict[str, dict[str, np.ndarray]]]) -> dict[s
     return result
 
 
+def _mean_collection_micro_qrel(
+    collection_stats: dict[str, dict[str, np.ndarray]],
+    *,
+    hit_field: str = "gold_hits",
+) -> float:
+    recalls = []
+    for row in collection_stats.values():
+        denominator = int(row["gold_total"].sum())
+        if denominator <= 0:
+            raise ValueError("mean-collection qrel recall requires positive support in every collection")
+        recalls.append(int(row[hit_field].sum()) / denominator)
+    if not recalls:
+        raise ValueError("mean-collection qrel recall needs at least one collection")
+    return float(np.mean(recalls))
+
+
 def _bootstrap(
     stats_by_rank: dict[int, dict[str, dict[str, dict[str, np.ndarray]]]],
     *,
@@ -216,6 +232,10 @@ def _bootstrap(
         output[f"rank{rank}.pca_minus_random.gold"] = np.empty(replicates, dtype=np.float64)
         output[f"rank{rank}.pca_minus_dense.zero"] = np.empty(replicates, dtype=np.float64)
         output[f"rank{rank}.pca_minus_random.zero"] = np.empty(replicates, dtype=np.float64)
+        for arm in ("pca", "random_orthogonal", "dense"):
+            output[f"rank{rank}.mean_collection_micro_qrel.{arm}"] = np.empty(replicates, dtype=np.float64)
+        output[f"rank{rank}.mean_collection_micro_qrel.pca_minus_dense"] = np.empty(replicates, dtype=np.float64)
+        output[f"rank{rank}.mean_collection_micro_qrel.pca_minus_random"] = np.empty(replicates, dtype=np.float64)
 
     for batch_start in range(0, replicates, chunk_size):
         count = min(chunk_size, replicates - batch_start)
@@ -227,6 +247,9 @@ def _bootstrap(
                 "gold_pca": np.zeros(count), "gold_random_orthogonal": np.zeros(count),
                 "zero_den": np.zeros(count), "zero_dense": np.zeros(count),
                 "zero_pca": np.zeros(count), "zero_random_orthogonal": np.zeros(count),
+                "mean_collection_pca": np.zeros(count),
+                "mean_collection_dense": np.zeros(count),
+                "mean_collection_random_orthogonal": np.zeros(count),
             }
         for collection in collections:
             n = len(stats_by_rank[ranks[0]]["pca"][collection]["gold_total"])
@@ -241,6 +264,10 @@ def _bootstrap(
                 record["gold_dense"] += pca["dense_gold_hits"][draw].sum(axis=1)
                 record["gold_pca"] += pca["gold_hits"][draw].sum(axis=1)
                 record["gold_random_orthogonal"] += random["gold_hits"][draw].sum(axis=1)
+                sampled_gold_den = np.maximum(pca["gold_total"][draw].sum(axis=1), 1)
+                record["mean_collection_pca"] += pca["gold_hits"][draw].sum(axis=1) / sampled_gold_den
+                record["mean_collection_dense"] += pca["dense_gold_hits"][draw].sum(axis=1) / sampled_gold_den
+                record["mean_collection_random_orthogonal"] += random["gold_hits"][draw].sum(axis=1) / sampled_gold_den
                 record["zero_den"] += pca["zero_total"][draw].sum(axis=1)
                 record["zero_dense"] += pca["dense_zero_hits"][draw].sum(axis=1)
                 record["zero_pca"] += pca["zero_hits"][draw].sum(axis=1)
@@ -273,6 +300,14 @@ def _bootstrap(
             output[f"{key}.pca_minus_random.gold"][start:stop] = pca_gold - random_gold
             output[f"{key}.pca_minus_dense.zero"][start:stop] = pca_zero - dense_zero
             output[f"{key}.pca_minus_random.zero"][start:stop] = pca_zero - random_zero
+            mean_pca = record["mean_collection_pca"] / len(collections)
+            mean_dense = record["mean_collection_dense"] / len(collections)
+            mean_random = record["mean_collection_random_orthogonal"] / len(collections)
+            output[f"{key}.mean_collection_micro_qrel.pca"][start:stop] = mean_pca
+            output[f"{key}.mean_collection_micro_qrel.dense"][start:stop] = mean_dense
+            output[f"{key}.mean_collection_micro_qrel.random_orthogonal"][start:stop] = mean_random
+            output[f"{key}.mean_collection_micro_qrel.pca_minus_dense"][start:stop] = mean_pca - mean_dense
+            output[f"{key}.mean_collection_micro_qrel.pca_minus_random"][start:stop] = mean_pca - mean_random
     return output
 
 
@@ -464,6 +499,24 @@ def run_bootstrap(
     for rank in ranks:
         point = points[rank]
         key = f"rank{rank}"
+        pca_mean_collection_qrel = _mean_collection_micro_qrel(stats_by_rank[rank]["pca"])
+        random_mean_collection_qrel = _mean_collection_micro_qrel(
+            stats_by_rank[rank]["random_orthogonal"]
+        )
+        dense_mean_collection_qrel = _mean_collection_micro_qrel(
+            stats_by_rank[rank]["pca"], hit_field="dense_gold_hits"
+        )
+        per_collection_qrel = {}
+        for name in COLLECTIONS:
+            pca_row = stats_by_rank[rank]["pca"][name]
+            random_row = stats_by_rank[rank]["random_orthogonal"][name]
+            support = int(pca_row["gold_total"].sum())
+            per_collection_qrel[name] = {
+                "positive_qrel_rows": support,
+                "pca_recall": int(pca_row["gold_hits"].sum()) / support,
+                "random_orthogonal_recall": int(random_row["gold_hits"].sum()) / support,
+                "dense_recall": int(pca_row["dense_gold_hits"].sum()) / support,
+            }
         result_ranks[str(rank)] = {
             "pca": {
                 "dense_top10_candidate_recall_at_100": add_metric(
@@ -521,21 +574,60 @@ def run_bootstrap(
                     point["pca"]["dense_zero_overlap_gold_recall_at_100"], f"{key}.dense.zero"
                 ),
             },
+            "mean_collection_micro_qrel_recall_at_100": {
+                "definition": "unweighted mean of the four collection-specific micro qrel recalls; each fixed collection has 25% weight",
+                "pca": add_metric(
+                    pca_mean_collection_qrel,
+                    f"{key}.mean_collection_micro_qrel.pca",
+                ),
+                "random_orthogonal": add_metric(
+                    random_mean_collection_qrel,
+                    f"{key}.mean_collection_micro_qrel.random_orthogonal",
+                ),
+                "dense_baseline": add_metric(
+                    dense_mean_collection_qrel,
+                    f"{key}.mean_collection_micro_qrel.dense",
+                ),
+                "pca_delta_vs_dense_percentage_points": add_metric(
+                    pca_mean_collection_qrel - dense_mean_collection_qrel,
+                    f"{key}.mean_collection_micro_qrel.pca_minus_dense",
+                    scale=100,
+                ),
+                "pca_delta_vs_random_percentage_points": add_metric(
+                    pca_mean_collection_qrel - random_mean_collection_qrel,
+                    f"{key}.mean_collection_micro_qrel.pca_minus_random",
+                    scale=100,
+                ),
+                "per_collection": per_collection_qrel,
+                "support": {
+                    name: {
+                        "queries": len(stats_by_rank[rank]["pca"][name]["gold_total"]),
+                        "positive_qrel_rows": int(stats_by_rank[rank]["pca"][name]["gold_total"].sum()),
+                    }
+                    for name in COLLECTIONS
+                },
+                "caveat": "NanoHotpotQA has only 10 queries and receives 25% weight in this fixed-four-collection mean.",
+            },
         }
 
     rank_contrasts: dict[str, Any] = {}
     def paired_rank_delta(metric: str, low: int, high: int, scale: float = 100) -> dict[str, Any]:
-        samples = bootstrap[f"rank{high}.pca.{metric}"] - bootstrap[f"rank{low}.pca.{metric}"]
-        low_point = points[low]["pca"][{
-            "gold": "gold_micro_recall_at_100",
-            "zero": "zero_overlap_gold_recall_at_100",
-            "candidate": "dense_top10_candidate_recall_at_100",
-        }[metric]]
-        high_point = points[high]["pca"][{
-            "gold": "gold_micro_recall_at_100",
-            "zero": "zero_overlap_gold_recall_at_100",
-            "candidate": "dense_top10_candidate_recall_at_100",
-        }[metric]]
+        if metric == "mean_collection_micro_qrel":
+            samples = (
+                bootstrap[f"rank{high}.mean_collection_micro_qrel.pca"]
+                - bootstrap[f"rank{low}.mean_collection_micro_qrel.pca"]
+            )
+            low_point = _mean_collection_micro_qrel(stats_by_rank[low]["pca"])
+            high_point = _mean_collection_micro_qrel(stats_by_rank[high]["pca"])
+        else:
+            samples = bootstrap[f"rank{high}.pca.{metric}"] - bootstrap[f"rank{low}.pca.{metric}"]
+            field = {
+                "gold": "gold_micro_recall_at_100",
+                "zero": "zero_overlap_gold_recall_at_100",
+                "candidate": "dense_top10_candidate_recall_at_100",
+            }[metric]
+            low_point = points[low]["pca"][field]
+            high_point = points[high]["pca"][field]
         lower, upper = np.quantile(samples, [0.025, 0.975])
         return {
             "estimate": float((high_point - low_point) * scale),
@@ -547,6 +639,9 @@ def run_bootstrap(
             continue
         rank_contrasts[f"rank{high}_minus_rank{low}"] = {
             "pca_gold_micro_recall_at_100_delta_percentage_points": paired_rank_delta("gold", low, high),
+            "pca_mean_collection_micro_qrel_delta_percentage_points": paired_rank_delta(
+                "mean_collection_micro_qrel", low, high
+            ),
             "pca_zero_overlap_recall_at_100_delta_percentage_points": paired_rank_delta("zero", low, high),
             "pca_candidate_recall_at_100_delta_percentage_points": paired_rank_delta("candidate", low, high),
         }
@@ -580,12 +675,14 @@ def run_bootstrap(
             "interval": "95% percentile bootstrap interval",
             "candidate_metric": "mean per-query overlap fraction: dense Qwen top-10 present in joined Atlas top-100",
             "qrel_metrics": "ratio of summed retrieved positive qrel rows to summed positive qrel rows; query-cluster draws, then recompute the ratio",
+            "mean_collection_micro_qrel": "within each bootstrap replicate compute each collection's micro qrel ratio, then average the four ratios with equal collection weight; same query draws across arms/ranks",
             "zero_overlap": "same micro ratio over positive qrel rows with no exact casefolded Unicode-word overlap",
             "paired_delta_units": "percentage points",
             "conditioning": "conditional on fixed v2 embeddings, saved PCA maps/Atlas generations, and one fixed random orthogonal map per rank",
             "limitations": [
                 "Bootstrap intervals do not include map fitting, random projection seed, corpus sampling, or embedding uncertainty.",
                 "NanoHotpotQA contributes only 10 held-out queries, so its stratum is especially unstable.",
+                "No equal-collection zero-overlap mean is reported: ArguAna and NanoHotpotQA have no zero-overlap support, and SciFact contributes only two such rows.",
                 "The rank and metric family was inspected before this post-hoc bootstrap; intervals are descriptive and do not correct rank selection or multiple comparisons.",
                 "The four public retrieval collections do not establish performance on arbitrary private corpora or answer quality.",
             ],

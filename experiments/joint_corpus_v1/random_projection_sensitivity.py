@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from experiments.joint_corpus_v1.atlas import LowRankCorpusMap
+from experiments.joint_corpus_v1.atlas import CorpusAtlas, LowRankCorpusMap
 from experiments.joint_corpus_v1.rank_sweep_bootstrap import (
     COLLECTIONS,
     FIT_COLLECTIONS,
@@ -59,6 +59,26 @@ def _summarize_arm(rows: dict[str, dict[str, np.ndarray]]) -> dict[str, float | 
         "dense_zero_overlap_gold_recall_at_100": sum(
             int(row["dense_zero_hits"].sum()) for row in rows.values()
         ) / max(zero_den, 1),
+        "heldout_queries": query_count,
+        "gold_support_rows": gold_den,
+        "zero_overlap_support_rows": zero_den,
+    }
+
+
+def _summarize_collection(row: dict[str, np.ndarray]) -> dict[str, float | int | None]:
+    query_count = len(row["candidate_hits"])
+    gold_den = int(row["gold_total"].sum())
+    zero_den = int(row["zero_total"].sum())
+    return {
+        "dense_top10_candidate_recall_at_100": int(row["candidate_hits"].sum()) / (10 * query_count),
+        "gold_micro_recall_at_100": int(row["gold_hits"].sum()) / max(gold_den, 1),
+        "dense_gold_micro_recall_at_100": int(row["dense_gold_hits"].sum()) / max(gold_den, 1),
+        "zero_overlap_gold_recall_at_100": (
+            int(row["zero_hits"].sum()) / zero_den if zero_den else None
+        ),
+        "dense_zero_overlap_gold_recall_at_100": (
+            int(row["dense_zero_hits"].sum()) / zero_den if zero_den else None
+        ),
         "heldout_queries": query_count,
         "gold_support_rows": gold_den,
         "zero_overlap_support_rows": zero_den,
@@ -135,10 +155,54 @@ def run_sensitivity(
 
     reference_rows = {row["rank"]: row for row in sweep["ranks"]}
     rank_results: dict[str, Any] = {}
+    rank_artifacts: dict[str, Any] = {}
     total_seed_maps = len(reference_rows) * len(seeds)
     completed_seed_maps = 0
     for rank, reference in reference_rows.items():
+        rank_dir = Path(tempfile.gettempdir()) / "lsr_joint_corpus_rank_sweep_v2" / f"rank{rank}_atlas"
+        generation_id = (rank_dir / "CURRENT").read_text(encoding="utf-8").strip()
+        expected_generation_id = reference.get("generation_id")
+        if generation_id != expected_generation_id:
+            raise ValueError(
+                f"rank-{rank} Atlas generation differs from the checked-in sweep: "
+                f"expected {expected_generation_id!r}, got {generation_id!r}"
+            )
+        manifest_path = rank_dir / "generations" / generation_id / "manifest.json"
+        atlas = CorpusAtlas.load(rank_dir, generation_id=generation_id, device=device)
+        pca_codes = atlas.codes.to(device=device, dtype=torch.float32)
+        pca_by_collection: dict[str, dict[str, float | int | None]] = {}
+        for name in COLLECTIONS:
+            data = datasets[name]
+            query_ids, gold_positions, zero_positions = query_gold[name]
+            pca_rows = _atlas_hits(
+                atlas.model,
+                pca_codes,
+                data,
+                query_ids,
+                gold_positions,
+                zero_positions,
+                dense_by_collection[name]["top10"],
+                device=device,
+            )
+            pca_by_collection[name] = _summarize_collection({
+                **pca_rows,
+                "gold_total": dense_by_collection[name]["gold_total"],
+                "dense_gold_hits": dense_by_collection[name]["dense_gold_hits"],
+                "zero_total": dense_by_collection[name]["zero_total"],
+                "dense_zero_hits": dense_by_collection[name]["dense_zero_hits"],
+            })
+        rank_artifacts[str(rank)] = {
+            "generation_id": generation_id,
+            "generation_manifest_sha256": _sha256(manifest_path),
+        }
+        del atlas, pca_codes
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
         seed_rows: list[dict[str, Any]] = []
+        collection_seed_rows: dict[str, list[dict[str, Any]]] = {
+            name: [] for name in COLLECTIONS
+        }
         for seed in seeds:
             model = LowRankCorpusMap(input_width=all_vectors.shape[1], rank=rank)
             model.fit_random(torch.as_tensor(fit_matrix), seed=seed, device=device)
@@ -171,6 +235,10 @@ def run_sensitivity(
                     "zero_total": dense_by_collection[name]["zero_total"],
                     "dense_zero_hits": dense_by_collection[name]["dense_zero_hits"],
                 }
+                collection_seed_rows[name].append({
+                    "seed": seed,
+                    **_summarize_collection(collection_stats[name]),
+                })
             measured = _summarize_arm(collection_stats)
             seed_rows.append({"seed": seed, "map_tensor_sha256": map_hash, **measured})
             del model, codes, collection_stats
@@ -204,6 +272,50 @@ def run_sensitivity(
         if seed31["zero_overlap_support_rows"] != control_reference["zero_overlap_support_rows"]:
             raise ValueError(f"rank-{rank} seed-31 zero-overlap support differs")
 
+        per_collection_results = {
+            name: {
+                "pca_reference": {
+                    metric: pca_by_collection[name][metric]
+                    for metric in METRICS
+                },
+                "dense_baseline": {
+                    "gold_micro_recall_at_100": pca_by_collection[name]["dense_gold_micro_recall_at_100"],
+                    "zero_overlap_gold_recall_at_100": pca_by_collection[name]["dense_zero_overlap_gold_recall_at_100"],
+                },
+                "random_seed_distribution": {
+                    metric: (
+                        _seed_distribution(
+                            [float(seed_row[metric]) for seed_row in collection_seed_rows[name]],
+                            float(pca_by_collection[name][metric]),
+                        )
+                        if pca_by_collection[name][metric] is not None
+                        else None
+                    )
+                    for metric in METRICS
+                },
+                "support": {
+                    "heldout_queries": pca_by_collection[name]["heldout_queries"],
+                    "positive_qrel_rows": pca_by_collection[name]["gold_support_rows"],
+                    "zero_overlap_positive_rows": pca_by_collection[name]["zero_overlap_support_rows"],
+                },
+                "seed_results": collection_seed_rows[name],
+            }
+            for name in COLLECTIONS
+        }
+        pca_macro_qrel = float(np.mean([
+            float(per_collection_results[name]["pca_reference"]["gold_micro_recall_at_100"])
+            for name in COLLECTIONS
+        ]))
+        macro_seed_rows = [
+            {
+                "seed": seed,
+                "mean_collection_micro_qrel_recall_at_100": float(np.mean([
+                    float(per_collection_results[name]["seed_results"][seed_index]["gold_micro_recall_at_100"])
+                    for name in COLLECTIONS
+                ])),
+            }
+            for seed_index, seed in enumerate(seeds)
+        ]
         rank_results[str(rank)] = {
             "pca_reference": {
                 metric: float(pca_reference[metric])
@@ -226,6 +338,16 @@ def run_sensitivity(
                 "positive_qrel_rows": seed31["gold_support_rows"],
                 "zero_overlap_positive_rows": seed31["zero_overlap_support_rows"],
             },
+            "mean_collection_micro_qrel_recall_at_100": {
+                "definition": "arithmetic mean of the four within-collection micro qrel recalls",
+                "pca": pca_macro_qrel,
+                "random_seed_distribution": _seed_distribution(
+                    [row["mean_collection_micro_qrel_recall_at_100"] for row in macro_seed_rows],
+                    pca_macro_qrel,
+                ),
+                "seed_results": macro_seed_rows,
+            },
+            "per_collection": per_collection_results,
             "seed_results": seed_rows,
         }
         del seed_rows
@@ -245,6 +367,7 @@ def run_sensitivity(
                 name: {"cache_file": receipts[name]["cache_file"], "cache_sha256": receipts[name]["cache_sha256"]}
                 for name in COLLECTIONS
             },
+            "rank_artifacts": rank_artifacts,
             "analysis_implementation": {
                 "file": Path(__file__).name,
                 "sha256": _sha256(Path(__file__).resolve()),
@@ -263,6 +386,8 @@ def run_sensitivity(
             "fit_corpora": list(FIT_COLLECTIONS),
             "strata": {name: len(datasets[name].query_ids("test")) for name in COLLECTIONS},
             "metric_population": "fixed held-out queries and qrels from the four pinned collections",
+            "mean_collection_micro_qrel": "unweighted mean of the four within-collection micro qrel recalls, alongside pooled qrel micro; each collection gets 25% weight, including NanoHotpotQA's 10 queries and 20 positive rows",
+            "zero_overlap_aggregation": "no four-collection macro is reported because ArguAna and NanoHotpotQA have no support and SciFact has only two rows; see the per-collection and pooled-micro metrics",
             "stored_document_code_dtype": "float16",
             "summary_range": "5th to 95th percentile across random map seeds, not a confidence interval",
             "limitations": [
@@ -315,6 +440,10 @@ def main() -> None:
                 metric: row["random_seed_distribution"][metric]
                 for metric in METRICS
             }
+            for rank, row in output["ranks"].items()
+        },
+        "mean_collection_micro_qrel": {
+            rank: row["mean_collection_micro_qrel_recall_at_100"]
             for rank, row in output["ranks"].items()
         },
         "runtime": output["runtime"],

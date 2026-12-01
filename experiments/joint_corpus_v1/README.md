@@ -481,9 +481,10 @@ bootstrap estimates and artifact hashes are in
 
 To check whether the single seed-31 random control drives the PCA gap, I
 evaluated 100 independent random maps per rank on the same fixed queries and
-qrels. Every random map had lower positive-qrel recall than PCA at every rank.
-The table gives the across-seed mean, population SD and 5th–95th percentile
-range; these are random-map seed distributions, not confidence intervals.
+qrels. Every random map had lower pooled-micro positive-qrel recall than PCA
+at every rank; the support is dominated by NFCorpus, as shown below. The table gives
+the across-seed mean, population SD and 5th–95th percentile range; these are
+random-map seed distributions, not confidence intervals.
 The `Seeds ≥ PCA` column is a count among these 100 maps, not a p-value or an
 estimated tail probability.
 
@@ -496,10 +497,41 @@ estimated tail probability.
 | 512 | 26.7% | 25.86 ± 0.22% | 25.49–26.22% | 0/100 |
 
 For zero-overlap qrel recall, 3/100 random rank-512 maps reached or exceeded
-PCA; none did at lower ranks. This supports a stable PCA-over-random qrel
-advantage on this fixed test set, not generalization across corpora or evidence
-of answer quality. Seed-31 reproduction checks and every per-seed map hash are
-in `results/joint_corpus_atlas_random_projection_seed_sensitivity_v1.json`.
+PCA in the pooled micro metric; none did at lower ranks. The qrel support is
+12,334 NFCorpus rows (87.5%), 1,401 ArguAna (9.9%), 339 SciFact (2.4%), and
+20 NanoHotpotQA (0.1%). Zero-overlap support is concentrated even more:
+7,615/7,617 rows are NFCorpus. So the pooled result primarily measures
+NFCorpus. At rank 32 the source-level pattern reverses on ArguAna: PCA recalls
+64.1% versus a 70.2% mean over random seeds, and 97/100 random maps match or
+beat PCA there; on NFCorpus the corresponding figures are 12.2% versus 4.7%.
+Full per-collection seed distributions, seed-31 reproduction checks and every
+per-seed map hash are in
+`results/joint_corpus_atlas_random_projection_seed_sensitivity_v1.json`.
+
+As a companion to pooled micro recall, the paired query bootstrap also reports
+the **mean collection micro qrel recall**: compute each collection's micro
+recall, then give each of the four collections 25% weight. NanoHotpotQA thus
+has substantial leverage despite only 10 queries and 20 positive rows. The
+100-map seed distribution for this mean is:
+
+| Rank | PCA mean collection micro | Random mean ± SD | Random seeds ≥ PCA |
+| ---: | ---: | ---: | ---: |
+| 32 | 59.56% | 47.20 ± 2.87% | 0/100 |
+| 64 | 73.16% | 65.42 ± 1.91% | 0/100 |
+| 128 | 77.13% | 73.13 ± 0.98% | 0/100 |
+| 256 | 77.40% | 76.03 ± 0.35% | 0/100 |
+| 512 | 77.45% | 77.10 ± 0.18% | 1/100 |
+
+On the fixed seed-31 comparison, the paired query bootstrap estimates PCA's
+mean-collection advantage over random at rank 128 as +5.48 percentage points
+(95% interval +2.68 to +9.04); at rank 512 it is +0.41 points (−0.01 to
++0.84), including zero. The rank-256 versus rank-128 gain on this estimand is
+only +0.27 points (+0.002 to +0.57). These intervals condition on the fitted
+maps and fixed collections. An equal-collection mean for zero-overlap recall
+is omitted: ArguAna and NanoHotpotQA have no such rows, and SciFact has only
+two. These results show that PCA's margin depends on rank and collection; they
+do not demonstrate general corpus coverage, answer quality, or a persistent
+latent world.
 
 Reproduce the sweep from the pinned v2 caches:
 
@@ -524,13 +556,12 @@ Measure random-control seed sensitivity on the same caches and queries:
 ~~~
 
 `rank_sweep.py` writes intermediate rank-specific maps and Atlas generations
-under the system temporary directory; `rank_sweep_bootstrap.py` reuses those
-generations. Generate the v2 caches first with
+under the system temporary directory. Both the bootstrap and random-seed
+scripts reload those pinned generations for their PCA baselines. Generate the
+v2 caches first with
 `atlas_eval.run(embed_batch_size=4, embed_shard_size=128, ...)`; its
 `result_path` argument lets the caller keep that receipt separate from the
-historical rank-128 result. The random-projection seed sweep needs the pinned
-cache files and rank-sweep result JSON but does not read those temporary Atlas
-generations.
+historical rank-128 result.
 
 A multi-call smoke against the fresh rank-128 generation routed two query
 views and reopened one pinned representative span for each. It used four tool
