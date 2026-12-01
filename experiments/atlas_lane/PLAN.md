@@ -30,8 +30,10 @@
 
 **Baselines:** the same harness and budget with strong BM25+dense search, and with an iterative RAG agent.
 
-## Steps
-1. Assemble the benchmark and runner (codex-full).
+## Steps (reordered by the owner, 2026-12-01: build the FULL system end to end first; baselines and comparisons LAST)
+1. Build the full system end to end (codex-full, lsr_build): ingest the whole corpus, build the map, expose harness tools, run an agent loop, and work on at least three real corpora.
 2. A design sprint: independent derivations of the simplest useful whole-corpus map (codex, agy, opus and the coordinator).
 3. Build the smallest map that can fail, using a pretrained encoder plus whole-corpus structure (themes, bridges, conflicts, neighbours) plus "where to look next" guidance for the harness.
 4. Hill-climb on recall. Every failure gets a diagnosis and a fix.
+
+5. Only after the system works well: run the baselines (BM25+dense, iterative RAG) at equal budget, and measure recall and tokens against them.
