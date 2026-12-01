@@ -43,3 +43,13 @@
 - **Run BOTH arms (owner, 2026-12-01 later):** the WSP arm AND a trained (SGD) arm, in parallel, so each can be compared with the other and they can be combined (for example a WSP-initialized projector fine-tuned by SGD). Training still needs the full adversarial review rounds.
 
 **Elsewhere:** relation operators and the corpus metric are already closed-form fits. Keep them that way unless a probe shows SGD is needed.
+
+## 2026-12-01, ~09:50 EST: "it just needs to WORK"; the harness carries the load (owner)
+- **The bar.** The system does not have to be good out of the box or perfect in one shot. It has to work.
+- **The harness carries the load.** It can call the latent system MANY times, in many ways:
+  - several reformulations and interpretations of the task;
+  - follow-up queries after reading evidence (multi-step need formation);
+  - asking for different regions, conflicts or alternative readings.
+- **Evaluate the harness+atlas LOOP on the final grounded answer,** not single-shot ranker recall at one budget. Single-measurement kill bars on one-shot retrieval are the wrong gate for this system.
+- **For E2E-0:** let the agent issue multiple atlas calls (multiple interpretations, iterative follow-ups) within a total budget. Report the answer quality per arm. The flat-search arm gets the same multi-call freedom, so the comparison stays fair.
+- **For the reader and other components:** judge them by whether they help the loop, for example by surfacing a different useful interpretation or a missed region. A component can be weak alone and still useful when called repeatedly.
