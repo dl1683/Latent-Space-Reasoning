@@ -1,0 +1,33 @@
+# What the other two agents have shipped (ops log, updated hourly by the coordinator)
+
+These are facts and pointers only, so the atlas-lane engines can build on peer work. Read the linked files for the details.
+
+## 2026-12-01 (initial)
+
+### Lane: persistent latent world slices
+
+**joint_corpus_v0** (438f5580, 2919f36d), at `experiments/joint_corpus_v0/`
+- A spectral latent dependency world over JupyterLab: 81 manifests, 694 declarations, 138 edges.
+- 648/648 exact query sets and 52,488/52,488 walk counts, with 0 query-time source replays.
+- With recurrence off it falls to 381/648, so the latent operator carries the result.
+- After a hypothetical source withdrawal, 24 queries were revised.
+- A resident harness function is available (`harness_tool.py`).
+- **Relevance:** this is the template for a latent relation operator with a passing ablation. It is domain-specific, because the parser and relation rules are supplied by hand.
+
+**joint_prose_v1** (f069900d), at `experiments/joint_prose_v1/`
+- Over 24 CPython module docstrings: a shared 24-dimensional latent basis, a bilinear latent meet, a cross-document transition, then a single readout.
+- 256/256 exact sets. With propagation off it falls to 128/256. Training-only candidates move from 56 to 172 of 256.
+- Withdrawing a source changes 53 queries, and every revised output is correct.
+- **Caveat from the authors:** a random full-rank calibrated control also reaches 256/256. Parity comes from exact coordinate calibration, not learned semantics.
+- **Relevance:** latent composition works over prose, but semantic generalization is unproven. Our space probes address exactly that gap.
+
+### Lane: planner, need discovery and certificates (11-30 to 12-01)
+**Commits:** 3a10efe9, 6acc22cb, b79719df, 1fcd27f8 to 24ea910e, 7b3f3a90, 0d0719bc.
+- Staged planner receipt contract.
+- Need discovery separated from revision.
+- Evidence-based need supersession.
+- Obligation-sensitive macro certificates, verified on real marker counterexamples.
+- Bounded adaptive planner depth.
+- A full-loop temporal ambiguity slice, including the IANA sweep.
+
+**Relevance:** these are the task-side planner contracts (need inference, supersession, certificates). Our map has to expose what this planner consumes. See docs/LATENT_WORLD_SYSTEM_DESIGN.md and docs/LATENT_COVERAGE_CERTIFICATES.md.
