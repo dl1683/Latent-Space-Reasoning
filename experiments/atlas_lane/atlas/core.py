@@ -287,6 +287,29 @@ def _segment_text(text: str, turn_spans: Sequence[tuple[int, int]] = ()) -> list
     return spans
 
 
+def _authority_gap_messages(raw_regions):
+    """Report sampled status cues and exact witness pointers; not successor coverage."""
+    messages = []
+    for rr in raw_regions:
+        lifecycle_mentions = sorted(
+            status for status, count in rr["statuses"].items()
+            if count > 0 and re.search(r"\b(?:withdrawn|superseded|rescinded|repealed)\b", status.casefold())
+        )
+        witnesses = rr.get("authority_witnesses", [])[:2]
+        if not lifecycle_mentions and not witnesses:
+            continue
+        labels = ", ".join(lifecycle_mentions)
+        cue = f"sampled envelope statuses mention lifecycle changes ({labels})" if labels else "surfaced authority witnesses"
+        msg = f"Region {rr['region_id']} {cue}. "
+        if witnesses:
+            pointers = ", ".join(f"{w['doc_id']} ({w['pointer']})" for w in witnesses)
+            msg += f"Open supersession/authority witness {pointers} to verify operative scope; "
+        else:
+            msg += "Verify exact authority and applicability; "
+        messages.append(msg + "this is not a finding about replacement availability.")
+    return messages
+
+
 def _extract_query_aspects(query: str, max_aspects: int = 5) -> list[str]:
     """Deterministically decompose a natural-language query into salient aspect phrases."""
     q_clean = clean_whitespace(query, 400)
@@ -2687,28 +2710,7 @@ class Atlas:
                             f"confidence={gap_confidence}; may exist elsewhere in the corpus)."
                         )
 
-        authority_gaps: list[str] = []
-        for rr in raw_regions:
-            sts = rr["statuses"]
-            has_inactive_status = any(
-                any(tok in k for tok in ("withdrawn", "superseded", "rescinded", "repealed"))
-                for k in sts
-            )
-            has_active = sts.get("active", 0) > 0
-            if has_inactive_status:
-                lead = rr["representatives"][0]["title"][:80] if rr["representatives"] else rr["region_id"]
-                w_ptrs = [f"{w['doc_id']} ({w['pointer']})" for w in rr["authority_witnesses"][:2]]
-                if w_ptrs:
-                    authority_gaps.append(
-                        f"Region {rr['region_id']} contains withdrawn/superseded authority ({lead}); "
-                        f"open supersession/authority witness {', '.join(w_ptrs)} to verify operative scope."
-                    )
-                elif not has_active:
-                    authority_gaps.append(
-                        f"Region {rr['region_id']} surfaces withdrawn/superseded authority ({lead}); "
-                        f"an active replacement was not found in the top regions (confidence={gap_confidence}; "
-                        "open the exact withdrawal/supersession notice before assuming a successor exists or is absent)."
-                    )
+        authority_gaps = _authority_gap_messages(raw_regions)
 
         withdrawn_nearby: list[dict[str, Any]] = []
         if self.withdrawal_ledger:
