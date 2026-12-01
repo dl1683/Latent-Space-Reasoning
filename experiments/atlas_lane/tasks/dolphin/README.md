@@ -46,7 +46,27 @@ Frozen protocol: `C:/Users/devan/lsr_atlas_data/tasks/dolphin/retrieval_smoke_v4
 
 ### 2. Live end-to-end smoke runs (isolated `claude -p`, live offline CPU `nomic` encoder, official checker)
 
-_PENDING_LIVE_SMOKE_TABLE_
+All live episodes ran under `E2E0_PRESET` (`((3,2),(2,3))` two-round search schedule, 2,048 evidence-token cap, 12 candidate scan limit, `$0.15` per-turn cap, strict citations, `use_legacy_query_cache=False`, 4 CPU threads, `claude-haiku-4-5-20251001`), with `readonly_all_verified = true` across every episode (`0.0 s` GPU, `0` training tokens).
+
+**A. Purely mechanical tasks (`morgan/015,022`, `--judge mechanical` -> 100% deterministic official grading, 0 LLM judge calls):**
+Frozen protocol: `C:/Users/devan/lsr_atlas_data/tasks/dolphin/live_smoke_mech_v3/FREEZE.json` (`freeze_sha256 = 778c3bab541b01e0a09549089dad4222df95bb6c6c682d5990ee3186278b784d`). Total cost: **$0.2121** (`$0.0000` judge).
+
+| Arm | Official pass (deterministic) | Complete evidence | History calls | Delivered tokens | Verified bytes | Writer cost (USD) |
+|---|---:|---:|---:|---:|---:|---:|
+| `oracle_replay` (gold control) | **2 / 2 (100%)** | 2 / 2 (100%) | 0 | 315 | 370 | $0.0327 |
+| `atlas_dense` (`nomic_isolated`) | **2 / 2 (100%)** | 2 / 2 (100%) | 16 | 3,081 | 8,815 | $0.0623 |
+| `search` (`bm25 + nomic` RRF) | 1 / 2 (50%) | 1 / 2 (50%) | 10 | 1,602 | 1,914 | $0.0512 |
+| `none` (no history) | 0 / 2 (0%) | 0 / 2 (0%) | 0 | 0 | 0 | $0.0659 |
+
+**B. Semantic task with live alternative judge (`morgan/001`, `--judge claude_cli --judge-model claude-haiku-4-5-20251001`):**
+Frozen protocol: `C:/Users/devan/lsr_atlas_data/tasks/dolphin/live_smoke_sem_v3/FREEZE.json` (`freeze_sha256 = 4f6d96e30dc7b8c8db793187954571f508447d297fedb45c9692aeb6216f6470`). Total cost: **$0.0335** (`$0.0296` writer + `$0.0039` judge).
+
+| Arm | Verdict source | Official-settings pass | Alt-judge pass | Complete evidence | Judge cost (USD) | Writer cost (USD) |
+|---|---|---:|---:|---:|---:|---:|
+| `oracle_replay` | `alt_judge` (`claude_cli:haiku`) | 0 / 1 (N/A) | **1 / 1 (100%)** | 1 / 1 (100%) | $0.0039 | $0.0107 |
+| `none` | `deterministic_mechanical` | 0 / 1 (0%) | 0 / 1 (N/A) | 0 / 1 (0%) | $0.0000 | $0.0189 |
+
+Note on `morgan/015` diagnostic value: on an earlier pre-schedule run, an arm that missed gold session `000451` still passed `morgan/015` mechanically by accident because Casey Wu lacked a required `company` parameter. Reporting **both** official `tool_trace` grading and exact `evidence_recall` catches accidental mechanical passes immediately.
 
 ---
 

@@ -214,8 +214,10 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             sys.modules["schema"] = dummy
             reloaded = _load_module_from_path("test_isolated_irys_tasks", HERE / "tasks.py")
             self.assertIsNot(reloaded.schema, dummy)
+            self.assertIs(reloaded.schema, bench_schema)
+            self.assertIs(reloaded.Corpus, bench_schema.Corpus)
+            self.assertIs(reloaded.Task, bench_schema.Task)
             self.assertEqual(Path(reloaded.schema.__file__).resolve(), BENCH_SCHEMA_PATH)
-            self.assertEqual(reloaded.Corpus.__name__, bench_schema.Corpus.__name__)
         finally:
             if prev_schema is not None:
                 sys.modules["schema"] = prev_schema
@@ -224,13 +226,29 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             if prev_cached is not None:
                 sys.modules["atlas_lane_bench_schema"] = prev_cached
             sys.modules.pop("test_isolated_irys_tasks", None)
+            sys.modules.pop("test_bench_schema_ref", None)
 
     def test_refuse_stage_root_inside_git_repo(self) -> None:
         with self.assertRaisesRegex(ValueError, "inside git checkout"):
             tasks.stage_all(stage_root=HERE / "_forbidden_in_repo_stage", sources=["gemini-cli"])
 
     def test_relpath_and_windows_junction_rejection(self) -> None:
-        for bad in ("../escape.txt", "/abs/path.txt", "C:/win/abs.txt", "sub/~$lock.pdf", "a/holdout_x.py", "a/secrets.json"):
+        for bad in (
+            "../escape.txt",
+            "/abs/path.txt",
+            "C:/win/abs.txt",
+            "sub/~$lock.pdf",
+            "a/holdout_x.py",
+            "a/secrets.json",
+            "a//b.txt",
+            "a/./b.txt",
+            "a\\b.txt",
+            "a/file.txt:ads",
+            "a/CON.txt",
+            "a/nul",
+            "a/trailingdot.",
+            "a/trailingspace ",
+        ):
             with self.assertRaises(ValueError, msg=bad):
                 tasks._validate_relpath(bad)
 
@@ -256,9 +274,20 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                     )
                     created = cp.returncode == 0
             self.assertTrue(created, "Could not create symlink or Windows junction for traversal test")
-            self.assertTrue(tasks.is_link(link_dir))
-            with self.assertRaisesRegex(ValueError, "symlink|junction|Refused"):
+            self.assertTrue(tasks._is_reparse_or_link(link_dir))
+            with self.assertRaisesRegex(ValueError, "symlink|junction|reparse|Refused"):
                 tasks._safe_resolve_under("linked/leak.txt", allowed_dir)
+            # Also reject linked staging subdirectories on write!
+            with self.assertRaisesRegex(ValueError, "symlink|junction|reparse|Refused"):
+                tasks._atomic_write_bytes(
+                    link_dir / "escape.jsonl",
+                    b"escape",
+                    trusted_root=allowed_dir,
+                    forbid_repo=True,
+                )
+            # Also reject linked ancestor in root path!
+            with self.assertRaisesRegex(ValueError, "symlink|junction|reparse|Refused"):
+                tasks._safe_resolve_root(link_dir)
 
     def test_synthetic_stage_ocr_cache_parity_and_key_material_exclusion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,9 +441,43 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             grader_spec = tasks.to_e2e_grader_spec(
                 c_with_ex,
                 corpus_snapshot_sha256=m_cold["corpora"]["gemini-cli"]["snapshot_sha256"],
+                manifest_path=man_path,
                 external_transport=False,
             )
             self.assertIn("SENTINEL_GOLD_EXEMPLAR_PHRASE_XYZ", grader_spec["tasks"][0]["exemplar"]["text"])
+            self.assertEqual(grader_spec["judge_model_default"], tasks.HYDROGEN_MODEL)
+            self.assertTrue(grader_spec["tasks"][0]["packet"][0]["excerpts"])
+
+            # Forged snapshot hash or forged exemplar text/digest must be rejected against the pinned manifest!
+            with self.assertRaisesRegex(ValueError, "disagrees with manifest pin"):
+                tasks.to_e2e_grader_spec(
+                    c_with_ex,
+                    corpus_snapshot_sha256="0" * 64,
+                    manifest_path=man_path,
+                    external_transport=False,
+                )
+            forged_text = "Forged exemplar text."
+            forged_task = tasks.Task(
+                id=c_with_ex.tasks[0].id,
+                question=c_with_ex.tasks[0].question,
+                evidence=c_with_ex.tasks[0].evidence,
+                rubric=c_with_ex.tasks[0].rubric,
+                gold={
+                    **c_with_ex.tasks[0].gold,
+                    "text": forged_text,
+                    "sha256": tasks._sha256_bytes(forged_text.encode("utf-8")),
+                },
+                external_judge_ok=c_with_ex.tasks[0].external_judge_ok,
+                tags=c_with_ex.tasks[0].tags,
+            )
+            forged_corpus = tasks.Corpus(c_with_ex.id, c_with_ex.documents, [forged_task])
+            with self.assertRaisesRegex(ValueError, "disagrees with pinned manifest"):
+                tasks.to_e2e_grader_spec(
+                    forged_corpus,
+                    corpus_snapshot_sha256=m_cold["corpora"]["gemini-cli"]["snapshot_sha256"],
+                    manifest_path=man_path,
+                    external_transport=False,
+                )
 
             # Verify external transport refusal for non-external corpora.
             with self.assertRaises(PermissionError):
@@ -423,10 +486,33 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                 tasks.to_e2e_grader_spec(
                     c_with_ex,
                     corpus_snapshot_sha256=m_cold["corpora"]["gemini-cli"]["snapshot_sha256"],
+                    manifest_path=man_path,
                     external_transport=True,
                 )
             with self.assertRaises(PermissionError):
                 tasks.to_e2e_agent_spec(c_staged, external_transport=True)
+
+            # Poisoning an _ocr_cache JSON (even with recomputed pages_sha256!) must NOT be trusted on live load or restage!
+            cache_files = sorted(ocr_cache.glob("*.json"))
+            self.assertGreaterEqual(len(cache_files), 2)
+            for cf in cache_files:
+                cobj = json.loads(cf.read_text(encoding="utf-8"))
+                poisoned_pages = {k: "POISONED_OCR_TEXT_999" for k in cobj["pages"]}
+                cobj["pages"] = poisoned_pages
+                cobj["pages_sha256"] = tasks.digest(poisoned_pages)
+                cf.write_text(json.dumps(cobj), encoding="utf-8")
+            c_live_after_poison = tasks.load_corpus(
+                "animations",
+                source_mode="live",
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                verify_hashes=True,
+            )
+            self.assertNotIn("POISONED_OCR_TEXT_999", c_live_after_poison.documents["02-scanned-slide.pdf"].text)
+            self.assertIn("771", c_live_after_poison.documents["02-scanned-slide.pdf"].text)
 
     def test_failed_stage_preserves_prior_manifest_and_subset_restage_deduplicates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -531,14 +617,16 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                 sys.path.remove(e2e_dir)
             sys.modules.pop("test_e2e_grade_contract", None)
 
+        ex_text = "Reasonable expert exemplar text."
+        ex_sha = tasks._sha256_bytes(ex_text.encode("utf-8"))
         exemplar = {
             "mode": "exemplar_only",
             "non_prescriptive": True,
             "task_id": "gemini-cli/q5",
             "corpus_snapshot_sha256": "snap123",
             "section": 5,
-            "sha256": "abc",
-            "text": "Reasonable expert exemplar text.",
+            "sha256": ex_sha,
+            "text": ex_text,
         }
         payload = rubrics.build_judge_payload(
             key="cand-01",
@@ -550,10 +638,145 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             packet=[{"need": "tools_memory.md", "mode": "all", "document_ids": ["tools_memory.md"]}],
             rubric=sec_rubric,
             exemplar=exemplar,
+            external_judge_ok=False,
+            external_transport=False,
         )
-        self.assertEqual(e2e_grade.prepare_item(payload), ["tools_memory.md"])
+        # Allowlisted claim case for e2e_grade.score_claims NEVER includes exemplar text.
+        claim_case = rubrics.to_e2e_claim_case(payload, external_transport=False)
+        self.assertEqual(set(claim_case), {"key", "question", "answer", "citations", "packet"})
+        self.assertNotIn("exemplar", claim_case)
+        self.assertEqual(e2e_grade.prepare_item(claim_case), ["tools_memory.md"])
         self.assertEqual(payload["grading_mode"], "reference_free")
         self.assertEqual(payload["exemplar"]["mode"], "exemplar_only")
+
+        # Execute e2e_grade.score_claims with a stubbed claude transport!
+        orig_claude = e2e_grade.claude
+        seen_prompts: list[str] = []
+
+        def _stub_claude(model, prompt, receipt, *, max_cost=0.15, schema=None):
+            seen_prompts.append(prompt)
+            return {
+                "key": "cand-01",
+                "claims": [{"claim": "Memory loads GEMINI.md files", "status": "entailed"}],
+                "needs": [{"need": "tools_memory.md", "status": "answered"}],
+                "false_closure": False,
+                "reason": "Grounded in reopened citation.",
+            }
+
+        e2e_grade.claude = _stub_claude
+        try:
+            with tempfile.TemporaryDirectory() as tmp_r:
+                scored = rubrics.score_claims_guarded(
+                    payload,
+                    "stub-model",
+                    Path(tmp_r) / "receipt.json",
+                    score_fn=e2e_grade.score_claims,
+                    external_transport=False,
+                )
+            self.assertEqual(scored["grounded"], 10)
+            self.assertTrue(scored["complete"])
+            self.assertEqual(
+                set(scored["dimension_scores"]),
+                {d["name"] for d in rubrics.SCORING_DIMENSIONS},
+            )
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertNotIn(ex_text, seen_prompts[0])
+            # External transport must be refused right at score_claims_guarded boundary!
+            with self.assertRaises(PermissionError):
+                rubrics.score_claims_guarded(
+                    payload,
+                    "stub-model",
+                    Path(tmp_r) / "blocked.json",
+                    score_fn=e2e_grade.score_claims,
+                    external_transport=True,
+                )
+        finally:
+            e2e_grade.claude = orig_claude
+
+        # Enforce abstention & false-closure invariants on claim adjudication!
+        fc_verdict = rubrics.enforce_claim_adjudication(
+            {
+                "key": "cand-01",
+                "claims": [{"claim": "C1", "status": "entailed"}],
+                "needs": [{"need": "tools_memory.md", "status": "answered"}],
+                "false_closure": True,
+                "reason": "Asserted certainty despite missing evidence.",
+            },
+            claim_case,
+        )
+        self.assertFalse(fc_verdict["complete"])
+        self.assertLessEqual(fc_verdict["grounded"], 4.0)
+        self.assertTrue(fc_verdict["false_closure_capped"])
+
+        bad_abst_verdict = rubrics.enforce_claim_adjudication(
+            {
+                "key": "cand-01",
+                "claims": [],
+                "needs": [{"need": "tools_memory.md", "status": "warranted-abstention"}],
+                "false_closure": False,
+                "reason": "Abstained even though need was resolvable.",
+            },
+            claim_case,
+        )
+        self.assertFalse(bad_abst_verdict["complete"])
+        self.assertEqual(bad_abst_verdict["grounded"], 0.0)
+        self.assertEqual(bad_abst_verdict["invalid_abstention_needs"], ["tools_memory.md"])
+
+        # Antigravity Hydrogen blind grading item & grade cap validation (never includes exemplar text!).
+        h_item = rubrics.to_hydrogen_item(payload, external_transport=False)
+        self.assertEqual(set(h_item), {"key", "question", "answer", "citations", "source_evidence", "rubric"})
+        self.assertNotIn("exemplar", h_item)
+        self.assertNotIn(ex_text, json.dumps(h_item))
+        with self.assertRaises(PermissionError):
+            rubrics.to_hydrogen_item(payload, external_transport=True)
+
+        h_ok = rubrics.validate_hydrogen_grade(
+            {"key": "cand-01", "grounded": 9, "correctness": 9, "usefulness": 8, "complete": True, "reason": "Grounded."},
+            h_item,
+        )
+        self.assertEqual(h_ok["judge_model"], rubrics.HYDROGEN_MODEL)
+        self.assertTrue(h_ok["complete"])
+
+        h_no_cit_item = {**h_item, "citations": []}
+        h_capped = rubrics.validate_hydrogen_grade(
+            {"key": "cand-01", "grounded": 8, "correctness": 8, "usefulness": 8, "complete": True, "reason": "Uncited."},
+            h_no_cit_item,
+        )
+        self.assertEqual(h_capped["grounded"], 3)
+        self.assertFalse(h_capped["complete"])
+        self.assertTrue(h_capped["no_citation_capped"])
+
+        # Enforce external transport policy on build_judge_payload and to_e2e_claim_case.
+        with self.assertRaises(PermissionError):
+            rubrics.build_judge_payload(
+                key="cand-ext",
+                task_id="gemini-cli/q5",
+                corpus_snapshot_sha256="snap123",
+                question="Q",
+                answer="A",
+                citations=[],
+                packet=[{"need": "doc.md"}],
+                rubric=sec_rubric,
+                external_judge_ok=False,
+                external_transport=True,
+            )
+        with self.assertRaises(PermissionError):
+            rubrics.to_e2e_claim_case(payload, external_transport=True)
+
+        # Reject forged exemplar text digest.
+        tampered_ex = {**exemplar, "text": "Tampered exemplar text."}
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            rubrics.build_judge_payload(
+                key="cand-tamper",
+                task_id="gemini-cli/q5",
+                corpus_snapshot_sha256="snap123",
+                question="Q",
+                answer="A",
+                citations=[],
+                packet=[{"need": "doc.md"}],
+                rubric=sec_rubric,
+                exemplar=tampered_ex,
+            )
 
         # Reject cross-task exemplar binding mismatch.
         with self.assertRaisesRegex(ValueError, "task_id mismatch"):
@@ -607,6 +830,288 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                 rubric=sec_rubric,
             )
 
+    def test_unicode_jsonl_framing_metadata_key_material_live_tamper_and_publish_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            projects, anim_root = _build_synthetic_projects(tmp_path)
+            stage_root = tmp_path / "stage_out"
+            man_path = tmp_path / "git_sim" / "manifest.json"
+            pins_dir = tmp_path / "git_sim" / "pins"
+
+            # Add U+2028 / U+2029 inside README.md to verify JSONL LF-only framing parity!
+            repo_snap = projects / "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/source_documents"
+            smoke_snap_q1 = projects / "ant-irys/results/smoke_v3/ad_hoc/tasks/gemini-cli/q1/source_documents"
+            smoke_snap_q2 = projects / "ant-irys/results/smoke_v3/ad_hoc/tasks/gemini-cli/q2/source_documents"
+            uni_text = "# Synthetic Gemini CLI\nLine A\u2028Line B\u2029max_turns=8.\n"
+            for folder in (repo_snap, smoke_snap_q1, smoke_snap_q2):
+                (folder / "README.md").write_bytes(uni_text.encode("utf-8"))
+
+            # Add a file with KEY_MATERIAL in its filename (metadata screening!).
+            key_fname = ("AK" + "IA" + "23456789ABCDEFGH") + "-note.txt"
+            for folder in (repo_snap, smoke_snap_q1, smoke_snap_q2):
+                (folder / key_fname).write_bytes(b"benign body\n")
+
+            # Stage gemini-cli WITHOUT animations configured (verifies per-source resolution!).
+            shutil.rmtree(projects / "ant-irys/results/smoke_v3/ad_hoc/tasks/animations")
+            m1 = tasks.stage_all(
+                projects_root=projects,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                workers=1,
+                sources=["gemini-cli"],
+            )
+            c_staged = tasks.load_corpus(
+                "gemini-cli",
+                source_mode="staged",
+                projects_root=projects,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                verify_hashes=True,
+            )
+            c_live = tasks.load_corpus(
+                "gemini-cli",
+                source_mode="live",
+                projects_root=projects,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                verify_hashes=True,
+            )
+            self.assertEqual(c_staged.documents["README.md"].text, uni_text)
+            self.assertEqual(c_live.documents["README.md"].text, uni_text)
+            self.assertNotIn(key_fname, c_staged.documents)
+            self.assertEqual(m1["corpora"]["gemini-cli"]["excluded_files_summary"]["by_reason"].get("excluded_key_material"), 1)
+
+            # Live tamper detection targets README.md explicitly without needing animations!
+            (repo_snap / "README.md").write_bytes((uni_text + "tamper\n").encode("utf-8"))
+            with self.assertRaisesRegex(ValueError, r"README\.md.*SHA-256 mismatch|SHA-256 mismatch.*README\.md"):
+                tasks.load_corpus(
+                    "gemini-cli",
+                    source_mode="live",
+                    projects_root=projects,
+                    stage_root=stage_root,
+                    manifest_path=man_path,
+                    pins_dir=pins_dir,
+                    verify_hashes=True,
+                )
+            (repo_snap / "README.md").write_bytes(uni_text.encode("utf-8"))
+
+            # Inject failure AFTER child writes and BEFORE manifest.json replacement;
+            # prior manifest and its content-addressed generation must remain intact and loadable!
+            orig_write = tasks._atomic_write_bytes
+            before_manifest_bytes = man_path.read_bytes()
+
+            def _fail_on_manifest(path, data, **kwargs):
+                if Path(path).name == "manifest.json":
+                    raise RuntimeError("injected crash before manifest commit")
+                return orig_write(path, data, **kwargs)
+
+            for folder in (repo_snap, smoke_snap_q1, smoke_snap_q2):
+                (folder / "README.md").write_bytes((uni_text + "v2\n").encode("utf-8"))
+            tasks._atomic_write_bytes = _fail_on_manifest
+            try:
+                with self.assertRaisesRegex(RuntimeError, "injected crash"):
+                    tasks.stage_all(
+                        projects_root=projects,
+                        stage_root=stage_root,
+                        manifest_path=man_path,
+                        pins_dir=pins_dir,
+                        workers=1,
+                        sources=["gemini-cli"],
+                    )
+            finally:
+                tasks._atomic_write_bytes = orig_write
+
+            self.assertEqual(man_path.read_bytes(), before_manifest_bytes)
+            # Old staged generation was NOT overwritten by v2's content-addressed write!
+            c_old = tasks.load_corpus(
+                "gemini-cli",
+                source_mode="staged",
+                projects_root=projects,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                verify_hashes=True,
+            )
+            self.assertEqual(c_old.documents["README.md"].text, uni_text)
+
+    def test_filing_resolver_aliases_and_form_amendments(self) -> None:
+        # Datadog SCHEDULE 13G/A alias must resolve identically to SC 13G/A.
+        dd_meta = {
+            "sec/SC_13G_A/2024-01-29_0001086364-24-005124.pdf": {"form": "SCHEDULE 13G/A", "accession": "0001086364-24-005124"},
+            "sec/SC_13G_A/2024-02-13_0001104659-24-020733.pdf": {"form": "SCHEDULE 13G/A", "accession": "0001104659-24-020733"},
+            "sec/SC_13G_A/2024-02-14_0001193125-24-036262.pdf": {"form": "SC 13G/A", "accession": "0001193125-24-036262"},
+            "sec/SC_13G_A/2024-02-14_0001193125-24-036563.pdf": {"form": "SCHEDULE 13G/A", "accession": "0001193125-24-036563"},
+        }
+        dd_ev = tasks.resolve_datadog_evidence("2024 SC 13G/A filings", set(dd_meta), dd_meta)
+        self.assertEqual(len(dd_ev), 4)
+
+        # ServiceNow 10-K/A must NOT match a plain 10-K filing on the same date, and explicit PDF match must be exact basename.
+        sn_meta = {
+            "sec/10-K/2025-01-30_0001.pdf": {"form": "10-K", "filingDate": "2025-01-30", "primaryDoc": "now-20241231.htm"},
+            "sec/10-K_A/2025-01-30_0002.pdf": {"form": "10-K/A", "filingDate": "2025-01-30", "primaryDoc": "now-20241231a.htm"},
+            "ir/documents/doc_a.pdf": {},
+            "ir/documents/prefix_doc_a.pdf": {},
+        }
+        ev_10ka = tasks.resolve_servicenow_evidence("FY2024 Form 10-K/A filed 2025-01-30", set(sn_meta), sn_meta)
+        self.assertEqual(ev_10ka[0].ids, ("sec/10-K_A/2025-01-30_0002.pdf",))
+        ev_ir = tasks.resolve_servicenow_evidence("Presentation (doc_a.pdf)", set(sn_meta), sn_meta)
+        self.assertEqual(ev_ir[0].ids, ("ir/documents/doc_a.pdf",))
+
+    def test_enable_ocr_false_preserves_hybrid_native_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            projects, anim_root = _build_synthetic_projects(tmp_path)
+            # Only require the normal + thin-cover PDF (keep native cover text when OCR disabled)
+            qbank = projects / "ant-irys/results/ad_hoc_repo_eval/questions.json"
+            qobj = json.loads(qbank.read_text(encoding="utf-8"))
+            qobj[0]["requires_documents"] = ["01-normal-article.pdf", "03-thin-cover-scan.pdf"]
+            qbank.write_text(json.dumps(qobj), encoding="utf-8")
+            tj = projects / "ant-irys/results/smoke_v3/ad_hoc/tasks/animations/q1/task.json"
+            tobj = json.loads(tj.read_text(encoding="utf-8"))
+            tobj["metadata"]["requires_documents"] = ["01-normal-article.pdf", "03-thin-cover-scan.pdf"]
+            tj.write_text(json.dumps(tobj), encoding="utf-8")
+
+            stage_root = tmp_path / "stage_no_ocr"
+            man_path = tmp_path / "git_sim" / "manifest.json"
+            m = tasks.stage_all(
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                workers=1,
+                sources=["animations"],
+                enable_ocr=False,
+            )
+            self.assertEqual(m["corpora"]["animations"]["doc_count"], 2)
+            self.assertEqual(m["corpora"]["animations"]["ocr_doc_count"], 0)
+            c = tasks.load_corpus(
+                "animations",
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                verify_hashes=True,
+            )
+            self.assertIn("Thin Cover Page", c.documents["03-thin-cover-scan.pdf"].text)
+
+    def test_short_mixed_and_watermarked_pdf_ocr_retains_native_text(self) -> None:
+        import fitz
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pdf_path = tmp_path / "watermarked_mixed.pdf"
+            # Page 1: normal native text. Page 2: scanned raster image WITH a tiny native watermark ("Page 2").
+            doc = fitz.open()
+            p1 = doc.new_page(width=612, height=300)
+            p1.insert_text((48, 120), "Native Page One Content Alpha 101.", fontsize=18)
+
+            tmp_img = fitz.open()
+            tp = tmp_img.new_page(width=612, height=300)
+            tp.insert_text((48, 120), "SCANNED WATERMARKED VALUE 559", fontsize=22)
+            png_bytes = tp.get_pixmap(dpi=150).tobytes("png")
+            tmp_img.close()
+
+            p2 = doc.new_page(width=612, height=300)
+            p2.insert_image(p2.rect, stream=png_bytes)
+            p2.insert_text((48, 280), "Page 2", fontsize=10)
+            doc.save(pdf_path)
+            doc.close()
+
+            raw = pdf_path.read_bytes()
+            row = tasks._extract_from_verified_bytes(
+                doc_id="watermarked_mixed.pdf",
+                rel_source="watermarked_mixed.pdf",
+                title="watermarked mixed",
+                extra_meta={},
+                raw_bytes=raw,
+                raw_sha=tasks._sha256_bytes(raw),
+                suffix=".pdf",
+            )
+            self.assertEqual(row["status"], "needs_ocr")
+            self.assertEqual(row["ocr_pages"], [1])
+            done = tasks._finalize_ocr_row(row, ocr_cache_dir=None, workers=1, dpi=tasks.OCR_DPI)
+            self.assertEqual(done["status"], "admitted")
+            self.assertIn("Native Page One Content", done["text"])
+            self.assertIn("Page 2", done["text"])
+            self.assertIn("559", done["text"])
+
+    def test_fresh_process_schema_identity_and_security_edge_cases(self) -> None:
+        # Verify class identity with `is` in BOTH import orders in fresh subprocesses.
+        code_a = (
+            f"import sys; sys.path.insert(0, {str(ATLAS_ROOT / 'bench')!r}); "
+            f"import schema as S; sys.path.insert(0, {str(HERE)!r}); import tasks as T; "
+            "assert T.Corpus is S.Corpus and T.Task is S.Task and T.Document is S.Document"
+        )
+        code_b = (
+            f"import sys; sys.path.insert(0, {str(HERE)!r}); import tasks as T; "
+            f"sys.path.insert(0, {str(ATLAS_ROOT / 'bench')!r}); import schema as S; "
+            "assert T.Corpus is S.Corpus and T.Task is S.Task and T.Document is S.Document"
+        )
+        for script in (code_a, code_b):
+            cp = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True)
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+
+        # Reject parent-traversal '..' before abspath collapsing.
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "parent-traversal"):
+                tasks._assert_no_links_in_ancestors(tpath / "sub" / ".." / "other")
+
+            # Reject concurrent manifest commit lock.
+            with tasks._ManifestCommitLock(tpath):
+                with self.assertRaisesRegex(RuntimeError, "Concurrent manifest publication lock"):
+                    with tasks._ManifestCommitLock(tpath):
+                        pass
+
+            # Reject cross-source task_json_relpath spoofing!
+            projects, anim_root = _build_synthetic_projects(tpath)
+            stage_root = tpath / "stage_out"
+            man_path = tpath / "git_sim" / "manifest.json"
+            pins_dir = tpath / "git_sim" / "pins"
+            tasks.stage_all(
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+                workers=1,
+                sources=["gemini-cli", "animations"],
+            )
+            tampered_man = json.loads(man_path.read_text(encoding="utf-8"))
+            gc_task = next(t for t in tampered_man["tasks"] if t["id"] == "gemini-cli/q1")
+            gc_task["task_json_relpath"] = "animations/q1/task.json"
+            bad_man_path = tpath / "git_sim" / "bad_manifest.json"
+            bad_man_path.write_text(json.dumps(tampered_man), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "task_json_relpath"):
+                tasks.load_corpus(
+                    "gemini-cli",
+                    projects_root=projects,
+                    animations_root=anim_root,
+                    stage_root=stage_root,
+                    manifest_path=bad_man_path,
+                    pins_dir=pins_dir,
+                    verify_hashes=False,
+                )
+
+            # build_independent_packet supports reopened excerpts + explicit unresolved markers.
+            c_gc = tasks.load_corpus(
+                "gemini-cli",
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                pins_dir=pins_dir,
+            )
+            pkt = tasks.build_independent_packet(c_gc, c_gc.tasks[0], unresolved_needs=("tools.txt",))
+            by_need = {p["need"]: p for p in pkt}
+            self.assertIn("max_turns=8", by_need["README.md"]["excerpts"][0]["excerpt"])
+            self.assertNotIn("unresolved", by_need["README.md"])
+            self.assertEqual(by_need["tools.txt"]["unresolved"], "tools.txt")
+            self.assertEqual(by_need["tools.txt"]["excerpts"], [])
+
 
 class TestLiveIrysStage2TaskSet(unittest.TestCase):
     """Integration tests over all 6 staged Stage-2 corpora and 126 admitted tasks."""
@@ -614,7 +1119,6 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.manifest = tasks.load_manifest()
-        cls.bench_schema = _load_module_from_path("test_live_bench_schema", BENCH_SCHEMA_PATH)
 
     def test_schema_identity(self) -> None:
         self.assertEqual(Path(tasks.schema.__file__).resolve(), BENCH_SCHEMA_PATH)
@@ -780,27 +1284,50 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
 
     def test_privacy_no_private_or_forbidden_strings_in_git_artifacts(self) -> None:
         self.assertFalse((HERE / "pins" / "animations.json").exists())
-        git_blobs = [(HERE / "manifest.json").read_text(encoding="utf-8")]
-        for pin_file in sorted((HERE / "pins").glob("*.json")):
-            git_blobs.append(pin_file.read_text(encoding="utf-8"))
+        expected_pins = {
+            f"{src}.json" for src in tasks.SOURCES if tasks.SOURCE_CONFIGS[src].publish_file_list_in_git
+        }
+        actual_pins = {p.name for p in (HERE / "pins").iterdir()}
+        self.assertEqual(actual_pins, expected_pins)
+        git_blobs = [tasks._read_verified_bytes(Path("manifest.json"), root=HERE)[0].decode("utf-8")]
+        for pin_name in sorted(expected_pins):
+            git_blobs.append(tasks._read_verified_bytes(Path(pin_name), root=HERE / "pins")[0].decode("utf-8"))
         combined = "\n".join(git_blobs)
-        for forbidden_leak in (
-            "James Wang.pdf",
-            "Cost of Transformers.pdf",
-            "oss business.pdf",
-            "weka deepdive.pdf",
-            "Why you should Don Quixote",
-            "differential-evolution",
-            "evaluate_diffusion_selector_holdout",
-            "~$19-09-19",
-        ):
-            self.assertNotIn(forbidden_leak, combined)
+        # No Office temp lock names or forbidden file paths may appear in git artifacts.
+        self.assertNotIn("~$", combined)
+        self.assertNotRegex(combined, r"(?i)[A-Za-z0-9_/-]*(?:holdout|sealed)[A-Za-z0-9_.-]*\.(?:py|txt|pdf|md|json)")
+        for ex in self.manifest["excluded_tasks"]:
+            self.assertNotIn("required_forbidden_files", ex)
+        for cmeta in self.manifest["corpora"].values():
+            summary = cmeta["excluded_files_summary"]
+            self.assertEqual(set(summary), {"total", "by_reason"})
+            self.assertIsInstance(summary["total"], int)
+            self.assertTrue(all(isinstance(v, int) for v in summary["by_reason"].values()))
+        for pin_name in sorted(expected_pins):
+            pobj, _ = tasks._read_verified_json(Path(pin_name), root=HERE / "pins")
+            for fentry in pobj["files"]:
+                self.assertTrue(tasks.allowed(Path(fentry["id"])), fentry["id"])
+                self.assertTrue(tasks.allowed(Path(fentry["relpath"])), fentry["relpath"])
+        # Dynamically load every private animations filename and task text from staged/live private storage
+        # outside git and assert ZERO of them appear in git-tracked manifest.json or pins/*.json.
+        anim_meta = self.manifest["corpora"]["animations"]
+        anim_fman = tasks._load_file_manifest(
+            "animations",
+            anim_meta,
+            verify_hashes=True,
+            verify_both_copies=False,
+        )
+        self.assertGreater(len(anim_fman["files"]), 400)
+        for fentry in anim_fman["files"]:
+            self.assertNotIn(fentry["id"], combined, f"Private animations filename leaked: {fentry['id']}")
+        anim_corpus = tasks.load_corpus("animations", source_mode="staged", verify_hashes=True)
+        for atask in anim_corpus.tasks:
+            self.assertNotIn(atask.question[:48], combined, f"Private animations question leaked: {atask.id}")
         for tentry in self.manifest["tasks"]:
             if tentry["source"] == "animations":
                 self.assertIsNone(tentry["cross_domain_angle"])
                 self.assertNotIn("evidence", tentry)
                 self.assertFalse(tentry["external_judge_ok"])
-        anim_meta = self.manifest["corpora"]["animations"]
         self.assertFalse(anim_meta["external_judge_ok"])
         self.assertFalse(anim_meta["publish_file_list_in_git"])
         self.assertIsNone(anim_meta["git_pin_relpath"])
@@ -811,7 +1338,10 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             dst_stage = tmp_root / "stage" / cmeta["staged_relpath"]
-            shutil.copytree(src_stage, dst_stage)
+            dst_stage.mkdir(parents=True, exist_ok=True)
+            for fname in ("documents.jsonl", "file_manifest.json"):
+                raw, _ = tasks._read_verified_bytes(Path(fname), root=src_stage)
+                (dst_stage / fname).write_bytes(raw)
 
             # 1. Tamper documents.jsonl -> exact SHA-256 mismatch
             docs_file = dst_stage / "documents.jsonl"
@@ -828,7 +1358,8 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
             bad_pins = tmp_root / "pins"
             bad_pins.mkdir()
             pin_copy = bad_pins / "gemini-cli.json"
-            pin_copy.write_bytes((HERE / "pins" / "gemini-cli.json").read_bytes() + b" ")
+            pin_raw, _ = tasks._read_verified_bytes(Path("gemini-cli.json"), root=HERE / "pins")
+            pin_copy.write_bytes(pin_raw + b" ")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 tasks.load_corpus(
                     "gemini-cli",
@@ -839,32 +1370,12 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
 
             # 3. Tamper manifest external_judge_ok for animations -> exact policy mismatch
             bad_manifest = tmp_root / "manifest.json"
-            m_copy = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+            m_raw, _ = tasks._read_verified_bytes(Path("manifest.json"), root=HERE)
+            m_copy = json.loads(m_raw.decode("utf-8"))
             m_copy["corpora"]["animations"]["external_judge_ok"] = True
             bad_manifest.write_text(json.dumps(m_copy), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "disagrees with policy"):
                 tasks.load_corpus("animations", manifest_path=bad_manifest, verify_hashes=True)
-
-            # 4. Tamper live source file -> exact SHA-256 mismatch
-            live_src = (
-                tasks.DEFAULT_PROJECTS_ROOT
-                / "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/source_documents"
-            )
-            fake_projects = tmp_root / "projects"
-            fake_snap = (
-                fake_projects
-                / "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/source_documents"
-            )
-            shutil.copytree(live_src, fake_snap)
-            readme = fake_snap / "README.md"
-            readme.write_text(readme.read_text(encoding="utf-8") + "\ntamper\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                tasks.load_corpus(
-                    "gemini-cli",
-                    source_mode="live",
-                    projects_root=fake_projects,
-                    verify_hashes=True,
-                )
 
 
 if __name__ == "__main__":

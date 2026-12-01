@@ -167,6 +167,9 @@ def build_icici(arm, text, udoc, M, idx, Lv, channels=("key",), dense_tau=None):
     reis = {x for r in supersession_overlay() if r["derived_status"] == "likely_superseded_reissue"
             for x in [r["doc_id"], *r["superseded_by"]] if dsplit.get(x) == "fit"}
     tS = np.asarray(Lv[[first[d] for d in reis if d in first]], np.float32) @ W[kE]
+    thr = thr.copy()
+    if arm == "lda":
+        thr[kS] = 0.20   # confirmed-edge bar chosen on fit (teacher hits 20/87 vs 90/5528 clean docs demoted)
     R = Register(text, udoc, docs, idx, Lv, W, thr, bind_thr=min(bind, float(thr[kS])),
                  title_thr=float(np.quantile(tS, 0.20)), cand_tau=0.98)
     R.knobs = dict(bind_thr=R.bind_thr, title_thr=R.title_thr, cand_tau=R.cand_tau, thr=thr.tolist())
@@ -206,7 +209,7 @@ def cmd_icici(a):
     enc = Encoder()
     Q = {q: enc([QPREFIX + s])[0] for q, s in QUESTIONS.items()}
     for arm in ("lda", "proto", "rand"):
-        for channels in (("key",), ("key", "dense")):
+        for channels in (("key",),):
             if arm != "lda" and channels != ("key",):
                 continue
             tag = arm + "+" + "+".join(channels)

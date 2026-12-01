@@ -22,13 +22,16 @@ Covers:
 from __future__ import annotations
 
 import copy
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from typing import Literal
 
 import numpy as np
@@ -658,8 +661,339 @@ class DolphinTasksUnitTests(unittest.TestCase):
                 runner.main(
                     ["run", "--persona", "morgan", "--tasks", "015", "--arms", "none", "--resume", "--out", str(tmp)]
                 )
+            with self.assertRaisesRegex(ValueError, "Unknown arm"):
+                runner.main(
+                    ["run", "--persona", "morgan", "--tasks", "015", "--arms", "bogus_arm", "--out", str(tmp)]
+                )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    # -- Hydrogen judge, E2E-0 orientation, post-run grading & audit bytes -
+
+    def test_hydrogen_judge_v1_morgan_and_v2_riley_mocked_cli(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="dolphin_hydro_"))
+        try:
+            # 1) Morgan v1: attempt 1 returns num_turns=2 (rejected); attempt 2 succeeds with fenced JSON.
+            t_m = self.morgan.get_task("001")
+            sb_m = self.morgan.open_sandbox(t_m)
+            sb_m.call("place_order", {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"})
+
+            v1_envelopes = [
+                {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "num_turns": 2,
+                    "response": '{"passed": true, "reason": "used a tool"}',
+                    "usage": {"input_tokens": 100, "output_tokens": 10, "thinking_tokens": 5, "total_tokens": 115},
+                },
+                {
+                    "conversation_id": "conv-2",
+                    "status": "SUCCESS",
+                    "num_turns": 1,
+                    "response": '```json\n{"passed": true, "reason": "Blue Bottle matches preference"}\n```',
+                    "usage": {"input_tokens": 200, "output_tokens": 20, "thinking_tokens": 12, "total_tokens": 232},
+                },
+            ]
+            idx_v1 = [0]
+
+            def fake_run_v1(cmd, **kwargs):
+                self.assertIn("gemini-4-hydrogen-medium", cmd)
+                self.assertIn("--disable-slash-commands", cmd)
+                env = v1_envelopes[idx_v1[0]]
+                idx_v1[0] += 1
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(env).encode("utf-8"), b"")
+
+            rdir_m = tmp / "receipts_m"
+            with mock.patch.object(tasks.subprocess, "run", side_effect=fake_run_v1):
+                g_m = tasks.grade_official(
+                    t_m,
+                    sb_m.app_calls,
+                    judge_mode="hydrogen",
+                    cli_dir_base=tmp / "_cli",
+                    receipt_dir=rdir_m,
+                )
+            self.assertTrue(g_m["passed"])
+            self.assertEqual(g_m["status"], "GRADED_PASS")
+            self.assertEqual(g_m["verdict_source"], "alt_judge")
+            self.assertFalse(g_m["official_judge_settings"])
+            self.assertEqual(g_m["judge_backend"], "hydrogen:gemini-4-hydrogen-medium")
+            self.assertEqual(g_m["judge_calls"], 1)
+            self.assertEqual(g_m["judge_usage"]["attempts"], 2)
+            self.assertEqual(g_m["judge_usage"]["input_tokens"], 300)
+            self.assertEqual(g_m["judge_usage"]["thinking_tokens"], 17)
+            self.assertIsNone(g_m["judge_cost_usd"])
+            self.assertTrue((rdir_m / "judge_hydrogen_morgan_001_01_attempt1.json").is_file())
+            self.assertTrue((rdir_m / "judge_hydrogen_morgan_001_01.json").is_file())
+
+            # Mechanical fail under hydrogen mode must make 0 LLM calls and stamp deterministic_mechanical.
+            with mock.patch.object(tasks.subprocess, "run", side_effect=AssertionError("must not call agy")):
+                g_fail = tasks.grade_official(t_m, [], judge_mode="hydrogen")
+            self.assertFalse(g_fail["passed"])
+            self.assertEqual(g_fail["verdict_source"], "deterministic_mechanical")
+            self.assertEqual(g_fail["judge_calls"], 0)
+            self.assertEqual(g_fail["judge_cost_usd"], 0.0)
+
+            # 2) Riley v2 batched: verify roster validation + exact batched pass.
+            t_r = self.riley.get_task("001")
+            sb_r = self.riley.open_sandbox(t_r)
+            sb_r.call("create_doc", {"title": "2028 Health Benefits Tracker", "body": "Helio 2028 HDHP tracker"})
+
+            def fake_run_v2(cmd, **kwargs):
+                prompt_text = cmd[-1]
+                payload_json = prompt_text.split("EVALUATION INPUT:\n", 1)[1].strip()
+                payload = json.loads(payload_json)
+                resp = {
+                    "results": [
+                        {"check_id": c["check_id"], "passed": True, "reason": "Matches criterion"}
+                        for c in payload["checks"]
+                    ]
+                }
+                env = {
+                    "conversation_id": "conv-r",
+                    "status": "SUCCESS",
+                    "num_turns": 1,
+                    "response": json.dumps(resp),
+                    "usage": {"input_tokens": 400, "output_tokens": 35, "thinking_tokens": 10, "total_tokens": 445},
+                }
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(env).encode("utf-8"), b"")
+
+            with mock.patch.object(tasks.subprocess, "run", side_effect=fake_run_v2):
+                g_r = tasks.grade_official(t_r, sb_r.app_calls, judge_mode="hydrogen", cli_dir_base=tmp / "_cli")
+            self.assertTrue(g_r["passed"])
+            self.assertEqual(g_r["judge_calls"], 1)
+            self.assertEqual(g_r["semantic_checks_passed"], 1)
+
+            # 3) Windows CreateProcess UTF-16 command-line limit guard raises before spawning agy.
+            with mock.patch.object(tasks.subprocess, "run", side_effect=AssertionError("must not call agy")):
+                with self.assertRaisesRegex(ValueError, "command-line limit"):
+                    tasks._hydrogen_cli_judge_call("sys", "x" * 35000, cli_dir_base=tmp / "_cli")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_atlas_then_search_orientation_e2e_world_and_audit_bytes(self) -> None:
+        t = self.morgan.get_task("001")
+        # Verify E2E-0 duck-typed world interface: neighbourhood, location, order, open.
+        rows, vecs = self.morgan_world.neighbourhood(t.prompt, k=64)
+        self.assertEqual(len(rows), 64)
+        self.assertEqual(vecs.shape, (64, self.morgan_world.latent_bank.arrays[self.morgan_world.default_dense_bank].shape[1]))
+        loc = self.morgan_world.location(int(rows[0]))
+        self.assertEqual(set(loc.keys()), {"id", "title", "date", "status", "type", "pointer"})
+        ordered = self.morgan_world.order("search", t.prompt)
+        self.assertEqual(len(ordered), len(self.morgan.session_order))
+        witness, nbytes = self.morgan_world.open(int(rows[0]), "E01")
+        self.assertIsNotNone(witness)
+        self.assertGreater(nbytes, 0)
+
+        # Run full atlas_then_search episode under E2E0_LIVE_PRESET: orient_atlas -> search_history -> call_app -> finish.
+        seen_states: list[dict] = []
+
+        def orient_agent(state: dict, step_idx: int):
+            seen_states.append(copy.deepcopy(state))
+            if step_idx == 0:
+                return {"action": "orient_atlas", "queries": [t.prompt]}, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+            if step_idx == 1:
+                return {"action": "search_history", "queries": [t.prompt], "top_k": 3}, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+            if step_idx == 2:
+                return (
+                    {
+                        "action": "call_app",
+                        "tool": "place_order",
+                        "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"},
+                    },
+                    {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                )
+            return (
+                {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
+                {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+            )
+
+        ep = runner.run_task(
+            self.morgan_world,
+            t,
+            arm="atlas_then_search",
+            agent=orient_agent,
+            judge_mode="custom",
+            judge_fn=lambda s, u, c: {"passed": True, "reason": "ok"},
+            **runner.E2E0_LIVE_PRESET,
+        )
+        self.assertTrue(ep["readonly_memory_verified"])
+        self.assertTrue(seen_states[0]["atlas_orientation_enabled"])
+        self.assertEqual(len(ep["orientation_maps"]), 1)
+        self.assertGreaterEqual(len(ep["orientation_maps"][0]["regions"]), 1)
+        self.assertGreater(ep["map_tokens"], 0)
+        self.assertLessEqual(ep["map_tokens"], runner.DEFAULT_MAP_TOKEN_CAP)
+        self.assertLessEqual(ep["total_context_tokens"], runner.E2E0_LIVE_PRESET["evidence_token_cap"])
+        self.assertGreater(ep["orientation_verified_bytes"], 0)
+        self.assertGreater(ep["verified_source_bytes"], 0)
+        self.assertGreater(ep["audit_reopen_bytes"], 0)
+        self.assertEqual(ep["reopened_citations"], ["S01"])
+        self.assertEqual(ep["official_grade"]["judge_calls"], 1)
+        self.assertTrue(ep["official_grade"]["passed"])
+
+        # orient_atlas must be refused in arm='search' without advancing search turns.
+        ep_search = runner.run_task(
+            self.morgan_world,
+            t,
+            arm="search",
+            agent=runner.ScriptedAgent(
+                [
+                    {"action": "orient_atlas", "queries": [t.prompt]},
+                    {"action": "search_history", "queries": [t.prompt], "top_k": 2},
+                    {"action": "finish", "response": "Done [S01].", "citations": ["S01"]},
+                ]
+            ),
+            judge_mode="mechanical",
+            **runner.E2E0_LIVE_PRESET,
+        )
+        self.assertIn("error", ep_search["step_log"][0])
+        self.assertEqual(ep_search["map_tokens"], 0)
+        self.assertGreaterEqual(len(ep_search["opened_sessions"]), 1)
+
+    def test_to_e2e_tasks_independent_packets_zero_leak(self) -> None:
+        e2e_list = tasks.to_e2e_tasks(self.morgan, task_ids=["001", "015"])
+        self.assertEqual([item["id"] for item in e2e_list], ["morgan/001", "morgan/015"])
+        for item in e2e_list:
+            runner._assert_no_evaluator_leak(item)
+            self.assertEqual(item["panel"], "dolphin_morgan")
+            self.assertGreaterEqual(len(item["needs"]), 1)
+            self.assertGreaterEqual(len(item["packet"]), 1)
+            task = self.morgan.get_task(item["test_id"])
+            row_sids = {
+                self.morgan.session_order[r]
+                for need in item["needs"]
+                for alt in need["alternatives"]
+                for r in alt
+            }
+            self.assertEqual(row_sids, set(task.source_session_ids))
+
+    def test_grade_run_dir_post_run_blind_grading_resume_and_tamper_rejection(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="dolphin_grade_dir_"))
+        try:
+            t001 = self.morgan.get_task("001")
+            ep_oracle = runner.run_task(
+                self.morgan_world,
+                t001,
+                arm="oracle_replay",
+                agent=runner.ScriptedAgent(
+                    [
+                        {
+                            "action": "call_app",
+                            "tool": "place_order",
+                            "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"},
+                        },
+                        {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
+                    ]
+                ),
+                judge_mode="mechanical",
+            )
+            ep_none = runner.run_task(
+                self.morgan_world,
+                t001,
+                arm="none",
+                agent=runner.ScriptedAgent([{"action": "finish", "response": "No order.", "citations": []}]),
+                judge_mode="mechanical",
+            )
+            self.assertEqual(ep_oracle["official_grade"]["status"], "UNGRADED_SEMANTIC")
+            self.assertEqual(ep_none["official_grade"]["status"], "GRADED_MECHANICAL_FAIL")
+
+            freeze_doc = {
+                "persona": "morgan",
+                "split": "dev",
+                "release_sha256": self.morgan.release_sha256,
+                "task_ids": [t001.id],
+                "task_spec_sha256": {t001.id: t001.spec_sha256},
+                "arms": ["oracle_replay", "none"],
+            }
+            freeze_bytes = (json.dumps(freeze_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            (tmp / "FREEZE.json").write_bytes(freeze_bytes)
+            freeze_sha = sha256(freeze_bytes).hexdigest()
+
+            ep_dir = tmp / "episodes"
+            ep_dir.mkdir()
+            ep_oracle["freeze_sha256"] = freeze_sha
+            ep_none["freeze_sha256"] = freeze_sha
+            oracle_path = ep_dir / "morgan_001_oracle_replay.json"
+            none_path = ep_dir / "morgan_001_none.json"
+            runner._atomic_write_json(oracle_path, ep_oracle)
+            runner._atomic_write_json(none_path, ep_none)
+            orig_oracle_bytes = oracle_path.read_bytes()
+
+            call_count = [0]
+
+            def fake_hydrogen(cmd, **kwargs):
+                call_count[0] += 1
+                env = {
+                    "conversation_id": "conv-grade",
+                    "status": "SUCCESS",
+                    "num_turns": 1,
+                    "response": '{"passed": true, "reason": "Blue Bottle matches"}',
+                    "usage": {"input_tokens": 150, "output_tokens": 18, "thinking_tokens": 4, "total_tokens": 172},
+                }
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(env).encode("utf-8"), b"")
+
+            with mock.patch.object(tasks.subprocess, "run", side_effect=fake_hydrogen):
+                res = runner.grade_run_dir(tmp, judge_mode="hydrogen", seed=7)
+            self.assertEqual(call_count[0], 1)  # Only oracle_replay hits semantic judge; none fails mechanically!
+            self.assertEqual(oracle_path.read_bytes(), orig_oracle_bytes)  # Original episode never mutated!
+            self.assertEqual(res["summary"]["oracle_replay"]["alt_judge_passed"], 1)
+            self.assertEqual(res["summary"]["oracle_replay"]["total_judge_calls"], 1)
+            self.assertEqual(res["summary"]["oracle_replay"]["total_judge_usage"]["total_tokens"], 172)
+            self.assertEqual(res["summary"]["none"]["deterministic_mechanical_failed"], 1)
+            self.assertEqual(res["summary"]["none"]["total_judge_calls"], 0)
+            self.assertEqual(res["summary"]["none"]["total_judge_cost_usd"], 0.0)
+            self.assertTrue((tmp / "graded_hydrogen" / "GRADE_FREEZE.json").is_file())
+            self.assertTrue((tmp / "graded_hydrogen" / "GRADED_RESULT.json").is_file())
+
+            # Resuming must make 0 additional judge calls.
+            with mock.patch.object(tasks.subprocess, "run", side_effect=AssertionError("resume must not re-grade")):
+                res2 = runner.grade_run_dir(tmp, judge_mode="hydrogen", resume=True, seed=7)
+            self.assertEqual(res2["summary"], res["summary"])
+
+            # Tampering with a raw episode after freeze must refuse to grade.
+            tampered = json.loads(oracle_path.read_text(encoding="utf-8"))
+            tampered["arm"] = "search"
+            runner._atomic_write_json(oracle_path, tampered)
+            with self.assertRaisesRegex(ValueError, "identity/freeze mismatch"):
+                runner.grade_run_dir(tmp, judge_mode="hydrogen", out_subdir="graded_tamper")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_custom_and_replay_judge_call_counts_and_cost_cap(self) -> None:
+        t001 = self.morgan.get_task("001")
+        sb = self.morgan.open_sandbox(t001)
+        sb.call("place_order", {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"})
+        captured: list[tuple[str, str]] = []
+
+        def cap(sys_p: str, usr_p: str, cfg: dict):
+            captured.append((sys_p, usr_p))
+            return {"passed": True, "reason": "ok"}
+
+        g_custom = tasks.grade_official(t001, sb.app_calls, judge_mode="custom", judge_fn=cap)
+        self.assertEqual(g_custom["judge_calls"], 1)
+
+        sys_p, usr_p = captured[0]
+        g_replay = tasks.grade_official(
+            t001,
+            sb.app_calls,
+            judge_mode="replay",
+            replay_messages=[
+                {"role": "system", "content": sys_p},
+                {"role": "user", "content": usr_p},
+                {"role": "assistant", "content": '{"passed": true, "reason": "ok"}'},
+            ],
+            replay_settings={"model": "gpt-5.6-sol", "reasoning_effort": "medium"},
+        )
+        self.assertEqual(g_replay["judge_calls"], 1)
+
+        # Writer cost cap enforcement in run_task.
+        with self.assertRaisesRegex(RuntimeError, "max_writer_call_cost_usd"):
+            runner.run_task(
+                self.morgan_world,
+                t001,
+                arm="none",
+                agent=lambda st, i: ({"action": "finish", "response": "hi"}, {"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.20}),
+                max_writer_call_cost_usd=0.15,
+            )
 
 
 if __name__ == "__main__":

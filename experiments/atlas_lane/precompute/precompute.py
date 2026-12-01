@@ -722,7 +722,7 @@ def verify_and_finalize_bank(
     return meta
 
 
-def encode_isolated_slice(tok, model, settings: dict, texts: list[str], thermal_pace):
+def encode_isolated_slice(tok, model, settings: dict, texts: list[str], thermal_pace, deadline: float | None = None):
     import torch
 
     prefix = settings["doc_prefix"]
@@ -736,12 +736,16 @@ def encode_isolated_slice(tok, model, settings: dict, texts: list[str], thermal_
     out = np.empty((n, dim), dtype=np.float16)
     attended = 0
     at_limit = 0
+    done = 0
     t0 = time.monotonic()
 
-    # Tokenize in 8192-unit blocks, sort each block by exact token length for minimal padding waste
+    # Tokenize in 8192-unit blocks, sort each block by exact token length for minimal padding waste.
+    # Check deadline between every micro-block (~1.5s BGE, ~25s Nomic) so --max-seconds is tightly honored.
     micro = 8192
     with torch.inference_mode():
         for m_lo in range(0, n, micro):
+            if done > 0 and deadline is not None and time.monotonic() >= deadline:
+                break
             check_ram_guard()
             m_hi = min(n, m_lo + micro)
             raw_texts = [prefix + texts[i] for i in range(m_lo, m_hi)] if prefix else texts[m_lo:m_hi]
@@ -778,11 +782,13 @@ def encode_isolated_slice(tok, model, settings: dict, texts: list[str], thermal_
                     out[m_lo + k] = vecs[row_idx]
                 thermal_pace(target_c=82, sync_cuda=False)
                 pos += count
+            done = m_hi
 
-    return out, {
+    return out[:done], {
         "attended_tokens": attended,
         "at_token_limit": at_limit,
         "seconds": time.monotonic() - t0,
+        "done_units": done,
     }
 
 
@@ -979,10 +985,11 @@ def encode_bank_chunk(
                 u_lo = progress["next_unit"]
                 u_hi = min(n_units, u_lo + slice_units)
                 texts = corpus.unit_texts(u_lo, u_hi)
-                vecs, stats = encode_isolated_slice(tok, model, settings, texts, thermal_pace)
-                mm[u_lo:u_hi] = vecs
+                vecs, stats = encode_isolated_slice(tok, model, settings, texts, thermal_pace, deadline=deadline)
+                u_done_hi = u_lo + stats["done_units"]
+                mm[u_lo:u_done_hi] = vecs
                 mm.flush()
-                progress["next_unit"] = u_hi
+                progress["next_unit"] = u_done_hi
                 progress["encode_wall_s"] += stats["seconds"]
                 progress["attended_tokens"] += stats["attended_tokens"]
                 progress["at_token_limit"] += stats["at_token_limit"]
@@ -994,17 +1001,19 @@ def encode_bank_chunk(
                 )
                 chunk_tokens += stats["attended_tokens"]
                 atomic_write_json(prog_path, progress)
-                rate = (u_hi - u_lo) / max(stats["seconds"], 1e-6)
+                rate = stats["done_units"] / max(stats["seconds"], 1e-6)
                 print(
-                    f"[encode] {corpus.name}/{encoder}: units {u_lo}..{u_hi}/{n_units} "
-                    f"({100.0 * u_hi / n_units:.1f}%) {stats['seconds']:.1f}s ({rate:.0f} u/s)",
+                    f"[encode] {corpus.name}/{encoder}: units {u_lo}..{u_done_hi}/{n_units} "
+                    f"({100.0 * u_done_hi / n_units:.1f}%) {stats['seconds']:.1f}s ({rate:.0f} u/s)",
                     flush=True,
                 )
+                if u_done_hi < u_hi:
+                    break
         else:
             # Late chunking: slice by whole documents so every unit's windows lie strictly within one slice.
-            # Choose doc batch targeting ~slice_target_windows windows (estimate ~1 window per 5000 UTF-8 bytes)
-            target_bytes = int(settings["slice_target_windows"]) * 5000
-            max_slice_units = 150000
+            # Cap slice window budget at 250 (~45-60s) so --max-seconds is tightly honored without changing settings_sha256.
+            target_bytes = min(int(settings["slice_target_windows"]), 250) * 5000
+            max_slice_units = 75000
             while progress["next_doc"] < n_docs:
                 if progress["next_unit"] > chunk_units_start and time.monotonic() >= deadline:
                     break

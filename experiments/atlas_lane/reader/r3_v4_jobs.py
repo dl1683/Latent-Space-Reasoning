@@ -227,25 +227,27 @@ def self_ram_guard(on_limit=lambda: None):
         guard.join()
 
 
-def cpu_guard(action, *, peak_bytes=4e9):
-    """Acquire the existing CPU lock with an explicit local peak and self-only guard."""
+def cpu_guard(action, *, peak_bytes=4e9, timed=False):
+    """Admit CPU work, taking the shared benchmark lock for timed comparisons."""
     from threadpoolctl import threadpool_limits
 
     while True:
         if memory_used() + peak_bytes <= 50e9:
+            if not timed:
+                break
             try:
-                if cpu_lock.try_acquire_cpu_lock("atlas-reader-v4", allow_gpu_overlap=True,
-                                                 reap_stale=False, timeout=2):
+                if cpu_lock.try_acquire_cpu_lock("atlas-reader-v4", reap_stale=False, timeout=2):
                     break
             except TimeoutError:
                 pass
-        print("Waiting for CPU lock and <=50 GB RAM admission", flush=True)
+        print("Waiting for CPU RAM admission" + (" and benchmark lock" if timed else ""), flush=True)
         time.sleep(5)
+    release = cpu_lock.release_cpu_lock if timed else lambda: None
     try:
-        with self_ram_guard(cpu_lock.release_cpu_lock), threadpool_limits(limits=4):
+        with self_ram_guard(release), threadpool_limits(limits=4):
             return action()
     finally:
-        cpu_lock.release_cpu_lock()
+        release()
 
 
 if __name__ == "__main__":

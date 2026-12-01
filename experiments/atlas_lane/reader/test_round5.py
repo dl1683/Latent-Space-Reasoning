@@ -47,8 +47,7 @@ def test_freeze_accepts_shared_infrastructure_updates(tmp_path, monkeypatch):
 def test_legacy_source_family_screen_checks_filler_and_all_occurrences(monkeypatch, tmp_path):
     old_title = "Same article (edition 2)"
     text = "This specific passage comes from the original fact collection in 2004."
-    ids = data.legacy_sig(old_title + "
-" + text)
+    ids = data.legacy_sig(old_title + "\n" + text)
     p = dict(title=old_title, paragraph_text=text, idx=0)
     rows = [dict(id=f"r{i}", paragraphs=[p]) for i in (0, 1)]
     expected = {"musique_train": [ids], "dolphin_morgan": [], "dolphin_riley": []}
@@ -130,8 +129,7 @@ def write_done(path, claim, **fields):
     row = dict(cmd=claim["cmd"], worker="main", rc=0, s=14, active_gpu_s=7)
     row.update(fields)
     with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row) + "
-")
+        stream.write(json.dumps(row) + "\n")
 
 
 def test_settlement_requires_exact_stage_worker_command_path_digest_and_inputs(tmp_path, queue_fixture):
@@ -214,6 +212,17 @@ def test_manifest_publish_error_does_not_leave_a_reservation(tmp_path, queue_fix
         jobs.record_reservation("fit-1", "train", 60, line, tmp_path / "result.json", {},
                                 batch_epoch="aof (2026-12-01)", manifest=(tmp_path / "manifest.json", {}))
     assert jobs.ledger_state()["outstanding"] == {}
+
+
+def test_cpu_timing_lock_is_only_taken_for_timed_comparisons(monkeypatch):
+    calls = []
+    monkeypatch.setattr(jobs, "memory_used", lambda: 30e9)
+    monkeypatch.setattr(jobs.cpu_lock, "try_acquire_cpu_lock", lambda *a, **k: calls.append("acquire") or True)
+    monkeypatch.setattr(jobs.cpu_lock, "release_cpu_lock", lambda: calls.append("release"))
+    assert jobs.cpu_guard(lambda: "ordinary") == "ordinary"
+    assert calls == []
+    assert jobs.cpu_guard(lambda: "timed", timed=True) == "timed"
+    assert calls == ["acquire", "release"]
 
 
 def test_main_worker_deadline_includes_startup_and_kills_paused_child(monkeypatch):

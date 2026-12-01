@@ -198,7 +198,7 @@ class Register:
     families: dict = field(default_factory=dict)
 
     # ---------------- ingest (query blind)
-    def ingest(self, bind_channels=("key",), dense_tau=None, family_tau=0.90):
+    def ingest(self, bind_channels=("key",), dense_tau=None, family_tau=0.95):
         self.S = event_scores(self.Lv, self.W)
         dl = defaultdict(list)
         for i, u in enumerate(self.line_index[:, 0]):
@@ -235,6 +235,7 @@ class Register:
         for ks in cand.values():
             for k in ks:
                 df[k] += 1
+        self.raw_keys = cand
         self.id_keys = {d: {k for k in ks if df[k] <= KEY_MAX_DOCS} for d, ks in cand.items()}
         self.key_index = defaultdict(set)
         for d, ks in self.id_keys.items():
@@ -301,12 +302,14 @@ class Register:
         """Edition families: documents with an edition event in their envelope, linked by title-line vectors."""
         kE = EVENTS.index("edition")
         cand = sorted(d for d in self.doc_lines if self.flagged(d, kE, header_only=True))
-        self.families = self._cluster(cand, tau)
+        # confirmed editions: near-identical title vector AND a shared raw header identity key (the original
+        # reference number survives re-editions; parallel directions for other entity types do not share it)
+        self.families = self._cluster(cand, tau, need_key=True)
         if self.title_thr is not None:
             cc = sorted(d for d, ls in self.doc_lines.items() if self.S[ls[0], kE] >= self.title_thr)
             self.cand_families = self._cluster(cc, self.cand_tau)
 
-    def _cluster(self, cand, tau):
+    def _cluster(self, cand, tau, need_key=False):
         out = {}
         if len(cand) < 2:
             return out
@@ -326,7 +329,10 @@ class Register:
                 i = parent[i]
             return i
         it = zip(*np.nonzero(np.triu(Sim >= tau, 1))) if Sim is not None else pairs
+        rk = getattr(self, "raw_keys", {})
         for i, j in it:
+            if need_key and not (rk.get(cand[i], set()) & rk.get(cand[j], set())):
+                continue
             parent[f(i)] = f(j)
         groups = defaultdict(list)
         for i, d in enumerate(cand):

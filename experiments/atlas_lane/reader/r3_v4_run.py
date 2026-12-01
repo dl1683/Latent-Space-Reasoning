@@ -59,7 +59,15 @@ def freeze_protocol(_args=None):
 
 def freeze_data(args):
     c.verify(PROTOCOL_FREEZE, args.protocol_sha)
-    receipt = data.verify()
+    write_data_freeze(data.verify(), args.protocol_sha)
+
+
+def write_data_freeze(receipt, protocol_sha):
+    """Publish exactly the bytes covered by the completed source audit."""
+    smoke.check_hash(PROTOCOL_FREEZE, protocol_sha)
+    smoke.check_hash(data.SPLIT, receipt["split_sha256"])
+    for path, digest in receipt["raw_sha256"].items():
+        smoke.check_hash(path, digest)
     blob = split_blob()
     from r3_train import dev_roster
     roster = [[n, i, next(w for w in blob["worlds"] if w["name"] == n)["tasks"][i]["id"]]

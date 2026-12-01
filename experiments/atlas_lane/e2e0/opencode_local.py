@@ -20,7 +20,8 @@ OPENCODE_EXE = STORE / "owner-opencode-cli/opencode.exe"
 OPENCODE_LOCK = STORE / "owner-opencode-cli/package-lock.json"
 MODEL_ROOT = Path.home() / ".ollama/models"
 MODEL_MANIFEST = MODEL_ROOT / "manifests/registry.ollama.ai/library/gemma3/4b"
-HOST_GB = 8
+HOST_GB = 6
+JUDGE_CONTEXT = 12288
 
 
 def configure(directory, address):
@@ -31,7 +32,7 @@ def configure(directory, address):
             "name": "Isolated local judge", "npm": "@ai-sdk/openai-compatible",
             "options": {"baseURL": f"http://{address}/v1", "apiKey": "local-only"},
             "models": {OLLAMA_MODEL: {"name": "Gemma 3 4B local", "tool_call": False,
-                                "limit": {"context": 16384, "output": 512}}},
+                                "limit": {"context": JUDGE_CONTEXT, "output": 512}}},
         }},
     })
 
@@ -62,7 +63,7 @@ def judge_server(directory):
         address = f"127.0.0.1:{sock.getsockname()[1]}"
     env = dict(os.environ, OLLAMA_HOST=address, OLLAMA_MODELS=str(MODEL_ROOT),
                OLLAMA_NO_CLOUD="1", OLLAMA_NOPRUNE="1", OLLAMA_NUM_PARALLEL="1",
-               OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_CONTEXT_LENGTH="16384", OLLAMA_KEEP_ALIVE="30m",
+               OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_CONTEXT_LENGTH=str(JUDGE_CONTEXT), OLLAMA_KEEP_ALIVE="30m",
                CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", ROCR_VISIBLE_DEVICES="-1",
                GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_IGPU_ENABLE="0", OMP_NUM_THREADS="4")
     with (directory / "judge-server.log").open("xb") as log:
@@ -71,15 +72,15 @@ def judge_server(directory):
         owner = psutil.Process(server.pid)
         try:
             owner.cpu_affinity(owner.cpu_affinity()[:4])
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
                 if server.poll() is not None:
                     raise RuntimeError("The owned Ollama backend exited during startup")
                 try:
-                    with urlopen(f"http://{address}/api/tags", timeout=2) as response:
+                    with urlopen(f"http://{address}/api/tags", timeout=5) as response:
                         response.read()
                     break
-                except URLError:
+                except (URLError, TimeoutError):
                     time.sleep(.5)
             else:
                 raise TimeoutError("The owned Ollama backend did not become ready")

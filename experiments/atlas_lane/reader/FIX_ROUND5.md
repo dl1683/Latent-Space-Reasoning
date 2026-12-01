@@ -20,3 +20,22 @@
 Read `origin/research-review` through `9ba443d2` and the latest 15 issue #6 comments at intake. Joint Corpus V0's recurrence ablation fell from 648/648 to 381/648 on supplied structure. Joint Prose V1 tied its calibrated random basis at 256/256. Peer `16ddeec8` had exact restart parity and 0/13 useful two-hop answers. Peer `aca6c81c` made 18/18 annotated pairs geometrically eligible but recovered only 8/13 in its generous fixed-score counterfactual. These results support qualifying the interface using deciding spans and final grounded answers. [Joint Corpus V0](../../joint_corpus_v0/README.md) · [Joint Prose V1](../../joint_prose_v1/README.md) · [Native relation readers](../../gliner_relation_v0/README.md) · [Occurrence repair](../../gliner_relation_v0/OCCURRENCE_REPAIR.md) · [Issue #6](https://github.com/dl1683/Latent-Space-Reasoning/issues/6)
 
 The curated Sutra board `42f4aec6` was listed, searched, read and synthesized. Entries e217 and e422 supplied precedent for identity/fidelity and practical readout diverging. F2's byte-matched exact-span control matched or beat the hybrids in 11/12 gist cells. F3 likewise separates concept-codec fidelity from rollout usefulness. The owner-directed E2E-0 orientation comparison therefore stays first in the resource order. [Board guide](</C:/Users/devan/Projects/AI Moonshots/moonshot-sutra/astra/scout/BLACKBOARD_GUIDE.md>) · [E2E-0 owner addendum](../e2e0/OWNER_ADDENDUM.md)
+
+## Verification
+
+- All **76 reader tests passed** under the four-thread CPU guard (10 Round 2, 40 Round 3, 26 Round 5). The suite took 51.49 s and retained one existing warning in the Round 2 gradient canary. The deadline regression drove the real queue supervisor with a simulated suspended child and launch delay.
+- The full source verifier resolved **9,089/9,089** legacy IDs (3,400 Morgan, 5,128 Riley, 561 MuSiQue) and their contributed units. DEV contains **30,758 units and 397 tasks**, including the independently frozen **24-task** selection roster. The exact article-family replay moved **2/0/1 to 0/0/0** by world. Paragraph, title, fragment and prompt conflicts were all zero. There are 82 short TRAIN/DEV and 7 short DEV/prior exact repeats, all at most seven words. The v2 TRAIN worlds match.
+- The TRAIN head preview used the v2 study's SHA-verified atlas assignments. It selected **192 tasks** (64 per scale) and produced **389 positive and 2,749 negative** region labels across the roster, versus the Round 4 preview's 391 and 2,434. The v4 source-based labels change which tasks qualify. The actual v4 head freeze follows construction of the v4 atlas.
+- The **22** historical control receipts replayed. Best complete-set scores were **42/72** at 100 opens and **25/72** at 2,048 tokens, retaining the component gates of **45/72** and **28/72**.
+
+- The initial DEV rebuild held the CPU benchmark lock for roughly 14 minutes and delayed queue admission. The coordinator flagged this in [COORDINATOR_NOTE.md](COORDINATOR_NOTE.md). The final CPU guard reserves the lock for timed comparisons. Untimed prep and verification retain RAM admission and the self-only 57.5 GB guard. A regression covers both paths.
+- v4 live recursive protocol and data verification passed in 5.74 s. The v3 protocol and data freeze bytes still match the published SHAs. This packet reuses the verified split audit and checks every audited input SHA again before publication.
+
+| Manifest | SHA-256 |
+|---|---|
+| [Protocol v4](R3_PROTOCOL_FREEZE_v4.json) | `709df2a94ce9f2bcb39f020cc6eb3e0e6ba6aac98e6c13e0843ed0c71409e889` |
+| [Data v4](R3_DATA_FREEZE_v4.json) | `9596aeaede0cfd7552605b534a4007956917c8d5a650ffcd950d1a64e3e957a4` |
+
+The study ledger still shows **340.6 historical active GPU seconds spent** with **3,259.4 s remaining** and zero v4 reservations. Round 5 used **0 GPU seconds, 0 training tokens and 0 optimizer steps**. The shared training ledger reports **0 charged seconds and 0 attempts**. Read-only preflight found the thermal heartbeat live and the on-disk guard at 90/85/95 °C (pause/resume/kill). It found no active worker running the v4 adapter. A coordinator-managed worker transition and live preflight are required before a v4 GPU job. The study freeze follows a settled DEV encode.
+
+During verification, upstream advanced through `51e76524`. Its reader note changed CPU lock ownership, and its E2E sentinel separated the current dense-snippet preview from the fuller orientation map. That map distinction is material to the paired reader trial. [Sentinel handoff](../e2e0/SENTINEL_FIXES2.md)

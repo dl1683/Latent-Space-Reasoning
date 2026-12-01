@@ -1,0 +1,230 @@
+{
+  "runtime": {
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.3.5",
+    "torch": "2.12.0.dev20260408+cu128",
+    "transformers": "5.12.1",
+    "tokenizers": "0.22.2",
+    "safetensors": "0.8.0",
+    "scikit-learn": "1.7.2",
+    "psutil": "6.1.1",
+    "threadpoolctl": "3.6.0"
+  },
+  "parents": [
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\R3_PROTOCOL_FREEZE_v4.json"
+  ],
+  "stage": "r3_data",
+  "dev_roster": [
+    [
+      "r3-dev-0",
+      32,
+      "2hop__42998_82000"
+    ],
+    [
+      "r3-dev-0",
+      58,
+      "2hop__129609_82685"
+    ],
+    [
+      "r3-dev-0",
+      80,
+      "2hop__316088_43559"
+    ],
+    [
+      "r3-dev-0",
+      34,
+      "2hop__284910_61952"
+    ],
+    [
+      "r3-dev-0",
+      114,
+      "2hop__129705_738979"
+    ],
+    [
+      "r3-dev-0",
+      45,
+      "2hop__128801_205185"
+    ],
+    [
+      "r3-dev-0",
+      79,
+      "2hop__134243_279044"
+    ],
+    [
+      "r3-dev-0",
+      15,
+      "2hop__142587_552124"
+    ],
+    [
+      "r3-dev-1",
+      25,
+      "2hop__439265_539716"
+    ],
+    [
+      "r3-dev-1",
+      49,
+      "2hop__533517_91422"
+    ],
+    [
+      "r3-dev-1",
+      37,
+      "2hop__143757_829316"
+    ],
+    [
+      "r3-dev-1",
+      132,
+      "2hop__57344_569932"
+    ],
+    [
+      "r3-dev-1",
+      66,
+      "2hop__84926_661405"
+    ],
+    [
+      "r3-dev-1",
+      47,
+      "2hop__718175_127255"
+    ],
+    [
+      "r3-dev-1",
+      59,
+      "2hop__53508_630796"
+    ],
+    [
+      "r3-dev-1",
+      89,
+      "2hop__129962_69002"
+    ],
+    [
+      "r3-dev-2",
+      28,
+      "2hop__145869_77801"
+    ],
+    [
+      "r3-dev-2",
+      44,
+      "2hop__321777_729076"
+    ],
+    [
+      "r3-dev-2",
+      65,
+      "2hop__356281_597362"
+    ],
+    [
+      "r3-dev-2",
+      73,
+      "2hop__305388_224387"
+    ],
+    [
+      "r3-dev-2",
+      119,
+      "2hop__66162_50225"
+    ],
+    [
+      "r3-dev-2",
+      104,
+      "2hop__129127_90527"
+    ],
+    [
+      "r3-dev-2",
+      38,
+      "2hop__153369_465977"
+    ],
+    [
+      "r3-dev-2",
+      3,
+      "2hop__48861_621419"
+    ]
+  ],
+  "worlds": {
+    "r3-dev-0": {
+      "units": 5010,
+      "tasks": 120,
+      "head_eligible": 118
+    },
+    "r3-dev-1": {
+      "units": 5362,
+      "tasks": 139,
+      "head_eligible": 134
+    },
+    "r3-dev-2": {
+      "units": 20386,
+      "tasks": 138,
+      "head_eligible": 134
+    },
+    "r3-train-0": {
+      "units": 5015,
+      "tasks": 100,
+      "head_eligible": 98
+    },
+    "r3-train-1": {
+      "units": 5364,
+      "tasks": 115,
+      "head_eligible": 113
+    },
+    "r3-train-2": {
+      "units": 20385,
+      "tasks": 623,
+      "head_eligible": 598
+    }
+  },
+  "legacy_ids": {
+    "dolphin_morgan": 3400,
+    "dolphin_riley": 5128,
+    "musique_train": 561
+  },
+  "legacy_dev_family_overlap": 0,
+  "verified_conflicts": {
+    "paragraph": 0,
+    "title": 0,
+    "fragment": 0,
+    "prompt": 0
+  },
+  "short_exact_repeats": {
+    "train_dev_exact": 82,
+    "dev_prior_exact": 7,
+    "max_words": 7,
+    "examples": [
+      "2",
+      "8",
+      "a",
+      "b",
+      "billboard hot 100",
+      "billboard hot country songs chart",
+      "billboard ranked it as the no",
+      "blige",
+      "blystone",
+      "brown",
+      "c",
+      "d",
+      "daily",
+      "dr",
+      "e",
+      "edward f",
+      "f",
+      "flynn",
+      "forest service",
+      "g"
+    ],
+    "at_or_above_fragment_words": 0
+  },
+  "sha256": {
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split_v4.json": "8d101a4dea1dda9db24b06819e6abddd3048513d81896d704119dbb7a10c0c24",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split_audit_v4.json": "b88b16bf50019b5f5acb8b81d03e04679b586e2569f32ac0c6fe09ce8329951b",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_legacy_sources_v4.json": "f23838a704584e03a57dac8f6b0ce40e5f2ef1600915600876f2837d431924ed",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split.json": "b4c9534a600eecb0d1cc3e37bd1d40dc2ffa2bc859438ebecc7a178ec7719eff",
+    "C:/Users/devan/.cache/huggingface/hub/datasets--voidful--MuSiQue/snapshots/a7d9f9adf6191604fc67cde318ee1a86fcf7babc/musique_ans_v1.0_train.jsonl": "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a",
+    "C:/Users/devan/lsr_atlas_data/reader/wsp-d2-v4/train.json": "0f3c4a33534d9a4520c4b3d40d15fce20e4a2226f6385c855d0979231d5db04c",
+    "wsp/TRAIN_D2_V4_RECEIPT.json": "634dbd1b5b34bf166530ee90483765a4c3b6c7aeeca2595687c1317388e22d7a",
+    "C:/Users/devan/Projects/benchmarks/dolphinbench/registry/personas/morgan/facts.yaml": "7411cff08535c5f9f10f5944a49f53f1fd282de18b208e98bf75ffe991f82172",
+    "C:/Users/devan/Projects/benchmarks/dolphinbench/registry/personas/morgan/life_sim.yaml": "e1eff9dec21a9896890fab0ea0e33fc0aa0ebcfb340718bd6444a4643d39a51e",
+    "C:/Users/devan/Projects/benchmarks/dolphinbench/registry/personas/riley/facts.yaml": "765d079624b8e302368e07ebdd0363a7e52f83929346220e1603252f5422e232",
+    "C:/Users/devan/Projects/benchmarks/dolphinbench/registry/personas/riley/life_sim.yaml": "5dde4904996511a29532e333eebb7626b70ecbee66f1e35dfc48edd59feef8e7",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/family_train_v2.json": "739db142b45b38c113da5a8e6ccaafc2054f6919a399451f7abb68c28b27acd1",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/family_dev_candidate_v2.json": "e6c93d32355f121929a531d649a31d52a8639599b879ffd6d7518c57bc7b1855",
+    "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/dolphin_alex.json": "63274650bbe53158ca70e3fc212e50150da942c1941f35d406012d831e658383",
+    "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/musique_eval80.json": "984fa9f8e867a3eb2e8308eda3693a832a1320e602b25f7d762b05750e9fe9ea",
+    "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/icici_rehearsal.json": "dd833e4f92ee9e6c60f92281fadf1b2089b6197d449818be13a7e2491b945e94",
+    "R3_PROTOCOL_FREEZE_v4.json": "709df2a94ce9f2bcb39f020cc6eb3e0e6ba6aac98e6c13e0843ed0c71409e889"
+  }
+}

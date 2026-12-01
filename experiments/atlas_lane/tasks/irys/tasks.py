@@ -111,10 +111,15 @@ evidence_units = schema.evidence_units
 is_link = schema.is_link
 read = schema.read
 
+HYDROGEN_MODEL = rubrics.HYDROGEN_MODEL
 RubricSpec = rubrics.RubricSpec
 build_judge_payload = rubrics.build_judge_payload
+enforce_claim_adjudication = rubrics.enforce_claim_adjudication
 render_rubric = rubrics.render_rubric
+score_claims_guarded = rubrics.score_claims_guarded
 to_e2e_claim_case = rubrics.to_e2e_claim_case
+to_hydrogen_item = rubrics.to_hydrogen_item
+validate_hydrogen_grade = rubrics.validate_hydrogen_grade
 
 SOURCES: tuple[str, ...] = (
     "datadog",
@@ -305,6 +310,20 @@ def _is_safe_name(name: str) -> bool:
     return allowed(Path(name))
 
 
+def _is_safe_requirement(source_key: str, req: str) -> bool:
+    """Check safety of a task's ``requires_documents`` entry without opening any target file."""
+    if not isinstance(req, str) or not req.strip():
+        return False
+    if any(ord(ch) < 32 for ch in req) or "~$" in req or KEY_MATERIAL.search(req):
+        return False
+    if source_key in {"datadog", "servicenow"}:
+        # SEC/IR tasks use human-readable filing labels (e.g., "Q4/FY2025 earnings release", "2024 SC 13G/A filings");
+        # resolved document IDs are separately validated against the pinned corpus inventory via _validate_relpath.
+        return allowed(Path(req))
+    # Repo and animations tasks reference exact corpus filenames.
+    return _is_safe_name(req)
+
+
 def _is_safe_entry(path: Path) -> bool:
     if not _is_safe_name(path.name):
         return False
@@ -329,7 +348,10 @@ def _validate_relpath(relpath: str) -> Path:
 
 def _assert_no_links_in_ancestors(path: Path, *, require_exists: bool = False) -> Path:
     """Walk every component of the unresolved absolute path to reject links/reparse points BEFORE resolve()."""
-    abs_path = Path(os.path.abspath(os.fspath(path)))
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        raise ValueError(f"Rejected parent-traversal component '..' in path: {raw_path.name}")
+    abs_path = Path(os.path.abspath(os.fspath(raw_path)))
     if not allowed(abs_path):
         raise ValueError(f"Forbidden path segment: {abs_path.name}")
     parts = abs_path.parts
@@ -369,7 +391,7 @@ def _safe_resolve_under(relpath: str | Path, root: Path) -> Path:
 
 
 def _open_regular_bytes(path: Path, root: Path | None = None) -> tuple[Path, bytes]:
-    """Read a regular, link-free file safely with no-follow semantics where supported."""
+    """Read a regular, link-free file safely with no-follow + inode parity checks."""
     if root is not None:
         if isinstance(path, Path) and not path.is_absolute():
             resolved = _safe_resolve_under(path.as_posix(), root)
@@ -387,14 +409,19 @@ def _open_regular_bytes(path: Path, root: Path | None = None) -> tuple[Path, byt
     else:
         abs_p = _assert_no_links_in_ancestors(Path(path), require_exists=True)
         resolved = checked(abs_p)
-    if _is_reparse_or_link(resolved):
+    lst = os.lstat(resolved)
+    if stat.S_ISLNK(lst.st_mode) or bool(getattr(lst, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError(f"Refused symlink or junction: {resolved.name}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Expected regular file: {resolved.name}")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(resolved), flags)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Expected regular file: {resolved.name}")
+        if lst.st_ino and (fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev):
+            raise ValueError(f"File identity changed between check and open: {resolved.name}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             return resolved, fh.read()
@@ -419,10 +446,15 @@ def _assert_stage_root_outside_repo(stage_root: Path) -> Path:
 def _ensure_safe_dir_under(target_dir: Path, trusted_root: Path, *, forbid_repo: bool = False) -> Path:
     """Create intermediate directories under trusted_root one component at a time without crossing links."""
     root_abs = _assert_no_links_in_ancestors(trusted_root, require_exists=False)
+    if forbid_repo:
+        repo_res = REPO_ROOT.resolve()
+        root_cand = root_abs.resolve()
+        if root_cand == repo_res or root_cand.is_relative_to(repo_res):
+            raise ValueError(f"Refusing to write staged artifact inside git checkout: {root_cand}")
     if not root_abs.exists():
         root_abs.mkdir(parents=True, exist_ok=True)
     root_resolved = _safe_resolve_root(root_abs)
-    abs_target = Path(os.path.abspath(os.fspath(target_dir)))
+    abs_target = _assert_no_links_in_ancestors(target_dir, require_exists=False)
     if not abs_target.is_relative_to(root_resolved):
         if not abs_target.is_relative_to(root_abs):
             raise ValueError(f"Output directory escapes trusted root: {abs_target.name}")
@@ -449,6 +481,43 @@ def _ensure_safe_dir_under(target_dir: Path, trusted_root: Path, *, forbid_repo:
         if resolved_dir == repo_res or resolved_dir.is_relative_to(repo_res):
             raise ValueError(f"Refusing to write staged artifact inside git checkout: {resolved_dir}")
     return resolved_dir
+
+
+class _ManifestCommitLock:
+    """Exclusive lock file serializing manifest and public pin commits."""
+
+    def __init__(self, directory: Path, name: str = ".irys_manifest.lock") -> None:
+        self.directory = directory
+        self.lock_path = directory / name
+        self._acquired = False
+
+    def __enter__(self) -> "_ManifestCommitLock":
+        safe_dir = _safe_resolve_root(self.directory)
+        self.lock_path = safe_dir / self.lock_path.name
+        if _is_reparse_or_link(self.lock_path):
+            raise ValueError(f"Refused symlink/junction commit lock: {self.lock_path.name}")
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(os.fspath(self.lock_path), flags)
+        except FileExistsError:
+            raise RuntimeError(
+                f"Concurrent manifest publication lock active at {self.lock_path}; "
+                "wait for the active stage run or clear a stale lock."
+            ) from None
+        try:
+            os.write(fd, f"pid={os.getpid()}\ntime={time.time():.3f}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        self._acquired = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._acquired:
+            try:
+                if not _is_reparse_or_link(self.lock_path):
+                    self.lock_path.unlink(missing_ok=True)
+            finally:
+                self._acquired = False
 
 
 def _atomic_write_bytes(
@@ -540,6 +609,7 @@ def _default_animations_root(projects_root: Path) -> Path:
         return _safe_resolve_root(Path(env_val))
     proj_resolved = _safe_resolve_root(projects_root)
     smoke_anim = proj_resolved / "ant-irys" / "results" / "smoke_v3" / "ad_hoc" / "tasks" / "animations"
+    _assert_no_links_in_ancestors(smoke_anim, require_exists=False)
     if not _is_reparse_or_link(smoke_anim) and smoke_anim.is_dir():
         smoke_anim_resolved = _safe_resolve_root(smoke_anim)
         for td in sorted(smoke_anim_resolved.iterdir(), key=lambda p: p.name):
@@ -669,9 +739,23 @@ def _ocr_cache_key(raw_sha: str, page_indices: list[int], dpi: int) -> str:
         "rapidocr": _pkg_version("rapidocr-onnxruntime"),
         "rapidocr_fingerprint": _rapidocr_fingerprint(),
         "pymupdf": _pkg_version("PyMuPDF"),
-        "policy": "per_page_ocr_v2",
+        "policy": "per_page_ocr_v3",
     }
     return digest(payload)
+
+
+def _assemble_ocr_body(page_texts: list[str], by_page: dict[int, str]) -> str:
+    """Combine native page text with OCR output without dropping native headers or watermarks."""
+    merged: list[str] = list(page_texts)
+    for idx, ocr_text in by_page.items():
+        if not ocr_text.strip():
+            continue
+        native = merged[idx]
+        if native.strip():
+            merged[idx] = f"{native.rstrip()}\n[Page {idx + 1} OCR]\n{ocr_text}"
+        else:
+            merged[idx] = f"[Page {idx + 1} OCR]\n{ocr_text}"
+    return "\n\n".join(t for t in merged if t.strip())
 
 
 def _run_per_page_ocr(
@@ -683,8 +767,15 @@ def _run_per_page_ocr(
     stage_root: Path | None = None,
     workers: int = 4,
     dpi: int = OCR_DPI,
+    page_texts: list[str] | None = None,
+    trusted_text_sha256: str | None = None,
 ) -> dict[int, str]:
-    """Deterministically OCR specific PDF pages from verified bytes, caching only validated output."""
+    """Deterministically OCR specific PDF pages from verified bytes.
+
+    Accepts a cached OCR result ONLY when a caller supplies ``trusted_text_sha256``
+    (pinned from an already-verified file manifest) and assembling ``(page_texts, pages_map)``
+    reproduces that exact extraction digest; otherwise rebuilds fresh from verified PDF bytes.
+    """
     if not page_indices:
         return {}
     cache_key = _ocr_cache_key(raw_sha, page_indices, dpi)
@@ -694,7 +785,13 @@ def _run_per_page_ocr(
         trusted_stage = _assert_stage_root_outside_repo(stage_root if stage_root is not None else ocr_cache_dir.parent)
         safe_cache_dir = _ensure_safe_dir_under(ocr_cache_dir, trusted_stage, forbid_repo=True)
     cache_file = (safe_cache_dir / f"{cache_key}.json") if safe_cache_dir is not None else None
-    if cache_file is not None and not _is_reparse_or_link(cache_file) and cache_file.exists():
+    if (
+        trusted_text_sha256 is not None
+        and page_texts is not None
+        and cache_file is not None
+        and not _is_reparse_or_link(cache_file)
+        and cache_file.exists()
+    ):
         try:
             cached_raw, _ = _read_verified_bytes(Path(f"{cache_key}.json"), root=safe_cache_dir)
             cached_obj = json.loads(cached_raw.decode("utf-8"))
@@ -708,7 +805,9 @@ def _run_per_page_ocr(
             ):
                 pages_map = {int(k): v for k, v in pages_obj.items() if isinstance(v, str)}
                 if set(pages_map) == set(page_indices) and not any(KEY_MATERIAL.search(v) for v in pages_map.values()):
-                    return pages_map
+                    candidate_body = _assemble_ocr_body(page_texts, pages_map)
+                    if candidate_body.strip() and _sha256_bytes(candidate_body.encode("utf-8")) == trusted_text_sha256:
+                        return pages_map
         except Exception:
             pass
 
@@ -739,6 +838,27 @@ def _run_per_page_ocr(
     return by_page
 
 
+def _page_needs_ocr(page: Any, txt: str) -> bool:
+    """Detect scanned or image-heavy PDF pages individually (including short mixed & watermarked pages)."""
+    import fitz
+
+    imgs = page.get_images(full=False)
+    if not imgs:
+        return False
+    stripped = txt.strip()
+    if not stripped:
+        return True
+    if len(stripped) < 40:
+        page_area = abs(page.rect.get_area()) or 1.0
+        for info in page.get_image_info(xrefs=False):
+            bbox = info.get("bbox")
+            if bbox:
+                clipped = fitz.Rect(bbox) & page.rect
+                if abs(clipped.get_area()) / page_area >= 0.25:
+                    return True
+    return False
+
+
 def _extract_from_verified_bytes(
     *,
     doc_id: str,
@@ -765,7 +885,13 @@ def _extract_from_verified_bytes(
 
             with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
                 page_count = len(pdf)
-                page_texts = [page.get_text(sort=True) for page in pdf]
+                page_texts: list[str] = []
+                needs_ocr_pages: list[int] = []
+                for idx, page in enumerate(pdf):
+                    txt = page.get_text(sort=True)
+                    page_texts.append(txt)
+                    if _page_needs_ocr(page, txt):
+                        needs_ocr_pages.append(idx)
             if any(KEY_MATERIAL.search(txt) for txt in page_texts):
                 return {
                     "id": doc_id,
@@ -774,18 +900,6 @@ def _extract_from_verified_bytes(
                     "sha256": raw_sha,
                     "bytes": len(raw_bytes),
                 }
-            empty_image_pages = [
-                i for i, txt in enumerate(page_texts) if not txt.strip()
-            ]
-            # Per-page OCR fallback trigger:
-            # - All pages empty (pure image/slide PDF, e.g., ServiceNow 2025 FAD), OR
-            # - Substantive multi-page doc where >= 50% of pages have zero text (thin cover text over scanned pages).
-            needs_ocr_pages: list[int] = []
-            if page_count > 0 and empty_image_pages:
-                if len(empty_image_pages) == page_count or (
-                    page_count >= 4 and len(empty_image_pages) >= page_count / 2
-                ):
-                    needs_ocr_pages = empty_image_pages
             if needs_ocr_pages:
                 return {
                     "id": doc_id,
@@ -873,6 +987,7 @@ def _finalize_ocr_row(
     stage_root: Path | None = None,
     workers: int,
     dpi: int = OCR_DPI,
+    trusted_text_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Complete extraction for a ``needs_ocr`` row using its already-verified bytes."""
     by_page = _run_per_page_ocr(
@@ -883,12 +998,10 @@ def _finalize_ocr_row(
         stage_root=stage_root,
         workers=workers,
         dpi=dpi,
+        page_texts=row["page_texts"],
+        trusted_text_sha256=trusted_text_sha256,
     )
-    page_texts: list[str] = list(row["page_texts"])
-    for idx, text in by_page.items():
-        if text.strip():
-            page_texts[idx] = f"[Page {idx + 1} OCR]\n{text}"
-    body = "\n\n".join(t for t in page_texts if t.strip())
+    body = _assemble_ocr_body(row["page_texts"], by_page)
     if not body.strip():
         return {
             "id": row["id"],
@@ -906,7 +1019,7 @@ def _finalize_ocr_row(
             "sha256": row["sha256"],
             "bytes": row["bytes"],
         }
-    all_ocr = len(row["ocr_pages"]) == int(row["page_count"])
+    all_ocr = len(row["ocr_pages"]) == int(row["page_count"]) and not any(t.strip() for t in row["page_texts"])
     method = f"rapidocr_dpi{dpi}" if all_ocr else f"pymupdf_plus_rapidocr_dpi{dpi}"
     return {
         "id": row["id"],
@@ -1544,6 +1657,19 @@ def _format_file_manifest(obj: dict[str, Any]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+_ALLOWED_EXCLUDED_TASK_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "source",
+        "question_id",
+        "in_smoke_manifest",
+        "reason",
+        "forbidden_document_count",
+        "forbidden_task_dir_count",
+    }
+)
+
+
 def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
     """Validate merged manifest invariants, privacy policy, canonical paths, and zero KEY_MATERIAL."""
     _assert_no_key_material_in_obj(manifest, "manifest")
@@ -1567,6 +1693,17 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
             raise ValueError(f"{src}: manifest publish_file_list_in_git disagrees with policy")
         if int(cmeta.get("doc_count", 0)) <= 0 or int(cmeta.get("admitted_task_count", 0)) <= 0:
             raise ValueError(f"{src}: empty corpus or admitted task list")
+        if "excluded_files" in cmeta:
+            raise ValueError(f"{src}: raw excluded_files list is forbidden in manifest")
+        excl_sum = cmeta.get("excluded_files_summary")
+        if (
+            not isinstance(excl_sum, dict)
+            or set(excl_sum) != {"total", "by_reason"}
+            or type(excl_sum["total"]) is not int
+            or not isinstance(excl_sum["by_reason"], dict)
+            or any(not isinstance(k, str) or type(v) is not int for k, v in excl_sum["by_reason"].items())
+        ):
+            raise ValueError(f"{src}: invalid excluded_files_summary shape")
         expected_pin = f"pins/{src}.json" if cfg.publish_file_list_in_git else None
         if cmeta.get("git_pin_relpath") != expected_pin:
             raise ValueError(f"{src}: unexpected git_pin_relpath {cmeta.get('git_pin_relpath')!r}")
@@ -1577,20 +1714,35 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
             raise ValueError(f"{src}: unexpected staged_relpath {cmeta.get('staged_relpath')!r}")
         _validate_relpath(cmeta["staged_relpath"])
 
+    excluded_tasks = manifest.get("excluded_tasks", [])
+    if not isinstance(excluded_tasks, list):
+        raise ValueError("Manifest excluded_tasks must be a list")
+    for ex in excluded_tasks:
+        if not isinstance(ex, dict) or not set(ex) <= _ALLOWED_EXCLUDED_TASK_KEYS:
+            raise ValueError(f"Manifest excluded_tasks entry contains disallowed keys: {sorted(ex) if isinstance(ex, dict) else type(ex)}")
+        if ex.get("source") not in SOURCE_CONFIGS:
+            raise ValueError(f"Unknown source in excluded_tasks: {ex.get('source')!r}")
+
     for tentry in tasks_list:
         tid = tentry["id"]
         src = tentry["source"]
+        tdir_name = tentry.get("task_dir")
         if src not in corpora:
             raise ValueError(f"{tid}: task source {src!r} missing from manifest corpora")
         if tid in seen_tids:
             raise ValueError(f"Duplicate task id in manifest: {tid!r}")
         seen_tids.add(tid)
         cfg = SOURCE_CONFIGS[src]
-        if not tid.startswith(f"{src}/") or tentry.get("corpus_id") != cfg.corpus_id:
+        if not isinstance(tdir_name, str) or not _is_safe_name(tdir_name):
+            raise ValueError(f"{tid}: unsafe or missing task_dir {tdir_name!r}")
+        if tid != f"{src}/{tdir_name}" or tentry.get("corpus_id") != cfg.corpus_id:
             raise ValueError(f"{tid}: inconsistent task id or corpus_id")
+        expected_tj_rel = f"{src}/{tdir_name}/task.json"
+        if tentry.get("task_json_relpath") != expected_tj_rel:
+            raise ValueError(f"{tid}: task_json_relpath {tentry.get('task_json_relpath')!r} != {expected_tj_rel!r}")
+        _validate_relpath(tentry["task_json_relpath"])
         if bool(tentry.get("external_judge_ok")) != cfg.external_judge_ok:
             raise ValueError(f"{tid}: task external_judge_ok disagrees with policy")
-        _validate_relpath(tentry["task_json_relpath"])
         if int(tentry.get("evidence_group_count", 0)) <= 0:
             raise ValueError(f"{tid}: task must have at least one evidence group")
         if cfg.publish_file_list_in_git:
@@ -1619,6 +1771,7 @@ def stage_all(
     workers: int = 4,
     sources: Iterable[str] = SOURCES,
     enable_ocr: bool = True,
+    use_ocr_cache: bool = True,
 ) -> dict[str, Any]:
     """Extract, verify, SHA-256 pin, and atomically stage all Stage-2 corpora and tasks.
 
@@ -1635,7 +1788,6 @@ def stage_all(
     man_path = man_parent / man_abs.name
     p_dir_raw = Path(pins_dir) if pins_dir is not None else (man_parent / "pins")
     p_dir_abs = _assert_no_links_in_ancestors(p_dir_raw, require_exists=False)
-    p_dir = _ensure_safe_dir_under(p_dir_abs, p_dir_abs, forbid_repo=False)
 
     sources_list = list(sources)
     if not sources_list:
@@ -1657,9 +1809,34 @@ def stage_all(
     ocr_cache_dir = st_root / "_ocr_cache"
 
     # Build everything in memory / pending writes first; publish atomically only after full validation.
-    existing = None
-    if man_path.exists() and set(sources_list) != set(SOURCES):
-        existing, _ = _read_verified_json(man_path)
+    prior_manifest: dict[str, Any] | None = None
+    if not _is_reparse_or_link(man_path) and man_path.exists():
+        prior_manifest, _ = _read_verified_json(man_path)
+
+    # Collect trusted prior extracted_text_sha256 digests so warm OCR cache hits are verified
+    # against a previously pinned manifest (unpinned/tampered OCR cache entries are rebuilt fresh).
+    prior_ocr_digests: dict[tuple[str, str], str] = {}
+    if use_ocr_cache and prior_manifest is not None:
+        for src_k, prior_cmeta in prior_manifest.get("corpora", {}).items():
+            if src_k not in sources_list:
+                continue
+            try:
+                prior_fman = _load_file_manifest(
+                    src_k,
+                    prior_cmeta,
+                    manifest_path=man_path,
+                    pins_dir=p_dir_abs,
+                    stage_root=st_root,
+                    verify_hashes=True,
+                )
+                for fentry in prior_fman.get("files", []):
+                    if "rapidocr" in str(fentry.get("extraction_method", "")):
+                        prior_ocr_digests[(src_k, fentry["sha256"])] = fentry["extracted_text_sha256"]
+            except Exception:
+                # Ignore stale/incompatible prior pins; fresh OCR will run from verified PDF bytes.
+                continue
+
+    existing = prior_manifest if (prior_manifest is not None and set(sources_list) != set(SOURCES)) else None
 
     corpora_manifest: dict[str, Any] = dict(existing["corpora"]) if existing else {}
     all_tasks_manifest: list[dict[str, Any]] = (
@@ -1674,7 +1851,8 @@ def stage_all(
         retained["in_balanced30"] = retained["id"] in balanced30_ids
 
     # Pending writes: (dst_path, raw_bytes, trusted_root, forbid_repo)
-    pending_writes: list[tuple[Path, bytes, Path, bool]] = []
+    pending_staged_writes: list[tuple[Path, bytes, Path, bool]] = []
+    pending_pin_writes: list[tuple[Path, bytes, Path, bool]] = []
 
     for source_key in sources_list:
         tsrc = time.monotonic()
@@ -1715,12 +1893,14 @@ def stage_all(
                         f"dpi={OCR_DPI}, {row['bytes'] / 1e6:.1f} MB)...",
                         flush=True,
                     )
+                    trusted_digest = prior_ocr_digests.get((source_key, row["sha256"])) if use_ocr_cache else None
                     done = _finalize_ocr_row(
                         row,
                         ocr_cache_dir=ocr_cache_dir,
                         stage_root=st_root,
                         workers=workers,
                         dpi=OCR_DPI,
+                        trusted_text_sha256=trusted_digest,
                     )
                     if done["status"] == "admitted":
                         ocr_count += 1
@@ -1814,7 +1994,7 @@ def stage_all(
                 if not _is_safe_entry(task_sd) or not task_sd.is_dir():
                     raise ValueError(f"{full_task_id}: missing, linked, or unsafe task source_documents/")
                 task_sd_resolved = _safe_resolve_under(f"{tdir.name}/source_documents", smoke_tasks_dir)
-                snap_by_name = {f["id"]: f["sha256"] for f in file_inventory}
+                expected_raw_by_name = {r["id"]: r["sha256"] for r in extracted_rows if "sha256" in r}
                 task_sd_hashes = {}
                 for p in sorted(task_sd_resolved.iterdir(), key=lambda x: x.name):
                     if not _is_safe_entry(p):
@@ -1822,11 +2002,11 @@ def stage_all(
                     if p.is_file() and p.suffix.casefold() in {".md", ".txt", ".json"}:
                         _, h = _read_verified_bytes(Path(p.name), root=task_sd_resolved)
                         task_sd_hashes[p.name] = h
-                if task_sd_hashes != snap_by_name:
+                if task_sd_hashes != expected_raw_by_name:
                     raise ValueError(f"{full_task_id}: task source_documents differs from pinned snapshot")
 
             reqs = list(tmeta["requires_documents"])
-            forbidden_reqs = [r for r in reqs if not _is_safe_name(r)]
+            forbidden_reqs = [r for r in reqs if not _is_safe_requirement(source_key, r)]
             if forbidden_reqs:
                 source_excluded.append(
                     {
@@ -1952,16 +2132,16 @@ def stage_all(
             }
         )
         corpus_stage_dir = st_root / source_key / staged_generation
-        pending_writes.append((corpus_stage_dir / "documents.jsonl", docs_jsonl_bytes, st_root, True))
-        pending_writes.append((corpus_stage_dir / "file_manifest.json", file_manifest_bytes, st_root, True))
+        pending_staged_writes.append((corpus_stage_dir / "documents.jsonl", docs_jsonl_bytes, st_root, True))
+        pending_staged_writes.append((corpus_stage_dir / "file_manifest.json", file_manifest_bytes, st_root, True))
 
         git_pin_relpath: str | None = None
         if cfg.publish_file_list_in_git:
             git_pin_relpath = f"pins/{source_key}.json"
-            pending_writes.append((p_dir / f"{source_key}.json", file_manifest_bytes, p_dir, False))
+            pending_pin_writes.append((p_dir_abs / f"{source_key}.json", file_manifest_bytes, p_dir_abs, False))
         else:
             assert priv_ev_bytes is not None
-            pending_writes.append((corpus_stage_dir / "task_evidence.json", priv_ev_bytes, st_root, True))
+            pending_staged_writes.append((corpus_stage_dir / "task_evidence.json", priv_ev_bytes, st_root, True))
 
         reserve_ids = [str(q["id"]) for q in qbank_rows if str(q["id"]) not in seen_qids]
         qbank_resolved = _safe_resolve_root(qbank_path)
@@ -2050,11 +2230,44 @@ def stage_all(
     _validate_manifest_structure(manifest)
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
 
-    # 4. Atomic publication: write content-addressed staged artifacts first, then public pins,
-    #    then publish manifest.json LAST.
-    for dst_path, raw_data, t_root, forbid_repo in pending_writes:
+    # 4. Serialized atomic publication: write immutable content-addressed staged artifacts first,
+    #    then under an exclusive commit lock update public pins and publish manifest.json LAST
+    #    with full pin rollback (restoring modified pins and removing newly created ones) on failure.
+    for dst_path, raw_data, t_root, forbid_repo in pending_staged_writes:
         _atomic_write_bytes(dst_path, raw_data, trusted_root=t_root, forbid_repo=forbid_repo)
-    _atomic_write_bytes(man_path, manifest_bytes, trusted_root=man_parent, forbid_repo=False)
+
+    with _ManifestCommitLock(man_parent):
+        if pending_pin_writes:
+            _ensure_safe_dir_under(p_dir_abs, p_dir_abs, forbid_repo=False)
+
+        prior_pins: dict[Path, tuple[bytes, Path, bool]] = {}
+        for dst_path, _, t_root, forbid_repo in pending_pin_writes:
+            _assert_no_links_in_ancestors(dst_path, require_exists=False)
+            if not _is_reparse_or_link(dst_path) and dst_path.exists():
+                prior_bytes, _ = _read_verified_bytes(dst_path, root=_safe_resolve_root(t_root))
+                prior_pins[dst_path] = (prior_bytes, t_root, forbid_repo)
+
+        written_pins: list[Path] = []
+        try:
+            for dst_path, raw_data, t_root, forbid_repo in pending_pin_writes:
+                _atomic_write_bytes(dst_path, raw_data, trusted_root=t_root, forbid_repo=forbid_repo)
+                written_pins.append(dst_path)
+            _atomic_write_bytes(man_path, manifest_bytes, trusted_root=man_parent, forbid_repo=False)
+        except Exception:
+            for dst_path in written_pins:
+                if dst_path in prior_pins:
+                    prior_bytes, t_root, forbid_repo = prior_pins[dst_path]
+                    try:
+                        _atomic_write_bytes(dst_path, prior_bytes, trusted_root=t_root, forbid_repo=forbid_repo)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        if not _is_reparse_or_link(dst_path):
+                            dst_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            raise
 
     elapsed = time.monotonic() - t0
     print(
@@ -2132,7 +2345,10 @@ def _load_file_manifest(
     cfg = _assert_corpus_meta_policy(source_key, corpus_meta)
     man_resolved = _safe_resolve_root(manifest_path)
     man_dir = man_resolved.parent
-    p_dir_path = Path(pins_dir) if pins_dir is not None else (man_dir / "pins")
+    p_dir_path = _assert_no_links_in_ancestors(
+        Path(pins_dir) if pins_dir is not None else (man_dir / "pins"),
+        require_exists=False,
+    )
     st_root_abs = _assert_no_links_in_ancestors(Path(stage_root), require_exists=False)
 
     candidates: list[tuple[Path, str]] = []
@@ -2145,8 +2361,17 @@ def _load_file_manifest(
         if _is_reparse_or_link(base_root) or not base_root.exists():
             continue
         base_resolved = _safe_resolve_root(base_root)
-        candidate_path = base_resolved / _validate_relpath(rel_str)
-        if not candidate_path.exists():
+        rel = _validate_relpath(rel_str)
+        cur = base_resolved
+        missing = False
+        for part in rel.parts:
+            cur = cur / part
+            if not _is_safe_entry(cur):
+                raise ValueError(f"Rejected symlink, junction, temp, or forbidden path: {cur.name}")
+            if not cur.exists():
+                missing = True
+                break
+        if missing:
             continue
         resolved = _safe_resolve_under(rel_str, base_resolved)
         raw, actual_sha = _read_verified_bytes(
@@ -2201,21 +2426,33 @@ def _verify_and_resolve_task_entry(
     recheck_resolver: bool = False,
 ) -> tuple[dict[str, Any], tuple[Evidence, ...]]:
     cfg = SOURCE_CONFIGS[source_key]
-    if not tentry["id"].startswith(f"{source_key}/") or tentry.get("corpus_id") != cfg.corpus_id:
+    tdir_name = tentry.get("task_dir")
+    if not isinstance(tdir_name, str) or not _is_safe_name(tdir_name):
+        raise ValueError(f"{tentry.get('id')!r}: missing or unsafe task_dir {tdir_name!r}")
+    if tentry["id"] != f"{source_key}/{tdir_name}" or tentry.get("corpus_id") != cfg.corpus_id:
         raise ValueError(f"{tentry['id']}: manifest task identity disagrees with source {source_key!r}")
+    expected_tj_rel = f"{source_key}/{tdir_name}/task.json"
+    if tentry.get("task_json_relpath") != expected_tj_rel:
+        raise ValueError(
+            f"{tentry['id']}: task_json_relpath {tentry.get('task_json_relpath')!r} disagrees with {expected_tj_rel!r}"
+        )
     if bool(tentry.get("external_judge_ok")) != cfg.external_judge_ok:
         raise ValueError(
             f"{tentry['id']}: manifest external_judge_ok={tentry.get('external_judge_ok')} "
             f"disagrees with policy {cfg.external_judge_ok}"
         )
     tdata, _ = _read_verified_json(
-        Path(tentry["task_json_relpath"]),
+        Path(expected_tj_rel),
         root=smoke_tasks_root,
         expected_sha256=tentry["task_json_sha256"] if verify_hashes else None,
     )
+    if tdata.get("task_id") is not None and tdata.get("task_id") != tentry["id"]:
+        raise ValueError(
+            f"{tentry['id']}: task.json internal task_id {tdata.get('task_id')!r} disagrees with manifest id"
+        )
     reqs = list(tdata["metadata"]["requires_documents"])
     # Always reject forbidden task requirements even when verify_hashes=False.
-    if any(not _is_safe_name(r) for r in reqs):
+    if any(not _is_safe_requirement(source_key, r) for r in reqs):
         raise ValueError(f"{tentry['id']}: task requires forbidden path")
 
     if "evidence" in tentry and not recheck_resolver:
@@ -2506,7 +2743,14 @@ def _load_documents_live(
             suffix=resolved.suffix.casefold(),
         )
         if res["status"] == "needs_ocr":
-            res = _finalize_ocr_row(res, ocr_cache_dir=ocr_cache_dir, stage_root=st_root, workers=1, dpi=OCR_DPI)
+            res = _finalize_ocr_row(
+                res,
+                ocr_cache_dir=ocr_cache_dir,
+                stage_root=st_root,
+                workers=1,
+                dpi=OCR_DPI,
+                trusted_text_sha256=fentry["extracted_text_sha256"] if verify_hashes else None,
+            )
         if res["status"] != "admitted":
             raise ValueError(f"{source_key}/{fentry['id']}: live extraction failed ({res['status']})")
         if verify_hashes and res["extracted_text_sha256"] != fentry["extracted_text_sha256"]:
@@ -2744,6 +2988,11 @@ def _verify_corpus_tasks_provenance(
     for t in corpus.tasks:
         if not t.id.startswith(f"{source_key}/"):
             raise ValueError(f"Task {t.id!r} does not belong to corpus {corpus.id!r}")
+        for tag in t.tags:
+            if tag.startswith("source:") and tag != f"source:{source_key}":
+                raise ValueError(f"Task {t.id!r} source tag {tag!r} disagrees with corpus {corpus.id!r}")
+            if tag.startswith("privacy:") and tag != f"privacy:{cfg.privacy_class}":
+                raise ValueError(f"Task {t.id!r} privacy tag {tag!r} disagrees with policy {cfg.privacy_class!r}")
         if bool(t.external_judge_ok) != cfg.external_judge_ok:
             raise ValueError(
                 f"Task {t.id!r} external_judge_ok={t.external_judge_ok} disagrees with policy {cfg.external_judge_ok}"
@@ -2751,6 +3000,77 @@ def _verify_corpus_tasks_provenance(
         if external_transport and not t.external_judge_ok:
             raise PermissionError(f"External transport refused for task {t.id!r}")
     return source_key, cfg
+
+
+def build_independent_packet(
+    corpus: Corpus,
+    task: Task,
+    *,
+    max_excerpt_chars: int = 1200,
+    max_docs_per_need: int = 2,
+    unresolved_needs: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Build an independent judge evidence packet with reopened source excerpts and unresolved markers.
+
+    Each entry corresponds to one evidence need in ``task.evidence``:
+    - If ``need`` is listed in ``unresolved_needs`` or has no loaded documents in ``corpus``,
+      emits an explicit ``{"need": ..., "unresolved": ...}`` marker so abstention rules apply.
+    - Otherwise reopens verified excerpts from ``corpus.documents`` with exact document IDs,
+      source paths, and content SHA-256 digests.
+    """
+    unresolved_set = set(unresolved_needs)
+    packet: list[dict[str, Any]] = []
+    for group in task.evidence:
+        if group.label in unresolved_set:
+            packet.append(
+                {
+                    "need": group.label,
+                    "unresolved": group.label,
+                    "mode": group.mode,
+                    "document_ids": [],
+                    "excerpts": [],
+                }
+            )
+            continue
+        excerpts: list[dict[str, Any]] = []
+        present_ids: list[str] = []
+        for did in group.ids:
+            doc = corpus.documents.get(did)
+            if doc is None:
+                continue
+            present_ids.append(did)
+            if len(excerpts) < max_docs_per_need:
+                snippet = doc.text[:max_excerpt_chars]
+                excerpts.append(
+                    {
+                        "document_id": doc.id,
+                        "source": doc.source,
+                        "title": doc.title,
+                        "text_sha256": _sha256_bytes(doc.text.encode("utf-8")),
+                        "excerpt": snippet,
+                        "truncated": len(doc.text) > max_excerpt_chars,
+                    }
+                )
+        if not present_ids:
+            packet.append(
+                {
+                    "need": group.label,
+                    "unresolved": group.label,
+                    "mode": group.mode,
+                    "document_ids": [],
+                    "excerpts": [],
+                }
+            )
+        else:
+            packet.append(
+                {
+                    "need": group.label,
+                    "mode": group.mode,
+                    "document_ids": present_ids,
+                    "excerpts": excerpts,
+                }
+            )
+    return packet
 
 
 def to_e2e_agent_spec(corpus: Corpus, *, external_transport: bool = False) -> dict[str, Any]:
@@ -2793,45 +3113,62 @@ def to_e2e_grader_spec(
     corpus_snapshot_sha256: str | None = None,
     manifest_path: Path | None = None,
     external_transport: bool = False,
+    include_reopened_excerpts: bool = True,
+    max_excerpt_chars: int = 1200,
 ) -> dict[str, Any]:
-    """Export grader-only task specifications (rubrics, evidence needs, optional verified exemplars).
+    """Export grader-only task specifications (rubrics, evidence packets, optional verified exemplars).
 
     Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy before
-    returning any payload destined for an external judge transport. Validates snapshot digest
-    consistency against the manifest (when supplied or when ``corpus_snapshot_sha256`` is omitted)
-    and against any bound task exemplar metadata.
+    returning any payload destined for an external judge transport. Always verifies
+    ``corpus_snapshot_sha256`` and every attached exemplar's section and SHA-256 against
+    the pinned manifest so caller-forged snapshot or exemplar values are rejected.
     """
     source_key, cfg = _verify_corpus_tasks_provenance(corpus, external_transport=external_transport)
-    if manifest_path is not None or corpus_snapshot_sha256 is None:
-        man = load_manifest(manifest_path if manifest_path is not None else MANIFEST_PATH)
-        pinned_snap = man["corpora"][source_key]["snapshot_sha256"]
-        if corpus_snapshot_sha256 is not None and corpus_snapshot_sha256 != pinned_snap:
-            raise ValueError(
-                f"{source_key}: caller corpus_snapshot_sha256 {corpus_snapshot_sha256[:12]} "
-                f"disagrees with manifest pin {pinned_snap[:12]}"
-            )
-        corpus_snapshot_sha256 = pinned_snap
+    man = load_manifest(manifest_path if manifest_path is not None else MANIFEST_PATH)
+    cmeta = man["corpora"][source_key]
+    _assert_corpus_meta_policy(source_key, cmeta)
+    pinned_snap = cmeta["snapshot_sha256"]
+    if corpus_snapshot_sha256 is not None and corpus_snapshot_sha256 != pinned_snap:
+        raise ValueError(
+            f"{source_key}: caller corpus_snapshot_sha256 {corpus_snapshot_sha256[:12]} "
+            f"disagrees with manifest pin {pinned_snap[:12]}"
+        )
+    corpus_snapshot_sha256 = pinned_snap
+    manifest_tasks_by_id = {t["id"]: t for t in man["tasks"] if t["source"] == source_key}
 
     tasks_spec = []
     for t in corpus.tasks:
-        packet = [
-            {
-                "need": e.label,
-                "mode": e.mode,
-                "document_ids": list(e.ids),
-            }
-            for e in t.evidence
-        ]
+        tentry = manifest_tasks_by_id.get(t.id)
+        if tentry is None:
+            raise ValueError(f"{t.id}: task not found in pinned manifest for {source_key!r}")
+        if include_reopened_excerpts:
+            packet = build_independent_packet(corpus, t, max_excerpt_chars=max_excerpt_chars)
+        else:
+            packet = [
+                {
+                    "need": e.label,
+                    "mode": e.mode,
+                    "document_ids": list(e.ids),
+                }
+                for e in t.evidence
+            ]
         exemplar: dict[str, Any] | None = None
         if isinstance(t.gold, dict) and t.gold.get("mode") == "exemplar_only":
+            pinned_ex = tentry.get("gold_exemplar")
+            if pinned_ex is None:
+                raise ValueError(f"{t.id}: unexpected exemplar attached to task with no pinned gold_exemplar")
+            if t.gold.get("task_id") != t.id:
+                raise ValueError(f"{t.id}: exemplar task_id mismatch")
             if t.gold.get("corpus_snapshot_sha256") != corpus_snapshot_sha256:
                 raise ValueError(
                     f"{t.id}: exemplar corpus_snapshot_sha256 disagrees with grader spec snapshot"
                 )
+            if t.gold.get("section") != pinned_ex["section"] or t.gold.get("sha256") != pinned_ex["sha256"]:
+                raise ValueError(f"{t.id}: exemplar section or SHA-256 disagrees with pinned manifest")
             if isinstance(t.gold.get("text"), str):
                 actual_ex_sha = _sha256_bytes(t.gold["text"].encode("utf-8"))
-                if actual_ex_sha != t.gold.get("sha256"):
-                    raise ValueError(f"{t.id}: exemplar text SHA-256 mismatch")
+                if actual_ex_sha != pinned_ex["sha256"]:
+                    raise ValueError(f"{t.id}: exemplar text SHA-256 mismatch against manifest pin")
                 exemplar = t.gold
         tasks_spec.append(
             {
@@ -2839,6 +3176,7 @@ def to_e2e_grader_spec(
                 "corpus_snapshot_sha256": corpus_snapshot_sha256,
                 "question": t.question,
                 "rubric": t.rubric,
+                "judge_model_default": HYDROGEN_MODEL,
                 "external_judge_ok": cfg.external_judge_ok,
                 "packet": packet,
                 "exemplar": exemplar,
@@ -2850,6 +3188,7 @@ def to_e2e_grader_spec(
         "corpus_snapshot_sha256": corpus_snapshot_sha256,
         "privacy_class": cfg.privacy_class,
         "external_judge_ok": cfg.external_judge_ok,
+        "judge_model_default": HYDROGEN_MODEL,
         "tasks": tasks_spec,
     }
 
@@ -2861,6 +3200,7 @@ def _cli() -> int:
     p_stage = sub.add_parser("stage", help="Extract, verify, hash, and stage all corpora.")
     p_stage.add_argument("--workers", type=int, default=4)
     p_stage.add_argument("--sources", nargs="+", default=list(SOURCES))
+    p_stage.add_argument("--no-ocr-cache", action="store_true", help="Force fresh RapidOCR even when prior pins match.")
 
     p_verify = sub.add_parser("verify", help="Verify all pinned SHA-256 hashes.")
     p_verify.add_argument("--no-live", action="store_true", help="Skip re-hashing raw source files.")
@@ -2871,7 +3211,7 @@ def _cli() -> int:
 
     args = parser.parse_args()
     if args.cmd == "stage":
-        stage_all(workers=args.workers, sources=args.sources)
+        stage_all(workers=args.workers, sources=args.sources, use_ocr_cache=not args.no_ocr_cache)
         return 0
     if args.cmd == "verify":
         reports = verify_all(

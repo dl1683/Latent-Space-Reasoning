@@ -1,47 +1,21 @@
-Atlas Reader review packet: ROUND 4 (owner-authorised 4th fix round; review only, no training unless clean)
+Atlas Reader Round 5 · v4 packet ready for adversarial review
 
-TRAINING_READY: NO   (awaiting this round-4 review; then the DEV-only zero-SGD encode, study v3 freeze,
-                      coordinator plan decision and review files)
+TRAINING_READY: NO
+GPU_READY: NO (v4 adapter pending coordinator-managed activation and live preflight)
 
-WHAT CHANGED (all round-3 blockers: codex R3-1..R3-8, agy B1..B4, opus B1)
-- K2 now checks every flat control: 8 S1 rows plus 14 P10 rows, including Nomic late. The bars are 45/72 at
-  U=100 and 28/72 at 2,048 tokens. Rows are joined by task id. P10 is checked for the same roster, labels and
-  evaluator as S1.
-- DEV was rebuilt under a prior-family screen: round-2 TRAIN, the inspected round-2 DEV, and the legacy
-  Morgan/Riley/MuSiQue worlds. TRAIN is byte-identical to v2. v3 DEV holds 0 prior families; v2 had
-  151/115/259. verify() now rebinds every task to its official row.
-- K2 head labels are alias-aware, with the positive-over-distractor rule. Answer mentions are unknown. The head
-  roster is frozen by a head-audit receipt.
-- K1: top-1 needs a strict margin (a constant projector now scores 0, not 96). The roster is checked exactly.
-  Paired SGD attribution is measured against step 0. A K1 miss closes only the tested recipe.
-- Evaluation runs custody, then K1, and stops if K1 fails. Only settled, exposure-matched, hash-verified attempts
-  are admitted. The decision verifies everything and recomputes from rows. Contradictory decisions raise.
-- BF16 is the single scored path for both arms. It is qualified against FP32 loaded directly from the FP16
-  checkpoint before any SMOKE read.
-- The 3,600 s study cap is enforced at execution by a locked ledger that holds a reservation for every GPU job.
-  Spent: 340.6 s, which includes the 45.6 s qualification that v2 missed. Remaining: 3,259.4 s.
-  Upper-bound schedule: 3,580.6 s.
-- Resume keeps the resumed step and checks the hash before loading. The schedule is balanced 43/43/42 across scales.
-- Stage A also scores the step-0 pipeline on SMOKE, so usefulness can be attributed to training.
+Start with FIX_ROUND5.md, the blocker-to-fix-to-test map, then R3_AMENDMENT_3.md.
+Implementation entry points are r3_v4_run.py, r3_v4_data.py, r3_v4_jobs.py, r3_v4_queue_worker.py,
+r3_v4_train.py and r3_v4_qualify.py. The frozen earlier entry points remain available for historical audit.
 
-START HERE
-1. FIX_ROUND4.md: blocker map with file:line references and tests.
-2. R3_AMENDMENT_2.md: the frozen amendment. R3_PROTOCOL.md and R3_AMENDMENT_1.md are unchanged.
-3. Code: r3_run.py, r3_data.py, r3_model.py, r3_train.py, r3_qualify.py, test_round3.py.
+CPU evidence: 76/76 reader tests passed. Live recursive v4 freeze verification passed.
+Source custody: 9,089/9,089 legacy source IDs rebound. DEV exact legacy-family overlaps fell
+from 2/0/1 to 0/0/0. The new 24-task selection roster is frozen. TRAIN worlds match v2.
+Round 5 cost: 0 GPU seconds, 0 training tokens and 0 optimizer steps.
 
-LIVE FREEZES (v3)
-protocol  0c71a06e6d1e8ea40f40b6f335b2680f0ad5887949a17bcef56aaedf38b17bc7  (parent: S1_D2_V4_R2_FREEZE.json)
-data      7df99e110944507ebfc598271073bd2fdd979bfbb51ea72ec12c3cbc5018cca5  (split r3_split_v3.json 6cd497b3...)
-study     not yet; it needs the DEV-only encode (first ledgered GPU job), then atlas, init and head-audit on CPU
+Protocol v4: 709df2a94ce9f2bcb39f020cc6eb3e0e6ba6aac98e6c13e0843ed0c71409e889
+Data v4:     9596aeaede0cfd7552605b534a4007956917c8d5a650ffcd950d1a64e3e957a4
+Study v4:    pending a settled DEV encode
 
-MEASURED (CPU only this round; 0 GPU-s, 0 training tokens, 0 optimizer steps, 0 s on the training ledger)
-- Tests: 40/40 round-3 and 10/10 round-2 CPU tests pass.
-- Data freeze v3 re-verified the whole chain: protocol v3 -> S1 -> S0, plus runtime, Laya, SMOKE and labels.
-- Head roster preview on the unchanged TRAIN atlas: 192 tasks, 391 positive and 2,434 negative rows.
-  v2 had 389 positive and 3,020 negative rows.
-
-OPEN / NOT VERIFIED
-- The new GPU paths (DEV encode, K1-first evaluate, precision qualification, step-0 K2) have not run.
-  Only their components are CPU-tested.
-- The oracle-region ceiling at alpha 0.05 still has no receipt.
-- Stage B wall time is projected at about 630 s under thermal pausing; its reservation is 900 s.
+Stage A pass offers the reader for the paired E2E orientation-slot trial. Stage A failure retains
+the ordinary zero-SGD orientation route. Finish the ordinary zero-SGD E2E comparison first and
+establish whether an orientation failure merits the reader trial.

@@ -67,3 +67,9 @@
 ## 2026-12-01 ~10:25 EST (owner)
 - **No no-corpus arm.** It is known to be poor for our use cases. The comparison is search-only against atlas-then-search.
 - **Fallback, later:** a small efficient model can be the interpretation agent that turns the latent atlas into the natural-language map, if the system does not work immediately. Candidates: the Sutra small donors, the Laya encoder.
+
+## 2026-12-01 ~12:50 EST: what "focus only on the atlas" means (owner)
+- Everything that is BUILT should be the atlas itself. No side pieces that do not contribute to it.
+- Build the whole atlas at once, evaluate it all together, then test it. Iterate non-stop.
+- **The evaluation task builders stay ON** (DolphinBench, the golden ant-irys tasks, ICICI, code). They evaluate the harness+atlas.
+- **Grade with the Antigravity hydrogen model.**

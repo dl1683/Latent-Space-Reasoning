@@ -1,0 +1,319 @@
+{
+ "freeze_sha": "f8ac0abd3985d093b03ba261cbb649934ca6e3e1552282ea9834ffc2a6f8611b",
+ "lines": 23367,
+ "arms": {
+  "lda": {
+   "edges": [],
+   "gold": [
+    [
+     "rfc2616",
+     "rfc7231"
+    ],
+    [
+     "rfc2616",
+     "rfc7234"
+    ],
+    [
+     "rfc7231",
+     "rfc9110"
+    ],
+    [
+     "rfc7234",
+     "rfc9111"
+    ]
+   ],
+   "tp": 0,
+   "fp": 0,
+   "fn": 4,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": 0.0,
+   "edge_pointers": [],
+   "dates": {
+    "rfc2616": "1999-06-01",
+    "rfc7231": "2014-06-01",
+    "rfc7234": "2014-06-01",
+    "rfc9110": "2022-06-01",
+    "rfc9111": "2022-06-01"
+   },
+   "lifecycle": {
+    "T1_7234_superseded_by_9111": {
+     "ok": false,
+     "ctx": {
+      "doc": "rfc7234",
+      "title": "rfc7234",
+      "status": "current",
+      "action": "may_quote_as_current",
+      "reason": "no withdrawal, supersession or newer edition detected",
+      "current_authorities": [
+       "rfc7234"
+      ],
+      "current_available": [
+       "rfc7234"
+      ],
+      "successor_chain": [],
+      "supersedes": [],
+      "family": null,
+      "latest_edition": null,
+      "historical_request_ok": false,
+      "pin": "1d084238ae6692d1e3322fa0850dbb9596812332d92b76d9a815c5ed9b600dea",
+      "available": true,
+      "events": [],
+      "caveat": "absence of a detected event is not a certificate of currency"
+     }
+    },
+    "T2_2616_split_successors": {
+     "ok": false,
+     "currents": [
+      "rfc2616"
+     ],
+     "chain": []
+    },
+    "T3_withdraw_9111_no_reinstatement": {
+     "ok": false,
+     "action": "may_quote_as_current",
+     "historical_ok": true
+    },
+    "T4_restoration_needs_verified_pin": {
+     "ok": false,
+     "pins": [
+      "aeb52adb3279d5f23dae34f68af11bd5cef0a0aff7ffcd014c9ca93c5302cf3e",
+      "aeb52adb3279d5f23dae34f68af11bd5cef0a0aff7ffcd014c9ca93c5302cf3e"
+     ]
+    },
+    "T5_edition_selection_12": {
+     "correct": 6,
+     "of": 12,
+     "note": "selects the source edition only; modality is NOT computed"
+    }
+   }
+  },
+  "proto": {
+   "edges": [],
+   "gold": [
+    [
+     "rfc2616",
+     "rfc7231"
+    ],
+    [
+     "rfc2616",
+     "rfc7234"
+    ],
+    [
+     "rfc7231",
+     "rfc9110"
+    ],
+    [
+     "rfc7234",
+     "rfc9111"
+    ]
+   ],
+   "tp": 0,
+   "fp": 0,
+   "fn": 4,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": 0.0,
+   "edge_pointers": [],
+   "dates": {
+    "rfc2616": "1999-06-01",
+    "rfc7231": "2014-06-01",
+    "rfc7234": "2014-06-01",
+    "rfc9110": "2022-06-01",
+    "rfc9111": "2022-06-01"
+   }
+  },
+  "rand": {
+   "edges": [
+    [
+     "rfc9111",
+     "rfc9110"
+    ]
+   ],
+   "gold": [
+    [
+     "rfc2616",
+     "rfc7231"
+    ],
+    [
+     "rfc2616",
+     "rfc7234"
+    ],
+    [
+     "rfc7231",
+     "rfc9110"
+    ],
+    [
+     "rfc7234",
+     "rfc9111"
+    ]
+   ],
+   "tp": 0,
+   "fp": 1,
+   "fn": 4,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": 0.0,
+   "edge_pointers": [
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC6454]  Barth, A., \"The Web Origin Concept\", RFC 6454,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              DOI 10.17487/RFC6454, December 2011,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              <https://www.rfc-editor.org/info/rfc6454>."
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC6585]  Nottingham, M. and R. Fielding, \"Additional HTTP Status"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              Codes\", RFC 6585, DOI 10.17487/RFC6585, April 2012,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC7230]  Fielding, R., Ed. and J. Reschke, Ed., \"Hypertext Transfer"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              Protocol (HTTP/1.1): Message Syntax and Routing\","
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              RFC 7230, DOI 10.17487/RFC7230, June 2014,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              <https://www.rfc-editor.org/info/rfc7230>."
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC7231]  Fielding, R., Ed. and J. Reschke, Ed., \"Hypertext Transfer"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              Protocol (HTTP/1.1): Semantics and Content\", RFC 7231,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              DOI 10.17487/RFC7231, June 2014,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              <https://www.rfc-editor.org/info/rfc7231>."
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC7232]  Fielding, R., Ed. and J. Reschke, Ed., \"Hypertext Transfer"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              Protocol (HTTP/1.1): Conditional Requests\", RFC 7232,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              DOI 10.17487/RFC7232, June 2014,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              <https://www.rfc-editor.org/info/rfc7232>."
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC7233]  Fielding, R., Ed., Lafon, Y., Ed., and J. Reschke, Ed.,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": " \"Hypertext Transfer Protocol (HTTP/1.1): Range Requests\","
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              RFC 7233, DOI 10.17487/RFC7233, June 2014,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              <https://www.rfc-editor.org/info/rfc7233>."
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "   [RFC7234]  Fielding, R., Ed., Nottingham, M., Ed., and J. Reschke,"
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              Ed., \"Hypertext Transfer Protocol (HTTP/1.1): Caching\","
+    },
+    {
+     "victim": "rfc9111",
+     "killer": "rfc9110",
+     "key": "7234",
+     "line": "              RFC 7234, DOI 10.17487/RFC7234, June 2014,"
+    }
+   ],
+   "dates": {
+    "rfc2616": "1999-06-01",
+    "rfc7231": "2014-06-01",
+    "rfc7234": "2014-06-01",
+    "rfc9110": "2022-06-01",
+    "rfc9111": "2022-06-01"
+   }
+  }
+ },
+ "teacher_regex_supersession_triggers_in_rfc_headers": {
+  "rfc2616": 0,
+  "rfc7231": 0,
+  "rfc7234": 0,
+  "rfc9110": 0,
+  "rfc9111": 0
+ }
+}
