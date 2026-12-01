@@ -763,6 +763,18 @@ a confirmatory estimate. Since the Atlas arm also changes generated queries,
 the retrieval difference does not isolate map geometry by itself. The scores
 use answer-string exact match/token F1; no independent blind grader was run.
 
+A post-hoc split of the five F1 losses helps locate the observed failure modes.
+In three, Atlas opened fewer source IDs matching the frozen support qrels. In
+one, it opened the same two qrel sources as search only, but changed a partially
+correct answer (`Doug Liman`) to an unrelated person named in its map examples;
+the selected writer-hidden replay restored the search-only prompt and answer.
+In the remaining loss, Atlas opened more qrel support (0.0 to 0.5 recall), but
+both answers remained incorrect. A fourth task had lower qrel recall under
+Atlas but tied at zero F1, so its retrieval loss did not change the measured
+answer score. This is a small descriptive attribution using support labels as
+retrieval diagnostics, not semantic proof that the opened sources were
+sufficient or causal evidence that the map caused each answer change.
+
 A selected one-task writer-hidden counterfactual is in
 `results/joint_corpus_hotpot_writer_hidden_counterfactual_v1.json`. On that
 task, the blind and Atlas planners produced identical queries, and both search
