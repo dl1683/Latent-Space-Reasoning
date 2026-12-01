@@ -54,3 +54,8 @@
   - Every run has staged checkpoints (feasibility, smoke, development), and a run is killed at the first checkpoint it fails.
   - Every hour an independent eval sentinel re-runs or recomputes the newest claimed numbers, checks for leakage and wasted effort, and flags anything not worth continuing.
   - Internal controls are not deferred baselines; they are required to know a part works. Examples are the same atlas scored by plain cosine, and a random-projection reader.
+
+## Owner decision, 2026-12-01 ~08:50 EST
+The reader training review hit the 3-round stop: rounds 1–3 all came back BLOCKED. The owner chose: **do both in parallel.**
+- **E2E-0:** build and run the first end-to-end slice now (lsr_e2e0), without waiting for D5.
+- **Reader:** one authorized 4th fix-and-review round (lsr_fix_round4). Training happens only if every reviewer is clean.
