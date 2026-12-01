@@ -31,3 +31,12 @@ These are small samples; treat them as directional.
 - Grade with A/atlas/grade.py.
 - Re-run Stage 0, RFC and ICICI, plus DolphinBench and the golden tasks when their builders finish.
 - Same two arms, same budget.
+
+## Owner direction (2026-12-01 ~14:45 EST)
+"Maybe we'll need to train the map to get a much cleaner quality output, and reduce the effort the map has to provide: bring in the LLM interpretation layer we talked about. Clean the map and prove it. This is exactly what we need to keep improving."
+
+**So iteration 2 adds the INTERPRETATION LAYER:**
+- The latent atlas supplies the region records: vectors, envelope facts, counts and pointers.
+- An LLM reads them and writes a clean, short orientation map.
+- **Phase A (now, zero SGD):** a capable interpreter, with a small local model as the fast alternative.
+- **Phase B (later):** TRAIN a small interpreter (distil the clean maps from Phase A into a small model, for example Qwen3-1.7B/4B or a Sutra donor) so it is fast and cheap. This goes through the adversarial review rounds before any training.
