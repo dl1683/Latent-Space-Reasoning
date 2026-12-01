@@ -1,42 +1,47 @@
-Atlas Reader review packet: ROUND 3 (final round; a repeat of the same blocker goes to the owner)
+Atlas Reader review packet: ROUND 4 (owner-authorised 4th fix round; review only, no training unless clean)
 
-TRAINING_READY: NO   (awaiting this round-3 review, then the coordinator's plan decision and review files)
+TRAINING_READY: NO   (awaiting this round-4 review; then the DEV-only zero-SGD encode, study v3 freeze,
+                      coordinator plan decision and review files)
 
-WHAT CHANGED
-The four-arm WSP-vs-random SGD plan is retired; train.py and r2_cohort.py refuse to run.
-It is replaced by the staged identity-repair experiment that all three round-2 reviews converged on:
-- Stage A: one joint arm. A Layer-0 affine maps the ordered code [centroid, witness] (1536 dims) to 1024 dims, with no L14 residual. It is initialized by an intercept-free closed-form ridge with zero bias. The objective is label-free centred InfoNCE identity alignment between each region's slot state and its witness's text state, with in-atlas negatives. 128 updates, at most 900 s.
-- Stage B: a matched independent arm, run only if K1 passes and the absolute parts of K2 pass.
-- K1, K2 and K3 are frozen as specified (R3_PROTOCOL.md, section 4).
-- Total budget: at most 3,600 s of active GPU time, enforced at launch-manifest time.
+WHAT CHANGED (all round-3 blockers: codex R3-1..R3-8, agy B1..B4, opus B1)
+- K2 now checks every flat control: 8 S1 rows plus 14 P10 rows, including Nomic late. The bars are 45/72 at
+  U=100 and 28/72 at 2,048 tokens. Rows are joined by task id. P10 is checked for the same roster, labels and
+  evaluator as S1.
+- DEV was rebuilt under a prior-family screen: round-2 TRAIN, the inspected round-2 DEV, and the legacy
+  Morgan/Riley/MuSiQue worlds. TRAIN is byte-identical to v2. v3 DEV holds 0 prior families; v2 had
+  151/115/259. verify() now rebinds every task to its official row.
+- K2 head labels are alias-aware, with the positive-over-distractor rule. Answer mentions are unknown. The head
+  roster is frozen by a head-audit receipt.
+- K1: top-1 needs a strict margin (a constant projector now scores 0, not 96). The roster is checked exactly.
+  Paired SGD attribution is measured against step 0. A K1 miss closes only the tested recipe.
+- Evaluation runs custody, then K1, and stops if K1 fails. Only settled, exposure-matched, hash-verified attempts
+  are admitted. The decision verifies everything and recomputes from rows. Contradictory decisions raise.
+- BF16 is the single scored path for both arms. It is qualified against FP32 loaded directly from the FP16
+  checkpoint before any SMOKE read.
+- The 3,600 s study cap is enforced at execution by a locked ledger that holds a reservation for every GPU job.
+  Spent: 340.6 s, which includes the 45.6 s qualification that v2 missed. Remaining: 3,259.4 s.
+  Upper-bound schedule: 3,580.6 s.
+- Resume keeps the resumed step and checks the hash before loading. The schedule is balanced 43/43/42 across scales.
+- Stage A also scores the step-0 pipeline on SMOKE, so usefulness can be attributed to training.
 
 START HERE
-1. FIX_ROUND3.md: blocker map with file:line references, the data table, the measured zero-SGD preparation, and the late-chunking follow-up (section 5).
-2. R3_PROTOCOL.md: the frozen protocol.
-3. R3_AMENDMENT_1.md: the v1 structure gate fired against a mis-specified 50% reference. In-domain SMOKE MuSiQue measures 36.6% by identical code, and TRAIN measures 36.1%. The v2 freeze changes only that reference, the GPU-hour accounting, the head cap and the encode rebind. No kill bar changed.
-4. Code: r3_model.py, r3_data.py, r3_train.py, r3_run.py, r3_qualify.py and test_round3.py.
+1. FIX_ROUND4.md: blocker map with file:line references and tests.
+2. R3_AMENDMENT_2.md: the frozen amendment. R3_PROTOCOL.md and R3_AMENDMENT_1.md are unchanged.
+3. Code: r3_run.py, r3_data.py, r3_model.py, r3_train.py, r3_qualify.py, test_round3.py.
 
-LIVE FREEZES (v2)
-protocol  5414f6849169f606f87a99f2c5641bd8a304a95183ef56bf6fc9d5b723ac5c14
-data      3a071f69a14a7e87a65823bd62a89379df1d07148e1931c88cbd5e514af1a983
-study     aab746f6cb79b06f2cb7a87d5a916ae9b29bfe040d9eed6230c9e2c88319ee7f
-draft Stage A manifest  C:/Users/devan/lsr_atlas_data/reader/round3/DRAFT-atlas-r3-joint-1.manifest.json (sha 4224eee3...)
+LIVE FREEZES (v3)
+protocol  0c71a06e6d1e8ea40f40b6f335b2680f0ad5887949a17bcef56aaedf38b17bc7  (parent: S1_D2_V4_R2_FREEZE.json)
+data      7df99e110944507ebfc598271073bd2fdd979bfbb51ea72ec12c3cbc5018cca5  (split r3_split_v3.json 6cd497b3...)
+study     not yet; it needs the DEV-only encode (first ledgered GPU job), then atlas, init and head-audit on CPU
 
-MEASURED (zero SGD, 0 training tokens, 0 optimizer steps, 0 s charged to the training ledger)
-- Split. 3 TRAIN and 3 DEV MuSiQue worlds at exactly 314, 336 and 1,275 K-means regions, built with the SMOKE unitizer (median 18-20 words per unit; SMOKE MuSiQue median is 19).
-  - 838 TRAIN queries and 809 head-eligible TRAIN tasks (round 2 had 50).
-  - The rebuilt all-match audit found 0 cross-world conflicts.
-- Encode: 295.0 s active (562.8 s wall).
-- Qualification: 45.6 s active. Results:
-  - The full 1,275-region canary passes.
-  - Forward plus backward takes 0.36 s joint and 3.28 s independent, with a 2.3 GB peak.
-  - Parameters are unchanged.
-- At the closed-form initialization, 1,275-way centred identification is 0.8%.
-- Round-3 GPU time so far: 340.6 s active.
-- Tests: 14/14 round-3 CPU tests pass, and 10/10 round-2 tests still pass.
+MEASURED (CPU only this round; 0 GPU-s, 0 training tokens, 0 optimizer steps, 0 s on the training ledger)
+- Tests: 40/40 round-3 and 10/10 round-2 CPU tests pass.
+- Data freeze v3 re-verified the whole chain: protocol v3 -> S1 -> S0, plus runtime, Laya, SMOKE and labels.
+- Head roster preview on the unchanged TRAIN atlas: 192 tasks, 391 positive and 2,434 negative rows.
+  v2 had 389 positive and 3,020 negative rows.
 
-OPEN
-- The coordinator must supply the plan decision and the review files that training_budget requires.
-- The Stage B wall time could exceed 900 s under heavy thermal pausing (projected at about 550 s active).
-- The oracle-region ceiling at alpha 0.05 has no receipt.
-- No adjudicated dependency pairs exist, so the partner intervention remains a diagnostic.
+OPEN / NOT VERIFIED
+- The new GPU paths (DEV encode, K1-first evaluate, precision qualification, step-0 K2) have not run.
+  Only their components are CPU-tested.
+- The oracle-region ceiling at alpha 0.05 still has no receipt.
+- Stage B wall time is projected at about 630 s under thermal pausing; its reservation is 900 s.

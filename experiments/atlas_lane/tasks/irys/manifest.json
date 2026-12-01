@@ -1,0 +1,3333 @@
+{
+  "balanced30_replacements": {
+    "latent-space/q24": "latent-space/q12"
+  },
+  "corpora": {
+    "animations": {
+      "admitted_task_count": 23,
+      "corpus_id": "irys/animations",
+      "default_corpus_root": "<LSR_IRYS_ANIMATIONS_ROOT>",
+      "doc_count": 453,
+      "domain_kind": "essay_archive",
+      "excluded_file_count": 1,
+      "excluded_files_summary": [
+        {
+          "count": 1,
+          "note": "details kept out of git for private archive"
+        }
+      ],
+      "external_judge_ok": false,
+      "file_manifest_sha256": "010510138f3a9cbd82e0110b24863f3158c584d2b96a6078b4489c294fec5f52",
+      "git_pin_relpath": null,
+      "gold_standard_relpath": null,
+      "gold_standard_sha256": null,
+      "license": "All rights reserved / Owner-authored private archive (Devansh)",
+      "privacy_class": "private_owner_archive",
+      "privacy_note": "PRIVATE owner-authored newsletter articles and unpublished drafts. external_judge_ok=False (local evaluation only unless explicitly authorized). Neither document text, question text, nor individual private PDF filenames are written into git; git pins only the corpus root, snapshot_sha256, and file_manifest_sha256.",
+      "publish_file_list_in_git": false,
+      "question_bank_relpath": "ant-irys/results/ad_hoc_repo_eval/questions.json",
+      "question_bank_sha256": "2d6b7bbb18f68e33f97eb16b55bf76c17bc8334ea0c997652ab1fbcffd0e070c",
+      "question_bank_total_questions": 25,
+      "reserve_question_ids": [
+        "3",
+        "14"
+      ],
+      "scope_rule": "top-level PDFs in animations/documents/converted/pdf (non-forbidden)",
+      "snapshot_sha256": "9e9c7b1b4ea5a836bbed150f968d88bd410d5021e36ff5b9c968f8417137d27c",
+      "source_key": "animations",
+      "staged_documents_bytes": 7956576,
+      "staged_documents_sha256": "ee2fe9bdcde483e914c3d51efd03d413c4fba36595f5d83aad1940052d57ee73",
+      "staged_relpath": "animations/9e9c7b1b4ea5a836bbed150f968d88bd410d5021e36ff5b9c968f8417137d27c",
+      "total_extracted_chars": 7537875,
+      "total_pages": 4522,
+      "total_source_bytes": 432300567,
+      "upstream_url": "local://private-owner-archive"
+    },
+    "gemini-cli": {
+      "admitted_task_count": 24,
+      "corpus_id": "irys/gemini-cli",
+      "default_corpus_root": "C:/Users/devan/Projects/ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/source_documents",
+      "doc_count": 11,
+      "domain_kind": "software_repo",
+      "excluded_file_count": 0,
+      "excluded_files_summary": [],
+      "external_judge_ok": false,
+      "file_manifest_sha256": "f3fb2f178f4a4dcc52030b05a9e8c77ec541dcce7919e8db73457085a4d8839b",
+      "git_pin_relpath": "pins/gemini-cli.json",
+      "gold_standard_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/gold_standard.md",
+      "gold_standard_sha256": "8733a57599f52182190e7efac53f932485c0176f7647db958832534ec2de8a9a",
+      "license": "Apache-2.0 (google-gemini/gemini-cli)",
+      "privacy_class": "public_open_source_repo_snapshot",
+      "privacy_note": "Public Apache-2.0 repository snapshot curated by ant-irys. Code .txt wrappers contain a local SOURCE_PATH header line; matches A/bench/loaders.py conservative external_judge_ok=False default unless headers are stripped.",
+      "publish_file_list_in_git": true,
+      "question_bank_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/questions.json",
+      "question_bank_sha256": "72e9323c78673beda46a77684b5e926df2f78430a436736af270dbcc0682fd0f",
+      "question_bank_total_questions": 25,
+      "reserve_question_ids": [
+        "3"
+      ],
+      "scope_rule": "curated ant-irys ad_hoc_repo_eval source_documents/ snapshot (non-forbidden .md/.txt/.json)",
+      "snapshot_sha256": "356ed344cb78f8a233523a6f3ed1a0abafc24806230a78c9076114661c157c3d",
+      "source_key": "gemini-cli",
+      "staged_documents_bytes": 113185,
+      "staged_documents_sha256": "6997053b4983c2b1c90613b5e127c9b37daa598d3778d23d5dcadaa8c6c374b1",
+      "staged_relpath": "gemini-cli/356ed344cb78f8a233523a6f3ed1a0abafc24806230a78c9076114661c157c3d",
+      "total_extracted_chars": 106427,
+      "total_pages": null,
+      "total_source_bytes": 106524,
+      "upstream_url": "https://github.com/google-gemini/gemini-cli"
+    },
+    "latent-space": {
+      "admitted_task_count": 16,
+      "corpus_id": "irys/latent-space",
+      "default_corpus_root": "C:/Users/devan/Projects/ant-irys/results/ad_hoc_repo_eval/tasks/latent-space-reasoning-spend-gate/source_documents",
+      "doc_count": 7,
+      "domain_kind": "software_repo",
+      "excluded_file_count": 1,
+      "excluded_files_summary": [
+        {
+          "reason": "forbidden_or_temp_or_link",
+          "relpath": "evaluate_diffusion_selector_holdout.py.txt"
+        }
+      ],
+      "external_judge_ok": false,
+      "file_manifest_sha256": "6545278807b75d5da8ad5e6bfed3a5b97be3f10d8f7be8d88bc277f2ffca14d1",
+      "git_pin_relpath": "pins/latent-space.json",
+      "gold_standard_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/latent-space-reasoning-spend-gate/gold_standard.md",
+      "gold_standard_sha256": "af5b68e81b0f64022d7828a3a8a4bcf729426b0496a1e6bce144b5e93644d247",
+      "license": "MIT (dl1683/Latent-Space-Reasoning)",
+      "privacy_class": "public_owner_repo_snapshot",
+      "privacy_note": "Owner's public MIT repository snapshot curated by ant-irys. File evaluate_diffusion_selector_holdout.py.txt and the 3 tasks requiring it (q7, q17, q24) are strictly excluded under the holdout path guard. Code .txt wrappers contain a local SOURCE_PATH header line.",
+      "publish_file_list_in_git": true,
+      "question_bank_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/latent-space-reasoning-spend-gate/questions.json",
+      "question_bank_sha256": "835e9596fabe76709cd7ebd650b1e280feb79cbfd81c1be3833607aa902e7966",
+      "question_bank_total_questions": 25,
+      "reserve_question_ids": [
+        "2",
+        "6",
+        "11",
+        "16",
+        "19",
+        "21"
+      ],
+      "scope_rule": "curated ant-irys ad_hoc_repo_eval source_documents/ snapshot (non-forbidden .md/.txt/.json)",
+      "snapshot_sha256": "43b3aca7869b02e895f0289a773d3fee4679351ad07cd2d23683dfd54526f10a",
+      "source_key": "latent-space",
+      "staged_documents_bytes": 308651,
+      "staged_documents_sha256": "447182c3796338b6ac7f017d0808b3188715f79f4fb85d83ed0303c565a48787",
+      "staged_relpath": "latent-space/43b3aca7869b02e895f0289a773d3fee4679351ad07cd2d23683dfd54526f10a",
+      "total_extracted_chars": 300398,
+      "total_pages": null,
+      "total_source_bytes": 300436,
+      "upstream_url": "https://github.com/dl1683/Latent-Space-Reasoning"
+    },
+    "mapu": {
+      "admitted_task_count": 22,
+      "corpus_id": "irys/mapu",
+      "default_corpus_root": "C:/Users/devan/Projects/ant-irys/results/ad_hoc_repo_eval/tasks/mapu-recall-fix-memory-control-plane/source_documents",
+      "doc_count": 10,
+      "domain_kind": "software_repo",
+      "excluded_file_count": 0,
+      "excluded_files_summary": [],
+      "external_judge_ok": false,
+      "file_manifest_sha256": "d80e7e84e9d89c64e9c61efc6d5a760bf507e4fcad59981ecd032c1e3b3a61b8",
+      "git_pin_relpath": "pins/mapu.json",
+      "gold_standard_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/mapu-recall-fix-memory-control-plane/gold_standard.md",
+      "gold_standard_sha256": "6bf61ab7d0c4460b5fe411f043b8dc49f699a33301a1836203bad559fbeb6386",
+      "license": "AGPL-3.0-only (dl1683/MapU)",
+      "privacy_class": "public_owner_repo_snapshot_copyleft",
+      "privacy_note": "Owner's public AGPL-3.0-only repository snapshot curated by ant-irys. Referenced only by path and SHA-256 (never copied into this repository) to preserve clean license separation. Code .txt wrappers contain a local SOURCE_PATH header.",
+      "publish_file_list_in_git": true,
+      "question_bank_relpath": "ant-irys/results/ad_hoc_repo_eval/tasks/mapu-recall-fix-memory-control-plane/questions.json",
+      "question_bank_sha256": "7d7ad75ac00897209db246c8e4cbaf29e11366cb853541d286a4668018bbdbc1",
+      "question_bank_total_questions": 25,
+      "reserve_question_ids": [
+        "4",
+        "5",
+        "21"
+      ],
+      "scope_rule": "curated ant-irys ad_hoc_repo_eval source_documents/ snapshot (non-forbidden .md/.txt/.json)",
+      "snapshot_sha256": "c901db0b2d384a1fbd68c60cf05a9858fdc52e2adc22621837f357ef9869b13c",
+      "source_key": "mapu",
+      "staged_documents_bytes": 180749,
+      "staged_documents_sha256": "2aa4274d462f8b0782c4e69a2814cd94822b31e97b536e7f0b457c1f5abe4b10",
+      "staged_relpath": "mapu/c901db0b2d384a1fbd68c60cf05a9858fdc52e2adc22621837f357ef9869b13c",
+      "total_extracted_chars": 172008,
+      "total_pages": null,
+      "total_source_bytes": 172020,
+      "upstream_url": "https://github.com/dl1683/MapU"
+    }
+  },
+  "counts": {
+    "admitted_tasks": 85,
+    "balanced30_admitted": 20,
+    "corpora": 4,
+    "excluded_tasks": 3,
+    "smoke_manifest_admitted": 19,
+    "total_documents": 481,
+    "total_extracted_chars": 8116708,
+    "total_source_bytes": 432879547
+  },
+  "excluded_tasks": [
+    {
+      "forbidden_documents": [
+        "evaluate_diffusion_selector_holdout.py.txt"
+      ],
+      "id": "latent-space/q17",
+      "in_smoke_manifest": false,
+      "question_id": 17,
+      "reason": "requires_forbidden_path",
+      "source": "latent-space"
+    },
+    {
+      "forbidden_documents": [
+        "evaluate_diffusion_selector_holdout.py.txt"
+      ],
+      "id": "latent-space/q24",
+      "in_smoke_manifest": true,
+      "question_id": 24,
+      "reason": "requires_forbidden_path",
+      "source": "latent-space"
+    },
+    {
+      "forbidden_documents": [
+        "evaluate_diffusion_selector_holdout.py.txt"
+      ],
+      "id": "latent-space/q7",
+      "in_smoke_manifest": false,
+      "question_id": 7,
+      "reason": "requires_forbidden_path",
+      "source": "latent-space"
+    }
+  ],
+  "grading_policy": "reference_free_v1",
+  "schema_version": "irys-stage2-v1",
+  "smoke_v3_manifest_sha256": "7aa585dd78a6a79390380573c0ef1f4ce5d35838f8bfafa277da03ed756fbd51",
+  "tasks": [
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "e4753022b52550098db4d4f1f1954a43789f5be09e948402553fd2ed36468978",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2921,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 1,
+        "sha256": "21bcc4f04a333428b6de63e5ef7c2c9de14f53bfe43b8f1e100da38deb99664d"
+      },
+      "id": "gemini-cli/q1",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 1,
+      "source": "gemini-cli",
+      "task_dir": "q1",
+      "task_json_relpath": "gemini-cli/q1/task.json",
+      "task_json_sha256": "975de167f523e02dcabae687d3fb8d86e4d6caaa65fa03478756a6efece8e704",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "enterprise-deployment",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "8e209360992df447f6c902a0bf4eac15e5ab2c5b466a04c9caa2180a245233a0",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2529,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 10,
+        "sha256": "a23d3421ab84a11805ed978520e60292a22c66ab373afbd7de89885f0ed86710"
+      },
+      "id": "gemini-cli/q10",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 10,
+      "source": "gemini-cli",
+      "task_dir": "q10",
+      "task_json_relpath": "gemini-cli/q10/task.json",
+      "task_json_sha256": "e1f76e8c96d700ce17713ff7c9dbed37ef2833ef080da90d935e029b65cf2db9",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "GEMINI.md"
+          ],
+          "label": "GEMINI.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "package.json"
+          ],
+          "label": "package.json",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "0784a63f66f7ca722ae29b69e72833f372518998e55d1ddaa2a51875955c3927",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2504,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 11,
+        "sha256": "c8dd9965eba1d3d5b71b3600843c0037766e75b967f3c67f8d38f30639f539ce"
+      },
+      "id": "gemini-cli/q11",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 11,
+      "source": "gemini-cli",
+      "task_dir": "q11",
+      "task_json_relpath": "gemini-cli/q11/task.json",
+      "task_json_sha256": "235eac0a8c8aefdd59cd53b17c823aae939beb018637a5187c30eab50e4a5bd6",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "security-implications",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "d5dbc117b62c5cf4e3b6928220d1d3a2ffdac090074391fd30b2cf5efbaa46c1",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2147,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 12,
+        "sha256": "e11fe15d663bcd3072929174d9fab4c97f7606493ae951d7036a6cb49eb4b31f"
+      },
+      "id": "gemini-cli/q12",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 12,
+      "source": "gemini-cli",
+      "task_dir": "q12",
+      "task_json_relpath": "gemini-cli/q12/task.json",
+      "task_json_sha256": "d1082be8f8ad0dfa22db5da9acffdf9d8cdb4b7168cb7c4401166e27e5933b7d",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "privacy",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "tools_memory.md"
+          ],
+          "label": "tools_memory.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "save_memory.test.ts.txt"
+          ],
+          "label": "save_memory.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "a799ebace532745c1d8f7881f344051c612a95b456b71e02b99964f494594978",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2662,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 13,
+        "sha256": "de626abd3dcd902a83e4da1581174fc34e7ef1dc633029627713684fafcd608e"
+      },
+      "id": "gemini-cli/q13",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 13,
+      "source": "gemini-cli",
+      "task_dir": "q13",
+      "task_json_relpath": "gemini-cli/q13/task.json",
+      "task_json_sha256": "0ba620ae9268d6bb873f69dc67c7783a68cde44b422fc7801dc326d59c7f6229",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_file-system.md"
+          ],
+          "label": "tools_file-system.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "92f361e87969424e547daef7663c9accb9de96ed14b29c84d1c33d592166b5bc",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2148,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 14,
+        "sha256": "9b24081b9e15f513fc44cb8d236e7c4debf990a533d8a5de4c010a2ab1c6cb2d"
+      },
+      "id": "gemini-cli/q14",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 14,
+      "source": "gemini-cli",
+      "task_dir": "q14",
+      "task_json_relpath": "gemini-cli/q14/task.json",
+      "task_json_sha256": "2bcb899548c147924d2bbdba760c455b1796bf990505a2ef959ad6eec06e50e6",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "open-source-governance",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ROADMAP.md"
+          ],
+          "label": "ROADMAP.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "86354f09698c2e077655a6e1d725e8c1b9285a5d2af782c4de2f0c5368357cba",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2048,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 15,
+        "sha256": "75b8b0dd98293888a1a2c6ab0d1708e85874ba84d743f117fea5eabdcc9fa3fc"
+      },
+      "id": "gemini-cli/q15",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 15,
+      "source": "gemini-cli",
+      "task_dir": "q15",
+      "task_json_relpath": "gemini-cli/q15/task.json",
+      "task_json_sha256": "ac7f45917c58abeefc76677c473ecb8536200af56dfe3b204c16306c521639d6",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "GEMINI.md"
+          ],
+          "label": "GEMINI.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "754221a2ed9716855ee76789798a56eaa7d4c0467fe1c84f4e8dfc794e688fb7",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2657,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 16,
+        "sha256": "d9c1001da1c4ae5e0c973aace46171af2294d2c61fb8f39e8055ded2a9caa7e9"
+      },
+      "id": "gemini-cli/q16",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 16,
+      "source": "gemini-cli",
+      "task_dir": "q16",
+      "task_json_relpath": "gemini-cli/q16/task.json",
+      "task_json_sha256": "67122105419b64486b0db55f6178c1c742aba3438a12a1d027e424c1c85fd7eb",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "security-implications",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "tools_index.md"
+          ],
+          "label": "tools_index.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_file-system.md"
+          ],
+          "label": "tools_file-system.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "a5e35906df37518a72d4ffcd109fa3a9e21286fc5a26891d0d05fabc82404e24",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2255,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 17,
+        "sha256": "c86e8ad517ea9dc54ca71495fb5cf387a9bff95f9edd000ef1b57534b622cb3a"
+      },
+      "id": "gemini-cli/q17",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 17,
+      "source": "gemini-cli",
+      "task_dir": "q17",
+      "task_json_relpath": "gemini-cli/q17/task.json",
+      "task_json_sha256": "ff1f28fac3bb1878d825c5dbe3e9b6e83f60695d35386d2bdd1bf5c9cd441349",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "simple-mcp-server.test.ts.txt"
+          ],
+          "label": "simple-mcp-server.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "4654ba37322cea55a14de88be87f3a0322c1c0239614d56f2d3adb16a5f2019b",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2572,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 18,
+        "sha256": "4da1860c86b27f2f2463a5a09f848840ddef52e38ee5b9a76631ad4f32068e4c"
+      },
+      "id": "gemini-cli/q18",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 18,
+      "source": "gemini-cli",
+      "task_dir": "q18",
+      "task_json_relpath": "gemini-cli/q18/task.json",
+      "task_json_sha256": "ca28cea319ff12891ea493c50e921b21b37ed0894cd128e85c31a3798637a9b5",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "enterprise-security",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_index.md"
+          ],
+          "label": "tools_index.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "d6d578f08d830dd31a8029cc00e1cf2fe42d377e4848fc5704337ffac6e70c9d",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3233,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 19,
+        "sha256": "975a83f299797f412c0e45c89665b20c513ce4a214d8cd6b913e8e0f166267e4"
+      },
+      "id": "gemini-cli/q19",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 19,
+      "source": "gemini-cli",
+      "task_dir": "q19",
+      "task_json_relpath": "gemini-cli/q19/task.json",
+      "task_json_sha256": "c69dde9244c570f809b3e32e6215f0f7cce25d33664287f5f23fc858a6d46e1d",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "e4753022b52550098db4d4f1f1954a43789f5be09e948402553fd2ed36468978",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1937,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 2,
+        "sha256": "bf2256b52152ec8cddc6be8a5435eb99653dc2f69013ea7ab88d06111755d287"
+      },
+      "id": "gemini-cli/q2",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 2,
+      "source": "gemini-cli",
+      "task_dir": "q2",
+      "task_json_relpath": "gemini-cli/q2/task.json",
+      "task_json_sha256": "95afd97d706677218cbfa7c6d85a9bc5c28574ee0c92385b0ca2cd80fa342a0b",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_index.md"
+          ],
+          "label": "tools_index.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "file-system.test.ts.txt"
+          ],
+          "label": "file-system.test.ts.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "save_memory.test.ts.txt"
+          ],
+          "label": "save_memory.test.ts.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "simple-mcp-server.test.ts.txt"
+          ],
+          "label": "simple-mcp-server.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 5,
+      "evidence_sha256": "429fbf6c7bbeb5a996c9dd6a0e6acfd132693e68d2b46485e743c31bf0b30446",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3453,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 20,
+        "sha256": "9d89c47a7db7b18c2b57116cf5be406efd8177fc606a93e7b1fe092f0e8c0475"
+      },
+      "id": "gemini-cli/q20",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 20,
+      "source": "gemini-cli",
+      "task_dir": "q20",
+      "task_json_relpath": "gemini-cli/q20/task.json",
+      "task_json_sha256": "b4d44b526ce98bc632bde45d5a9c40721d348536fec361834407eb9ea2e46960",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "release-management",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ROADMAP.md"
+          ],
+          "label": "ROADMAP.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "package.json"
+          ],
+          "label": "package.json",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "bca058b138cfb4bc5c4eba18c77a55e0c86eff6c7d44e38c4d3702321b20a58c",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2573,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 21,
+        "sha256": "327106f64c0661343bd7a1b1893650d8ab4efcaece335a46442f079b9f3da39f"
+      },
+      "id": "gemini-cli/q21",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 21,
+      "source": "gemini-cli",
+      "task_dir": "q21",
+      "task_json_relpath": "gemini-cli/q21/task.json",
+      "task_json_sha256": "c80e89b0a6f5a99d47ffc7c61245788e533e42e962874a2aedbb253ec8a6548f",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "automation-risk",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "GEMINI.md"
+          ],
+          "label": "GEMINI.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_index.md"
+          ],
+          "label": "tools_index.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_memory.md"
+          ],
+          "label": "tools_memory.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "package.json"
+          ],
+          "label": "package.json",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 6,
+      "evidence_sha256": "c40c9aac3eaa88d22b9741b2c02b24596cb5c404b207373df8c104fa9b97a9b2",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3165,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 22,
+        "sha256": "1313ecd1fb686e1d71f4eed6e983227a3f742f09905e21c9f088175c73659429"
+      },
+      "id": "gemini-cli/q22",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 22,
+      "source": "gemini-cli",
+      "task_dir": "q22",
+      "task_json_relpath": "gemini-cli/q22/task.json",
+      "task_json_sha256": "ebfa52f21fd25165363fe1040365688555888636dd6b5aa869211983a3a99117",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "tools_file-system.md"
+          ],
+          "label": "tools_file-system.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "file-system.test.ts.txt"
+          ],
+          "label": "file-system.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "750acaf9ca3fca3b10e20560f2567fc1098a801bdf7d35fc4863a8ea5d160c6e",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2532,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 23,
+        "sha256": "a20c90a0643702b72e9f94b3acfa914296bf1949934bc994df9fcb0736c40c6d"
+      },
+      "id": "gemini-cli/q23",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 23,
+      "source": "gemini-cli",
+      "task_dir": "q23",
+      "task_json_relpath": "gemini-cli/q23/task.json",
+      "task_json_sha256": "dc7aad7b19cfa5f9176ce8000d41de587838c909336776757dd3d7dde7d8d07a",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "cloud-security",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "340123c89512d8955f91691117615d68eb3f1b7aec838b73703d431b2f4b7905",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2965,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 24,
+        "sha256": "02339f0d0c0c4290d97dcf848f18c9c25674516fc5f71d215814d41612c24572"
+      },
+      "id": "gemini-cli/q24",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 24,
+      "source": "gemini-cli",
+      "task_dir": "q24",
+      "task_json_relpath": "gemini-cli/q24/task.json",
+      "task_json_sha256": "c5ae45cbfdd484fd8cd53ef6e59a8c65af167f1d208494dc297d2071c1c56c29",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": "compliance-auditability",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "ROADMAP.md"
+          ],
+          "label": "ROADMAP.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "e0e51cb31eff91d58b989f14faad0434a341eafe2478fedc999cbfb32e8c6359",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3716,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 25,
+        "sha256": "5baab84e7497f0984b0b04293cf313d7417498b84f5a8607239df345539b2be8"
+      },
+      "id": "gemini-cli/q25",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 25,
+      "source": "gemini-cli",
+      "task_dir": "q25",
+      "task_json_relpath": "gemini-cli/q25/task.json",
+      "task_json_sha256": "5715fb9f8fbff58eacd4da7bc7d283ac33b0f8486a8c4926540c0f4a975b6d29",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "tools_file-system.md"
+          ],
+          "label": "tools_file-system.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "671942f96bdf68e4e49fc63408a02c58dff16e62290a6256c3147aef91cb7a25",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2615,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 4,
+        "sha256": "dea6b4812b5c7132c92ac82a365f3298ade2fabaf5cf69c1d6b69a26352f674f"
+      },
+      "id": "gemini-cli/q4",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 4,
+      "source": "gemini-cli",
+      "task_dir": "q4",
+      "task_json_relpath": "gemini-cli/q4/task.json",
+      "task_json_sha256": "2e7f41b1dc92cabed065c6f9219735377fe1570b6636041db28a9c6a1f97006d",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "tools_memory.md"
+          ],
+          "label": "tools_memory.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "1a8a39bdc939d58e24f1aef2d16247f879d9b0d9e7e6fe1c4937e77b0a913a07",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1352,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 5,
+        "sha256": "b295bf049332855a660bdff8c06c3c0ba4e20f4ff60ae7d4391995c95d211972"
+      },
+      "id": "gemini-cli/q5",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 5,
+      "source": "gemini-cli",
+      "task_dir": "q5",
+      "task_json_relpath": "gemini-cli/q5/task.json",
+      "task_json_sha256": "0ead54908eb812a3768e9be55488217e3f70c350b18d6583969c9eabb0c1b354",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "tools_mcp-server.md"
+          ],
+          "label": "tools_mcp-server.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "d5dbc117b62c5cf4e3b6928220d1d3a2ffdac090074391fd30b2cf5efbaa46c1",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2273,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 6,
+        "sha256": "dfce61e3d6c9f07f4724efdf7a57ac13d43171f58c2f3a63f615055eee7a39ad"
+      },
+      "id": "gemini-cli/q6",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 6,
+      "source": "gemini-cli",
+      "task_dir": "q6",
+      "task_json_relpath": "gemini-cli/q6/task.json",
+      "task_json_sha256": "24fb9cdaffc08004c7feb4155953506dd40bbe7a1d29dfe52ea4ecc3f6578651",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "ROADMAP.md"
+          ],
+          "label": "ROADMAP.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "bd10660659b574fc59d7b65a278773b229f4295340550958212f0364c2fea334",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1740,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 7,
+        "sha256": "ffc0f9ea70243cbc05454250121f37af6e8cc4628677f68ae1447af0aaffcbf4"
+      },
+      "id": "gemini-cli/q7",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 7,
+      "source": "gemini-cli",
+      "task_dir": "q7",
+      "task_json_relpath": "gemini-cli/q7/task.json",
+      "task_json_sha256": "089d041d39f8db3d6014b2efe84db6cecd86a16b3d7d91df045301b39bc0d445",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "file-system.test.ts.txt"
+          ],
+          "label": "file-system.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "5582fe9cb8fab76a70f375a4b60fac41cf21e3b456d6aadd1208244456cc33f7",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1764,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 8,
+        "sha256": "522dd840530f35a900e2c5a7f79d7bcae3daec5977c615971c5b0aebd0c98893"
+      },
+      "id": "gemini-cli/q8",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 8,
+      "source": "gemini-cli",
+      "task_dir": "q8",
+      "task_json_relpath": "gemini-cli/q8/task.json",
+      "task_json_sha256": "89afa4b3cc686da7d20de089ca92552e188c4d910547e46ebe4b75a058add47f",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/gemini-cli",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "tools_file-system.md"
+          ],
+          "label": "tools_file-system.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "file-system.test.ts.txt"
+          ],
+          "label": "file-system.test.ts.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "750acaf9ca3fca3b10e20560f2567fc1098a801bdf7d35fc4863a8ea5d160c6e",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3572,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 9,
+        "sha256": "50cfacfa6a2f0964c5638786ebd5a87e7fd487a19b001f57b2091eb63af4e8be"
+      },
+      "id": "gemini-cli/q9",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 9,
+      "source": "gemini-cli",
+      "task_dir": "q9",
+      "task_json_relpath": "gemini-cli/q9/task.json",
+      "task_json_sha256": "453ec8deb0d4fa909e605602c71cb0a754a78975b21d79630318bc5e3be422cc",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "b1938d4336dd3a634ee91825233944f297ea730cb7ad28ed519d4587255180a7",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1921,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 1,
+        "sha256": "df22f6887da8d5cb7c1c35eca26e7a03e7a5b63cd86df02a4638d956223761ee"
+      },
+      "id": "latent-space/q1",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 1,
+      "source": "latent-space",
+      "task_dir": "q1",
+      "task_json_relpath": "latent-space/q1/task.json",
+      "task_json_sha256": "ee56e0af2975b300e414957a1d01a1a2fd56805c8ff2a280904913cd747bd8af",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "analyze_diffusion_decomposed_selector.py.txt"
+          ],
+          "label": "analyze_diffusion_decomposed_selector.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "5e030e911360e9410fe74f3a325e528ab2e65faba9fdfcf08e0ce311da085502",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2387,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 10,
+        "sha256": "b18df74fc46b1c886f75bdc8df40213bad0ed5fdf99ea3a51f328a011b2ea594"
+      },
+      "id": "latent-space/q10",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 10,
+      "source": "latent-space",
+      "task_dir": "q10",
+      "task_json_relpath": "latent-space/q10/task.json",
+      "task_json_sha256": "955bd52c10d930b1c32d070308629c4cd2bf7c6e0729230de1a3a958b0fb44c9",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": "research governance and public-claims compliance",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "4a801f3211537c38684bbe5626a130725d247fb7eebdb10de84479c7cdd2ef13",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2745,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 12,
+        "sha256": "4dbb87cc24f6edaf215d231f69db383da7071953e39d831380aaadf6794e1556"
+      },
+      "id": "latent-space/q12",
+      "in_balanced30": true,
+      "in_smoke_manifest": false,
+      "question_id": 12,
+      "source": "latent-space",
+      "task_dir": "q12",
+      "task_json_relpath": "latent-space/q12/task.json",
+      "task_json_sha256": "34044b17ed4c01112a202de90e64af8911e25240c113266afb17c9168b5d0ea9",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_SPEND_POLICY_DECISION.md"
+          ],
+          "label": "DIFFUSION_SPEND_POLICY_DECISION.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "00b51deb6ce37e4880eaf9bdbe466fc80f9d3ceee7176aed0a573e56ba7a72d6",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2092,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 13,
+        "sha256": "ebda2ec48620062c94b8f154bb89253ff108d7b52869950c7afe9a9d467b5131"
+      },
+      "id": "latent-space/q13",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 13,
+      "source": "latent-space",
+      "task_dir": "q13",
+      "task_json_relpath": "latent-space/q13/task.json",
+      "task_json_sha256": "1c45e83ed3f82b7864ee823d9dba0c6a4530e47280c0236b6da9bde51bc96ee1",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": "product cost-performance positioning",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_SPEND_POLICY_DECISION.md"
+          ],
+          "label": "DIFFUSION_SPEND_POLICY_DECISION.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "00b51deb6ce37e4880eaf9bdbe466fc80f9d3ceee7176aed0a573e56ba7a72d6",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2039,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 14,
+        "sha256": "10adcdc3373dc511b856ce012ce6e91779b653865598cd394196abdc183e8ca9"
+      },
+      "id": "latent-space/q14",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 14,
+      "source": "latent-space",
+      "task_dir": "q14",
+      "task_json_relpath": "latent-space/q14/task.json",
+      "task_json_sha256": "f18d0c3d49026d17c398eb937710bef1b7960926b59940f8f1ec182d287f3133",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_SPEND_POLICY_DECISION.md"
+          ],
+          "label": "DIFFUSION_SPEND_POLICY_DECISION.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "99d4fb0b1df01993685abd74a33263ad163d8d3b101cd125961de945ac309efa",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1880,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 15,
+        "sha256": "1d1551e0a570ed9e32a9fb8c0465b8182613fa0d45900f27c0b21ed392920474"
+      },
+      "id": "latent-space/q15",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 15,
+      "source": "latent-space",
+      "task_dir": "q15",
+      "task_json_relpath": "latent-space/q15/task.json",
+      "task_json_sha256": "c793eb2fc0aeefc149d778ee39f879e66ad0edb9fafb40611c396d8d86b407c9",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "f2cbfeb57e881c48e4b63ba7b90d2731a00cb2c6ee3f10545716f82b54dc8b88",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2186,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 18,
+        "sha256": "b2ef84e3a35c9c5dba6b4859a86321815b923e54e246b16588457c65c23adf17"
+      },
+      "id": "latent-space/q18",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 18,
+      "source": "latent-space",
+      "task_dir": "q18",
+      "task_json_relpath": "latent-space/q18/task.json",
+      "task_json_sha256": "e74090f1411a96a7b4f98c322fb0363ec3238381f5a99800167d946c5fbeda96",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": "AI product marketing, disclosure risk, and regulatory defensibility",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "26870dafd943e5247d8628aa3a4c653f76b907052329075e21fdde3f698fcfee",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3100,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 20,
+        "sha256": "7eecb7b658f4359bd2d8946f725671a21085d3c507eb0bd7aff6310fc72231dc"
+      },
+      "id": "latent-space/q20",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 20,
+      "source": "latent-space",
+      "task_dir": "q20",
+      "task_json_relpath": "latent-space/q20/task.json",
+      "task_json_sha256": "5719e846c2fed52d9dd80bca2daff9b46abdda9674b42e949103ec7eaaad8065",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": "external audit and benchmark due diligence",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "2d097b78951510b68f08b1634aaf6e10ef2d94e434ebdaffeb91c8da8dedfa38",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2896,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 22,
+        "sha256": "6d784de9aacdc1402c9d7c2d8439f394957863b0edcf3e861c8ee8d83fcfaea9"
+      },
+      "id": "latent-space/q22",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 22,
+      "source": "latent-space",
+      "task_dir": "q22",
+      "task_json_relpath": "latent-space/q22/task.json",
+      "task_json_sha256": "e0fbdbf29c3a449c549ad58d5041e44bec5d1ed96855c0ae5c0d939a924e028c",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": "benchmark methodology and research integrity",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "4a801f3211537c38684bbe5626a130725d247fb7eebdb10de84479c7cdd2ef13",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2223,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 23,
+        "sha256": "01cc70bbf32614f152ccac942f0937a2830e891aa2cca9e792a73aa8a692eb37"
+      },
+      "id": "latent-space/q23",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 23,
+      "source": "latent-space",
+      "task_dir": "q23",
+      "task_json_relpath": "latent-space/q23/task.json",
+      "task_json_sha256": "b6d983cc971be64c1fa89c877f756f25c51c803891c0a039db7fb51b3c89c275",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md"
+          ],
+          "label": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md"
+          ],
+          "label": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 4,
+      "evidence_sha256": "1189babe2201e8942f310e93818f36bcde73dfb11ac6c9b39fd8979caef649bc",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2558,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 25,
+        "sha256": "37fd8482afcd34ef670a5a86faed410de40544a826eb389c8ec30bd97ba81860"
+      },
+      "id": "latent-space/q25",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 25,
+      "source": "latent-space",
+      "task_dir": "q25",
+      "task_json_relpath": "latent-space/q25/task.json",
+      "task_json_sha256": "b29d87ba337b5e7a0a78ac61d6f6867df3ec8c84bdf56d10f679d4be09f5a219",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "e4753022b52550098db4d4f1f1954a43789f5be09e948402553fd2ed36468978",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1440,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 3,
+        "sha256": "abb9d5a9b954707ea97ea1ae4fda9db23c6363c1e414901474670893fd6322ec"
+      },
+      "id": "latent-space/q3",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 3,
+      "source": "latent-space",
+      "task_dir": "q3",
+      "task_json_relpath": "latent-space/q3/task.json",
+      "task_json_sha256": "7e7677c3b03711eb95a3cf4f5d7796eb325cbae259c3ade6a8cb793b71a4fe6a",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md"
+          ],
+          "label": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "030a4b32e26a0110043ae19605bdc68bba17a41039ffebd574f826b8ab0e58c8",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1761,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 4,
+        "sha256": "4f0a6a2f888e99bd94e50de95baa214f8b837a92912dece4ee62e56196c4d987"
+      },
+      "id": "latent-space/q4",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 4,
+      "source": "latent-space",
+      "task_dir": "q4",
+      "task_json_relpath": "latent-space/q4/task.json",
+      "task_json_sha256": "874a6ad70249ce9f34efd7bb5230e721eb63e2d8bb39c89ca3d2362badd8a611",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "DIFFUSION_SPEND_POLICY_DECISION.md"
+          ],
+          "label": "DIFFUSION_SPEND_POLICY_DECISION.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "e75cebfd9cfe9c94f22f2b535dd84ee6a8389f38439000840f0fe27934b1a0b3",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1416,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 5,
+        "sha256": "0812538682ba62335b2eed08467221aa420d914860d6e333a0aacb2f3dfd45c7"
+      },
+      "id": "latent-space/q5",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 5,
+      "source": "latent-space",
+      "task_dir": "q5",
+      "task_json_relpath": "latent-space/q5/task.json",
+      "task_json_sha256": "75201eb3f67af3d7c92ef28d1824ed00b278928f18003aeaca96f19564b53c91",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "test_summarize_diffusion_spend_policy_decision.py.txt"
+          ],
+          "label": "test_summarize_diffusion_spend_policy_decision.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "82e9af02ab3cc985bbae9a69614509665a32a80fd97d7267021abfff2dc9c329",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2250,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 8,
+        "sha256": "398d83e6ea5f071245600a4758725206ec2ddce6497087b09a59b7763779ce7e"
+      },
+      "id": "latent-space/q8",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 8,
+      "source": "latent-space",
+      "task_dir": "q8",
+      "task_json_relpath": "latent-space/q8/task.json",
+      "task_json_sha256": "aa0ca3d989ec8b7c48408eafaa6dda4eb24fa6225eb1c88303b03974c8cd1d0d",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/latent-space",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md"
+          ],
+          "label": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md"
+          ],
+          "label": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "e3c1a070b9ba336406b3f51e0cf7703738863be8d1a4e031615024beadeda59b",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2362,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 9,
+        "sha256": "cd45f8cdb87dd82eaef0d0d6d72f40a28fe3197c866eca168220800be2116926"
+      },
+      "id": "latent-space/q9",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 9,
+      "source": "latent-space",
+      "task_dir": "q9",
+      "task_json_relpath": "latent-space/q9/task.json",
+      "task_json_sha256": "a41a31d9c525508b71f688398422d9f1dfd98d1668f13a847126a06ef6bbcea7",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "d487c35d5570d76c9bf0476a1fe9f481cf79cc625fd5531f34381bb63392cc04",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2109,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 1,
+        "sha256": "c10bae73120843aebc3c50cef3bf22b8281d734e4600c4b06b4ba54f26df98d4"
+      },
+      "id": "mapu/q1",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 1,
+      "source": "mapu",
+      "task_dir": "q1",
+      "task_json_relpath": "mapu/q1/task.json",
+      "task_json_sha256": "a2f7ec0774848146c9661f896bdc2718fb09f5913e58012e54fe6e23daefc3d1",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "ff3134e5203e7d9567e0cc5366dce4f1942a41aa94da7855a5d1be11fad1ba5f",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3132,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 10,
+        "sha256": "6a2b0a7843ec8169c7bbe2abb5246ac231e407a0f8be30efadbcf39d27134384"
+      },
+      "id": "mapu/q10",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 10,
+      "source": "mapu",
+      "task_dir": "q10",
+      "task_json_relpath": "mapu/q10/task.json",
+      "task_json_sha256": "6cfbf9963fbab0bc60b1a3912d9a6b4ad06ca496916f8c95931e2ff88f5619e3",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "continuity_replay_harness.py.txt"
+          ],
+          "label": "continuity_replay_harness.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "d8c3dcb5d9c5f4b748d497f6b51c07ae8b8a04fff3c6e6a7fb2af4083e3e103f",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3034,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 11,
+        "sha256": "f7c02b3d1580b57e16f32ed1abc75ab0c4cf8235a21401a207f1f5a38e6e6331"
+      },
+      "id": "mapu/q11",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 11,
+      "source": "mapu",
+      "task_dir": "q11",
+      "task_json_relpath": "mapu/q11/task.json",
+      "task_json_sha256": "db85d0b04a225c81502515c5c32589759469383a2a34910c8c9d835630d8c82d",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "memory_benchmark_score_gate.py.txt"
+          ],
+          "label": "memory_benchmark_score_gate.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 5,
+      "evidence_sha256": "187286980f3ffdcea7c9efd0870b2d2e4996b18b911c2e9528e68e3e89261cf8",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3605,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 12,
+        "sha256": "7997678e25f87267bc6ab2181219d33bda637b5691a9c56995fc007c5a90d6c4"
+      },
+      "id": "mapu/q12",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 12,
+      "source": "mapu",
+      "task_dir": "q12",
+      "task_json_relpath": "mapu/q12/task.json",
+      "task_json_sha256": "2cc34502ce8e297134aac71060e85114b48661cf64ffafccfaf1dd63afff7ee2",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "fafaf16a0be832952d2819fca6bbb296c55dd5503fca45aa18a8746f583857a0",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2694,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 13,
+        "sha256": "cf3500430a0208eae1093f1aee3e234a5ace9352ac0e96312c24703bd018a127"
+      },
+      "id": "mapu/q13",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 13,
+      "source": "mapu",
+      "task_dir": "q13",
+      "task_json_relpath": "mapu/q13/task.json",
+      "task_json_sha256": "acab70cc10f8ea786c679cc23ae729ee1a724ffa7b10fd3f654cd4343f683181",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "governance and auditability",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PROBLEM_SPACE.md"
+          ],
+          "label": "PROBLEM_SPACE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "31dd70249a2f2a3d67e571d6b902900b72a72cec3757601458237aa05f970f9a",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2146,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 14,
+        "sha256": "33820861d03dfdc441b97420101711eb294e340bb72fe73fa0e2724a8ed5b930"
+      },
+      "id": "mapu/q14",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 14,
+      "source": "mapu",
+      "task_dir": "q14",
+      "task_json_relpath": "mapu/q14/task.json",
+      "task_json_sha256": "4ea21d56a1cbe400c48a652ee34148aadfc2aac4861a88a2b07f4c6db823bb72",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "enterprise procurement, legal compliance, and deployment risk",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "a611bb6e6d2cf25c0f7786877cba413feced33375bfbbae45bd9151e7610e875",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3819,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 15,
+        "sha256": "f2964bfb1d6e2a59680a5529681693ff75252e4f67cdafeddec17c77eb11241b"
+      },
+      "id": "mapu/q15",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 15,
+      "source": "mapu",
+      "task_dir": "q15",
+      "task_json_relpath": "mapu/q15/task.json",
+      "task_json_sha256": "6ec417a48389642019c99041599db55dd08110651e8b23882a3cd2c1aab63332",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "engineering prioritization under environment constraints",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "d2736cf29de45a1fa7547a07bfbd5ca508351d86b762d5bd9734780ae3eb6b4b",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2519,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 16,
+        "sha256": "6552db67f67eceef9c540f8e3fcfdc488429e0b3c6986ab1cd7368915ed28b2b"
+      },
+      "id": "mapu/q16",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 16,
+      "source": "mapu",
+      "task_dir": "q16",
+      "task_json_relpath": "mapu/q16/task.json",
+      "task_json_sha256": "db1c76bfb9c01d15816acf671cd11db9bc619a388ca358bde9688613453eff6a",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "continuity_replay_harness.py.txt"
+          ],
+          "label": "continuity_replay_harness.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "73d1f382fa1d373cd97b821185f8f3f547e87bd2ac549fb01e567f5bf49511e8",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2942,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 17,
+        "sha256": "b802f8b7faa73cf86cb07e2b1b2b1bd64c144025deaa6155c2d0e9c0998a5226"
+      },
+      "id": "mapu/q17",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 17,
+      "source": "mapu",
+      "task_dir": "q17",
+      "task_json_relpath": "mapu/q17/task.json",
+      "task_json_sha256": "ef5587139f9285192b9709c4c88688cf548a21bb5114253532b4817801e23ca4",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "memory_benchmark_score_gate.py.txt"
+          ],
+          "label": "memory_benchmark_score_gate.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "e7c24b2465aa7cc4acf988384d157802a57df78c0dae54fc4ddd940ec8cbbc50",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2139,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 18,
+        "sha256": "22a477b722aac4183ec2819278fadb238c8ef3ecb16aa89447a4f1155d199af7"
+      },
+      "id": "mapu/q18",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 18,
+      "source": "mapu",
+      "task_dir": "q18",
+      "task_json_relpath": "mapu/q18/task.json",
+      "task_json_sha256": "2dc3e13dee66f81b75ef37bfd699c039a60319a81d58eb820715bc6d9dc4465f",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "release governance and public communications",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 4,
+      "evidence_sha256": "189c9e0d8a7300bd9c1bd90f8ae44868c1d42e00e9606b94145b28bea5735e08",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 4191,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 19,
+        "sha256": "a04a96b6eab7cf3b3307840c9a53f9b350b0cf924d0b561c48ba053fd73822b3"
+      },
+      "id": "mapu/q19",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 19,
+      "source": "mapu",
+      "task_dir": "q19",
+      "task_json_relpath": "mapu/q19/task.json",
+      "task_json_sha256": "aed00a50a592ebc64a87767fe2316c10105d8a705150a042569549560bd25731",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "a5ce55663cce6ca61cd469a374d525840d5438c049df88278c8216d1fc6c28f2",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2532,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 2,
+        "sha256": "ef7c4e9bf43afb1d448932a2bb31323f2de61a51e4ddd55ab033f39154d1375e"
+      },
+      "id": "mapu/q2",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 2,
+      "source": "mapu",
+      "task_dir": "q2",
+      "task_json_relpath": "mapu/q2/task.json",
+      "task_json_sha256": "8546f0c68029179d33beb96b558da65b2896cdd47c1d10d08c5ae8c06ddc3a23",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "regulated-domain risk assessment",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "PROBLEM_SPACE.md"
+          ],
+          "label": "PROBLEM_SPACE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 4,
+      "evidence_sha256": "51743ef674646e0899f23863fbb0bc7fca3d14568c44c47e067d9a3872b3cea2",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3834,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 20,
+        "sha256": "4df40d2450fed38ddd726afbca0d491ea469005c87e063332d9815d12b986581"
+      },
+      "id": "mapu/q20",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 20,
+      "source": "mapu",
+      "task_dir": "q20",
+      "task_json_relpath": "mapu/q20/task.json",
+      "task_json_sha256": "4256aee43920e6c1f78f8a775f513c30bd763ce2a69155351c2f88a0e63371b2",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "stakeholder communication and evidence policy",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 4,
+      "evidence_sha256": "6798a342e6085a91f25d18abdda0c4645e8b01dfee2f71e148a12950498d20e5",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3281,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 22,
+        "sha256": "1e85208439d6ebc21f78401e6eb94a59afe79f56c475137f65972d9bacca2a06"
+      },
+      "id": "mapu/q22",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 22,
+      "source": "mapu",
+      "task_dir": "q22",
+      "task_json_relpath": "mapu/q22/task.json",
+      "task_json_sha256": "aa6eecd8a6894b61092db8ba6f8954bf6cc59576f3988d1c51b661fdef547c9f",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "automation safety and control-plane security",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "continuity_replay_harness.py.txt"
+          ],
+          "label": "continuity_replay_harness.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "401d2751832d0a7b8a85878472a461ef071dff4ddf9afcce33d49b3dc4fda3a7",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 3591,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 23,
+        "sha256": "ae06b3894b4556455d9151d7cbc71272c23fd87a155dc23475510cd8ffb3192d"
+      },
+      "id": "mapu/q23",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 23,
+      "source": "mapu",
+      "task_dir": "q23",
+      "task_json_relpath": "mapu/q23/task.json",
+      "task_json_sha256": "3937edb35844e32552f6021e97bf8b78e2616ad49a266ef951ec528b6b3c0157",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "test_state_machines.py.txt"
+          ],
+          "label": "test_state_machines.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PROBLEM_SPACE.md"
+          ],
+          "label": "PROBLEM_SPACE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 4,
+      "evidence_sha256": "6ec6cb3b77da24daf7f2cafc1e1ad85500fc39158ace3c7646862334c4eea668",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2983,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 24,
+        "sha256": "2cefceaa30bd93e27da0d1caa5d2cbb2bde0925bd4564d6cead05adc597942fc"
+      },
+      "id": "mapu/q24",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 24,
+      "source": "mapu",
+      "task_dir": "q24",
+      "task_json_relpath": "mapu/q24/task.json",
+      "task_json_sha256": "36a74b17605c94501f6b886407058a217e65d9ad2fe14ff73b39059e363d462c",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "enterprise deployment, licensing, and operational risk",
+      "difficulty": "expert",
+      "evidence": [
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "VALIDATION_EVIDENCE_MATRIX.md"
+          ],
+          "label": "VALIDATION_EVIDENCE_MATRIX.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "continuity_replay_harness.py.txt"
+          ],
+          "label": "continuity_replay_harness.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 5,
+      "evidence_sha256": "df2d3701ff94e14e77049db36cd3ee95575da5b70e1721f69ff613e000cf23eb",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 5053,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 25,
+        "sha256": "cd376b23d754718db44a2dc3bf5aeaaf309922cb044ea4d675c8c559ab14b90d"
+      },
+      "id": "mapu/q25",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 25,
+      "source": "mapu",
+      "task_dir": "q25",
+      "task_json_relpath": "mapu/q25/task.json",
+      "task_json_sha256": "3ff39e6723f8bc2f682ea3c132c1803ef507336ef5ccaadd5ba8471af51a6d5b",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "PRIORITIES.md"
+          ],
+          "label": "PRIORITIES.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "aad77d2a38cedfc3721cc61ac1188c3b513f9ca8d6830cadd5d58090021006a9",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2838,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 3,
+        "sha256": "08b42c1a21347cf75ab862d2b816c3c67eafcd71b6606741f9cadbae93d07ada"
+      },
+      "id": "mapu/q3",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 3,
+      "source": "mapu",
+      "task_dir": "q3",
+      "task_json_relpath": "mapu/q3/task.json",
+      "task_json_sha256": "63be27b42f191324c7b835abc8bf8c3e07110d45ace5e83f86c11446b3126639",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "continuity_replay_harness.py.txt"
+          ],
+          "label": "continuity_replay_harness.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 1,
+      "evidence_sha256": "3ebe0bff7c60375ebbb7e11833d1ba31c20d6091f2704b92902c62301ac917c9",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 1668,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 6,
+        "sha256": "e7a4bd790bbae21f09e10746461fb777b681f2cb01dea9473d528b0d7eeb42be"
+      },
+      "id": "mapu/q6",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 6,
+      "source": "mapu",
+      "task_dir": "q6",
+      "task_json_relpath": "mapu/q6/task.json",
+      "task_json_sha256": "bb40ed15d5d12acc5f5ee3fd9007c7f83c4440ea2d695982a2781f801b12d7ef",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "test_state_machines.py.txt"
+          ],
+          "label": "test_state_machines.py.txt",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "c4beadc2f97224bb06939122bcd1e217de393483dc3f5cd216e2e19544b86b60",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2362,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 7,
+        "sha256": "538776ed4a8675d01715db21364308b18a76c4f6496828a2b44076406d580622"
+      },
+      "id": "mapu/q7",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 7,
+      "source": "mapu",
+      "task_dir": "q7",
+      "task_json_relpath": "mapu/q7/task.json",
+      "task_json_sha256": "8baab80af1b565f96f83b81864f4ac85dcf8a20fd28e7f0505457eefdff0b848",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence": [
+        {
+          "ids": [
+            "MEMORY_BENCHMARKS.md"
+          ],
+          "label": "MEMORY_BENCHMARKS.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "README.md"
+          ],
+          "label": "README.md",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 2,
+      "evidence_sha256": "5e4d68fd44211ed882ca6bea68ce8c7ecf6127e715fbb68c5cbd7621a38a60e7",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2660,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 8,
+        "sha256": "f85b56828c9c183f98ae8e144afa3b170c0f99a9b300868f60aaca8aa372c935"
+      },
+      "id": "mapu/q8",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 8,
+      "source": "mapu",
+      "task_dir": "q8",
+      "task_json_relpath": "mapu/q8/task.json",
+      "task_json_sha256": "6840b78a19260edf8d8ecc6e4af1d4dfa0743e5f8109eba8825c4364d2e88eed",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/mapu",
+      "cross_domain_angle": "operations management and handoff design",
+      "difficulty": "analytical",
+      "evidence": [
+        {
+          "ids": [
+            "ARCHITECTURE.md"
+          ],
+          "label": "ARCHITECTURE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "PROBLEM_SPACE.md"
+          ],
+          "label": "PROBLEM_SPACE.md",
+          "mode": "all"
+        },
+        {
+          "ids": [
+            "mapu_cli.py.txt"
+          ],
+          "label": "mapu_cli.py.txt",
+          "mode": "all"
+        }
+      ],
+      "evidence_group_count": 3,
+      "evidence_sha256": "cd06a5140802d562a0a0d5d2b811b75b8354c7436a01eacf38f9a7bb0d103d24",
+      "external_judge_ok": false,
+      "gold_exemplar": {
+        "chars": 2572,
+        "mode": "exemplar_only",
+        "non_prescriptive": true,
+        "section": 9,
+        "sha256": "6ba73170d27f4ac37dba2453aca74090b62d0adb2ff1399a038e0fa60a68ff4e"
+      },
+      "id": "mapu/q9",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 9,
+      "source": "mapu",
+      "task_dir": "q9",
+      "task_json_relpath": "mapu/q9/task.json",
+      "task_json_sha256": "19bfdd5cf3958ab12c69d917d609158650a2bcd8a7679f94c76fe7c46191329a",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "09af6e7bf2f3c095ab7a82254b726a332e151b69aabbd5a552acc7f650365236",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q1",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 1,
+      "source": "animations",
+      "task_dir": "q1",
+      "task_json_relpath": "animations/q1/task.json",
+      "task_json_sha256": "27d3088b53f43d86e6748d11a57417fd3653bd7bd8464c2034fb12cc453f595f",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Dataset investment strategy and data governance",
+      "difficulty": "analytical",
+      "evidence_group_count": 4,
+      "evidence_sha256": "8f519481d7c9b4c1d43f1790ae9317f777c1650361da525aefbd870aecfd5970",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q10",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 10,
+      "source": "animations",
+      "task_dir": "q10",
+      "task_json_relpath": "animations/q10/task.json",
+      "task_json_sha256": "bafd2f6f178c41ea0930c9699e6d53a9e44aa2f3b5aa68285986e51656c1c3a0",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence_group_count": 3,
+      "evidence_sha256": "b406c3d2fd924b833d31fb26e6b398c2cfa4f44c828a8a47fb1f66f4927ec015",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q11",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 11,
+      "source": "animations",
+      "task_dir": "q11",
+      "task_json_relpath": "animations/q11/task.json",
+      "task_json_sha256": "1231da4d8f46509d75b6d12d1bed9f108d88646bb991de71eabcc51a7ea1a7d6",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Deployment economics for high-volume inference",
+      "difficulty": "analytical",
+      "evidence_group_count": 4,
+      "evidence_sha256": "f9a563f4191fed0d93f216a1d7fd13f49c49dafae7a91184fac6b4a18694f142",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q12",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 12,
+      "source": "animations",
+      "task_dir": "q12",
+      "task_json_relpath": "animations/q12/task.json",
+      "task_json_sha256": "20992fc1734103d7767310e23e8d5ba402159bf3d30a2b1281aabd68091783f1",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Model selection under cost, interpretability, and maintainability constraints",
+      "difficulty": "analytical",
+      "evidence_group_count": 3,
+      "evidence_sha256": "8c92fb0068f0354b391cc09c33735da0b892c80663e061e30c1911e0a111d551",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q13",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 13,
+      "source": "animations",
+      "task_dir": "q13",
+      "task_json_relpath": "animations/q13/task.json",
+      "task_json_sha256": "61f3f3114a1e1cfcab7a24953a749368ad37ced3d89014246186c0da948da55b",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Operational risk management and product security",
+      "difficulty": "analytical",
+      "evidence_group_count": 5,
+      "evidence_sha256": "671f410ead9556583632bec021af4658133631b6ccb687a82d7bec04f991b2b6",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q15",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 15,
+      "source": "animations",
+      "task_dir": "q15",
+      "task_json_relpath": "animations/q15/task.json",
+      "task_json_sha256": "c51bd8056f8a8651edca522da5a2ba5ac28d9cd16445c0dc78eafd10aa11895b",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence_group_count": 4,
+      "evidence_sha256": "ea75b831f2d350f1c3b7864e59291fef171567c23462b560b86268efe1b242d1",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q16",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 16,
+      "source": "animations",
+      "task_dir": "q16",
+      "task_json_relpath": "animations/q16/task.json",
+      "task_json_sha256": "488cb5a711e88fd8ef9835b2eb0ec4c2ffe19988b777988af894ec5242d40c35",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Enterprise workflow redesign and software delivery economics",
+      "difficulty": "analytical",
+      "evidence_group_count": 5,
+      "evidence_sha256": "43a5b58525d6421d713214037e441ab91d54b8044329b19847e29405d5877017",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q17",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 17,
+      "source": "animations",
+      "task_dir": "q17",
+      "task_json_relpath": "animations/q17/task.json",
+      "task_json_sha256": "b2fd2e6deb2b55c1fbc3f01e7ba1197640882949fffe928e480513c17f4744b5",
+      "type": "analysis"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "AI ethics and governance",
+      "difficulty": "analytical",
+      "evidence_group_count": 4,
+      "evidence_sha256": "3f29999c58934baccc35cb83845bec6b1dfdb9a6c4748cd21f093f5c66c73f27",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q18",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 18,
+      "source": "animations",
+      "task_dir": "q18",
+      "task_json_relpath": "animations/q18/task.json",
+      "task_json_sha256": "da86f3e4d6db42a1bcce07e82857b87018ef6b41d6f37b8448cdfc6712628e11",
+      "type": "cross-document"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Cloud economics, supplier concentration, and startup strategy",
+      "difficulty": "expert",
+      "evidence_group_count": 6,
+      "evidence_sha256": "9c85e17f8ae3d062a86b3cb6814b45472c4da21f219360d69f4e43719ca0a22e",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q19",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 19,
+      "source": "animations",
+      "task_dir": "q19",
+      "task_json_relpath": "animations/q19/task.json",
+      "task_json_sha256": "5229d1d5b77e8451c19e644d630bdb1e6f596f32c270774a0c4f2beef0c0aa1c",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "f1a364e32dfc0a8ae7ca2634955e36c73fae7403e5b1915b42e596eb9faf1ee2",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q2",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 2,
+      "source": "animations",
+      "task_dir": "q2",
+      "task_json_relpath": "animations/q2/task.json",
+      "task_json_sha256": "e53e713910dc12476fbf535b010e5772dc6d6c451d511916f48dee5d22dc4538",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Healthcare regulation, clinical validation, and liability",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "8a42552d68736d1dbc99affa6eb80f12f000a38823dcd0b26a587ed96ab4a15d",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q20",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 20,
+      "source": "animations",
+      "task_dir": "q20",
+      "task_json_relpath": "animations/q20/task.json",
+      "task_json_sha256": "d06ebd531145a417ebee3acf15d95ffb1d69f9cc645f37fbb9be2e6ed14329cc",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "AI policy design and institutional incentives",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "e0ffbbc918ea8aee8b73e311c26083b929a7c8dc4d06c906984f535531a3fd29",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q21",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 21,
+      "source": "animations",
+      "task_dir": "q21",
+      "task_json_relpath": "animations/q21/task.json",
+      "task_json_sha256": "cd94800b63d9fc049aa8211ed05cdf9b8427e5fe95c3b8ecbe8ff230374139b7",
+      "type": "cross-domain"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "AI market structure, monetization, and competitive strategy",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "39f5ae60f4719790978adacaa5a8e3ccc125dfacdb18d9bf4982b86f7a8f4434",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q22",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 22,
+      "source": "animations",
+      "task_dir": "q22",
+      "task_json_relpath": "animations/q22/task.json",
+      "task_json_sha256": "1a9e677e52ffbbff9752bb9d61736e8fdf8490784d8e3dfa47ef22b028e77354",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "National security, law enforcement, civil liberties, and platform governance",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "52933d60506eacb54f46fa752ee434487ca88d5562f16fd706687fcbf2d4dbf2",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q23",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 23,
+      "source": "animations",
+      "task_dir": "q23",
+      "task_json_relpath": "animations/q23/task.json",
+      "task_json_sha256": "1dc0fb112e952271ef92dcd821bfbf2b35b0af30ef8e349ed91c5193863c9f6a",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Legal ethics, professional liability, and service-firm economics",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "e1be138fccb402e648c5da055679b37466afbfe515bcbe2b84d2910da87cd8f4",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q24",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 24,
+      "source": "animations",
+      "task_dir": "q24",
+      "task_json_relpath": "animations/q24/task.json",
+      "task_json_sha256": "8c13ad9cb7e933918ff2bce80f9906eba7d1055b3a50f125a03858749d4460d0",
+      "type": "recommendation"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": "Data governance, privacy law, and model supply-chain risk",
+      "difficulty": "expert",
+      "evidence_group_count": 5,
+      "evidence_sha256": "a5d3bfe9f5eeee3724c8aaf3c377e65a2ed1d418ea5555249291489fb0c21427",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q25",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 25,
+      "source": "animations",
+      "task_dir": "q25",
+      "task_json_relpath": "animations/q25/task.json",
+      "task_json_sha256": "6344a6c178425d874fc178338717588962e593aef61476d64448e78a54f536ba",
+      "type": "gap-identification"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "bf2126da272fb0b6e43bbb2cd52e3e655b8de997d2e8c159fdddbfd26513242d",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q4",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 4,
+      "source": "animations",
+      "task_dir": "q4",
+      "task_json_relpath": "animations/q4/task.json",
+      "task_json_sha256": "87c1994a86ebd73b44063624f9c4ae932ab8e954e59cb95d27e557aa148495ec",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "d4565e798d555708b12b74f9d4295c95412cde9cf0f1ad2f7dedd51c72b46df4",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q5",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 5,
+      "source": "animations",
+      "task_dir": "q5",
+      "task_json_relpath": "animations/q5/task.json",
+      "task_json_sha256": "fbee5ad22da3ed7d1fba083ef22104bae7d32bf6fea8c92ff6310cee6553a6fb",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "03d2afc90bf07b0bd2602787d2e5e30cbec4a417caf777de89fcbdd5e01b87ac",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q6",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 6,
+      "source": "animations",
+      "task_dir": "q6",
+      "task_json_relpath": "animations/q6/task.json",
+      "task_json_sha256": "53ec84eb42ad93a68f5806f74d27ba854446629e41ebd72537c3c431d8f6b10b",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "067208d3c38ec1633cf468fb5f72e6b686a77205d6400f5e093e0f9ece6a67bd",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q7",
+      "in_balanced30": true,
+      "in_smoke_manifest": true,
+      "question_id": 7,
+      "source": "animations",
+      "task_dir": "q7",
+      "task_json_relpath": "animations/q7/task.json",
+      "task_json_sha256": "40a4cecea110ffcca60bbdc9d8fd77b7f77d0d02006adc202cd5133a165eb3ad",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "standard",
+      "evidence_group_count": 1,
+      "evidence_sha256": "1c18d80e995f133657deada770df654eb38c0e809e5b16053aa8395625e51d3f",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q8",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 8,
+      "source": "animations",
+      "task_dir": "q8",
+      "task_json_relpath": "animations/q8/task.json",
+      "task_json_sha256": "cd193bfa13a183edb6a5f4059c59e72b18370d5918ea23a9be35b5a61a80d2dd",
+      "type": "extraction"
+    },
+    {
+      "corpus_id": "irys/animations",
+      "cross_domain_angle": null,
+      "difficulty": "analytical",
+      "evidence_group_count": 4,
+      "evidence_sha256": "a132947b3098edc18cfcf29e75c4dbdc06cc2582796c3f88f477f1f2d80ff9d4",
+      "external_judge_ok": false,
+      "gold_exemplar": null,
+      "id": "animations/q9",
+      "in_balanced30": false,
+      "in_smoke_manifest": false,
+      "question_id": 9,
+      "source": "animations",
+      "task_dir": "q9",
+      "task_json_relpath": "animations/q9/task.json",
+      "task_json_sha256": "017c49e2f53af13ef52a3aa842361c8b05d2f9ab2d489ef7c9b95c4fc4b8042f",
+      "type": "cross-document"
+    }
+  ]
+}

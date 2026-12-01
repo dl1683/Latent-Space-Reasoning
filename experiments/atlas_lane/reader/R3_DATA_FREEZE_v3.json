@@ -1,0 +1,89 @@
+{
+  "runtime": {
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.3.5",
+    "torch": "2.12.0.dev20260408+cu128",
+    "transformers": "5.12.1",
+    "tokenizers": "0.22.2",
+    "safetensors": "0.8.0",
+    "scikit-learn": "1.7.2",
+    "psutil": "6.1.1",
+    "threadpoolctl": "3.6.0"
+  },
+  "parents": [
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\R3_PROTOCOL_FREEZE_v3.json"
+  ],
+  "stage": "r3_data",
+  "worlds": {
+    "r3-dev-0": {
+      "units": 5011,
+      "tasks": 120,
+      "head_eligible": 118
+    },
+    "r3-dev-1": {
+      "units": 5363,
+      "tasks": 139,
+      "head_eligible": 134
+    },
+    "r3-dev-2": {
+      "units": 20389,
+      "tasks": 139,
+      "head_eligible": 135
+    },
+    "r3-train-0": {
+      "units": 5015,
+      "tasks": 100,
+      "head_eligible": 98
+    },
+    "r3-train-1": {
+      "units": 5364,
+      "tasks": 115,
+      "head_eligible": 113
+    },
+    "r3-train-2": {
+      "units": 20385,
+      "tasks": 623,
+      "head_eligible": 598
+    }
+  },
+  "verified_conflicts": {
+    "paragraph": 0,
+    "title": 0,
+    "fragment": 0,
+    "prompt": 0
+  },
+  "short_exact_repeats": {
+    "train_dev_exact": 82,
+    "dev_prior_exact": 7,
+    "max_words": 7,
+    "examples": [
+      "2",
+      "8",
+      "a",
+      "b",
+      "billboard hot 100",
+      "billboard hot country songs chart",
+      "billboard ranked it as the no",
+      "blige",
+      "blystone",
+      "brown",
+      "c",
+      "d",
+      "daily",
+      "dr",
+      "e",
+      "edward f",
+      "f",
+      "flynn",
+      "forest service",
+      "g"
+    ],
+    "at_or_above_fragment_words": 0
+  },
+  "sha256": {
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split_v3.json": "6cd497b393b3033389b7021eca7afeafbdbedd499d4ac373cd3a20c41993de88",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split_audit_v3.json": "c67bb63b2c28590ae55dfd97b499c77c9a07432e496f5128d2fd35ac3224c006",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split.json": "b4c9534a600eecb0d1cc3e37bd1d40dc2ffa2bc859438ebecc7a178ec7719eff",
+    "R3_PROTOCOL_FREEZE_v3.json": "0c71a06e6d1e8ea40f40b6f335b2680f0ad5887949a17bcef56aaedf38b17bc7"
+  }
+}

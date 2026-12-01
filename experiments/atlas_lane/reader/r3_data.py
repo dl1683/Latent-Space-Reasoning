@@ -29,8 +29,9 @@ from loaders import json_lines
 from schema import Document, KEY_MATERIAL, evidence_units
 
 OUT = smoke.DATA / "reader/round3"
-SPLIT = OUT / "r3_split.json"
-AUDIT = OUT / "r3_split_audit.json"
+SPLIT_V2 = OUT / "r3_split.json"           # v2: TRAIN worlds are kept byte-for-byte from here
+SPLIT = OUT / "r3_split_v3.json"           # v3: DEV rebuilt under the prior-family screen (codex R3-2)
+AUDIT = OUT / "r3_split_audit_v3.json"
 WORLD_SLOTS = r2.WORLD_SLOTS
 UNITS_PER_REGION = 16
 MIN_QUERIES = {"train": 64, "dev": 16}
@@ -81,26 +82,58 @@ def fragments(uid, text, origin, title):
             if len(r2.canonical(u.text).split()) >= FRAGMENT_WORDS]
 
 
-def prior_exclusions():
-    """Round-2 fitted TRAIN, inspected DEV candidate and the legacy WSP fit worlds."""
-    units, prompts, families = r2.NearIndex(), r2.NearIndex(), set()
-    for path in PRIOR:
-        blob = smoke.read_json(path)
-        for world in blob["worlds"]:
-            for u in world["units"]:
-                units.add(u["text"])
+class PriorScreen:
+    """Everything fitted or inspected before round 3 (codex R3-2, agy NB1).
+
+    Indexes, for round-2 TRAIN, the inspected round-2 DEV candidate and the legacy WSP
+    worlds (Dolphin Morgan/Riley and MuSiQue): whole paragraph text, every >= 8-word
+    constituent span, canonical article families (exact and near title aliases through
+    r2.article_family, the same normaliser the candidates use), MuSiQue origins, prompts
+    and task/hop families. Applied to DEV whole tasks AND filler paragraphs.
+    """
+
+    def __init__(self):
+        self.units, self.frags, self.titles, self.prompts = (r2.NearIndex() for _ in range(4))
+        self.families, self.origins, self.tasks = set(), set(), set()
+        for path in PRIOR:
+            for world in smoke.read_json(path)["worlds"]:
+                for u in world["units"]:
+                    self.add_text(u["id"], u["text"], u["origin"], u["title"])
+                    family = r2.article_family(u["title"])
+                    self.families.add(family)
+                    self.titles.add(family)
+                    self.origins.add(u["origin"])
+                for t in world["tasks"]:
+                    self.prompts.add(t["question"])
+                    self.tasks.update(r2.task_family(t["id"]))
+        for world in smoke.read_json(r2.OLD)["worlds"]:      # legacy WSP fit worlds (texts only)
+            for text in world["units"]:
+                self.add_text(r2.key(text), text, "legacy", "")
             for t in world["tasks"]:
-                prompts.add(t["question"])
-                families.update(r2.task_family(t["id"]))
-    legacy_units, legacy_prompts, legacy_families = r2.independent_legacy_exclusions()
-    return (units, legacy_units), (prompts, legacy_prompts), families | legacy_families
+                self.prompts.add(t["question"])
+                self.tasks.update(r2.task_family(t["id"]))
+
+    def add_text(self, uid, text, origin, title):
+        self.units.add(text)
+        for f in fragments(uid, text, origin, title):
+            self.frags.add(f)
+
+    def passage(self, record, frags):
+        family = r2.article_family(record["title"])
+        return bool(family in self.families or record["family"] in self.families
+                    or self.titles.match(family) or record["origin"] in self.origins
+                    or self.units.match(record["text"])
+                    or any(self.units.match(f) or self.frags.match(f) for f in frags))
+
+    def prompt(self, question, families):
+        return bool(families & self.tasks or self.prompts.match(question))
 
 
 class Screens:
     def __init__(self):
         (self.eval_units, self.eval_bodies, self.eval_prompts, self.eval_titles,
          self.eval_tasks, self.eval_origins) = r2.panel_exclusions()
-        self.prior_units, self.prior_prompts, self.prior_tasks = prior_exclusions()
+        self.prior = PriorScreen()
         self.docs, self.frags, self.titles, self.prompts = (AllNearIndex() for _ in range(4))
         self.family_owner, self.task_owner = {}, {}
 
@@ -108,8 +141,7 @@ class Screens:
         return bool(families & self.eval_tasks or any(self.task_owner.get(f, owner) != owner for f in families)
                     or self.eval_prompts.match(question) or self.prompts.other_owner(question, owner)
                     or KEY_MATERIAL.search(question)
-                    or (split == "dev" and (families & self.prior_tasks
-                                            or any(p.match(question) for p in self.prior_prompts))))
+                    or (split == "dev" and self.prior.prompt(question, families)))
 
     def passage_conflict(self, record, owner, split):
         text, family = record["text"], record["family"]
@@ -120,8 +152,7 @@ class Screens:
                 or any(self.frags.other_owner(f, owner) for f in frags)
                 or self.eval_units.match(text) or self.eval_bodies.match(text) or self.eval_titles.match(family)
                 or any(self.eval_units.match(f) for f in frags) or record["origin"] in self.eval_origins
-                or (split == "dev" and any(p.match(text) or any(p.match(f) for f in frags)
-                                           for p in self.prior_units)))
+                or (split == "dev" and self.prior.passage(record, frags)))
 
     def claim(self, record, owner):
         self.docs.add(record["text"], owner)
@@ -248,7 +279,8 @@ def head_eligible(task):
     return all(n["answer_units"] for n in task["needs"]) and bool(task["distractor_units"])
 
 
-def prepare(split=SPLIT, audit=AUDIT):
+def prepare(split, audit):
+    """Historical v2 builder (DEV then TRAIN from scratch). v3 uses prepare_dev_v3."""
     if split.exists() or audit.exists():
         raise FileExistsError("Use fresh paths for a revised round-3 split")
     screens, counters, used = Screens(), Counter(), set()
@@ -272,6 +304,124 @@ def prepare(split=SPLIT, audit=AUDIT):
     return verify(split, audit)
 
 
+def claim_world(screens, world, used):
+    """Pre-claim a frozen world so a rebuilt world can never share its families or texts."""
+    owner = world["name"]
+    for p in world["paragraphs"]:
+        screens.claim(p, owner)
+        used.add(p["origin"].split("#", 1)[1].split("/", 1)[0])
+    for t in world["tasks"]:
+        screens.prompts.add(t["question"], owner)
+        screens.task_owner.update({f: owner for f in t["family"]})
+        used.add(t["id"])
+
+
+def prepare_dev_v3(base=SPLIT_V2, split=SPLIT, audit=AUDIT):
+    """Keep the v2 TRAIN worlds byte-for-byte and rebuild DEV under the full prior screen."""
+    if split.exists() or audit.exists():
+        raise FileExistsError("Use fresh paths for a revised round-3 split")
+    prior = smoke.read_json(base)
+    train = [w for w in prior["worlds"] if w["split"] == "train"]
+    screens, counters, used = Screens(), Counter(), set()
+    for w in train:
+        claim_world(screens, w, used)
+    rows = sorted((r for r in json_lines(r2.OFFICIAL) if r["id"].startswith("2hop__")),
+                  key=lambda r: r2.key("r3-split", r["id"]))
+    dev = []
+    for i, slots in enumerate(WORLD_SLOTS):
+        world = build_world(World(f"r3-dev-{i}", "dev", slots), rows, screens, counters, used)
+        dev.append(world)
+        print(world["name"], len(world["units"]), len(world["tasks"]), flush=True)
+    worlds = dev + train
+    smoke.write_json(split, dict(worlds=worlds, procedure="round3 v3: v2 TRAIN kept; DEV rebuilt under the prior-family screen",
+                                 train_from=str(base), train_from_sha256=smoke.digest(base)))
+    raw = (r2.OFFICIAL, r2.OLD, base, *PRIOR, *(smoke.D2 / f"{n}.json" for n in smoke.PANELS))
+    eligible = Counter(w["regions"] for w in train for t in w["tasks"] if head_eligible(t))
+    smoke.write_json(audit, dict(split_sha256=smoke.digest(split), raw_sha256={str(p): smoke.digest(p) for p in raw},
+                                 family_owner=screens.family_owner, task_owner=screens.task_owner,
+                                 counters=dict(counters), head_eligible=dict(eligible)))
+    return verify(split, audit)
+
+
+def official_rows(wanted):
+    return {row["id"]: row for row in json_lines(r2.OFFICIAL) if row["id"] in wanted}
+
+
+def rebind_task(task, row, by_paragraph, world_paragraphs):
+    """Rebind question, hop/support locators, answers, memberships and distractors to the official row."""
+    if row["question"] != task["question"] or sorted(r2.task_family(row["id"])) != task["family"]:
+        raise ValueError(f"{task['id']}: question or family does not rebind")
+    records = {p["idx"]: r2.paragraph_record(row, p) for p in row["paragraphs"]}
+    hops = row["question_decomposition"]
+    support = {h["paragraph_support_idx"] for h in hops}
+    if support != {p["idx"] for p in row["paragraphs"] if p["is_supporting"]}:
+        raise ValueError(f"{task['id']}: support flags do not rebind")
+    for need, hop in zip(task["needs"], hops, strict=True):
+        rec = records[hop["paragraph_support_idx"]]
+        units = by_paragraph.get(rec["id"], [])
+        if (need["paragraph"] != rec["id"] or need["answer"] != hop["answer"] or need["question"] != hop["question"]
+                or need["units"] != [u["id"] for u in units]
+                or need["answer_units"] != answer_units(units, hop["answer"])):
+            raise ValueError(f"{task['id']}: hop locator, answer or membership does not rebind")
+    allowed = {u["id"] for i, rec in records.items() if i not in support and rec["id"] in world_paragraphs
+               for u in by_paragraph.get(rec["id"], [])}
+    supporting = {u for n in task["needs"] for u in n["units"]}
+    if not set(task["distractor_units"]) <= allowed or set(task["distractor_units"]) & supporting:
+        raise ValueError(f"{task['id']}: distractor units do not rebind to non-support paragraphs")
+
+
+def short_repeats(blob, prior=None):
+    """Exact canonical unit repeats shorter than the fragment screen, audited separately (codex R3-2)."""
+    owner = {}
+    for w in blob["worlds"]:
+        for u in w["units"]:
+            owner.setdefault(r2.canonical(u["text"]), set()).add(w["split"])
+    cross = sorted(k for k, v in owner.items() if len(v) > 1)
+    prior_hits = []
+    if prior is not None:
+        prior_hits = sorted({r2.canonical(u["text"]) for w in blob["worlds"] if w["split"] == "dev"
+                             for u in w["units"] if r2.key(r2.canonical(u["text"])) in prior.units.values})
+    both = cross + prior_hits
+    return dict(train_dev_exact=len(cross), dev_prior_exact=len(prior_hits),
+                max_words=max((len(k.split()) for k in both), default=0), examples=both[:20],
+                at_or_above_fragment_words=sum(len(k.split()) >= FRAGMENT_WORDS for k in both))
+
+
+def head_labels(world, task, assign):
+    """Region labels for the closed-form K2 head (codex R3-3, frozen in R3_AMENDMENT_2.md).
+
+    Memberships are alias-aware: every evidence unit of a task paragraph is mapped through
+    its canonical text to the retained world row, so a sentence dropped as a duplicate is
+    still known to belong to the paragraph. Policy (positive over distractor):
+      positive  region holds a retained row of a hop's supporting paragraph that contains
+                that hop's answer;
+      negative  region holds a distractor row of this task and EVERY row in it is clear of
+                all support rows (aliases included) and of any literal hop-answer mention;
+      unknown   everything else that touches support or an answer mention (excluded).
+    """
+    canon = {r2.canonical(u["text"]): i for i, u in enumerate(world["units"])}
+    paragraphs = {p["id"]: p for p in world["paragraphs"]}
+    row_id = task["id"]
+    mine = [p for p in world["paragraphs"] if p["origin"].split("#", 1)[1].split("/", 1)[0] == row_id]
+
+    def members(p):
+        return {canon[c] for u in evidence_units(Document(p["id"], p["text"], p["origin"], p["title"]))
+                if (c := r2.canonical(u.text)) in canon}
+    support_ids = {n["paragraph"] for n in task["needs"]}
+    support = set().union(*(members(paragraphs[pid]) for pid in support_ids))
+    answers, mention = set(), set()
+    for n in task["needs"]:
+        pattern = re.compile(r"(?<!\w)" + re.escape(n["answer"]) + r"(?!\w)", re.I)
+        hop_rows = members(paragraphs[n["paragraph"]])
+        answers |= {i for i in hop_rows if pattern.search(world["units"][i]["text"])}
+        mention |= {i for i, u in enumerate(world["units"]) if i not in support and pattern.search(u["text"])}
+    distract = set().union(set(), *(members(p) for p in mine if p["id"] not in support_ids)) - support
+    pos = {int(assign[i]) for i in answers}
+    touched = {int(assign[i]) for i in support | mention}
+    neg = {int(assign[i]) for i in distract} - touched
+    return pos, neg, touched - pos
+
+
 def verify(split=SPLIT, audit=AUDIT):
     """Rebuild every screen from scratch; no state from prepare() is trusted."""
     receipt = smoke.read_json(audit)
@@ -279,11 +429,10 @@ def verify(split=SPLIT, audit=AUDIT):
     for path, digest in receipt["raw_sha256"].items():
         smoke.check_hash(path, digest)
     blob = smoke.read_json(split)
-    official = {}
     wanted = {p["origin"].split("#", 1)[1].split("/", 1)[0] for w in blob["worlds"] for p in w["paragraphs"]}
-    for row in json_lines(r2.OFFICIAL):
-        if row["id"] in wanted:
-            official[row["id"]] = {p["idx"]: p for p in row["paragraphs"]}
+    wanted |= {t["id"] for w in blob["worlds"] for t in w["tasks"]}
+    rows = official_rows(wanted)
+    official = {rid: {p["idx"]: p for p in row["paragraphs"]} for rid, row in rows.items()}
     screens = Screens()
     docs, frags, titles, prompts = (AllNearIndex() for _ in range(4))
     task_owner, family_owner = {}, {}
@@ -324,8 +473,13 @@ def verify(split=SPLIT, audit=AUDIT):
                 raise ValueError(f"{owner}: prompt overlaps evaluation or prior split")
             prompts.add(t["question"], owner)
             known = set(ids)
-            if not all(set(n["units"]) <= known and set(n["answer_units"]) <= set(n["units"]) for n in t["needs"]):
+            if (not all(set(n["units"]) <= known and set(n["answer_units"]) <= set(n["units"]) for n in t["needs"])
+                    or not set(t["distractor_units"]) <= known):
                 raise ValueError("Task label escaped its world")
+            rebind_task(t, rows[t["id"]], by_paragraph, {p["id"] for p in w["paragraphs"]})
+        orphans = {u["paragraph"] for u in w["units"]} - {p["id"] for p in w["paragraphs"]}
+        if orphans:
+            raise ValueError(f"{owner}: units without a paragraph record")
     conflicts = Counter()
     for w in blob["worlds"]:
         owner = w["name"]
@@ -339,7 +493,7 @@ def verify(split=SPLIT, audit=AUDIT):
         raise ValueError(f"Cross-world near-duplicates: {dict(conflicts)}")
     if family_owner != receipt["family_owner"] or task_owner != receipt["task_owner"]:
         raise ValueError("Ownership audit differs from the rebuilt audit")
-    return dict(receipt, verified_conflicts=dict(conflicts),
+    return dict(receipt, verified_conflicts=dict(conflicts), short_exact_repeats=short_repeats(blob, screens.prior),
                 worlds={w["name"]: dict(units=len(w["units"]), tasks=len(w["tasks"]),
                                         head_eligible=sum(map(head_eligible, w["tasks"])))
                         for w in blob["worlds"]})
@@ -389,9 +543,9 @@ def atlas_stats(world, vectors, queries, assign):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("prepare", "verify"))
+    ap.add_argument("stage", choices=("prepare-dev-v3", "verify"))
     args = ap.parse_args()
-    action = prepare if args.stage == "prepare" else verify
+    action = prepare_dev_v3 if args.stage == "prepare-dev-v3" else verify
     result = {}
     smoke.cpu_guard(lambda: result.update(action()), allow_gpu_overlap=True)
     print(json.dumps({k: v for k, v in result.items() if k not in ("family_owner", "task_owner")}, indent=1))

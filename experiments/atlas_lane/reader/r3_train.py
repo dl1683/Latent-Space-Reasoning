@@ -59,7 +59,7 @@ def deadlines(end, seconds, now):
     return end, min(end, start + FEASIBILITY)
 
 
-def approved(arm, study_sha):
+def approved(arm, study_sha, study_job):
     """Bind the live main-worker claim, ledger reservation, manifest, argv and batch epoch."""
     import psutil
     from astra.tools import gpu_queue, training_budget
@@ -100,6 +100,12 @@ def approved(arm, study_sha):
     norm = lambda a: os.path.normcase(os.path.normpath(a))
     if norm(launch["argv"][0]) != norm(argv[0]) or launch["argv"][1:] != argv[1:]:
         raise PermissionError("The running argv differs from the reviewed argv")
+    # Study-level GPU cap (codex R3-7): the reviewed argv carries --study-job, and the coordinator's
+    # study ledger must hold an unsettled train reservation of exactly the queue wall seconds.
+    import r3_run
+    job = r3_run.reservation(study_job, "train")
+    if float(job["seconds"]) != float(marker["seconds"]) or launch.get("study_job") != study_job:
+        raise PermissionError("Study GPU reservation differs from the queue reservation")
     end, feasible = deadlines(float(os.environ["ASTRA_TRAIN_DEADLINE_MONOTONIC"]), marker["seconds"], time.monotonic())
     return dict(row, run_id=run_id, attempt=int(attempt)), end, feasible, launch
 
@@ -154,12 +160,24 @@ class Study:
 
 
 def schedule(split):
-    """Deterministic interleaving of TRAIN (world, task) atlases; each atlas seen at most once."""
-    pairs = [(w["name"], i) for w in split["worlds"] if w["split"] == "train" for i in range(len(w["tasks"]))]
-    if len(pairs) < STEPS[-1]:
-        raise ValueError("Fewer TRAIN atlases than updates")
+    """Scale-balanced deterministic schedule (agy NB2): 43/43/42 updates for the
+    314/336/1,275-region TRAIN worlds, round-robin interleaved; no atlas repeats.
+    (v2 drew 15/18/95 from one pooled permutation, so the singleton-heavy 1,275 world
+    received 74% of updates.)"""
+    worlds = sorted((w for w in split["worlds"] if w["split"] == "train"), key=lambda w: w["regions"])
+    if len(worlds) != 3:
+        raise ValueError("Expected three TRAIN worlds")
     rng = np.random.default_rng(c.SEED)
-    return [pairs[int(i)] for i in rng.permutation(len(pairs))[:STEPS[-1]]]
+    quota = [STEPS[-1] // 3 + (k < STEPS[-1] % 3) for k in range(3)]
+    lanes = []
+    for w, q in zip(worlds, quota, strict=True):
+        if len(w["tasks"]) < q:
+            raise ValueError("Fewer TRAIN atlases than updates")
+        lanes.append([(w["name"], int(i)) for i in rng.permutation(len(w["tasks"]))[:q]])
+    order = [lane[j] for j in range(max(quota)) for lane in lanes if j < len(lane)]
+    if len(order) != STEPS[-1] or len(set(order)) != len(order):
+        raise AssertionError("Schedule arithmetic")
+    return order
 
 
 def dev_roster(split, per_world):
@@ -227,8 +245,28 @@ def select(checkpoints):
     return max(checkpoints, key=lambda row: (row["dev"]["top1"], -row["step"]))
 
 
+def resume_state(args, pin, schedule_sha):
+    """Verify BEFORE loading, then restore the full checkpoint history INCLUDING the resumed
+    step (agy B2: v2 dropped it from selection)."""
+    path = Path(args.resume)
+    if smoke.digest(path) != args.resume_sha:
+        raise ValueError("Resume checkpoint hash mismatch")
+    previous = torch.load(path, weights_only=True, map_location="cpu")
+    if (previous["arm"], previous["study"], previous["encoder"], previous["schedule"]) != (
+            args.arm, args.freeze_sha, pin, schedule_sha) or previous["step"] not in STEPS[:-1]:
+        raise ValueError("Cannot resume a different study, arm, backbone or cadence")
+    history = list(previous["checkpoints"]) + [dict(step=previous["step"], path=str(path.resolve()),
+                                                    sha256=args.resume_sha, dev=previous["dev"])]
+    steps = [row["step"] for row in history]
+    if steps != sorted(set(steps)) or steps[0] != 0 or steps[-1] != previous["step"]:
+        raise ValueError("Resume history is not a contiguous cadence ending at the resumed step")
+    for row in history:
+        smoke.check_hash(Path(row["path"]), row["sha256"])
+    return previous["step"], history, previous
+
+
 def train(args):
-    reservation, deadline, feasibility, launch = approved(args.arm, args.freeze_sha)
+    reservation, deadline, feasibility, launch = approved(args.arm, args.freeze_sha, args.study_job)
     cfg = c.verify(args.manifest, args.freeze_sha)
     if cfg["stage"] != "r3_study" or cfg["steps"] != list(STEPS) or cfg["lr_scale"] != LR_SCALE:
         raise ValueError("Wrong round-3 study")
@@ -244,7 +282,8 @@ def train(args):
     result_path = out / "result.json"
     started = time.monotonic()
     report = dict(passed=False, arm=args.arm, study_sha256=args.freeze_sha, checkpoints=[],
-                  run_id=reservation["run_id"], attempt=reservation["attempt"])
+                  run_id=reservation["run_id"], attempt=reservation["attempt"], study_job=args.study_job,
+                  manifest_sha256=reservation["manifest_sha256"], k3_passed=False)
     observed = updates = 0
     atomic_json(result_path, report)
     try:
@@ -266,15 +305,12 @@ def train(args):
                 optimizer = make_optimizer(projector, rates)
                 first = 0
                 if args.resume:
-                    previous = torch.load(args.resume, weights_only=True, map_location="cpu")
-                    if (previous["arm"], previous["study"], previous["encoder"], previous["schedule"]) != (
-                            args.arm, args.freeze_sha, pin, cfg["schedule_sha256"]) or previous["step"] not in STEPS[:-1]:
-                        raise ValueError("Cannot resume a different study, arm, backbone or cadence")
-                    if smoke.digest(args.resume) != args.resume_sha:
-                        raise ValueError("Resume checkpoint hash mismatch")
+                    first, report["checkpoints"], previous = resume_state(args, pin, cfg["schedule_sha256"])
                     projector.load_state_dict(previous["model"], strict=True)
                     optimizer.load_state_dict(previous["optimizer"])
-                    first, report["checkpoints"] = previous["step"], previous["checkpoints"]
+                    report["resumed_from"] = dict(path=str(Path(args.resume).resolve()), sha256=args.resume_sha,
+                                                  step=first, run_id=previous.get("run_id"),
+                                                  attempt=previous.get("attempt"), study_job=previous.get("study_job"))
                 qtokens = {(n, i): len(tok.encode(study.worlds[n]["tasks"][i]["question"], add_special_tokens=True))
                            for n, i in order}
                 exposure = [m.exposure(qtokens[k], len(study.arrays[k[0]]["means"]), independent) for k in order]
@@ -291,7 +327,8 @@ def train(args):
                     value = dev_identity(projector, encoder, dev_frames, dev_batches, independent=independent)
                     state = dict(arm=args.arm, study=args.freeze_sha, encoder=pin, schedule=cfg["schedule_sha256"],
                                  step=step, model=projector.state_dict(), optimizer=optimizer.state_dict(),
-                                 dev=value, checkpoints=list(report["checkpoints"]))
+                                 dev=value, checkpoints=list(report["checkpoints"]), run_id=reservation["run_id"],
+                                 attempt=reservation["attempt"], study_job=args.study_job)
                     path = out / f"step-{step:03d}.pt"
                     report["checkpoints"].append(dict(step=step, path=str(path), sha256=write_checkpoint(path, state), dev=value))
                     atomic_json(result_path, report)
@@ -320,13 +357,16 @@ def train(args):
                                      optimizer_steps=updates))
                     if updates == 8:
                         check(feasibility)
-                        report["first_eight_s"] = time.monotonic() - started
+                        report.update(first_eight_s=time.monotonic() - started, k3_passed=True)
                     if step in STEPS:
                         save(step)
-                    from astra.tools.thermal_guard import thermal_pace
-                    thermal_pace(target_c=82)
+                    if step < STEPS[-1]:      # cooling after the last update cannot strand the receipt (agy NB3)
+                        from astra.tools.thermal_guard import thermal_pace
+                        thermal_pace(target_c=82)
                 if backbone_sha(encoder) != pin or observed != launch["target_tokens"]:
                     raise ValueError("Post-run backbone or exposure integrity failed")
+                if updates < 8:             # a resumed tail shorter than 8 updates is checked against its deadline only
+                    report["k3_passed"] = True
                 report["selected"] = select(report["checkpoints"])
                 report.update(passed=True, peak_reserved_bytes=torch.cuda.max_memory_reserved(), learning_rates=rates)
     except Exception as error:
@@ -345,6 +385,7 @@ def main():
     ap.add_argument("--arm", required=True, choices=ARMS)
     ap.add_argument("--resume", type=Path)
     ap.add_argument("--resume-sha")
+    ap.add_argument("--study-job", required=True)
     args = ap.parse_args()
     if bool(args.resume) != bool(args.resume_sha):
         ap.error("--resume and --resume-sha go together")

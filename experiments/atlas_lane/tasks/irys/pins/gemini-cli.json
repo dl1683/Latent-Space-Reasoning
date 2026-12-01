@@ -1,0 +1,110 @@
+{
+  "corpus_id": "irys/gemini-cli",
+  "doc_count": 11,
+  "excluded_files": [],
+  "files": [
+    {
+      "bytes": 19238,
+      "extracted_chars": 19234,
+      "extracted_text_sha256": "c88d8742787383587d4bdbfd330e2752956a1e1f000e3d2d538442cc9b32a62c",
+      "id": "GEMINI.md",
+      "relpath": "GEMINI.md",
+      "sha256": "c88d8742787383587d4bdbfd330e2752956a1e1f000e3d2d538442cc9b32a62c",
+      "title": "GEMINI"
+    },
+    {
+      "bytes": 11508,
+      "extracted_chars": 11451,
+      "extracted_text_sha256": "66e7752b0184eda392b1bbe9ab963c4dcba426c91247cbabb3cd2c816f2be3f1",
+      "id": "README.md",
+      "relpath": "README.md",
+      "sha256": "66e7752b0184eda392b1bbe9ab963c4dcba426c91247cbabb3cd2c816f2be3f1",
+      "title": "README"
+    },
+    {
+      "bytes": 5748,
+      "extracted_chars": 5746,
+      "extracted_text_sha256": "197dd4820090bdaf995da1a522226fa4216318db1ff5b12944d022b88a0c4f3d",
+      "id": "ROADMAP.md",
+      "relpath": "ROADMAP.md",
+      "sha256": "197dd4820090bdaf995da1a522226fa4216318db1ff5b12944d022b88a0c4f3d",
+      "title": "ROADMAP"
+    },
+    {
+      "bytes": 8554,
+      "extracted_chars": 8551,
+      "extracted_text_sha256": "ad409ef9b00632327036210c390a8faaf6f9ac8df7da053204592e5d63182463",
+      "id": "file-system.test.ts.txt",
+      "relpath": "file-system.test.ts.txt",
+      "sha256": "fa92bc315ec7339100731f33acc780d6c6b2f3320181eeeb5aed77cd5ca8920b",
+      "title": "file-system.test.ts"
+    },
+    {
+      "bytes": 5862,
+      "extracted_chars": 5862,
+      "extracted_text_sha256": "9b4c95e117e9046a827346be5a943f8774433481ec46d19b3701d1c8f2149e66",
+      "id": "package.json",
+      "relpath": "package.json",
+      "sha256": "9b4c95e117e9046a827346be5a943f8774433481ec46d19b3701d1c8f2149e66",
+      "title": "package"
+    },
+    {
+      "bytes": 1479,
+      "extracted_chars": 1476,
+      "extracted_text_sha256": "4a71eb4a97f5fa21666094c4d710f017e9a5df1b628862c821b160e47a7fa88f",
+      "id": "save_memory.test.ts.txt",
+      "relpath": "save_memory.test.ts.txt",
+      "sha256": "4e3c7723890dc5cf6c2952241f857a658438a2ab6a97d53b164ae7dd054e004e",
+      "title": "save_memory.test.ts"
+    },
+    {
+      "bytes": 6066,
+      "extracted_chars": 6063,
+      "extracted_text_sha256": "a33de0865b1ca5c87d177bd07bf07a4e5a795006dd28a594952f9a86100a9281",
+      "id": "simple-mcp-server.test.ts.txt",
+      "relpath": "simple-mcp-server.test.ts.txt",
+      "sha256": "c560c3763d1ab5a5dc162e7ed6ea5934a1e8d66f41c19d32813cc219222489b3",
+      "title": "simple-mcp-server.test.ts"
+    },
+    {
+      "bytes": 10083,
+      "extracted_chars": 10083,
+      "extracted_text_sha256": "581f31b72ad449974ed0b6f784b231c832866ea8829b7fcb6bbd6698f6314c2d",
+      "id": "tools_file-system.md",
+      "relpath": "tools_file-system.md",
+      "sha256": "581f31b72ad449974ed0b6f784b231c832866ea8829b7fcb6bbd6698f6314c2d",
+      "title": "tools_file-system"
+    },
+    {
+      "bytes": 4715,
+      "extracted_chars": 4715,
+      "extracted_text_sha256": "fc7935d562f9d059e69a2dcf8c10f298dda7676db1d521c67d678b5ad197bea3",
+      "id": "tools_index.md",
+      "relpath": "tools_index.md",
+      "sha256": "fc7935d562f9d059e69a2dcf8c10f298dda7676db1d521c67d678b5ad197bea3",
+      "title": "tools_index"
+    },
+    {
+      "bytes": 31706,
+      "extracted_chars": 31681,
+      "extracted_text_sha256": "65d4a8fb270e8d7aa5449b028eeabc4882882467a10bea2533415fb3ac194949",
+      "id": "tools_mcp-server.md",
+      "relpath": "tools_mcp-server.md",
+      "sha256": "65d4a8fb270e8d7aa5449b028eeabc4882882467a10bea2533415fb3ac194949",
+      "title": "tools_mcp-server"
+    },
+    {
+      "bytes": 1565,
+      "extracted_chars": 1565,
+      "extracted_text_sha256": "68f808bce18b68ed26c02c3635480939c81642aa5996a56af8b65187355d174e",
+      "id": "tools_memory.md",
+      "relpath": "tools_memory.md",
+      "sha256": "68f808bce18b68ed26c02c3635480939c81642aa5996a56af8b65187355d174e",
+      "title": "tools_memory"
+    }
+  ],
+  "snapshot_sha256": "356ed344cb78f8a233523a6f3ed1a0abafc24806230a78c9076114661c157c3d",
+  "source_key": "gemini-cli",
+  "total_extracted_chars": 106427,
+  "total_source_bytes": 106524
+}

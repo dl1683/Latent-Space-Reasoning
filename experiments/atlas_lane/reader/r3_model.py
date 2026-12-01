@@ -123,11 +123,20 @@ def candidate_regions(count, focal, key):
 
 
 def top1_hit(slots_all, focal, cand, cand_targets):
-    """Centered top-1: slots centered by the atlas-mean slot, targets by the candidate mean."""
+    """Centered top-1 with a STRICT finite margin (codex R3-4, agy B3.4).
+
+    The focal candidate must beat every other candidate; an exact tie (for example a
+    constant projector) is a miss, matching identification() and the DEV metric.
+    """
+    if cand[0] != focal or len(set(cand)) != len(cand) or len(cand_targets) != len(cand):
+        raise ValueError("Candidate roster must start with the focal region and be unique")
     s = F.normalize(slots_all[focal].float() - slots_all.float().mean(0), dim=-1)
     t = centered(cand_targets.float())
     sims = t @ s
-    return bool(int(sims.argmax()) == cand.index(focal)), float(sims[0] - sims[1:].max())
+    margin = float(sims[0] - sims[1:].max())
+    if not math.isfinite(margin):
+        raise FloatingPointError("Nonfinite top-1 margin")
+    return margin > 0, margin
 
 
 def expanded_text_frame(prefix, text, background, suffix):
@@ -253,6 +262,22 @@ def canary(encoder, frame, projector, ct, wi, *, tolerance=1e-5):
             or stats["perm_max"] > tolerance or stats["witness_derangement_max"] <= tolerance):
         raise ValueError(f"Reader visibility or binding canary failed: {stats}")
     return stats
+
+
+def load_laya_fp32():
+    """Laya loaded DIRECTLY from its FP16 safetensors into FP32 (no BF16 rounding), for the
+    precision qualification only (codex R3-6, agy B3.5). reader.py is round-2 frozen."""
+    from safetensors import safe_open
+    from transformers import ModernBertConfig, ModernBertModel
+
+    config = ModernBertConfig.from_pretrained(reader.LAYA / "encoder", local_files_only=True,
+                                              attn_implementation="sdpa")
+    encoder = ModernBertModel(config)
+    with safe_open(reader.LAYA / "model.safetensors", framework="pt", device="cpu") as weights:
+        state = {k.removeprefix("encoder."): weights.get_tensor(k).float()
+                 for k in weights.keys() if k.startswith("encoder.")}
+        encoder.load_state_dict(state, strict=True, assign=True)
+    return encoder.eval().to(device="cuda", dtype=torch.float32).requires_grad_(False)
 
 
 def exposure(question_tokens, regions, independent):

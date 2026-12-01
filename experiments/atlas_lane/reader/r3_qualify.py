@@ -23,10 +23,13 @@ import smoke
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--study-sha", required=True)
+    ap.add_argument("--study-job", required=True)
     args = ap.parse_args()
     reader.claim_ok()
     cfg = c.verify(run.STUDY_FREEZE, args.study_sha)
-    out = run.OUT / f"r3-qualify-{args.study_sha[:16]}.json"
+    job = run.reservation(args.study_job, "qualify")      # study GPU cap (codex R3-7)
+    out = run.OUT / f"r3-qualify-{args.study_job}.json"
+    timer = run.watchdog(min(600, job["seconds"]), out, dict(stage="qualify", study_job=args.study_job))
     if out.exists():
         raise FileExistsError(out)
     result = dict(study_sha256=args.study_sha, training_tokens=0, optimizer_steps=0, passed=False)
@@ -76,6 +79,7 @@ def main():
         result["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        timer.cancel()
         result["wall_s"] = time.monotonic() - started
         t.atomic_json(out, result)
     c.announce(out)

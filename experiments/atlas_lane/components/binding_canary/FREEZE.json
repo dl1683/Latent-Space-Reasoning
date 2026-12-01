@@ -1,0 +1,53 @@
+{
+ "created": "2026-12-01T10:35:41-0500",
+ "files": {
+  "canary.py": "7d25f834492cbb895e36995dfb2b4c4236f832ec156de1cf49c4e49a3ca7d7b3",
+  "run.py": "67fc8748a7159aa7f5ae76de4562ebed4462e6cb49e73ac6677b9970574380cd",
+  "bound_readout.py": "6b315902b4035bbe3d14b75a96f4638385b3eb47cb14376decc4beaf6538a043"
+ },
+ "fit": {
+  "seed": 101,
+  "n_per_cell": 4,
+  "seal": "b9c825d3e2ac4ea1c3197817a3b32aea2b0120f746175f1f34565ed72c412085",
+  "pin": {
+   "corpus": "b9c825d3e2ac4ea1c3197817a3b32aea2b0120f746175f1f34565ed72c412085",
+   "encoder": "81acaa32106e9ece54abdf9d16ea94b43be4f76c54143238700d3f326ed50137",
+   "pub_sha256": "6b11406939561c448c1669b4c0bb57a8cacba28a1ac36c9bfd3be9e318ed9a82"
+  },
+  "needs": 24,
+  "sents": 528
+ },
+ "dev": {
+  "seed": 202,
+  "n_per_cell": 12,
+  "seal": "d579849b1f6f566f99a2119970141f2b10bc69ad9182d7b1368833ee40c82531",
+  "pin": {
+   "corpus": "d579849b1f6f566f99a2119970141f2b10bc69ad9182d7b1368833ee40c82531",
+   "encoder": "81acaa32106e9ece54abdf9d16ea94b43be4f76c54143238700d3f326ed50137",
+   "pub_sha256": "58f5a413311cec714548b4e9af6fd4dfe254cdd53867eadd9a39484a9f0ed087"
+  },
+  "needs": 72,
+  "sents": 1584,
+  "rows": 1320
+ },
+ "encoder": {
+  "model": "BAAI/bge-small-en-v1.5",
+  "pin": "81acaa32106e9ece54abdf9d16ea94b43be4f76c54143238700d3f326ed50137"
+ },
+ "calibration_sha256": "ead0c52927abcf5d27de34d3847dcdefcc6d0732191c014eb1021dec6341b33d",
+ "theta": 0.5,
+ "budgets": [
+  4,
+  8
+ ],
+ "criteria": {
+  "arms": "bound = bound composition, context-free name-span identity, closed-form FIT LDA relation map, identity = min(name-span compat, cascaded head-word compat); bound_meanid = name-span identity only (diagnostic); bound_raw = same with raw relation-span cosine (schema-free diagnostic, not in P1-P4); unbound = bound's channels with identity replaced by unit membership (P^T W PP^T W P)",
+  "P1_binding": "bound pre-open accuracy on trap needs exceeds unbound by >= 0.25 and exact McNemar p < 0.05 on trap+empty",
+  "P2_causal_R": "R-off pre-open = 0; R-on minus sham_endpoint pre-open >= 0.50; restore reproduces R-on outputs byte-identically",
+  "P3_exact_parity": "bound pre-open >= exact_key - 0.05 on norm-alias needs",
+  "P4_loop_value": "bound post-open accuracy at B=4 on non-empty needs >= best iterative flat arm at B=4 - 0.05",
+  "factor_limit": "any distractor factor with pre-open false-positive rate > 0.25 of needs is reported as a failed factor"
+ },
+ "build_seconds": 63.7,
+ "sha256": "6d1b35d590cf45800957f01237eeda9b26ede293592311b9984cac338576e60e"
+}

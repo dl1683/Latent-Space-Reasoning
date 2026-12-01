@@ -1,0 +1,101 @@
+{
+  "corpus_id": "irys/mapu",
+  "doc_count": 10,
+  "excluded_files": [],
+  "files": [
+    {
+      "bytes": 5366,
+      "extracted_chars": 5366,
+      "extracted_text_sha256": "dad6bd76488b023dce42cc9e4509d359b75a5ea1aa8aad60dc4694e23681ff07",
+      "id": "ARCHITECTURE.md",
+      "relpath": "ARCHITECTURE.md",
+      "sha256": "dad6bd76488b023dce42cc9e4509d359b75a5ea1aa8aad60dc4694e23681ff07",
+      "title": "ARCHITECTURE"
+    },
+    {
+      "bytes": 17903,
+      "extracted_chars": 17903,
+      "extracted_text_sha256": "643204a17e3520dee86f436313473c55fea1bc68168fca623146d36e7801042d",
+      "id": "MEMORY_BENCHMARKS.md",
+      "relpath": "MEMORY_BENCHMARKS.md",
+      "sha256": "643204a17e3520dee86f436313473c55fea1bc68168fca623146d36e7801042d",
+      "title": "MEMORY_BENCHMARKS"
+    },
+    {
+      "bytes": 5412,
+      "extracted_chars": 5412,
+      "extracted_text_sha256": "7fe6f5781929e7831508e646586cb450b7dcd80cded01463a37a287af1cd0ffb",
+      "id": "PRIORITIES.md",
+      "relpath": "PRIORITIES.md",
+      "sha256": "7fe6f5781929e7831508e646586cb450b7dcd80cded01463a37a287af1cd0ffb",
+      "title": "PRIORITIES"
+    },
+    {
+      "bytes": 2457,
+      "extracted_chars": 2457,
+      "extracted_text_sha256": "9051dde6123b2b910568487a521200f249b8c78fce1613292d5509601c7df452",
+      "id": "PROBLEM_SPACE.md",
+      "relpath": "PROBLEM_SPACE.md",
+      "sha256": "9051dde6123b2b910568487a521200f249b8c78fce1613292d5509601c7df452",
+      "title": "PROBLEM_SPACE"
+    },
+    {
+      "bytes": 20749,
+      "extracted_chars": 20749,
+      "extracted_text_sha256": "edf169403a74eb3e71812d90ecff7cafccd65b237eca65d0c8ca51f0f6304600",
+      "id": "README.md",
+      "relpath": "README.md",
+      "sha256": "edf169403a74eb3e71812d90ecff7cafccd65b237eca65d0c8ca51f0f6304600",
+      "title": "README"
+    },
+    {
+      "bytes": 19497,
+      "extracted_chars": 19497,
+      "extracted_text_sha256": "b32a93845e936a6fa32055fef829fd8ab6d0ced4de80d27bc2d4cfaf03dbe5fa",
+      "id": "VALIDATION_EVIDENCE_MATRIX.md",
+      "relpath": "VALIDATION_EVIDENCE_MATRIX.md",
+      "sha256": "b32a93845e936a6fa32055fef829fd8ab6d0ced4de80d27bc2d4cfaf03dbe5fa",
+      "title": "VALIDATION_EVIDENCE_MATRIX"
+    },
+    {
+      "bytes": 38167,
+      "extracted_chars": 38164,
+      "extracted_text_sha256": "3b0f9d072af5de48fb69c3f5b3a8ab7514796cacbd47d888bdf3bac3fd6f7f34",
+      "id": "continuity_replay_harness.py.txt",
+      "relpath": "continuity_replay_harness.py.txt",
+      "sha256": "10a49162a8716357e2bedcf0b5a7919b783be32e48b437bc78e8650207cd2991",
+      "title": "continuity_replay_harness.py"
+    },
+    {
+      "bytes": 54473,
+      "extracted_chars": 54470,
+      "extracted_text_sha256": "0867225b14a79083345da6a7d26f654a1fd366e8220b9099db36c96293a59949",
+      "id": "mapu_cli.py.txt",
+      "relpath": "mapu_cli.py.txt",
+      "sha256": "607d6c9ffe2254161c0ee3f79f08404946459ff0adb6982686837d4f953f766a",
+      "title": "mapu_cli.py"
+    },
+    {
+      "bytes": 2719,
+      "extracted_chars": 2716,
+      "extracted_text_sha256": "5a758e78ab7d18bf3ea8c65901288f60e257bfbd57fe827e55912d164c21c38a",
+      "id": "memory_benchmark_score_gate.py.txt",
+      "relpath": "memory_benchmark_score_gate.py.txt",
+      "sha256": "3897a2bc0037f0cbbcd0e8d1367e4232284365a1410b0e9cd0c05d1b18aab889",
+      "title": "memory_benchmark_score_gate.py"
+    },
+    {
+      "bytes": 5277,
+      "extracted_chars": 5274,
+      "extracted_text_sha256": "c06b68cc863d28a0ca26f2e3167d1b2410e37a8f74af39026418bed5c9f771ef",
+      "id": "test_state_machines.py.txt",
+      "relpath": "test_state_machines.py.txt",
+      "sha256": "eba36b96047bda9ac72bc363de4dadce2465f7a873b09a70c02f553b85c90d5a",
+      "title": "test_state_machines.py"
+    }
+  ],
+  "snapshot_sha256": "c901db0b2d384a1fbd68c60cf05a9858fdc52e2adc22621837f357ef9869b13c",
+  "source_key": "mapu",
+  "total_extracted_chars": 172008,
+  "total_source_bytes": 172020
+}
