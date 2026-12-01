@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-Runs a bounded hourly review pass for research-review, repository branches, commit comments, pull requests, and issue #6 content.
+Runs a bounded hourly review pass for research-review, repository branches, commit comments, pull-request review comments, and issue #6 content.
 
 .DESCRIPTION
 The Task Scheduler entry runs as the current interactive user. It reads public
-GitHub state hourly, including issue #6 body edits and the repository-wide
-commit-comment snapshot, but invokes Codex only when watched activity changes.
+GitHub state hourly, including issue #6 body edits and repository-wide commit
+and pull-request review-comment snapshots, but invokes Codex only when watched
+activity changes.
 Codex may propose a mission-relevant change and issue reply; this supervisor
 validates declared paths, commits only those paths, pushes without force, and
 posts through the existing Git Credential Manager account. State and logs stay
@@ -262,12 +263,13 @@ function Get-PagedGitHubItems {
     foreach ($item in $result) { Write-Output $item }
 }
 
-function Get-CommitCommentFingerprint {
+function Get-ReviewCommentFingerprint {
     param([object]$Comment)
     $payload = @(
         [string]$Comment.id,
         [string]$Comment.commit_id,
         [string]$Comment.updated_at,
+        [string]$Comment.pull_request_url,
         [string]$Comment.path,
         [string]$Comment.position,
         [string]$Comment.line,
@@ -283,7 +285,7 @@ function Get-CommitCommentFingerprint {
     }
 }
 
-function Get-RepositoryCommitCommentActivity {
+function Get-RepositoryReviewCommentActivity {
     param(
         [object[]]$Items,
         [object]$PreviousFingerprints,
@@ -306,7 +308,7 @@ function Get-RepositoryCommitCommentActivity {
         if ($null -eq $item) { continue }
         $id = [string]$item.id
         if ([String]::IsNullOrWhiteSpace($id)) { continue }
-        $fingerprint = Get-CommitCommentFingerprint -Comment $item
+        $fingerprint = Get-ReviewCommentFingerprint -Comment $item
         $change = ''
         if ($previous.ContainsKey($id)) {
             if ([string]$previous[$id] -ne $fingerprint) { $change = 'edited' }
@@ -322,15 +324,23 @@ function Get-RepositoryCommitCommentActivity {
             $body = [string]$item.body
             $truncated = $false
             if ($body.Length -gt 12000) { $body = $body.Substring(0, 12000); $truncated = $true }
+            $diffHunk = [string]$item.diff_hunk
+            $diffHunkTruncated = $false
+            if ($diffHunk.Length -gt 8000) { $diffHunk = $diffHunk.Substring(0, 8000); $diffHunkTruncated = $true }
             $changes.Add([ordered]@{
                 id = $id
                 author = [string]$item.user.login
                 commit_sha = [string]$item.commit_id
+                pull_request_url = [string]$item.pull_request_url
                 created_at = [string]$item.created_at
                 updated_at = [string]$item.updated_at
                 path = [string]$item.path
                 position = $item.position
                 line = $item.line
+                start_line = $item.start_line
+                original_line = $item.original_line
+                diff_hunk = $diffHunk
+                diff_hunk_truncated = $diffHunkTruncated
                 url = [string]$item.html_url
                 monitor_change = $change
                 body = $body
@@ -506,9 +516,15 @@ function Initialize-MonitorState {
     # The repository endpoint has no time cursor, so retain a fingerprint for
     # each comment and diff full snapshots to catch late comments on old SHAs.
     $repositoryCommitComments = @(Get-PagedGitHubItems -Path 'comments')
+    # Poll repository-wide review comments even if the parent PR snapshot is unchanged.
+    $repositoryPullRequestReviewComments = @(Get-PagedGitHubItems -Path 'pulls/comments')
     $commitCommentFingerprints = [ordered]@{}
     foreach ($comment in $repositoryCommitComments) {
-        $commitCommentFingerprints[[string]$comment.id] = Get-CommitCommentFingerprint -Comment $comment
+        $commitCommentFingerprints[[string]$comment.id] = Get-ReviewCommentFingerprint -Comment $comment
+    }
+    $pullRequestReviewCommentFingerprints = [ordered]@{}
+    foreach ($comment in $repositoryPullRequestReviewComments) {
+        $pullRequestReviewCommentFingerprints[[string]$comment.id] = Get-ReviewCommentFingerprint -Comment $comment
     }
     $state = [ordered]@{
         repository = $repoSlug
@@ -522,6 +538,7 @@ function Initialize-MonitorState {
         last_seen_branch_heads = $branchHeads
         last_seen_pull_requests = $pullRequestHeads
         last_seen_commit_comment_fingerprints = $commitCommentFingerprints
+        last_seen_pull_request_review_comment_fingerprints = $pullRequestReviewCommentFingerprints
         last_checked_utc = [DateTime]::UtcNow.ToString('o')
         pending_comment = $null
         pending_comment_base_id = $null
@@ -529,6 +546,7 @@ function Initialize-MonitorState {
         pending_comment_issue_updated_at = $null
         pending_comment_marker = $null
         pending_commit_comment_fingerprints = $null
+        pending_pull_request_review_comment_fingerprints = $null
     }
     Save-State $state
     Write-Log "Baseline initialized at $remoteSha / comment $($latestComment.id) / $($branchHeads.Count) other branches / $($pullRequestHeads.Count) pull requests."
@@ -623,7 +641,7 @@ function Install-HourlySchedule {
     # No repetition duration means the hourly trigger has no scheduled expiry.
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1)
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Checks research-review, commit comments, repository branches, pull-request discussion, and issue #6 content hourly; uses Codex only when new GitHub activity appears.' | Out-Null
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Checks research-review, commit comments, pull-request review comments, repository branches, PR discussion, and issue #6 content hourly; uses Codex only when new GitHub activity appears.' | Out-Null
     Write-Log "Installed hourly task $taskName."
 }
 
@@ -678,6 +696,7 @@ try {
             Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_body_sha' -Value $null
             Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_updated_at' -Value $null
             Set-MonitorStateProperty -State $state -Name 'pending_commit_comment_fingerprints' -Value $null
+            Set-MonitorStateProperty -State $state -Name 'pending_pull_request_review_comment_fingerprints' -Value $null
             $state.pending_comment_marker = $null
             Save-State $state
             Write-Log 'A queued comment became stale after an issue-body or comment update; discarded it for fresh review.'
@@ -687,6 +706,9 @@ try {
             if ($null -ne $state.pending_commit_comment_fingerprints) {
                 Set-MonitorStateProperty -State $state -Name 'last_seen_commit_comment_fingerprints' -Value $state.pending_commit_comment_fingerprints
             }
+            if ($null -ne $state.pending_pull_request_review_comment_fingerprints) {
+                Set-MonitorStateProperty -State $state -Name 'last_seen_pull_request_review_comment_fingerprints' -Value $state.pending_pull_request_review_comment_fingerprints
+            }
             Set-MonitorStateProperty -State $state -Name 'last_seen_issue_body_sha' -Value ([string]$issueSnapshot.body_sha)
             Set-MonitorStateProperty -State $state -Name 'last_seen_issue_updated_at' -Value ([string]$retry.updated_at)
             $state.pending_comment = $null
@@ -694,6 +716,7 @@ try {
             Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_body_sha' -Value $null
             Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_updated_at' -Value $null
             Set-MonitorStateProperty -State $state -Name 'pending_commit_comment_fingerprints' -Value $null
+            Set-MonitorStateProperty -State $state -Name 'pending_pull_request_review_comment_fingerprints' -Value $null
             $state.pending_comment_marker = $null
             Save-State $state
             $latestComment = Get-LatestIssueComment
@@ -807,9 +830,14 @@ try {
 
     $newComments = @(Get-NewIssueComments -LastCommentId ([string]$state.last_seen_comment_id) -LastCommentCreatedAt ([string]$state.last_seen_comment_created_at) -LastIssueUpdatedAt ([string]$state.last_seen_issue_updated_at))
     $repositoryCommitComments = @(Get-PagedGitHubItems -Path 'comments')
-    $commitCommentScan = Get-RepositoryCommitCommentActivity -Items $repositoryCommitComments -PreviousFingerprints $state.last_seen_commit_comment_fingerprints -LastCheckedUtc ([string]$state.last_checked_utc)
+    $commitCommentScan = Get-RepositoryReviewCommentActivity -Items $repositoryCommitComments -PreviousFingerprints $state.last_seen_commit_comment_fingerprints -LastCheckedUtc ([string]$state.last_checked_utc)
     $newCommitComments = @($commitCommentScan.changes)
     $commitCommentFingerprints = $commitCommentScan.fingerprints
+    # A repository-wide snapshot catches review comments that do not move a PR head or timestamp.
+    $repositoryPullRequestReviewComments = @(Get-PagedGitHubItems -Path 'pulls/comments')
+    $pullRequestReviewCommentScan = Get-RepositoryReviewCommentActivity -Items $repositoryPullRequestReviewComments -PreviousFingerprints $state.last_seen_pull_request_review_comment_fingerprints -LastCheckedUtc ([string]$state.last_checked_utc)
+    $newPullRequestReviewComments = @($pullRequestReviewCommentScan.changes)
+    $pullRequestReviewCommentFingerprints = $pullRequestReviewCommentScan.fingerprints
     $newCommits = @()
     if ([string]$state.last_seen_sha -ne $fetchedHead) {
         $null = Invoke-Git -GitArgs @('merge-base', '--is-ancestor', [string]$state.last_seen_sha, $fetchedHead) -AllowFailure
@@ -847,13 +875,14 @@ try {
         }
     }
 
-    if ($newComments.Count -eq 0 -and $newCommitComments.Count -eq 0 -and $newCommits.Count -eq 0 -and $branchActivity.Count -eq 0 -and $pullRequestActivity.Count -eq 0 -and -not $issueBodyChanged -and -not $issueUpdatedAtChanged) {
+    if ($newComments.Count -eq 0 -and $newCommitComments.Count -eq 0 -and $newPullRequestReviewComments.Count -eq 0 -and $newCommits.Count -eq 0 -and $branchActivity.Count -eq 0 -and $pullRequestActivity.Count -eq 0 -and -not $issueBodyChanged -and -not $issueUpdatedAtChanged) {
         Set-MonitorStateProperty -State $state -Name 'last_seen_branch_heads' -Value $branchHeads
         Set-MonitorStateProperty -State $state -Name 'last_seen_pull_requests' -Value $pullRequestHeads
         Set-MonitorStateProperty -State $state -Name 'last_seen_commit_comment_fingerprints' -Value $commitCommentFingerprints
+        Set-MonitorStateProperty -State $state -Name 'last_seen_pull_request_review_comment_fingerprints' -Value $pullRequestReviewCommentFingerprints
         $state.last_checked_utc = [DateTime]::UtcNow.ToString('o')
         Save-State $state
-        Write-Log "Idle; target branch $fetchedHead, issue body/comments, commit comments, other branch heads, and PR discussion unchanged."
+        Write-Log "Idle; target branch $fetchedHead, issue comments, commit comments, PR review comments, other branch heads, and PR discussion unchanged."
         return
     }
 
@@ -874,6 +903,7 @@ try {
         }
     }
     $commitCommentPayload = @($newCommitComments)
+    $pullRequestReviewCommentPayload = @($newPullRequestReviewComments)
     $activity = [ordered]@{
         repository = $repoSlug
         branch = $branchName
@@ -884,6 +914,7 @@ try {
         new_commits = $newCommits
         new_issue_comments = $commentPayload
         new_commit_comments = $commitCommentPayload
+        new_pull_request_review_comments = $pullRequestReviewCommentPayload
         changed_other_branches = $branchActivity
         updated_pull_requests = $pullRequestActivity
     }
@@ -948,6 +979,7 @@ $activityJson
         Set-MonitorStateProperty -State $state -Name 'last_seen_branch_heads' -Value $branchHeads
         Set-MonitorStateProperty -State $state -Name 'last_seen_pull_requests' -Value $pullRequestHeads
         Set-MonitorStateProperty -State $state -Name 'last_seen_commit_comment_fingerprints' -Value $commitCommentFingerprints
+        Set-MonitorStateProperty -State $state -Name 'last_seen_pull_request_review_comment_fingerprints' -Value $pullRequestReviewCommentFingerprints
         $state.last_checked_utc = [DateTime]::UtcNow.ToString('o')
         Save-State $state
         Write-Log "Codex found no actionable contribution for activity at $fetchedHead."
@@ -1013,6 +1045,7 @@ $activityJson
     Set-MonitorStateProperty -State $state -Name 'last_seen_branch_heads' -Value $branchHeads
     Set-MonitorStateProperty -State $state -Name 'last_seen_pull_requests' -Value $pullRequestHeads
     Set-MonitorStateProperty -State $state -Name 'pending_commit_comment_fingerprints' -Value $commitCommentFingerprints
+    Set-MonitorStateProperty -State $state -Name 'pending_pull_request_review_comment_fingerprints' -Value $pullRequestReviewCommentFingerprints
     $state.pending_comment = [string]$response.comment_markdown
     $state.pending_comment_base_id = $baseCommentId
     Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_body_sha' -Value ([string]$issueSnapshot.body_sha)
@@ -1027,6 +1060,7 @@ $activityJson
         Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_body_sha' -Value $null
         Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_updated_at' -Value $null
         Set-MonitorStateProperty -State $state -Name 'pending_commit_comment_fingerprints' -Value $null
+        Set-MonitorStateProperty -State $state -Name 'pending_pull_request_review_comment_fingerprints' -Value $null
         $state.pending_comment_marker = $null
         Save-State $state
         Write-Log 'New issue activity arrived during review; stale comment discarded for the next pass.'
@@ -1042,11 +1076,13 @@ $activityJson
     Set-MonitorStateProperty -State $state -Name 'last_seen_issue_body_sha' -Value ([string]$issueSnapshot.body_sha)
     Set-MonitorStateProperty -State $state -Name 'last_seen_issue_updated_at' -Value ([string]$posted.updated_at)
     Set-MonitorStateProperty -State $state -Name 'last_seen_commit_comment_fingerprints' -Value $commitCommentFingerprints
+    Set-MonitorStateProperty -State $state -Name 'last_seen_pull_request_review_comment_fingerprints' -Value $pullRequestReviewCommentFingerprints
     $state.pending_comment = $null
     $state.pending_comment_base_id = $null
     Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_body_sha' -Value $null
     Set-MonitorStateProperty -State $state -Name 'pending_comment_issue_updated_at' -Value $null
     Set-MonitorStateProperty -State $state -Name 'pending_commit_comment_fingerprints' -Value $null
+    Set-MonitorStateProperty -State $state -Name 'pending_pull_request_review_comment_fingerprints' -Value $null
     $state.pending_comment_marker = $null
     $state.last_checked_utc = [DateTime]::UtcNow.ToString('o')
     Save-State $state
