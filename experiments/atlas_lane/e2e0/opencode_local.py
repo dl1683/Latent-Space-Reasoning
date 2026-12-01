@@ -1,5 +1,6 @@
 """Run a single OpenCode judge against an isolated, CPU-only local backend."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,10 +12,12 @@ from urllib.request import urlopen
 
 import psutil
 
-from judge import write
+from judge import STORE, write
 
-JUDGE_MODEL = "e2e-local/phi4"
 OLLAMA_MODEL = "phi4:latest"
+JUDGE_MODEL = f"e2e-local/{OLLAMA_MODEL}"
+OPENCODE_EXE = STORE / "owner-opencode-cli/node_modules/opencode-windows-x64/bin/opencode.exe"
+OPENCODE_LOCK = STORE / "owner-opencode-cli/package-lock.json"
 MODEL_ROOT = Path.home() / ".ollama/models"
 MODEL_MANIFEST = MODEL_ROOT / "manifests/registry.ollama.ai/library/phi4/latest"
 HOST_GB = 14
@@ -22,16 +25,30 @@ HOST_GB = 14
 
 def configure(directory, address):
     write(directory / "opencode.json", {
-        "model": JUDGE_MODEL, "snapshots": False,
-        "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
-        "providers": {"e2e-local": {
-            "package": "@opencode/ai/providers/openai-compatible",
-            "settings": {"baseURL": f"http://{address}/v1"},
-            "models": {"phi4": {"modelID": OLLAMA_MODEL,
-                                "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
+        "model": JUDGE_MODEL, "snapshot": False, "autoupdate": False,
+        "permission": {"*": "deny"}, "enabled_providers": ["e2e-local"],
+        "provider": {"e2e-local": {
+            "name": "Isolated local judge", "npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": f"http://{address}/v1", "apiKey": "local-only"},
+            "models": {OLLAMA_MODEL: {"name": "Phi-4 local", "tool_call": False,
                                 "limit": {"context": 16384, "output": 512}}},
         }},
     })
+
+
+def cli_env(directory):
+    profile = directory / "profile"
+    return dict(os.environ, OPENCODE_CONFIG=str(directory / "opencode.json"),
+                XDG_CONFIG_HOME=str(profile / "config"), XDG_DATA_HOME=str(profile / "data"),
+                XDG_STATE_HOME=str(profile / "state"), XDG_CACHE_HOME=str(profile / "cache"))
+
+
+def cpu_residency(address):
+    with urlopen(f"http://{address}/api/ps", timeout=5) as response:
+        models = json.load(response)["models"]
+    if len(models) != 1 or models[0]["name"] != OLLAMA_MODEL or models[0]["size_vram"] != 0:
+        raise RuntimeError("The isolated OpenCode backend did not confirm CPU-only Phi-4")
+    return {key: models[0][key] for key in ("name", "digest", "size", "size_vram")}
 
 
 @contextmanager

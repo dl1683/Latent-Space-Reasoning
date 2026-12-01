@@ -12,7 +12,6 @@ from pathlib import Path
 import random
 import re
 import secrets
-import shutil
 import subprocess
 from threading import Lock
 import time
@@ -20,7 +19,10 @@ import time
 from latent import LatentBank
 from harness import ANSWER_SCHEMA, CALL_CAP, EVIDENCE_CAP, FINAL, PLAN, PLAN_SCHEMA, SOURCE_BYTE_CAP, Episode
 from judge import STORE, WRITER, claude, encode, write
-from opencode_local import HOST_GB, JUDGE_MODEL, MODEL_MANIFEST, configure, judge_server
+from opencode_local import (
+    HOST_GB, JUDGE_MODEL, MODEL_MANIFEST, OPENCODE_EXE, OPENCODE_LOCK,
+    cli_env, configure, cpu_residency, judge_server,
+)
 from stage0 import (
     TASK_IDS, TOKENIZER, QueryEncoder, World, admit, digest,
     envelope_rows, guard, provider_usage, read, smoke, verify,
@@ -128,15 +130,15 @@ def grade(key, question, answer, citations, packet, directory):
         raise ValueError("Internal arm or trace marker in grader payload")
     prompt = directory / "item.txt"
     prompt.write_text(RUBRIC + "\n" + encode(payload), encoding="utf-8")
-    exe = shutil.which("opencode")
-    if exe is None:
+    if not OPENCODE_EXE.is_file():
         raise RuntimeError("OpenCode executable missing")
-    cmd = [exe, "run", "--standalone", "--model", JUDGE_MODEL, "--format", "json", "-f", str(prompt),
-           "Read the attached file and follow its instructions exactly."]
+    cmd = [str(OPENCODE_EXE), "run", "--pure", "--model", JUDGE_MODEL, "--format", "json",
+           "--title", "Blind evidence assessment", "Read the attached file and follow its instructions exactly.",
+           "-f", str(prompt)]
     started = time.monotonic()
     for attempt in (1, 2):
         try:
-            process = subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+            process = subprocess.run(cmd, cwd=directory, env=cli_env(directory.parent), stdin=subprocess.DEVNULL,
                                      capture_output=True, timeout=240, check=False)
             events = [json.loads(line) for line in process.stdout.decode("utf-8").splitlines()
                       if line.lstrip().startswith("{")]
@@ -228,14 +230,15 @@ def prepare(directory, prepared, fixture):
               "OWNER_ADDENDUM.md", "LIVE_PROTOCOL.md")]
     assets += [HERE.parent / "probes/envelope/p10.py", prepared / "prepare.json", prepared / "FREEZE.json",
                fixture / "FREEZE.json", fixture / "receipt.json", fixture / "publications.sqlite3",
-               fixture / "LIFECYCLE_CHECKS.json", fixture / "CHECK_FREEZE.json", MODEL_MANIFEST]
+               fixture / "LIFECYCLE_CHECKS.json", fixture / "CHECK_FREEZE.json", MODEL_MANIFEST,
+               OPENCODE_EXE, OPENCODE_LOCK]
     files.update({str(path.resolve()): digest(path) for path in assets})
     directory.mkdir()
     write(directory / "FREEZE.json", {"files": files, "prepared": str(prepared), "fixture": str(fixture),
           "inherited_freeze": old["freeze_sha256"], "tasks": TASK_IDS, "arms": ARMS, "seed": SEED,
           "tool_call_cap": CALL_CAP, "map_token_cap": MAP_TOKEN_CAP, "total_evidence_tokens": EVIDENCE_CAP,
           "threads": 4, "declared_peak_ram_gb": HOST_GB, "vram_gb": 6, "training_tokens": 0,
-          "writer": WRITER, "judge": {"transport": "opencode run", "model": JUDGE_MODEL,
+          "writer": WRITER, "judge": {"transport": "OpenCode 1.19.3 run", "model": JUDGE_MODEL,
               "model_layers": read(MODEL_MANIFEST)["layers"]}})
     print(digest(directory / "FREEZE.json"), flush=True)
 
@@ -267,6 +270,7 @@ def run(directory, frozen):
         synthetic = {"ref": "E01", "source": "Transport sentinel", "text": "The gauge reads seven."}
         grade("737d6e182b894b", "What does the gauge read?", "It reads seven [E01].",
               [synthetic], [synthetic], transport / "receipt")
+        write(transport / "residency.json", cpu_residency(address))
         print("OpenCode local transport ready", flush=True)
         encoder.load()
         for stage in ("stage0", "stage1"):

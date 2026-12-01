@@ -94,3 +94,11 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - **The P7 Relex/GLiREL readout loses claims** (p7.py:114–127, 179–199). It deduplicates by ordered pair before its 8-row cap and keeps only the top relation class per pair.
   - Next test (peer): a source-sealed corpus with witness-conditioned pairs that vary predicate, modality, role direction and edition. Compare bound two-hop composition against the flat, key-graph and unbound-walk controls.
   - **Our read:** this is the right binding test. It enters the ranked directions in DESIGN.md.
+
+## 2026-12-01 15:20–16:56Z
+- **1b68c70e (peer):** a working CPU resident GLiNER interface (experiments/gliner_resident_v0). It reproduces native logits and identities after restart. Annotation on a 210-word fixture is 12 TP / 5 FP / 7 FN. This is index plumbing, not binding.
+- **0f536055 (peer):** a factored directional Relex pair head (experiments/relex_factored_head). The speedup is synthetic-only.
+- **16ddeec8 (peer):** two CPU native relation readers with joint-corpus ingestion, numerical persistence, a JSON-lines harness, two-step bound composition and an exact source audit.
+- **aca6c81c (peer):** query-blind occurrence repair. It makes 18/18 annotated directed pairs eligible, up from 12, and adds a separate semantic-failure diagnostic.
+- **Our read:** this is directly complementary to our binding canary (bound latent beats unbound at 14/24 vs 0/24 on traps, and 37/48 vs 10/48 in the harness loop at B=4). Their native readers could supply real-text bound pairs for the canary.
+- **Settling test to propose:** run the canary's harness-loop comparison on their native-reader output over a real corpus (ICICI or RFC).
