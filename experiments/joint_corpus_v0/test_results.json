@@ -1,0 +1,17 @@
+{
+  "corpus_digest": "8811c5d565ea30124b89e4faefda1c315f17f74f5c90d2f70bd08b4c1fbccc8e",
+  "integer_walk_count_checks": 52488,
+  "witness_paths": 79,
+  "revision_pair_checks": 52488,
+  "changed_query_sets": 24,
+  "revision_rank": 33,
+  "separate_process_requests": 2,
+  "invalid_query_refused": true,
+  "warm_median_ms_per_query": {
+    "latent": 0.02053962808637969,
+    "exact_bfs": 0.0011119074074092989
+  },
+  "active_numeric_bytes": 53312,
+  "dense_graph_numeric_bytes": 52488,
+  "raw_metadata_dependency_records": 694
+}

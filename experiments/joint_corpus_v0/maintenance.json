@@ -1,0 +1,34 @@
+[
+  {
+    "admitted": false,
+    "rank": 8,
+    "real_arithmetic_bound": 181373.82715690762,
+    "residual": 7.380375682908825,
+    "source_replays": 0,
+    "state": "world-r8.npz"
+  },
+  {
+    "admitted": false,
+    "rank": 16,
+    "real_arithmetic_bound": 107884.85193215839,
+    "residual": 4.770755201159573,
+    "source_replays": 0,
+    "state": "world-r16.npz"
+  },
+  {
+    "admitted": false,
+    "rank": 32,
+    "real_arithmetic_bound": 31998.618376773567,
+    "residual": 1.5514758699529567,
+    "source_replays": 0,
+    "state": "world-r32.npz"
+  },
+  {
+    "admitted": true,
+    "rank": 34,
+    "real_arithmetic_bound": 2.2386195857181e-09,
+    "residual": 1.0891405982865054e-13,
+    "source_replays": 0,
+    "state": "world-r34.npz"
+  }
+]

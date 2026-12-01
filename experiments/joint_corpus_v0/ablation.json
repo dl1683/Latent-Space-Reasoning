@@ -1,0 +1,40 @@
+{
+  "correct_pairs": 51042,
+  "exact_sets": 381,
+  "fn": 1446,
+  "fp": 0,
+  "pair_decisions": 52488,
+  "per_hop": {
+    "1": {
+      "exact": 162,
+      "fn": 0,
+      "fp": 0,
+      "queries": 162,
+      "tp": 276
+    },
+    "2": {
+      "exact": 73,
+      "fn": 306,
+      "fp": 0,
+      "queries": 162,
+      "tp": 276
+    },
+    "3": {
+      "exact": 73,
+      "fn": 538,
+      "fp": 0,
+      "queries": 162,
+      "tp": 276
+    },
+    "4": {
+      "exact": 73,
+      "fn": 602,
+      "fp": 0,
+      "queries": 162,
+      "tp": 276
+    }
+  },
+  "positive_pairs": 2550,
+  "queries": 648,
+  "tp": 1104
+}
