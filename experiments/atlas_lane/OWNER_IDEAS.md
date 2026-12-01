@@ -73,3 +73,11 @@
 - Build the whole atlas at once, evaluate it all together, then test it. Iterate non-stop.
 - **The evaluation task builders stay ON** (DolphinBench, the golden ant-irys tasks, ICICI, code). They evaluate the harness+atlas.
 - **Grade with the Antigravity hydrogen model.**
+
+## 2026-12-01 ~15:40 EST (owner)
+"We can use weight space programming and training etc. to constantly improve the map really strongly."
+
+**So the atlas loop gains a MAP-IMPROVEMENT engine (A/atlas/learn/):**
+- Each iteration's logs (map shown → queries → cited evidence → grade) supervise the map.
+- **WSP:** closed-form region and term scorers, refit after every iteration.
+- **Training:** distilled interpreter, encoder adapter, and WSP-initialised training. These run after the adversarial review rounds, at most 1 GPU-h per run.
