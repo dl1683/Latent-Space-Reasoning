@@ -26,7 +26,7 @@ import numpy as np
 ENCODER = "BAAI/bge-small-en-v1.5"
 EVENTS = ("withdrawal", "supersession", "edition", "amendment", "restoration")
 HEADER_LINES = 12          # a document's own status lives in its envelope (first lines)
-WINDOW_CHARS = 600         # reference window after a supersession line
+WINDOW_CHARS = 1500        # reference window after a supersession line (repeal annexes are lists)
 KEY_MAX_DOCS = 2           # a key in more than this many identity sets is not identifying
 
 # Label-free prototypes: generic authority statements written for this component (not corpus text).
@@ -186,8 +186,12 @@ class Register:
     line_index: np.ndarray            # N x 3 (unit, start, end)
     Lv: np.ndarray                    # N x dim line vectors
     W: np.ndarray                     # K x dim event directions
-    thr: np.ndarray                   # K thresholds
+    thr: np.ndarray                   # K thresholds (event flags shown to the harness)
     S: np.ndarray = None              # N x K event scores
+    bind_thr: float = None            # recall-oriented supersession screen for binding (key match gives precision)
+    title_thr: float = None           # edition-likeness gate on a title line for CANDIDATE families
+    cand_tau: float = 0.98            # title-vector similarity for candidate families
+    cand_families: dict = field(default_factory=dict)
     doc_lines: dict = field(default_factory=dict)   # doc -> line ids in reading order
     edges: list = field(default_factory=list)
     id_keys: dict = field(default_factory=dict)
@@ -251,13 +255,14 @@ class Register:
 
     def _bind(self, channels, dense_tau):
         kS = EVENTS.index("supersession")
+        tb = self.thr[kS] if self.bind_thr is None else self.bind_thr
         title_ids = sorted(self.doc_lines)
         T = np.stack([np.asarray(self.Lv[self.doc_lines[d][0]], np.float32) for d in title_ids]) \
             if "dense" in channels else None
         for d, ls in self.doc_lines.items():
             kd = self.docs[d].date
             for i in ls:
-                if self.S[i, kS] < self.thr[kS]:
+                if self.S[i, kS] < tb:
                     continue
                 win = self._window(d, i)
                 if "key" in channels:
@@ -268,7 +273,7 @@ class Register:
                             if v == d or (kd and vd and vd > kd):
                                 continue
                             self.edges.append(dict(killer=d, line=int(i), victim=v, channel="key",
-                                                   score=1.0, key=key))
+                                                   score=1.0, key=key, line_score=float(self.S[i, kS])))
                 if "dense" in channels:
                     q = np.asarray(self.Lv[win], np.float32)
                     sims = (q @ T.T).max(0)
@@ -278,22 +283,41 @@ class Register:
                         if v == d or (kd and vd and vd > kd):
                             continue
                         self.edges.append(dict(killer=d, line=int(i), victim=v, channel="dense",
-                                               score=float(sims[j])))
-        self.in_edges = defaultdict(list)
-        self.out_edges = defaultdict(list)
+                                               score=float(sims[j]), line_score=float(self.S[i, kS])))
+        self._index_edges()
+
+    def _index_edges(self):
+        kS = EVENTS.index("supersession")
+        self.in_edges, self.out_edges, self.cand_in = defaultdict(list), defaultdict(list), defaultdict(list)
         for e in self.edges:
-            self.in_edges[e["victim"]].append(e)
-            self.out_edges[e["killer"]].append(e)
+            e["tier"] = "confirmed" if e["line_score"] >= self.thr[kS] else "candidate"
+            if e["tier"] == "confirmed":
+                self.in_edges[e["victim"]].append(e)
+                self.out_edges[e["killer"]].append(e)
+            else:
+                self.cand_in[e["victim"]].append(e)
 
     def _families(self, tau):
         """Edition families: documents with an edition event in their envelope, linked by title-line vectors."""
         kE = EVENTS.index("edition")
         cand = sorted(d for d in self.doc_lines if self.flagged(d, kE, header_only=True))
-        self.families = {}
+        self.families = self._cluster(cand, tau)
+        if self.title_thr is not None:
+            cc = sorted(d for d, ls in self.doc_lines.items() if self.S[ls[0], kE] >= self.title_thr)
+            self.cand_families = self._cluster(cc, self.cand_tau)
+
+    def _cluster(self, cand, tau):
+        out = {}
         if len(cand) < 2:
-            return
+            return out
         X = np.stack([np.asarray(self.Lv[self.doc_lines[d][0]], np.float32) for d in cand])
-        Sim = X @ X.T
+        Sim = X @ X.T if len(cand) <= 6000 else None
+        if Sim is None:  # blockwise for large candidate sets
+            pairs = []
+            for a in range(0, len(cand), 2000):
+                blk = X[a:a + 2000] @ X.T
+                ii, jj = np.nonzero(blk >= tau)
+                pairs += [(a + i, j) for i, j in zip(ii, jj) if a + i < j]
         parent = list(range(len(cand)))
 
         def f(i):
@@ -301,7 +325,8 @@ class Register:
                 parent[i] = parent[parent[i]]
                 i = parent[i]
             return i
-        for i, j in zip(*np.nonzero(np.triu(Sim >= tau, 1))):
+        it = zip(*np.nonzero(np.triu(Sim >= tau, 1))) if Sim is not None else pairs
+        for i, j in it:
             parent[f(i)] = f(j)
         groups = defaultdict(list)
         for i, d in enumerate(cand):
@@ -309,7 +334,8 @@ class Register:
         for g in groups.values():
             if len(g) > 1:
                 for d in g:
-                    self.families[d] = min(g)
+                    out[d] = min(g)
+        return out
 
     def edition_date(self, d):
         kE = EVENTS.index("edition")
@@ -322,6 +348,13 @@ class Register:
             return None
         members = [x for x, f in self.families.items() if f == fam]
         return max(members, key=lambda x: (self.edition_date(x) or date.min, x))
+
+    def _cand_latest(self, d):
+        fam = self.cand_families.get(d)
+        if fam is None:
+            return None
+        members = [x for x, f in self.cand_families.items() if f == fam]
+        return max(members, key=lambda x: (self.docs[x].date or date.min, x))
 
     # ---------------- lifecycle (pins)
     def withdraw_source(self, doc_id):
@@ -369,6 +402,13 @@ class Register:
                 ev.append(self._ptr(i, type="latest_edition", edition_date=str(self.edition_date(latest))))
         ev += [self._ptr(i, type="amendment", score=round(float(self.S[i, kA]), 4))
                for i in self.flagged(d, kA, header_only=True)[:1]]
+        # candidate (unconfirmed) signals: pointers for the harness to verify; they never change status
+        ev += [self._ptr(e["line"], type="possible_superseded_by", channel=e["channel"],
+                         line_score=round(e["line_score"], 4)) for e in self.cand_in.get(d, [])[:4]]
+        cl = self._cand_latest(d)
+        if cl is not None and cl != d and cl != latest:
+            ev.append(self._ptr(self.doc_lines[cl][0], type="possible_newer_edition",
+                                candidate_date=str(self.docs[cl].date)))
         # current authorities: walk successors; NEVER fall back to a superseded or withdrawn predecessor
         currents, chain, seen = [], [], {d}
         if status == "current":
@@ -415,7 +455,7 @@ class Register:
         p = Path(directory)
         p.mkdir(parents=True, exist_ok=True)
         np.savez(p / "state.npz", S=self.S, W=self.W, thr=self.thr)
-        meta = dict(edges=self.edges, families=self.families, id_keys={d: sorted(k) for d, k in self.id_keys.items()},
+        meta = dict(edges=self.edges, families=self.families, cand_families=self.cand_families, id_keys={d: sorted(k) for d, k in self.id_keys.items()},
                     docs={d: dict(title=v.title, date=v.date.isoformat() if v.date else None, units=v.units,
                                   pins=v.pins, available=v.available) for d, v in self.docs.items()})
         (p / "state.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -436,10 +476,8 @@ class Register:
         R.doc_lines = dict(dl)
         R.edges, R.families = m["edges"], m["families"]
         R.id_keys = {d: set(k) for d, k in m["id_keys"].items()}
-        R.in_edges, R.out_edges = defaultdict(list), defaultdict(list)
-        for e in R.edges:
-            R.in_edges[e["victim"]].append(e)
-            R.out_edges[e["killer"]].append(e)
+        R.cand_families = m.get("cand_families", {})
+        R._index_edges()
         return R
 
     # ---------------- harness tool

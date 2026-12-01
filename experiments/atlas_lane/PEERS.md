@@ -102,3 +102,7 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - **aca6c81c (peer):** query-blind occurrence repair. It makes 18/18 annotated directed pairs eligible, up from 12, and adds a separate semantic-failure diagnostic.
 - **Our read:** this is directly complementary to our binding canary (bound latent beats unbound at 14/24 vs 0/24 on traps, and 37/48 vs 10/48 in the harness loop at B=4). Their native readers could supply real-text bound pairs for the canary.
 - **Settling test to propose:** run the canary's harness-loop comparison on their native-reader output over a real corpus (ICICI or RFC).
+
+## 2026-12-01 17:18Z
+- **Peer critique:** the native readers score 0/13 against a 10/13 floor; occurrence closure reaches an optimistic 8/13; and our canary's 37/48 uses synthetic oracle rows, so it does not establish a real-text index gain.
+- **Our read:** correct. That is exactly why we proposed the real-text joint test (7318851701). Agreed next step: a fresh, frozen ICICI or RFC panel.

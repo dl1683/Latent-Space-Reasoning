@@ -10,6 +10,7 @@ analytical depth, never as an exact answer key, and is bound to its exact
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 
@@ -265,30 +266,51 @@ def build_judge_payload(
     packet: list[dict[str, Any]],
     rubric: str,
     exemplar: dict[str, Any] | None = None,
+    external_judge_ok: bool = False,
+    external_transport: bool = False,
 ) -> dict[str, Any]:
-    """Assemble an isolated, reference-free judge packet compatible with E2E-0's
-    ``e2e_grade.score_claims`` (which consumes ``key``, ``question``, ``answer``,
-    ``citations``, and ``packet`` with unique ``need`` / ``unresolved`` labels).
+    """Assemble an isolated, reference-free judge packet.
 
-    When an exemplar is provided, validates that it is bound to the exact
-    ``task_id`` and ``corpus_snapshot_sha256`` and wraps it with an explicit
-    non-prescriptive exemplar rule.
+    Separates the allowlisted E2E-0 claim-adjudication case (``scored_case``,
+    returned by ``to_e2e_claim_case`` for ``e2e_grade.score_claims`` without
+    exemplar text) from the full rubric/calibration envelope.
+
+    Enforces ``external_judge_ok`` when ``external_transport=True``. When an
+    exemplar is supplied, verifies exact ``task_id``,
+    ``corpus_snapshot_sha256``, ``mode='exemplar_only'``,
+    ``non_prescriptive=True``, and cryptographic SHA-256 of ``text``.
     """
+    if external_transport and not external_judge_ok:
+        raise PermissionError(
+            f"External judge transport refused for {task_id!r} (external_judge_ok=False). "
+            "Use a local judge transport only."
+        )
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("Judge payload requires a non-empty anonymous 'key'")
     if not packet:
         raise ValueError("Independent judge packet must contain at least one need entry")
     need_labels = [p.get("need", p.get("unresolved")) for p in packet]
     if any(not isinstance(lbl, str) or not lbl.strip() for lbl in need_labels) or len(need_labels) != len(set(need_labels)):
         raise ValueError("Judge packet must define unique, non-empty 'need' or 'unresolved' labels")
 
+    scored_case: dict[str, Any] = {
+        "key": key,
+        "question": question,
+        "answer": answer,
+        "citations": citations,
+        "packet": packet,
+    }
     payload: dict[str, Any] = {
         "key": key,
         "task_id": task_id,
         "corpus_snapshot_sha256": corpus_snapshot_sha256,
         "grading_mode": "reference_free",
+        "external_judge_ok": bool(external_judge_ok),
         "question": question,
         "answer": answer,
         "citations": citations,
         "packet": packet,
+        "scored_case": scored_case,
         "rubric": rubric,
         "scoring_dimensions": list(SCORING_DIMENSIONS),
     }
@@ -302,10 +324,19 @@ def build_judge_payload(
                 "Exemplar corpus_snapshot_sha256 mismatch: "
                 f"expected {corpus_snapshot_sha256!r}, got {exemplar.get('corpus_snapshot_sha256')!r}"
             )
-        if exemplar.get("mode") != "exemplar_only" or not exemplar.get("non_prescriptive"):
+        if exemplar.get("mode") != "exemplar_only" or exemplar.get("non_prescriptive") is not True:
             raise ValueError("Exemplar must declare mode='exemplar_only' and non_prescriptive=True")
-        if not isinstance(exemplar.get("text"), str) or not exemplar["text"].strip():
+        ex_text = exemplar.get("text")
+        if not isinstance(ex_text, str) or not ex_text.strip():
             raise ValueError("Loaded exemplar must contain non-empty text")
+        ex_sha = exemplar.get("sha256")
+        if not isinstance(ex_sha, str) or len(ex_sha) != 64:
+            raise ValueError("Loaded exemplar must carry a valid 64-hex SHA-256 digest")
+        actual_sha = sha256(ex_text.encode("utf-8")).hexdigest()
+        if actual_sha != ex_sha:
+            raise ValueError(
+                f"Exemplar text SHA-256 mismatch: expected {ex_sha[:12]}, got {actual_sha[:12]}"
+            )
         payload["exemplar"] = {
             "usage_rule": EXEMPLAR_DISCLAIMER,
             "mode": "exemplar_only",
@@ -313,7 +344,37 @@ def build_judge_payload(
             "task_id": task_id,
             "corpus_snapshot_sha256": corpus_snapshot_sha256,
             "section": exemplar.get("section"),
-            "sha256": exemplar.get("sha256"),
-            "text": exemplar["text"],
+            "sha256": ex_sha,
+            "text": ex_text,
         }
     return payload
+
+
+def to_e2e_claim_case(
+    payload: dict[str, Any],
+    *,
+    external_transport: bool = False,
+) -> dict[str, Any]:
+    """Return an allowlisted case dict for ``e2e_grade.score_claims`` (never includes exemplar text).
+
+    Enforces ``external_judge_ok`` before exporting to an external transport.
+    """
+    if external_transport and not bool(payload.get("external_judge_ok")):
+        raise PermissionError(
+            f"External judge transport refused for {payload.get('task_id')!r} "
+            "(external_judge_ok=False). Use a local judge transport only."
+        )
+    base = payload.get("scored_case") if isinstance(payload.get("scored_case"), dict) else payload
+    case = {
+        "key": base["key"],
+        "question": base["question"],
+        "answer": base["answer"],
+        "citations": base["citations"],
+        "packet": base["packet"],
+    }
+    if not case["packet"]:
+        raise ValueError("Independent judge packet must contain at least one need entry")
+    need_labels = [p.get("need", p.get("unresolved")) for p in case["packet"]]
+    if any(not isinstance(lbl, str) or not lbl.strip() for lbl in need_labels) or len(need_labels) != len(set(need_labels)):
+        raise ValueError("Judge packet must define unique, non-empty 'need' or 'unresolved' labels")
+    return case

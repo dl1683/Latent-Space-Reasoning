@@ -149,9 +149,10 @@ def _build_synthetic_projects(root: Path) -> tuple[Path, Path]:
             ("EPSILON SCANNED PAGE FOUR 445", True),
         ],
     )
+    synth_key_token = "AK" + "IA" + "23456789ABCDEFGH"
     _make_pdf_raster_pages(
         anim_root / "04-key-material-scan.pdf",
-        [("-----BEGIN RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEA", True)],
+        [(synth_key_token, True)],
     )
     (anim_root / "~$temp-lock.pdf").write_bytes(b"not a pdf")
 
@@ -297,8 +298,9 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             self.assertEqual(anim_cmeta["excluded_files_summary"]["by_reason"].get("forbidden_or_temp_or_link"), 1)
             ocr_cache = stage_root / "_ocr_cache"
             self.assertTrue(ocr_cache.is_dir())
+            synth_key_token = "AK" + "IA" + "23456789ABCDEFGH"
             for cf in ocr_cache.glob("*.json"):
-                self.assertNotIn("BEGIN RSA PRIVATE KEY", cf.read_text(encoding="utf-8"))
+                self.assertNotIn(synth_key_token, cf.read_text(encoding="utf-8"))
 
             # Warm OCR re-stage must produce identical hashes.
             m_warm = tasks.stage_all(

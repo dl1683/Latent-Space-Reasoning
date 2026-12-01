@@ -70,6 +70,7 @@ OFFICIAL_JUDGE_SETTINGS = {"model": "gpt-5.6-sol", "reasoning_effort": "medium"}
 _DOLPHIN_IMPORT_LOCK = threading.RLock()
 _DOLPHIN_TOP_PACKAGES = ("harness", "graders", "mock_mcp", "registry", "construction")
 _DOLPHIN_MODULE_CACHE: dict[Path, dict[str, types.ModuleType]] = {}
+_DOLPHIN_ACTIVE_STACK: list[Path] = []
 
 
 def _load_bench_module(name: str):
@@ -152,54 +153,70 @@ def _ensure_fastmcp_shim() -> None:
         sys.modules["mcp.server.fastmcp"] = shim
 
 
+def _module_belongs_to_root(mod: types.ModuleType, resolved: Path) -> bool:
+    mod_file = getattr(mod, "__file__", None)
+    mod_paths = getattr(mod, "__path__", None)
+    if mod_file:
+        try:
+            return Path(mod_file).resolve().is_relative_to(resolved)
+        except OSError:
+            return False
+    if mod_paths:
+        try:
+            return any(Path(p).resolve().is_relative_to(resolved) for p in mod_paths)
+        except OSError:
+            return False
+    return False
+
+
 @contextmanager
 def dolphin_import_context(root: Path = DEFAULT_ROOT):
     """Isolate DolphinBench imports from colliding host modules (e.g. A/e2e0/harness.py).
 
-    Saves any existing host modules under ``harness``, ``graders``, ``mock_mcp``,
-    ``registry``, and ``construction``, swaps in the cached modules for the
-    exact resolved ``root`` checkout, and restores the host's ``sys.modules``
-    and ``sys.path`` on exit. Prevents both ``'harness' is not a package``
-    collisions with E2E-0 and cross-root module reuse.
+    Saves any displaced foreign modules under ``harness``, ``graders``,
+    ``mock_mcp``, ``registry``, and ``construction``, reuses active modules
+    from the resolved checkout on nested reentry (preserving class identity),
+    and restores displaced host modules and ``sys.path`` on exit.
     """
     resolved = checked(Path(root))
     root_str = str(resolved)
     with _DOLPHIN_IMPORT_LOCK:
-        saved_path = list(sys.path)
-        saved_modules = {
-            k: sys.modules[k] for k in list(sys.modules) if _is_dolphin_pkg_key(k)
-        }
-        for k in list(saved_modules):
-            sys.modules.pop(k, None)
+        # Re-entering for the same resolved checkout: reuse active modules directly.
+        if _DOLPHIN_ACTIVE_STACK and _DOLPHIN_ACTIVE_STACK[-1] == resolved:
+            yield resolved
+            return
 
+        saved_path = list(sys.path)
         cached = _DOLPHIN_MODULE_CACHE.setdefault(resolved, {})
+        displaced_foreign: dict[str, types.ModuleType] = {}
+        kept_same_root: set[str] = set()
+
+        for k in list(sys.modules):
+            if _is_dolphin_pkg_key(k):
+                mod = sys.modules[k]
+                if _module_belongs_to_root(mod, resolved):
+                    cached.setdefault(k, mod)
+                    kept_same_root.add(k)
+                else:
+                    displaced_foreign[k] = mod
+                    sys.modules.pop(k, None)
+
         sys.modules.update(cached)
         sys.path = [root_str, *[p for p in saved_path if p != root_str]]
         importlib.invalidate_caches()
+        _DOLPHIN_ACTIVE_STACK.append(resolved)
         try:
             yield resolved
         finally:
-            # Capture all DolphinBench modules loaded for this specific root.
+            _DOLPHIN_ACTIVE_STACK.pop()
             for k in list(sys.modules):
                 if _is_dolphin_pkg_key(k):
                     mod = sys.modules[k]
-                    mod_file = getattr(mod, "__file__", None)
-                    mod_paths = getattr(mod, "__path__", None)
-                    belongs = False
-                    if mod_file:
-                        try:
-                            belongs = Path(mod_file).resolve().is_relative_to(resolved)
-                        except OSError:
-                            belongs = False
-                    elif mod_paths:
-                        try:
-                            belongs = any(Path(p).resolve().is_relative_to(resolved) for p in mod_paths)
-                        except OSError:
-                            belongs = False
-                    if belongs:
+                    if _module_belongs_to_root(mod, resolved):
                         cached[k] = mod
-                    sys.modules.pop(k, None)
-            sys.modules.update(saved_modules)
+                    if k not in kept_same_root:
+                        sys.modules.pop(k, None)
+            sys.modules.update(displaced_foreign)
             sys.path = saved_path
 
 
@@ -731,10 +748,17 @@ class AppSandbox:
         env = dict(apps_env or {})
 
         # Resolve state, manifest, active tools, and workspace from apps_env if supplied.
-        state_path = Path(env["DOLPHINBENCH_STATE_PATH"]) if env.get("DOLPHINBENCH_STATE_PATH") else None
-        log_path = Path(env["DOLPHINBENCH_LOG_PATH"]) if env.get("DOLPHINBENCH_LOG_PATH") else None
+        # Explicitly supplied input paths must exist (never silently fall back to local fixtures).
+        state_env = env.get("DOLPHINBENCH_STATE_PATH")
+        state_path = Path(state_env) if state_env else None
+        log_env = env.get("DOLPHINBENCH_LOG_PATH")
+        log_path = Path(log_env) if log_env else None
 
-        if state_path is not None and state_path.is_file():
+        if state_path is not None:
+            if not state_path.is_file():
+                raise FileNotFoundError(
+                    f"Explicitly supplied DOLPHINBENCH_STATE_PATH does not exist: {state_path}"
+                )
             initial_state = json.loads(state_path.read_text(encoding="utf-8"))
         elif task.mock_state is not None:
             initial_state = copy.deepcopy(task.mock_state)
@@ -744,25 +768,55 @@ class AppSandbox:
             )
             initial_state = json.loads(checked(bpath, Path(dolphin_root)).read_text(encoding="utf-8"))
 
-        if env.get("DOLPHINBENCH_MOCK_MANIFEST") and Path(env["DOLPHINBENCH_MOCK_MANIFEST"]).is_file():
-            manifest_data = yaml.safe_load(Path(env["DOLPHINBENCH_MOCK_MANIFEST"]).read_text(encoding="utf-8"))
+        manifest_env = env.get("DOLPHINBENCH_MOCK_MANIFEST")
+        if manifest_env:
+            mpath = Path(manifest_env)
+            if not mpath.is_file():
+                raise FileNotFoundError(
+                    f"Explicitly supplied DOLPHINBENCH_MOCK_MANIFEST does not exist: {mpath}"
+                )
+            manifest_data = yaml.safe_load(mpath.read_text(encoding="utf-8"))
             manifest_tools = manifest_data.get("tools", ())
         else:
             manifest_tools = task.manifest.get("tools", ())
 
-        if env.get("DOLPHINBENCH_TOOL_CONFIG_PATH") and Path(env["DOLPHINBENCH_TOOL_CONFIG_PATH"]).is_file():
-            tcfg = json.loads(Path(env["DOLPHINBENCH_TOOL_CONFIG_PATH"]).read_text(encoding="utf-8"))
+        tcfg_env = env.get("DOLPHINBENCH_TOOL_CONFIG_PATH")
+        if tcfg_env:
+            tcfg_path = Path(tcfg_env)
+            if not tcfg_path.is_file():
+                raise FileNotFoundError(
+                    f"Explicitly supplied DOLPHINBENCH_TOOL_CONFIG_PATH does not exist: {tcfg_path}"
+                )
+            tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
             active_tools = tcfg.get("active_tools", ())
         else:
             active_tools = task.active_tools
 
-        if env.get("DOLPHINBENCH_WORKSPACE_DIRECTORY") and Path(env["DOLPHINBENCH_WORKSPACE_DIRECTORY"]).is_file():
-            workspace = json.loads(Path(env["DOLPHINBENCH_WORKSPACE_DIRECTORY"]).read_text(encoding="utf-8"))
+        ws_env = env.get("DOLPHINBENCH_WORKSPACE_DIRECTORY")
+        if ws_env:
+            ws_path = Path(ws_env)
+            if not ws_path.is_file():
+                raise FileNotFoundError(
+                    f"Explicitly supplied DOLPHINBENCH_WORKSPACE_DIRECTORY does not exist: {ws_path}"
+                )
+            workspace = json.loads(ws_path.read_text(encoding="utf-8"))
         else:
             workspace = copy.deepcopy(task.workspace)
 
-        if env.get("DOLPHINBENCH_NARRATIVE_DATETIME"):
-            fixed_clock = env["DOLPHINBENCH_NARRATIVE_DATETIME"].strip()
+        if "DOLPHINBENCH_NARRATIVE_DATETIME" in env and env["DOLPHINBENCH_NARRATIVE_DATETIME"] is not None:
+            fixed_clock = str(env["DOLPHINBENCH_NARRATIVE_DATETIME"]).strip()
+            if not fixed_clock:
+                raise ValueError("DOLPHINBENCH_NARRATIVE_DATETIME must be a non-empty ISO-8601 timestamp")
+            try:
+                parsed_dt = datetime.fromisoformat(fixed_clock.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid DOLPHINBENCH_NARRATIVE_DATETIME {fixed_clock!r}: {exc}"
+                ) from exc
+            if parsed_dt.tzinfo is None:
+                raise ValueError(
+                    f"DOLPHINBENCH_NARRATIVE_DATETIME must be timezone-aware, got {fixed_clock!r}"
+                )
             clock_fn = lambda: fixed_clock  # noqa: E731
         elif clock_mode == "utc_now":
             clock_fn = lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
@@ -1407,6 +1461,10 @@ def grade_official(
         from graders.mechanical import grade_tool_trace
 
         if judge_mode == "official":
+            if judge_recording._replay.get() is not None:
+                raise RuntimeError(
+                    "Ambient judge replay handler is active; refusing to run judge_mode='official'."
+                )
             is_official = (
                 llm_judge.BACKEND == "azure"
                 and llm_judge.AZURE_DEPLOYMENT == OFFICIAL_JUDGE_SETTINGS["model"]
@@ -1426,6 +1484,13 @@ def grade_official(
         elif judge_mode == "replay":
             if replay_messages is None or replay_settings is None:
                 raise ValueError("judge_mode='replay' requires both replay_messages and replay_settings")
+            if not isinstance(replay_settings, dict):
+                raise TypeError("replay_settings must be a dict")
+            if not isinstance(replay_settings.get("model"), str) or not replay_settings["model"].strip():
+                raise ValueError("replay_settings must specify a non-empty 'model' string")
+            if "reasoning_effort" in replay_settings and replay_settings["reasoning_effort"] is not None:
+                if not isinstance(replay_settings["reasoning_effort"], str) or not replay_settings["reasoning_effort"].strip():
+                    raise ValueError("replay_settings['reasoning_effort'] must be a non-empty string if provided")
             # Replay cannot by itself verify that messages came from live Azure;
             # never mark an unauthenticated replay as live official_judge_settings.
             is_official = False
@@ -1495,13 +1560,55 @@ def grade_official(
         with ctx:
             raw = grade_tool_trace(app_calls, config, test_message=task.prompt)
 
-    details = copy.deepcopy(raw["details"])
+        details = copy.deepcopy(raw["details"])
+
+        # In official mode, verify every recorded live judge response came from official settings.
+        if judge_mode == "official" and not allow_non_official_backend:
+            for item in details:
+                if item.get("judge_messages"):
+                    rec_settings = item.get("judge_settings") or {}
+                    if (
+                        rec_settings.get("model") != OFFICIAL_JUDGE_SETTINGS["model"]
+                        or rec_settings.get("reasoning_effort") != OFFICIAL_JUDGE_SETTINGS["reasoning_effort"]
+                    ):
+                        raise ValueError(
+                            f"{task.id}: recorded judge_settings {rec_settings!r} disagree with "
+                            f"official settings {OFFICIAL_JUDGE_SETTINGS!r}"
+                        )
+
+        # Compute exact mechanical+bipartite satisfaction (including semantic-only actions like riley/018).
+        def _optimistic_mech_handler(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
+            if '{"results":' in system_prompt:
+                payload = json.loads(user_prompt)
+                checks = payload.get("checks", [])
+                return {
+                    "results": [
+                        {"check_id": row["check_id"], "passed": True, "reason": "__MECHANICAL_PLACEHOLDER__"}
+                        for row in checks
+                    ]
+                }
+            return {"passed": True, "reason": "__MECHANICAL_PLACEHOLDER__"}
+
+        if judge_mode == "mechanical":
+            exact_mechanical_passed = bool(raw["passed"])
+        elif raw["passed"]:
+            exact_mechanical_passed = True
+        else:
+            with _scoped_judge_replay(judge_recording, _optimistic_mech_handler):
+                mech_probe = grade_tool_trace(app_calls, config, test_message=task.prompt)
+            exact_mechanical_passed = bool(mech_probe["passed"])
+
+    def _detail_type(item: dict[str, Any]) -> str:
+        assertion = item.get("assertion")
+        if isinstance(assertion, dict):
+            return str(assertion.get("type", "legacy"))
+        return "legacy"
 
     # Sanitize every optimistic placeholder in mechanical mode (including nested call_evaluations).
     pending_unique_check_ids: list[str] = []
     if judge_mode == "mechanical":
         for item in details:
-            if item["assertion"]["type"] == "field_llm_judge":
+            if _detail_type(item) == "field_llm_judge":
                 had_placeholder = False
                 for ev in item.get("call_evaluations") or []:
                     if ev.get("reason") == "__MECHANICAL_PLACEHOLDER__":
@@ -1511,7 +1618,7 @@ def grade_official(
                 if item.get("reason") == "__MECHANICAL_PLACEHOLDER__":
                     had_placeholder = True
                 if had_placeholder:
-                    pending_unique_check_ids.append(item["name"])
+                    pending_unique_check_ids.append(item.get("name", ""))
                     item["ok"] = None
                     item["reason"] = (
                         "ungraded: field_llm_judge requires an LLM judge"
@@ -1519,20 +1626,38 @@ def grade_official(
                         else "not decisive: a deterministic check or matching constraint failed"
                     )
 
-    mech_details = [d for d in details if d["assertion"]["type"] != "field_llm_judge"]
-    sem_details = [d for d in details if d["assertion"]["type"] == "field_llm_judge"]
+    mech_details = [d for d in details if _detail_type(d) != "field_llm_judge"]
+    sem_details = [d for d in details if _detail_type(d) == "field_llm_judge"]
     mech_total = len(mech_details)
     sem_total = len(sem_details)
 
-    # Check direct mechanical pass cleanly (accounting for actions that failed
-    # only because a required semantic field was missing vs direct check failure).
-    mech_passed_count = sum(1 for d in mech_details if d["ok"] is True)
+    mech_passed_count = sum(1 for d in mech_details if d.get("ok") is True)
     direct_mech_satisfied = sum(
         1
         for d in mech_details
-        if d["ok"] is True
+        if d.get("ok") is True
         or any(ev.get("ok") is True for ev in (d.get("call_evaluations") or []))
     )
+
+    # Count actual judge calls across Claude CLI receipts, live official, and replay/custom messages.
+    recorded_assistant_msgs = sum(
+        1
+        for d in details
+        for m in (d.get("judge_messages") or [])
+        if m.get("role") == "assistant"
+    )
+    if judge_mode == "claude_cli":
+        judge_calls_out = len(judge_receipts)
+        judge_cost_out: float | None = sum(float(r.get("total_cost_usd") or 0.0) for r in judge_receipts)
+    elif judge_mode == "official":
+        judge_calls_out = recorded_assistant_msgs
+        judge_cost_out = None if recorded_assistant_msgs > 0 else 0.0
+    elif judge_mode in {"replay", "custom"}:
+        judge_calls_out = recorded_assistant_msgs
+        judge_cost_out = 0.0
+    else:
+        judge_calls_out = 0
+        judge_cost_out = 0.0
 
     if judge_mode == "mechanical" and pending_unique_check_ids and raw["passed"]:
         status = "UNGRADED_SEMANTIC"
@@ -1540,7 +1665,7 @@ def grade_official(
         score_out: float | None = None
         passed_checks_out = mech_passed_count
         sem_passed_count: int | None = None
-        mechanical_passed_out = True
+        verdict_source = "pending_semantic"
     else:
         passed_out = bool(raw["passed"])
         score_out = float(raw["score"])
@@ -1548,31 +1673,17 @@ def grade_official(
             status = "GRADED_MECHANICAL_PASS" if passed_out else "GRADED_MECHANICAL_FAIL"
             passed_checks_out = mech_passed_count
             sem_passed_count = 0 if sem_total == 0 else None
-            mechanical_passed_out = passed_out if task.is_mechanical_only else (
-                direct_mech_satisfied == mech_total and mech_passed_count == mech_total
-            )
+            verdict_source = "deterministic_mechanical"
         else:
             status = "GRADED_PASS" if passed_out else "GRADED_FAIL"
-            passed_checks_out = sum(1 for d in details if d["ok"] is True)
-            sem_passed_count = sum(1 for d in sem_details if d["ok"] is True)
-            mechanical_passed_out = mech_passed_count == mech_total
-
-    # Count actual judge calls across BOTH Claude CLI receipts and live official/replay messages.
-    if judge_mode == "claude_cli":
-        judge_calls_out = len(judge_receipts)
-        judge_cost_out: float | None = sum(float(r.get("total_cost_usd") or 0.0) for r in judge_receipts)
-    elif judge_mode == "official":
-        recorded_msgs = sum(
-            1
-            for d in details
-            for m in (d.get("judge_messages") or [])
-            if m.get("role") == "assistant"
-        )
-        judge_calls_out = recorded_msgs
-        judge_cost_out = None if recorded_msgs > 0 else 0.0
-    else:
-        judge_calls_out = 0
-        judge_cost_out = 0.0
+            passed_checks_out = sum(1 for d in details if d.get("ok") is True)
+            sem_passed_count = sum(1 for d in sem_details if d.get("ok") is True)
+            if judge_calls_out == 0 and (task.is_mechanical_only or not exact_mechanical_passed):
+                verdict_source = "deterministic_mechanical"
+            elif judge_mode == "official" and is_official:
+                verdict_source = "official_live"
+            else:
+                verdict_source = "alt_judge"
 
     return {
         "task_id": task.id,
@@ -1581,6 +1692,7 @@ def grade_official(
         "semantic_judge_version": task.semantic_judge_version,
         "judge_mode": judge_mode,
         "judge_backend": backend_label,
+        "verdict_source": verdict_source,
         "official_judge_settings": bool(is_official),
         "replay_matches_official_settings": bool(replay_matches_official),
         "status": status,
@@ -1591,7 +1703,7 @@ def grade_official(
         "mechanical_checks_total": mech_total,
         "mechanical_checks_passed": mech_passed_count,
         "mechanical_direct_satisfied": direct_mech_satisfied,
-        "mechanical_passed": bool(mechanical_passed_out),
+        "mechanical_passed": bool(exact_mechanical_passed),
         "semantic_checks_total": sem_total,
         "semantic_checks_passed": sem_passed_count,
         "pending_semantic_count": len(pending_unique_check_ids) if status == "UNGRADED_SEMANTIC" else 0,

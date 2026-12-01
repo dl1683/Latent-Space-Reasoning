@@ -101,9 +101,12 @@ class OpenLedger:
     llm_calls: int = 0
     llm_input_tokens: int = 0
     llm_output_tokens: int = 0
+    llm_thinking_tokens: int = 0
     llm_cost_usd: float = 0.0
+    llm_replayed_cost_usd: float = 0.0
     encode_calls: int = 0
     wall_s: float = 0.0
+    queries_executed: list[str] = field(default_factory=list)
     step_meta: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -253,12 +256,15 @@ def run_retrieval_loop(
         ledger.llm_calls += int(res.meta.get("llm_calls", 0))
         ledger.llm_input_tokens += int(res.meta.get("llm_input_tokens", 0))
         ledger.llm_output_tokens += int(res.meta.get("llm_output_tokens", 0))
+        ledger.llm_thinking_tokens += int(res.meta.get("llm_thinking_tokens", 0))
         ledger.llm_cost_usd += float(res.meta.get("llm_cost_usd", 0.0))
+        ledger.llm_replayed_cost_usd += float(res.meta.get("llm_replayed_cost_usd", 0.0))
         ledger.encode_calls += int(res.meta.get("encode_calls", 0))
         ledger.num_queries_executed += len(res.queries)
         for q in res.queries:
             if q.query_text:
                 prev_queries.append(q.query_text)
+                ledger.queries_executed.append(q.query_text)
 
         rankings, dots = combine_query_rankings(
             res.queries, bank, retrieval_mode=retrieval_mode, fusion=fusion
@@ -378,9 +384,13 @@ def score_open_ledger_round2(ledger: OpenLedger, entry: dict[str, Any]) -> dict[
         "llm_calls": ledger.llm_calls,
         "llm_input_tokens": ledger.llm_input_tokens,
         "llm_output_tokens": ledger.llm_output_tokens,
+        "llm_thinking_tokens": ledger.llm_thinking_tokens,
         "llm_cost_usd": ledger.llm_cost_usd,
+        "llm_replayed_cost_usd": ledger.llm_replayed_cost_usd,
+        "llm_standalone_cost_usd": ledger.llm_cost_usd + ledger.llm_replayed_cost_usd,
         "encode_calls": ledger.encode_calls,
         "wall_s": ledger.wall_s,
+        "queries_executed": list(ledger.queries_executed),
     }
 
 
@@ -431,7 +441,10 @@ def summarize_round2_rows(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "llm_calls": sum(r["llm_calls"] for r in rows),
         "llm_input_tokens": sum(r["llm_input_tokens"] for r in rows),
         "llm_output_tokens": sum(r["llm_output_tokens"] for r in rows),
+        "llm_thinking_tokens": sum(r.get("llm_thinking_tokens", 0) for r in rows),
         "llm_cost_usd": round(sum(r["llm_cost_usd"] for r in rows), 6),
+        "llm_replayed_cost_usd": round(sum(r.get("llm_replayed_cost_usd", 0.0) for r in rows), 6),
+        "llm_standalone_cost_usd": round(sum(r.get("llm_standalone_cost_usd", r["llm_cost_usd"]) for r in rows), 6),
         "encode_calls": sum(r["encode_calls"] for r in rows),
         "wall_s": round(sum(r["wall_s"] for r in rows), 4),
     }

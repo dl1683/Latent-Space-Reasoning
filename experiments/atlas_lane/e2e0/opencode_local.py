@@ -14,13 +14,13 @@ import psutil
 
 from judge import STORE, write
 
-OLLAMA_MODEL = "phi4:latest"
+OLLAMA_MODEL = "gemma3:4b"
 JUDGE_MODEL = f"e2e-local/{OLLAMA_MODEL}"
-OPENCODE_EXE = STORE / "owner-opencode-cli/node_modules/opencode-windows-x64/bin/opencode.exe"
+OPENCODE_EXE = STORE / "owner-opencode-cli/opencode.exe"
 OPENCODE_LOCK = STORE / "owner-opencode-cli/package-lock.json"
 MODEL_ROOT = Path.home() / ".ollama/models"
-MODEL_MANIFEST = MODEL_ROOT / "manifests/registry.ollama.ai/library/phi4/latest"
-HOST_GB = 14
+MODEL_MANIFEST = MODEL_ROOT / "manifests/registry.ollama.ai/library/gemma3/4b"
+HOST_GB = 8
 
 
 def configure(directory, address):
@@ -30,7 +30,7 @@ def configure(directory, address):
         "provider": {"e2e-local": {
             "name": "Isolated local judge", "npm": "@ai-sdk/openai-compatible",
             "options": {"baseURL": f"http://{address}/v1", "apiKey": "local-only"},
-            "models": {OLLAMA_MODEL: {"name": "Phi-4 local", "tool_call": False,
+            "models": {OLLAMA_MODEL: {"name": "Gemma 3 4B local", "tool_call": False,
                                 "limit": {"context": 16384, "output": 512}}},
         }},
     })
@@ -47,7 +47,7 @@ def cpu_residency(address):
     with urlopen(f"http://{address}/api/ps", timeout=5) as response:
         models = json.load(response)["models"]
     if len(models) != 1 or models[0]["name"] != OLLAMA_MODEL or models[0]["size_vram"] != 0:
-        raise RuntimeError("The isolated OpenCode backend did not confirm CPU-only Phi-4")
+        raise RuntimeError("The isolated OpenCode backend did not confirm CPU-only Gemma 3 4B")
     return {key: models[0][key] for key in ("name", "digest", "size", "size_vram")}
 
 
@@ -56,7 +56,7 @@ def judge_server(directory):
     """Bind an owned loopback server and leave the user's Ollama service alone."""
     exe = shutil.which("ollama")
     if not exe or not MODEL_MANIFEST.is_file():
-        raise RuntimeError("The cached Ollama Phi-4 judge is unavailable")
+        raise RuntimeError("The cached Ollama Gemma 3 4B judge is unavailable")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{sock.getsockname()[1]}"

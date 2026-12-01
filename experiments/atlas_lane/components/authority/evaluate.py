@@ -152,7 +152,24 @@ def build_icici(arm, text, udoc, M, idx, Lv, channels=("key",), dense_tau=None):
         dd = parse_dates(M[d].get("doc_date", "") or "")
         pin = sha("".join(text[u] for u in us).encode())
         docs[d] = Doc(d, M[d]["title"], dd[0] if dd else None, us, [pin])
-    R = Register(text, udoc, docs, idx, Lv, Dz[f"{arm}_W"], Dz[f"{arm}_thr"])
+    W, thr = Dz[f"{arm}_W"], Dz[f"{arm}_thr"]
+    # fit-only knobs (chosen on the fit split, PROTOCOL.md): binding screen at fit-line recall 0.90 of the
+    # supersession teacher; candidate-family title gate at the 20th percentile of fit reissue-doc title scores
+    Y = np.load(OUT / "teacher_lines.npy")
+    dsplit = {d: split_of(d, M[d]["title"]) for d in units_by_doc}
+    lfit = np.array([dsplit[udoc[u]] == "fit" for u in idx[:, 0]])
+    kS, kE = EVENTS.index("supersession"), EVENTS.index("edition")
+    sS = np.asarray(Lv[np.nonzero(lfit & Y[:, kS])[0]], np.float32) @ W[kS]
+    bind = float(np.quantile(sS, 0.10))
+    first = {}
+    for i, u in enumerate(idx[:, 0]):
+        first.setdefault(udoc[u], i)
+    reis = {x for r in supersession_overlay() if r["derived_status"] == "likely_superseded_reissue"
+            for x in [r["doc_id"], *r["superseded_by"]] if dsplit.get(x) == "fit"}
+    tS = np.asarray(Lv[[first[d] for d in reis if d in first]], np.float32) @ W[kE]
+    R = Register(text, udoc, docs, idx, Lv, W, thr, bind_thr=min(bind, float(thr[kS])),
+                 title_thr=float(np.quantile(tS, 0.20)), cand_tau=0.98)
+    R.knobs = dict(bind_thr=R.bind_thr, title_thr=R.title_thr, cand_tau=R.cand_tau, thr=thr.tolist())
     return R.ingest(bind_channels=channels, dense_tau=dense_tau)
 
 
@@ -197,26 +214,44 @@ def cmd_icici(a):
             row = {}
             pred_w = {d for d in test_rbi if R._own_status(d) == "withdrawn"}
             row["self_withdrawal_doc"] = prf(len(pred_w & gold_w), len(pred_w - gold_w), len(gold_w - pred_w))
-            pe = {(e["victim"], e["killer"]) for e in R.edges if dsplit[e["killer"]] == SPL}
-            pek = {(e["victim"], e["killer"]) for e in R.edges if dsplit[e["killer"]] == SPL and e["channel"] == "key"}
+            row["knobs"] = R.knobs
+            pe = {(e["victim"], e["killer"]) for e in R.edges if dsplit[e["killer"]] == SPL and e["tier"] == "confirmed"}
+            pek = {(e["victim"], e["killer"]) for e in R.edges if dsplit[e["killer"]] == SPL}
             for kind in ("strong", "section"):
                 g = {x for x in gold_e[kind] if dsplit[x[1]] == SPL}
                 row[f"edges_{kind}_recall"] = dict(hit=len(g & pe), of=len(g), recall=round(len(g & pe) / max(1, len(g)), 4),
-                                                   key_only_hit=len(g & pek))
+                                                   with_candidates_hit=len(g & pek))
             gall = {x for kind in ("strong", "section") for x in gold_e[kind]}
-            row["edges_pred_test_killers"] = len(pe)
-            row["edges_pred_in_teacher"] = len(pe & gall)
+            row["edges_confirmed_pred"] = len(pe)
+            row["edges_confirmed_in_teacher"] = len(pe & gall)
+            row["edges_with_candidates_pred"] = len(pek)
+            row["edges_with_candidates_in_teacher"] = len(pek & gall)
+            # harm: documents with NO teacher signal that the register demotes (superseded / older edition)
+            flagged_any = {r["doc_id"] for r in over}
+            clean = [d for d in test_rbi if M[d]["status"] == "active" and d not in flagged_any]
+            dem = [d for d in clean if R._own_status(d) != "current"]
+            row["false_demotion"] = dict(clean_docs=len(clean), demoted=len(dem), rate=round(len(dem) / max(1, len(clean)), 4),
+                                         by_status={st: sum(R._own_status(d) == st for d in dem)
+                                                    for st in ("withdrawn", "superseded", "older_edition")})
+            # status-level supersession recall: teacher strong victims in split shown as not current
+            sv = {v for v, k in gold_e["strong"] if dsplit.get(v) == SPL}
+            row["strong_victims_not_current"] = dict(of=len(sv), hit=sum(R._own_status(v) != "current" for v in sv))
             row["edges_by_channel"] = {c: sum(1 for e in R.edges if e["channel"] == c and dsplit[e["killer"]] == SPL)
                                        for c in channels}
             # reissue / edition families
             g = {x for x in gold_e["reissue"] if dsplit[x[0]] == SPL and dsplit[x[1]] == SPL}
             fam_hit = sum(1 for v, k in g if R.latest_in_family(v) == k)
             fam_cov = sum(1 for v, k in g if R.latest_in_family(v) is not None)
-            row["reissue_teacher"] = dict(of=len(g), same_latest=fam_hit, in_any_family=fam_cov)
-            row["families"] = dict(docs=len(R.families), families=len(set(R.families.values())))
+            cand_hit = sum(1 for v, k in g if R._cand_latest(v) == k)
+            row["reissue_teacher"] = dict(of=len(g), same_latest=fam_hit, in_any_family=fam_cov,
+                                          candidate_same_latest=cand_hit)
+            row["families"] = dict(docs=len(R.families), families=len(set(R.families.values())),
+                                   candidate_docs=len(R.cand_families))
             res["arms"][tag] = row
             print(tag, json.dumps({k: row[k] for k in ("self_withdrawal_doc", "edges_strong_recall",
-                                                        "edges_section_recall", "reissue_teacher", "families")}),
+                                                        "edges_section_recall", "edges_confirmed_pred",
+                                                        "edges_confirmed_in_teacher", "false_demotion",
+                                                        "strong_victims_not_current", "reissue_teacher", "families")}),
                   f"{time.time()-t0:.0f}s", flush=True)
             if arm == "lda" and channels == ("key",):
                 keep = R
@@ -269,7 +304,7 @@ def cmd_icici(a):
     extra = [e for e in keep.edges if (e["victim"], e["killer"]) not in gall and dsplit[e["killer"]] == SPL]
     rng = np.random.default_rng(1)
     pick = [extra[i] for i in rng.choice(len(extra), min(25, len(extra)), replace=False)] if extra else []
-    res["non_teacher_edge_sample"] = [dict(killer=e["killer"], victim=e["victim"], key=e.get("key"),
+    res["non_teacher_edge_sample"] = [dict(killer=e["killer"], victim=e["victim"], key=e.get("key"), tier=e["tier"],
                                            line=keep.text(e["line"])[:300],
                                            victim_title=M[e["victim"]]["title"][:150]) for e in pick]
     res["seconds"] = round(time.time() - t0, 1)

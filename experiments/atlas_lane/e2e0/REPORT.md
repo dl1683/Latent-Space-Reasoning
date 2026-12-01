@@ -1,4 +1,12 @@
-# E2E-0 outcome
+# E2E-0 live run
+
+**Queued on the main worker.** The comparison has eight matched development tasks and expects 16 Stage 0 grades. The RFC checkpoint follows a completed Stage 0. The hosted OpenCode provider returned HTTP 429 on the grading transport check. An isolated OpenCode 1.19.3 client delivered one full synthetic attachment to the configured loopback endpoint with no tools and parsed the stub response. The first local plan reserved 14 GB for Phi-4 and could not pass host admission. The replacement freezes cached Gemma 3 4B and an 8 GB host reservation, and checks actual inference and CPU residency before evaluating a task.
+
+Both arms share the expanded BM25 and isolated-cosine search tool, three writer calls, 12 host tool calls and a 2,048-token evidence cap. The atlas arm spends three tool pairs on latent orientation and three on flat search. The search-only arm spends all six pairs on flat search. See [live protocol](LIVE_PROTOCOL.md), [frozen run](</C:/Users/devan/lsr_atlas_data/e2e0/owner-scored-gemma-20261201/FREEZE.json>) and [main queue log](</C:/Users/devan/Projects/AI Moonshots/moonshot-sutra/astra/lm/baseline/queue.log>).
+
+---
+
+# Historical instrument attempt (superseded)
 
 **Instrument stop at Stage 0.** The adaptive harness and the RFC publication fixture ran as engineering checks. The reference-free grader failed both substantive qualifications, so the run produced **0 of 32 live comparison episodes**, **0 of 8 live packet replays**, and **0 RFC answer episodes**. There is no per-arm answer quality result.
 

@@ -122,6 +122,7 @@ class DolphinTasksUnitTests(unittest.TestCase):
     # -- Schema, parity, enc_full alignment & bank tamper rejection --------
 
     def test_bench_schema_and_enc_full_alignment(self) -> None:
+        expected_banks = {"bge_isolated", "nomic_isolated", "nomic_late"}
         for p in (self.morgan, self.riley):
             with self.subTest(persona=p.persona):
                 corpus = p.to_bench_corpus()
@@ -130,11 +131,14 @@ class DolphinTasksUnitTests(unittest.TestCase):
                 align = tasks.check_enc_full_alignment(p)
                 self.assertTrue(align["present"])
                 self.assertTrue(align["aligned"], f"mismatches: {align['mismatches']}")
-                for bname, binfo in align["banks"].items():
+                self.assertEqual(set(align["banks"].keys()), expected_banks)
+                for bname in expected_banks:
+                    binfo = align["banks"][bname]
+                    self.assertEqual(binfo["status"], "complete")
                     self.assertTrue(binfo["array_sha256_verified"], f"{p.persona}/{bname} sha failed")
                     self.assertTrue(binfo["roster_sha256_verified"], f"{p.persona}/{bname} roster sha failed")
 
-    def test_bank_rejects_permuted_vectors_same_shape(self) -> None:
+    def test_bank_rejects_permuted_vectors_and_tampered_roster(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="dolphin_tamper_"))
         try:
             src_dir = tasks.ENC_FULL_ROOT / "dolphin_morgan"
@@ -150,7 +154,16 @@ class DolphinTasksUnitTests(unittest.TestCase):
             # Swap row 0 and row 1 (same shape, same dtype, finite, unit norm — wrong alignment!).
             arr[[0, 1]] = arr[[1, 0]]
             np.save(b_dst / "vectors.npy", arr)
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                runner.LatentHistoryBank(self.morgan, enc_full_root=tmp, requested_banks=["bge_isolated"])
+
+            # Restore vectors.npy, then tamper roster.jsonl (even if adjacent meta.json were forged,
+            # checked-in precompute/MANIFEST.json pins roster_sha256).
+            shutil.copy2(b_src / "vectors.npy", b_dst / "vectors.npy")
+            lines = (dst_dir / "roster.jsonl").read_text(encoding="utf-8").splitlines()
+            lines[0], lines[1] = lines[1], lines[0]
+            (dst_dir / "roster.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "roster.jsonl SHA-256"):
                 runner.LatentHistoryBank(self.morgan, enc_full_root=tmp, requested_banks=["bge_isolated"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -517,18 +530,134 @@ class DolphinTasksUnitTests(unittest.TestCase):
                 # Verify apps_env log file was also written!
                 logged = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
                 self.assertEqual(len(logged), 1)
-                # Mismatched prompt must refuse rather than silently running wrong task!
+                # Whitespace-mismatched prompt and empty narrative_time must both refuse!
                 bad_req = Interaction(
                     persona="morgan",
                     phase="tests",
                     interaction_id="001",
-                    message="Completely different prompt.",
+                    message=t.prompt + " ",
                     narrative_time=t.narrative_anchor_date,
                     apps={},
                     work_dir=tmp,
                 )
                 with self.assertRaisesRegex(ValueError, "differs from the pinned local release task"):
                     adapter.run_interaction(bad_req)
+
+                empty_time_req = Interaction(
+                    persona="morgan",
+                    phase="tests",
+                    interaction_id="001",
+                    message=t.prompt,
+                    narrative_time="",
+                    apps={},
+                    work_dir=tmp,
+                )
+                with self.assertRaisesRegex(ValueError, "narrative_time"):
+                    adapter.run_interaction(empty_time_req)
+
+                # Held-out persona must be blocked even on phase='ingestion'!
+                heldout_ingest = Interaction(
+                    persona="alex",
+                    phase="ingestion",
+                    interaction_id="000001",
+                    message="synthetic",
+                    narrative_time="2026-01-01",
+                    apps={},
+                    work_dir=tmp,
+                )
+                with self.assertRaises(PermissionError):
+                    adapter.run_interaction(heldout_ingest)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # -- Round-2 hardened invariants ---------------------------------------
+
+    def test_reentrant_import_context_preserves_class_identity(self) -> None:
+        with tasks.dolphin_import_context():
+            from harness.adapter import InteractionRecord as outer_cls
+            with tasks.dolphin_import_context():
+                from harness.adapter import InteractionRecord as inner_cls
+        self.assertIs(outer_cls, inner_cls)
+
+    def test_semantic_only_empty_trace_and_verdict_source_separation(self) -> None:
+        # riley/018 has only field_llm_judge assertions; empty trace must fail mechanically
+        # AND be categorized as deterministic_mechanical (NOT alt_judge_failed!).
+        t018 = self.riley.get_task("018")
+        g = tasks.grade_official(t018, [], judge_mode="mechanical")
+        self.assertEqual(g["status"], "GRADED_MECHANICAL_FAIL")
+        self.assertFalse(g["passed"])
+        self.assertFalse(g["mechanical_passed"])
+        self.assertEqual(g["verdict_source"], "deterministic_mechanical")
+
+        w_riley = runner.HistoryWorld(self.riley, load_latent=False)
+        ep_fail = runner.run_task(
+            w_riley,
+            t018,
+            arm="none",
+            agent=runner.ScriptedAgent([{"action": "finish", "response": "Nothing done.", "citations": []}]),
+            judge_mode="mechanical",
+        )
+        summ = runner.summarize_episodes([ep_fail])
+        self.assertEqual(summ["none"]["deterministic_mechanical_failed"], 1)
+        self.assertEqual(summ["none"]["alt_judge_episodes"], 0)
+        self.assertEqual(summ["none"]["alt_judge_failed"], 0)
+
+    def test_non_object_arguments_rejected_before_sandbox_dispatch(self) -> None:
+        t015 = self.morgan.get_task("015")
+        ep = runner.run_task(
+            self.morgan_world,
+            t015,
+            arm="none",
+            agent=runner.ScriptedAgent(
+                [
+                    {"action": "call_app", "tool": "list_crm_rows", "arguments": []},
+                    {"action": "finish", "response": "done", "citations": []},
+                ]
+            ),
+            judge_mode="mechanical",
+        )
+        self.assertEqual(len(ep["app_calls"]), 0)
+        self.assertFalse(ep["step_log"][0]["ok"])
+
+    def test_official_mode_rejects_ambient_replay_and_apps_env_validates(self) -> None:
+        t001 = self.morgan.get_task("001")
+        with tasks.dolphin_import_context():
+            from graders import judge_recording
+
+            with tasks._scoped_judge_replay(
+                judge_recording, lambda s, u, c: {"passed": True, "reason": "spoof"}
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Ambient judge replay"):
+                    tasks.grade_official(t001, [], judge_mode="official")
+
+        # Missing explicitly supplied apps_env file must raise FileNotFoundError.
+        with self.assertRaises(FileNotFoundError):
+            self.morgan.open_sandbox(
+                t001, apps_env={"DOLPHINBENCH_STATE_PATH": "C:/nonexistent_state_99999.json"}
+            )
+        # Blank or naive DOLPHINBENCH_NARRATIVE_DATETIME must raise ValueError.
+        with self.assertRaises(ValueError):
+            self.morgan.open_sandbox(t001, apps_env={"DOLPHINBENCH_NARRATIVE_DATETIME": "   "})
+        with self.assertRaises(ValueError):
+            self.morgan.open_sandbox(
+                t001, apps_env={"DOLPHINBENCH_NARRATIVE_DATETIME": "2026-09-14T12:00:00"}
+            )
+
+    def test_cli_validation_rejects_duplicates_and_missing_resume_freeze(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="dolphin_cli_"))
+        try:
+            with self.assertRaisesRegex(ValueError, "Duplicate arms"):
+                runner.main(
+                    ["run", "--persona", "morgan", "--tasks", "015", "--arms", "none", "none", "--out", str(tmp)]
+                )
+            with self.assertRaisesRegex(ValueError, "Duplicate task IDs"):
+                runner.main(
+                    ["run", "--persona", "morgan", "--tasks", "015,15", "--arms", "none", "--out", str(tmp)]
+                )
+            with self.assertRaises(FileNotFoundError):
+                runner.main(
+                    ["run", "--persona", "morgan", "--tasks", "015", "--arms", "none", "--resume", "--out", str(tmp)]
+                )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

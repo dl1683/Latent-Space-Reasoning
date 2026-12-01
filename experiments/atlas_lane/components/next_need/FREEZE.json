@@ -1,6 +1,6 @@
 {
-  "stage": "next_need_smoke_v2",
-  "created_utc": "2026-12-01T16:03:35.649354+00:00",
+  "stage": "next_need_smoke_v2b_transport",
+  "created_utc": "2026-12-01T17:31:23.181501+00:00",
   "seed": 371,
   "panels": [
     "dolphin_alex",
@@ -22,6 +22,7 @@
   ],
   "encoder_device": "cpu_fp32_4threads",
   "llm_model": "claude-haiku-4-5-20251001",
+  "llm_disable_thinking": true,
   "p10_late_freeze_sha256": "8675c302de0f7f25b0a0b4fd881082364e9a9b7a982b3e20bfc75b7f1644260a",
   "runtime": {
     "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
@@ -33,13 +34,13 @@
   },
   "sha256": {
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\core.py": "1124df52cb83934c03af9a57604e2c55f8e157b59ab2737c244aceaff3e99dbe",
-    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\llm.py": "dddd232c4e9f4be77a40cd45ff0946efc2a05bfb8bfe23e3186932d85ad94245",
-    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\loop.py": "6f4d7819ac4de19998cb0157bdbf70e0aa5072bb69de6c1a13242f0324be5c40",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\llm.py": "1d43c3fbceae4130c9b92c7a0c8220dd409660b5bb28e91c6e1c0b0c52f129c6",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\loop.py": "21e5afd9bb766205c9eca631b2ca7b990457ec7d1b99c8c1fa168e2a503f28ea",
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\adapter.py": "c1280b2535e3352283c655b216ef17042569ec84f5c69b620e99687d01bf67ba",
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\__init__.py": "468629c7a3cff3b51d8c0b2628a147e3bfe21b3325c1bbac484f5471f4fe1549",
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\test_next_need.py": "3de9ed5a0da92931282949a02a894a79d1144e4ad4a3265a461e79bf05adddc8",
-    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\eval_smoke.py": "f92844156cfc522065d12dca2a38a335951b588ad9c70e10f038692bcbcf2c58",
-    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\PROTOCOL.md": "018b62efce06f0589ef93669a7421269465d783bb608d6427cca126227b3d167",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\eval_smoke.py": "627a8067808146855adb7e5d24a83ab5ba5ab1c38a3bbb480be8ad1754bb85c0",
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\components\\next_need\\PROTOCOL.md": "30e2d742d9920a1bf086fbe136acf716d1cb1ba90a9040b48fa7cab40e434137",
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\SMOKE_D2_V4.json": "998ba9ecebf0b852ce4283d2dabfef920b64ab86424ea5b40ba73f4ddc1bb5b7",
     "C:\\Users\\devan\\lsr_atlas_data\\probes\\space\\d2-v4\\FREEZE.json": "2709a75cff414de1b5301714e0475f3536467ac88551ca097b55c5dd469c0067",
     "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\round2_dolphin_labels.json": "c6e9367aef875b85016d60caa526e3a2e805b546bc6af26974478dee8d3de195",

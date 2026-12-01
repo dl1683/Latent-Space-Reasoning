@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -45,14 +46,18 @@ BENCH_SCHEMA_PATH = (BENCH_DIR / "schema.py").resolve()
 
 
 def _load_schema():
-    existing = sys.modules.get("schema")
-    if existing is not None:
-        existing_file = getattr(existing, "__file__", None)
-        if existing_file and Path(existing_file).resolve() == BENCH_SCHEMA_PATH:
-            return existing
-    cached = sys.modules.get("atlas_lane_bench_schema")
-    if cached is not None:
-        return cached
+    # Reuse ANY already-loaded module pointing to the exact canonical bench/schema.py
+    # so Corpus/Document/Evidence/Task/Unit class identity holds under `is` regardless
+    # of whether callers imported `schema`, `bench.schema`, or a qualified package path.
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == BENCH_SCHEMA_PATH:
+                return mod
+        except OSError:
+            continue
     spec = importlib.util.spec_from_file_location("atlas_lane_bench_schema", BENCH_SCHEMA_PATH)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load benchmark schema at {BENCH_SCHEMA_PATH}")
@@ -68,12 +73,19 @@ def _load_rubrics():
     if __package__:
         from . import rubrics as _rubrics
         return _rubrics
-    cached = sys.modules.get("atlas_lane_irys_rubrics")
-    if cached is not None:
-        return cached
-    spec = importlib.util.spec_from_file_location("atlas_lane_irys_rubrics", HERE / "rubrics.py")
+    rubrics_path = (HERE / "rubrics.py").resolve()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == rubrics_path:
+                return mod
+        except OSError:
+            continue
+    spec = importlib.util.spec_from_file_location("atlas_lane_irys_rubrics", rubrics_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load rubrics at {HERE / 'rubrics.py'}")
+        raise ImportError(f"Could not load rubrics at {rubrics_path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules["atlas_lane_irys_rubrics"] = mod
     spec.loader.exec_module(mod)
@@ -102,6 +114,7 @@ read = schema.read
 RubricSpec = rubrics.RubricSpec
 build_judge_payload = rubrics.build_judge_payload
 render_rubric = rubrics.render_rubric
+to_e2e_claim_case = rubrics.to_e2e_claim_case
 
 SOURCES: tuple[str, ...] = (
     "datadog",
@@ -257,36 +270,96 @@ SERVICENOW_SEC_FORMS: frozenset[str] = frozenset(
 # Security, path-containment, and atomic I/O helpers
 # ---------------------------------------------------------------------------
 
+_WINDOWS_RESERVED_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    """Detect symlinks, Windows junctions, and any Windows reparse point without following it."""
+    if is_link(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _is_safe_name(name: str) -> bool:
-    return bool(name) and not name.startswith("~$") and allowed(Path(name))
+    if not isinstance(name, str) or not name or name.startswith("~$"):
+        return False
+    if any(ch in name for ch in ("\x00", "/", "\\", ":")):
+        return False
+    if name in {".", ".."} or name.endswith((".", " ")):
+        return False
+    if any(ord(ch) < 32 for ch in name):
+        return False
+    stem_before_dot = name.split(".", 1)[0].casefold()
+    if stem_before_dot in _WINDOWS_RESERVED_DEVICES:
+        return False
+    return allowed(Path(name))
 
 
 def _is_safe_entry(path: Path) -> bool:
-    if path.name.startswith("~$"):
+    if not _is_safe_name(path.name):
         return False
-    return allowed(path) and not is_link(path)
+    return allowed(path) and not _is_reparse_or_link(path)
 
 
 def _validate_relpath(relpath: str) -> Path:
-    if not relpath or relpath.startswith(("/", "\\")) or ":" in relpath.split("/")[0]:
-        raise ValueError(f"Unsafe non-relative manifest path: {relpath!r}")
-    rel = Path(relpath)
-    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
-        raise ValueError(f"Unsafe traversal in relative path: {relpath!r}")
-    for part in rel.parts:
+    """Strictly validate a canonical POSIX-style relative path BEFORE Path normalization."""
+    if not isinstance(relpath, str) or not relpath:
+        raise ValueError(f"Unsafe empty relative path: {relpath!r}")
+    if "\\" in relpath or ":" in relpath or relpath.startswith("/") or relpath.endswith("/"):
+        raise ValueError(f"Unsafe non-canonical relative path: {relpath!r}")
+    raw_parts = relpath.split("/")
+    for part in raw_parts:
         if not _is_safe_name(part):
-            raise ValueError(f"Forbidden path component in relative path: {relpath!r}")
+            raise ValueError(f"Forbidden or non-canonical path component in relative path: {relpath!r}")
+    rel = Path(*raw_parts)
+    if rel.is_absolute() or list(rel.parts) != raw_parts:
+        raise ValueError(f"Non-canonical relative path: {relpath!r}")
     return rel
 
 
-def _safe_resolve_under(relpath: str | Path, root: Path) -> Path:
-    """Reject symlinks/Windows junctions BEFORE resolving, then verify canonical containment."""
-    root_path = Path(root)
-    if not allowed(root_path) or is_link(root_path):
-        raise ValueError(f"Unsafe root directory: {root_path}")
-    root_resolved = checked(root_path)
+def _assert_no_links_in_ancestors(path: Path, *, require_exists: bool = False) -> Path:
+    """Walk every component of the unresolved absolute path to reject links/reparse points BEFORE resolve()."""
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    if not allowed(abs_path):
+        raise ValueError(f"Forbidden path segment: {abs_path.name}")
+    parts = abs_path.parts
+    if not parts:
+        raise ValueError(f"Invalid path: {path!r}")
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        cur = cur / part
+        if _is_reparse_or_link(cur):
+            raise ValueError(f"Rejected symlink, junction, or reparse point in path: {cur.name}")
+        if not cur.exists():
+            if require_exists:
+                raise FileNotFoundError(f"Path does not exist: {cur}")
+            # Still validate remaining tail components lexically.
+            continue
+        if not allowed(cur):
+            raise ValueError(f"Forbidden path segment: {cur.name}")
+    return abs_path
 
-    rel = _validate_relpath(relpath.as_posix() if isinstance(relpath, Path) else relpath)
+
+def _safe_resolve_root(root: Path) -> Path:
+    abs_root = _assert_no_links_in_ancestors(Path(root), require_exists=True)
+    return checked(abs_root)
+
+
+def _safe_resolve_under(relpath: str | Path, root: Path) -> Path:
+    """Reject symlinks/Windows junctions across root AND relative components BEFORE resolving."""
+    root_resolved = _safe_resolve_root(Path(root))
+    raw_rel = relpath.as_posix() if isinstance(relpath, Path) else relpath
+    rel = _validate_relpath(raw_rel)
     cur = root_resolved
     for part in rel.parts:
         cur = cur / part
@@ -295,34 +368,120 @@ def _safe_resolve_under(relpath: str | Path, root: Path) -> Path:
     return checked(cur, root_resolved)
 
 
-def _safe_resolve_root(root: Path) -> Path:
-    p = Path(root)
-    # Check every existing ancestor prefix for forbidden segments and links on the leaf.
-    if not allowed(p) or is_link(p):
-        raise ValueError(f"Unsafe root path: {p}")
-    return checked(p)
+def _open_regular_bytes(path: Path, root: Path | None = None) -> tuple[Path, bytes]:
+    """Read a regular, link-free file safely with no-follow semantics where supported."""
+    if root is not None:
+        if isinstance(path, Path) and not path.is_absolute():
+            resolved = _safe_resolve_under(path.as_posix(), root)
+        else:
+            abs_p = _assert_no_links_in_ancestors(Path(path), require_exists=True)
+            abs_r = _assert_no_links_in_ancestors(Path(root), require_exists=True)
+            if abs_p.is_relative_to(abs_r):
+                resolved = _safe_resolve_under(abs_p.relative_to(abs_r).as_posix(), abs_r)
+            else:
+                root_res = _safe_resolve_root(abs_r)
+                if abs_p.is_relative_to(root_res):
+                    resolved = _safe_resolve_under(abs_p.relative_to(root_res).as_posix(), root_res)
+                else:
+                    raise ValueError(f"Path outside root: {abs_p.name}")
+    else:
+        abs_p = _assert_no_links_in_ancestors(Path(path), require_exists=True)
+        resolved = checked(abs_p)
+    if _is_reparse_or_link(resolved):
+        raise ValueError(f"Refused symlink or junction: {resolved.name}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(resolved), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file: {resolved.name}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return resolved, fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _assert_stage_root_outside_repo(stage_root: Path) -> Path:
-    resolved = Path(stage_root).resolve()
-    if resolved == REPO_ROOT.resolve() or resolved.is_relative_to(REPO_ROOT.resolve()):
+    abs_stage = _assert_no_links_in_ancestors(Path(stage_root), require_exists=False)
+    resolved = abs_stage.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved == repo_resolved or resolved.is_relative_to(repo_resolved):
         raise ValueError(
             f"Refusing to write staged corpus/OCR artifacts inside git checkout: {resolved}"
         )
-    if not allowed(resolved) or is_link(resolved):
+    if not allowed(resolved) or _is_reparse_or_link(resolved):
         raise ValueError(f"Unsafe stage_root: {resolved}")
     return resolved
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+def _ensure_safe_dir_under(target_dir: Path, trusted_root: Path, *, forbid_repo: bool = False) -> Path:
+    """Create intermediate directories under trusted_root one component at a time without crossing links."""
+    root_abs = _assert_no_links_in_ancestors(trusted_root, require_exists=False)
+    if not root_abs.exists():
+        root_abs.mkdir(parents=True, exist_ok=True)
+    root_resolved = _safe_resolve_root(root_abs)
+    abs_target = Path(os.path.abspath(os.fspath(target_dir)))
+    if not abs_target.is_relative_to(root_resolved):
+        if not abs_target.is_relative_to(root_abs):
+            raise ValueError(f"Output directory escapes trusted root: {abs_target.name}")
+        rel_parts = abs_target.relative_to(root_abs).parts
+    else:
+        rel_parts = abs_target.relative_to(root_resolved).parts
+
+    cur = root_resolved
+    for part in rel_parts:
+        if not _is_safe_name(part):
+            raise ValueError(f"Unsafe output directory component: {part!r}")
+        cur = cur / part
+        if _is_reparse_or_link(cur):
+            raise ValueError(f"Refused symlink/junction in output path: {cur.name}")
+        if not cur.exists():
+            cur.mkdir(exist_ok=True)
+        elif not cur.is_dir():
+            raise ValueError(f"Output parent is not a directory: {cur.name}")
+        if _is_reparse_or_link(cur):
+            raise ValueError(f"Refused symlink/junction in output path: {cur.name}")
+    resolved_dir = checked(cur, root_resolved)
+    if forbid_repo:
+        repo_res = REPO_ROOT.resolve()
+        if resolved_dir == repo_res or resolved_dir.is_relative_to(repo_res):
+            raise ValueError(f"Refusing to write staged artifact inside git checkout: {resolved_dir}")
+    return resolved_dir
+
+
+def _atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    trusted_root: Path | None = None,
+    forbid_repo: bool = False,
+) -> None:
+    if not _is_safe_name(path.name):
+        raise ValueError(f"Unsafe output filename: {path.name!r}")
+    if trusted_root is not None:
+        parent_dir = _ensure_safe_dir_under(path.parent, trusted_root, forbid_repo=forbid_repo)
+    else:
+        abs_parent = _assert_no_links_in_ancestors(path.parent, require_exists=False)
+        abs_parent.mkdir(parents=True, exist_ok=True)
+        parent_dir = _safe_resolve_root(abs_parent)
+        if forbid_repo:
+            repo_res = REPO_ROOT.resolve()
+            if parent_dir == repo_res or parent_dir.is_relative_to(repo_res):
+                raise ValueError(f"Refusing to write staged artifact inside git checkout: {parent_dir}")
+    target = parent_dir / path.name
+    if _is_reparse_or_link(target):
+        raise ValueError(f"Refused replacing symlink/junction target: {target.name}")
+    fd, tmp_name = tempfile.mkstemp(dir=str(parent_dir), prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
-        os.replace(tmp_path, path)
+        if _is_reparse_or_link(target):
+            raise ValueError(f"Refused replacing symlink/junction target: {target.name}")
+        os.replace(tmp_path, target)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -333,13 +492,33 @@ def _sha256_bytes(data: bytes) -> str:
     return sha256(data).hexdigest()
 
 
+def _assert_no_key_material_in_obj(obj: Any, context: str) -> None:
+    """Recursively verify no string key or value contains KEY_MATERIAL."""
+    if isinstance(obj, str):
+        if KEY_MATERIAL.search(obj):
+            raise ValueError(f"KEY_MATERIAL detected in {context}")
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_key_material_in_obj(k, f"{context}.key")
+            _assert_no_key_material_in_obj(v, f"{context}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _assert_no_key_material_in_obj(item, f"{context}[{idx}]")
+
+
+def _has_key_material_in_obj(obj: Any) -> bool:
+    if isinstance(obj, str):
+        return bool(KEY_MATERIAL.search(obj))
+    if isinstance(obj, dict):
+        return any(_has_key_material_in_obj(k) or _has_key_material_in_obj(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_key_material_in_obj(item) for item in obj)
+    return False
+
+
 def _read_verified_bytes(path: Path, root: Path | None = None, expected_sha256: str | None = None) -> tuple[bytes, str]:
-    resolved = _safe_resolve_under(path.relative_to(root), root) if root is not None and not path.is_absolute() else (
-        _safe_resolve_under(path.relative_to(root), root) if root is not None and path.is_relative_to(root) else checked(path, root)
-    )
-    if is_link(path):
-        raise ValueError(f"Refused symlink or junction: {path.name}")
-    raw = resolved.read_bytes()
+    resolved, raw = _open_regular_bytes(path, root=root)
     actual = _sha256_bytes(raw)
     if expected_sha256 is not None and actual != expected_sha256:
         raise ValueError(f"SHA-256 mismatch for {resolved.name}: expected {expected_sha256[:12]}, got {actual[:12]}")
@@ -358,67 +537,68 @@ def _canonical_json(obj: Any) -> str:
 def _default_animations_root(projects_root: Path) -> Path:
     env_val = os.environ.get("LSR_IRYS_ANIMATIONS_ROOT")
     if env_val:
-        return Path(env_val).resolve()
-    smoke_anim = projects_root / "ant-irys" / "results" / "smoke_v3" / "ad_hoc" / "tasks" / "animations"
-    if smoke_anim.is_dir():
-        for td in sorted(smoke_anim.iterdir(), key=lambda p: p.name):
+        return _safe_resolve_root(Path(env_val))
+    proj_resolved = _safe_resolve_root(projects_root)
+    smoke_anim = proj_resolved / "ant-irys" / "results" / "smoke_v3" / "ad_hoc" / "tasks" / "animations"
+    if not _is_reparse_or_link(smoke_anim) and smoke_anim.is_dir():
+        smoke_anim_resolved = _safe_resolve_root(smoke_anim)
+        for td in sorted(smoke_anim_resolved.iterdir(), key=lambda p: p.name):
+            if not _is_safe_entry(td) or not td.is_dir():
+                continue
             tj = td / "task.json"
-            if td.is_dir() and tj.is_file() and _is_safe_entry(td) and _is_safe_entry(tj):
-                data, _ = _read_verified_json(tj, root=smoke_anim)
-                docs_path = data.get("docs_path")
-                if docs_path:
-                    return Path(docs_path).resolve()
+            if not _is_safe_entry(tj) or not tj.is_file():
+                continue
+            data, _ = _read_verified_json(Path(td.name) / "task.json", root=smoke_anim_resolved)
+            docs_path = data.get("docs_path")
+            if docs_path:
+                return _safe_resolve_root(Path(docs_path))
     raise FileNotFoundError(
         "Animations corpus root not configured. Set LSR_IRYS_ANIMATIONS_ROOT or pass animations_root."
     )
 
 
-def _resolve_paths(
+def _resolve_source_paths(
+    source_key: str,
+    *,
     projects_root: Path = DEFAULT_PROJECTS_ROOT,
     animations_root: Path | None = None,
-) -> dict[str, dict[str, Path | None]]:
-    proj = Path(projects_root).resolve()
+) -> dict[str, Path | None]:
+    """Resolve source paths for ONE source_key only (never touches animations for other sources)."""
+    if source_key not in SOURCE_CONFIGS:
+        raise KeyError(f"Unknown source: {source_key!r}")
+    proj = _safe_resolve_root(projects_root)
     irys_results = proj / "ant-irys" / "results"
     smoke_root = irys_results / "smoke_v3" / "ad_hoc"
     repo_eval_root = irys_results / "ad_hoc_repo_eval"
-    anim = Path(animations_root).resolve() if animations_root is not None else _default_animations_root(proj)
-    return {
-        "datadog": {
+
+    if source_key == "datadog":
+        return {
             "corpus_root": proj / "Data Dog",
             "smoke_tasks_dir": smoke_root / "tasks" / "datadog",
             "question_bank": proj / "Data Dog" / "questions.json",
             "gold_standard": None,
-        },
-        "servicenow": {
+        }
+    if source_key == "servicenow":
+        return {
             "corpus_root": proj / "ServiceNow",
             "smoke_tasks_dir": smoke_root / "tasks" / "servicenow",
             "question_bank": proj / "ServiceNow" / "questions.json",
             "gold_standard": None,
-        },
-        "gemini-cli": {
-            "corpus_root": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["gemini-cli"] / "source_documents",
-            "smoke_tasks_dir": smoke_root / "tasks" / "gemini-cli",
-            "question_bank": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["gemini-cli"] / "questions.json",
-            "gold_standard": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["gemini-cli"] / "gold_standard.md",
-        },
-        "latent-space": {
-            "corpus_root": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["latent-space"] / "source_documents",
-            "smoke_tasks_dir": smoke_root / "tasks" / "latent-space",
-            "question_bank": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["latent-space"] / "questions.json",
-            "gold_standard": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["latent-space"] / "gold_standard.md",
-        },
-        "mapu": {
-            "corpus_root": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["mapu"] / "source_documents",
-            "smoke_tasks_dir": smoke_root / "tasks" / "mapu",
-            "question_bank": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["mapu"] / "questions.json",
-            "gold_standard": repo_eval_root / "tasks" / REPO_EVAL_FOLDERS["mapu"] / "gold_standard.md",
-        },
-        "animations": {
-            "corpus_root": anim,
-            "smoke_tasks_dir": smoke_root / "tasks" / "animations",
-            "question_bank": repo_eval_root / "questions.json",
-            "gold_standard": None,
-        },
+        }
+    if source_key in REPO_EVAL_FOLDERS:
+        folder = REPO_EVAL_FOLDERS[source_key]
+        return {
+            "corpus_root": repo_eval_root / "tasks" / folder / "source_documents",
+            "smoke_tasks_dir": smoke_root / "tasks" / source_key,
+            "question_bank": repo_eval_root / "tasks" / folder / "questions.json",
+            "gold_standard": repo_eval_root / "tasks" / folder / "gold_standard.md",
+        }
+    anim = _safe_resolve_root(animations_root) if animations_root is not None else _default_animations_root(proj)
+    return {
+        "corpus_root": anim,
+        "smoke_tasks_dir": smoke_root / "tasks" / "animations",
+        "question_bank": repo_eval_root / "questions.json",
+        "gold_standard": None,
     }
 
 
@@ -458,14 +638,38 @@ def _ocr_page_chunk(args: tuple[bytes, list[int], int]) -> list[tuple[int, str]]
     return out
 
 
+_RAPIDOCR_FP_CACHE: str | None = None
+
+
+def _rapidocr_fingerprint() -> str:
+    """Bind OCR cache identity to RapidOCR's installed config and ONNX model files."""
+    global _RAPIDOCR_FP_CACHE
+    if _RAPIDOCR_FP_CACHE is not None:
+        return _RAPIDOCR_FP_CACHE
+    try:
+        import rapidocr_onnxruntime
+
+        pkg_dir = Path(rapidocr_onnxruntime.__file__).resolve().parent
+        entries: list[dict[str, Any]] = []
+        for pat in ("*.yaml", "models/*.onnx"):
+            for fp in sorted(pkg_dir.glob(pat)):
+                if fp.is_file() and not _is_reparse_or_link(fp):
+                    entries.append({"rel": fp.relative_to(pkg_dir).as_posix(), "sha256": _sha256_bytes(fp.read_bytes())})
+        _RAPIDOCR_FP_CACHE = digest({"version": _pkg_version("rapidocr-onnxruntime"), "files": entries})
+    except Exception:
+        _RAPIDOCR_FP_CACHE = digest({"version": _pkg_version("rapidocr-onnxruntime"), "files": []})
+    return _RAPIDOCR_FP_CACHE
+
+
 def _ocr_cache_key(raw_sha: str, page_indices: list[int], dpi: int) -> str:
     payload = {
         "raw_sha256": raw_sha,
         "pages": page_indices,
         "dpi": dpi,
         "rapidocr": _pkg_version("rapidocr-onnxruntime"),
+        "rapidocr_fingerprint": _rapidocr_fingerprint(),
         "pymupdf": _pkg_version("PyMuPDF"),
-        "policy": "per_page_ocr_v1",
+        "policy": "per_page_ocr_v2",
     }
     return digest(payload)
 
@@ -476,6 +680,7 @@ def _run_per_page_ocr(
     page_indices: list[int],
     *,
     ocr_cache_dir: Path | None = None,
+    stage_root: Path | None = None,
     workers: int = 4,
     dpi: int = OCR_DPI,
 ) -> dict[int, str]:
@@ -483,14 +688,29 @@ def _run_per_page_ocr(
     if not page_indices:
         return {}
     cache_key = _ocr_cache_key(raw_sha, page_indices, dpi)
-    cache_file = (ocr_cache_dir / f"{cache_key}.json") if ocr_cache_dir is not None else None
-    if cache_file is not None and cache_file.exists():
-        cached_raw = checked(cache_file, ocr_cache_dir).read_bytes()
-        cached_obj = json.loads(cached_raw.decode("utf-8"))
-        if cached_obj.get("cache_key") == cache_key:
-            pages_map = {int(k): v for k, v in cached_obj["pages"].items()}
-            if not any(KEY_MATERIAL.search(v) for v in pages_map.values()):
-                return pages_map
+    trusted_stage: Path | None = None
+    safe_cache_dir: Path | None = None
+    if ocr_cache_dir is not None:
+        trusted_stage = _assert_stage_root_outside_repo(stage_root if stage_root is not None else ocr_cache_dir.parent)
+        safe_cache_dir = _ensure_safe_dir_under(ocr_cache_dir, trusted_stage, forbid_repo=True)
+    cache_file = (safe_cache_dir / f"{cache_key}.json") if safe_cache_dir is not None else None
+    if cache_file is not None and not _is_reparse_or_link(cache_file) and cache_file.exists():
+        try:
+            cached_raw, _ = _read_verified_bytes(Path(f"{cache_key}.json"), root=safe_cache_dir)
+            cached_obj = json.loads(cached_raw.decode("utf-8"))
+            pages_obj = cached_obj.get("pages")
+            if (
+                cached_obj.get("cache_key") == cache_key
+                and cached_obj.get("raw_sha256") == raw_sha
+                and cached_obj.get("dpi") == dpi
+                and isinstance(pages_obj, dict)
+                and cached_obj.get("pages_sha256") == digest(pages_obj)
+            ):
+                pages_map = {int(k): v for k, v in pages_obj.items() if isinstance(v, str)}
+                if set(pages_map) == set(page_indices) and not any(KEY_MATERIAL.search(v) for v in pages_map.values()):
+                    return pages_map
+        except Exception:
+            pass
 
     if workers > 1 and len(page_indices) >= 8:
         n_workers = min(workers, len(page_indices))
@@ -504,23 +724,39 @@ def _run_per_page_ocr(
     # Validate before persisting to cache so rejected text is never cached.
     if any(KEY_MATERIAL.search(v) for v in by_page.values()):
         return by_page
-    if cache_file is not None and any(v.strip() for v in by_page.values()):
+    if cache_file is not None and safe_cache_dir is not None and any(v.strip() for v in by_page.values()):
+        pages_dict = {str(k): by_page[k] for k in sorted(by_page)}
         cache_payload = _canonical_json(
-            {"cache_key": cache_key, "raw_sha256": raw_sha, "dpi": dpi, "pages": {str(k): by_page[k] for k in sorted(by_page)}}
+            {
+                "cache_key": cache_key,
+                "raw_sha256": raw_sha,
+                "dpi": dpi,
+                "pages_sha256": digest(pages_dict),
+                "pages": pages_dict,
+            }
         ).encode("utf-8")
-        _atomic_write_bytes(cache_file, cache_payload)
+        _atomic_write_bytes(cache_file, cache_payload, trusted_root=trusted_stage, forbid_repo=True)
     return by_page
 
 
-def _extract_one_file(args: tuple[str, str, str, str, dict[str, Any]]) -> dict[str, Any]:
-    """Worker-safe extractor and SHA-256 hasher for one corpus document (reads bytes once)."""
-    doc_id, abs_path_str, rel_source, title, extra_meta = args
-    path = Path(abs_path_str)
-    if not _is_safe_entry(path):
-        return {"id": doc_id, "status": "excluded_forbidden", "relpath": rel_source}
-    raw_bytes = path.read_bytes()
-    raw_sha = _sha256_bytes(raw_bytes)
-    suffix = path.suffix.casefold()
+def _extract_from_verified_bytes(
+    *,
+    doc_id: str,
+    rel_source: str,
+    title: str,
+    extra_meta: dict[str, Any],
+    raw_bytes: bytes,
+    raw_sha: str,
+    suffix: str,
+) -> dict[str, Any]:
+    if _has_key_material_in_obj((doc_id, rel_source, title, extra_meta)):
+        return {
+            "id": doc_id,
+            "status": "excluded_key_material",
+            "relpath": rel_source,
+            "sha256": raw_sha,
+            "bytes": len(raw_bytes),
+        }
     page_count: int | None = None
     extraction_method = "utf8_text"
     try:
@@ -530,6 +766,14 @@ def _extract_one_file(args: tuple[str, str, str, str, dict[str, Any]]) -> dict[s
             with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
                 page_count = len(pdf)
                 page_texts = [page.get_text(sort=True) for page in pdf]
+            if any(KEY_MATERIAL.search(txt) for txt in page_texts):
+                return {
+                    "id": doc_id,
+                    "status": "excluded_key_material",
+                    "relpath": rel_source,
+                    "sha256": raw_sha,
+                    "bytes": len(raw_bytes),
+                }
             empty_image_pages = [
                 i for i, txt in enumerate(page_texts) if not txt.strip()
             ]
@@ -603,10 +847,30 @@ def _extract_one_file(args: tuple[str, str, str, str, dict[str, Any]]) -> dict[s
     }
 
 
+def _extract_one_file(args: tuple[str, str, str, str, dict[str, Any]]) -> dict[str, Any]:
+    """Worker-safe extractor and SHA-256 hasher: re-validates root containment & no-follow right before open."""
+    doc_id, root_str, rel_source, title, extra_meta = args
+    try:
+        resolved, raw_bytes = _open_regular_bytes(Path(rel_source), root=Path(root_str))
+    except ValueError:
+        return {"id": doc_id, "status": "excluded_forbidden", "relpath": rel_source}
+    raw_sha = _sha256_bytes(raw_bytes)
+    return _extract_from_verified_bytes(
+        doc_id=doc_id,
+        rel_source=rel_source,
+        title=title,
+        extra_meta=extra_meta,
+        raw_bytes=raw_bytes,
+        raw_sha=raw_sha,
+        suffix=resolved.suffix.casefold(),
+    )
+
+
 def _finalize_ocr_row(
     row: dict[str, Any],
     *,
     ocr_cache_dir: Path | None,
+    stage_root: Path | None = None,
     workers: int,
     dpi: int = OCR_DPI,
 ) -> dict[str, Any]:
@@ -616,6 +880,7 @@ def _finalize_ocr_row(
         row["sha256"],
         row["ocr_pages"],
         ocr_cache_dir=ocr_cache_dir,
+        stage_root=stage_root,
         workers=workers,
         dpi=dpi,
     )
@@ -662,40 +927,40 @@ def _finalize_ocr_row(
 def _enumerate_corpus_candidates(
     source_key: str, corpus_root: Path
 ) -> tuple[list[tuple[str, str, str, str, dict[str, Any]]], list[dict[str, str]]]:
-    """Return (admissible_work_items, pre_excluded_entries) without touching forbidden paths."""
+    """Return (admissible_work_items, pre_excluded_entries) without following links or touching forbidden paths."""
     root = _safe_resolve_root(corpus_root)
     work: list[tuple[str, str, str, str, dict[str, Any]]] = []
     excluded: list[dict[str, str]] = []
 
     if source_key in REPO_EVAL_FOLDERS:
         for entry in sorted(root.iterdir(), key=lambda p: p.name):
-            if not entry.is_file():
-                continue
             if not _is_safe_entry(entry):
                 excluded.append({"reason": "forbidden_or_temp_or_link"})
                 continue
+            if not entry.is_file():
+                continue
             if entry.suffix.casefold() not in {".md", ".txt", ".json"}:
                 continue
-            resolved = _safe_resolve_under(entry.name, root)
-            work.append((entry.name, str(resolved), entry.name, entry.stem, {}))
+            _safe_resolve_under(entry.name, root)
+            work.append((entry.name, str(root), entry.name, entry.stem, {}))
         return work, excluded
 
     if source_key == "animations":
         for entry in sorted(root.iterdir(), key=lambda p: p.name):
-            if not entry.is_file() or entry.suffix.casefold() != ".pdf":
-                continue
             if not _is_safe_entry(entry):
                 excluded.append({"reason": "forbidden_or_temp_or_link"})
                 continue
-            resolved = _safe_resolve_under(entry.name, root)
+            if not entry.is_file() or entry.suffix.casefold() != ".pdf":
+                continue
+            _safe_resolve_under(entry.name, root)
             title = re.sub(r"^\d+-", "", entry.stem).replace("-", " ")
-            work.append((entry.name, str(resolved), entry.name, title, {}))
+            work.append((entry.name, str(root), entry.name, title, {}))
         return work, excluded
 
     # SEC + IR filings (datadog, servicenow)
     forms = DATADOG_SEC_FORMS if source_key == "datadog" else SERVICENOW_SEC_FORMS
     filings_dir = _safe_resolve_under("filings", root)
-    idx_bytes, _ = _read_verified_bytes(_safe_resolve_under("filings/index.csv", root), root=root)
+    idx_bytes, _ = _read_verified_bytes(Path("filings/index.csv"), root=root)
     records = list(csv.DictReader(idx_bytes.decode("utf-8-sig").splitlines()))
     by_accession = {r["accession"]: r for r in records if r["form"] in forms}
 
@@ -703,14 +968,20 @@ def _enumerate_corpus_candidates(
         sub_dir = _safe_resolve_under(f"filings/{sub}", root)
         for directory, dirs, names in os.walk(sub_dir, followlinks=False):
             parent = Path(directory)
-            dirs[:] = sorted(d for d in dirs if _is_safe_entry(parent / d))
+            safe_dirs = []
+            for d in sorted(dirs):
+                if _is_safe_entry(parent / d):
+                    safe_dirs.append(d)
+                else:
+                    excluded.append({"reason": "forbidden_or_temp_or_link"})
+            dirs[:] = safe_dirs
             for name in sorted(names):
                 candidate = parent / name
-                rel_from_filings = candidate.relative_to(filings_dir).as_posix()
-                rel_from_root = candidate.relative_to(root).as_posix()
                 if not _is_safe_entry(candidate):
                     excluded.append({"reason": "forbidden_or_temp_or_link"})
                     continue
+                rel_from_filings = candidate.relative_to(filings_dir).as_posix()
+                rel_from_root = candidate.relative_to(root).as_posix()
                 suffix = candidate.suffix.casefold()
                 if sub == "sec":
                     if suffix != ".pdf":
@@ -723,7 +994,7 @@ def _enumerate_corpus_candidates(
                         f"{row['form']} filed {row['filingDate']} "
                         f"report date {row['reportDate']} {row['primaryDoc']}"
                     ).strip()
-                    resolved = _safe_resolve_under(rel_from_root, root)
+                    _safe_resolve_under(rel_from_root, root)
                     meta = {
                         "form": row["form"],
                         "filingDate": row["filingDate"],
@@ -731,26 +1002,26 @@ def _enumerate_corpus_candidates(
                         "primaryDoc": row["primaryDoc"],
                         "accession": row["accession"],
                     }
-                    work.append((rel_from_filings, str(resolved), rel_from_root, title, meta))
+                    work.append((rel_from_filings, str(root), rel_from_root, title, meta))
                 else:
                     if suffix == ".pdf":
                         title = candidate.stem.replace("-", " ").replace("_", " ")
-                        resolved = _safe_resolve_under(rel_from_root, root)
+                        _safe_resolve_under(rel_from_root, root)
                         work.append(
                             (
                                 rel_from_filings,
-                                str(resolved),
+                                str(root),
                                 rel_from_root,
                                 title,
                                 {"ir_section": rel_from_filings.split("/")[1]},
                             )
                         )
                     elif rel_from_filings == "ir/documents/INDEX.md":
-                        resolved = _safe_resolve_under(rel_from_root, root)
+                        _safe_resolve_under(rel_from_root, root)
                         work.append(
                             (
                                 rel_from_filings,
-                                str(resolved),
+                                str(root),
                                 rel_from_root,
                                 "IR documents INDEX.md",
                                 {"ir_section": "documents"},
@@ -838,40 +1109,41 @@ def resolve_datadog_evidence(
 
     if label == "2024 SC 13G/A filings":
         # Separate group per distinct 2024 reporting holder (BlackRock, Vanguard, Olivier Pomel, ICONIQ).
+        sc13_forms = {"SC 13G/A", "SCHEDULE 13G/A"}
         return [
             grp(
                 f"{label} — BlackRock, Inc.",
-                _sec_match(meta_by_id, forms={"SC 13G/A"}, accession="0001086364-24-005124"),
+                _sec_match(meta_by_id, forms=sc13_forms, accession="0001086364-24-005124"),
                 mode="all",
                 exact_one=True,
             ),
             grp(
                 f"{label} — The Vanguard Group",
-                _sec_match(meta_by_id, forms={"SC 13G/A"}, accession="0001104659-24-020733"),
+                _sec_match(meta_by_id, forms=sc13_forms, accession="0001104659-24-020733"),
                 mode="all",
                 exact_one=True,
             ),
             grp(
                 f"{label} — Olivier Pomel",
-                _sec_match(meta_by_id, forms={"SC 13G/A"}, accession="0001193125-24-036262")
-                + _sec_match(meta_by_id, forms={"SC 13G/A"}, accession="0001193125-24-254130"),
+                _sec_match(meta_by_id, forms=sc13_forms, accession="0001193125-24-036262")
+                + _sec_match(meta_by_id, forms=sc13_forms, accession="0001193125-24-254130"),
                 mode="any",
             ),
             grp(
                 f"{label} — ICONIQ Strategic Partners II, L.P.",
-                _sec_match(meta_by_id, forms={"SC 13G/A"}, accession="0001193125-24-036563"),
+                _sec_match(meta_by_id, forms=sc13_forms, accession="0001193125-24-036563"),
                 mode="all",
                 exact_one=True,
             ),
         ]
 
     if label == "Q4/FY2025 earnings release":
-        return [grp(label, _ir_match(doc_ids, r"fourth-quarter-and-fiscal-year-2025-financial\.pdf$"), mode="all", exact_one=True)]
+        return [grp(label, _ir_match(doc_ids, r"(?:^|/)[^/]*fourth-quarter-and-fiscal-year-2025-financial\.pdf$"), mode="all", exact_one=True)]
 
     ir_rules: dict[str, dict[str, str]] = {
         "AWS partnership and competency IR press releases": {
             "partnership": r"strategic-partnership-aws|partners-aws-launch",
-            "competencies": r"aws-(?:security-networking-and-retail|government|migration|education|microsoft-workloads)-competenc",
+            "competencies": r"aws-(?:security-networking-and-retail|government|migration(?:-modernization)?|education|microsoft-workloads)-competenc",
         },
         "AWS Government Competency IR press release": {
             "government competency": r"aws-government-competency-status\.pdf$",
@@ -956,7 +1228,7 @@ def resolve_servicenow_evidence(
     m_ir_file = re.search(r"\((doc_[A-Za-z0-9_.-]+\.pdf)\)", label)
     if m_ir_file:
         fname = m_ir_file.group(1)
-        return [grp(label, _ir_match(doc_ids, re.escape(fname) + r"$"), mode="all", exact_one=True)]
+        return [grp(label, _ir_match(doc_ids, r"(?:^|/)" + re.escape(fname) + r"$"), mode="all", exact_one=True)]
 
     if label == "IR documents INDEX.md":
         if "ir/documents/INDEX.md" not in doc_ids:
@@ -965,7 +1237,7 @@ def resolve_servicenow_evidence(
 
     # Explicit filing date + form + optional parenthesized primaryDoc filename (e.g. "(now-20251231.htm)")
     m_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", label)
-    m_form = re.search(r"\b(10-K|10-Q|DEF 14A|424B4|S-1/A|S-1|8-K)\b", label)
+    m_form = re.search(r"\b(10-K/A|10-K|10-Q/A|10-Q|DEF 14A|424B4|S-1/A|S-1|8-K/A|8-K)\b(?!/A\b)", label)
     m_pdoc = re.search(r"\(([A-Za-z0-9_.-]+\.htm)\)", label)
     if m_date and (m_form or "IPO prospectus" in label):
         form_name = m_form.group(1) if m_form else "424B4"
@@ -1272,6 +1544,67 @@ def _format_file_manifest(obj: dict[str, Any]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
+    """Validate merged manifest invariants, privacy policy, canonical paths, and zero KEY_MATERIAL."""
+    _assert_no_key_material_in_obj(manifest, "manifest")
+    corpora = manifest.get("corpora")
+    tasks_list = manifest.get("tasks")
+    if not isinstance(corpora, dict) or not corpora:
+        raise ValueError("Manifest must contain at least one corpus")
+    if not isinstance(tasks_list, list) or not tasks_list:
+        raise ValueError("Manifest must contain at least one admitted task")
+
+    seen_tids: set[str] = set()
+    for src, cmeta in corpora.items():
+        if src not in SOURCE_CONFIGS:
+            raise KeyError(f"Unknown source in manifest: {src!r}")
+        cfg = SOURCE_CONFIGS[src]
+        if cmeta.get("source_key") != src or cmeta.get("corpus_id") != cfg.corpus_id:
+            raise ValueError(f"{src}: manifest corpus_id/source_key disagrees with SOURCE_CONFIGS")
+        if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
+            raise ValueError(f"{src}: manifest external_judge_ok disagrees with policy")
+        if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
+            raise ValueError(f"{src}: manifest publish_file_list_in_git disagrees with policy")
+        if int(cmeta.get("doc_count", 0)) <= 0 or int(cmeta.get("admitted_task_count", 0)) <= 0:
+            raise ValueError(f"{src}: empty corpus or admitted task list")
+        expected_pin = f"pins/{src}.json" if cfg.publish_file_list_in_git else None
+        if cmeta.get("git_pin_relpath") != expected_pin:
+            raise ValueError(f"{src}: unexpected git_pin_relpath {cmeta.get('git_pin_relpath')!r}")
+        staged_gen = cmeta.get("staged_generation")
+        if not isinstance(staged_gen, str) or len(staged_gen) != 64:
+            raise ValueError(f"{src}: missing or invalid staged_generation")
+        if cmeta.get("staged_relpath") != f"{src}/{staged_gen}":
+            raise ValueError(f"{src}: unexpected staged_relpath {cmeta.get('staged_relpath')!r}")
+        _validate_relpath(cmeta["staged_relpath"])
+
+    for tentry in tasks_list:
+        tid = tentry["id"]
+        src = tentry["source"]
+        if src not in corpora:
+            raise ValueError(f"{tid}: task source {src!r} missing from manifest corpora")
+        if tid in seen_tids:
+            raise ValueError(f"Duplicate task id in manifest: {tid!r}")
+        seen_tids.add(tid)
+        cfg = SOURCE_CONFIGS[src]
+        if not tid.startswith(f"{src}/") or tentry.get("corpus_id") != cfg.corpus_id:
+            raise ValueError(f"{tid}: inconsistent task id or corpus_id")
+        if bool(tentry.get("external_judge_ok")) != cfg.external_judge_ok:
+            raise ValueError(f"{tid}: task external_judge_ok disagrees with policy")
+        _validate_relpath(tentry["task_json_relpath"])
+        if int(tentry.get("evidence_group_count", 0)) <= 0:
+            raise ValueError(f"{tid}: task must have at least one evidence group")
+        if cfg.publish_file_list_in_git:
+            evs = tentry.get("evidence")
+            if not isinstance(evs, list) or not evs:
+                raise ValueError(f"{tid}: missing public evidence groups")
+            labels = [e["label"] for e in evs]
+            if any(not isinstance(lbl, str) or not lbl.strip() for lbl in labels) or len(labels) != len(set(labels)):
+                raise ValueError(f"{tid}: evidence labels must be non-empty and unique")
+        else:
+            if "evidence" in tentry or tentry.get("cross_domain_angle") is not None:
+                raise ValueError(f"{tid}: private corpus must not publish evidence or cross_domain_angle in git manifest")
+
+
 # ---------------------------------------------------------------------------
 # Atomic staging & manifest generation
 # ---------------------------------------------------------------------------
@@ -1289,29 +1622,38 @@ def stage_all(
 ) -> dict[str, Any]:
     """Extract, verify, SHA-256 pin, and atomically stage all Stage-2 corpora and tasks.
 
-    Validates every corpus and task BEFORE publishing pins, staged caches, or
-    ``manifest.json`` so an interrupted or failed run never invalidates an existing
-    snapshot. Refuses any ``stage_root`` inside the git repository checkout.
+    Validates every corpus and task BEFORE publishing content-addressed staged
+    generations, pins, or ``manifest.json`` so an interrupted or failed run never
+    invalidates an existing snapshot. Refuses any ``stage_root`` inside the git
+    repository checkout.
     """
     t0 = time.monotonic()
-    proj = Path(projects_root).resolve()
+    proj = _safe_resolve_root(projects_root)
     st_root = _assert_stage_root_outside_repo(stage_root)
-    man_path = Path(manifest_path).resolve()
-    p_dir = Path(pins_dir).resolve() if pins_dir is not None else (man_path.parent / "pins").resolve()
+    man_abs = _assert_no_links_in_ancestors(Path(manifest_path), require_exists=False)
+    man_parent = _ensure_safe_dir_under(man_abs.parent, man_abs.parent, forbid_repo=False)
+    man_path = man_parent / man_abs.name
+    p_dir_raw = Path(pins_dir) if pins_dir is not None else (man_parent / "pins")
+    p_dir_abs = _assert_no_links_in_ancestors(p_dir_raw, require_exists=False)
+    p_dir = _ensure_safe_dir_under(p_dir_abs, p_dir_abs, forbid_repo=False)
+
     sources_list = list(sources)
+    if not sources_list:
+        raise ValueError("sources must not be empty")
+    if len(sources_list) != len(set(sources_list)):
+        raise ValueError(f"Duplicate sources requested: {sources_list!r}")
     for s in sources_list:
         if s not in SOURCE_CONFIGS:
             raise KeyError(f"Unknown source: {s!r}")
 
-    resolved_paths = _resolve_paths(proj, animations_root)
     smoke_root_dir = _safe_resolve_root(proj / "ant-irys" / "results" / "smoke_v3" / "ad_hoc")
     smoke_manifest_obj, smoke_manifest_sha = _read_verified_json(
-        _safe_resolve_under("manifest.json", smoke_root_dir), root=smoke_root_dir
+        Path("manifest.json"), root=smoke_root_dir
     )
     smoke_manifest_ids = {row["task_id"] for row in smoke_manifest_obj["tasks"]}
     balanced30_ids = (smoke_manifest_ids - set(BALANCED30_REPLACEMENTS)) | set(BALANCED30_REPLACEMENTS.values())
 
-    st_root.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_dir_under(st_root, st_root, forbid_repo=True)
     ocr_cache_dir = st_root / "_ocr_cache"
 
     # Build everything in memory / pending writes first; publish atomically only after full validation.
@@ -1331,12 +1673,13 @@ def stage_all(
         retained["in_smoke_manifest"] = retained["id"] in smoke_manifest_ids
         retained["in_balanced30"] = retained["id"] in balanced30_ids
 
-    pending_writes: list[tuple[Path, bytes]] = []
+    # Pending writes: (dst_path, raw_bytes, trusted_root, forbid_repo)
+    pending_writes: list[tuple[Path, bytes, Path, bool]] = []
 
     for source_key in sources_list:
         tsrc = time.monotonic()
         cfg = SOURCE_CONFIGS[source_key]
-        paths = resolved_paths[source_key]
+        paths = _resolve_source_paths(source_key, projects_root=proj, animations_root=animations_root)
         corpus_root = _safe_resolve_root(paths["corpus_root"])  # type: ignore[arg-type]
         smoke_tasks_dir = _safe_resolve_root(paths["smoke_tasks_dir"])  # type: ignore[arg-type]
         qbank_path = paths["question_bank"]
@@ -1365,23 +1708,57 @@ def stage_all(
         for row in extracted_rows:
             if row["status"] == "admitted":
                 admitted_rows.append(row)
-            elif row["status"] == "needs_ocr" and enable_ocr:
-                print(
-                    f"[{source_key}] Running RapidOCR fallback ({len(row['ocr_pages'])}/{row['page_count']} pages, "
-                    f"dpi={OCR_DPI}, {row['bytes'] / 1e6:.1f} MB)...",
-                    flush=True,
-                )
-                done = _finalize_ocr_row(row, ocr_cache_dir=ocr_cache_dir, workers=workers, dpi=OCR_DPI)
-                if done["status"] == "admitted":
-                    ocr_count += 1
-                    admitted_rows.append(done)
+            elif row["status"] == "needs_ocr":
+                if enable_ocr:
+                    print(
+                        f"[{source_key}] Running RapidOCR fallback ({len(row['ocr_pages'])}/{row['page_count']} pages, "
+                        f"dpi={OCR_DPI}, {row['bytes'] / 1e6:.1f} MB)...",
+                        flush=True,
+                    )
+                    done = _finalize_ocr_row(
+                        row,
+                        ocr_cache_dir=ocr_cache_dir,
+                        stage_root=st_root,
+                        workers=workers,
+                        dpi=OCR_DPI,
+                    )
+                    if done["status"] == "admitted":
+                        ocr_count += 1
+                        admitted_rows.append(done)
+                    else:
+                        excluded_files.append({"status": done["status"]})
                 else:
-                    excluded_files.append({"status": done["status"]})
+                    # Preserve native text of hybrid PDFs when OCR is disabled rather than dropping them.
+                    native_body = "\n".join(row["page_texts"])
+                    if native_body.strip() and not KEY_MATERIAL.search(native_body):
+                        admitted_rows.append(
+                            {
+                                "id": row["id"],
+                                "status": "admitted",
+                                "relpath": row["relpath"],
+                                "title": row["title"],
+                                "sha256": row["sha256"],
+                                "bytes": row["bytes"],
+                                "extracted_text_sha256": _sha256_bytes(native_body.encode("utf-8")),
+                                "extracted_chars": len(native_body),
+                                "extraction_method": "pymupdf_text_no_ocr",
+                                "page_count": row["page_count"],
+                                "meta": row.get("meta", {}),
+                                "text": native_body,
+                            }
+                        )
+                    else:
+                        excluded_files.append({"status": "excluded_ocr_disabled"})
             else:
                 excluded_files.append({"status": row["status"]})
 
+        if not admitted_rows:
+            raise ValueError(f"{source_key}: no admissible documents extracted")
+
         admitted_rows.sort(key=lambda r: r["id"])
         doc_ids = {r["id"] for r in admitted_rows}
+        if len(doc_ids) != len(admitted_rows):
+            raise ValueError(f"{source_key}: duplicate document IDs")
         meta_by_id = {r["id"]: r["meta"] for r in admitted_rows}
 
         # 2. Validate & resolve ALL tasks BEFORE writing any pin or staged file!
@@ -1405,6 +1782,7 @@ def stage_all(
             }
             for r in admitted_rows
         ]
+        _assert_no_key_material_in_obj(file_inventory, f"{source_key}.file_inventory")
         snapshot_sha = digest(
             [
                 {"id": f["id"], "relpath": f["relpath"], "sha256": f["sha256"], "bytes": f["bytes"]}
@@ -1412,15 +1790,15 @@ def stage_all(
             ]
         )
 
+        forbidden_task_dir_count = 0
         for tdir in sorted(smoke_tasks_dir.iterdir(), key=lambda p: p.name):
+            if not _is_safe_entry(tdir):
+                forbidden_task_dir_count += 1
+                continue
             if not tdir.is_dir():
                 continue
             full_task_id = f"{source_key}/{tdir.name}"
-            if not _is_safe_entry(tdir):
-                source_excluded.append({"id": full_task_id, "source": source_key, "reason": "forbidden_task_dir"})
-                continue
-            tjson_path = _safe_resolve_under(f"{tdir.name}/task.json", smoke_tasks_dir)
-            tdata, tjson_sha = _read_verified_json(tjson_path, root=smoke_tasks_dir)
+            tdata, tjson_sha = _read_verified_json(Path(tdir.name) / "task.json", root=smoke_tasks_dir)
             tmeta = tdata["metadata"]
             qid_str = str(tmeta["question_id"])
             seen_qids.add(qid_str)
@@ -1433,15 +1811,19 @@ def stage_all(
 
             if source_key in REPO_EVAL_FOLDERS:
                 task_sd = tdir / "source_documents"
-                if task_sd.is_dir() and _is_safe_entry(task_sd):
-                    snap_by_name = {f["id"]: f["sha256"] for f in file_inventory}
-                    task_sd_hashes = {}
-                    for p in sorted(task_sd.iterdir(), key=lambda x: x.name):
-                        if p.is_file() and _is_safe_entry(p) and p.suffix.casefold() in {".md", ".txt", ".json"}:
-                            _, h = _read_verified_bytes(_safe_resolve_under(p.name, task_sd), root=task_sd)
-                            task_sd_hashes[p.name] = h
-                    if task_sd_hashes != snap_by_name:
-                        raise ValueError(f"{full_task_id}: task source_documents differs from pinned snapshot")
+                if not _is_safe_entry(task_sd) or not task_sd.is_dir():
+                    raise ValueError(f"{full_task_id}: missing, linked, or unsafe task source_documents/")
+                task_sd_resolved = _safe_resolve_under(f"{tdir.name}/source_documents", smoke_tasks_dir)
+                snap_by_name = {f["id"]: f["sha256"] for f in file_inventory}
+                task_sd_hashes = {}
+                for p in sorted(task_sd_resolved.iterdir(), key=lambda x: x.name):
+                    if not _is_safe_entry(p):
+                        continue
+                    if p.is_file() and p.suffix.casefold() in {".md", ".txt", ".json"}:
+                        _, h = _read_verified_bytes(Path(p.name), root=task_sd_resolved)
+                        task_sd_hashes[p.name] = h
+                if task_sd_hashes != snap_by_name:
+                    raise ValueError(f"{full_task_id}: task source_documents differs from pinned snapshot")
 
             reqs = list(tmeta["requires_documents"])
             forbidden_reqs = [r for r in reqs if not _is_safe_name(r)]
@@ -1459,6 +1841,11 @@ def stage_all(
                 continue
 
             ev_groups = _resolve_task_evidence(source_key, reqs, doc_ids, meta_by_id, task_id=full_task_id)
+            if not ev_groups:
+                raise ValueError(f"{full_task_id}: resolved zero evidence groups")
+            ev_labels = [g.label for g in ev_groups]
+            if any(not lbl.strip() for lbl in ev_labels) or len(ev_labels) != len(set(ev_labels)):
+                raise ValueError(f"{full_task_id}: evidence group labels must be non-empty and unique")
             ev_serialized = [{"label": g.label, "ids": list(g.ids), "mode": g.mode} for g in ev_groups]
             ev_sha = digest(ev_serialized)
 
@@ -1501,7 +1888,19 @@ def stage_all(
                 priv_ev_map[full_task_id] = ev_serialized
             source_tasks.append(task_entry)
 
-        # 3. Prepare serialized staged artifacts in memory (written atomically after validation).
+        if forbidden_task_dir_count:
+            source_excluded.append(
+                {
+                    "id": f"{source_key}/<excluded_task_dirs>",
+                    "source": source_key,
+                    "reason": "forbidden_task_dir",
+                    "forbidden_task_dir_count": forbidden_task_dir_count,
+                }
+            )
+        if not source_tasks:
+            raise ValueError(f"{source_key}: zero admitted tasks")
+
+        # 3. Prepare serialized staged artifacts in memory (content-addressed immutable generation).
         docs_lines = [
             _canonical_json(
                 {
@@ -1532,24 +1931,41 @@ def stage_all(
             "excluded_files_summary": excl_summary,
             "files": file_inventory,
         }
+        _assert_no_key_material_in_obj(file_manifest_obj, f"{source_key}.file_manifest")
         file_manifest_bytes = _format_file_manifest(file_manifest_obj)
         file_manifest_sha = _sha256_bytes(file_manifest_bytes)
 
-        corpus_stage_dir = st_root / source_key / snapshot_sha
-        pending_writes.append((corpus_stage_dir / "documents.jsonl", docs_jsonl_bytes))
-        pending_writes.append((corpus_stage_dir / "file_manifest.json", file_manifest_bytes))
+        priv_ev_bytes: bytes | None = None
+        task_ev_sha: str | None = None
+        if not cfg.publish_file_list_in_git:
+            _assert_no_key_material_in_obj(priv_ev_map, f"{source_key}.task_evidence")
+            priv_ev_bytes = (json.dumps(priv_ev_map, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            task_ev_sha = _sha256_bytes(priv_ev_bytes)
+
+        # Immutable content-addressed staged generation so re-extractions never overwrite active generations.
+        staged_generation = digest(
+            {
+                "snapshot_sha256": snapshot_sha,
+                "file_manifest_sha256": file_manifest_sha,
+                "staged_documents_sha256": staged_docs_sha,
+                "task_evidence_sha256": task_ev_sha,
+            }
+        )
+        corpus_stage_dir = st_root / source_key / staged_generation
+        pending_writes.append((corpus_stage_dir / "documents.jsonl", docs_jsonl_bytes, st_root, True))
+        pending_writes.append((corpus_stage_dir / "file_manifest.json", file_manifest_bytes, st_root, True))
 
         git_pin_relpath: str | None = None
         if cfg.publish_file_list_in_git:
             git_pin_relpath = f"pins/{source_key}.json"
-            pending_writes.append((p_dir / f"{source_key}.json", file_manifest_bytes))
+            pending_writes.append((p_dir / f"{source_key}.json", file_manifest_bytes, p_dir, False))
         else:
-            priv_ev_bytes = (json.dumps(priv_ev_map, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-            pending_writes.append((corpus_stage_dir / "task_evidence.json", priv_ev_bytes))
+            assert priv_ev_bytes is not None
+            pending_writes.append((corpus_stage_dir / "task_evidence.json", priv_ev_bytes, st_root, True))
 
         reserve_ids = [str(q["id"]) for q in qbank_rows if str(q["id"]) not in seen_qids]
-        qbank_resolved = qbank_path.resolve()
-        gold_resolved = gold_path.resolve() if gold_path is not None else None
+        qbank_resolved = _safe_resolve_root(qbank_path)
+        gold_resolved = _safe_resolve_root(gold_path) if gold_path is not None else None
         corpora_manifest[source_key] = {
             "source_key": source_key,
             "corpus_id": cfg.corpus_id,
@@ -1576,9 +1992,11 @@ def stage_all(
             "snapshot_sha256": snapshot_sha,
             "file_manifest_sha256": file_manifest_sha,
             "git_pin_relpath": git_pin_relpath,
-            "staged_relpath": f"{source_key}/{snapshot_sha}",
+            "staged_generation": staged_generation,
+            "staged_relpath": f"{source_key}/{staged_generation}",
             "staged_documents_sha256": staged_docs_sha,
             "staged_documents_bytes": staged_docs_bytes,
+            "task_evidence_sha256": task_ev_sha,
             "doc_count": len(file_inventory),
             "ocr_doc_count": ocr_count,
             "excluded_files_summary": excl_summary,
@@ -1606,7 +2024,7 @@ def stage_all(
         )
 
     all_tasks_manifest.sort(key=lambda t: (SOURCES.index(t["source"]), t["id"]))
-    excluded_tasks.sort(key=lambda t: t["id"])
+    excluded_tasks.sort(key=lambda t: (t.get("source", ""), t.get("id", "")))
     corpora_manifest = {k: corpora_manifest[k] for k in SOURCES if k in corpora_manifest}
 
     manifest = {
@@ -1629,12 +2047,14 @@ def stage_all(
         "excluded_tasks": excluded_tasks,
         "tasks": all_tasks_manifest,
     }
+    _validate_manifest_structure(manifest)
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
 
-    # 4. Atomic publication: write child artifacts first, then publish manifest.json LAST.
-    for dst_path, raw_data in pending_writes:
-        _atomic_write_bytes(dst_path, raw_data)
-    _atomic_write_bytes(man_path, manifest_bytes)
+    # 4. Atomic publication: write content-addressed staged artifacts first, then public pins,
+    #    then publish manifest.json LAST.
+    for dst_path, raw_data, t_root, forbid_repo in pending_writes:
+        _atomic_write_bytes(dst_path, raw_data, trusted_root=t_root, forbid_repo=forbid_repo)
+    _atomic_write_bytes(man_path, manifest_bytes, trusted_root=man_parent, forbid_repo=False)
 
     elapsed = time.monotonic() - t0
     print(
@@ -1666,8 +2086,37 @@ def assert_transport_allowed(source_or_task_id: str, *, external_transport: bool
 
 
 def load_manifest(manifest_path: Path = MANIFEST_PATH) -> dict[str, Any]:
-    obj, _ = _read_verified_json(Path(manifest_path).resolve())
+    man_resolved = _safe_resolve_root(manifest_path)
+    obj, _ = _read_verified_json(man_resolved)
     return obj
+
+
+def _assert_corpus_meta_policy(source_key: str, cmeta: dict[str, Any]) -> SourceConfig:
+    cfg = SOURCE_CONFIGS[source_key]
+    if cmeta.get("source_key") != source_key or cmeta.get("corpus_id") != cfg.corpus_id:
+        raise ValueError(
+            f"{source_key}: manifest corpus identity ({cmeta.get('source_key')!r}, {cmeta.get('corpus_id')!r}) "
+            f"disagrees with policy ({source_key!r}, {cfg.corpus_id!r})"
+        )
+    if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
+        raise ValueError(
+            f"{source_key}: manifest external_judge_ok={cmeta.get('external_judge_ok')} "
+            f"disagrees with policy {cfg.external_judge_ok}"
+        )
+    if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
+        raise ValueError(
+            f"{source_key}: manifest publish_file_list_in_git={cmeta.get('publish_file_list_in_git')} "
+            f"disagrees with policy {cfg.publish_file_list_in_git}"
+        )
+    expected_pin = f"pins/{source_key}.json" if cfg.publish_file_list_in_git else None
+    if cmeta.get("git_pin_relpath") != expected_pin:
+        raise ValueError(f"{source_key}: unexpected git_pin_relpath {cmeta.get('git_pin_relpath')!r}")
+    staged_gen = cmeta.get("staged_generation")
+    expected_staged = f"{source_key}/{staged_gen}" if isinstance(staged_gen, str) and len(staged_gen) == 64 else None
+    if expected_staged is None or cmeta.get("staged_relpath") != expected_staged:
+        raise ValueError(f"{source_key}: invalid staged_relpath {cmeta.get('staged_relpath')!r}")
+    _validate_relpath(cmeta["staged_relpath"])
+    return cfg
 
 
 def _load_file_manifest(
@@ -1678,30 +2127,35 @@ def _load_file_manifest(
     pins_dir: Path | None = None,
     stage_root: Path = DEFAULT_STAGE_ROOT,
     verify_hashes: bool = True,
+    verify_both_copies: bool = False,
 ) -> dict[str, Any]:
-    man_dir = Path(manifest_path).resolve().parent
-    p_dir = Path(pins_dir).resolve() if pins_dir is not None else (man_dir / "pins").resolve()
-    st_root = Path(stage_root).resolve()
+    cfg = _assert_corpus_meta_policy(source_key, corpus_meta)
+    man_resolved = _safe_resolve_root(manifest_path)
+    man_dir = man_resolved.parent
+    p_dir_path = Path(pins_dir) if pins_dir is not None else (man_dir / "pins")
+    st_root_abs = _assert_no_links_in_ancestors(Path(stage_root), require_exists=False)
 
-    candidates: list[tuple[Path, Path]] = []
-    if corpus_meta.get("git_pin_relpath"):
-        pin_name = Path(corpus_meta["git_pin_relpath"]).name
-        candidates.append((p_dir, Path(pin_name)))
-    candidates.append((st_root, Path(corpus_meta["staged_relpath"]) / "file_manifest.json"))
+    candidates: list[tuple[Path, str]] = []
+    if cfg.publish_file_list_in_git:
+        candidates.append((p_dir_path, f"{source_key}.json"))
+    candidates.append((st_root_abs, f"{corpus_meta['staged_relpath']}/file_manifest.json"))
 
-    for base_root, rel in candidates:
-        if not base_root.exists():
+    loaded_copies: list[tuple[bytes, dict[str, Any]]] = []
+    for base_root, rel_str in candidates:
+        if _is_reparse_or_link(base_root) or not base_root.exists():
             continue
-        candidate_path = base_root / rel
+        base_resolved = _safe_resolve_root(base_root)
+        candidate_path = base_resolved / _validate_relpath(rel_str)
         if not candidate_path.exists():
             continue
-        resolved = _safe_resolve_under(rel, base_root)
+        resolved = _safe_resolve_under(rel_str, base_resolved)
         raw, actual_sha = _read_verified_bytes(
             resolved,
-            root=base_root,
+            root=base_resolved,
             expected_sha256=corpus_meta["file_manifest_sha256"] if verify_hashes else None,
         )
         obj = json.loads(raw.decode("utf-8"))
+        _assert_no_key_material_in_obj(obj, f"{source_key}.file_manifest")
         # Always validate file paths even when verify_hashes=False.
         for fentry in obj["files"]:
             _validate_relpath(fentry["relpath"])
@@ -1717,9 +2171,22 @@ def _load_file_manifest(
                 raise ValueError(f"{source_key}: snapshot_sha256 mismatch")
             if actual_sha != corpus_meta["file_manifest_sha256"]:
                 raise ValueError(f"{source_key}: file_manifest_sha256 mismatch")
-        return obj
+        loaded_copies.append((raw, obj))
+        if not verify_both_copies:
+            return obj
+
+    if verify_both_copies:
+        expected_copies = 2 if cfg.publish_file_list_in_git else 1
+        if len(loaded_copies) != expected_copies:
+            raise FileNotFoundError(
+                f"{source_key}: expected {expected_copies} file_manifest copies (pin + staged), found {len(loaded_copies)}"
+            )
+        if len(loaded_copies) == 2 and loaded_copies[0][0] != loaded_copies[1][0]:
+            raise ValueError(f"{source_key}: git pin and staged file_manifest.json bytes disagree")
+        return loaded_copies[0][1]
+
     raise FileNotFoundError(
-        f"{source_key}: file_manifest.json not found under {p_dir} or {st_root}; run `tasks.py stage` first."
+        f"{source_key}: file_manifest.json not found under {p_dir_path} or {st_root_abs}; run `tasks.py stage` first."
     )
 
 
@@ -1731,16 +2198,18 @@ def _verify_and_resolve_task_entry(
     doc_ids: set[str],
     meta_by_id: dict[str, dict[str, Any]],
     verify_hashes: bool,
+    recheck_resolver: bool = False,
 ) -> tuple[dict[str, Any], tuple[Evidence, ...]]:
     cfg = SOURCE_CONFIGS[source_key]
+    if not tentry["id"].startswith(f"{source_key}/") or tentry.get("corpus_id") != cfg.corpus_id:
+        raise ValueError(f"{tentry['id']}: manifest task identity disagrees with source {source_key!r}")
     if bool(tentry.get("external_judge_ok")) != cfg.external_judge_ok:
         raise ValueError(
             f"{tentry['id']}: manifest external_judge_ok={tentry.get('external_judge_ok')} "
             f"disagrees with policy {cfg.external_judge_ok}"
         )
-    tpath = _safe_resolve_under(tentry["task_json_relpath"], smoke_tasks_root)
     tdata, _ = _read_verified_json(
-        tpath,
+        Path(tentry["task_json_relpath"]),
         root=smoke_tasks_root,
         expected_sha256=tentry["task_json_sha256"] if verify_hashes else None,
     )
@@ -1749,7 +2218,7 @@ def _verify_and_resolve_task_entry(
     if any(not _is_safe_name(r) for r in reqs):
         raise ValueError(f"{tentry['id']}: task requires forbidden path")
 
-    if "evidence" in tentry:
+    if "evidence" in tentry and not recheck_resolver:
         ev_serialized = tentry["evidence"]
         for g in ev_serialized:
             for did in g["ids"]:
@@ -1758,6 +2227,13 @@ def _verify_and_resolve_task_entry(
     else:
         ev_groups = tuple(_resolve_task_evidence(source_key, reqs, doc_ids, meta_by_id, task_id=tentry["id"]))
         ev_serialized = [{"label": g.label, "ids": list(g.ids), "mode": g.mode} for g in ev_groups]
+        if "evidence" in tentry and ev_serialized != tentry["evidence"]:
+            raise ValueError(f"{tentry['id']}: resolved evidence disagrees with serialized manifest evidence")
+    if not ev_groups:
+        raise ValueError(f"{tentry['id']}: empty evidence group roster")
+    ev_labels = [g.label for g in ev_groups]
+    if any(not lbl.strip() for lbl in ev_labels) or len(ev_labels) != len(set(ev_labels)):
+        raise ValueError(f"{tentry['id']}: evidence labels must be non-empty and unique")
     if verify_hashes and digest(ev_serialized) != tentry["evidence_sha256"]:
         raise ValueError(f"{tentry['id']}: evidence group SHA-256 mismatch")
     for g in ev_groups:
@@ -1779,36 +2255,32 @@ def verify_corpus_pin(
     check_gold: bool = True,
 ) -> dict[str, Any]:
     """Verify every SHA-256 hash and structural invariant for one corpus."""
-    proj = Path(projects_root).resolve()
-    st_root = Path(stage_root).resolve()
-    man_path = Path(manifest_path).resolve()
+    proj = _safe_resolve_root(projects_root)
+    st_root = _assert_no_links_in_ancestors(Path(stage_root), require_exists=check_staged_cache)
+    man_path = _safe_resolve_root(manifest_path)
     manifest = load_manifest(man_path)
     if source_key not in manifest["corpora"]:
         raise KeyError(f"Unknown source: {source_key}")
-    cfg = SOURCE_CONFIGS[source_key]
     cmeta = manifest["corpora"][source_key]
-    if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
-        raise ValueError(
-            f"{source_key}: manifest external_judge_ok={cmeta.get('external_judge_ok')} "
-            f"disagrees with policy {cfg.external_judge_ok}"
-        )
-    if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
-        raise ValueError(
-            f"{source_key}: manifest publish_file_list_in_git={cmeta.get('publish_file_list_in_git')} "
-            f"disagrees with policy {cfg.publish_file_list_in_git}"
-        )
-    paths = _resolve_paths(proj, animations_root)[source_key]
+    cfg = _assert_corpus_meta_policy(source_key, cmeta)
+    paths = _resolve_source_paths(source_key, projects_root=proj, animations_root=animations_root)
 
     # Verify smoke_v3/ad_hoc/manifest.json hash
     smoke_ad_hoc = _safe_resolve_root(proj / "ant-irys" / "results" / "smoke_v3" / "ad_hoc")
     _read_verified_bytes(
-        _safe_resolve_under("manifest.json", smoke_ad_hoc),
+        Path("manifest.json"),
         root=smoke_ad_hoc,
         expected_sha256=manifest["smoke_v3_manifest_sha256"],
     )
 
     fman = _load_file_manifest(
-        source_key, cmeta, manifest_path=man_path, pins_dir=pins_dir, stage_root=st_root, verify_hashes=True
+        source_key,
+        cmeta,
+        manifest_path=man_path,
+        pins_dir=pins_dir,
+        stage_root=st_root,
+        verify_hashes=True,
+        verify_both_copies=check_staged_cache,
     )
     doc_ids = {f["id"] for f in fman["files"]}
     meta_by_id = {f["id"]: f.get("meta", {}) for f in fman["files"]}
@@ -1826,18 +2298,23 @@ def verify_corpus_pin(
         graw, _ = _read_verified_bytes(gpath, expected_sha256=cmeta["gold_standard_sha256"])
         gold_sections_map = _gold_sections_from_bytes(graw)
 
-    # Verify every admitted task.json, evidence digest, and (when check_gold=True) exemplar section hash
+    # Verify every admitted task.json, freshly resolved evidence, and (when check_gold=True) exemplar section hash
     smoke_tasks_root = _safe_resolve_under("tasks", smoke_ad_hoc)
     source_tasks = [t for t in manifest["tasks"] if t["source"] == source_key]
+    if not source_tasks:
+        raise ValueError(f"{source_key}: no admitted tasks in manifest")
+    resolved_ev_map: dict[str, list[dict[str, Any]]] = {}
     for t in source_tasks:
-        _verify_and_resolve_task_entry(
+        _, ev_groups = _verify_and_resolve_task_entry(
             source_key,
             t,
             smoke_tasks_root=smoke_tasks_root,
             doc_ids=doc_ids,
             meta_by_id=meta_by_id,
             verify_hashes=True,
+            recheck_resolver=True,
         )
+        resolved_ev_map[t["id"]] = [{"label": g.label, "ids": list(g.ids), "mode": g.mode} for g in ev_groups]
         if check_gold and t["gold_exemplar"] is not None:
             sec = t["gold_exemplar"]["section"]
             sec_sha = _sha256_bytes(gold_sections_map[sec].encode("utf-8"))
@@ -1848,8 +2325,7 @@ def verify_corpus_pin(
     if check_live_files:
         croot = _safe_resolve_root(paths["corpus_root"])  # type: ignore[arg-type]
         for fentry in fman["files"]:
-            fpath = _safe_resolve_under(fentry["relpath"], croot)
-            raw, _ = _read_verified_bytes(fpath, root=croot, expected_sha256=fentry["sha256"])
+            raw, _ = _read_verified_bytes(Path(fentry["relpath"]), root=croot, expected_sha256=fentry["sha256"])
             if len(raw) != fentry["bytes"]:
                 raise ValueError(f"{source_key}/{fentry['id']}: live source size mismatch")
             live_checked += 1
@@ -1857,12 +2333,24 @@ def verify_corpus_pin(
     staged_ok = False
     if check_staged_cache:
         _load_documents_staged(source_key, cmeta, fman, stage_root=st_root, verify_hashes=True)
+        if not cfg.publish_file_list_in_git:
+            expected_te_sha = cmeta.get("task_evidence_sha256")
+            if not expected_te_sha:
+                raise ValueError(f"{source_key}: missing task_evidence_sha256 pin for private corpus")
+            te_obj, _ = _read_verified_json(
+                Path(f"{cmeta['staged_relpath']}/task_evidence.json"),
+                root=_safe_resolve_root(st_root),
+                expected_sha256=expected_te_sha,
+            )
+            if te_obj != resolved_ev_map:
+                raise ValueError(f"{source_key}: staged task_evidence.json disagrees with resolved evidence")
         staged_ok = True
 
     return {
         "source": source_key,
         "corpus_id": cmeta["corpus_id"],
         "snapshot_sha256": cmeta["snapshot_sha256"],
+        "staged_generation": cmeta["staged_generation"],
         "tasks_verified": len(source_tasks),
         "live_files_verified": live_checked,
         "staged_cache_verified": staged_ok,
@@ -1907,7 +2395,7 @@ def load_exemplar(
     verify_hashes: bool = True,
 ) -> dict[str, Any] | None:
     """Load the verified non-prescriptive gold_standard.md exemplar bound to ``task_id``, or None."""
-    proj = Path(projects_root).resolve()
+    proj = _safe_resolve_root(projects_root)
     manifest = load_manifest(manifest_path)
     tentry = next((t for t in manifest["tasks"] if t["id"] == task_id), None)
     if tentry is None:
@@ -1917,7 +2405,8 @@ def load_exemplar(
         return None
     source_key = tentry["source"]
     cmeta = manifest["corpora"][source_key]
-    gpath = _resolve_paths(proj, animations_root)[source_key]["gold_standard"]
+    _assert_corpus_meta_policy(source_key, cmeta)
+    gpath = _resolve_source_paths(source_key, projects_root=proj, animations_root=animations_root)["gold_standard"]
     assert gpath is not None
     graw, _ = _read_verified_bytes(gpath, expected_sha256=cmeta["gold_standard_sha256"] if verify_hashes else None)
     sec_text = _gold_sections_from_bytes(graw)[ex_meta["section"]]
@@ -1945,11 +2434,10 @@ def _load_documents_staged(
     stage_root: Path,
     verify_hashes: bool,
 ) -> dict[str, Document]:
-    st_root = Path(stage_root).resolve()
-    rel = Path(cmeta["staged_relpath"]) / "documents.jsonl"
-    docs_jsonl = _safe_resolve_under(rel, st_root)
+    st_root = _safe_resolve_root(stage_root)
+    rel_str = f"{cmeta['staged_relpath']}/documents.jsonl"
     raw, _ = _read_verified_bytes(
-        docs_jsonl,
+        Path(rel_str),
         root=st_root,
         expected_sha256=cmeta["staged_documents_sha256"] if verify_hashes else None,
     )
@@ -1958,18 +2446,19 @@ def _load_documents_staged(
 
     expected_by_id = {f["id"]: f for f in fman["files"]}
     docs: dict[str, Document] = {}
-    for line in raw.decode("utf-8").splitlines():
-        if not line.strip():
+    # Split strictly on LF so embedded Unicode line/paragraph separators (U+2028/U+2029/U+0085)
+    # inside JSON string literals never break JSONL framing.
+    for line in raw.decode("utf-8").split("\n"):
+        if not line:
             continue
         row = json.loads(line)
         did = row["id"]
         _validate_relpath(did)
         _validate_relpath(row["source"])
+        _assert_no_key_material_in_obj(row, f"{source_key}/{did}")
         body = row["text"]
         if not body.strip():
             raise ValueError(f"{source_key}/{did}: empty text in staged doc")
-        if KEY_MATERIAL.search(body):
-            raise ValueError(f"{source_key}/{did}: KEY_MATERIAL detected in staged doc")
         exp = expected_by_id.get(did)
         if exp is None:
             raise ValueError(f"{source_key}/{did}: unexpected staged document outside pin")
@@ -1998,22 +2487,30 @@ def _load_documents_live(
     verify_hashes: bool,
 ) -> dict[str, Document]:
     root = _safe_resolve_root(corpus_root)
-    ocr_cache_dir = Path(stage_root).resolve() / "_ocr_cache"
+    st_root = _assert_stage_root_outside_repo(stage_root)
+    ocr_cache_dir = st_root / "_ocr_cache"
     docs: dict[str, Document] = {}
     for fentry in fman["files"]:
-        fpath = _safe_resolve_under(fentry["relpath"], root)
-        res = _extract_one_file((fentry["id"], str(fpath), fentry["relpath"], fentry["title"], fentry.get("meta", {})))
+        # Verify raw bytes and SHA-256 BEFORE invoking the PDF parser!
+        resolved, raw_bytes = _open_regular_bytes(Path(fentry["relpath"]), root=root)
+        raw_sha = _sha256_bytes(raw_bytes)
+        if verify_hashes and (raw_sha != fentry["sha256"] or len(raw_bytes) != fentry["bytes"]):
+            raise ValueError(f"{source_key}/{fentry['id']}: live source SHA-256 mismatch ({resolved.name})")
+        res = _extract_from_verified_bytes(
+            doc_id=fentry["id"],
+            rel_source=fentry["relpath"],
+            title=fentry["title"],
+            extra_meta=fentry.get("meta", {}),
+            raw_bytes=raw_bytes,
+            raw_sha=raw_sha,
+            suffix=resolved.suffix.casefold(),
+        )
         if res["status"] == "needs_ocr":
-            if verify_hashes and (res["sha256"] != fentry["sha256"] or res["bytes"] != fentry["bytes"]):
-                raise ValueError(f"{source_key}/{fentry['id']}: live source SHA-256 mismatch")
-            res = _finalize_ocr_row(res, ocr_cache_dir=ocr_cache_dir, workers=1, dpi=OCR_DPI)
+            res = _finalize_ocr_row(res, ocr_cache_dir=ocr_cache_dir, stage_root=st_root, workers=1, dpi=OCR_DPI)
         if res["status"] != "admitted":
             raise ValueError(f"{source_key}/{fentry['id']}: live extraction failed ({res['status']})")
-        if verify_hashes:
-            if res["sha256"] != fentry["sha256"] or res["bytes"] != fentry["bytes"]:
-                raise ValueError(f"{source_key}/{fentry['id']}: live source SHA-256 mismatch")
-            if res["extracted_text_sha256"] != fentry["extracted_text_sha256"]:
-                raise ValueError(f"{source_key}/{fentry['id']}: live extracted text SHA-256 mismatch")
+        if verify_hashes and res["extracted_text_sha256"] != fentry["extracted_text_sha256"]:
+            raise ValueError(f"{source_key}/{fentry['id']}: live extracted text SHA-256 mismatch")
         docs[res["id"]] = Document(res["id"], res["text"], res["relpath"], res["title"])
     return docs
 
@@ -2044,23 +2541,13 @@ def load_corpus(
     if source_mode not in {"staged", "live"}:
         raise ValueError(f"Unknown source_mode: {source_mode!r}")
 
-    cfg = SOURCE_CONFIGS[source_key]
-    proj = Path(projects_root).resolve()
-    st_root = Path(stage_root).resolve()
-    man_path = Path(manifest_path).resolve()
+    proj = _safe_resolve_root(projects_root)
+    st_root = _assert_no_links_in_ancestors(Path(stage_root), require_exists=source_mode == "staged")
+    man_path = _safe_resolve_root(manifest_path)
     manifest = load_manifest(man_path)
     cmeta = manifest["corpora"][source_key]
-    if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
-        raise ValueError(
-            f"{source_key}: manifest external_judge_ok={cmeta.get('external_judge_ok')} "
-            f"disagrees with policy {cfg.external_judge_ok}"
-        )
-    if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
-        raise ValueError(
-            f"{source_key}: manifest publish_file_list_in_git={cmeta.get('publish_file_list_in_git')} "
-            f"disagrees with policy {cfg.publish_file_list_in_git}"
-        )
-    paths = _resolve_paths(proj, animations_root)[source_key]
+    cfg = _assert_corpus_meta_policy(source_key, cmeta)
+    paths = _resolve_source_paths(source_key, projects_root=proj, animations_root=animations_root)
     fman = _load_file_manifest(
         source_key, cmeta, manifest_path=man_path, pins_dir=pins_dir, stage_root=st_root, verify_hashes=verify_hashes
     )
@@ -2208,7 +2695,7 @@ def load_corpus(
             )
         )
 
-    corpus = Corpus(cmeta["corpus_id"], documents, tasks_out)
+    corpus = Corpus(cfg.corpus_id, documents, tasks_out)
     if validate and tasks_out:
         corpus.validate()
     return corpus
@@ -2248,15 +2735,32 @@ def _source_key_from_corpus_id(corpus_id: str) -> str:
     raise ValueError(f"Unrecognized Stage-2 corpus_id: {corpus_id!r}")
 
 
+def _verify_corpus_tasks_provenance(
+    corpus: Corpus, *, external_transport: bool
+) -> tuple[str, SourceConfig]:
+    source_key = _source_key_from_corpus_id(corpus.id)
+    cfg = SOURCE_CONFIGS[source_key]
+    assert_transport_allowed(source_key, external_transport=external_transport)
+    for t in corpus.tasks:
+        if not t.id.startswith(f"{source_key}/"):
+            raise ValueError(f"Task {t.id!r} does not belong to corpus {corpus.id!r}")
+        if bool(t.external_judge_ok) != cfg.external_judge_ok:
+            raise ValueError(
+                f"Task {t.id!r} external_judge_ok={t.external_judge_ok} disagrees with policy {cfg.external_judge_ok}"
+            )
+        if external_transport and not t.external_judge_ok:
+            raise PermissionError(f"External transport refused for task {t.id!r}")
+    return source_key, cfg
+
+
 def to_e2e_agent_spec(corpus: Corpus, *, external_transport: bool = False) -> dict[str, Any]:
     """Export blind writer-facing inputs ONLY (no rubrics, curator evidence groups, or exemplars).
 
-    Enforces ``SOURCE_CONFIGS`` transport privacy: passing ``external_transport=True``
-    for any non-external-ok corpus (e.g. ``animations``) raises ``PermissionError``.
+    Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy:
+    passing ``external_transport=True`` for any non-external-ok corpus (e.g. ``animations``)
+    raises ``PermissionError``.
     """
-    source_key = _source_key_from_corpus_id(corpus.id)
-    assert_transport_allowed(source_key, external_transport=external_transport)
-    cfg = SOURCE_CONFIGS[source_key]
+    source_key, cfg = _verify_corpus_tasks_provenance(corpus, external_transport=external_transport)
     return {
         "corpus_id": corpus.id,
         "source_key": source_key,
@@ -2286,17 +2790,28 @@ def to_e2e_agent_spec(corpus: Corpus, *, external_transport: bool = False) -> di
 def to_e2e_grader_spec(
     corpus: Corpus,
     *,
-    corpus_snapshot_sha256: str,
+    corpus_snapshot_sha256: str | None = None,
+    manifest_path: Path | None = None,
     external_transport: bool = False,
 ) -> dict[str, Any]:
-    """Export grader-only task specifications (rubrics, evidence needs, optional bound exemplars).
+    """Export grader-only task specifications (rubrics, evidence needs, optional verified exemplars).
 
-    Enforces ``SOURCE_CONFIGS`` transport privacy before returning any payload
-    destined for an external judge transport.
+    Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy before
+    returning any payload destined for an external judge transport. Validates snapshot digest
+    consistency against the manifest (when supplied or when ``corpus_snapshot_sha256`` is omitted)
+    and against any bound task exemplar metadata.
     """
-    source_key = _source_key_from_corpus_id(corpus.id)
-    assert_transport_allowed(source_key, external_transport=external_transport)
-    cfg = SOURCE_CONFIGS[source_key]
+    source_key, cfg = _verify_corpus_tasks_provenance(corpus, external_transport=external_transport)
+    if manifest_path is not None or corpus_snapshot_sha256 is None:
+        man = load_manifest(manifest_path if manifest_path is not None else MANIFEST_PATH)
+        pinned_snap = man["corpora"][source_key]["snapshot_sha256"]
+        if corpus_snapshot_sha256 is not None and corpus_snapshot_sha256 != pinned_snap:
+            raise ValueError(
+                f"{source_key}: caller corpus_snapshot_sha256 {corpus_snapshot_sha256[:12]} "
+                f"disagrees with manifest pin {pinned_snap[:12]}"
+            )
+        corpus_snapshot_sha256 = pinned_snap
+
     tasks_spec = []
     for t in corpus.tasks:
         packet = [
@@ -2307,11 +2822,17 @@ def to_e2e_grader_spec(
             }
             for e in t.evidence
         ]
-        exemplar = (
-            t.gold
-            if isinstance(t.gold, dict) and t.gold.get("mode") == "exemplar_only" and isinstance(t.gold.get("text"), str)
-            else None
-        )
+        exemplar: dict[str, Any] | None = None
+        if isinstance(t.gold, dict) and t.gold.get("mode") == "exemplar_only":
+            if t.gold.get("corpus_snapshot_sha256") != corpus_snapshot_sha256:
+                raise ValueError(
+                    f"{t.id}: exemplar corpus_snapshot_sha256 disagrees with grader spec snapshot"
+                )
+            if isinstance(t.gold.get("text"), str):
+                actual_ex_sha = _sha256_bytes(t.gold["text"].encode("utf-8"))
+                if actual_ex_sha != t.gold.get("sha256"):
+                    raise ValueError(f"{t.id}: exemplar text SHA-256 mismatch")
+                exemplar = t.gold
         tasks_spec.append(
             {
                 "id": t.id,

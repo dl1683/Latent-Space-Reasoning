@@ -180,13 +180,13 @@ def freeze_files() -> list[Path]:
     return files
 
 
-def do_freeze() -> str:
-    if FREEZE_PATH.exists():
-        raise FileExistsError(f"{FREEZE_PATH} already exists; remove or bump version explicitly if intentional")
+def do_freeze(allow_update: bool = False) -> str:
+    if FREEZE_PATH.exists() and not allow_update:
+        raise FileExistsError(f"{FREEZE_PATH} already exists; pass --update explicitly if intentional")
     files = freeze_files()
     hashes = {str(p.resolve()): smoke.digest(p) for p in files}
     payload = {
-        "stage": "next_need_smoke_v2",
+        "stage": "next_need_smoke_v2b_transport",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "seed": SEED,
         "panels": list(smoke.PANELS),
@@ -196,11 +196,12 @@ def do_freeze() -> str:
         "encoder": SPECS["nomic"],
         "encoder_device": "cpu_fp32_4threads",
         "llm_model": DEFAULT_MODEL,
+        "llm_disable_thinking": True,
         "p10_late_freeze_sha256": P10_SHA,
         "runtime": _platform(),
         "sha256": hashes,
     }
-    smoke.write_json(FREEZE_PATH, payload)
+    _write_json_overwrite(FREEZE_PATH, payload)
     sha = smoke.digest(FREEZE_PATH)
     print(f"FREEZE_SHA256={sha}", flush=True)
     return sha
@@ -788,6 +789,7 @@ def _batch_llm_and_encode(
         "failed_attempts": 0,
         "input_tokens": 0,
         "output_tokens": 0,
+        "thinking_tokens": 0,
         "live_cost_usd": 0.0,
         "replayed_cost_usd": 0.0,
     }
@@ -803,6 +805,7 @@ def _batch_llm_and_encode(
         llm_stats["failed_attempts"] += int(meta.get("llm_failed_attempts", 0))
         llm_stats["input_tokens"] += int(meta.get("llm_input_tokens", 0))
         llm_stats["output_tokens"] += int(meta.get("llm_output_tokens", 0))
+        llm_stats["thinking_tokens"] += int(meta.get("llm_thinking_tokens", 0))
         llm_stats["live_cost_usd"] += float(meta.get("llm_cost_usd", 0.0))
         llm_stats["replayed_cost_usd"] += float(meta.get("llm_replayed_cost_usd", 0.0))
 
@@ -1007,12 +1010,15 @@ def _batch_llm_and_encode(
             led.llm_calls += int(res.meta.get("llm_calls", 0))
             led.llm_input_tokens += int(res.meta.get("llm_input_tokens", 0))
             led.llm_output_tokens += int(res.meta.get("llm_output_tokens", 0))
+            led.llm_thinking_tokens += int(res.meta.get("llm_thinking_tokens", 0))
             led.llm_cost_usd += float(res.meta.get("llm_cost_usd", 0.0))
+            led.llm_replayed_cost_usd += float(res.meta.get("llm_replayed_cost_usd", 0.0))
             led.encode_calls += int(res.meta.get("encode_calls", 0)) + extra_enc
             led.num_queries_executed += len(res.queries)
             for q in res.queries:
                 if q.query_text:
                     st["prev_queries"].append(q.query_text)
+                    led.queries_executed.append(q.query_text)
             rankings, dots = combine_query_rankings(res.queries, bank, retrieval_mode=retrieval_mode, fusion="round_robin")
             led.dot_products += dots
             opened_now = 0
@@ -1457,10 +1463,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("freeze", "verify", "stage1_cpu", "run_all"))
     parser.add_argument("--freeze-sha")
-    parser.add_argument("--llm-workers", type=int, default=8)
+    parser.add_argument("--llm-workers", type=int, default=12)
+    parser.add_argument("--update", action="store_true")
     args = parser.parse_args()
     if args.stage == "freeze":
-        do_freeze()
+        do_freeze(allow_update=args.update)
     elif args.stage == "verify":
         if not args.freeze_sha:
             parser.error("verify requires --freeze-sha")

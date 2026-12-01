@@ -105,8 +105,9 @@ class ClaudeCLIBackend:
         empty_mcp: Path = DEFAULT_EMPTY_MCP,
         max_cost_usd: float = 0.08,
         timeout_s: float = 90.0,
-        max_retries: int = 1,
+        max_retries: int = 2,
         effort: str = "low",
+        disable_thinking: bool = True,
     ) -> None:
         self.model = model
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
@@ -115,6 +116,7 @@ class ClaudeCLIBackend:
         self.timeout_s = float(timeout_s)
         self.max_retries = int(max_retries)
         self.effort = effort
+        self.disable_thinking = bool(disable_thinking)
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         if not self.empty_mcp.exists():
@@ -125,6 +127,7 @@ class ClaudeCLIBackend:
         payload = {
             "model": self.model,
             "effort": self.effort,
+            "disable_thinking": self.disable_thinking,
             "system": SYSTEM_PROMPT,
             "schema": schema,
             "prompt": prompt,
@@ -175,10 +178,16 @@ class ClaudeCLIBackend:
             "--json-schema",
             canonical_json(schema),
         ]
+        env = dict(os.environ)
+        if self.disable_thinking:
+            args.extend(["--settings", '{"alwaysThinkingEnabled":false}'])
+            env["MAX_THINKING_TOKENS"] = "0"
         last_err: Exception | None = None
         failed_attempts = 0
         failed_cost = 0.0
         for attempt in range(self.max_retries + 1):
+            if attempt > 0:
+                time.sleep(2.0 * attempt)
             t0 = time.monotonic()
             try:
                 proc = subprocess.run(
@@ -187,6 +196,7 @@ class ClaudeCLIBackend:
                     input=prompt.encode("utf-8"),
                     capture_output=True,
                     timeout=self.timeout_s,
+                    env=env,
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -200,18 +210,20 @@ class ClaudeCLIBackend:
                 failed_attempts += 1
                 last_err = RuntimeError(f"Non-JSON CLI reply (rc={proc.returncode}, attempt={attempt}): {exc}")
                 continue
+            model_usage = row.get("modelUsage") or {}
             if (
                 proc.returncode != 0
                 or row.get("is_error")
                 or row.get("terminal_reason") != "completed"
                 or row.get("permission_denials")
                 or row.get("structured_output") is None
+                or (model_usage and set(model_usage.keys()) != {self.model})
             ):
                 failed_attempts += 1
                 failed_cost += float(row.get("total_cost_usd", 0.0) or 0.0)
                 last_err = RuntimeError(
                     f"CLI failure (rc={proc.returncode}, terminal={row.get('terminal_reason')}, "
-                    f"is_error={row.get('is_error')}, attempt={attempt})"
+                    f"is_error={row.get('is_error')}, models={sorted(model_usage)}, attempt={attempt})"
                 )
                 continue
             usage = row.get("usage") or {}
@@ -220,12 +232,18 @@ class ClaudeCLIBackend:
                 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
             )
             out_toks = int(usage.get("output_tokens", 0) or 0)
+            think_toks = int((usage.get("output_tokens_details") or {}).get("thinking_tokens", 0) or 0)
             cost = float(row.get("total_cost_usd", 0.0) or 0.0) + failed_cost
             receipt = {
                 "cache_key": key,
                 "model": self.model,
                 "structured_output": row["structured_output"],
-                "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "raw": usage},
+                "usage": {
+                    "input_tokens": in_toks,
+                    "output_tokens": out_toks,
+                    "thinking_tokens": think_toks,
+                    "raw": usage,
+                },
                 "total_cost_usd": cost,
                 "wall_s": dt,
                 "attempts": attempt + 1,
@@ -390,6 +408,7 @@ def llm_multi_interpretations(
             "llm_failed_attempts": int(reply.get("failed_attempts", 0)) if isinstance(reply, dict) else 0,
             "llm_input_tokens": int(usage.get("input_tokens", 0)),
             "llm_output_tokens": int(usage.get("output_tokens", 0)),
+            "llm_thinking_tokens": int(usage.get("thinking_tokens", 0)),
             "llm_cost_usd": live_cost,
             "llm_replayed_cost_usd": rep_cost,
             "encode_calls": enc_calls,
@@ -498,6 +517,7 @@ def llm_followup_needs(
             "llm_failed_attempts": int(reply.get("failed_attempts", 0)) if isinstance(reply, dict) else 0,
             "llm_input_tokens": int(usage.get("input_tokens", 0)),
             "llm_output_tokens": int(usage.get("output_tokens", 0)),
+            "llm_thinking_tokens": int(usage.get("thinking_tokens", 0)),
             "llm_cost_usd": live_cost,
             "llm_replayed_cost_usd": rep_cost,
             "encode_calls": enc_calls,
