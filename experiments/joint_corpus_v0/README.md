@@ -27,7 +27,24 @@ The anchor and world files are write-once. Use a fresh output directory for a ne
 
 ## Harness interface
 
-Python: `from joint_world import World; world = World('states/world-r34.npz'); result = world.query('jupyterlab', hops=4)`. The world is resident, reusable, and accepts structured queries without corpus/anchor access. Or start `python joint_world.py serve states/world-r34.npz` once and send newline-delimited JSON requests `{"root":"jupyterlab","hops":4}` or `{"root":"traitlets","hops":3,"direction":"dependents"}`. It returns one JSON reply per request. `targets` contains positive bounded-walk counts, not unique paths or installed dependency resolutions. `witness` is a separate exact, post-answer path audit using the pinned source snapshot; it never supplies an answer on behalf of the latent reader. The server has no diagnostic or ablation fields. No Irys production integration, MCP transport, network service, or natural-language frontend has been implemented.
+Python: `from joint_world import World; world = World('states/world-r34.npz'); result = world.query('jupyterlab', hops=4)`. The world is resident, reusable, and accepts structured queries without corpus/anchor access. Or start `python joint_world.py serve states/world-r34.npz` once and send newline-delimited JSON requests `{"root":"jupyterlab","hops":4}` or `{"root":"traitlets","hops":3,"direction":"dependents"}`. It returns one JSON reply per request. `targets` contains positive bounded-walk counts, not unique paths or installed dependency resolutions. `witness` is a separate exact, post-answer path audit using the pinned source snapshot; it never supplies an answer on behalf of the latent reader. The server has no diagnostic or ablation fields. No Irys production deployment, MCP transport, network service, or natural-language frontend has been implemented.
+
+A provider-neutral local function-call adapter is available in `harness_tool.py`. From the repository root, after building the state as above:
+
+```python
+from experiments.joint_corpus_v0.harness_tool import DependencyTool
+
+tool = DependencyTool(
+    'experiments/joint_corpus_v0/states/world-r34.npz',
+    '8811c5d565ea30124b89e4faefda1c315f17f74f5c90d2f70bd08b4c1fbccc8e',
+)
+definition = tool.definition()  # function schema for the host harness
+result = tool.call('lsr_dependency_world', {
+    'root': 'jupyterlab', 'hops': 4, 'direction': 'dependencies'
+})
+```
+
+Run `python -m pytest -q --import-mode=importlib experiments/joint_corpus_v0/test_harness_tool.py` after building the state. The adapter test passed all 648 structured calls after removing its own state-file copy, rejected wrong pins and invalid calls, and verified the returned recurrence/source-replay fields. It validates the function-call boundary, not natural-language tool selection.
 
 ## Architecture and evidence
 

@@ -2,9 +2,29 @@
 
 Build one model that reasons over a changing multimodal corpus in a persistent latent space. Swarms maintain that same space before future questions arrive. Memory is optional in the same call. The model should return grounded findings, conflicts, and consequential unknowns, with exact sources available when needed. [Goal and anti-drift rules](GOAL.md)
 
-## Current status
+## Working prototype: joint-corpus reasoning
 
-**Learned evaluation is blocked.** The four-case independent ordinary-reader gate is frozen and unrun. Resume requires explicit one-time owner authorization and the custodian's input-only JSON. The grader stays with the independent custodian. The existing Linux/Qwen controller profile needs requalification before launch. Confirm a policy-compliant backend, the 12 GiB free-RAM floor on the actual host, and a hard process deadline before any run. [Independent protocol](docs/INDEPENDENT_ORDINARY_GATE_AND_SCALAR_BOUNDARY.md#four-fresh-ordinary-reader-cases-frozen-out-of-band) · [Controller contract](docs/CONTEXT_TOOL.md#running-the-four-case-ordinary-calibration)
+LSR now has a runnable whole-corpus numerical reasoning engine for software dependency analysis. It builds a single persistent representation from the complete active base dependency relation of a captured JupyterLab corpus, performs multi-hop forward and reverse reasoning inside that representation, and retains source-linked evidence for audit.
+
+| Verified result | Joint corpus V0 |
+|---|---:|
+| Package manifests / captured dependency declarations | 81 / 694 |
+| Active dependency links | 138 |
+| Exact query-set matches against a warm graph solver | 648/648 |
+| Exact bounded walk-count matches | 52,488/52,488 |
+| Exact query-set matches with latent recurrence disabled | 381/648 |
+| Query-time source replays | 0 |
+| Revised query sets after a hypothetical declaration withdrawal | 24 |
+
+The same resident world supports multiple queries, query-blind rank refinement, and source-versioned rebuilds with historical reads. A function-call adapter exposes the admitted world to agent harnesses. Its separate test passed all 648 structured calls against the resident engine after deleting the adapter's on-disk state copy.
+
+**[Run the prototype](experiments/joint_corpus_v0/README.md) · [Implementation](experiments/joint_corpus_v0/joint_world.py) · [Harness adapter](experiments/joint_corpus_v0/harness_tool.py) · [Reproduction results](experiments/joint_corpus_v0/test_results.json)**
+
+This is a domain-specific spectral implementation: its parser, relation semantics and entity addresses are supplied; general document understanding, learned task addressing and production integration are subsequent milestones. The comparison establishes exact parity on the enumerated dependency task panel, not statistical generalization or a speed advantage.
+
+## Broader research status
+
+**Independent semantic-reader evaluation: pending authorized execution.** The four-case independent ordinary-reader gate is frozen and unrun. Resume requires explicit one-time owner authorization and the custodian's input-only JSON. The grader stays with the independent custodian. The existing Linux/Qwen controller profile needs requalification before launch. Confirm a policy-compliant backend, the 12 GiB free-RAM floor on the actual host, and a hard process deadline before any run. [Independent protocol](docs/INDEPENDENT_ORDINARY_GATE_AND_SCALAR_BOUNDARY.md#four-fresh-ordinary-reader-cases-frozen-out-of-band) · [Controller contract](docs/CONTEXT_TOOL.md#running-the-four-case-ordinary-calibration)
 
 | Evidence | Scope |
 |---|---|
