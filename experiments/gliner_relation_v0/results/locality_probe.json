@@ -1,0 +1,459 @@
+{
+  "format": "gliner-relation-locality-diagnostic-v1",
+  "created_at": "2026-12-01T15:59:03.807057+00:00",
+  "model_pin": "fastino/gliner2.5-small-v1@b5d42bf7dc7d01c40304ae4ed43c2f13c325a75b;gliner2@5be80525b648a2fb20246958421b885ae9e49fbb",
+  "fixture_sha256": {
+    "corpus.json": "96533605fb6924a914014422a28c3f677174ef376795b3b1cb4ed18bef15072d",
+    "tasks.json": "d3a3cb54afefb1323d47f135d4b7ebcc2b9663f91f7369b8ab950a1cde6fd889"
+  },
+  "threads": 2,
+  "model_load_seconds": 6.650509859000522,
+  "scope": "Post-failure diagnosis on the original development panel; no acceptance-rule change",
+  "status": "isolated_complete",
+  "isolated_sources": [
+    {
+      "source_id": "nasa_artemis_crew_2023",
+      "encoder_calls": 1,
+      "seconds": 0.3081171909998375,
+      "threshold": 0.5,
+      "predictions": [],
+      "quality": {
+        "gold_edges": 6,
+        "predicted_edges": 0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 6,
+        "strict_locator_tp": 0,
+        "missing_gold": [
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Reid Wiseman",
+            "relation": "crew member of",
+            "tail": "Artemis II",
+            "head_start": 427,
+            "head_end": 439,
+            "tail_start": 107,
+            "tail_end": 117
+          },
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Victor Glover",
+            "relation": "crew member of",
+            "tail": "Artemis II",
+            "head_start": 447,
+            "head_end": 460,
+            "tail_start": 107,
+            "tail_end": 117
+          },
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Christina Hammock Koch",
+            "relation": "crew member of",
+            "tail": "Artemis II",
+            "head_start": 483,
+            "head_end": 505,
+            "tail_start": 107,
+            "tail_end": 117
+          },
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Jeremy Hansen",
+            "relation": "crew member of",
+            "tail": "Artemis II",
+            "head_start": 532,
+            "head_end": 545,
+            "tail_start": 107,
+            "tail_end": 117
+          },
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Artemis II",
+            "relation": "commanded by",
+            "tail": "Reid Wiseman",
+            "head_start": 107,
+            "head_end": 117,
+            "tail_start": 427,
+            "tail_end": 439
+          },
+          {
+            "source_id": "nasa_artemis_crew_2023",
+            "head": "Artemis II",
+            "relation": "piloted by",
+            "tail": "Victor Glover",
+            "head_start": 107,
+            "head_end": 117,
+            "tail_start": 447,
+            "tail_end": 460
+          }
+        ],
+        "extra_predictions": []
+      }
+    },
+    {
+      "source_id": "nasa_artemis_vehicle_2023",
+      "encoder_calls": 1,
+      "seconds": 0.10835075200066058,
+      "threshold": 0.5,
+      "predictions": [],
+      "quality": {
+        "gold_edges": 2,
+        "predicted_edges": 0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 2,
+        "strict_locator_tp": 0,
+        "missing_gold": [
+          {
+            "source_id": "nasa_artemis_vehicle_2023",
+            "head": "Artemis II",
+            "relation": "uses spacecraft",
+            "tail": "Orion",
+            "head_start": 0,
+            "head_end": 10,
+            "tail_start": 129,
+            "tail_end": 134
+          },
+          {
+            "source_id": "nasa_artemis_vehicle_2023",
+            "head": "Orion",
+            "relation": "spacecraft used by",
+            "tail": "Artemis II",
+            "head_start": 129,
+            "head_end": 134,
+            "tail_start": 0,
+            "tail_end": 10
+          }
+        ],
+        "extra_predictions": []
+      }
+    },
+    {
+      "source_id": "nasa_apollo_crew_2013",
+      "encoder_calls": 1,
+      "seconds": 0.08708967400070833,
+      "threshold": 0.5,
+      "predictions": [],
+      "quality": {
+        "gold_edges": 6,
+        "predicted_edges": 0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 6,
+        "strict_locator_tp": 0,
+        "missing_gold": [
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Neil A. Armstrong",
+            "relation": "crew member of",
+            "tail": "Apollo 11",
+            "head_start": 83,
+            "head_end": 100,
+            "tail_start": 27,
+            "tail_end": 36
+          },
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Michael Collins",
+            "relation": "crew member of",
+            "tail": "Apollo 11",
+            "head_start": 113,
+            "head_end": 128,
+            "tail_start": 27,
+            "tail_end": 36
+          },
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Edwin E. Aldrin Jr.",
+            "relation": "crew member of",
+            "tail": "Apollo 11",
+            "head_start": 156,
+            "head_end": 175,
+            "tail_start": 27,
+            "tail_end": 36
+          },
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Apollo 11",
+            "relation": "commanded by",
+            "tail": "Neil A. Armstrong",
+            "head_start": 27,
+            "head_end": 36,
+            "tail_start": 83,
+            "tail_end": 100
+          },
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Apollo 11",
+            "relation": "piloted by",
+            "tail": "Michael Collins",
+            "head_start": 27,
+            "head_end": 36,
+            "tail_start": 113,
+            "tail_end": 128
+          },
+          {
+            "source_id": "nasa_apollo_crew_2013",
+            "head": "Apollo 11",
+            "relation": "piloted by",
+            "tail": "Edwin E. Aldrin Jr.",
+            "head_start": 27,
+            "head_end": 36,
+            "tail_start": 156,
+            "tail_end": 175
+          }
+        ],
+        "extra_predictions": []
+      }
+    },
+    {
+      "source_id": "nasa_apollo_vehicle_overview",
+      "encoder_calls": 1,
+      "seconds": 0.12956624100024783,
+      "threshold": 0.5,
+      "predictions": [],
+      "quality": {
+        "gold_edges": 4,
+        "predicted_edges": 0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 4,
+        "strict_locator_tp": 0,
+        "missing_gold": [
+          {
+            "source_id": "nasa_apollo_vehicle_overview",
+            "head": "Apollo 11",
+            "relation": "uses spacecraft",
+            "tail": "Columbia",
+            "head_start": 148,
+            "head_end": 157,
+            "tail_start": 223,
+            "tail_end": 231
+          },
+          {
+            "source_id": "nasa_apollo_vehicle_overview",
+            "head": "Columbia",
+            "relation": "spacecraft used by",
+            "tail": "Apollo 11",
+            "head_start": 223,
+            "head_end": 231,
+            "tail_start": 148,
+            "tail_end": 157
+          },
+          {
+            "source_id": "nasa_apollo_vehicle_overview",
+            "head": "Apollo 11",
+            "relation": "uses spacecraft",
+            "tail": "Eagle",
+            "head_start": 148,
+            "head_end": 157,
+            "tail_start": 354,
+            "tail_end": 359
+          },
+          {
+            "source_id": "nasa_apollo_vehicle_overview",
+            "head": "Eagle",
+            "relation": "spacecraft used by",
+            "tail": "Apollo 11",
+            "head_start": 354,
+            "head_end": 359,
+            "tail_start": 148,
+            "tail_end": 157
+          }
+        ],
+        "extra_predictions": []
+      }
+    }
+  ],
+  "isolated_quality": {
+    "gold_edges": 18,
+    "predicted_edges": 0,
+    "tp": 0,
+    "fp": 0,
+    "fn": 18,
+    "strict_locator_tp": 0,
+    "missing_gold": [
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Reid Wiseman",
+        "relation": "crew member of",
+        "tail": "Artemis II",
+        "head_start": 427,
+        "head_end": 439,
+        "tail_start": 107,
+        "tail_end": 117
+      },
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Victor Glover",
+        "relation": "crew member of",
+        "tail": "Artemis II",
+        "head_start": 447,
+        "head_end": 460,
+        "tail_start": 107,
+        "tail_end": 117
+      },
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Christina Hammock Koch",
+        "relation": "crew member of",
+        "tail": "Artemis II",
+        "head_start": 483,
+        "head_end": 505,
+        "tail_start": 107,
+        "tail_end": 117
+      },
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Jeremy Hansen",
+        "relation": "crew member of",
+        "tail": "Artemis II",
+        "head_start": 532,
+        "head_end": 545,
+        "tail_start": 107,
+        "tail_end": 117
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Neil A. Armstrong",
+        "relation": "crew member of",
+        "tail": "Apollo 11",
+        "head_start": 83,
+        "head_end": 100,
+        "tail_start": 27,
+        "tail_end": 36
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Michael Collins",
+        "relation": "crew member of",
+        "tail": "Apollo 11",
+        "head_start": 113,
+        "head_end": 128,
+        "tail_start": 27,
+        "tail_end": 36
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Edwin E. Aldrin Jr.",
+        "relation": "crew member of",
+        "tail": "Apollo 11",
+        "head_start": 156,
+        "head_end": 175,
+        "tail_start": 27,
+        "tail_end": 36
+      },
+      {
+        "source_id": "nasa_artemis_vehicle_2023",
+        "head": "Artemis II",
+        "relation": "uses spacecraft",
+        "tail": "Orion",
+        "head_start": 0,
+        "head_end": 10,
+        "tail_start": 129,
+        "tail_end": 134
+      },
+      {
+        "source_id": "nasa_artemis_vehicle_2023",
+        "head": "Orion",
+        "relation": "spacecraft used by",
+        "tail": "Artemis II",
+        "head_start": 129,
+        "head_end": 134,
+        "tail_start": 0,
+        "tail_end": 10
+      },
+      {
+        "source_id": "nasa_apollo_vehicle_overview",
+        "head": "Apollo 11",
+        "relation": "uses spacecraft",
+        "tail": "Columbia",
+        "head_start": 148,
+        "head_end": 157,
+        "tail_start": 223,
+        "tail_end": 231
+      },
+      {
+        "source_id": "nasa_apollo_vehicle_overview",
+        "head": "Columbia",
+        "relation": "spacecraft used by",
+        "tail": "Apollo 11",
+        "head_start": 223,
+        "head_end": 231,
+        "tail_start": 148,
+        "tail_end": 157
+      },
+      {
+        "source_id": "nasa_apollo_vehicle_overview",
+        "head": "Apollo 11",
+        "relation": "uses spacecraft",
+        "tail": "Eagle",
+        "head_start": 148,
+        "head_end": 157,
+        "tail_start": 354,
+        "tail_end": 359
+      },
+      {
+        "source_id": "nasa_apollo_vehicle_overview",
+        "head": "Eagle",
+        "relation": "spacecraft used by",
+        "tail": "Apollo 11",
+        "head_start": 354,
+        "head_end": 359,
+        "tail_start": 148,
+        "tail_end": 157
+      },
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Artemis II",
+        "relation": "commanded by",
+        "tail": "Reid Wiseman",
+        "head_start": 107,
+        "head_end": 117,
+        "tail_start": 427,
+        "tail_end": 439
+      },
+      {
+        "source_id": "nasa_artemis_crew_2023",
+        "head": "Artemis II",
+        "relation": "piloted by",
+        "tail": "Victor Glover",
+        "head_start": 107,
+        "head_end": 117,
+        "tail_start": 447,
+        "tail_end": 460
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Apollo 11",
+        "relation": "commanded by",
+        "tail": "Neil A. Armstrong",
+        "head_start": 27,
+        "head_end": 36,
+        "tail_start": 83,
+        "tail_end": 100
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Apollo 11",
+        "relation": "piloted by",
+        "tail": "Michael Collins",
+        "head_start": 27,
+        "head_end": 36,
+        "tail_start": 113,
+        "tail_end": 128
+      },
+      {
+        "source_id": "nasa_apollo_crew_2013",
+        "head": "Apollo 11",
+        "relation": "piloted by",
+        "tail": "Edwin E. Aldrin Jr.",
+        "head_start": 27,
+        "head_end": 36,
+        "tail_start": 156,
+        "tail_end": 175
+      }
+    ],
+    "extra_predictions": []
+  },
+  "source_local_joint_head_required": false
+}

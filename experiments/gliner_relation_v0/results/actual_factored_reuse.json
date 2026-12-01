@@ -1,0 +1,68 @@
+{
+  "format": "actual-relex-factored-qualification-v1",
+  "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+  "world_pin": "2daf2ec26e3bfc6b1c9ddc8b3693b1b503a519a4fdde23ebe9b83139c6d91c15",
+  "peer_commit": "0f536055c09ac4bc6bee4b533815241dbf15da87",
+  "peer_source_sha256": "a37fe9472cfac1fdc4215f050c8732a8ded9163e7171ed325cf788f9b0e3fdbe",
+  "endpoint_count": 13,
+  "endpoint_width": 768,
+  "hidden_width": 3072,
+  "predicate_count": 5,
+  "directed_pairs": 156,
+  "logits_compared": 780,
+  "block_size": 256,
+  "full_native_pair_roster_preserved": true,
+  "max_abs_logit_error": 8.58306884765625e-06,
+  "native_block_max_abs_error": 0.0,
+  "mean_abs_logit_error": 1.5499117580475286e-06,
+  "native_calibrated_threshold_flips_at_0_5": 0,
+  "native_min_distance_from_0_5": 0.008788764476776123,
+  "required_max_abs_error": 1e-05,
+  "numeric_gate_pass": true,
+  "native_block_cost": {
+    "observations_seconds": [
+      0.014105347000622714,
+      0.01423566099947493,
+      0.014222281000002113,
+      0.013603342999886081,
+      0.013671683999746165
+    ],
+    "median_seconds": 0.014105347000622714
+  },
+  "factored_including_construction_cost": {
+    "observations_seconds": [
+      0.0281027159999212,
+      0.025361956999404356,
+      0.026556118999906175,
+      0.025233676999960153,
+      0.02757269800076756
+    ],
+    "median_seconds": 0.026556118999906175
+  },
+  "factored_reused_cost": {
+    "observations_seconds": [
+      0.0014615299996876274,
+      0.0010183009999309434,
+      0.0008842819997880724,
+      0.0009479680002186797,
+      0.0010867729997698916
+    ],
+    "median_seconds": 0.0010183009999309434
+  },
+  "factored_construction_seconds": 0.027222058000006655,
+  "factored_resident_tensor_bytes": 393236,
+  "native_macs": 1104749568,
+  "factored_macs": 75538176,
+  "calculated_mac_ratio": 14.625049564342142,
+  "measured_head_time_ratio": 0.53115242482053,
+  "measured_reused_head_time_ratio": 13.85184439726493,
+  "corpus_encoder_calls": 0,
+  "source_reads": 0,
+  "replay_counters": {
+    "encoder_attempts": 0,
+    "tokenizer_attempts": 0
+  },
+  "serving_head_changed": false,
+  "decision": "Eligible only for a separately measured numerical optimization; semantic qualification remains independent.",
+  "scope": "Actual pinned checkpoint and this admitted world only; no universal fp32 error bound or end-to-end speedup."
+}

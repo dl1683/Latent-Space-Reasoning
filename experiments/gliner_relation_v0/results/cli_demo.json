@@ -1,0 +1,413 @@
+{
+  "format": "resident-relation-cli-demo-v1",
+  "backend": "relex",
+  "scope": "Integration example selected after the frozen benchmark; not a new quality result.",
+  "wall_seconds_including_process_and_model_load": 10.008388578999984,
+  "source_sha256": "96533605fb6924a914014422a28c3f677174ef376795b3b1cb4ed18bef15072d",
+  "requests": [
+    {
+      "id": "one-hop-numeric",
+      "op": "query",
+      "seed": "Apollo 11",
+      "path": [
+        "piloted by"
+      ],
+      "minimum_score": 0.5
+    },
+    {
+      "id": "two-hop-numeric",
+      "op": "query",
+      "seed": "Columbia",
+      "path": [
+        "spacecraft used by",
+        "piloted by"
+      ]
+    },
+    {
+      "id": "before-audit",
+      "op": "status"
+    },
+    {
+      "id": "one-hop-audited",
+      "op": "answer",
+      "seed": "Apollo 11",
+      "path": [
+        "piloted by"
+      ],
+      "minimum_score": 0.5
+    },
+    {
+      "id": "two-hop-audited",
+      "op": "answer",
+      "seed": "Columbia",
+      "path": [
+        "spacecraft used by",
+        "piloted by"
+      ]
+    },
+    {
+      "id": "after-audit",
+      "op": "status"
+    }
+  ],
+  "responses": [
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "seed_identity_sha256": "54749ca6d60a2fee155a9e8817a623f0c4a422d0324b28c5660b2febd7919615",
+        "seed_occurrences": 1,
+        "path": [
+          "piloted by"
+        ],
+        "minimum_score": 0.5,
+        "edge_threshold": null,
+        "binary_edges": false,
+        "updates": [
+          {
+            "update": 1,
+            "relation": "piloted by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 3,
+            "considered_relation_rows": 36,
+            "winning_writes": 3,
+            "state_l1": 1.6153033673763275,
+            "state_sha256": "5882210603ef69fafd33a604c334ae9fb8d8930382d24380c658e1edcd9d46ee"
+          }
+        ],
+        "completed": true,
+        "answers": [
+          {
+            "candidate_id": "3f490db8366cc832072452e5690bdd51b14361d24ace2b16c6cd55408aa80d06",
+            "identity_sha256": "0b14bcf4d2b6337074685b906461b366ef983e15a743d20ce8310433a6c46cc5",
+            "score": 0.650612473487854,
+            "relation_ids": [
+              "c9a99c5190e457826e1cd31c9977d68487286b09d5c9191f97b46a04eb39578e"
+            ]
+          },
+          {
+            "candidate_id": "26d0a74f3f19942d1d4e89c8c25334d16d5b75a8117fa981cbcbac7c937bc76f",
+            "identity_sha256": "2524999d42c7c8608caaafe365f4648677202f02e125abed2cb9ba603b50ae2a",
+            "score": 0.5823389887809753,
+            "relation_ids": [
+              "dc8eaa62ac514a7c4b27699ef89d11f4725b6efcbeebf58e863c75ead213acb7"
+            ]
+          }
+        ],
+        "source_reads": 0,
+        "text_fallbacks": 0,
+        "operator": "explicit_max_product_over_native_directed_relations",
+        "identity_rule": "NFKC_casefold_whitespace_exact_surface_hash",
+        "numeric_seconds": 0.028889664000416815,
+        "native_stats": {
+          "seconds": 0.02650791899941396,
+          "warm_text_encoder_calls": 0,
+          "source_reads": 0,
+          "fallback_calls": 0,
+          "relation_head_calls": 1,
+          "boundary_head_calls": 0,
+          "intervention": "none",
+          "encoder_attempts": 0,
+          "tokenizer_attempts": 0,
+          "context_anchor": "complete-contextual-words",
+          "word_rows_retained": 337,
+          "retained_pair_rows": 180
+        }
+      },
+      "id": "one-hop-numeric"
+    },
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "seed_identity_sha256": "1e103fdeb16ccc3e413269a593820a1353c2f5ce1eae04284aafd0c133a932ef",
+        "seed_occurrences": 1,
+        "path": [
+          "spacecraft used by",
+          "piloted by"
+        ],
+        "minimum_score": 0.25,
+        "edge_threshold": null,
+        "binary_edges": false,
+        "updates": [
+          {
+            "update": 1,
+            "relation": "spacecraft used by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 1,
+            "considered_relation_rows": 36,
+            "winning_writes": 1,
+            "state_l1": 0.03812883794307709,
+            "state_sha256": "2fc572a51368ee6844a20aade3f1756e9662728f25248722e3022937addee8a9"
+          },
+          {
+            "update": 2,
+            "relation": "piloted by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 1,
+            "considered_relation_rows": 36,
+            "winning_writes": 1,
+            "state_l1": 3.3398413151185594e-05,
+            "state_sha256": "91eb28c1b397b06343871e3ca49c0d146092da77e4b03bdb9939b9f8708705f1"
+          }
+        ],
+        "completed": true,
+        "answers": [],
+        "source_reads": 0,
+        "text_fallbacks": 0,
+        "operator": "explicit_max_product_over_native_directed_relations",
+        "identity_rule": "NFKC_casefold_whitespace_exact_surface_hash",
+        "numeric_seconds": 0.027545765000468236,
+        "native_stats": {
+          "seconds": 0.02490504600064014,
+          "warm_text_encoder_calls": 0,
+          "source_reads": 0,
+          "fallback_calls": 0,
+          "relation_head_calls": 1,
+          "boundary_head_calls": 0,
+          "intervention": "none",
+          "encoder_attempts": 0,
+          "tokenizer_attempts": 0,
+          "context_anchor": "complete-contextual-words",
+          "word_rows_retained": 337,
+          "retained_pair_rows": 180
+        }
+      },
+      "id": "two-hop-numeric"
+    },
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "schema": [
+          "crew member of",
+          "uses spacecraft",
+          "spacecraft used by",
+          "commanded by",
+          "piloted by"
+        ],
+        "calls": 3,
+        "source_opens": 0,
+        "source_bytes": 0,
+        "encoder_attempts": 0,
+        "tokenizer_attempts": 0
+      },
+      "id": "before-audit"
+    },
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "seed_identity_sha256": "54749ca6d60a2fee155a9e8817a623f0c4a422d0324b28c5660b2febd7919615",
+        "seed_occurrences": 1,
+        "path": [
+          "piloted by"
+        ],
+        "minimum_score": 0.5,
+        "edge_threshold": null,
+        "binary_edges": false,
+        "updates": [
+          {
+            "update": 1,
+            "relation": "piloted by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 3,
+            "considered_relation_rows": 36,
+            "winning_writes": 3,
+            "state_l1": 1.6153033673763275,
+            "state_sha256": "5882210603ef69fafd33a604c334ae9fb8d8930382d24380c658e1edcd9d46ee"
+          }
+        ],
+        "completed": true,
+        "answers": [
+          {
+            "candidate_id": "3f490db8366cc832072452e5690bdd51b14361d24ace2b16c6cd55408aa80d06",
+            "identity_sha256": "0b14bcf4d2b6337074685b906461b366ef983e15a743d20ce8310433a6c46cc5",
+            "score": 0.650612473487854,
+            "relation_ids": [
+              "c9a99c5190e457826e1cd31c9977d68487286b09d5c9191f97b46a04eb39578e"
+            ],
+            "text": "Edwin E. Aldrin Jr."
+          },
+          {
+            "candidate_id": "26d0a74f3f19942d1d4e89c8c25334d16d5b75a8117fa981cbcbac7c937bc76f",
+            "identity_sha256": "2524999d42c7c8608caaafe365f4648677202f02e125abed2cb9ba603b50ae2a",
+            "score": 0.5823389887809753,
+            "relation_ids": [
+              "dc8eaa62ac514a7c4b27699ef89d11f4725b6efcbeebf58e863c75ead213acb7"
+            ],
+            "text": "Michael Collins"
+          }
+        ],
+        "source_reads": 0,
+        "text_fallbacks": 0,
+        "operator": "explicit_max_product_over_native_directed_relations",
+        "identity_rule": "NFKC_casefold_whitespace_exact_surface_hash",
+        "numeric_seconds": 0.027308673000334238,
+        "native_stats": {
+          "seconds": 0.024736757999562542,
+          "warm_text_encoder_calls": 0,
+          "source_reads": 0,
+          "fallback_calls": 0,
+          "relation_head_calls": 1,
+          "boundary_head_calls": 0,
+          "intervention": "none",
+          "encoder_attempts": 0,
+          "tokenizer_attempts": 0,
+          "context_anchor": "complete-contextual-words",
+          "word_rows_retained": 337,
+          "retained_pair_rows": 180
+        },
+        "audits": [
+          {
+            "candidate": {
+              "source_id": "nasa_apollo_crew_2013",
+              "start": 156,
+              "end": 175,
+              "source_sha256": "4a50c06dbec876101cf8e66ac78a9ea226810b4911912436e51d3f1d500e080a",
+              "identity_sha256": "0b14bcf4d2b6337074685b906461b366ef983e15a743d20ce8310433a6c46cc5",
+              "word_start": 219,
+              "word_end": 225,
+              "id": "3f490db8366cc832072452e5690bdd51b14361d24ace2b16c6cd55408aa80d06",
+              "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d"
+            },
+            "text": "Edwin E. Aldrin Jr."
+          },
+          {
+            "candidate": {
+              "source_id": "nasa_apollo_crew_2013",
+              "start": 27,
+              "end": 36,
+              "source_sha256": "4a50c06dbec876101cf8e66ac78a9ea226810b4911912436e51d3f1d500e080a",
+              "identity_sha256": "54749ca6d60a2fee155a9e8817a623f0c4a422d0324b28c5660b2febd7919615",
+              "word_start": 193,
+              "word_end": 195,
+              "id": "c010219d46d361cd60be2a5d058035763d166aa96aa944f9c0de02fcf5b82a00",
+              "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d"
+            },
+            "text": "Apollo 11"
+          },
+          {
+            "candidate": {
+              "source_id": "nasa_apollo_crew_2013",
+              "start": 113,
+              "end": 128,
+              "source_sha256": "4a50c06dbec876101cf8e66ac78a9ea226810b4911912436e51d3f1d500e080a",
+              "identity_sha256": "2524999d42c7c8608caaafe365f4648677202f02e125abed2cb9ba603b50ae2a",
+              "word_start": 211,
+              "word_end": 213,
+              "id": "26d0a74f3f19942d1d4e89c8c25334d16d5b75a8117fa981cbcbac7c937bc76f",
+              "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d"
+            },
+            "text": "Michael Collins"
+          }
+        ],
+        "audit_source_opens": 1,
+        "audit_seconds": 0.00028315899999142857,
+        "answer_text": "Edwin E. Aldrin Jr.; Michael Collins"
+      },
+      "id": "one-hop-audited"
+    },
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "seed_identity_sha256": "1e103fdeb16ccc3e413269a593820a1353c2f5ce1eae04284aafd0c133a932ef",
+        "seed_occurrences": 1,
+        "path": [
+          "spacecraft used by",
+          "piloted by"
+        ],
+        "minimum_score": 0.25,
+        "edge_threshold": null,
+        "binary_edges": false,
+        "updates": [
+          {
+            "update": 1,
+            "relation": "spacecraft used by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 1,
+            "considered_relation_rows": 36,
+            "winning_writes": 1,
+            "state_l1": 0.03812883794307709,
+            "state_sha256": "2fc572a51368ee6844a20aade3f1756e9662728f25248722e3022937addee8a9"
+          },
+          {
+            "update": 2,
+            "relation": "piloted by",
+            "input_nonzero": 1,
+            "transported_nonzero": 1,
+            "output_nonzero": 1,
+            "considered_relation_rows": 36,
+            "winning_writes": 1,
+            "state_l1": 3.3398413151185594e-05,
+            "state_sha256": "91eb28c1b397b06343871e3ca49c0d146092da77e4b03bdb9939b9f8708705f1"
+          }
+        ],
+        "completed": true,
+        "answers": [],
+        "source_reads": 0,
+        "text_fallbacks": 0,
+        "operator": "explicit_max_product_over_native_directed_relations",
+        "identity_rule": "NFKC_casefold_whitespace_exact_surface_hash",
+        "numeric_seconds": 0.027218621000429266,
+        "native_stats": {
+          "seconds": 0.024668997999469866,
+          "warm_text_encoder_calls": 0,
+          "source_reads": 0,
+          "fallback_calls": 0,
+          "relation_head_calls": 1,
+          "boundary_head_calls": 0,
+          "intervention": "none",
+          "encoder_attempts": 0,
+          "tokenizer_attempts": 0,
+          "context_anchor": "complete-contextual-words",
+          "word_rows_retained": 337,
+          "retained_pair_rows": 180
+        },
+        "audits": [],
+        "audit_source_opens": 1,
+        "audit_seconds": 0.00028110599942010595,
+        "answer_text": "No supported answer passed the fixed relation path."
+      },
+      "id": "two-hop-audited"
+    },
+    {
+      "ok": true,
+      "result": {
+        "world_pin": "d6e326398e30ab6bd5c3edcacdf5505b2eaaa6c14942cb3b2c661ee0262c2a3d",
+        "model_pin": "knowledgator/gliner-relex-base-v1.0@e6a880049a19c5cc222a7a479c32e84b0d8cdd9a;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38",
+        "schema": [
+          "crew member of",
+          "uses spacecraft",
+          "spacecraft used by",
+          "commanded by",
+          "piloted by"
+        ],
+        "calls": 6,
+        "source_opens": 2,
+        "source_bytes": 15694,
+        "encoder_attempts": 0,
+        "tokenizer_attempts": 0
+      },
+      "id": "after-audit"
+    }
+  ],
+  "numeric_queries_before_audit": 2,
+  "source_opens_before_audit": 0,
+  "source_opens_after_audit": 2,
+  "encoder_attempts": 0,
+  "tokenizer_attempts": 0,
+  "audit_did_not_change_numeric_answers": true,
+  "two_numeric_updates_observed": true
+}

@@ -1,0 +1,9 @@
+# Install the CPU Torch wheel separately as documented in README.md.
+transformers==4.57.0
+numpy==2.5.5
+pydantic==2.14.4
+protobuf==7.36.2
+safetensors==0.8.0
+gliner2 @ git+https://github.com/fastino-ai/GLiNER2.git@5be80525b648a2fb20246958421b885ae9e49fbb
+gliner @ git+https://github.com/urchade/GLiNER.git@beb41b3839267952d0f063c04dd6236e9fd93a38
+sentencepiece==0.2.3
