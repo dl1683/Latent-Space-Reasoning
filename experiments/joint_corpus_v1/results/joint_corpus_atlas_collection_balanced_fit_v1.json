@@ -1,0 +1,623 @@
+{
+  "inputs": {
+    "analysis_implementation": {
+      "atlas_eval_file": "atlas_eval.py",
+      "atlas_eval_sha256": "9600db3a769a203250a5940843444fcf497ca7b21f3ce894c1cc9f569bb7100f",
+      "atlas_file": "atlas.py",
+      "atlas_sha256": "5c4774fce6b20483af5c68e81189980573cec7e81122284a0bdfcff49e3f1034",
+      "bootstrap_helper_file": "rank_sweep_bootstrap.py",
+      "bootstrap_helper_sha256": "f8984ecb44ac7d63acc1b9552139e8a55174848f6201db525d262f31d397722b",
+      "file": "collection_balanced_fit.py",
+      "numpy_version": "2.3.5",
+      "sha256": "1eb8bc784f6b4bbedeee400b9343f14995f13d47b2bf0db7c166d49873a3487b",
+      "torch_version": "2.12.0+cu130"
+    },
+    "dataset_embedding_caches": {
+      "arguana": {
+        "cache_file": "arguana-v2-9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f.npz",
+        "cache_key": "9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f",
+        "cache_sha256": "a2c9b984ef7132eddea60002704810c77b8429792b094fb5b522c135a89c328f"
+      },
+      "nano_hotpotqa": {
+        "cache_file": "nano_hotpotqa-v2-0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d.npz",
+        "cache_key": "0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d",
+        "cache_sha256": "e02f0f7bc959dbe347bb7e521b1c96b16e20131433a610412ce6ad1f33b5f91a"
+      },
+      "nfcorpus": {
+        "cache_file": "nfcorpus-v2-01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e.npz",
+        "cache_key": "01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e",
+        "cache_sha256": "0f260a08e9e1ad2fa6cf252dcaea225dd5695835170a3788b992211b675f6cbf"
+      },
+      "scifact": {
+        "cache_file": "scifact-v2-1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7.npz",
+        "cache_key": "1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7",
+        "cache_sha256": "2d63c3fecea29b0aa8b6ca45d8201b2e5dfd9bdc001ea683a4f5aecadbf2ce9f"
+      }
+    },
+    "paired_bootstrap_file": "joint_corpus_atlas_rank_sweep_v2_bootstrap.json",
+    "paired_bootstrap_sha256": "dbb6105606ea4c6e4572ff8556db71ca486c9690eed09fc8ff5545a2c309dde7",
+    "seed_sensitivity_file": "joint_corpus_atlas_random_projection_seed_sensitivity_v1.json",
+    "seed_sensitivity_sha256": "5ac2abb87f9865a21658d2ae3d1aa394c21f427af20b48c1dd528781a2b32ef7",
+    "sweep_file": "joint_corpus_atlas_rank_sweep_v2.json",
+    "sweep_sha256": "af1902778c933af50c863dac2647518accddab7b954cfe81548dbdfd73327554"
+  },
+  "protocol": {
+    "bootstrap": {
+      "conditioning": "conditional on the pinned document embeddings, fixed corpus mixture, fitted maps, and held-out query populations",
+      "limitations": [
+        "Intervals do not include fit-corpus sampling, embedding, map-fit, or collection-selection uncertainty.",
+        "The four public datasets do not establish performance on arbitrary corpora or answer quality.",
+        "Collection-balanced weighting is a design choice; NanoHotpotQA has only 10 held-out queries and receives 25% of the equal-collection qrel estimand."
+      ],
+      "pairing": "the same sampled queries are used for pooled/balanced fits and all tested ranks",
+      "ranks": {
+        "128": {
+          "balanced_minus_pooled": {
+            "mean_collection_dense_top10_candidate_recall_at_100": {
+              "ci95_percentile": [
+                -0.0010596847977892316,
+                0.0006549716809973738
+              ],
+              "estimate": -0.00021942131637507972,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "mean_collection_micro_qrel_recall_at_100": {
+              "ci95_percentile": [
+                -0.0011645270864435898,
+                0.00030501439598557814
+              ],
+              "estimate": -0.0004030925551866135,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "pooled_gold_micro_recall_at_100": {
+              "ci95_percentile": [
+                -0.002276138251439165,
+                0.0005972065779777309
+              ],
+              "estimate": -0.0008523535503139022,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "query_weighted_dense_top10_candidate_recall_at_100": {
+              "ci95_percentile": [
+                -0.000934119960668503,
+                0.00044247787610607325
+              ],
+              "estimate": -0.0002467404129793529,
+              "units": "fraction; multiply by 100 for percentage points"
+            }
+          }
+        },
+        "256": {
+          "balanced_minus_pooled": {
+            "mean_collection_dense_top10_candidate_recall_at_100": {
+              "ci95_percentile": [
+                -0.0008810629514963697,
+                -0.0001547987616098423
+              ],
+              "estimate": -0.0004785819401444801,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "mean_collection_micro_qrel_recall_at_100": {
+              "ci95_percentile": [
+                -0.003235766692461878,
+                -0.0004934818651242068
+              ],
+              "estimate": -0.0015052671744894793,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "pooled_gold_micro_recall_at_100": {
+              "ci95_percentile": [
+                -0.004099638760701731,
+                -0.0014849286762658221
+              ],
+              "estimate": -0.0027547620718387455,
+              "units": "fraction; multiply by 100 for percentage points"
+            },
+            "query_weighted_dense_top10_candidate_recall_at_100": {
+              "ci95_percentile": [
+                -0.0005408062930187807,
+                -9.832841691237437e-05
+              ],
+              "estimate": -0.00029644542772861663,
+              "units": "fraction; multiply by 100 for percentage points"
+            }
+          }
+        }
+      },
+      "replicates": 10000,
+      "resampling_unit": "held-out query cluster within each fixed collection; all qrel rows for a query stay together",
+      "seed": 20261201
+    },
+    "candidate_metric": "mean per-query fraction of dense Qwen top-10 retained in the top-100 joined Atlas shortlist",
+    "evaluation_collections": [
+      "scifact",
+      "nfcorpus",
+      "nano_hotpotqa",
+      "arguana"
+    ],
+    "fit_corpora": [
+      "scifact",
+      "nfcorpus",
+      "nano_hotpotqa"
+    ],
+    "fit_objective": "PCA under a uniform collection mixture: choose a collection uniformly, then a passage uniformly; covariance includes within- and between-collection means.",
+    "limitations": [
+      "The weighted map changes only the unsupervised PCA fit objective; embeddings, documents, queries, qrels, and Atlas slot count remain fixed.",
+      "The paired query intervals are conditional on the already-fitted maps, fit corpora, and four fixed held-out collections.",
+      "NanoHotpotQA has 10 held-out queries and 20 positive qrel rows but receives 25% of the equal-collection estimand.",
+      "Cross-collection candidates are unjudged; the qrel analysis is not an arbitrary-corpus quality claim.",
+      "This is a low-rank retrieval/control experiment, not evidence of answer quality or persistent latent-world reasoning."
+    ],
+    "mean_collection_qrel_metric": "arithmetic mean of four collection-specific qrel micro recalls, equal 25% weight each",
+    "qrel_metric": "micro recall over positive qrel rows local to each collection, retrieved from the top 100 in the full joined candidate universe",
+    "query_evaluation_splits": {
+      "arguana": "MTEB test qrels; ArguAna documents are in the joined index but excluded from PCA fitting",
+      "nano_hotpotqa": "SHA256(query_id).digest()[0] mod 5 == 0; not an official test split; all NanoHotpotQA documents participate in the unsupervised fit and joined index",
+      "nfcorpus": "MTEB test qrels; all NFCorpus corpus documents participate in the unsupervised fit and joined index",
+      "scifact": "MTEB test qrels; all SciFact corpus documents participate in the unsupervised fit and joined index"
+    },
+    "query_qrel_support": {
+      "arguana": {
+        "positive_qrel_rows": 1401,
+        "queries_with_positive_qrels": 1401
+      },
+      "nano_hotpotqa": {
+        "positive_qrel_rows": 20,
+        "queries_with_positive_qrels": 10
+      },
+      "nfcorpus": {
+        "positive_qrel_rows": 12334,
+        "queries_with_positive_qrels": 323
+      },
+      "scifact": {
+        "positive_qrel_rows": 339,
+        "queries_with_positive_qrels": 300
+      }
+    },
+    "query_strata": {
+      "arguana": {
+        "documents": 8674,
+        "heldout_queries": 1401
+      },
+      "nano_hotpotqa": {
+        "documents": 5090,
+        "heldout_queries": 10
+      },
+      "nfcorpus": {
+        "documents": 3633,
+        "heldout_queries": 323
+      },
+      "scifact": {
+        "documents": 5183,
+        "heldout_queries": 300
+      }
+    },
+    "ranks": [
+      128,
+      256
+    ],
+    "shortlist_size": 100,
+    "slot_count": 48,
+    "stored_document_code_dtype": "float16"
+  },
+  "ranks": {
+    "128": {
+      "balanced_evaluator_parity": {
+        "checks": {
+          "balanced_candidate_recall": 1.1102230246251565e-16,
+          "balanced_qrel_micro": 0.0,
+          "dense_qrel_micro": 0.0,
+          "qrel_support": 0
+        },
+        "max_abs_metric_error": 1.1102230246251565e-16,
+        "status": "matched"
+      },
+      "collection_balanced_pca_generation": {
+        "generation_id": "1796159547878571300-91b97ca8f12c",
+        "manifest_sha256": "e06ab5947298df4b4b1b04bfa821f9dc0becdcd906660e5524e43cfc1476c809"
+      },
+      "fit": {
+        "collection_rows": {
+          "nano_hotpotqa": 5090,
+          "nfcorpus": 3633,
+          "scifact": 5183
+        },
+        "collection_weights": {
+          "nano_hotpotqa": 0.3333333333333333,
+          "nfcorpus": 0.3333333333333333,
+          "scifact": 0.3333333333333333
+        },
+        "components_sha256": "b382876709c2e4278dfbbeedf3a49635a18f9349e6b7932432a5aa8b251130d2",
+        "explained_variance_ratio": 0.6792133450508118,
+        "input_width": 1024,
+        "mean_sha256": "2ab176f7dddbd5a5a20201e52e18bbe752c99a7431aa133df13de8adc4ed751a",
+        "objective": "PCA of a uniform mixture over the listed collections; includes within- and between-collection covariance",
+        "rank": 128
+      },
+      "point_estimates": {
+        "collection_balanced_pca": {
+          "mean_collection_dense_top10_candidate_recall_at_100": 0.9838687713110714,
+          "mean_collection_micro_qrel_recall_at_100": 0.7708915201004574,
+          "per_collection": {
+            "arguana": {
+              "dense_top10_candidate_recall_at_100": 0.9923625981441827,
+              "gold_micro_recall_at_100": 0.9885795860099929,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "dense_top10_candidate_recall_at_100": 0.9800000000000001,
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "dense_top10_candidate_recall_at_100": 0.9724458204334366,
+              "gold_micro_recall_at_100": 0.15988324955407815,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "dense_top10_candidate_recall_at_100": 0.9906666666666666,
+              "gold_micro_recall_at_100": 0.9351032448377581,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.2620973463885341,
+          "positive_qrel_rows": 14094,
+          "query_weighted_dense_top10_candidate_recall_at_100": 0.9888888888888888
+        },
+        "dense_qwen": {
+          "mean_collection_micro_qrel_recall_at_100": 0.7795828404769052,
+          "per_collection": {
+            "arguana": {
+              "gold_micro_recall_at_100": 0.9971448965024983,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "gold_micro_recall_at_100": 0.1772336630452408,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "gold_micro_recall_at_100": 0.943952802359882,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.2783453952036328,
+          "positive_qrel_rows": 14094
+        },
+        "pooled_pca": {
+          "mean_collection_dense_top10_candidate_recall_at_100": 0.9840889711683164,
+          "mean_collection_micro_qrel_recall_at_100": 0.7712929249900824,
+          "per_collection": {
+            "arguana": {
+              "dense_top10_candidate_recall_at_100": 0.9925767309064953,
+              "gold_micro_recall_at_100": 0.9892933618843683,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "dense_top10_candidate_recall_at_100": 0.9800000000000001,
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "dense_top10_candidate_recall_at_100": 0.9724458204334366,
+              "gold_micro_recall_at_100": 0.16077509323820335,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "dense_top10_candidate_recall_at_100": 0.9913333333333334,
+              "gold_micro_recall_at_100": 0.9351032448377581,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.2629487725273166,
+          "positive_qrel_rows": 14094,
+          "query_weighted_dense_top10_candidate_recall_at_100": 0.98913470993117
+        }
+      },
+      "pooled_pca_generation": {
+        "generation_id": "1796153951305539100-07f0803e7707",
+        "manifest_sha256": "135b6ebc73cf26b39d1b59ce9c1e0a27d04f0b9ff9a64f7029b07025b4446c11"
+      },
+      "pooled_pca_reproduction_validation": {
+        "checks": {
+          "dense_qwen_qrel": {
+            "actual": 0.2783453952036328,
+            "expected": 0.2783453952036328
+          },
+          "per_collection": {
+            "arguana": {
+              "candidate": {
+                "actual": 0.9925767309064953,
+                "expected": 0.9925767309064953
+              },
+              "qrel": {
+                "actual": 0.9892933618843683,
+                "expected": 0.9892933618843683
+              }
+            },
+            "nano_hotpotqa": {
+              "candidate": {
+                "actual": 0.9800000000000001,
+                "expected": 0.98
+              },
+              "qrel": {
+                "actual": 1.0,
+                "expected": 1.0
+              }
+            },
+            "nfcorpus": {
+              "candidate": {
+                "actual": 0.9724458204334366,
+                "expected": 0.9724458204334365
+              },
+              "qrel": {
+                "actual": 0.16077509323820335,
+                "expected": 0.16077509323820335
+              }
+            },
+            "scifact": {
+              "candidate": {
+                "actual": 0.9913333333333334,
+                "expected": 0.9913333333333333
+              },
+              "qrel": {
+                "actual": 0.9351032448377581,
+                "expected": 0.9351032448377581
+              }
+            }
+          },
+          "pooled_pca_dense_top10_candidate": {
+            "actual": 0.98913470993117,
+            "expected": 0.9891347099311701
+          },
+          "pooled_pca_qrel": {
+            "actual": 0.2629487725273166,
+            "expected": 0.2629487725273166
+          }
+        },
+        "max_abs_metric_error": 1.1102230246251565e-16,
+        "status": "matched"
+      }
+    },
+    "256": {
+      "balanced_evaluator_parity": {
+        "checks": {
+          "balanced_candidate_recall": 0.0,
+          "balanced_qrel_micro": 0.0,
+          "dense_qrel_micro": 0.0,
+          "qrel_support": 0
+        },
+        "max_abs_metric_error": 0.0,
+        "status": "matched"
+      },
+      "collection_balanced_pca_generation": {
+        "generation_id": "1796159553750889200-a17d20c07fda",
+        "manifest_sha256": "9677c7314850f12710340cea60afa3821a3fc59773993f08123cf72ce8fd58b1"
+      },
+      "fit": {
+        "collection_rows": {
+          "nano_hotpotqa": 5090,
+          "nfcorpus": 3633,
+          "scifact": 5183
+        },
+        "collection_weights": {
+          "nano_hotpotqa": 0.3333333333333333,
+          "nfcorpus": 0.3333333333333333,
+          "scifact": 0.3333333333333333
+        },
+        "components_sha256": "934c931c25abae12aeba6587b912fc8bb8f7b214e69e2a7f1ebe7bd08c4bd821",
+        "explained_variance_ratio": 0.8368748426437378,
+        "input_width": 1024,
+        "mean_sha256": "2ab176f7dddbd5a5a20201e52e18bbe752c99a7431aa133df13de8adc4ed751a",
+        "objective": "PCA of a uniform mixture over the listed collections; includes within- and between-collection covariance",
+        "rank": 256
+      },
+      "point_estimates": {
+        "collection_balanced_pca": {
+          "mean_collection_dense_top10_candidate_recall_at_100": 0.9976364809081528,
+          "mean_collection_micro_qrel_recall_at_100": 0.7725257421987592,
+          "per_collection": {
+            "arguana": {
+              "dense_top10_candidate_recall_at_100": 1.0,
+              "gold_micro_recall_at_100": 0.9935760171306209,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "dense_top10_candidate_recall_at_100": 1.0,
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "dense_top10_candidate_recall_at_100": 0.9928792569659444,
+              "gold_micro_recall_at_100": 0.16142370682665802,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "dense_top10_candidate_recall_at_100": 0.9976666666666667,
+              "gold_micro_recall_at_100": 0.9351032448377581,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.26394210302256277,
+          "positive_qrel_rows": 14094,
+          "query_weighted_dense_top10_candidate_recall_at_100": 0.9985250737463127
+        },
+        "dense_qwen": {
+          "mean_collection_micro_qrel_recall_at_100": 0.7795828404769052,
+          "per_collection": {
+            "arguana": {
+              "gold_micro_recall_at_100": 0.9971448965024983,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "gold_micro_recall_at_100": 0.1772336630452408,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "gold_micro_recall_at_100": 0.943952802359882,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.2783453952036328,
+          "positive_qrel_rows": 14094
+        },
+        "pooled_pca": {
+          "mean_collection_dense_top10_candidate_recall_at_100": 0.9981127450980392,
+          "mean_collection_micro_qrel_recall_at_100": 0.7740334339618928,
+          "per_collection": {
+            "arguana": {
+              "dense_top10_candidate_recall_at_100": 1.0,
+              "gold_micro_recall_at_100": 0.9935760171306209,
+              "heldout_queries": 1401,
+              "positive_qrel_rows": 1401,
+              "queries_with_positive_qrel_support": 1401
+            },
+            "nano_hotpotqa": {
+              "dense_top10_candidate_recall_at_100": 1.0,
+              "gold_micro_recall_at_100": 1.0,
+              "heldout_queries": 10,
+              "positive_qrel_rows": 20,
+              "queries_with_positive_qrel_support": 10
+            },
+            "nfcorpus": {
+              "dense_top10_candidate_recall_at_100": 0.9941176470588236,
+              "gold_micro_recall_at_100": 0.16450462137181773,
+              "heldout_queries": 323,
+              "positive_qrel_rows": 12334,
+              "queries_with_positive_qrel_support": 323
+            },
+            "scifact": {
+              "dense_top10_candidate_recall_at_100": 0.9983333333333333,
+              "gold_micro_recall_at_100": 0.9380530973451328,
+              "heldout_queries": 300,
+              "positive_qrel_rows": 339,
+              "queries_with_positive_qrel_support": 300
+            }
+          },
+          "pooled_gold_micro_recall_at_100": 0.2667092379736058,
+          "positive_qrel_rows": 14094,
+          "query_weighted_dense_top10_candidate_recall_at_100": 0.9988200589970501
+        }
+      },
+      "pooled_pca_generation": {
+        "generation_id": "1796153967154444000-9ea9ec7d8ce9",
+        "manifest_sha256": "45c474d81683f0b132b36bb1369737d147c4ef4fc70071dfe03f052f01f1bcd2"
+      },
+      "pooled_pca_reproduction_validation": {
+        "checks": {
+          "dense_qwen_qrel": {
+            "actual": 0.2783453952036328,
+            "expected": 0.2783453952036328
+          },
+          "per_collection": {
+            "arguana": {
+              "candidate": {
+                "actual": 1.0,
+                "expected": 1.0
+              },
+              "qrel": {
+                "actual": 0.9935760171306209,
+                "expected": 0.9935760171306209
+              }
+            },
+            "nano_hotpotqa": {
+              "candidate": {
+                "actual": 1.0,
+                "expected": 1.0
+              },
+              "qrel": {
+                "actual": 1.0,
+                "expected": 1.0
+              }
+            },
+            "nfcorpus": {
+              "candidate": {
+                "actual": 0.9941176470588236,
+                "expected": 0.9941176470588236
+              },
+              "qrel": {
+                "actual": 0.16450462137181773,
+                "expected": 0.16450462137181773
+              }
+            },
+            "scifact": {
+              "candidate": {
+                "actual": 0.9983333333333333,
+                "expected": 0.9983333333333333
+              },
+              "qrel": {
+                "actual": 0.9380530973451328,
+                "expected": 0.9380530973451328
+              }
+            }
+          },
+          "pooled_pca_dense_top10_candidate": {
+            "actual": 0.9988200589970501,
+            "expected": 0.9988200589970501
+          },
+          "pooled_pca_qrel": {
+            "actual": 0.2667092379736058,
+            "expected": 0.2667092379736058
+          }
+        },
+        "max_abs_metric_error": 0.0,
+        "status": "matched"
+      }
+    }
+  },
+  "runtime": {
+    "cuda_device": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "cuda_peak_allocated_bytes": 1636091904,
+    "cuda_version": "13.0",
+    "device": "cuda",
+    "elapsed_seconds": 14.457743600010872
+  },
+  "schema": "lsr-joint-corpus-collection-balanced-fit-v1"
+}

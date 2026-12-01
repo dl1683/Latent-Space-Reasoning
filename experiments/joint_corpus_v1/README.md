@@ -533,6 +533,61 @@ two. These results show that PCA's margin depends on rank and collection; they
 do not demonstrate general corpus coverage, answer quality, or a persistent
 latent world.
 
+### Does equal-weight fitting help across collections?
+
+The pooled-qrel result is dominated by NFCorpus, so I tested a different
+unsupervised fit objective while keeping the embedding caches, documents,
+queries, qrels, shortlist size, slot count, and evaluation procedure fixed.
+The baseline is passage-weighted PCA over SciFact, NFCorpus, and
+NanoHotpotQA. The companion chooses one of those three fit collections
+uniformly, then a passage uniformly within it; its covariance includes both
+within-collection variation and shifts between collection means. No query or
+relevance labels enter either fit. Each of the four evaluated collections
+receives 25% in the equal-collection metric, including NanoHotpotQA's 10
+queries.
+
+This is query/qrel holdout, not corpus holdout. All SciFact, NFCorpus and
+NanoHotpotQA corpus documents participate in the unsupervised fit and joined
+index; their test queries are used for evaluation. ArguAna's documents are in
+the joined index but excluded from PCA fitting, and its MTEB test queries are
+evaluated. NanoHotpotQA has no official held-out split here: its 10 evaluation
+queries were selected deterministically by
+`SHA256(query_id).digest()[0] mod 5 == 0`. This run does not measure
+generalization to an unseen collection.
+
+The equal-weight fit did **not** improve the tested retrieval measures. Deltas
+below are equal-weight PCA minus passage-weighted PCA at the same rank; the
+intervals are paired, collection-stratified query-cluster bootstrap intervals
+(10,000 replicates), conditional on these fixed maps and collections.
+
+| Rank | Pooled qrel micro, Δ pp (95% interval) | Mean collection qrel micro, Δ pp (95% interval) | Query-weighted dense top-10 retention in joined top-100, Δ pp (95% interval) |
+| ---: | ---: | ---: | ---: |
+| 128 | −0.09 (−0.23, +0.06) | −0.04 (−0.12, +0.03) | −0.02 (−0.09, +0.04) |
+| 256 | −0.28 (−0.41, −0.15) | −0.15 (−0.32, −0.05) | −0.03 (−0.05, −0.01) |
+
+Per-collection positive-qrel micro recall@100 (point estimates):
+
+| Rank | Collection | Passage-weighted PCA | Equal-collection PCA | Δ pp |
+| ---: | --- | ---: | ---: | ---: |
+| 128 | ArguAna | 98.93% | 98.86% | −0.07 |
+| 128 | NanoHotpotQA | 100.00% | 100.00% | 0.00 |
+| 128 | NFCorpus | 16.08% | 15.99% | −0.09 |
+| 128 | SciFact | 93.51% | 93.51% | 0.00 |
+| 256 | ArguAna | 99.36% | 99.36% | 0.00 |
+| 256 | NanoHotpotQA | 100.00% | 100.00% | 0.00 |
+| 256 | NFCorpus | 16.45% | 16.14% | −0.31 |
+| 256 | SciFact | 93.81% | 93.51% | −0.29 |
+
+This is evidence against this particular covariance reweighting as a fix for
+the observed collection imbalance: it does not improve ArguAna or raise the
+four-collection qrel mean at these ranks. It does
+not rule out task-conditioned fitting, other corpus weights, or learned
+operators. The run measures low-rank candidate routing only; it does not test
+whether an Atlas map improves final answers or supports persistent latent
+reasoning. Full fit receipts, generation hashes, per-collection values and
+paired bootstrap draws are in
+`results/joint_corpus_atlas_collection_balanced_fit_v1.json`.
+
 Reproduce the sweep from the pinned v2 caches:
 
 ~~~powershell
@@ -553,6 +608,16 @@ Measure random-control seed sensitivity on the same caches and queries:
 ~~~powershell
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.random_projection_sensitivity `
   --seed-count 100
+~~~
+
+Compare passage-weighted PCA with the equal-collection covariance fit using
+the saved rank maps and the same pinned caches:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.collection_balanced_fit `
+  --cache-dir "$env:TEMP\lsr_joint_corpus_v2_cache" `
+  --work-dir "$env:TEMP\lsr_joint_corpus_rank_sweep_v2" `
+  --ranks 128 256 --replicates 10000
 ~~~
 
 `rank_sweep.py` writes intermediate rank-specific maps and Atlas generations
