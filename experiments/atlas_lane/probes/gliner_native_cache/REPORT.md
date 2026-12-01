@@ -19,9 +19,9 @@
 | Main joined context | 22 words, 2 source records; 102 valid same-source span candidates, 162 masked or invalid candidates |
 | Cache tensor bytes | Full span grid 405,504; word bank 33,792; span indices 4,224; span/boundary masks 528; word mask 328; locators 333 |
 | Peak CUDA memory | 668,561,920 allocated; 805,306,368 reserved bytes |
-| Timed schema and tail phase | 0.427 s after checkpoint load and refusal-tokenization probes; no training |
+| Timed schema and tail phase | 0.470 s after checkpoint load and refusal-tokenization probes; no training |
 
-The schema and tail texts are synthetic. The span grid is 12 times the word-vector bytes on this small input, before locators and masks; this is a measured shape comparison, not a general compression claim. The complete per-arm measurements, token checks, hashes, predictions, and threshold margins are in [`result.json`](result.json). The runner is [`run_pilot.py`](run_pilot.py), and the predeclared checks are in [`PROTOCOL.md`](PROTOCOL.md).
+The schema and tail texts are synthetic. The span grid is 12 times the word-vector bytes on this small input, before locators and masks; this is a measured shape comparison, not a general compression claim. The complete per-arm measurements, token checks, hashes, predictions, and threshold margins are in [`result.json`](result.json) (SHA-256 `856ca1ea631c6cf2993815aabc9b944e4bebc0f8f174301de56199678889d598`). The runner is [`run_pilot.py`](run_pilot.py), and the predeclared checks are in [`PROTOCOL.md`](PROTOCOL.md).
 
 ## Interpretation
 
