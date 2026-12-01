@@ -1,0 +1,58 @@
+{
+  "model_pin": "knowledgator/gliner-bi-edge-v2.0@3a401e4902d93df04971c795fb1f42f37801aced;gliner@beb41b3839267952d0f063c04dd6236e9fd93a38;labels@1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+  "license": "Apache-2.0",
+  "files": {
+    "model/gliner_config.json": {
+      "sha256": "96437817871747d6301e6aede29d04a745b53992dfa554e06b2fb6de09540cf8",
+      "bytes": 6411,
+      "url": "https://huggingface.co/knowledgator/gliner-bi-edge-v2.0/resolve/3a401e4902d93df04971c795fb1f42f37801aced/gliner_config.json"
+    },
+    "model/pytorch_model.bin": {
+      "sha256": "185e0841b73fc671e2da60ce6f9be857abba9771d6424a1267b7908988be48b9",
+      "bytes": 243267415,
+      "url": "https://huggingface.co/knowledgator/gliner-bi-edge-v2.0/resolve/3a401e4902d93df04971c795fb1f42f37801aced/pytorch_model.bin"
+    },
+    "model/tokenizer.json": {
+      "sha256": "bc2788d5ddc9e2ced5d7a6aa695b30bb0c56751e60fd65ac595b16b9f0784812",
+      "bytes": 3583227,
+      "url": "https://huggingface.co/knowledgator/gliner-bi-edge-v2.0/resolve/3a401e4902d93df04971c795fb1f42f37801aced/tokenizer.json"
+    },
+    "model/tokenizer_config.json": {
+      "sha256": "9461a659e1103fb18ddc5fd0696137b0ff9891b15c8e9c79ef069d294846c278",
+      "bytes": 20868,
+      "url": "https://huggingface.co/knowledgator/gliner-bi-edge-v2.0/resolve/3a401e4902d93df04971c795fb1f42f37801aced/tokenizer_config.json"
+    },
+    "model/special_tokens_map.json": {
+      "sha256": "ea97ecdbcc73713039d8d64dbb05e3689495c96657fbd9a18f5bed381be81049",
+      "bytes": 694,
+      "url": "https://huggingface.co/knowledgator/gliner-bi-edge-v2.0/resolve/3a401e4902d93df04971c795fb1f42f37801aced/special_tokens_map.json"
+    },
+    "labels/config.json": {
+      "sha256": "953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41",
+      "bytes": 612,
+      "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json"
+    },
+    "labels/tokenizer.json": {
+      "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+      "bytes": 466247,
+      "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json"
+    },
+    "labels/tokenizer_config.json": {
+      "sha256": "acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b",
+      "bytes": 350,
+      "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer_config.json"
+    },
+    "labels/special_tokens_map.json": {
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112,
+      "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/special_tokens_map.json"
+    },
+    "labels/vocab.txt": {
+      "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+      "bytes": 231508,
+      "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/vocab.txt"
+    }
+  },
+  "gliner_python_source_sha256": "c2413b58501963329202bd717b7d0f3cf434d019531af92e56cf76f896a4f80b",
+  "gliner_python_file_count": 64
+}

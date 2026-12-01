@@ -1,0 +1,286 @@
+{
+  "schema": "gliner-resident-tasks-v1",
+  "scope": "frozen development typed-span audit",
+  "frozen_at": "2026-12-01T15:09:33.637716+00:00",
+  "threshold": 0.5,
+  "expected_coverage": "exhaustive_for_declared_labels_under_annotation_policy",
+  "annotation_policy": {
+    "person": "Every explicitly named human mention, including a surname alone when the prose refers to a named crew member; exclude titles, roles, and pronouns. Use the exact name span, excluding adjacent punctuation.",
+    "space mission": "Every occurrence of the named numbered missions Artemis I and Artemis II. Exclude Artemis when it names the program rather than a numbered mission.",
+    "spacecraft": "Every occurrence of Orion as the spacecraft name. Exclude the following generic word spacecraft and any possessive suffix.",
+    "rocket": "Every named launch-vehicle mention: Space Launch System and SLS. Exclude the following generic word rocket.",
+    "date": "Every explicit calendar date with a month, day, and year. Annotate April 3, 2023, excluding the preceding weekday and comma."
+  },
+  "offset_convention": "Zero-based, source-local, half-open Python Unicode character offsets into the corresponding corpus.json text. Offsets are not UTF-8 byte offsets.",
+  "scoring_policy": {
+    "match": "Exact source_id, start, end, and label.",
+    "quality": "Report precision, recall, and F1 separately for each distinct schema, and their exact TP/FP/FN counts. A boundary mismatch counts as one FP and one FN.",
+    "permutation": "The permutation row repeats schema2 gold and is an invariance control, not additional independent quality evidence.",
+    "independence": "Manually specified development annotations frozen before any model execution. These are not blinded or held-out research evaluation labels. No training, prompt tuning, or threshold tuning uses this fixture.",
+    "audit_scope": "Typed-span consistency only. It does not establish entity coreference, directed relation binding, autonomous maintenance, or full mission success."
+  },
+  "schemas": [
+    {
+      "id": "people",
+      "labels": [
+        "person"
+      ],
+      "expected": [
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 32,
+          "end": 45,
+          "label": "person",
+          "text": "Jeremy Hansen"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 78,
+          "end": 91,
+          "label": "person",
+          "text": "Victor Glover"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 93,
+          "end": 105,
+          "label": "person",
+          "text": "Reid Wiseman"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 111,
+          "end": 125,
+          "label": "person",
+          "text": "Christina Koch"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 260,
+          "end": 267,
+          "label": "person",
+          "text": "Wiseman"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 282,
+          "end": 288,
+          "label": "person",
+          "text": "Glover"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 303,
+          "end": 307,
+          "label": "person",
+          "text": "Koch"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 312,
+          "end": 318,
+          "label": "person",
+          "text": "Hansen"
+        }
+      ]
+    },
+    {
+      "id": "mission_vehicle_date",
+      "labels": [
+        "space mission",
+        "spacecraft",
+        "rocket",
+        "date"
+      ],
+      "expected": [
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 205,
+          "end": 218,
+          "label": "date",
+          "text": "April 3, 2023"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 238,
+          "end": 248,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 384,
+          "end": 394,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 0,
+          "end": 10,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 101,
+          "end": 120,
+          "label": "rocket",
+          "text": "Space Launch System"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 129,
+          "end": 134,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 251,
+          "end": 256,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 565,
+          "end": 575,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 601,
+          "end": 610,
+          "label": "space mission",
+          "text": "Artemis I"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 651,
+          "end": 656,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 667,
+          "end": 670,
+          "label": "rocket",
+          "text": "SLS"
+        }
+      ]
+    },
+    {
+      "id": "mission_vehicle_date_permuted",
+      "permutation_of": "mission_vehicle_date",
+      "labels": [
+        "date",
+        "rocket",
+        "spacecraft",
+        "space mission"
+      ],
+      "expected": [
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 205,
+          "end": 218,
+          "label": "date",
+          "text": "April 3, 2023"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 238,
+          "end": 248,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_crew_2023",
+          "start": 384,
+          "end": 394,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 0,
+          "end": 10,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 101,
+          "end": 120,
+          "label": "rocket",
+          "text": "Space Launch System"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 129,
+          "end": 134,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 251,
+          "end": 256,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 565,
+          "end": 575,
+          "label": "space mission",
+          "text": "Artemis II"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 601,
+          "end": 610,
+          "label": "space mission",
+          "text": "Artemis I"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 651,
+          "end": 656,
+          "label": "spacecraft",
+          "text": "Orion"
+        },
+        {
+          "source_id": "nasa_artemis_flight_2023",
+          "start": 667,
+          "end": 670,
+          "label": "rocket",
+          "text": "SLS"
+        }
+      ]
+    }
+  ],
+  "cross_document_checks": [
+    {
+      "id": "artemis_ii_type_consistency",
+      "schema_id": "mission_vehicle_date",
+      "label": "space mission",
+      "text": "Artemis II",
+      "source_ids": [
+        "nasa_artemis_crew_2023",
+        "nasa_artemis_flight_2023"
+      ],
+      "expected_occurrences_by_source": {
+        "nasa_artemis_crew_2023": 2,
+        "nasa_artemis_flight_2023": 2
+      },
+      "meaning": "Recover the four independently addressed mentions with one type across both source sections; this is not a coreference or multi-hop answer test."
+    }
+  ],
+  "corpus_text_sha256": {
+    "nasa_artemis_crew_2023": "143e86822a46f89db52aeacf8f6a2928b15264a5894a4b5272169f582f142ebe",
+    "nasa_artemis_flight_2023": "be78aa0c8a19376ec6c52969cd199f650da1d2d76204c5269f54670fb050caaa"
+  }
+}
