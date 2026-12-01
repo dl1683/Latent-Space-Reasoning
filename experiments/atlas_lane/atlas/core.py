@@ -232,6 +232,23 @@ def _segment_text(text: str, turn_spans: Sequence[tuple[int, int]] = ()) -> list
     return spans
 
 
+def _authority_gap_messages(raw_regions):
+    """Report sampled lifecycle markers without inferring missing successors."""
+    messages = []
+    for rr in raw_regions:
+        lifecycle_mentions = sorted(
+            status for status, count in rr["statuses"].items()
+            if count > 0 and re.search(r"\b(?:withdrawn|superseded|rescinded|repealed)\b", status.casefold())
+        )
+        if lifecycle_mentions:
+            labels = ", ".join(lifecycle_mentions)
+            messages.append(
+                f"Region {rr['region_id']} sampled envelope statuses mention lifecycle changes ({labels}). "
+                "Verify exact authority and applicability; this is not a finding about replacement availability."
+            )
+    return messages
+
+
 def _extract_query_aspects(query: str, max_aspects: int = 5) -> list[str]:
     """Deterministically decompose a natural-language query into salient aspect phrases."""
     q_clean = clean_whitespace(query, 400)
@@ -2026,19 +2043,7 @@ class Atlas:
                         )
 
         # Authority / status gaps from region envelopes.
-        authority_gaps: list[str] = []
-        for rr in raw_regions:
-            sts = rr["statuses"]
-            has_inactive_status = any(
-                k in sts or any(tok in k for tok in ("withdrawn", "superseded", "rescinded", "repealed"))
-                for k in sts
-            )
-            has_active = sts.get("active", 0) > 0
-            if has_inactive_status and not has_active:
-                lead = rr["representatives"][0]["title"][:80] if rr["representatives"] else rr["region_id"]
-                authority_gaps.append(
-                    f"Region {rr['region_id']} surfaces only withdrawn/superseded authority ({lead}) with no active replacement here."
-                )
+        authority_gaps = _authority_gap_messages(raw_regions)
 
         # Pin-scoped withdrawal ledger joint scoring (identifiers only, ZERO withdrawn text!).
         withdrawn_nearby: list[dict[str, Any]] = []
