@@ -81,3 +81,20 @@
 - Each iteration's logs (map shown → queries → cited evidence → grade) supervise the map.
 - **WSP:** closed-form region and term scorers, refit after every iteration.
 - **Training:** distilled interpreter, encoder adapter, and WSP-initialised training. These run after the adversarial review rounds, at most 1 GPU-h per run.
+
+## 2026-12-01 ~17:55 EST (owner)
+The atlas gives the SHAPE of a valuable answer: about 3 in 4 atlas-arm answers score 7+/10, and the weak ones cluster on ICICI current-vs-withdrawn authority. The focus is now SCALING and IMPROVING PERFORMANCE until it is clearly valuable:
+- map quality and training;
+- the authority weak spot;
+- larger and more varied corpora and task sets.
+
+## 2026-12-01 ~18:00 EST (owner)
+- **Accept weaknesses and work around them.** For example, the system is not great at "which rule currently applies", so the map FLAGS it ("uncertain; verify") and routes it to verification, instead of us forcing a fix.
+- **Train more and better: SPECIALISE.** A decision model (Laya) or a small LLM reads the map index (the latent region records) and makes the map decisions (useful regions, authority flag, search terms). WSP first, then SGD after the reviews. Work is in A/atlas/learn/decider/.
+
+## 2026-12-01 ~18:10 EST (owner): CO-EVOLVE THE READER AND THE LATENT STATE, OFFLINE. No large cloud model at serve time.
+- A large cloud model reading the map defeats the point of the system.
+- The k-means latent hierarchy is not that useful.
+- **Co-evolve** a LEARNED latent corpus state and a small LOCAL reader that consumes it directly. Train them together offline, using self-supervised corpus objectives plus the loop logs, with the cloud maps used only as an offline distillation teacher.
+- WSP-init first; SGD after clean reviews.
+- Work is in A/coevolve/.
