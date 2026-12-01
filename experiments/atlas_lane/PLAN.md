@@ -37,3 +37,11 @@
 4. Hill-climb on recall. Every failure gets a diagnosis and a fix.
 
 5. Only after the system works well: run the baselines (BM25+dense, iterative RAG) at equal budget, and measure recall and tokens against them.
+
+## HARD REQUIREMENT (owner, 2026-12-01)
+"Whatever persistent stuff we built has to be in the latent representation; otherwise it's just a context map."
+- The world is a persistent latent STATE plus latent OPERATORS: region codes, a relation operator with multi-hop powers, bridge and conflict directions, document fingerprints.
+- Queries are latent computations. Text appears only at the final readout, through exact source pointers.
+- Revisions are latent updates.
+- Non-latent parts (the exact-text readout store) are labelled as scaffolding.
+- Every claim must survive a latent-ablation test, the way joint_corpus_v0 dropped to 381/648 with recurrence off.
