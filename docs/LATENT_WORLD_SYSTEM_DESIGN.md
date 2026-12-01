@@ -419,7 +419,13 @@ verification receipts:
   may add or decompose obligations as it learns, but cannot silently delete or
   weaken an unresolved material obligation after seeing an operation result.
   A genuine correction remains linked to the prior need and preserves its
-  history for finalization and independent grading.
+  history for finalization and independent grading. Supersession requires a
+  task-level correction, explicit clarification, or cited task text that
+  resolves an earlier ambiguity; an inconvenient result, missing witness, or
+  expensive route is not authority to weaken the need. If task text leaves
+  multiple readings, retain the alternatives or report unknown. Finalization
+  accounts for every original material need and child projection as
+  supported, defeated, conflicted, unknown, or justified-superseded.
 - **WorldAction**: a tagged action for address, select/apply, exact read,
   hypothesis branch, need declaration/revision, or finish. Every action names
   its need and prior receipt.
