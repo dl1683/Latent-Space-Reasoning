@@ -1,0 +1,1150 @@
+{
+  "cache_storage_bytes": {
+    "source_boundary_mask": 264,
+    "source_locator_json": 333,
+    "span_indices": 4224,
+    "span_mask": 264,
+    "span_vectors": 405504,
+    "word_mask": 328,
+    "word_vectors": 33792
+  },
+  "checkpoint": {
+    "dtype": "torch.float32",
+    "gliner_source_commit": "beb41b3839267952d0f063c04dd6236e9fd93a38",
+    "name": "knowledgator/gliner-bi-edge-v2.0",
+    "revision": "3a401e4902d93df04971c795fb1f42f37801aced",
+    "weights_bytes": 243267415,
+    "weights_sha256": "185e0841b73fc671e2da60ce6f9be857abba9771d6424a1267b7908988be48b9"
+  },
+  "elapsed_seconds": 0.4703729999891948,
+  "limitations": [
+    "Synthetic, narrow inference pilot; not corpus-level relation or retrieval evidence.",
+    "Passing applies only to this checkpoint, processor, dtype, tokenizer, and tested input shape.",
+    "Span and word cache bytes exclude the model weights and Python object overhead."
+  ],
+  "peak_cuda_allocated_bytes": 668561920,
+  "peak_cuda_reserved_bytes": 805306368,
+  "refusal_probes": {
+    "label_limit": {
+      "label_token_counts": [
+        534
+      ],
+      "limit": 512,
+      "passed": true,
+      "reason": "label_subword_limit"
+    },
+    "passed": true,
+    "text_encoder_calls_during_refusals": 0,
+    "text_subword_limit": {
+      "limit": 7999,
+      "passed": true,
+      "reason": "text_subword_limit",
+      "text_token_count": 24002,
+      "word_count": 250
+    },
+    "word_limit": {
+      "limit": 2048,
+      "passed": true,
+      "reason": "word_limit",
+      "word_count": 2056
+    }
+  },
+  "runtime": {
+    "effective_label_token_limit": 512,
+    "effective_text_token_limit": 7999,
+    "gliner": "0.2.30",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "limits": {
+      "label_backbone_max_positions": 512,
+      "label_tokenizer_max_positions": 512,
+      "max_span_width": 12,
+      "max_words": 2048,
+      "text_backbone_max_positions": 7999,
+      "text_tokenizer_max_positions": 8192
+    },
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.13.14",
+    "torch": "2.11.0+cu128",
+    "transformers": "4.57.0"
+  },
+  "schema": "gliner-native-span-cache-qualification-v1",
+  "schema_runs": [
+    {
+      "borderline_cold_predictions": [
+        {
+          "distance_from_threshold": 0.05888947248458862,
+          "label": "disease",
+          "score": 0.15888947248458862,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.2933208286762238,
+          "label": "virus",
+          "score": 0.39332082867622375,
+          "text": "virus"
+        },
+        {
+          "distance_from_threshold": 0.5759666800498963,
+          "label": "disease",
+          "score": 0.6759666800498962,
+          "text": "COVID-19"
+        }
+      ],
+      "borderline_warm_span_cache_predictions": [
+        {
+          "distance_from_threshold": 0.0588895171880722,
+          "label": "disease",
+          "score": 0.1588895171880722,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.2933208286762238,
+          "label": "virus",
+          "score": 0.39332082867622375,
+          "text": "virus"
+        },
+        {
+          "distance_from_threshold": 0.5759666800498963,
+          "label": "disease",
+          "score": 0.6759666800498962,
+          "text": "COVID-19"
+        }
+      ],
+      "cold_forward_seconds": 0.2632448999793269,
+      "cold_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.15888947248458862,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.868852972984314,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "cold_text_encoder_calls": 1,
+      "completeness": {
+        "declared_word_count": 22,
+        "declared_word_mask_complete": true,
+        "full_text_token_count": 41,
+        "label_token_ids_complete": true,
+        "runtime_label_token_counts": [
+          3,
+          3
+        ],
+        "runtime_text_length": 22,
+        "runtime_text_length_equal": true,
+        "runtime_text_token_count": 41,
+        "text_token_ids_complete": true,
+        "word_ids_complete": true
+      },
+      "decoded_span_cache_equal": true,
+      "decoded_word_cache_equal": true,
+      "excluded_or_invalid_candidates": 162,
+      "label_token_counts": [
+        3,
+        3
+      ],
+      "labels": [
+        "virus",
+        "disease"
+      ],
+      "max_abs_logits_error_span_cache": 2.86102294921875e-06,
+      "max_abs_logits_error_word_cache": 2.86102294921875e-06,
+      "max_abs_prediction_score_error_span_cache": 1.1920928955078125e-07,
+      "max_abs_prediction_score_error_word_cache": 1.1920928955078125e-07,
+      "max_abs_prompt_error": 1.1920928955078125e-07,
+      "max_abs_span_state_change_vs_base": 0.0,
+      "max_abs_word_state_change_vs_base": 0.0,
+      "schema": "base",
+      "text_token_count": 41,
+      "valid_same_source_candidates": 102,
+      "warm_label_and_score_seconds": 0.009544100001221523,
+      "warm_span_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.1588895171880722,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8688530921936035,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "warm_text_encoder_calls": 0,
+      "warm_word_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.1588895171880722,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8688530921936035,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "word_count": 22
+    },
+    {
+      "borderline_cold_predictions": [
+        {
+          "distance_from_threshold": 0.0011881530284881536,
+          "label": "condition",
+          "score": 0.10118815302848816,
+          "text": "associated"
+        },
+        {
+          "distance_from_threshold": 0.09444648921489715,
+          "label": "condition",
+          "score": 0.19444648921489716,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.3257219433784485,
+          "label": "pathogen",
+          "score": 0.4257219433784485,
+          "text": "COVID-19"
+        }
+      ],
+      "borderline_warm_span_cache_predictions": [
+        {
+          "distance_from_threshold": 0.001188205182552332,
+          "label": "condition",
+          "score": 0.10118820518255234,
+          "text": "associated"
+        },
+        {
+          "distance_from_threshold": 0.09444648921489715,
+          "label": "condition",
+          "score": 0.19444648921489716,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.3257219731807709,
+          "label": "pathogen",
+          "score": 0.4257219731807709,
+          "text": "COVID-19"
+        }
+      ],
+      "cold_forward_seconds": 0.015000000013969839,
+      "cold_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8330515027046204,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.5868036150932312,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.19444648921489716,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.4257219433784485,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 114,
+          "char_start": 104,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.10118815302848816,
+          "source_id": "synthetic-report-b",
+          "text": "associated",
+          "word_end": 18,
+          "word_start": 18
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8084773421287537,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "cold_text_encoder_calls": 1,
+      "completeness": {
+        "declared_word_count": 22,
+        "declared_word_mask_complete": true,
+        "full_text_token_count": 41,
+        "label_token_ids_complete": true,
+        "runtime_label_token_counts": [
+          3,
+          3
+        ],
+        "runtime_text_length": 22,
+        "runtime_text_length_equal": true,
+        "runtime_text_token_count": 41,
+        "text_token_ids_complete": true,
+        "word_ids_complete": true
+      },
+      "decoded_span_cache_equal": true,
+      "decoded_word_cache_equal": true,
+      "excluded_or_invalid_candidates": 162,
+      "label_token_counts": [
+        3,
+        3
+      ],
+      "labels": [
+        "pathogen",
+        "condition"
+      ],
+      "max_abs_logits_error_span_cache": 1.9073486328125e-06,
+      "max_abs_logits_error_word_cache": 1.9073486328125e-06,
+      "max_abs_prediction_score_error_span_cache": 5.960464477539063e-08,
+      "max_abs_prediction_score_error_word_cache": 5.960464477539063e-08,
+      "max_abs_prompt_error": 8.940696716308594e-08,
+      "max_abs_span_state_change_vs_base": 0.0,
+      "max_abs_word_state_change_vs_base": 0.0,
+      "schema": "new_vocabulary",
+      "text_token_count": 41,
+      "valid_same_source_candidates": 102,
+      "warm_label_and_score_seconds": 0.0063526000012643635,
+      "warm_span_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8330514430999756,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.5868036150932312,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.19444648921489716,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.4257219731807709,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 114,
+          "char_start": 104,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.10118820518255234,
+          "source_id": "synthetic-report-b",
+          "text": "associated",
+          "word_end": 18,
+          "word_start": 18
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8084774017333984,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "warm_text_encoder_calls": 0,
+      "warm_word_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8330514430999756,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.5868036150932312,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.19444648921489716,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.4257219731807709,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 114,
+          "char_start": 104,
+          "label": "condition",
+          "roundtrip_ok": true,
+          "score": 0.10118820518255234,
+          "source_id": "synthetic-report-b",
+          "text": "associated",
+          "word_end": 18,
+          "word_start": 18
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "pathogen",
+          "roundtrip_ok": true,
+          "score": 0.8084774017333984,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "word_count": 22
+    },
+    {
+      "borderline_cold_predictions": [
+        {
+          "distance_from_threshold": 0.05888947248458862,
+          "label": "disease",
+          "score": 0.15888947248458862,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.2933208286762238,
+          "label": "virus",
+          "score": 0.39332082867622375,
+          "text": "virus"
+        },
+        {
+          "distance_from_threshold": 0.5759666800498963,
+          "label": "disease",
+          "score": 0.6759666800498962,
+          "text": "COVID-19"
+        }
+      ],
+      "borderline_warm_span_cache_predictions": [
+        {
+          "distance_from_threshold": 0.0588895171880722,
+          "label": "disease",
+          "score": 0.1588895171880722,
+          "text": "disease"
+        },
+        {
+          "distance_from_threshold": 0.2933208286762238,
+          "label": "virus",
+          "score": 0.39332082867622375,
+          "text": "virus"
+        },
+        {
+          "distance_from_threshold": 0.5759666800498963,
+          "label": "disease",
+          "score": 0.6759666800498962,
+          "text": "COVID-19"
+        }
+      ],
+      "cold_forward_seconds": 0.017215400002896786,
+      "cold_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.15888947248458862,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.868852972984314,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "cold_text_encoder_calls": 1,
+      "completeness": {
+        "declared_word_count": 22,
+        "declared_word_mask_complete": true,
+        "full_text_token_count": 41,
+        "label_token_ids_complete": true,
+        "runtime_label_token_counts": [
+          3,
+          3
+        ],
+        "runtime_text_length": 22,
+        "runtime_text_length_equal": true,
+        "runtime_text_token_count": 41,
+        "text_token_ids_complete": true,
+        "word_ids_complete": true
+      },
+      "decoded_span_cache_equal": true,
+      "decoded_word_cache_equal": true,
+      "excluded_or_invalid_candidates": 162,
+      "label_token_counts": [
+        3,
+        3
+      ],
+      "labels": [
+        "disease",
+        "virus"
+      ],
+      "max_abs_logits_error_span_cache": 2.86102294921875e-06,
+      "max_abs_logits_error_word_cache": 2.86102294921875e-06,
+      "max_abs_permutation_error_to_base": 0.0,
+      "max_abs_prediction_score_error_span_cache": 1.1920928955078125e-07,
+      "max_abs_prediction_score_error_word_cache": 1.1920928955078125e-07,
+      "max_abs_prompt_error": 1.1920928955078125e-07,
+      "max_abs_span_state_change_vs_base": 0.0,
+      "max_abs_word_state_change_vs_base": 0.0,
+      "schema": "permuted",
+      "text_token_count": 41,
+      "valid_same_source_candidates": 102,
+      "warm_label_and_score_seconds": 0.006162500008940697,
+      "warm_span_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.1588895171880722,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8688530921936035,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "warm_text_encoder_calls": 0,
+      "warm_word_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8998427987098694,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 36,
+          "char_start": 31,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.39332082867622375,
+          "source_id": "synthetic-report-a",
+          "text": "virus",
+          "word_end": 5,
+          "word_start": 5
+        },
+        {
+          "char_end": 91,
+          "char_start": 84,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.1588895171880722,
+          "source_id": "synthetic-report-b",
+          "text": "disease",
+          "word_end": 15,
+          "word_start": 15
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "disease",
+          "roundtrip_ok": true,
+          "score": 0.6759666800498962,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "virus",
+          "roundtrip_ok": true,
+          "score": 0.8688530921936035,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "word_count": 22
+    },
+    {
+      "borderline_cold_predictions": [
+        {
+          "distance_from_threshold": 0.019774319231510157,
+          "label": "organization",
+          "score": 0.11977431923151016,
+          "text": "was"
+        },
+        {
+          "distance_from_threshold": 0.04520724117755889,
+          "label": "organization",
+          "score": 0.1452072411775589,
+          "text": "COVID-19"
+        },
+        {
+          "distance_from_threshold": 0.1007274329662323,
+          "label": "organization",
+          "score": 0.2007274329662323,
+          "text": "SARS-CoV-2"
+        }
+      ],
+      "borderline_warm_span_cache_predictions": [
+        {
+          "distance_from_threshold": 0.019774319231510157,
+          "label": "organization",
+          "score": 0.11977431923151016,
+          "text": "was"
+        },
+        {
+          "distance_from_threshold": 0.045207211375236506,
+          "label": "organization",
+          "score": 0.1452072113752365,
+          "text": "COVID-19"
+        },
+        {
+          "distance_from_threshold": 0.1007274329662323,
+          "label": "organization",
+          "score": 0.2007274329662323,
+          "text": "SARS-CoV-2"
+        }
+      ],
+      "cold_forward_seconds": 0.014555500005371869,
+      "cold_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.2007274329662323,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 14,
+          "char_start": 11,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.11977431923151016,
+          "source_id": "synthetic-report-a",
+          "text": "was",
+          "word_end": 1,
+          "word_start": 1
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.1452072411775589,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.20234428346157074,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "cold_text_encoder_calls": 1,
+      "completeness": {
+        "declared_word_count": 22,
+        "declared_word_mask_complete": true,
+        "full_text_token_count": 41,
+        "label_token_ids_complete": true,
+        "runtime_label_token_counts": [
+          3,
+          3
+        ],
+        "runtime_text_length": 22,
+        "runtime_text_length_equal": true,
+        "runtime_text_token_count": 41,
+        "text_token_ids_complete": true,
+        "word_ids_complete": true
+      },
+      "decoded_span_cache_equal": true,
+      "decoded_word_cache_equal": true,
+      "excluded_or_invalid_candidates": 162,
+      "label_token_counts": [
+        3,
+        3
+      ],
+      "labels": [
+        "organization",
+        "date"
+      ],
+      "max_abs_logits_error_span_cache": 2.86102294921875e-06,
+      "max_abs_logits_error_word_cache": 2.86102294921875e-06,
+      "max_abs_prediction_score_error_span_cache": 2.9802322387695312e-08,
+      "max_abs_prediction_score_error_word_cache": 2.9802322387695312e-08,
+      "max_abs_prompt_error": 8.940696716308594e-08,
+      "max_abs_span_state_change_vs_base": 0.0,
+      "max_abs_word_state_change_vs_base": 0.0,
+      "schema": "unrelated",
+      "text_token_count": 41,
+      "valid_same_source_candidates": 102,
+      "warm_label_and_score_seconds": 0.00639009999576956,
+      "warm_span_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.2007274329662323,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 14,
+          "char_start": 11,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.11977431923151016,
+          "source_id": "synthetic-report-a",
+          "text": "was",
+          "word_end": 1,
+          "word_start": 1
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.1452072113752365,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.20234428346157074,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "warm_text_encoder_calls": 0,
+      "warm_word_cache_predictions": [
+        {
+          "char_end": 10,
+          "char_start": 0,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.2007274329662323,
+          "source_id": "synthetic-report-a",
+          "text": "SARS-CoV-2",
+          "word_end": 0,
+          "word_start": 0
+        },
+        {
+          "char_end": 14,
+          "char_start": 11,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.11977431923151016,
+          "source_id": "synthetic-report-a",
+          "text": "was",
+          "word_end": 1,
+          "word_start": 1
+        },
+        {
+          "char_end": 100,
+          "char_start": 92,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.1452072113752365,
+          "source_id": "synthetic-report-b",
+          "text": "COVID-19",
+          "word_end": 16,
+          "word_start": 16
+        },
+        {
+          "char_end": 130,
+          "char_start": 120,
+          "label": "organization",
+          "roundtrip_ok": true,
+          "score": 0.20234428346157074,
+          "source_id": "synthetic-report-b",
+          "text": "SARS-CoV-2",
+          "word_end": 20,
+          "word_start": 20
+        }
+      ],
+      "word_count": 22
+    }
+  ],
+  "scope": "inference-only cache/readout mechanics; no relation or joint-corpus quality claim",
+  "source_context": {
+    "cross_source_attention": "joint input; no attention mask between source records",
+    "joined_char_count": 131,
+    "joined_utf8_sha256": "e4be2025ef10948af339b5911f485525347e39553294c9947338449efaf26171",
+    "source_count": 2,
+    "source_records": [
+      {
+        "char_end": 57,
+        "char_start": 0,
+        "source_bytes": 57,
+        "source_id": "synthetic-report-a",
+        "source_sha256": "83efaf75b84932b49780da68ff4e12b044680ef8e299975ccda8f576b3c5ccc4"
+      },
+      {
+        "char_end": 131,
+        "char_start": 80,
+        "source_bytes": 51,
+        "source_id": "synthetic-report-b",
+        "source_sha256": "eced87f0af426453ac8f75c8b6790341a54adbdaf98effaf30597afdfcc0180b"
+      }
+    ]
+  },
+  "tail_canary": {
+    "cold_forward_seconds": 0.04179489999660291,
+    "cold_text_encoder_calls": 1,
+    "completeness": {
+      "declared_word_count": 1806,
+      "declared_word_mask_complete": true,
+      "full_text_token_count": 1812,
+      "label_token_ids_complete": true,
+      "runtime_label_token_counts": [
+        3
+      ],
+      "runtime_text_length": 1806,
+      "runtime_text_length_equal": true,
+      "runtime_text_token_count": 1812,
+      "text_token_ids_complete": true,
+      "word_ids_complete": true
+    },
+    "predictions": [
+      {
+        "char_end": 10820,
+        "char_start": 10810,
+        "label": "virus",
+        "roundtrip_ok": true,
+        "score": 0.45533284544944763,
+        "source_id": "synthetic-tail-canary",
+        "text": "SARS-CoV-2",
+        "word_end": 1802,
+        "word_start": 1802
+      }
+    ],
+    "target_span_char_start": 10800,
+    "target_span_found": true,
+    "text_token_count": 1812,
+    "word_count": 1806
+  },
+  "training_tokens": 0,
+  "verdict": "qualified_component"
+}
