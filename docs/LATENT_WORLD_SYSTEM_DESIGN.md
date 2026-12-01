@@ -413,21 +413,23 @@ verification receipts:
   before operation output is visible. Keep each requested projection
   independently trackable. Preserve parent/child links when needs are
   decomposed or extended.
-- **NeedRevisionReceipt**: prior and resulting need IDs; changed fields and
-  projection requirements; the exact immutable task-text span ID and digest or
-  prior receipt IDs that prompted the revision; and a concise rationale.
-  Revisions are append-only. The planner may add or decompose obligations as it
-  learns, but cannot silently delete or weaken an unresolved material
-  obligation after seeing an operation result. A genuine correction remains
-  linked to the prior need and preserves its history for finalization and
-  independent grading. Supersession requires an explicit task correction or a
-  cited immutable span that directly corrects the earlier reading or
-  unambiguously resolves its scope; a merely related sentence is insufficient.
-  An inconvenient result, missing witness, or expensive route is not authority
-  to weaken the need. If task text leaves multiple readings, retain the
-  alternatives or report unknown. Finalization accounts for every original
-  material need and child projection as supported, defeated, conflicted,
-  unknown, or justified-superseded.
+- **NeedRevisionReceipt**: prior and resulting need IDs; an exact prior-to-new
+  value mapping for every changed need field and projection; the child needs
+  and projections that remain unchanged; and immutable task-span IDs/digests
+  or prior receipt IDs that prompted the revision. Revisions are append-only.
+  The planner may add or decompose obligations as it learns, but cannot
+  silently delete or weaken an unresolved material obligation after seeing an
+  operation result. A supersession mapping must cite an immutable task-text
+  span or explicit clarification span that directly corrects the earlier
+  reading or unambiguously resolves its scope; any delegated authority must be
+  named and scoped by that text. A merely related sentence is insufficient.
+  Source authority and operation outcomes may change a finding's status or
+  reveal new needs, but cannot rewrite the requested obligation. An
+  inconvenient result, missing witness, or expensive route is not authority to
+  weaken it. If task text leaves multiple readings, retain the alternatives or
+  report unknown. Finalization accounts for every original material need and
+  child projection as supported, defeated, conflicted, unknown, or
+  justified-superseded.
 - **WorldAction**: a tagged action for address, select/apply, exact read,
   hypothesis branch, need declaration/revision, or finish. Every action names
   its need and prior receipt.
@@ -1367,7 +1369,9 @@ first may supersede only the corrected fields; the second must retain both
 readings or report unknown. Repeat the pair across differing operation
 outcomes and check that the need/projection revision follows the task span,
 not the convenient result. Keep the earlier need and its exact span links in
-both ledgers.
+both ledgers. Blind-grade the prior-to-new field mappings and require all
+unmapped material fields and child projections to remain identical when the
+operation outcome is swapped.
 
 #### Adversarial extension to the registered mission gates
 
