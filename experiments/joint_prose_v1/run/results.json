@@ -1,0 +1,93 @@
+{
+  "corpus_pin": "1b51737f04269871414b1ad0ad8d9459716bea9a50e9bde0782a22e6c429d1ba",
+  "documents": 24,
+  "vocabulary": 7625,
+  "unigrams": 1838,
+  "latent_width": 24,
+  "bridge_terms": 291,
+  "incidence_rank": 24,
+  "panel_positive": 128,
+  "panel_negative": 128,
+  "arms": {
+    "initial": {
+      "queries": 256,
+      "exact_sets": 56,
+      "exact_counts": 50,
+      "true_positive_targets": 193,
+      "false_positive_targets": 610,
+      "false_negative_targets": 72,
+      "residual": 1.3744980791182324,
+      "mse": 0.018485123603276855,
+      "admitted": false,
+      "error_bound": 498526.3060122492
+    },
+    "trained": {
+      "queries": 256,
+      "exact_sets": 172,
+      "exact_counts": 122,
+      "true_positive_targets": 247,
+      "false_positive_targets": 161,
+      "false_negative_targets": 18,
+      "residual": 0.6153466549233225,
+      "mse": 0.0024293841318721557,
+      "admitted": false,
+      "error_bound": 66919.151012119
+    },
+    "world": {
+      "queries": 256,
+      "exact_sets": 256,
+      "exact_counts": 256,
+      "true_positive_targets": 265,
+      "false_positive_targets": 0,
+      "false_negative_targets": 0,
+      "residual": 7.012525914244048e-14,
+      "mse": 2.366342197869265e-29,
+      "admitted": true,
+      "error_bound": 2.3467417972021e-09
+    },
+    "random": {
+      "queries": 256,
+      "exact_sets": 256,
+      "exact_counts": 256,
+      "true_positive_targets": 265,
+      "false_positive_targets": 0,
+      "false_negative_targets": 0,
+      "residual": 8.740996751040264e-15,
+      "mse": 6.73671473374876e-31,
+      "admitted": true,
+      "error_bound": 2.925174562735675e-10
+    },
+    "propagation_off": {
+      "queries": 256,
+      "exact_sets": 128,
+      "exact_counts": 128,
+      "true_positive_targets": 4,
+      "false_positive_targets": 11,
+      "false_negative_targets": 261
+    },
+    "memory_off": {
+      "queries": 256,
+      "exact_sets": 128,
+      "exact_counts": 128,
+      "true_positive_targets": 0,
+      "false_positive_targets": 0,
+      "false_negative_targets": 265
+    }
+  },
+  "exact_post_answer_witness_checks": 265,
+  "withdrawal": {
+    "removed": "socketserver",
+    "changed_queries": 53,
+    "queries": 256,
+    "exact_sets": 256,
+    "exact_counts": 256,
+    "true_positive_targets": 207,
+    "false_positive_targets": 0,
+    "false_negative_targets": 0,
+    "historical_reopen_pass": true
+  },
+  "world_bytes": 407961,
+  "anchor_bytes": 2890642,
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "numpy": "2.3.5"
+}
