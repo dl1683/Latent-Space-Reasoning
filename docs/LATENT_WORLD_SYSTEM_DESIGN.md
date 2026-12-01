@@ -404,17 +404,53 @@ aggregate source lineage, corpus journal, native storage, and semantic work
 under the proposed `WorldOpenReceipt` before the complete world has resource
 limits.
 
-The planner-facing protocol has three logical records:
+The planner-facing protocol separates model actions, execution receipts, and
+verification receipts:
 
-- `TaskNeed`: need ID; entity/event and relation sought; time/source scope;
-  materiality; support and defeat tests; alternatives; and the condition that
-  would leave the need unresolved.
-- `WorldAction`: need ID; semantic operation request; optional hypothesis
-  branch; bounded source, call, token, and compute allowance. The world resolves
-  this to internal addresses and operations.
-- `ActionReceipt`: need ID and WorldPin; exact source versions and locators;
-  derived operation and dependency IDs; evidence/origin witnesses; coverage
-  or truncation state; uncertainty; and measured work.
+- **TaskNeed**: need ID; entity/event and relation sought; time/source scope;
+  materiality; support and defeat tests; alternatives; unresolved condition;
+  and one or more registered obligation projections selected from the task
+  before operation output is visible. Keep each requested projection
+  independently trackable.
+- **WorldAction**: a tagged action for address, select/apply, exact read,
+  hypothesis branch, or finish. Every action names its need and prior receipt.
+  Select/apply references one handle returned for that need and one registered
+  projection. The host executes that selected handle exactly and cannot
+  substitute a semantic alternative. Exact read names a source locator from a
+  prior receipt. Finish names a typed finding and verified-read IDs from this
+  episode. Each action carries only bounded source, call, token, and compute
+  allowances.
+- **AddressReceipt**: ephemeral receipt ID; need ID; full WorldPin and
+  intervention-view digests; projection-schema digest; randomized, need- and
+  pin-bound candidate handles; task-relevant generic descriptions; and
+  bounded, non-outcome scope and cost metadata. Stable operation IDs remain
+  host-side. Empty or incomplete addressing is unresolved, never proof of
+  absence.
+- **OperationReceipt**: address-receipt ID, selected handle, projection ID,
+  WorldPin, operation-manifest digest, result hypotheses, exact source
+  locators, support circuit, coverage state, invalidation footprint, and
+  measured work. It distinguishes unverified locators from verified reads.
+  For a conditional macro, it references a checked guard certificate or a
+  proof that the requested projection is invariant across unresolved feasible
+  branches; a trace alone is insufficient. The task model sees only the
+  task-authorized result and evidence leads, not stable operation identity.
+- **VerificationReceipt**: exact source artifact/version and span, verifier
+  and policy identity, status, ordinary verified-read ID when verification
+  succeeds, and measured source bytes/work. Every cited read passes through
+  the same pinned verifier. A manifest-declared mandatory witness group may
+  be verified automatically after selected apply and co-returned in the same
+  outward response, but apply and verification remain separate internal
+  events and costs. Any individually successful read may retain its ordinary
+  verified-read ID, but a missing, stale, partial, or over-budget group cannot
+  certify the requested projection or settle a negative.
+- **ActionReceipt**: the public transition envelope linking the preceding
+  action to its address, operation, and verification receipts, with need,
+  WorldPin, coverage/uncertainty, and aggregate budget status.
+- **HostAuditLedger**: stable operation and source identities, complete branch
+  and certificate traces, exact prompts/schemas/masks, each internal
+  verifier/executor call, and all costs. It supports independent attribution;
+  fields that reveal answer-conditioned branches or witnesses are not exposed
+  to the planner before selection.
 
 The action grammar and every constrained-decoding mask are part of the
 planner's evidence. Derive legal fields and candidates only from the frozen
@@ -427,9 +463,13 @@ phase. Parsing a valid action, or choosing from a gold-filtered singleton
 mask, is not evidence of planning competence.
 
 Every action must be a legal transition from the immediately preceding receipt
-and remain within the task's declared budget. The task is read-only: a
-counterfactual creates a disposable branch, while only the maintenance
-publication protocol can create a new persistent pin.
+and remain within the task's declared budget. Count external model rounds
+separately from every internal operation and verification call; co-returning
+mandatory verification may save a round only when the complete group fits the
+declared limits. The task is read-only: a counterfactual creates a disposable
+branch, while only the maintenance publication protocol can create a new
+persistent pin. This is a target schema; the registered model-facing wire
+currently exposes search/read only.
 
 The repository currently mixes durable child artifacts with process-local
 objects, so those must not be treated as interchangeable pins:
