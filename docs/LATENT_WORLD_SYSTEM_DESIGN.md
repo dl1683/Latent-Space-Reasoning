@@ -413,26 +413,29 @@ verification receipts:
   before operation output is visible. Keep each requested projection
   independently trackable. Preserve parent/child links when needs are
   decomposed or extended.
+- **NeedDiscoveryReceipt**: parent need ID; newly added child need IDs and
+  projection requirements; the exact prior receipt IDs that exposed the
+  subneed; and a concise rationale. Discovery is additive: the parent need,
+  its scope, and its requested projections remain unchanged. Finalization
+  accounts for the parent and every child separately.
 - **NeedRevisionReceipt**: prior and resulting need IDs; an exact prior-to-new
   value mapping for every changed need field and projection; the child needs
   and projections that remain unchanged; and immutable task-span IDs/digests
-  or prior receipt IDs that prompted the revision. Revisions are append-only.
-  The planner may add or decompose obligations as it learns, but cannot
-  silently delete or weaken an unresolved material obligation after seeing an
-  operation result. A supersession mapping must cite an immutable task-text
-  span or explicit clarification span that directly corrects the earlier
-  reading or unambiguously resolves its scope; any delegated authority must be
-  named and scoped by that text. A merely related sentence is insufficient.
-  Source authority and operation outcomes may change a finding's status or
-  reveal new needs, but cannot rewrite the requested obligation. An
-  inconvenient result, missing witness, or expensive route is not authority to
-  weaken it. If task text leaves multiple readings, retain the alternatives or
-  report unknown. Finalization accounts for every original material need and
-  child projection as supported, defeated, conflicted, unknown, or
+  or explicit clarification-span IDs that prompted the correction. Corrections
+  are append-only. A supersession mapping must cite a task-text span that
+  directly corrects the earlier reading or unambiguously resolves its scope;
+  any delegated authority must be named and scoped by that text. A merely
+  related sentence is insufficient. Source authority and operation outcomes
+  may change a finding's status or reveal new needs through a
+  NeedDiscoveryReceipt, but cannot rewrite the requested obligation. An
+  inconvenient result, missing witness, or expensive route is not authority
+  to weaken it. If task text leaves multiple readings, retain the alternatives
+  or report unknown. Finalization accounts for every original material need
+  and child projection as supported, defeated, conflicted, unknown, or
   justified-superseded.
 - **WorldAction**: a tagged action for address, select/apply, exact read,
-  hypothesis branch, need declaration/revision, or finish. Every action names
-  its need and prior receipt.
+  hypothesis branch, need declaration/discovery/revision, or finish. Every
+  action names its need and prior receipt.
   Select/apply references one handle returned for that need and one registered
   projection. The host executes that selected handle exactly and cannot
   substitute a semantic alternative. Exact read names a source locator from a
@@ -1362,6 +1365,11 @@ external deliberation; charge its full internal execution, maintenance, and
 fallback. Give an equally informed exact conditional compiler and iterative
 text control the same source access and resource rights. This is a development
 preflight, not a new registered gate or authority to change held protocols.
+
+Add a need-discovery control where a verified source receipt reveals a new
+material subneed. Require an additive NeedDiscoveryReceipt, preserve the
+parent's fields and projections byte-for-byte, and resolve or leave the child
+unknown independently.
 
 Add a need-supersession control: one immutable task span explicitly corrects
 the earlier interpretation, while a superficially related span does not. The
