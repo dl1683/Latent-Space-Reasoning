@@ -1,0 +1,4925 @@
+{
+  "schema": "lsr-iana-fold-joint-binding-sweep-v1",
+  "purpose": "component-level typed-alternative diagnostic; not learned acquisition",
+  "iana_version": "2025b",
+  "tzdata_package": "2025.2",
+  "iana_source_archive_sha256": "11810413345FC7805017E27EA9FA4885FD74CD61B2911711AD038F5D28D71474",
+  "zone_tab_sha256": "586b4207e6c76722de82adcda6bf49d761f668517f45a673f64da83b333eecc4",
+  "tzdata_zi_sha256": "786968ac34be38f7fd325b252848c25a2b2299f3ce44caea7659b0e8d492d72a",
+  "tzdata_zi_sha256_note": "Compiled-file digest is distribution-specific; use release archive and zone.tab hashes for portable identity.",
+  "runner_sha256": "a65230c8fb35dd1f0f9ffc7dbcfec434369ffbd55c02445b93f75334e877edc9",
+  "python": "3.13.14",
+  "zone_count": 418,
+  "range_utc": [
+    "1900-01-01",
+    "2051-01-01-exclusive"
+  ],
+  "transition_discovery": "TZif explicit transition table plus six-hour scan of the POSIX future-rule tail",
+  "parallel_workers": 24,
+  "totals": {
+    "folds": 14689,
+    "before_1970": 2774,
+    "after_1970": 11915
+  },
+  "projection_join_errors": {
+    "unbound": {
+      "events": 14689,
+      "extra_tuples": 29378
+    },
+    "numeric_offset": {
+      "events": 0,
+      "extra_tuples": 0
+    },
+    "abbreviation": {
+      "events": 14,
+      "extra_tuples": 28
+    },
+    "dst_flag": {
+      "events": 370,
+      "extra_tuples": 740
+    },
+    "abbreviation_plus_dst": {
+      "events": 7,
+      "extra_tuples": 14
+    },
+    "fold_bit": {
+      "events": 0,
+      "extra_tuples": 0
+    }
+  },
+  "by_year": {
+    "1900": {
+      "folds": 7,
+      "errors": {
+        "unbound": {
+          "events": 7,
+          "extra_tuples": 14
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 7,
+          "extra_tuples": 14
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1901": {
+      "folds": 1,
+      "errors": {
+        "unbound": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1902": {
+      "folds": 1,
+      "errors": {
+        "unbound": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1905": {
+      "folds": 15,
+      "errors": {
+        "unbound": {
+          "events": 15,
+          "extra_tuples": 30
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 15,
+          "extra_tuples": 30
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1908": {
+      "folds": 8,
+      "errors": {
+        "unbound": {
+          "events": 8,
+          "extra_tuples": 16
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 8,
+          "extra_tuples": 16
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1910": {
+      "folds": 3,
+      "errors": {
+        "unbound": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1911": {
+      "folds": 12,
+      "errors": {
+        "unbound": {
+          "events": 12,
+          "extra_tuples": 24
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 12,
+          "extra_tuples": 24
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1912": {
+      "folds": 10,
+      "errors": {
+        "unbound": {
+          "events": 10,
+          "extra_tuples": 20
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 10,
+          "extra_tuples": 20
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1913": {
+      "folds": 1,
+      "errors": {
+        "unbound": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1914": {
+      "folds": 11,
+      "errors": {
+        "unbound": {
+          "events": 11,
+          "extra_tuples": 22
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 11,
+          "extra_tuples": 22
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1915": {
+      "folds": 1,
+      "errors": {
+        "unbound": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1916": {
+      "folds": 36,
+      "errors": {
+        "unbound": {
+          "events": 36,
+          "extra_tuples": 72
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1917": {
+      "folds": 46,
+      "errors": {
+        "unbound": {
+          "events": 46,
+          "extra_tuples": 92
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1918": {
+      "folds": 78,
+      "errors": {
+        "unbound": {
+          "events": 78,
+          "extra_tuples": 156
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 5,
+          "extra_tuples": 10
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1919": {
+      "folds": 70,
+      "errors": {
+        "unbound": {
+          "events": 70,
+          "extra_tuples": 140
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "dst_flag": {
+          "events": 15,
+          "extra_tuples": 30
+        },
+        "abbreviation_plus_dst": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1920": {
+      "folds": 37,
+      "errors": {
+        "unbound": {
+          "events": 37,
+          "extra_tuples": 74
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1921": {
+      "folds": 35,
+      "errors": {
+        "unbound": {
+          "events": 35,
+          "extra_tuples": 70
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 6,
+          "extra_tuples": 12
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1922": {
+      "folds": 29,
+      "errors": {
+        "unbound": {
+          "events": 29,
+          "extra_tuples": 58
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 7,
+          "extra_tuples": 14
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1923": {
+      "folds": 21,
+      "errors": {
+        "unbound": {
+          "events": 21,
+          "extra_tuples": 42
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1924": {
+      "folds": 38,
+      "errors": {
+        "unbound": {
+          "events": 38,
+          "extra_tuples": 76
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 13,
+          "extra_tuples": 26
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1925": {
+      "folds": 20,
+      "errors": {
+        "unbound": {
+          "events": 20,
+          "extra_tuples": 40
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1926": {
+      "folds": 24,
+      "errors": {
+        "unbound": {
+          "events": 24,
+          "extra_tuples": 48
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1927": {
+      "folds": 23,
+      "errors": {
+        "unbound": {
+          "events": 23,
+          "extra_tuples": 46
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1928": {
+      "folds": 29,
+      "errors": {
+        "unbound": {
+          "events": 29,
+          "extra_tuples": 58
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1929": {
+      "folds": 27,
+      "errors": {
+        "unbound": {
+          "events": 27,
+          "extra_tuples": 54
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1930": {
+      "folds": 46,
+      "errors": {
+        "unbound": {
+          "events": 46,
+          "extra_tuples": 92
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 22,
+          "extra_tuples": 44
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1931": {
+      "folds": 49,
+      "errors": {
+        "unbound": {
+          "events": 49,
+          "extra_tuples": 98
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1932": {
+      "folds": 60,
+      "errors": {
+        "unbound": {
+          "events": 60,
+          "extra_tuples": 120
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1933": {
+      "folds": 54,
+      "errors": {
+        "unbound": {
+          "events": 54,
+          "extra_tuples": 108
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1934": {
+      "folds": 42,
+      "errors": {
+        "unbound": {
+          "events": 42,
+          "extra_tuples": 84
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1935": {
+      "folds": 41,
+      "errors": {
+        "unbound": {
+          "events": 41,
+          "extra_tuples": 82
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1936": {
+      "folds": 44,
+      "errors": {
+        "unbound": {
+          "events": 44,
+          "extra_tuples": 88
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1937": {
+      "folds": 47,
+      "errors": {
+        "unbound": {
+          "events": 47,
+          "extra_tuples": 94
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1938": {
+      "folds": 46,
+      "errors": {
+        "unbound": {
+          "events": 46,
+          "extra_tuples": 92
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1939": {
+      "folds": 50,
+      "errors": {
+        "unbound": {
+          "events": 50,
+          "extra_tuples": 100
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1940": {
+      "folds": 37,
+      "errors": {
+        "unbound": {
+          "events": 37,
+          "extra_tuples": 74
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1941": {
+      "folds": 56,
+      "errors": {
+        "unbound": {
+          "events": 56,
+          "extra_tuples": 112
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 11,
+          "extra_tuples": 22
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1942": {
+      "folds": 85,
+      "errors": {
+        "unbound": {
+          "events": 85,
+          "extra_tuples": 170
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 18,
+          "extra_tuples": 36
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1943": {
+      "folds": 85,
+      "errors": {
+        "unbound": {
+          "events": 85,
+          "extra_tuples": 170
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "dst_flag": {
+          "events": 8,
+          "extra_tuples": 16
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1944": {
+      "folds": 64,
+      "errors": {
+        "unbound": {
+          "events": 64,
+          "extra_tuples": 128
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "dst_flag": {
+          "events": 10,
+          "extra_tuples": 20
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1945": {
+      "folds": 145,
+      "errors": {
+        "unbound": {
+          "events": 145,
+          "extra_tuples": 290
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 26,
+          "extra_tuples": 52
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1946": {
+      "folds": 69,
+      "errors": {
+        "unbound": {
+          "events": 69,
+          "extra_tuples": 138
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1947": {
+      "folds": 66,
+      "errors": {
+        "unbound": {
+          "events": 66,
+          "extra_tuples": 132
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 16,
+          "extra_tuples": 32
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1948": {
+      "folds": 52,
+      "errors": {
+        "unbound": {
+          "events": 52,
+          "extra_tuples": 104
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1949": {
+      "folds": 48,
+      "errors": {
+        "unbound": {
+          "events": 48,
+          "extra_tuples": 96
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1950": {
+      "folds": 56,
+      "errors": {
+        "unbound": {
+          "events": 56,
+          "extra_tuples": 112
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1951": {
+      "folds": 57,
+      "errors": {
+        "unbound": {
+          "events": 57,
+          "extra_tuples": 114
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1952": {
+      "folds": 52,
+      "errors": {
+        "unbound": {
+          "events": 52,
+          "extra_tuples": 104
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1953": {
+      "folds": 52,
+      "errors": {
+        "unbound": {
+          "events": 52,
+          "extra_tuples": 104
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1954": {
+      "folds": 38,
+      "errors": {
+        "unbound": {
+          "events": 38,
+          "extra_tuples": 76
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1955": {
+      "folds": 39,
+      "errors": {
+        "unbound": {
+          "events": 39,
+          "extra_tuples": 78
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1956": {
+      "folds": 39,
+      "errors": {
+        "unbound": {
+          "events": 39,
+          "extra_tuples": 78
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1957": {
+      "folds": 45,
+      "errors": {
+        "unbound": {
+          "events": 45,
+          "extra_tuples": 90
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1958": {
+      "folds": 39,
+      "errors": {
+        "unbound": {
+          "events": 39,
+          "extra_tuples": 78
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1959": {
+      "folds": 42,
+      "errors": {
+        "unbound": {
+          "events": 42,
+          "extra_tuples": 84
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1960": {
+      "folds": 40,
+      "errors": {
+        "unbound": {
+          "events": 40,
+          "extra_tuples": 80
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1961": {
+      "folds": 35,
+      "errors": {
+        "unbound": {
+          "events": 35,
+          "extra_tuples": 70
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1962": {
+      "folds": 31,
+      "errors": {
+        "unbound": {
+          "events": 31,
+          "extra_tuples": 62
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1963": {
+      "folds": 49,
+      "errors": {
+        "unbound": {
+          "events": 49,
+          "extra_tuples": 98
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1964": {
+      "folds": 59,
+      "errors": {
+        "unbound": {
+          "events": 59,
+          "extra_tuples": 118
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1965": {
+      "folds": 62,
+      "errors": {
+        "unbound": {
+          "events": 62,
+          "extra_tuples": 124
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1966": {
+      "folds": 63,
+      "errors": {
+        "unbound": {
+          "events": 63,
+          "extra_tuples": 126
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1967": {
+      "folds": 73,
+      "errors": {
+        "unbound": {
+          "events": 73,
+          "extra_tuples": 146
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1968": {
+      "folds": 66,
+      "errors": {
+        "unbound": {
+          "events": 66,
+          "extra_tuples": 132
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1969": {
+      "folds": 68,
+      "errors": {
+        "unbound": {
+          "events": 68,
+          "extra_tuples": 136
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1970": {
+      "folds": 56,
+      "errors": {
+        "unbound": {
+          "events": 56,
+          "extra_tuples": 112
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1971": {
+      "folds": 57,
+      "errors": {
+        "unbound": {
+          "events": 57,
+          "extra_tuples": 114
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1972": {
+      "folds": 70,
+      "errors": {
+        "unbound": {
+          "events": 70,
+          "extra_tuples": 140
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1973": {
+      "folds": 67,
+      "errors": {
+        "unbound": {
+          "events": 67,
+          "extra_tuples": 134
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1974": {
+      "folds": 97,
+      "errors": {
+        "unbound": {
+          "events": 97,
+          "extra_tuples": 194
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1975": {
+      "folds": 87,
+      "errors": {
+        "unbound": {
+          "events": 87,
+          "extra_tuples": 174
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1976": {
+      "folds": 88,
+      "errors": {
+        "unbound": {
+          "events": 88,
+          "extra_tuples": 176
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1977": {
+      "folds": 92,
+      "errors": {
+        "unbound": {
+          "events": 92,
+          "extra_tuples": 184
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1978": {
+      "folds": 91,
+      "errors": {
+        "unbound": {
+          "events": 91,
+          "extra_tuples": 182
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1979": {
+      "folds": 94,
+      "errors": {
+        "unbound": {
+          "events": 94,
+          "extra_tuples": 188
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1980": {
+      "folds": 107,
+      "errors": {
+        "unbound": {
+          "events": 107,
+          "extra_tuples": 214
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1981": {
+      "folds": 145,
+      "errors": {
+        "unbound": {
+          "events": 145,
+          "extra_tuples": 290
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1982": {
+      "folds": 158,
+      "errors": {
+        "unbound": {
+          "events": 158,
+          "extra_tuples": 316
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1983": {
+      "folds": 170,
+      "errors": {
+        "unbound": {
+          "events": 170,
+          "extra_tuples": 340
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1984": {
+      "folds": 175,
+      "errors": {
+        "unbound": {
+          "events": 175,
+          "extra_tuples": 350
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1985": {
+      "folds": 175,
+      "errors": {
+        "unbound": {
+          "events": 175,
+          "extra_tuples": 350
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1986": {
+      "folds": 193,
+      "errors": {
+        "unbound": {
+          "events": 193,
+          "extra_tuples": 386
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1987": {
+      "folds": 197,
+      "errors": {
+        "unbound": {
+          "events": 197,
+          "extra_tuples": 394
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1988": {
+      "folds": 199,
+      "errors": {
+        "unbound": {
+          "events": 199,
+          "extra_tuples": 398
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1989": {
+      "folds": 199,
+      "errors": {
+        "unbound": {
+          "events": 199,
+          "extra_tuples": 398
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1990": {
+      "folds": 202,
+      "errors": {
+        "unbound": {
+          "events": 202,
+          "extra_tuples": 404
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1991": {
+      "folds": 190,
+      "errors": {
+        "unbound": {
+          "events": 190,
+          "extra_tuples": 380
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1992": {
+      "folds": 190,
+      "errors": {
+        "unbound": {
+          "events": 190,
+          "extra_tuples": 380
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1993": {
+      "folds": 191,
+      "errors": {
+        "unbound": {
+          "events": 191,
+          "extra_tuples": 382
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1994": {
+      "folds": 177,
+      "errors": {
+        "unbound": {
+          "events": 177,
+          "extra_tuples": 354
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1995": {
+      "folds": 173,
+      "errors": {
+        "unbound": {
+          "events": 173,
+          "extra_tuples": 346
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1996": {
+      "folds": 186,
+      "errors": {
+        "unbound": {
+          "events": 186,
+          "extra_tuples": 372
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1997": {
+      "folds": 186,
+      "errors": {
+        "unbound": {
+          "events": 186,
+          "extra_tuples": 372
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1998": {
+      "folds": 186,
+      "errors": {
+        "unbound": {
+          "events": 186,
+          "extra_tuples": 372
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "1999": {
+      "folds": 180,
+      "errors": {
+        "unbound": {
+          "events": 180,
+          "extra_tuples": 360
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2000": {
+      "folds": 187,
+      "errors": {
+        "unbound": {
+          "events": 187,
+          "extra_tuples": 374
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2001": {
+      "folds": 182,
+      "errors": {
+        "unbound": {
+          "events": 182,
+          "extra_tuples": 364
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2002": {
+      "folds": 189,
+      "errors": {
+        "unbound": {
+          "events": 189,
+          "extra_tuples": 378
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2003": {
+      "folds": 182,
+      "errors": {
+        "unbound": {
+          "events": 182,
+          "extra_tuples": 364
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2004": {
+      "folds": 183,
+      "errors": {
+        "unbound": {
+          "events": 183,
+          "extra_tuples": 366
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 9,
+          "extra_tuples": 18
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2005": {
+      "folds": 176,
+      "errors": {
+        "unbound": {
+          "events": 176,
+          "extra_tuples": 352
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2006": {
+      "folds": 186,
+      "errors": {
+        "unbound": {
+          "events": 186,
+          "extra_tuples": 372
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2007": {
+      "folds": 181,
+      "errors": {
+        "unbound": {
+          "events": 181,
+          "extra_tuples": 362
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2008": {
+      "folds": 198,
+      "errors": {
+        "unbound": {
+          "events": 198,
+          "extra_tuples": 396
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2009": {
+      "folds": 192,
+      "errors": {
+        "unbound": {
+          "events": 192,
+          "extra_tuples": 384
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2010": {
+      "folds": 182,
+      "errors": {
+        "unbound": {
+          "events": 182,
+          "extra_tuples": 364
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2011": {
+      "folds": 158,
+      "errors": {
+        "unbound": {
+          "events": 158,
+          "extra_tuples": 316
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2012": {
+      "folds": 158,
+      "errors": {
+        "unbound": {
+          "events": 158,
+          "extra_tuples": 316
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2013": {
+      "folds": 159,
+      "errors": {
+        "unbound": {
+          "events": 159,
+          "extra_tuples": 318
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2014": {
+      "folds": 180,
+      "errors": {
+        "unbound": {
+          "events": 180,
+          "extra_tuples": 360
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "dst_flag": {
+          "events": 23,
+          "extra_tuples": 46
+        },
+        "abbreviation_plus_dst": {
+          "events": 4,
+          "extra_tuples": 8
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2015": {
+      "folds": 152,
+      "errors": {
+        "unbound": {
+          "events": 152,
+          "extra_tuples": 304
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 1,
+          "extra_tuples": 2
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2016": {
+      "folds": 150,
+      "errors": {
+        "unbound": {
+          "events": 150,
+          "extra_tuples": 300
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2017": {
+      "folds": 150,
+      "errors": {
+        "unbound": {
+          "events": 150,
+          "extra_tuples": 300
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2018": {
+      "folds": 147,
+      "errors": {
+        "unbound": {
+          "events": 147,
+          "extra_tuples": 294
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2019": {
+      "folds": 149,
+      "errors": {
+        "unbound": {
+          "events": 149,
+          "extra_tuples": 298
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 3,
+          "extra_tuples": 6
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2020": {
+      "folds": 144,
+      "errors": {
+        "unbound": {
+          "events": 144,
+          "extra_tuples": 288
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2021": {
+      "folds": 144,
+      "errors": {
+        "unbound": {
+          "events": 144,
+          "extra_tuples": 288
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2022": {
+      "folds": 137,
+      "errors": {
+        "unbound": {
+          "events": 137,
+          "extra_tuples": 274
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2023": {
+      "folds": 133,
+      "errors": {
+        "unbound": {
+          "events": 133,
+          "extra_tuples": 266
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2024": {
+      "folds": 134,
+      "errors": {
+        "unbound": {
+          "events": 134,
+          "extra_tuples": 268
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 2,
+          "extra_tuples": 4
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2025": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2026": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2027": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2028": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2029": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2030": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2031": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2032": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2033": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2034": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2035": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2036": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2037": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2038": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2039": {
+      "folds": 130,
+      "errors": {
+        "unbound": {
+          "events": 130,
+          "extra_tuples": 260
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2040": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2041": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2042": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2043": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2044": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2045": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2046": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2047": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2048": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2049": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    },
+    "2050": {
+      "folds": 132,
+      "errors": {
+        "unbound": {
+          "events": 132,
+          "extra_tuples": 264
+        },
+        "numeric_offset": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "dst_flag": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "abbreviation_plus_dst": {
+          "events": 0,
+          "extra_tuples": 0
+        },
+        "fold_bit": {
+          "events": 0,
+          "extra_tuples": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "zone": "Africa/Addis_Ababa",
+      "utc_transition": -1261969200,
+      "local_wall": "1930-01-04T23:45:00",
+      "alternatives": [
+        [
+          -1261970100,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          -1261968300,
+          9000,
+          "+0230",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Algiers",
+      "utc_transition": -1855958961,
+      "local_wall": "1911-03-10T23:55:19.500000",
+      "alternatives": [
+        [
+          -1855959241,
+          561,
+          "PMT",
+          0,
+          0
+        ],
+        [
+          -1855958680,
+          0,
+          "WET",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Algiers",
+      "utc_transition": -733280400,
+      "local_wall": "1946-10-06T23:30:00",
+      "alternatives": [
+        [
+          -733282200,
+          3600,
+          "CET",
+          0,
+          0
+        ],
+        [
+          -733278600,
+          0,
+          "WET",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Algiers",
+      "utc_transition": -212029200,
+      "local_wall": "1963-04-13T23:30:00",
+      "alternatives": [
+        [
+          -212031000,
+          3600,
+          "CET",
+          0,
+          0
+        ],
+        [
+          -212027400,
+          0,
+          "WET",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Asmara",
+      "utc_transition": -1261969200,
+      "local_wall": "1930-01-04T23:45:00",
+      "alternatives": [
+        [
+          -1261970100,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          -1261968300,
+          9000,
+          "+0230",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Bangui",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Blantyre",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Brazzaville",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Bujumbura",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Cairo",
+      "utc_transition": -2185409109,
+      "local_wall": "1900-09-30T23:57:25.500000",
+      "alternatives": [
+        [
+          -2185409263,
+          7509,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2185408954,
+          7200,
+          "EET",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Casablanca",
+      "utc_transition": 504918000,
+      "local_wall": "1985-12-31T23:30:00",
+      "alternatives": [
+        [
+          504916200,
+          3600,
+          "+01",
+          0,
+          0
+        ],
+        [
+          504919800,
+          0,
+          "+00",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Dar_es_Salaam",
+      "utc_transition": -1261969200,
+      "local_wall": "1930-01-04T23:45:00",
+      "alternatives": [
+        [
+          -1261970100,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          -1261968300,
+          9000,
+          "+0230",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Djibouti",
+      "utc_transition": -1261969200,
+      "local_wall": "1930-01-04T23:45:00",
+      "alternatives": [
+        [
+          -1261970100,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          -1261968300,
+          9000,
+          "+0230",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Douala",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/El_Aaiun",
+      "utc_transition": -1136070432,
+      "local_wall": "1933-12-31T23:56:24",
+      "alternatives": [
+        [
+          -1136070648,
+          -3168,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1136070216,
+          -3600,
+          "-01",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Gaborone",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Harare",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Johannesburg",
+      "utc_transition": -845254800,
+      "local_wall": "1943-03-21T01:30:00",
+      "alternatives": [
+        [
+          -845256600,
+          10800,
+          "SAST",
+          3600,
+          0
+        ],
+        [
+          -845253000,
+          7200,
+          "SAST",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Johannesburg",
+      "utc_transition": -813805200,
+      "local_wall": "1944-03-19T01:30:00",
+      "alternatives": [
+        [
+          -813807000,
+          10800,
+          "SAST",
+          3600,
+          0
+        ],
+        [
+          -813803400,
+          7200,
+          "SAST",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Juba",
+      "utc_transition": -1230775588,
+      "local_wall": "1930-12-31T23:56:46",
+      "alternatives": [
+        [
+          -1230775782,
+          7588,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1230775394,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Juba",
+      "utc_transition": 1612126800,
+      "local_wall": "2021-01-31T23:30:00",
+      "alternatives": [
+        [
+          1612125000,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          1612128600,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Kampala",
+      "utc_transition": -1261969200,
+      "local_wall": "1930-01-04T23:45:00",
+      "alternatives": [
+        [
+          -1261970100,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          -1261968300,
+          9000,
+          "+0230",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Khartoum",
+      "utc_transition": -1230775808,
+      "local_wall": "1930-12-31T23:54:56",
+      "alternatives": [
+        [
+          -1230776112,
+          7808,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1230775504,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Khartoum",
+      "utc_transition": 1509483600,
+      "local_wall": "2017-10-31T23:30:00",
+      "alternatives": [
+        [
+          1509481800,
+          10800,
+          "EAT",
+          0,
+          0
+        ],
+        [
+          1509485400,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Kigali",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Kinshasa",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Lagos",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Libreville",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Luanda",
+      "utc_transition": -2035584815,
+      "local_wall": "1905-06-30T23:53:12.500000",
+      "alternatives": [
+        [
+          -2035585222,
+          815,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -2035584407,
+          0,
+          "GMT",
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "zone": "Africa/Lubumbashi",
+      "utc_transition": -1924999818,
+      "local_wall": "1908-12-31T23:54:51",
+      "alternatives": [
+        [
+          -1925000127,
+          7818,
+          "LMT",
+          0,
+          0
+        ],
+        [
+          -1924999509,
+          7200,
+          "CAT",
+          0,
+          1
+        ]
+      ]
+    }
+  ],
+  "elapsed_seconds": 2.4598848999885377,
+  "limitations": [
+    "zone.tab represents the 418 listed canonical geographic zones, not every alias",
+    "pre-1970 IANA historical data can be illustrative rather than complete",
+    "one midpoint local reading is checked per backward transition",
+    "numeric offset and fold distinguish alternatives in this constructed case by design"
+  ]
+}
