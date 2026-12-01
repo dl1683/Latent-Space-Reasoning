@@ -46,7 +46,8 @@ def next_needs(
       ``"latent_residual"``, ``"latent_anchor_only"``, ``"latent_bridge"``,
       ``"latent_orth_bridge"``, ``"latent_dual_bank"``, ``"multi_interp_latent"``,
       ``"random_perspective_control"``.
-    - LLM (text readout): ``"llm_followup"``, ``"multi_interp_llm"``, ``"llm_plus_latent"``.
+    - LLM (text readout): ``"llm_followup_simple"``, ``"llm_followup_no_witness"``,
+      ``"llm_followup"``, ``"multi_interp_llm"``, ``"llm_plus_latent"``.
     """
     cfg = dict(config or {})
     if mode in LATENT_MODES:
@@ -84,6 +85,40 @@ def next_needs(
             step=step,
         )
 
+    if mode == "llm_followup_simple":
+        return llm_followup_needs(
+            task,
+            read_units,
+            task_vector=tv,
+            llm_fn=llm_fn,
+            embed_fn=embed_fn,
+            max_queries=int(cfg.get("max_queries", 1)),
+            previous_queries=previous_queries,
+            include_original=bool(cfg.get("include_original", False)),
+            max_witnesses=int(cfg.get("max_witnesses", 10)),
+            max_chars_per_unit=int(cfg.get("max_chars_per_unit", 450)),
+            step=step,
+            simple=True,
+            hide_witnesses=False,
+        )
+
+    if mode == "llm_followup_no_witness":
+        return llm_followup_needs(
+            task,
+            (),
+            task_vector=tv,
+            llm_fn=llm_fn,
+            embed_fn=embed_fn,
+            max_queries=int(cfg.get("max_queries", 1)),
+            previous_queries=previous_queries,
+            include_original=bool(cfg.get("include_original", False)),
+            max_witnesses=0,
+            max_chars_per_unit=0,
+            step=step,
+            simple=True,
+            hide_witnesses=True,
+        )
+
     if mode == "llm_followup":
         return llm_followup_needs(
             task,
@@ -97,6 +132,8 @@ def next_needs(
             max_witnesses=int(cfg.get("max_witnesses", 10)),
             max_chars_per_unit=int(cfg.get("max_chars_per_unit", 450)),
             step=step,
+            simple=False,
+            hide_witnesses=False,
         )
 
     if mode == "llm_plus_latent":
@@ -181,6 +218,7 @@ class NextNeedEngine:
             source=source,
             score=score,
             step=step,
+            tie_key=int(self.bank.tie_rank[row_index]),
         )
 
     def propose(
@@ -198,6 +236,8 @@ class NextNeedEngine:
         config: dict[str, Any] | None = None,
     ) -> NextNeedResult:
         """Propose ranked follow-up queries from opaque row indices (plus transient text if LLM)."""
+        if step >= 3 and opened_indices and step_by_index is None:
+            raise ValueError("step >= 3 with opened_indices requires step_by_index for recency-aware selection")
         read_units: list[ReadUnit] = []
         for idx in opened_indices:
             txt, src = (opened_texts.get(idx, (None, None)) if opened_texts else (None, None))
@@ -229,32 +269,38 @@ class NextNeedEngine:
     ) -> list[int]:
         """Dispatch mixed text/vector queries against the numeric bank without re-opening seen rows."""
         resolved: list[NextNeedQuery] = []
-        missing_texts = [q.query_text for q in queries if q.vector is None and q.query_text]
-        encoded_map: dict[str, np.ndarray] = {}
-        if missing_texts:
-            if self.embed_fn is None:
-                raise ValueError("Cannot score text-only queries without embed_fn")
-            arr = np.asarray(self.embed_fn(missing_texts), dtype=np.float32)
-            for t, v in zip(missing_texts, arr, strict=True):
-                encoded_map[t] = normalize_vec(v)[0]
-        for q in queries:
-            if q.vector is not None:
+        if retrieval_mode == "bm25":
+            for q in queries:
+                if not q.query_text:
+                    raise ValueError(f"BM25 query {q.rank} is missing query_text")
                 resolved.append(q)
-            elif q.query_text and q.query_text in encoded_map:
-                resolved.append(
-                    NextNeedQuery(
-                        q.rank,
-                        q.kind,
-                        q.query_text,
-                        encoded_map[q.query_text],
-                        q.weight,
-                        q.anchor_indices,
-                        q.rationale,
-                        q.bank,
+        else:
+            missing_texts = [q.query_text for q in queries if q.vector is None and q.query_text]
+            encoded_map: dict[str, np.ndarray] = {}
+            if missing_texts:
+                if self.embed_fn is None:
+                    raise ValueError("Cannot score text-only queries without embed_fn")
+                arr = np.asarray(self.embed_fn(missing_texts), dtype=np.float32)
+                for t, v in zip(missing_texts, arr, strict=True):
+                    encoded_map[t] = normalize_vec(v)[0]
+            for q in queries:
+                if q.vector is not None:
+                    resolved.append(q)
+                elif q.query_text and q.query_text in encoded_map:
+                    resolved.append(
+                        NextNeedQuery(
+                            q.rank,
+                            q.kind,
+                            q.query_text,
+                            encoded_map[q.query_text],
+                            q.weight,
+                            q.anchor_indices,
+                            q.rationale,
+                            q.bank,
+                        )
                     )
-                )
-            else:
-                raise ValueError(f"Query {q.rank} has neither vector nor query_text")
+                else:
+                    raise ValueError(f"Query {q.rank} has neither vector nor query_text")
 
         rankings, _ = combine_query_rankings(
             resolved, self.bank, retrieval_mode=retrieval_mode, fusion=fusion

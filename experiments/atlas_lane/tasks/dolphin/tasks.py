@@ -15,7 +15,8 @@ Split discipline:
       3,400 sessions) and ``riley`` (200 tests, 5,128 sessions) = 400 dev tests.
     - Held-out evaluation split (``split="heldout"``): ``alex`` (200 tests,
       5,011 sessions). Refused by default unless ``allow_heldout=True`` is
-      explicitly passed for frozen final evaluation.
+      explicitly passed for frozen final evaluation. Note that E2E-0 Stage 0
+      already prepared ``alex/015`` and ``alex/032`` as development cases.
 
 CLI:
     python tasks.py verify [--persona morgan riley]
@@ -25,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
 import copy
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
+import importlib
 import inspect
 import json
 import os
@@ -40,6 +43,7 @@ import time
 import types
 from typing import Any, Callable, Iterable, Literal, Union, get_args, get_origin, get_type_hints
 
+from pydantic import TypeAdapter, ValidationError
 import yaml
 
 HERE = Path(__file__).resolve().parent
@@ -56,13 +60,16 @@ ENC_LEGACY_ROOT = Path("C:/Users/devan/lsr_atlas_data/enc")
 DEV_PERSONAS: tuple[str, ...] = ("morgan", "riley")
 HELDOUT_PERSONAS: tuple[str, ...] = ("alex",)
 ALL_PERSONAS: tuple[str, ...] = ("morgan", "riley", "alex")
+# Previously prepared by E2E-0 Stage 0 (see A/e2e0/REPORT.md).
+EXPOSED_HELDOUT_TASKS: tuple[str, ...] = ("alex/015", "alex/032")
 LICENSE_SPDX = "Apache-2.0"
 
 # Official DolphinBench Azure judge identity (from harness/runner.py).
 OFFICIAL_JUDGE_SETTINGS = {"model": "gpt-5.6-sol", "reasoning_effort": "medium"}
 
-_SANDBOX_BUILD_LOCK = threading.Lock()
-_DOLPHIN_IMPORT_LOCK = threading.Lock()
+_DOLPHIN_IMPORT_LOCK = threading.RLock()
+_DOLPHIN_TOP_PACKAGES = ("harness", "graders", "mock_mcp", "registry", "construction")
+_DOLPHIN_MODULE_CACHE: dict[Path, dict[str, types.ModuleType]] = {}
 
 
 def _load_bench_module(name: str):
@@ -96,19 +103,14 @@ words = _lexical.words
 TOKEN = _lexical.TOKEN
 
 
-def _ensure_dolphin_importable(root: Path = DEFAULT_ROOT) -> Path:
-    resolved = checked(Path(root))
-    text = str(resolved)
-    with _DOLPHIN_IMPORT_LOCK:
-        if text not in sys.path:
-            sys.path.insert(0, text)
-    return resolved
+def _is_dolphin_pkg_key(name: str) -> bool:
+    return any(name == pkg or name.startswith(pkg + ".") for pkg in _DOLPHIN_TOP_PACKAGES)
 
 
 def _ensure_fastmcp_shim() -> None:
     """Allow importing mock_mcp.repair_server on mcp>=2.x or minimal installs.
 
-    DolphinBench's mock_mcp/repair_server.py imports ``FastMCP`` from
+    DolphinBench's ``mock_mcp/repair_server.py`` imports ``FastMCP`` from
     ``mcp.server.fastmcp``, which was removed in ``mcp`` 2.x. All seven
     ``mock_mcp/repair_*.py`` tool modules are pure Python with no MCP runtime
     dependency; ``AppSandbox`` replaces ``repair_server.FastMCP`` with a local
@@ -150,9 +152,67 @@ def _ensure_fastmcp_shim() -> None:
         sys.modules["mcp.server.fastmcp"] = shim
 
 
+@contextmanager
+def dolphin_import_context(root: Path = DEFAULT_ROOT):
+    """Isolate DolphinBench imports from colliding host modules (e.g. A/e2e0/harness.py).
+
+    Saves any existing host modules under ``harness``, ``graders``, ``mock_mcp``,
+    ``registry``, and ``construction``, swaps in the cached modules for the
+    exact resolved ``root`` checkout, and restores the host's ``sys.modules``
+    and ``sys.path`` on exit. Prevents both ``'harness' is not a package``
+    collisions with E2E-0 and cross-root module reuse.
+    """
+    resolved = checked(Path(root))
+    root_str = str(resolved)
+    with _DOLPHIN_IMPORT_LOCK:
+        saved_path = list(sys.path)
+        saved_modules = {
+            k: sys.modules[k] for k in list(sys.modules) if _is_dolphin_pkg_key(k)
+        }
+        for k in list(saved_modules):
+            sys.modules.pop(k, None)
+
+        cached = _DOLPHIN_MODULE_CACHE.setdefault(resolved, {})
+        sys.modules.update(cached)
+        sys.path = [root_str, *[p for p in saved_path if p != root_str]]
+        importlib.invalidate_caches()
+        try:
+            yield resolved
+        finally:
+            # Capture all DolphinBench modules loaded for this specific root.
+            for k in list(sys.modules):
+                if _is_dolphin_pkg_key(k):
+                    mod = sys.modules[k]
+                    mod_file = getattr(mod, "__file__", None)
+                    mod_paths = getattr(mod, "__path__", None)
+                    belongs = False
+                    if mod_file:
+                        try:
+                            belongs = Path(mod_file).resolve().is_relative_to(resolved)
+                        except OSError:
+                            belongs = False
+                    elif mod_paths:
+                        try:
+                            belongs = any(Path(p).resolve().is_relative_to(resolved) for p in mod_paths)
+                        except OSError:
+                            belongs = False
+                    if belongs:
+                        cached[k] = mod
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved_modules)
+            sys.path = saved_path
+
+
 # ---------------------------------------------------------------------------
 # Split enforcement & manifest verification
 # ---------------------------------------------------------------------------
+
+
+def parse_strict_bool(value: Any, *, name: str) -> bool:
+    """Strictly parse a boolean flag so strings like 'false' never become True."""
+    if type(value) is bool:
+        return value
+    raise TypeError(f"{name} must be a bool (True/False), got {value!r}")
 
 
 def resolve_personas(
@@ -162,6 +222,7 @@ def resolve_personas(
     allow_heldout: bool = False,
 ) -> tuple[str, ...]:
     """Resolve requested personas while enforcing the Alex held-out barrier."""
+    allow_heldout = parse_strict_bool(allow_heldout, name="allow_heldout")
     if personas is not None:
         raw = (personas,) if isinstance(personas, str) else tuple(personas)
         if not raw:
@@ -381,6 +442,7 @@ class DolphinPersona:
     facts: dict[int, FactRecord]
     tasks: list[DolphinTask]
     release_sha256: str
+    life_sim_sha256_lf: str
     user_message_tokens: int
     manifest_verification: dict[str, Any]
     baseline_state_path: Path
@@ -398,7 +460,13 @@ class DolphinPersona:
                 return task
         raise KeyError(f"Task {self.persona}/{key} not found")
 
-    def open_sandbox(self, task: DolphinTask | str | int) -> "AppSandbox":
+    def open_sandbox(
+        self,
+        task: DolphinTask | str | int,
+        *,
+        clock_mode: Literal["anchor_noon_utc", "utc_now"] = "anchor_noon_utc",
+        apps_env: dict[str, str] | None = None,
+    ) -> "AppSandbox":
         resolved = self.get_task(task) if not isinstance(task, DolphinTask) else task
         if resolved.persona != self.persona:
             raise ValueError(f"Task {resolved.id} does not belong to persona {self.persona}")
@@ -406,6 +474,8 @@ class DolphinPersona:
             task=resolved,
             dolphin_root=self.root,
             baseline_state_path=self.baseline_state_path,
+            clock_mode=clock_mode,
+            apps_env=apps_env,
         )
 
     def to_bench_corpus(self) -> Corpus:
@@ -508,10 +578,12 @@ def _python_type_to_json_schema(annotation: Any) -> dict[str, Any]:
         nullable = len(non_none) < len(args)
         if len(non_none) == 1:
             base = _python_type_to_json_schema(non_none[0])
-            if nullable and "type" in base and isinstance(base["type"], str):
-                return {**base, "type": [base["type"], "null"]}
+            # For Literal/enum types, never leave "enum" without null when nullable:
+            # use anyOf so JSON Schema validators accept null cleanly.
             if nullable:
-                return {"anyOf": [base, {"type": "null"}]}
+                if "enum" in base or "type" not in base or not isinstance(base["type"], str):
+                    return {"anyOf": [base, {"type": "null"}]}
+                return {**base, "type": [base["type"], "null"]}
             return base
         variants = [_python_type_to_json_schema(a) for a in non_none]
         if nullable:
@@ -521,7 +593,7 @@ def _python_type_to_json_schema(annotation: Any) -> dict[str, Any]:
     return {}
 
 
-def _callable_tool_schema(name: str, fn: Callable[..., Any]) -> dict[str, Any]:
+def _callable_tool_schema(name: str, fn: Callable[..., Any]) -> tuple[dict[str, Any], dict[str, TypeAdapter]]:
     sig = inspect.signature(fn)
     try:
         hints = get_type_hints(fn)
@@ -529,16 +601,22 @@ def _callable_tool_schema(name: str, fn: Callable[..., Any]) -> dict[str, Any]:
         hints = {}
     properties: dict[str, Any] = {}
     required: list[str] = []
+    adapters: dict[str, TypeAdapter] = {}
     for pname, param in sig.parameters.items():
         ann = hints.get(pname, param.annotation)
         pschema = _python_type_to_json_schema(ann)
+        if ann is not inspect._empty and ann is not Any:
+            try:
+                adapters[pname] = TypeAdapter(ann)
+            except Exception:
+                pass
         if param.default is inspect._empty:
             required.append(pname)
         else:
             if param.default is not None or "null" not in str(pschema):
                 pschema = {**pschema, "default": param.default}
         properties[pname] = pschema
-    return {
+    schema = {
         "name": name,
         "description": inspect.getdoc(fn) or "",
         "parameters": {
@@ -548,10 +626,11 @@ def _callable_tool_schema(name: str, fn: Callable[..., Any]) -> dict[str, Any]:
             "additionalProperties": False,
         },
     }
+    return schema, adapters
 
 
 class _SandboxBackend:
-    """In-memory backend implementing the exact 6-member contract of repair_*.py."""
+    """In-memory (or file-backed when apps_env supplied) backend for repair_*.py."""
 
     def __init__(
         self,
@@ -559,31 +638,51 @@ class _SandboxBackend:
         manifest_tools: Iterable[str],
         active_tools: Iterable[str],
         initial_state: dict[str, Any],
-        narrative_now_iso: str,
+        clock_fn: Callable[[], str],
+        state_path: Path | None = None,
+        log_path: Path | None = None,
+        run_id: str = "atlas-sandbox",
     ):
         self._MANIFEST_TOOLS: set[str] = set(manifest_tools)
         self._ACTIVE_TOOLS: set[str] | None = set(active_tools)
         self._state: dict[str, Any] = copy.deepcopy(initial_state)
-        self._narrative_now_iso = narrative_now_iso
+        self._clock_fn = clock_fn
+        self._state_path = state_path
+        self._log_path = log_path
+        self._run_id = run_id
         self.app_calls: list[dict[str, Any]] = []
 
     def _load_state(self) -> dict[str, Any]:
+        if self._state_path is not None and self._state_path.is_file():
+            return json.loads(self._state_path.read_text(encoding="utf-8"))
         return copy.deepcopy(self._state)
 
     def _save_state(self, state: dict[str, Any]) -> None:
         self._state = copy.deepcopy(state)
+        if self._state_path is not None:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
     def _now_iso(self) -> str:
-        return self._narrative_now_iso
+        return self._clock_fn()
 
     def _log_call(self, tool: str, args: dict[str, Any], result: Any) -> None:
-        self.app_calls.append(
-            {
-                "tool": tool,
-                "args": copy.deepcopy(args),
-                "result": copy.deepcopy(result),
+        entry = {
+            "tool": tool,
+            "args": copy.deepcopy(args),
+            "result": copy.deepcopy(result),
+        }
+        self.app_calls.append(entry)
+        if self._log_path is not None:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            full_line = {
+                "run_id": self._run_id,
+                "ts": self._now_iso(),
+                **entry,
+                "session_id": "",
             }
-        )
+            with self._log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(full_line, ensure_ascii=False) + "\n")
 
 
 class _ToolCollector:
@@ -602,10 +701,20 @@ class AppSandbox:
 
     Wraps DolphinBench's official ``mock_mcp/repair_server.py:build_server``
     in-process so each test gets:
-      - an isolated deep copy of its ``mock_state`` (or persona baseline);
-      - the exact ``active_tools`` plus DolphinBench's auto-registered lookup tools;
-      - deterministic narrative clock anchored to ``task.narrative_anchor_date``;
+      - an isolated deep copy of its ``mock_state`` (or external runner
+        ``apps_env`` state/log/tool_config/workspace files when provided);
+      - exact ``active_tools`` plus DolphinBench's auto-registered lookup tools;
+      - Pydantic typed argument validation before invoking the tool method
+        (matching FastMCP: invalid arguments fail at the protocol layer and
+        NEVER append spurious rows to ``app_calls``!);
       - exact call log in the shape required by ``graders.mechanical.grade_tool_trace``.
+
+    Clock policy:
+      - ``clock_mode="anchor_noon_utc"`` (default): anchors ``_now_iso()`` to
+        ``f"{task.narrative_anchor_date}T12:00:00Z"`` so historical tests with
+        date-relative tools remain deterministic regardless of wall-clock date.
+      - ``clock_mode="utc_now"``: uses live UTC wall clock (matching
+        ``mock_mcp/server.py`` when ``DOLPHINBENCH_NARRATIVE_DATETIME`` is unset).
     """
 
     def __init__(
@@ -614,46 +723,92 @@ class AppSandbox:
         *,
         dolphin_root: Path = DEFAULT_ROOT,
         baseline_state_path: Path | None = None,
+        clock_mode: Literal["anchor_noon_utc", "utc_now"] = "anchor_noon_utc",
+        apps_env: dict[str, str] | None = None,
     ):
         self.task = task
-        self.dolphin_root = _ensure_dolphin_importable(dolphin_root)
-        _ensure_fastmcp_shim()
+        self.clock_mode = clock_mode
+        env = dict(apps_env or {})
 
-        if task.mock_state is not None:
+        # Resolve state, manifest, active tools, and workspace from apps_env if supplied.
+        state_path = Path(env["DOLPHINBENCH_STATE_PATH"]) if env.get("DOLPHINBENCH_STATE_PATH") else None
+        log_path = Path(env["DOLPHINBENCH_LOG_PATH"]) if env.get("DOLPHINBENCH_LOG_PATH") else None
+
+        if state_path is not None and state_path.is_file():
+            initial_state = json.loads(state_path.read_text(encoding="utf-8"))
+        elif task.mock_state is not None:
             initial_state = copy.deepcopy(task.mock_state)
         else:
             bpath = baseline_state_path or (
-                self.dolphin_root / "mock_mcp" / "state" / f"{task.persona}_baseline.json"
+                checked(Path(dolphin_root)) / "mock_mcp" / "state" / f"{task.persona}_baseline.json"
             )
-            initial_state = json.loads(checked(bpath, self.dolphin_root).read_text(encoding="utf-8"))
+            initial_state = json.loads(checked(bpath, Path(dolphin_root)).read_text(encoding="utf-8"))
 
-        anchor = task.narrative_anchor_date.strip()
-        if "T" in anchor:
-            now_iso = anchor if (anchor.endswith("Z") or "+" in anchor[10:] or "-" in anchor[10:]) else f"{anchor}Z"
+        if env.get("DOLPHINBENCH_MOCK_MANIFEST") and Path(env["DOLPHINBENCH_MOCK_MANIFEST"]).is_file():
+            manifest_data = yaml.safe_load(Path(env["DOLPHINBENCH_MOCK_MANIFEST"]).read_text(encoding="utf-8"))
+            manifest_tools = manifest_data.get("tools", ())
         else:
-            now_iso = f"{anchor}T12:00:00Z"
+            manifest_tools = task.manifest.get("tools", ())
+
+        if env.get("DOLPHINBENCH_TOOL_CONFIG_PATH") and Path(env["DOLPHINBENCH_TOOL_CONFIG_PATH"]).is_file():
+            tcfg = json.loads(Path(env["DOLPHINBENCH_TOOL_CONFIG_PATH"]).read_text(encoding="utf-8"))
+            active_tools = tcfg.get("active_tools", ())
+        else:
+            active_tools = task.active_tools
+
+        if env.get("DOLPHINBENCH_WORKSPACE_DIRECTORY") and Path(env["DOLPHINBENCH_WORKSPACE_DIRECTORY"]).is_file():
+            workspace = json.loads(Path(env["DOLPHINBENCH_WORKSPACE_DIRECTORY"]).read_text(encoding="utf-8"))
+        else:
+            workspace = copy.deepcopy(task.workspace)
+
+        if env.get("DOLPHINBENCH_NARRATIVE_DATETIME"):
+            fixed_clock = env["DOLPHINBENCH_NARRATIVE_DATETIME"].strip()
+            clock_fn = lambda: fixed_clock  # noqa: E731
+        elif clock_mode == "utc_now":
+            clock_fn = lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
+        elif clock_mode == "anchor_noon_utc":
+            anchor = task.narrative_anchor_date.strip()
+            if "T" in anchor:
+                now_iso = (
+                    anchor
+                    if (anchor.endswith("Z") or "+" in anchor[10:] or "-" in anchor[10:])
+                    else f"{anchor}Z"
+                )
+            else:
+                now_iso = f"{anchor}T12:00:00Z"
+            clock_fn = lambda: now_iso  # noqa: E731
+        else:
+            raise ValueError(f"Unsupported clock_mode: {clock_mode!r}")
 
         self._backend = _SandboxBackend(
-            manifest_tools=task.manifest.get("tools", ()),
-            active_tools=task.active_tools,
+            manifest_tools=manifest_tools,
+            active_tools=active_tools,
             initial_state=initial_state,
-            narrative_now_iso=now_iso,
+            clock_fn=clock_fn,
+            state_path=state_path,
+            log_path=log_path,
+            run_id=env.get("DOLPHINBENCH_RUN_ID", "atlas-sandbox"),
         )
 
-        from mock_mcp import repair_server
+        with dolphin_import_context(dolphin_root) as resolved_root:
+            self.dolphin_root = resolved_root
+            _ensure_fastmcp_shim()
+            from mock_mcp import repair_server
 
-        with _SANDBOX_BUILD_LOCK:
             orig_fastmcp = repair_server.FastMCP
             repair_server.FastMCP = _ToolCollector  # type: ignore[assignment]
             try:
-                collector = repair_server.build_server(self._backend, copy.deepcopy(task.workspace))
+                collector = repair_server.build_server(self._backend, workspace)
             finally:
                 repair_server.FastMCP = orig_fastmcp
 
         self._tools: dict[str, Callable[..., Any]] = dict(collector.tools)
-        self._schemas: dict[str, dict[str, Any]] = {
-            name: _callable_tool_schema(name, fn) for name, fn in sorted(self._tools.items())
-        }
+        self._schemas: dict[str, dict[str, Any]] = {}
+        self._validators: dict[str, dict[str, TypeAdapter]] = {}
+        for name, fn in sorted(self._tools.items()):
+            schema, adapters = _callable_tool_schema(name, fn)
+            self._schemas[name] = schema
+            self._validators[name] = adapters
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -672,7 +827,13 @@ class AppSandbox:
         return self._backend._load_state()
 
     def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Execute one simulated app tool call and return its parsed JSON payload."""
+        """Validate arguments like FastMCP, then execute one simulated app tool.
+
+        Protocol-level validation errors (unknown tool, missing required
+        parameters, unexpected parameters, or schema type mismatches) return
+        ``{"ok": False, "error": ...}`` WITHOUT appending a spurious row to
+        ``app_calls`` (matching DolphinBench's FastMCP server behavior).
+        """
         if name not in self._tools:
             return {
                 "ok": False,
@@ -685,13 +846,24 @@ class AppSandbox:
         fn = self._tools[name]
         sig = inspect.signature(fn)
         try:
-            sig.bind(**args)
+            bound = sig.bind(**args)
         except TypeError as exc:
-            err = {"ok": False, "error": f"Invalid arguments for {name}: {exc}"}
-            self._backend._log_call(name, args, err)
-            return err
+            return {"ok": False, "error": f"Invalid arguments for {name}: {exc}"}
 
-        raw = fn(**args)
+        # Validate supplied argument types via Pydantic (matching FastMCP).
+        validators = self._validators.get(name, {})
+        coerced: dict[str, Any] = {}
+        for pname, val in bound.arguments.items():
+            adapter = validators.get(pname)
+            if adapter is not None:
+                try:
+                    coerced[pname] = adapter.validate_python(val, strict=False)
+                except ValidationError as exc:
+                    return {"ok": False, "error": f"Argument validation error for {name}.{pname}: {exc.errors()[0]['msg']}"}
+            else:
+                coerced[pname] = val
+
+        raw = fn(**coerced)
         if isinstance(raw, str):
             try:
                 parsed = json.loads(raw)
@@ -708,22 +880,40 @@ class AppSandbox:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_task_id_filter(persona: str, task_ids: Iterable[str | int] | None) -> set[str] | None:
+    if task_ids is None:
+        return None
+    wanted: set[str] = set()
+    for raw in task_ids:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if "/" in s:
+            p, tid = s.split("/", 1)
+            if p.casefold() != persona:
+                continue
+            wanted.add(tid.zfill(3))
+        else:
+            wanted.add(s.zfill(3))
+    return wanted
+
+
 def load_persona(
     persona: str,
     *,
     root: Path = DEFAULT_ROOT,
     verify: bool = True,
     allow_heldout: bool = False,
+    task_ids: Iterable[str | int] | None = None,
 ) -> DolphinPersona:
-    """Load one DolphinBench persona (all history sessions, facts, and 200 tests)."""
+    """Load one DolphinBench persona (all history sessions, facts, and selected tests)."""
     (pname,) = resolve_personas(persona, allow_heldout=allow_heldout)
-    root = _ensure_dolphin_importable(root)
+    root = checked(Path(root))
 
     manifest_raw = checked(root / "manifest.json", root).read_bytes()
     manifest = json.loads(manifest_raw.decode("utf-8"))
     files_map: dict[str, str] = manifest["files"]
     crlf_counter = [0]
-
     auth_cache: dict[Path, bytes] = {}
 
     def read_auth(path: Path) -> bytes:
@@ -738,14 +928,12 @@ def load_persona(
         auth_cache[key] = data
         return data
 
-    from harness.dataset import load_test, spec_sha256
-    from registry.facts import _parse_fact_registry
-
     registry_dir = root / "registry" / "personas" / pname
 
     # life_sim.yaml contains unquoted zero-prefixed session IDs (e.g. 000008),
     # so use CBaseLoader / BaseLoader to keep IDs as exact strings.
     life_bytes = read_auth(registry_dir / "life_sim.yaml")
+    life_sha_lf = sha256(life_bytes).hexdigest()
     base_loader = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
     raw_sessions = yaml.load(life_bytes.decode("utf-8"), Loader=base_loader)["sessions"]
 
@@ -783,94 +971,103 @@ def load_persona(
     # Precompute non-stopword sets per session for zero-overlap channel labels.
     session_words = {sid: words(rec.text) for sid, rec in sessions.items()}
 
-    # facts.yaml uses CSafeLoader + DolphinBench's canonical parser.
-    facts_path = registry_dir / "facts.yaml"
-    facts_payload = yaml.load(read_auth(facts_path).decode("utf-8"), Loader=yaml.CSafeLoader)
-    parsed_facts = _parse_fact_registry(
-        facts_payload,
-        persona=pname,
-        path=facts_path,
-        allowed_versions={1, 2},
-        normalize_session_ids=True,
-    )
-    facts: dict[int, FactRecord] = {}
-    for fid, fobj in sorted(parsed_facts.items()):
-        src_ids = tuple(dict.fromkeys(str(s).zfill(6) for s in fobj["source_session_ids"]))
-        rel_ids = tuple(
-            dict.fromkeys(str(s).zfill(6) for s in fobj.get("related_history_session_ids", ()))
+    with dolphin_import_context(root):
+        from harness.dataset import load_test, spec_sha256
+        from registry.facts import _parse_fact_registry
+
+        facts_path = registry_dir / "facts.yaml"
+        facts_payload = yaml.load(read_auth(facts_path).decode("utf-8"), Loader=yaml.CSafeLoader)
+        parsed_facts = _parse_fact_registry(
+            facts_payload,
+            persona=pname,
+            path=facts_path,
+            allowed_versions={1, 2},
+            normalize_session_ids=True,
         )
-        for sid in (*src_ids, *rel_ids):
-            if sid not in sessions:
-                raise ValueError(f"{pname}: fact {fid} references missing session {sid}")
-        facts[fid] = FactRecord(
-            id=fid,
-            statement=str(fobj["statement"]),
-            source_session_ids=src_ids,
-            related_history_session_ids=rel_ids,
-            applies_when=fobj.get("applies_when"),
-        )
-
-    runtime_path = root / "mock_mcp" / "runtime" / f"{pname}.json"
-    runtime = json.loads(read_auth(runtime_path).decode("utf-8"))
-    if set(runtime["tests"]) != {f"{i:03d}" for i in range(1, 201)}:
-        raise ValueError(f"{pname}: incomplete runtime test table")
-
-    split_name = "dev" if pname in DEV_PERSONAS else "heldout"
-    tasks: list[DolphinTask] = []
-    for i in range(1, 201):
-        tid = f"{i:03d}"
-        tpath = root / "tests" / pname / f"{tid}.yaml"
-        spec = load_test(tpath, read_bytes=read_auth)
-        if str(spec.get("id")).zfill(3) != tid:
-            raise ValueError(f"{pname}/{tid}: mismatched test id {spec.get('id')!r}")
-        if spec.get("grade", {}).get("type") != "tool_trace":
-            raise ValueError(f"{pname}/{tid}: expected tool_trace grader")
-
-        fact_ids = tuple(int(fid) for fid in spec["load_bearing_facts"])
-        fact_records = tuple(facts[fid] for fid in fact_ids)
-        src_sessions = tuple(
-            dict.fromkeys(sid for rec in fact_records for sid in rec.source_session_ids)
-        )
-
-        qwords = words(spec["test"])
-        zero_ov = tuple(sid for sid in src_sessions if not (qwords & session_words[sid]))
-        shared_ov = tuple(sid for sid in src_sessions if (qwords & session_words[sid]))
-
-        grade_cfg = spec["grade"]["config"]
-        assertions = grade_cfg.get("assertions", [])
-        a_types = tuple(str(a["type"]) for a in assertions)
-        is_mech = not any(t == "field_llm_judge" for t in a_types)
-        sem_ver = int(grade_cfg.get("semantic_judge_version", 1))
-
-        rt_entry = runtime["tests"][tid]
-        active_tools = tuple(rt_entry["tool_config"]["active_tools"])
-        workspace = runtime["workspaces"][rt_entry["workspace"]]
-
-        tasks.append(
-            DolphinTask(
-                id=f"{pname}/{tid}",
-                persona=pname,
-                split=split_name,
-                test_id=tid,
-                narrative_anchor_date=str(spec["narrative_anchor_date"]),
-                prompt=str(spec["test"]),
-                active_tools=active_tools,
-                load_bearing_facts=fact_ids,
-                facts=fact_records,
-                source_session_ids=src_sessions,
-                expected_tool_calls=tuple(str(x) for x in spec["expected_tool_calls"]),
-                grade=copy.deepcopy(spec["grade"]),
-                mock_state=copy.deepcopy(spec.get("mock_state")),
-                workspace=copy.deepcopy(workspace),
-                manifest=copy.deepcopy(runtime["manifest"]),
-                spec_sha256=spec_sha256(spec),
-                is_mechanical_only=is_mech,
-                assertion_types=a_types,
-                semantic_judge_version=sem_ver,
-                zero_overlap_session_ids=zero_ov,
-                shared_word_session_ids=shared_ov,
+        facts: dict[int, FactRecord] = {}
+        for fid, fobj in sorted(parsed_facts.items()):
+            src_ids = tuple(dict.fromkeys(str(s).zfill(6) for s in fobj["source_session_ids"]))
+            rel_ids = tuple(
+                dict.fromkeys(str(s).zfill(6) for s in fobj.get("related_history_session_ids", ()))
             )
+            for sid in (*src_ids, *rel_ids):
+                if sid not in sessions:
+                    raise ValueError(f"{pname}: fact {fid} references missing session {sid}")
+            facts[fid] = FactRecord(
+                id=fid,
+                statement=str(fobj["statement"]),
+                source_session_ids=src_ids,
+                related_history_session_ids=rel_ids,
+                applies_when=fobj.get("applies_when"),
+            )
+
+        runtime_path = root / "mock_mcp" / "runtime" / f"{pname}.json"
+        runtime = json.loads(read_auth(runtime_path).decode("utf-8"))
+        if set(runtime["tests"]) != {f"{i:03d}" for i in range(1, 201)}:
+            raise ValueError(f"{pname}: incomplete runtime test table")
+
+        wanted_tids = _normalize_task_id_filter(pname, task_ids)
+        tids_to_load = (
+            [f"{i:03d}" for i in range(1, 201) if f"{i:03d}" in wanted_tids]
+            if wanted_tids is not None
+            else [f"{i:03d}" for i in range(1, 201)]
         )
+
+        split_name = "dev" if pname in DEV_PERSONAS else "heldout"
+        tasks: list[DolphinTask] = []
+        for tid in tids_to_load:
+            tpath = root / "tests" / pname / f"{tid}.yaml"
+            spec = load_test(tpath, read_bytes=read_auth)
+            if str(spec.get("id")).zfill(3) != tid:
+                raise ValueError(f"{pname}/{tid}: mismatched test id {spec.get('id')!r}")
+            if spec.get("grade", {}).get("type") != "tool_trace":
+                raise ValueError(f"{pname}/{tid}: expected tool_trace grader")
+
+            fact_ids = tuple(int(fid) for fid in spec["load_bearing_facts"])
+            fact_records = tuple(facts[fid] for fid in fact_ids)
+            src_sessions = tuple(
+                dict.fromkeys(sid for rec in fact_records for sid in rec.source_session_ids)
+            )
+
+            qwords = words(spec["test"])
+            zero_ov = tuple(sid for sid in src_sessions if not (qwords & session_words[sid]))
+            shared_ov = tuple(sid for sid in src_sessions if (qwords & session_words[sid]))
+
+            grade_cfg = spec["grade"]["config"]
+            assertions = grade_cfg.get("assertions", [])
+            a_types = tuple(str(a["type"]) for a in assertions)
+            is_mech = not any(t == "field_llm_judge" for t in a_types)
+            sem_ver = int(grade_cfg.get("semantic_judge_version", 1))
+
+            rt_entry = runtime["tests"][tid]
+            active_tools = tuple(rt_entry["tool_config"]["active_tools"])
+            workspace = runtime["workspaces"][rt_entry["workspace"]]
+
+            tasks.append(
+                DolphinTask(
+                    id=f"{pname}/{tid}",
+                    persona=pname,
+                    split=split_name,
+                    test_id=tid,
+                    narrative_anchor_date=str(spec["narrative_anchor_date"]),
+                    prompt=str(spec["test"]),
+                    active_tools=active_tools,
+                    load_bearing_facts=fact_ids,
+                    facts=fact_records,
+                    source_session_ids=src_sessions,
+                    expected_tool_calls=tuple(str(x) for x in spec["expected_tool_calls"]),
+                    grade=copy.deepcopy(spec["grade"]),
+                    mock_state=copy.deepcopy(spec.get("mock_state")),
+                    workspace=copy.deepcopy(workspace),
+                    manifest=copy.deepcopy(runtime["manifest"]),
+                    spec_sha256=spec_sha256(spec),
+                    is_mechanical_only=is_mech,
+                    assertion_types=a_types,
+                    semantic_judge_version=sem_ver,
+                    zero_overlap_session_ids=zero_ov,
+                    shared_word_session_ids=shared_ov,
+                )
+            )
 
     baseline_rel = runtime["manifest"].get("baseline_state") or f"state/{pname}_baseline.json"
     baseline_path = checked(root / "mock_mcp" / baseline_rel, root)
@@ -884,6 +1081,7 @@ def load_persona(
         facts=facts,
         tasks=tasks,
         release_sha256=manifest["sources"][pname]["release_sha256"],
+        life_sim_sha256_lf=life_sha_lf,
         user_message_tokens=int(manifest["sources"][pname]["user_message_tokens"]),
         manifest_verification={
             "verified": verify,
@@ -902,25 +1100,21 @@ def load(
     verify: bool = True,
     allow_heldout: bool = False,
     mechanical_only: bool = False,
-    task_ids: Iterable[str] | None = None,
+    task_ids: Iterable[str | int] | None = None,
 ) -> dict[str, DolphinPersona]:
     """Load one or more DolphinBench personas (default: dev = Morgan + Riley)."""
     selected = resolve_personas(personas, split=split, allow_heldout=allow_heldout)
-    wanted = {str(tid).strip() for tid in task_ids} if task_ids is not None else None
     result: dict[str, DolphinPersona] = {}
     for pname in selected:
-        p = load_persona(pname, root=root, verify=verify, allow_heldout=allow_heldout)
-        if mechanical_only or wanted is not None:
-            filtered = []
-            for t in p.tasks:
-                if mechanical_only and not t.is_mechanical_only:
-                    continue
-                if wanted is not None and not (
-                    t.id in wanted or t.test_id in wanted or str(int(t.test_id)) in wanted
-                ):
-                    continue
-                filtered.append(t)
-            p.tasks = filtered
+        p = load_persona(
+            pname,
+            root=root,
+            verify=verify,
+            allow_heldout=allow_heldout,
+            task_ids=task_ids,
+        )
+        if mechanical_only:
+            p.tasks = [t for t in p.tasks if t.is_mechanical_only]
         result[pname] = p
     return result
 
@@ -1069,11 +1263,12 @@ def _claude_cli_judge_call(
     model: str,
     schema: dict[str, Any],
     max_cost: float,
+    cli_dir_base: Path | None = None,
     receipt_path: Path | None = None,
     usage_sink: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run DolphinBench's exact judge prompt through isolated ``claude -p``."""
-    cli_dir, empty_mcp = _ensure_cli_isolation_dir()
+    cli_dir, empty_mcp = _ensure_cli_isolation_dir(cli_dir_base)
     args = [
         shutil.which("claude") or "claude",
         "-p",
@@ -1147,14 +1342,12 @@ def _claude_cli_judge_call(
 
 
 @contextmanager
-def _scoped_judge_replay(handler: Callable[[str, str, dict[str, Any]], dict[str, Any]]):
-    from graders import judge_recording
-
-    token = judge_recording._replay.set(handler)
+def _scoped_judge_replay(judge_recording_mod: Any, handler: Callable[[str, str, dict[str, Any]], dict[str, Any]]):
+    token = judge_recording_mod._replay.set(handler)
     try:
         yield
     finally:
-        judge_recording._replay.reset(token)
+        judge_recording_mod._replay.reset(token)
 
 
 def grade_official(
@@ -1166,8 +1359,10 @@ def grade_official(
     judge_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     replay_messages: list[dict[str, Any]] | None = None,
     replay_settings: dict[str, Any] | None = None,
+    allow_non_official_backend: bool = False,
     claude_model: str = "claude-haiku-4-5-20251001",
     max_judge_cost: float = 0.15,
+    cli_dir_base: Path | None = None,
     receipt_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Grade simulated ``app_calls`` using DolphinBench's official checker.
@@ -1181,163 +1376,203 @@ def grade_official(
         mechanical checks already fail, returns an exact ``passed=False``. If
         all assertions are mechanical and pass, returns an exact ``passed=True``.
         If mechanical checks pass and semantic ``field_llm_judge`` checks remain,
-        returns ``passed=None, score=None, status="UNGRADED_SEMANTIC"`` (never
-        falsely marking an unjudged test as passed or failed).
-      - ``"official"``: executes DolphinBench's untouched Azure/OpenAI judge
-        backend using configured environment credentials.
+        returns ``passed=None, score=None, status="UNGRADED_SEMANTIC"`` with all
+        placeholder nested ``call_evaluations`` scrubbed to ``ok=None``.
+      - ``"official"``: executes DolphinBench's untouched Azure judge backend
+        (enforcing ``azure:gpt-5.6-sol:medium`` unless ``allow_non_official_backend=True``)
+        and records exact ``judge_calls`` from DolphinBench's ``judge_messages``.
       - ``"claude_cli"``: executes DolphinBench's exact v1/v2 judge prompts
         through isolated ``claude -p`` (stamps ``official_judge_settings=False``).
-      - ``"replay"``: deterministically replays saved official judge messages
-        through ``graders.judge_recording.replay_judge``.
+      - ``"replay"``: deterministically replays saved judge messages through
+        ``graders.judge_recording.replay_judge``. Requires explicit
+        ``replay_settings`` (never silently defaults to official settings) and
+        stamps ``official_judge_settings=False`` (replay provenance is recorded
+        separately in ``replay_matches_official_settings``).
       - ``"custom"``: calls user-supplied ``judge_fn(system_prompt, user_prompt, config)``
-        (useful for offline unit tests and alternative judge backends).
+        (stamps ``official_judge_settings=False``).
     """
-    _ensure_dolphin_importable(dolphin_root)
-    from graders import llm_judge
-    from graders.judge_recording import replay_judge
-    from graders.mechanical import grade_tool_trace
-
     if task.grade.get("type") != "tool_trace":
         raise ValueError(f"{task.id}: unsupported grade type {task.grade.get('type')!r}")
 
     config = copy.deepcopy(task.grade["config"])
     config["raise_on_judge_error"] = True
 
-    pending_semantic: list[dict[str, Any]] = []
+    pending_semantic_invocations = 0
     judge_receipts: list[dict[str, Any]] = []
     call_counter = [0]
+    replay_matches_official = False
 
-    if judge_mode == "official":
-        is_official = (
-            llm_judge.BACKEND == "azure"
-            and llm_judge.AZURE_DEPLOYMENT == OFFICIAL_JUDGE_SETTINGS["model"]
-            and llm_judge.JUDGE_REASONING_EFFORT == OFFICIAL_JUDGE_SETTINGS["reasoning_effort"]
-        )
-        backend_label = (
-            f"azure:{llm_judge.AZURE_DEPLOYMENT}:{llm_judge.JUDGE_REASONING_EFFORT}"
-            if llm_judge.BACKEND == "azure"
-            else f"{llm_judge.BACKEND}:{llm_judge.OPENAI_DEFAULT_MODEL}"
-        )
-        ctx = nullcontext()
-    elif judge_mode == "replay":
-        if replay_messages is None:
-            raise ValueError("judge_mode='replay' requires replay_messages")
-        settings = replay_settings or OFFICIAL_JUDGE_SETTINGS
-        is_official = (
-            settings.get("model") == OFFICIAL_JUDGE_SETTINGS["model"]
-            and settings.get("reasoning_effort") == OFFICIAL_JUDGE_SETTINGS["reasoning_effort"]
-        )
-        backend_label = f"replay:{settings.get('model', 'unknown')}"
-        ctx = replay_judge(replay_messages, settings)
-    elif judge_mode == "custom":
-        if judge_fn is None:
-            raise ValueError("judge_mode='custom' requires judge_fn")
-        is_official = False
-        backend_label = "custom"
-        ctx = _scoped_judge_replay(judge_fn)
-    elif judge_mode == "claude_cli":
-        is_official = False
-        backend_label = f"claude_cli:{claude_model}"
+    with dolphin_import_context(dolphin_root):
+        from graders import judge_recording, llm_judge
+        from graders.mechanical import grade_tool_trace
 
-        def _claude_handler(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
-            call_counter[0] += 1
-            is_batched = (
-                "ACTION_JUDGE_SYSTEM_PROMPT" in system_prompt
-                or '{"results":' in system_prompt
+        if judge_mode == "official":
+            is_official = (
+                llm_judge.BACKEND == "azure"
+                and llm_judge.AZURE_DEPLOYMENT == OFFICIAL_JUDGE_SETTINGS["model"]
+                and llm_judge.JUDGE_REASONING_EFFORT == OFFICIAL_JUDGE_SETTINGS["reasoning_effort"]
             )
-            schema = _ACTION_JUDGE_SCHEMA if is_batched else _FIELD_JUDGE_SCHEMA
-            rpath = (
-                receipt_dir / f"judge_{task.persona}_{task.test_id}_{call_counter[0]:02d}.json"
-                if receipt_dir is not None
-                else None
+            if not is_official and not allow_non_official_backend:
+                raise ValueError(
+                    "judge_mode='official' requires Azure gpt-5.6-sol with medium reasoning "
+                    "(matching DolphinBench harness/runner.py), or pass allow_non_official_backend=True."
+                )
+            backend_label = (
+                f"azure:{llm_judge.AZURE_DEPLOYMENT}:{llm_judge.JUDGE_REASONING_EFFORT}"
+                if llm_judge.BACKEND == "azure"
+                else f"{llm_judge.BACKEND}:{llm_judge.OPENAI_DEFAULT_MODEL}"
             )
-            return _claude_cli_judge_call(
-                system_prompt,
-                user_prompt,
-                model=claude_model,
-                schema=schema,
-                max_cost=max_judge_cost,
-                receipt_path=rpath,
-                usage_sink=judge_receipts,
+            ctx = nullcontext()
+        elif judge_mode == "replay":
+            if replay_messages is None or replay_settings is None:
+                raise ValueError("judge_mode='replay' requires both replay_messages and replay_settings")
+            # Replay cannot by itself verify that messages came from live Azure;
+            # never mark an unauthenticated replay as live official_judge_settings.
+            is_official = False
+            replay_matches_official = (
+                replay_settings.get("model") == OFFICIAL_JUDGE_SETTINGS["model"]
+                and replay_settings.get("reasoning_effort") == OFFICIAL_JUDGE_SETTINGS["reasoning_effort"]
             )
+            backend_label = f"replay:{replay_settings.get('model', 'unknown')}"
+            ctx = judge_recording.replay_judge(replay_messages, replay_settings)
+        elif judge_mode == "custom":
+            if judge_fn is None:
+                raise ValueError("judge_mode='custom' requires judge_fn")
+            is_official = False
+            backend_label = "custom"
+            ctx = _scoped_judge_replay(judge_recording, judge_fn)
+        elif judge_mode == "claude_cli":
+            is_official = False
+            backend_label = f"claude_cli:{claude_model}"
 
-        ctx = _scoped_judge_replay(_claude_handler)
-    elif judge_mode == "mechanical":
-        is_official = task.is_mechanical_only
-        backend_label = "mechanical_only"
+            def _claude_handler(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
+                call_counter[0] += 1
+                is_batched = '{"results":' in system_prompt
+                schema = _ACTION_JUDGE_SCHEMA if is_batched else _FIELD_JUDGE_SCHEMA
+                rpath = (
+                    receipt_dir / f"judge_{task.persona}_{task.test_id}_{call_counter[0]:02d}.json"
+                    if receipt_dir is not None
+                    else None
+                )
+                return _claude_cli_judge_call(
+                    system_prompt,
+                    user_prompt,
+                    model=claude_model,
+                    schema=schema,
+                    max_cost=max_judge_cost,
+                    cli_dir_base=cli_dir_base,
+                    receipt_path=rpath,
+                    usage_sink=judge_receipts,
+                )
 
-        def _mechanical_handler(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
-            # Optimistic placeholder so DolphinBench's explicit.py still runs all
-            # mechanical checks and bipartite action matching; if any mechanical
-            # check fails, the overall trace is provably FAIL. Otherwise we mark
-            # semantic checks UNGRADED_SEMANTIC (never a fake pass).
-            if '{"results":' in system_prompt:
-                payload = json.loads(user_prompt)
-                checks = payload.get("checks", [])
-                for row in checks:
-                    pending_semantic.append(
-                        {
-                            "check_id": row["check_id"],
-                            "path": row["path"],
-                            "tool": payload.get("tool"),
-                            "criterion": row["criterion"],
-                        }
+            ctx = _scoped_judge_replay(judge_recording, _claude_handler)
+        elif judge_mode == "mechanical":
+            is_official = task.is_mechanical_only
+            backend_label = "mechanical_only"
+
+            def _mechanical_handler(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
+                nonlocal pending_semantic_invocations
+                pending_semantic_invocations += 1
+                if '{"results":' in system_prompt:
+                    payload = json.loads(user_prompt)
+                    checks = payload.get("checks", [])
+                    return {
+                        "results": [
+                            {
+                                "check_id": row["check_id"],
+                                "passed": True,
+                                "reason": "__MECHANICAL_PLACEHOLDER__",
+                            }
+                            for row in checks
+                        ]
+                    }
+                return {"passed": True, "reason": "__MECHANICAL_PLACEHOLDER__"}
+
+            ctx = _scoped_judge_replay(judge_recording, _mechanical_handler)
+        else:
+            raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+
+        with ctx:
+            raw = grade_tool_trace(app_calls, config, test_message=task.prompt)
+
+    details = copy.deepcopy(raw["details"])
+
+    # Sanitize every optimistic placeholder in mechanical mode (including nested call_evaluations).
+    pending_unique_check_ids: list[str] = []
+    if judge_mode == "mechanical":
+        for item in details:
+            if item["assertion"]["type"] == "field_llm_judge":
+                had_placeholder = False
+                for ev in item.get("call_evaluations") or []:
+                    if ev.get("reason") == "__MECHANICAL_PLACEHOLDER__":
+                        had_placeholder = True
+                        ev["ok"] = None
+                        ev["reason"] = "ungraded: field_llm_judge requires an LLM judge"
+                if item.get("reason") == "__MECHANICAL_PLACEHOLDER__":
+                    had_placeholder = True
+                if had_placeholder:
+                    pending_unique_check_ids.append(item["name"])
+                    item["ok"] = None
+                    item["reason"] = (
+                        "ungraded: field_llm_judge requires an LLM judge"
+                        if raw["passed"]
+                        else "not decisive: a deterministic check or matching constraint failed"
                     )
-                return {
-                    "results": [
-                        {
-                            "check_id": row["check_id"],
-                            "passed": True,
-                            "reason": "pending_llm_judge",
-                        }
-                        for row in checks
-                    ]
-                }
-            pending_semantic.append({"prompt_excerpt": user_prompt[:240]})
-            return {"passed": True, "reason": "pending_llm_judge"}
 
-        ctx = _scoped_judge_replay(_mechanical_handler)
-    else:
-        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
-
-    with ctx:
-        raw = grade_tool_trace(app_calls, config, test_message=task.prompt)
-
-    details = raw["details"]
     mech_details = [d for d in details if d["assertion"]["type"] != "field_llm_judge"]
     sem_details = [d for d in details if d["assertion"]["type"] == "field_llm_judge"]
-    mech_passed_count = sum(1 for d in mech_details if d["ok"])
     mech_total = len(mech_details)
     sem_total = len(sem_details)
 
-    if judge_mode == "mechanical" and pending_semantic and raw["passed"]:
-        # Mechanical prerequisites passed, but semantic checks have not been judged.
-        clean_details = []
-        for d in details:
-            item = copy.deepcopy(d)
-            if item["assertion"]["type"] == "field_llm_judge":
-                item["ok"] = None
-                item["reason"] = "ungraded: field_llm_judge requires an LLM judge"
-            clean_details.append(item)
+    # Check direct mechanical pass cleanly (accounting for actions that failed
+    # only because a required semantic field was missing vs direct check failure).
+    mech_passed_count = sum(1 for d in mech_details if d["ok"] is True)
+    direct_mech_satisfied = sum(
+        1
+        for d in mech_details
+        if d["ok"] is True
+        or any(ev.get("ok") is True for ev in (d.get("call_evaluations") or []))
+    )
+
+    if judge_mode == "mechanical" and pending_unique_check_ids and raw["passed"]:
         status = "UNGRADED_SEMANTIC"
         passed_out: bool | None = None
         score_out: float | None = None
+        passed_checks_out = mech_passed_count
         sem_passed_count: int | None = None
+        mechanical_passed_out = True
     else:
-        clean_details = copy.deepcopy(details)
         passed_out = bool(raw["passed"])
         score_out = float(raw["score"])
         if judge_mode == "mechanical":
             status = "GRADED_MECHANICAL_PASS" if passed_out else "GRADED_MECHANICAL_FAIL"
-            sem_passed_count = 0 if sem_total else 0
-            # Do not report optimistic placeholder as a semantic pass on mechanical fail.
-            for item in clean_details:
-                if item["assertion"]["type"] == "field_llm_judge" and item.get("reason") == "pending_llm_judge":
-                    item["ok"] = None
-                    item["reason"] = "not decisive: a mechanical check failed"
+            passed_checks_out = mech_passed_count
+            sem_passed_count = 0 if sem_total == 0 else None
+            mechanical_passed_out = passed_out if task.is_mechanical_only else (
+                direct_mech_satisfied == mech_total and mech_passed_count == mech_total
+            )
         else:
             status = "GRADED_PASS" if passed_out else "GRADED_FAIL"
-            sem_passed_count = sum(1 for d in clean_details if d["assertion"]["type"] == "field_llm_judge" and d["ok"])
+            passed_checks_out = sum(1 for d in details if d["ok"] is True)
+            sem_passed_count = sum(1 for d in sem_details if d["ok"] is True)
+            mechanical_passed_out = mech_passed_count == mech_total
+
+    # Count actual judge calls across BOTH Claude CLI receipts and live official/replay messages.
+    if judge_mode == "claude_cli":
+        judge_calls_out = len(judge_receipts)
+        judge_cost_out: float | None = sum(float(r.get("total_cost_usd") or 0.0) for r in judge_receipts)
+    elif judge_mode == "official":
+        recorded_msgs = sum(
+            1
+            for d in details
+            for m in (d.get("judge_messages") or [])
+            if m.get("role") == "assistant"
+        )
+        judge_calls_out = recorded_msgs
+        judge_cost_out = None if recorded_msgs > 0 else 0.0
+    else:
+        judge_calls_out = 0
+        judge_cost_out = 0.0
 
     return {
         "task_id": task.id,
@@ -1347,22 +1582,23 @@ def grade_official(
         "judge_mode": judge_mode,
         "judge_backend": backend_label,
         "official_judge_settings": bool(is_official),
+        "replay_matches_official_settings": bool(replay_matches_official),
         "status": status,
         "passed": passed_out,
         "score": score_out,
         "total_checks": raw["total_checks"],
-        "passed_checks": raw["passed_checks"] if status != "UNGRADED_SEMANTIC" else mech_passed_count,
+        "passed_checks": passed_checks_out,
         "mechanical_checks_total": mech_total,
         "mechanical_checks_passed": mech_passed_count,
-        "mechanical_passed": mech_passed_count == mech_total and (
-            status != "GRADED_MECHANICAL_FAIL" or mech_total == 0
-        ),
+        "mechanical_direct_satisfied": direct_mech_satisfied,
+        "mechanical_passed": bool(mechanical_passed_out),
         "semantic_checks_total": sem_total,
         "semantic_checks_passed": sem_passed_count,
-        "pending_semantic_count": len(pending_semantic) if status == "UNGRADED_SEMANTIC" else 0,
-        "judge_calls": len(judge_receipts),
-        "judge_cost_usd": sum(float(r.get("total_cost_usd") or 0.0) for r in judge_receipts),
-        "details": clean_details,
+        "pending_semantic_count": len(pending_unique_check_ids) if status == "UNGRADED_SEMANTIC" else 0,
+        "pending_semantic_check_ids": pending_unique_check_ids if status == "UNGRADED_SEMANTIC" else [],
+        "judge_calls": judge_calls_out,
+        "judge_cost_usd": judge_cost_out,
+        "details": details,
     }
 
 
@@ -1376,13 +1612,14 @@ def check_enc_full_alignment(
     *,
     enc_full_root: Path = ENC_FULL_ROOT,
 ) -> dict[str, Any]:
-    """Verify exact 1-to-1 alignment with ``C:/Users/devan/lsr_atlas_data/enc_full``."""
+    """Verify exact 1-to-1 alignment and SHA-256 integrity with ``enc_full``."""
     corp_dir = enc_full_root / f"dolphin_{persona.persona}"
     if not corp_dir.exists():
         return {"present": False, "path": str(corp_dir)}
     roster_path = corp_dir / "roster.jsonl"
     if not roster_path.exists():
         return {"present": False, "path": str(corp_dir), "reason": "missing roster.jsonl"}
+    roster_sha = sha256(roster_path.read_bytes()).hexdigest()
     rows = [json.loads(line) for line in roster_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     mismatches = []
     if len(rows) != len(persona.session_order):
@@ -1390,7 +1627,7 @@ def check_enc_full_alignment(
     else:
         for idx, (row, sid) in enumerate(zip(rows, persona.session_order)):
             rec = persona.sessions[sid]
-            span_text = rec.text[row["start"]:row["end"]]
+            span_text = rec.text[row["start"] : row["end"]]
             span_sha = sha256(span_text.encode("utf-8")).hexdigest()
             if (
                 row["document_id"] != sid
@@ -1404,16 +1641,20 @@ def check_enc_full_alignment(
     for sub in sorted(corp_dir.iterdir()):
         if sub.is_dir() and (sub / "vectors.npy").exists() and (sub / "meta.json").exists():
             meta = json.loads((sub / "meta.json").read_text(encoding="utf-8"))
+            vsha = sha256((sub / "vectors.npy").read_bytes()).hexdigest()
             banks[sub.name] = {
                 "status": meta.get("status"),
                 "shape": meta.get("array_shape"),
                 "dtype": meta.get("array_dtype"),
                 "array_sha256": meta.get("array_sha256"),
+                "array_sha256_verified": vsha == meta.get("array_sha256"),
+                "roster_sha256_verified": roster_sha == meta.get("roster_sha256"),
             }
     return {
         "present": True,
         "path": str(corp_dir),
         "rows": len(rows),
+        "roster_sha256": roster_sha,
         "aligned": not mismatches,
         "mismatches": mismatches,
         "banks": banks,
@@ -1471,35 +1712,37 @@ def main(argv: list[str] | None = None) -> int:
             verify=True,
             allow_heldout=args.allow_heldout,
         )
-        # Validate bench/schema.py Corpus + fact-to-session parity + AppSandbox boot for every task.
-        from registry.facts import source_session_ids_for_test
-
         checks = {}
-        for pname, p in loaded.items():
-            corpus = p.to_bench_corpus()
-            sandbox_tools = 0
-            parity_ok = 0
-            for t in p.tasks:
-                expected_sids = source_session_ids_for_test(
-                    {"load_bearing_facts": list(t.load_bearing_facts)},
-                    pname,
-                    root=p.root,
-                )
-                expected_sids = [str(s).zfill(6) for s in expected_sids]
-                if list(t.source_session_ids) != expected_sids:
-                    raise ValueError(f"{t.id}: source_session_ids parity mismatch")
-                parity_ok += 1
-                sb = p.open_sandbox(t)
-                sandbox_tools += len(sb.tool_names)
-            checks[pname] = {
-                "bench_corpus_valid": True,
-                "documents": len(corpus.documents),
-                "tasks": len(corpus.tasks),
-                "fact_session_parity": f"{parity_ok}/{len(p.tasks)}",
-                "sandboxes_booted": len(p.tasks),
-                "mean_registered_tools": round(sandbox_tools / max(1, len(p.tasks)), 2),
-                "enc_full": check_enc_full_alignment(p),
-            }
+        with dolphin_import_context(args.root):
+            from registry.facts import source_session_ids_for_test
+
+            for pname, p in loaded.items():
+                corpus = p.to_bench_corpus()
+                sandbox_tools = 0
+                parity_ok = 0
+                for t in p.tasks:
+                    expected_sids = [
+                        str(s).zfill(6)
+                        for s in source_session_ids_for_test(
+                            {"load_bearing_facts": list(t.load_bearing_facts)},
+                            pname,
+                            root=p.root,
+                        )
+                    ]
+                    if list(t.source_session_ids) != expected_sids:
+                        raise ValueError(f"{t.id}: source_session_ids parity mismatch")
+                    parity_ok += 1
+                    sb = p.open_sandbox(t)
+                    sandbox_tools += len(sb.tool_names)
+                checks[pname] = {
+                    "bench_corpus_valid": True,
+                    "documents": len(corpus.documents),
+                    "tasks": len(corpus.tasks),
+                    "fact_session_parity": f"{parity_ok}/{len(p.tasks)}",
+                    "sandboxes_booted": len(p.tasks),
+                    "mean_registered_tools": round(sandbox_tools / max(1, len(p.tasks)), 2),
+                    "enc_full": check_enc_full_alignment(p),
+                }
         print(json.dumps({"manifest": manifest_report, "checks": checks}, indent=2))
         return 0
 

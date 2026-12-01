@@ -1785,7 +1785,18 @@ def verify_corpus_pin(
     manifest = load_manifest(man_path)
     if source_key not in manifest["corpora"]:
         raise KeyError(f"Unknown source: {source_key}")
+    cfg = SOURCE_CONFIGS[source_key]
     cmeta = manifest["corpora"][source_key]
+    if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
+        raise ValueError(
+            f"{source_key}: manifest external_judge_ok={cmeta.get('external_judge_ok')} "
+            f"disagrees with policy {cfg.external_judge_ok}"
+        )
+    if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
+        raise ValueError(
+            f"{source_key}: manifest publish_file_list_in_git={cmeta.get('publish_file_list_in_git')} "
+            f"disagrees with policy {cfg.publish_file_list_in_git}"
+        )
     paths = _resolve_paths(proj, animations_root)[source_key]
 
     # Verify smoke_v3/ad_hoc/manifest.json hash
@@ -2039,6 +2050,16 @@ def load_corpus(
     man_path = Path(manifest_path).resolve()
     manifest = load_manifest(man_path)
     cmeta = manifest["corpora"][source_key]
+    if bool(cmeta.get("external_judge_ok")) != cfg.external_judge_ok:
+        raise ValueError(
+            f"{source_key}: manifest external_judge_ok={cmeta.get('external_judge_ok')} "
+            f"disagrees with policy {cfg.external_judge_ok}"
+        )
+    if bool(cmeta.get("publish_file_list_in_git")) != cfg.publish_file_list_in_git:
+        raise ValueError(
+            f"{source_key}: manifest publish_file_list_in_git={cmeta.get('publish_file_list_in_git')} "
+            f"disagrees with policy {cfg.publish_file_list_in_git}"
+        )
     paths = _resolve_paths(proj, animations_root)[source_key]
     fman = _load_file_manifest(
         source_key, cmeta, manifest_path=man_path, pins_dir=pins_dir, stage_root=st_root, verify_hashes=verify_hashes

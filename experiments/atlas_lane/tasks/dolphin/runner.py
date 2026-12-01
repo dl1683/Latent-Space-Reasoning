@@ -11,12 +11,14 @@ official ``mock_mcp/repair_server.py`` sandbox, and grades every episode with:
 
 Owner principles enforced:
   - Everything persistent lives in the numerical latent state; exact source
-    text appears only at verified readout.
+    text appears only at verified on-disk readout.
   - Multi-call harness loop: the agent may issue multiple interpretations,
     follow-up history queries, and simulated app directory/action calls under
-    one matched call and evidence-token budget across all arms.
+    one matched call and evidence-token budget across all arms. An explicit
+    ``E2E0_PRESET`` mirrors ``A/e2e0/harness.py`` caps exactly.
   - Strict read-only test memory: the persistent bank SHA-256 is verified
-    unchanged before and after every test.
+    against ``meta.json`` at load time and checked unchanged before and after
+    every test.
   - NO TRAINING (0 SGD tokens).
 
 CLI:
@@ -51,7 +53,6 @@ import numpy as np
 import psutil
 
 HERE = Path(__file__).resolve().parent
-ATLAS_ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
@@ -69,10 +70,11 @@ from tasks import (  # noqa: E402
     TOKEN,
     allowed,
     checked,
-    digest,
+    dolphin_import_context,
     grade_official,
     load,
     load_persona,
+    parse_strict_bool,
     score_evidence_recall,
     words,
 )
@@ -84,11 +86,21 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_MAX_HISTORY_CALLS = 12
 DEFAULT_MAX_APP_CALLS = 12
 DEFAULT_EVIDENCE_TOKEN_CAP = 4096
+DEFAULT_CANDIDATE_SCAN_LIMIT = 20
 DEFAULT_SOURCE_BYTE_CAP = 32 * 1024 * 1024
 DEFAULT_WRITER_MODEL = "claude-sonnet-4-6"
 DEFAULT_WRITER_CALL_COST_CAP = 0.25
 RAM_ADMISSION_BYTES = 50e9
 RAM_HARD_BYTES = 57.5e9
+
+# Matched preset mirroring A/e2e0/harness.py Stage-0 experimental conditions.
+E2E0_PRESET: dict[str, Any] = {
+    "max_history_calls": 12,
+    "evidence_token_cap": 2048,
+    "candidate_scan_limit": 12,
+    "count_search_and_open_separately": True,
+    "strict_citations": True,
+}
 
 HF_HUB = Path.home() / ".cache" / "huggingface" / "hub"
 NOMIC_TOKENIZER_PATH = (
@@ -99,13 +111,14 @@ NOMIC_TOKENIZER_PATH = (
     / "tokenizer.json"
 )
 
-# Pinned model snapshots matching precompute/precompute.py and e2e0/stage0.py.
+# Pinned model snapshots matching precompute/precompute.py and probes/space/encode.py.
 ENCODER_SPECS: dict[str, dict[str, Any]] = {
     "nomic": {
         "repo": "nomic-ai/nomic-embed-text-v1.5",
         "revision": "e9b6763023c676ca8431644204f50c2b100d9aab",
         "code_revision": "7710840340a098cfb869c4f65e87cf2b1b70caca",
         "query_prefix": "search_query: ",
+        "doc_prefix": "search_document: ",
         "pooling": "mean",
         "max_length": 256,
         "dim": 768,
@@ -116,6 +129,7 @@ ENCODER_SPECS: dict[str, dict[str, Any]] = {
         "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
         "code_revision": None,
         "query_prefix": "Represent this sentence for searching relevant passages: ",
+        "doc_prefix": "",
         "pooling": "cls",
         "max_length": 256,
         "dim": 384,
@@ -150,6 +164,13 @@ def _file_sha256(path: Path) -> str:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _normalized_rows(mat: np.ndarray) -> np.ndarray:
@@ -207,7 +228,7 @@ class TokenMeter:
     """Meters delivered witness payloads using the pinned Nomic tokenizer when present."""
 
     def __init__(self, tokenizer_path: Path = NOMIC_TOKENIZER_PATH):
-        self.mode = "whitespace_fallback"
+        self.mode = "byte_div4_fallback"
         self.tokenizer_path: str | None = None
         self._tok = None
         if tokenizer_path.is_file():
@@ -269,6 +290,93 @@ class BM25Index:
 
 
 # ---------------------------------------------------------------------------
+# On-disk verified source backing store
+# ---------------------------------------------------------------------------
+
+
+class DiskSourceStore:
+    """Verifies source readout bytes against persisted on-disk backing storage.
+
+    When ``enc_full/dolphin_<persona>/docs.bin`` + ``docs.jsonl`` exist (and
+    their digests match ``meta.json``), reads the exact byte slice from
+    ``docs.bin`` on every open/reopen call and verifies its SHA-256 against the
+    authenticated persona archive. Otherwise re-verifies the pinned
+    ``life_sim.yaml`` file on disk. Thus deleting or altering the source file
+    after load is detected at readout and citation reopening.
+    """
+
+    def __init__(self, persona: DolphinPersona, *, enc_full_root: Path = ENC_FULL_ROOT):
+        self.persona = persona
+        self.mode = "life_sim_file_verified"
+        self._docs_bin: Path | None = None
+        self._offsets: dict[str, tuple[int, int, str]] = {}
+        self._life_sim_path = checked(
+            persona.root / "registry" / "personas" / persona.persona / "life_sim.yaml",
+            persona.root,
+        )
+
+        corp_dir = enc_full_root / f"dolphin_{persona.persona}"
+        docs_bin = corp_dir / "docs.bin"
+        docs_jsonl = corp_dir / "docs.jsonl"
+        meta_path = corp_dir / "meta.json"
+        if docs_bin.is_file() and docs_jsonl.is_file() and meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            bin_sha = _file_sha256(docs_bin)
+            jsonl_sha = _file_sha256(docs_jsonl)
+            if bin_sha == meta.get("docs_bin_sha256") and jsonl_sha == meta.get("docs_jsonl_sha256"):
+                offsets: dict[str, tuple[int, int, str]] = {}
+                for line in docs_jsonl.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    offsets[row["doc_id"]] = (int(row["blob_start"]), int(row["blob_end"]), str(row["sha256"]))
+                if len(offsets) == len(persona.session_order):
+                    self._docs_bin = docs_bin
+                    self._offsets = offsets
+                    self.mode = "enc_full_docs_bin"
+
+    def read_verified(
+        self,
+        sid: str,
+        *,
+        max_source_bytes: int | None = None,
+    ) -> tuple[str | None, str, int]:
+        """Read and verify session bytes from disk. Returns (text_or_None, sha256, bytes_read)."""
+        rec = self.persona.sessions[sid]
+        if self._docs_bin is not None:
+            start, end, expected_sha = self._offsets[sid]
+            nbytes = end - start
+            if max_source_bytes is not None and nbytes > max_source_bytes:
+                return None, expected_sha, 0
+            if not self._docs_bin.is_file():
+                raise FileNotFoundError(f"Backing source store missing on disk: {self._docs_bin}")
+            with self._docs_bin.open("rb") as f:
+                f.seek(start)
+                raw = f.read(nbytes)
+            actual_sha = sha256(raw).hexdigest()
+            if len(raw) != nbytes or actual_sha != expected_sha or actual_sha != rec.sha256:
+                raise ValueError(f"On-disk source digest mismatch for {self.persona.persona}/{sid}")
+            text = raw.decode("utf-8")
+            if text != rec.text or KEY_MATERIAL.search(text):
+                raise ValueError(f"Source content verification failed for {self.persona.persona}/{sid}")
+            return text, actual_sha, nbytes
+
+        # Fallback: verify pinned life_sim.yaml on disk (stat + LF hash check).
+        if not self._life_sim_path.is_file():
+            raise FileNotFoundError(f"Source file removed from disk: {self._life_sim_path}")
+        raw_life = self._life_sim_path.read_bytes().replace(b"\r\n", b"\n")
+        if sha256(raw_life).hexdigest() != self.persona.life_sim_sha256_lf:
+            raise ValueError(f"Source file changed on disk: {self._life_sim_path}")
+        raw_bytes = rec.text.encode("utf-8")
+        nbytes = len(raw_bytes)
+        if max_source_bytes is not None and nbytes > max_source_bytes:
+            return None, rec.sha256, 0
+        if sha256(raw_bytes).hexdigest() != rec.sha256 or KEY_MATERIAL.search(rec.text):
+            raise ValueError(f"Source verification failed for {self.persona.persona}/{sid}")
+        return rec.text, rec.sha256, nbytes
+
+
+# ---------------------------------------------------------------------------
 # Persisted Numeric Latent Bank (NO text stored inside scoring state)
 # ---------------------------------------------------------------------------
 
@@ -278,8 +386,10 @@ class LatentHistoryBank:
 
     Loads verified precomputed arrays from
     ``C:/Users/devan/lsr_atlas_data/enc_full/dolphin_<persona>/<bank>/vectors.npy``.
-    All persistent scoring operates exclusively on numeric matrices; source
-    text is never stored in this object and appears only at verified readout.
+    Cryptographically verifies ``roster.jsonl`` SHA-256, ``vectors.npy``
+    SHA-256, shape, dtype, and span alignment against ``meta.json`` before
+    accepting any bank. All persistent scoring operates exclusively on numeric
+    matrices; source text is never stored in this object.
     """
 
     def __init__(
@@ -296,6 +406,13 @@ class LatentHistoryBank:
             raise FileNotFoundError(f"Precomputed enc_full directory not found: {self.corp_dir}")
 
         roster_path = self.corp_dir / "roster.jsonl"
+        self.roster_sha256 = _file_sha256(roster_path)
+        corp_meta_path = self.corp_dir / "meta.json"
+        if corp_meta_path.is_file():
+            corp_meta = json.loads(corp_meta_path.read_text(encoding="utf-8"))
+            if corp_meta.get("roster_sha256") and corp_meta["roster_sha256"] != self.roster_sha256:
+                raise ValueError(f"{self.persona_name}: roster.jsonl SHA-256 mismatches corp meta.json")
+
         roster_rows = [
             json.loads(line)
             for line in roster_path.read_text(encoding="utf-8").splitlines()
@@ -319,10 +436,10 @@ class LatentHistoryBank:
 
         self.row_count = len(roster_rows)
         self.keys = np.arange(self.row_count, dtype=np.int64)
-        self.roster_sha256 = _file_sha256(roster_path)
         self.arrays: dict[str, np.ndarray] = {}
         self.bank_meta: dict[str, dict[str, Any]] = {}
         self.array_paths: dict[str, Path] = {}
+        self.verified_array_sha256: dict[str, str] = {}
 
         candidates = (
             list(requested_banks)
@@ -338,9 +455,28 @@ class LatentHistoryBank:
             meta = json.loads(mpath.read_text(encoding="utf-8"))
             if meta.get("status") != "complete":
                 continue
+
+            # Cryptographically verify bank integrity against meta.json.
+            if meta.get("roster_sha256") != self.roster_sha256:
+                raise ValueError(
+                    f"{self.persona_name}/{name}: bank roster_sha256 mismatch "
+                    f"({meta.get('roster_sha256')} != {self.roster_sha256})"
+                )
+            actual_vsha = _file_sha256(vpath)
+            if not meta.get("array_sha256") or actual_vsha != meta["array_sha256"]:
+                raise ValueError(
+                    f"{self.persona_name}/{name}: vectors.npy SHA-256 mismatch "
+                    f"({actual_vsha} != {meta.get('array_sha256')})"
+                )
+
             arr = np.load(vpath, allow_pickle=False)
-            if arr.ndim != 2 or arr.shape[0] != self.row_count:
-                raise ValueError(f"{self.persona_name}/{name}: unexpected vector shape {arr.shape}")
+            if (
+                arr.ndim != 2
+                or arr.shape[0] != self.row_count
+                or (meta.get("array_shape") and list(arr.shape) != list(meta["array_shape"]))
+                or (meta.get("array_dtype") and str(arr.dtype) != str(meta["array_dtype"]))
+            ):
+                raise ValueError(f"{self.persona_name}/{name}: unexpected vector shape/dtype {arr.shape}/{arr.dtype}")
             normed = _normalized_rows(arr)
             if not np.isfinite(normed).all():
                 raise ValueError(f"{self.persona_name}/{name}: non-finite vectors")
@@ -348,17 +484,16 @@ class LatentHistoryBank:
             self.arrays[name] = normed
             self.bank_meta[name] = meta
             self.array_paths[name] = vpath
+            self.verified_array_sha256[name] = actual_vsha
 
         if not self.arrays:
             raise FileNotFoundError(
-                f"No complete numeric banks found under {self.corp_dir} (checked {candidates})"
+                f"No complete verified numeric banks found under {self.corp_dir} (checked {candidates})"
             )
 
-        # Primary dense default: raw full-dim isolated (Nomic preferred, else BGE).
         self.default_bank = (
             "nomic_isolated" if "nomic_isolated" in self.arrays else next(iter(self.arrays))
         )
-        # Multi-view atlas composition: isolated + late if available, else nomic + bge dual-view.
         if "nomic_isolated" in self.arrays and "nomic_late" in self.arrays:
             self.atlas_views: tuple[str, ...] = ("nomic_isolated", "nomic_late")
         elif "nomic_isolated" in self.arrays and "bge_isolated" in self.arrays:
@@ -404,16 +539,19 @@ class LatentHistoryBank:
 
 
 # ---------------------------------------------------------------------------
-# Query Encoder (reuses cached task query vectors; encodes new queries offline)
+# Query Encoder (pinned offline encoder + opt-in validated legacy query cache)
 # ---------------------------------------------------------------------------
 
 
 class LocalQueryEncoder:
-    """Encodes queries using cached vectors when available, else local pinned HF snapshots.
+    """Encodes queries using pinned local HF snapshots (offline, 4 CPU threads).
 
-    Runs strictly offline (``HF_HUB_OFFLINE=1``) on 4 CPU threads by default so
-    interactive dev runs do not contend with the GPU queue. Callers (such as
-    E2E-0) may pass their own ``embed_fn(encoder_name, query_text)`` instead.
+    When ``use_legacy_query_cache=True`` (explicitly intended for fast zero-GPU
+    retrieval smoke benchmarks on canonical DolphinBench prompts), validates
+    ``enc/dolphin-<persona>/<enc>/meta.json`` (repo, dim, query_prefix,
+    doc_prefix) and records ``legacy_query_source`` transparently. For live
+    multi-call loops, ``use_legacy_query_cache=False`` keeps every initial and
+    follow-up query on the exact same 256-token pinned ``code_revision`` path.
     """
 
     def __init__(
@@ -423,22 +561,43 @@ class LocalQueryEncoder:
         enc_legacy_root: Path = ENC_LEGACY_ROOT,
         cache_dir: Path | None = None,
         allow_model_load: bool = True,
+        use_legacy_query_cache: bool = False,
     ):
         self.allow_model_load = allow_model_load
+        self.use_legacy_query_cache = use_legacy_query_cache
         self.cache_dir = cache_dir
         self._lock = threading.Lock()
         self._mem_cache: dict[tuple[str, str], np.ndarray] = {}
         self._models: dict[str, tuple[Any, Any]] = {}
         self.legacy_query_files: dict[str, Path] = {}
-        self.stats = {"cache_hits": 0, "model_encodes": 0, "encode_seconds": 0.0}
+        self.legacy_query_meta: dict[str, dict[str, Any]] = {}
+        self.stats = {
+            "legacy_cache_hits": 0,
+            "local_cache_hits": 0,
+            "model_encodes": 0,
+            "encode_seconds": 0.0,
+        }
 
-        if persona is not None:
+        if persona is not None and use_legacy_query_cache:
             self._preload_legacy_queries(persona, enc_legacy_root)
 
     def _preload_legacy_queries(self, persona: DolphinPersona, enc_legacy_root: Path) -> None:
+        # Only bind legacy queries when all 200 canonical tasks are loaded in order.
+        if len(persona.tasks) != 200 or [t.test_id for t in persona.tasks] != [f"{i:03d}" for i in range(1, 201)]:
+            return
         for enc_name, spec in ENCODER_SPECS.items():
-            qpath = enc_legacy_root / f"dolphin-{persona.persona}" / spec["legacy_dir"] / "queries.npy"
-            if not qpath.is_file():
+            base = enc_legacy_root / f"dolphin-{persona.persona}" / spec["legacy_dir"]
+            qpath = base / "queries.npy"
+            mpath = base / "meta.json"
+            if not (qpath.is_file() and mpath.is_file()):
+                continue
+            meta = json.loads(mpath.read_text(encoding="utf-8"))
+            if (
+                meta.get("hub") != spec["repo"]
+                or meta.get("dim") != spec["dim"]
+                or meta.get("query_prefix") != spec["query_prefix"]
+                or meta.get("doc_prefix") != spec["doc_prefix"]
+            ):
                 continue
             arr = np.load(qpath, allow_pickle=False)
             if arr.shape != (200, spec["dim"]):
@@ -447,10 +606,15 @@ class LocalQueryEncoder:
             if not np.isfinite(normed).all():
                 continue
             self.legacy_query_files[enc_name] = qpath
+            self.legacy_query_meta[enc_name] = {
+                "path": str(qpath),
+                "sha256": _file_sha256(qpath),
+                "max_seq_length": meta.get("max_seq_length"),
+                "producer": meta.get("producer"),
+            }
             for task in persona.tasks:
                 idx = int(task.test_id) - 1
-                if 0 <= idx < len(normed):
-                    self._mem_cache[(enc_name, task.prompt)] = normed[idx]
+                self._mem_cache[(enc_name, task.prompt)] = normed[idx]
 
     def _load_model(self, encoder_name: str):
         if encoder_name in self._models:
@@ -462,6 +626,7 @@ class LocalQueryEncoder:
         _check_ram(4.0)
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
         import torch
@@ -473,12 +638,13 @@ class LocalQueryEncoder:
         if not repo_dir.is_dir():
             raise FileNotFoundError(f"Pinned local snapshot missing: {repo_dir}")
 
-        # Nomic uses trust_remote_code with local modules cache; BGE is native BERT.
-        kwargs: dict[str, Any] = {"local_files_only": True}
+        tok = AutoTokenizer.from_pretrained(str(repo_dir), local_files_only=True)
+        tok.padding_side = "right"
+        model_kwargs: dict[str, Any] = {"local_files_only": True}
         if spec["code_revision"] is not None:
-            kwargs["trust_remote_code"] = True
-        tok = AutoTokenizer.from_pretrained(str(repo_dir), **kwargs)
-        model = AutoModel.from_pretrained(str(repo_dir), **kwargs)
+            model_kwargs["trust_remote_code"] = True
+            model_kwargs["code_revision"] = spec["code_revision"]
+        model = AutoModel.from_pretrained(str(repo_dir), **model_kwargs)
         model.eval()
         self._models[encoder_name] = (tok, model)
         return tok, model
@@ -488,18 +654,25 @@ class LocalQueryEncoder:
         with self._lock:
             cached = self._mem_cache.get(key)
             if cached is not None:
-                self.stats["cache_hits"] += 1
+                if self.use_legacy_query_cache and encoder_name in self.legacy_query_files:
+                    self.stats["legacy_cache_hits"] += 1
+                else:
+                    self.stats["local_cache_hits"] += 1
                 return cached
 
-            # Check optional persistent disk cache.
             disk_path: Path | None = None
             if self.cache_dir is not None:
-                qhash = sha256(f"{encoder_name}\n{query}".encode("utf-8")).hexdigest()[:24]
+                spec = ENCODER_SPECS[encoder_name]
+                qhash = sha256(
+                    f"{encoder_name}|{spec['revision']}|{spec['max_length']}|{spec['query_prefix']}|{query}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()[:24]
                 disk_path = self.cache_dir / f"{encoder_name}_{qhash}.npy"
                 if disk_path.is_file():
                     vec = _normalized_rows(np.load(disk_path, allow_pickle=False))
                     self._mem_cache[key] = vec
-                    self.stats["cache_hits"] += 1
+                    self.stats["local_cache_hits"] += 1
                     return vec
 
             tok, model = self._load_model(encoder_name)
@@ -554,6 +727,7 @@ class HistoryWorld:
         enc_legacy_root: Path = ENC_LEGACY_ROOT,
         load_latent: bool = True,
         allow_model_load: bool = True,
+        use_legacy_query_cache: bool = False,
         query_cache_dir: Path | None = None,
     ):
         self.persona = persona
@@ -562,8 +736,8 @@ class HistoryWorld:
         self.keys = np.arange(len(self.session_order), dtype=np.int64)
         self.custom_order_fn = custom_order_fn
         self.meter = TokenMeter()
+        self.source_store = DiskSourceStore(persona, enc_full_root=enc_full_root)
 
-        # Provenance-expanded BM25 (date + exact session text) for fair flat-search arm.
         expanded = [
             f"{persona.sessions[sid].narrative_date}\n{persona.sessions[sid].text}"
             for sid in self.session_order
@@ -591,6 +765,7 @@ class HistoryWorld:
                 enc_legacy_root=enc_legacy_root,
                 cache_dir=query_cache_dir,
                 allow_model_load=allow_model_load,
+                use_legacy_query_cache=use_legacy_query_cache,
             )
         else:
             self.query_encoder = None
@@ -615,7 +790,7 @@ class HistoryWorld:
 
     def rank(self, arm: str, query: str) -> np.ndarray:
         """Return a full permutation of row indices [0..N-1] for the given arm."""
-        if arm == "none" or arm == "oracle_replay":
+        if arm in {"none", "oracle_replay"}:
             return np.asarray([], dtype=np.int64)
         if arm == "bm25":
             return rank_scores(self.bm25.score(query), self.keys)
@@ -637,23 +812,28 @@ class HistoryWorld:
             return rrf_dense_and_lexical(dense_order, lexical_scores, self.keys)
         raise ValueError(f"Unknown arm: {arm!r}")
 
-    def open_row(self, row: int, handle: str, *, max_source_bytes: int | None = None) -> tuple[dict[str, Any] | None, int]:
-        """Exact verified readout of one session by positional row index."""
+    def open_row(
+        self,
+        row: int,
+        handle: str,
+        *,
+        max_source_bytes: int | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Exact on-disk verified readout of one session by positional row index."""
         sid = self.session_order[int(row)]
         rec = self.persona.sessions[sid]
-        raw_bytes = rec.text.encode("utf-8")
-        nbytes = len(raw_bytes)
-        if max_source_bytes is not None and nbytes > max_source_bytes:
-            return None, 0
-        if sha256(raw_bytes).hexdigest() != rec.sha256 or KEY_MATERIAL.search(rec.text):
-            raise ValueError(f"Source verification failed for {self.persona.persona}/{sid}")
+        text, actual_sha, nbytes = self.source_store.read_verified(
+            sid, max_source_bytes=max_source_bytes
+        )
+        if text is None:
+            return None, nbytes
         return (
             {
                 "ref": handle,
                 "session_id": sid,
                 "narrative_date": rec.narrative_date,
-                "text": rec.text,
-                "sha256": rec.sha256,
+                "text": text,
+                "sha256": actual_sha,
             },
             nbytes,
         )
@@ -671,9 +851,12 @@ class HistorySession:
     arm: str
     max_history_calls: int = DEFAULT_MAX_HISTORY_CALLS
     evidence_token_cap: int = DEFAULT_EVIDENCE_TOKEN_CAP
+    candidate_scan_limit: int = DEFAULT_CANDIDATE_SCAN_LIMIT
     source_byte_cap: int = DEFAULT_SOURCE_BYTE_CAP
+    count_search_and_open_separately: bool = False
     opened: dict[str, tuple[int, dict[str, Any]]] = field(default_factory=dict)
     seen_rows: set[int] = field(default_factory=set)
+    rejected_rows: set[int] = field(default_factory=set)
     trace: list[dict[str, Any]] = field(default_factory=list)
     spent_tokens: int = 0
     verified_bytes: int = 0
@@ -688,21 +871,24 @@ class HistorySession:
 
     def deliver_row(self, row: int) -> dict[str, Any] | None:
         row = int(row)
-        if row in self.seen_rows:
+        if row in self.seen_rows or row in self.rejected_rows:
             return None
         handle = f"S{len(self.opened) + 1:02d}"
         witness, nbytes = self.world.open_row(
             row, handle, max_source_bytes=self.source_byte_cap - self.verified_bytes
         )
+        # Charge verified source bytes even if token cap rejects delivery (matching E2E-0).
+        self.verified_bytes += nbytes
         if witness is None:
+            self.rejected_rows.add(row)
             return None
         candidate_list = [*self.evidence_list(), witness]
         total_tokens = self.world.meter.count(_encode_json(candidate_list))
         if total_tokens > self.evidence_token_cap:
+            self.rejected_rows.add(row)
             return None
         delta_tokens = total_tokens - self.spent_tokens
         self.spent_tokens = total_tokens
-        self.verified_bytes += nbytes
         self.seen_rows.add(row)
         self.opened[handle] = (row, witness)
         return {
@@ -741,19 +927,25 @@ class HistorySession:
                 "used_evidence_tokens": self.spent_tokens,
                 "remaining_history_calls": max(0, self.max_history_calls - self.calls),
             }
-        if self.calls >= self.max_history_calls:
+        call_cost = 2 if self.count_search_and_open_separately else 1
+        if self.calls + call_cost > self.max_history_calls:
             return {
                 "ok": False,
                 "error": f"History call cap ({self.max_history_calls}) reached.",
                 "delivered": [],
                 "used_evidence_tokens": self.spent_tokens,
-                "remaining_history_calls": 0,
+                "remaining_history_calls": max(0, self.max_history_calls - self.calls),
             }
         started = time.monotonic()
-        self.calls += 1
+        self.calls += call_cost
         limit = max(1, min(int(limit), 8))
         order = self.world.rank(self.arm, query)
-        candidates = list(islice((int(r) for r in order if int(r) not in self.seen_rows), 20))
+        candidates = list(
+            islice(
+                (int(r) for r in order if int(r) not in self.seen_rows and int(r) not in self.rejected_rows),
+                self.candidate_scan_limit,
+            )
+        )
         delivered = []
         for row in candidates:
             item = self.deliver_row(row)
@@ -771,6 +963,7 @@ class HistorySession:
                 "delivered_refs": [d["ref"] for d in delivered],
                 "delivered_sessions": [d["session_id"] for d in delivered],
                 "used_evidence_tokens": self.spent_tokens,
+                "verified_bytes": self.verified_bytes,
                 "seconds": elapsed,
             }
         )
@@ -784,7 +977,7 @@ class HistorySession:
         }
 
     def reopen_citations(self, handles: Iterable[str]) -> list[dict[str, Any]]:
-        """Re-verify every cited handle against the pinned source archive."""
+        """Re-verify every cited handle against the on-disk source backing store."""
         reopened = []
         for handle in dict.fromkeys(handles):
             if handle not in self.opened:
@@ -867,14 +1060,16 @@ class ClaudeCLIAgent:
         *,
         model: str = DEFAULT_WRITER_MODEL,
         max_call_cost_usd: float = DEFAULT_WRITER_CALL_COST_CAP,
+        cli_dir_base: Path | None = None,
         receipt_dir: Path | None = None,
     ):
         self.model = model
         self.max_call_cost_usd = max_call_cost_usd
+        self.cli_dir_base = cli_dir_base
         self.receipt_dir = receipt_dir
 
     def __call__(self, state: dict[str, Any], step_idx: int) -> tuple[dict[str, Any], dict[str, Any]]:
-        cli_dir, empty_mcp = dolphin_tasks._ensure_cli_isolation_dir()
+        cli_dir, empty_mcp = dolphin_tasks._ensure_cli_isolation_dir(self.cli_dir_base)
         prompt = _encode_json(state)
         args = [
             shutil.which("claude") or "claude",
@@ -921,24 +1116,19 @@ class ClaudeCLIAgent:
             self.receipt_dir.mkdir(parents=True, exist_ok=True)
             tid = state["request"]["task_id"].replace("/", "_")
             rpath = self.receipt_dir / f"agent_{tid}_step{step_idx:02d}.json"
-            rpath.write_text(
-                json.dumps(
-                    {
-                        "model": self.model,
-                        "step": step_idx,
-                        "exit_code": proc.returncode,
-                        "wall_seconds": elapsed,
-                        "is_error": env.get("is_error"),
-                        "terminal_reason": env.get("terminal_reason"),
-                        "usage": env.get("usage"),
-                        "total_cost_usd": env.get("total_cost_usd", 0.0),
-                        "structured_output": env.get("structured_output"),
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
+            _atomic_write_json(
+                rpath,
+                {
+                    "model": self.model,
+                    "step": step_idx,
+                    "exit_code": proc.returncode,
+                    "wall_seconds": elapsed,
+                    "is_error": env.get("is_error"),
+                    "terminal_reason": env.get("terminal_reason"),
+                    "usage": env.get("usage"),
+                    "total_cost_usd": env.get("total_cost_usd", 0.0),
+                    "structured_output": env.get("structured_output"),
+                },
             )
 
         if (
@@ -988,16 +1178,32 @@ def run_task(
     agent: Callable[[dict[str, Any], int], tuple[dict[str, Any], dict[str, Any]]],
     judge_mode: Literal["mechanical", "official", "claude_cli", "replay", "custom"] = "mechanical",
     judge_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+    replay_messages: list[dict[str, Any]] | None = None,
+    replay_settings: dict[str, Any] | None = None,
+    allow_heldout_gold: bool = False,
     claude_judge_model: str = "claude-haiku-4-5-20251001",
     max_steps: int = DEFAULT_MAX_STEPS,
     max_history_calls: int = DEFAULT_MAX_HISTORY_CALLS,
     max_app_calls: int = DEFAULT_MAX_APP_CALLS,
     evidence_token_cap: int = DEFAULT_EVIDENCE_TOKEN_CAP,
+    candidate_scan_limit: int = DEFAULT_CANDIDATE_SCAN_LIMIT,
+    count_search_and_open_separately: bool = False,
+    strict_citations: bool = False,
+    clock_mode: Literal["anchor_noon_utc", "utc_now"] = "anchor_noon_utc",
+    apps_env: dict[str, str] | None = None,
+    cli_dir_base: Path | None = None,
     receipt_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run one DolphinBench task end-to-end and grade via the official checker."""
     if arm not in ARMS:
         raise ValueError(f"Unknown arm {arm!r}; expected one of {ARMS}")
+    if arm == "oracle_replay" and task.split == "heldout" and not parse_strict_bool(
+        allow_heldout_gold, name="allow_heldout_gold"
+    ):
+        raise PermissionError(
+            "arm='oracle_replay' exposes gold source_session_ids and is blocked on held-out "
+            "persona 'alex' unless allow_heldout_gold=True is explicitly supplied."
+        )
 
     started = time.monotonic()
     world.verify_readonly()
@@ -1008,16 +1214,19 @@ def run_task(
         arm=arm,
         max_history_calls=max_history_calls,
         evidence_token_cap=evidence_token_cap,
+        candidate_scan_limit=candidate_scan_limit,
+        count_search_and_open_separately=count_search_and_open_separately,
     )
     if arm == "oracle_replay":
         history.preload_sessions(task.source_session_ids)
 
-    sandbox = world.persona.open_sandbox(task)
+    sandbox = world.persona.open_sandbox(task, clock_mode=clock_mode, apps_env=apps_env)
     tool_defs = sandbox.tool_definitions()
 
     step_log: list[dict[str, Any]] = []
     app_results_visible: list[dict[str, Any]] = []
     usage_totals = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "agent_turns": 0}
+    step_usages: list[dict[str, Any]] = []
     final_response = ""
     cited_handles: list[str] = []
     app_calls_issued = 0
@@ -1043,9 +1252,13 @@ def run_task(
         _assert_no_evaluator_leak(agent_state)
         decision, step_usage = agent(agent_state, step_idx)
         usage_totals["agent_turns"] += 1
-        usage_totals["input_tokens"] += int(step_usage.get("input_tokens", 0))
-        usage_totals["output_tokens"] += int(step_usage.get("output_tokens", 0))
-        usage_totals["cost_usd"] += float(step_usage.get("cost_usd", 0.0))
+        in_tok = int(step_usage.get("input_tokens", 0))
+        out_tok = int(step_usage.get("output_tokens", 0))
+        cost = float(step_usage.get("cost_usd", 0.0))
+        usage_totals["input_tokens"] += in_tok
+        usage_totals["output_tokens"] += out_tok
+        usage_totals["cost_usd"] += cost
+        step_usages.append({"input_tokens": in_tok, "output_tokens": out_tok, "cost_usd": cost})
 
         action = decision.get("action")
         if action == "search_history":
@@ -1054,7 +1267,14 @@ def run_task(
                 queries = [queries]
             top_k = int(decision.get("top_k", 3))
             batch_out = [history.search_and_open(str(q), limit=top_k) for q in queries[:4]]
-            step_log.append({"step": step_idx, "action": "search_history", "queries": queries[:4], "results_count": sum(len(r["delivered"]) for r in batch_out)})
+            step_log.append(
+                {
+                    "step": step_idx,
+                    "action": "search_history",
+                    "queries": queries[:4],
+                    "results_count": sum(len(r["delivered"]) for r in batch_out),
+                }
+            )
         elif action == "call_app":
             tname = str(decision.get("tool", ""))
             targs = decision.get("arguments") or {}
@@ -1064,7 +1284,14 @@ def run_task(
                 app_calls_issued += 1
                 res = sandbox.call(tname, targs)
             app_results_visible.append({"tool": tname, "arguments": targs, "result": res})
-            step_log.append({"step": step_idx, "action": "call_app", "tool": tname, "ok": res.get("ok", True)})
+            step_log.append(
+                {
+                    "step": step_idx,
+                    "action": "call_app",
+                    "tool": tname,
+                    "ok": res.get("ok", True),
+                }
+            )
         elif action == "finish":
             final_response = str(decision.get("response", ""))
             raw_cites = list(decision.get("citations") or [])
@@ -1081,9 +1308,12 @@ def run_task(
     bank_sha_after = world.latent_bank.compute_state_sha256() if world.latent_bank is not None else None
     readonly_ok = bank_sha_before == bank_sha_after
 
-    # Reopen any cited handles against the pinned archive (filter only valid SNN format).
+    # Reopen any cited handles against the on-disk backing store.
+    malformed = [v for v in re.findall(r"\[S\d[^\]\n]*\]", final_response) if not HANDLE_RE.fullmatch(v)]
     valid_cites = [h for h in cited_handles if h in history.opened]
-    invalid_cites = [h for h in cited_handles if h not in history.opened]
+    invalid_cites = [h for h in cited_handles if h not in history.opened] + malformed
+    if strict_citations and invalid_cites:
+        raise ValueError(f"Invalid or undelivered citation handle(s): {invalid_cites}")
     reopened = history.reopen_citations(valid_cites)
 
     evidence_score = score_evidence_recall(task, history.opened_session_ids)
@@ -1093,7 +1323,10 @@ def run_task(
         dolphin_root=world.persona.root,
         judge_mode=judge_mode,
         judge_fn=judge_fn,
+        replay_messages=replay_messages,
+        replay_settings=replay_settings,
         claude_model=claude_judge_model,
+        cli_dir_base=cli_dir_base,
         receipt_dir=receipt_dir,
     )
 
@@ -1105,6 +1338,7 @@ def run_task(
         "arm": arm,
         "dense_bank": world.default_dense_bank if world.latent_bank is not None else None,
         "atlas_views": list(world.latent_bank.atlas_views) if world.latent_bank is not None else [],
+        "source_store_mode": world.source_store.mode,
         "readonly_memory_verified": readonly_ok,
         "history_calls": history.calls,
         "opened_sessions": history.opened_session_ids,
@@ -1116,6 +1350,7 @@ def run_task(
         "reopened_citations": [c["ref"] for c in reopened],
         "invalid_citations": invalid_cites,
         "step_log": step_log,
+        "step_usages": step_usages,
         "history_trace": history.trace,
         "evidence_recall": evidence_score,
         "official_grade": official_grade,
@@ -1126,15 +1361,25 @@ def run_task(
 
 
 def summarize_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize episodes with fixed full-arm denominators and strict official vs alt-judge separation."""
     by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for ep in episodes:
         by_arm[ep["arm"]].append(ep)
     summary: dict[str, Any] = {}
     for arm, group in sorted(by_arm.items()):
         n = len(group)
-        graded = [e for e in group if e["official_grade"]["passed"] is not None]
-        passed = sum(1 for e in graded if e["official_grade"]["passed"] is True)
+        official_only = [
+            e for e in group if e["official_grade"].get("official_judge_settings") is True
+        ]
+        alt_only = [
+            e for e in group if e["official_grade"].get("official_judge_settings") is not True
+        ]
+        official_passed = sum(1 for e in official_only if e["official_grade"]["passed"] is True)
+        official_failed = sum(1 for e in official_only if e["official_grade"]["passed"] is False)
+        alt_passed = sum(1 for e in alt_only if e["official_grade"]["passed"] is True)
+        alt_failed = sum(1 for e in alt_only if e["official_grade"]["passed"] is False)
         ungraded = sum(1 for e in group if e["official_grade"]["status"] == "UNGRADED_SEMANTIC")
+        total_passed = official_passed + alt_passed
         mech_passed = sum(1 for e in group if e["official_grade"]["mechanical_passed"])
         ev_complete = sum(1 for e in group if e["evidence_recall"]["complete_evidence"])
         mean_fact_r = sum(e["evidence_recall"]["fact_recall"] for e in group) / n
@@ -1143,14 +1388,32 @@ def summarize_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         zero_hit = sum(e["evidence_recall"]["zero_overlap_hit"] for e in group)
         shared_req = sum(e["evidence_recall"]["shared_word_required"] for e in group)
         shared_hit = sum(e["evidence_recall"]["shared_word_hit"] for e in group)
+        judge_costs = [
+            e["official_grade"]["judge_cost_usd"]
+            for e in group
+            if e["official_grade"]["judge_cost_usd"] is not None
+        ]
+        any_unknown_judge_cost = any(
+            e["official_grade"]["judge_cost_usd"] is None for e in group
+        )
         summary[arm] = {
             "episodes": n,
-            "official_graded": len(graded),
-            "official_passed": passed,
-            "official_ungraded_semantic": ungraded,
-            "official_pass_rate": (passed / len(graded)) if graded else None,
-            "mechanical_passed": mech_passed,
-            "complete_evidence": ev_complete,
+            # Fixed full-arm denominator counts and rates (never drop pending tasks to inflate rates).
+            "pass_count_all_episodes": total_passed,
+            "pass_rate_lower_bound_all_episodes": round(total_passed / n, 4),
+            "pass_rate_upper_bound_all_episodes": round((total_passed + ungraded) / n, 4),
+            "ungraded_semantic_count": ungraded,
+            # Strict separation of official Azure/mechanical-only vs alternative judge verdicts.
+            "official_settings_episodes": len(official_only),
+            "official_settings_passed": official_passed,
+            "official_settings_failed": official_failed,
+            "official_settings_pass_rate_all_episodes": round(official_passed / n, 4),
+            "alt_judge_episodes": len(alt_only),
+            "alt_judge_passed": alt_passed,
+            "alt_judge_failed": alt_failed,
+            "mechanical_passed_count": mech_passed,
+            "complete_evidence_count": ev_complete,
+            "complete_evidence_rate": round(ev_complete / n, 4),
             "mean_fact_recall": round(mean_fact_r, 4),
             "mean_session_recall": round(mean_sess_r, 4),
             "zero_overlap_session_recall": (
@@ -1161,8 +1424,9 @@ def summarize_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
             ),
             "total_history_calls": sum(e["history_calls"] for e in group),
             "total_delivered_tokens": sum(e["delivered_tokens"] for e in group),
+            "total_verified_source_bytes": sum(e["verified_source_bytes"] for e in group),
             "total_agent_cost_usd": round(sum(e["agent_usage"]["cost_usd"] for e in group), 6),
-            "total_judge_cost_usd": round(sum(e["official_grade"]["judge_cost_usd"] for e in group), 6),
+            "total_judge_cost_usd": None if any_unknown_judge_cost else round(sum(judge_costs), 6),
             "readonly_all_verified": all(e["readonly_memory_verified"] for e in group),
         }
     return summary
@@ -1181,22 +1445,34 @@ def run_retrieval_smoke(
     enc_full_root: Path = ENC_FULL_ROOT,
     enc_legacy_root: Path = ENC_LEGACY_ROOT,
     allow_heldout: bool = False,
+    allow_heldout_gold: bool = False,
     ks: tuple[int, ...] = (1, 5, 10, 20, 50),
     token_budgets: tuple[int, ...] = (2048, 4096),
+    use_legacy_query_cache: bool = True,
 ) -> dict[str, Any]:
     """Frozen whole-history retrieval evaluation across dev personas (0 LLM calls).
 
     Writes ``FREEZE.json`` (SHA-256 of code, DolphinBench manifest, and cached
-    numeric banks) BEFORE scoring any task. Uses only precomputed arrays in
-    ``enc_full`` and ``enc`` (zero GPU work, zero training tokens).
+    numeric banks) BEFORE scoring any task. Refuses held-out ``alex`` unless
+    both ``allow_heldout=True`` and ``allow_heldout_gold=True`` are explicitly
+    passed. Uses only precomputed arrays (zero GPU work, zero training tokens).
     """
     _check_ram(4.0)
     out_dir = out_dir.resolve()
     if not allowed(out_dir):
         raise ValueError(f"Forbidden output path: {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    loaded = load(personas, root=root, verify=True, allow_heldout=allow_heldout)
+    selected_names = dolphin_tasks.resolve_personas(personas, allow_heldout=allow_heldout)
+    if any(p in dolphin_tasks.HELDOUT_PERSONAS for p in selected_names) and not parse_strict_bool(
+        allow_heldout_gold, name="allow_heldout_gold"
+    ):
+        raise PermissionError(
+            "retrieval-smoke scores against gold source_session_ids and is blocked on held-out "
+            "persona 'alex' unless allow_heldout_gold=True is explicitly supplied."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    loaded = load(selected_names, root=root, verify=True, allow_heldout=allow_heldout)
     worlds: dict[str, HistoryWorld] = {}
     pinned_files: dict[str, str] = {
         str((HERE / "tasks.py").resolve()): _file_sha256(HERE / "tasks.py"),
@@ -1206,8 +1482,14 @@ def run_retrieval_smoke(
 
     for pname, p in loaded.items():
         bank = LatentHistoryBank(p, enc_full_root=enc_full_root)
-        qenc = LocalQueryEncoder(p, enc_legacy_root=enc_legacy_root, allow_model_load=False)
-        worlds[pname] = HistoryWorld(p, latent_bank=bank, query_encoder=qenc)
+        qenc = LocalQueryEncoder(
+            p,
+            enc_legacy_root=enc_legacy_root,
+            cache_dir=out_dir / "_query_cache",
+            allow_model_load=not use_legacy_query_cache,
+            use_legacy_query_cache=use_legacy_query_cache,
+        )
+        worlds[pname] = HistoryWorld(p, latent_bank=bank, query_encoder=qenc, enc_full_root=enc_full_root)
         for vpath in bank.array_paths.values():
             pinned_files[str(vpath.resolve())] = _file_sha256(vpath)
         for qpath in qenc.legacy_query_files.values():
@@ -1219,6 +1501,7 @@ def run_retrieval_smoke(
         "personas": list(loaded.keys()),
         "ks": list(ks),
         "token_budgets": list(token_budgets),
+        "use_legacy_query_cache": use_legacy_query_cache,
         "training_tokens": 0,
         "gpu_seconds": 0.0,
         "files": pinned_files,
@@ -1235,12 +1518,10 @@ def run_retrieval_smoke(
         p = world.persona
         bank = world.latent_bank
         assert bank is not None
-        # Precompute per-session token counts once for exact budget slicing.
         session_tokens = np.asarray(
             [world.meter.count(p.sessions[sid].text) for sid in p.session_order], dtype=np.int64
         )
 
-        # Determine comparable retrieval arms available for this persona.
         eval_arms: list[tuple[str, Callable[[DolphinTask], np.ndarray]]] = [
             ("bm25", lambda t, w=world: rank_scores(w.bm25.score(t.prompt), w.keys)),
         ]
@@ -1267,19 +1548,9 @@ def run_retrieval_smoke(
             )
         if len(bank.atlas_views) > 1:
             views_label = "atlas_" + "+".join(bank.atlas_views)
-            eval_arms.append(
-                (
-                    views_label,
-                    lambda t, w=world: w.rank("atlas", t.prompt),
-                )
-            )
+            eval_arms.append((views_label, lambda t, w=world: w.rank("atlas", t.prompt)))
         if "nomic_isolated" in bank.arrays:
-            eval_arms.append(
-                (
-                    "search_bm25+nomic_rrf",
-                    lambda t, w=world: w.rank("search", t.prompt),
-                )
-            )
+            eval_arms.append(("search_bm25+nomic_rrf", lambda t, w=world: w.rank("search", t.prompt)))
 
         arm_reports: dict[str, Any] = {}
         for arm_name, ranker in eval_arms:
@@ -1377,17 +1648,21 @@ def run_retrieval_smoke(
                 "by_token_budget": {str(b): _fmt(by_tok[b], len(p.tasks)) for b in token_budgets},
             }
         world.verify_readonly()
+        qenc_obj = world.query_encoder
         results_by_persona[pname] = {
             "sessions": len(p.sessions),
             "tasks": len(p.tasks),
             "retained_bank_bytes": bank.total_retained_bytes,
             "atlas_views": list(bank.atlas_views),
             "tokenizer_mode": world.meter.mode,
+            "query_encoder_mode": "legacy_ops_probe_512" if use_legacy_query_cache else "local_pinned_256",
+            "legacy_query_meta": (
+                qenc_obj.legacy_query_meta if isinstance(qenc_obj, LocalQueryEncoder) else {}
+            ),
             "bm25_build_seconds": round(world.bm25.build_seconds, 3),
             "arms": arm_reports,
         }
 
-    # Verify freeze integrity after run.
     if _file_sha256(freeze_path) != freeze_sha:
         raise RuntimeError("FREEZE.json changed during retrieval smoke run")
 
@@ -1398,7 +1673,7 @@ def run_retrieval_smoke(
         "training_tokens": 0,
         "by_persona": results_by_persona,
     }
-    (out_dir / "RESULT.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "RESULT.json", result)
     return result
 
 
@@ -1410,9 +1685,11 @@ def run_retrieval_smoke(
 class DolphinAtlasAdapter:
     """Implements DolphinBench's ``harness.adapter.Adapter`` protocol.
 
-    Allows plugging an Atlas-backed ``HistoryWorld`` + multi-call agent into
-    DolphinBench's official runner contract while enforcing read-only frozen
-    memory checkpoints during ``phase == 'tests'``.
+    Produces submission-valid ``InteractionRecord`` transcripts whose
+    ``assistant.tool_calls`` + ``tool`` role messages match every recorded
+    ``app_calls`` entry (verified against ``harness.submission.grading_calls``),
+    honors ``request.apps["env"]`` state/log/tool files when supplied by an
+    external runner, and durably records phase costs into ``atlas_costs.json``.
     """
 
     def __init__(
@@ -1423,17 +1700,23 @@ class DolphinAtlasAdapter:
         self.options = dict(options)
         self.work_dir = Path(work_dir)
         self.arm = str(self.options.get("arm", "atlas_dense"))
+        self.model = str(self.options.get("model", DEFAULT_WRITER_MODEL))
         self.root = Path(self.options.get("dolphin_root", DEFAULT_ROOT))
         self.enc_full_root = Path(self.options.get("enc_full_root", ENC_FULL_ROOT))
-        self.allow_heldout = bool(self.options.get("allow_heldout", False))
+        self.allow_heldout = parse_strict_bool(
+            self.options.get("allow_heldout", False), name="options.allow_heldout"
+        )
+        self.clock_mode = self.options.get("clock_mode", "anchor_noon_utc")
         self._worlds: dict[str, HistoryWorld] = {}
         self._cost_file = self.work_dir / "atlas_costs.json"
 
     def identity(self) -> dict[str, Any]:
         return {
             "adapter": "experiments.atlas_lane.tasks.dolphin.runner:DolphinAtlasAdapter",
-            "version": 1,
+            "version": 2,
             "arm": self.arm,
+            "model": self.model,
+            "clock_mode": self.clock_mode,
             "training_tokens": 0,
             "persistent_representation": "enc_full_numeric_latent_bank",
         }
@@ -1441,8 +1724,20 @@ class DolphinAtlasAdapter:
     def _get_world(self, persona: str) -> HistoryWorld:
         if persona not in self._worlds:
             p = load_persona(persona, root=self.root, verify=True, allow_heldout=self.allow_heldout)
-            self._worlds[persona] = HistoryWorld(p, enc_full_root=self.enc_full_root)
+            self._worlds[persona] = HistoryWorld(
+                p,
+                enc_full_root=self.enc_full_root,
+                query_cache_dir=self.work_dir / "_query_cache",
+            )
         return self._worlds[persona]
+
+    def _record_cost(self, phase: Literal["ingestion", "tests"], delta_usd: float) -> None:
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        current = {"ingestion": 0.0, "tests": 0.0}
+        if self._cost_file.is_file():
+            current.update(json.loads(self._cost_file.read_text(encoding="utf-8")))
+        current[phase] = float(current.get(phase, 0.0)) + float(delta_usd)
+        _atomic_write_json(self._cost_file, current)
 
     def freeze(self, persona: str) -> dict[str, Any]:
         world = self._get_world(persona)
@@ -1453,9 +1748,7 @@ class DolphinAtlasAdapter:
             "release_sha256": world.persona.release_sha256,
             "roster_sha256": world.latent_bank.roster_sha256,
             "state_sha256": world.latent_bank.compute_state_sha256(),
-            "banks": {
-                k: v.get("array_sha256") for k, v in world.latent_bank.bank_meta.items()
-            },
+            "banks": dict(world.latent_bank.verified_array_sha256),
         }
 
     def verify_checkpoint(self, persona: str, checkpoint: dict[str, Any]) -> None:
@@ -1470,11 +1763,11 @@ class DolphinAtlasAdapter:
         return float(data.get(phase, 0.0))
 
     def run_interaction(self, request: Any) -> Any:
-        dolphin_tasks._ensure_dolphin_importable(self.root)
-        from harness.adapter import InteractionRecord
+        with dolphin_import_context(self.root):
+            from harness.adapter import InteractionRecord
 
         if request.phase == "ingestion":
-            # Whole-history numeric bank is constructed query-blind from the full history.
+            self._record_cost("ingestion", 0.0)
             return InteractionRecord(
                 settings={"model": f"atlas-latent-ingestion-{self.arm}"},
                 messages=[
@@ -1487,27 +1780,93 @@ class DolphinAtlasAdapter:
                 ],
                 duration_ms=0.0,
             )
+
         world = self._get_world(request.persona)
         task = world.persona.get_task(request.interaction_id)
-        agent_fn = self.options.get("agent_factory")
-        agent = agent_fn() if callable(agent_fn) else ClaudeCLIAgent()
+        if request.message.strip() != task.prompt.strip():
+            raise ValueError(
+                f"Interaction request prompt for {request.persona}/{request.interaction_id} "
+                "differs from the pinned local release task."
+            )
+        if request.narrative_time and str(request.narrative_time).strip() != task.narrative_anchor_date:
+            raise ValueError(
+                f"Interaction narrative_time {request.narrative_time!r} differs from "
+                f"pinned task anchor {task.narrative_anchor_date!r}."
+            )
+
+        apps_env = (request.apps or {}).get("env") if isinstance(request.apps, dict) else None
+        agent_factory = self.options.get("agent_factory")
+        if callable(agent_factory):
+            agent = agent_factory()
+        else:
+            agent = ClaudeCLIAgent(
+                model=self.model,
+                cli_dir_base=self.work_dir / "_cli",
+                receipt_dir=self.work_dir / "receipts" / f"{request.persona}_{request.interaction_id}",
+            )
+
         started = time.monotonic()
-        ep = run_task(world, task, arm=self.arm, agent=agent, judge_mode="mechanical")
-        return InteractionRecord(
-            settings={"model": self.options.get("model", DEFAULT_WRITER_MODEL)},
-            messages=[
-                {"role": "user", "content": request.dated_message},
+        ep = run_task(
+            world,
+            task,
+            arm=self.arm,
+            agent=agent,
+            judge_mode="mechanical",
+            clock_mode=self.clock_mode,
+            apps_env=apps_env,
+            cli_dir_base=self.work_dir / "_cli",
+        )
+        self._record_cost("tests", ep["agent_usage"]["cost_usd"])
+
+        # Construct submission-valid conversation messages matching every app_call.
+        messages: list[dict[str, Any]] = [{"role": "user", "content": request.dated_message}]
+        app_calls = ep["app_calls"]
+        step_usages = ep.get("step_usages") or []
+        for idx, call in enumerate(app_calls):
+            call_id = f"call_{idx + 1:03d}"
+            step_u = step_usages[idx] if idx < len(step_usages) else {"input_tokens": 0, "output_tokens": 0}
+            messages.append(
                 {
                     "role": "assistant",
-                    "content": ep["final_response"] or "Completed task actions.",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "name": call["tool"],
+                            "arguments": copy.deepcopy(call["args"]),
+                        }
+                    ],
                     "usage": {
-                        "input_tokens": ep["agent_usage"]["input_tokens"],
-                        "output_tokens": ep["agent_usage"]["output_tokens"],
+                        "input_tokens": int(step_u.get("input_tokens", 0)),
+                        "output_tokens": int(step_u.get("output_tokens", 0)),
                     },
-                },
-            ],
+                }
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(call["result"], ensure_ascii=False),
+                }
+            )
+
+        # Final assistant message with remaining (or final-step) usage.
+        used_in = sum(m["usage"]["input_tokens"] for m in messages if m["role"] == "assistant")
+        used_out = sum(m["usage"]["output_tokens"] for m in messages if m["role"] == "assistant")
+        rem_in = max(0, int(ep["agent_usage"]["input_tokens"]) - used_in)
+        rem_out = max(0, int(ep["agent_usage"]["output_tokens"]) - used_out)
+        messages.append(
+            {
+                "role": "assistant",
+                "content": ep["final_response"] or "Completed task actions.",
+                "usage": {"input_tokens": rem_in, "output_tokens": rem_out},
+            }
+        )
+
+        return InteractionRecord(
+            settings={"model": self.model},
+            messages=messages,
             duration_ms=(time.monotonic() - started) * 1000.0,
-            app_calls=ep["app_calls"],
+            app_calls=app_calls,
         )
 
 
@@ -1524,9 +1883,8 @@ def run_dry(out_dir: Path, *, root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     morgan = load_persona("morgan", root=root, verify=True)
-    world = HistoryWorld(morgan, allow_model_load=False)
+    world = HistoryWorld(morgan, allow_model_load=False, use_legacy_query_cache=True)
 
-    # 1. Exercise morgan/001 (semantic v1 + mechanical) across arms with a scripted agent.
     t001 = morgan.get_task("001")
     scripted_001_good = ScriptedAgent(
         [
@@ -1540,33 +1898,47 @@ def run_dry(out_dir: Path, *, root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ]
     )
     scripted_001_bad = ScriptedAgent(
-        [
-            {"action": "finish", "response": "I did not place an order.", "citations": []},
-        ]
+        [{"action": "finish", "response": "I did not place an order.", "citations": []}]
     )
 
     ep_atlas_good = run_task(world, t001, arm="atlas_dense", agent=scripted_001_good, judge_mode="mechanical")
     ep_search_good = run_task(world, t001, arm="search", agent=scripted_001_good, judge_mode="mechanical")
-    ep_oracle = run_task(world, t001, arm="oracle_replay", agent=ScriptedAgent([
-        {"action": "call_app", "tool": "place_order", "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"}},
-        {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
-    ]), judge_mode="mechanical")
+    ep_oracle = run_task(
+        world,
+        t001,
+        arm="oracle_replay",
+        agent=ScriptedAgent(
+            [
+                {
+                    "action": "call_app",
+                    "tool": "place_order",
+                    "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"},
+                },
+                {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
+            ]
+        ),
+        judge_mode="mechanical",
+    )
     ep_none_fail = run_task(world, t001, arm="none", agent=scripted_001_bad, judge_mode="mechanical")
 
-    # Also test custom semantic judge dispatch on morgan/001 through DolphinBench's official explicit.py!
     ep_custom_judge = run_task(
         world,
         t001,
         arm="oracle_replay",
-        agent=ScriptedAgent([
-            {"action": "call_app", "tool": "place_order", "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"}},
-            {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
-        ]),
+        agent=ScriptedAgent(
+            [
+                {
+                    "action": "call_app",
+                    "tool": "place_order",
+                    "arguments": {"restaurant": "Blue Bottle", "items": ["1 small latte"], "notes": "pickup"},
+                },
+                {"action": "finish", "response": "Ordered Blue Bottle small latte [S01].", "citations": ["S01"]},
+            ]
+        ),
         judge_mode="custom",
         judge_fn=lambda sys_p, usr_p, cfg: {"passed": True, "reason": "Blue Bottle matches criterion"},
     )
 
-    # 2. Exercise a purely mechanical Morgan task (morgan/015) for exact official pass without any LLM judge.
     t015 = morgan.get_task("015")
     ep_015_fail = run_task(world, t015, arm="bm25", agent=scripted_001_bad, judge_mode="mechanical")
 
@@ -1575,6 +1947,7 @@ def run_dry(out_dir: Path, *, root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         "kind": "dolphin_e2e_dry_run_v1",
         "episodes_count": len(episodes),
         "all_readonly_verified": all(e["readonly_memory_verified"] for e in episodes),
+        "source_store_mode": world.source_store.mode,
         "checks": {
             "atlas_dense_001_status": ep_atlas_good["official_grade"]["status"],
             "atlas_dense_001_mechanical_passed": ep_atlas_good["official_grade"]["mechanical_passed"],
@@ -1586,7 +1959,7 @@ def run_dry(out_dir: Path, *, root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         },
         "summary": summarize_episodes(episodes),
     }
-    (out_dir / "DRY_RUN.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "DRY_RUN.json", report)
     return report
 
 
@@ -1599,12 +1972,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ret.add_argument("--persona", nargs="*", default=list(DEV_PERSONAS))
     p_ret.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     p_ret.add_argument("--allow-heldout", action="store_true")
+    p_ret.add_argument("--allow-heldout-gold", action="store_true")
+    p_ret.add_argument("--no-legacy-query-cache", action="store_true")
 
     p_dry = sub.add_parser("dry-run", help="Zero-LLM end-to-end dry run with scripted agent")
     p_dry.add_argument("--out", type=Path, required=True)
     p_dry.add_argument("--root", type=Path, default=DEFAULT_ROOT)
 
-    p_run = sub.add_parser("run", help="Run live or scripted end-to-end DolphinBench episodes")
+    p_run = sub.add_parser("run", help="Run live end-to-end DolphinBench episodes with durable checkpoints")
     p_run.add_argument("--persona", required=True)
     p_run.add_argument("--tasks", required=True, help="Comma-separated 3-digit test IDs (e.g. 015,018,022) or 'mechanical'")
     p_run.add_argument("--arms", nargs="+", default=["atlas_dense", "search", "bm25", "none", "oracle_replay"])
@@ -1612,13 +1987,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--writer-model", default=DEFAULT_WRITER_MODEL)
     p_run.add_argument("--judge", choices=("mechanical", "official", "claude_cli"), default="mechanical")
     p_run.add_argument("--judge-model", default="claude-haiku-4-5-20251001")
+    p_run.add_argument("--preset", choices=("default", "e2e0"), default="default")
     p_run.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
-    p_run.add_argument("--max-history-calls", type=int, default=DEFAULT_MAX_HISTORY_CALLS)
-    p_run.add_argument("--evidence-cap", type=int, default=DEFAULT_EVIDENCE_TOKEN_CAP)
+    p_run.add_argument("--max-history-calls", type=int, default=None)
+    p_run.add_argument("--evidence-cap", type=int, default=None)
     p_run.add_argument("--dense-bank", default=None)
+    p_run.add_argument("--resume", action="store_true", help="Resume an existing output directory with matching FREEZE.json")
     p_run.add_argument("--out", type=Path, required=True)
     p_run.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     p_run.add_argument("--allow-heldout", action="store_true")
+    p_run.add_argument("--allow-heldout-gold", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -1628,6 +2006,8 @@ def main(argv: list[str] | None = None) -> int:
             personas=args.persona,
             root=args.root,
             allow_heldout=args.allow_heldout,
+            allow_heldout_gold=args.allow_heldout_gold,
+            use_legacy_query_cache=not args.no_legacy_query_cache,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -1642,12 +2022,36 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"Forbidden output path: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    persona = load_persona(args.persona, root=args.root, verify=True, allow_heldout=args.allow_heldout)
-    if args.tasks.strip().casefold() == "mechanical":
+    task_filter: list[str] | None = None
+    if args.tasks.strip().casefold() != "mechanical":
+        task_filter = [x.strip() for x in args.tasks.split(",") if x.strip()]
+
+    persona = load_persona(
+        args.persona,
+        root=args.root,
+        verify=True,
+        allow_heldout=args.allow_heldout,
+        task_ids=task_filter,
+    )
+    if task_filter is None:
         selected_tasks = [t for t in persona.tasks if t.is_mechanical_only]
     else:
-        ids = [x.strip() for x in args.tasks.split(",") if x.strip()]
-        selected_tasks = [persona.get_task(tid) for tid in ids]
+        selected_tasks = [persona.get_task(tid) for tid in task_filter]
+
+    preset_cfg = E2E0_PRESET if args.preset == "e2e0" else {}
+    max_history_calls = (
+        args.max_history_calls
+        if args.max_history_calls is not None
+        else preset_cfg.get("max_history_calls", DEFAULT_MAX_HISTORY_CALLS)
+    )
+    evidence_cap = (
+        args.evidence_cap
+        if args.evidence_cap is not None
+        else preset_cfg.get("evidence_token_cap", DEFAULT_EVIDENCE_TOKEN_CAP)
+    )
+    candidate_scan = preset_cfg.get("candidate_scan_limit", DEFAULT_CANDIDATE_SCAN_LIMIT)
+    separate_calls = preset_cfg.get("count_search_and_open_separately", False)
+    strict_cites = preset_cfg.get("strict_citations", False)
 
     needs_latent = any(a in {"atlas_dense", "atlas", "search"} for a in args.arms)
     world = HistoryWorld(
@@ -1655,12 +2059,11 @@ def main(argv: list[str] | None = None) -> int:
         default_dense_bank=args.dense_bank,
         load_latent=needs_latent,
         allow_model_load=needs_latent,
-        query_cache_dir=DATA_DIR / "query_cache",
+        use_legacy_query_cache=False,
+        query_cache_dir=out_dir / "_query_cache",
     )
 
-    # Freeze protocol before running episodes.
     freeze_doc = {
-        "created_utc": datetime.now(timezone.utc).isoformat(),
         "persona": persona.persona,
         "split": persona.split,
         "release_sha256": persona.release_sha256,
@@ -1670,9 +2073,13 @@ def main(argv: list[str] | None = None) -> int:
         "writer_model": args.writer_model,
         "judge_mode": args.judge,
         "judge_model": args.judge_model if args.judge == "claude_cli" else None,
+        "preset": args.preset,
         "max_steps": args.max_steps,
-        "max_history_calls": args.max_history_calls,
-        "evidence_token_cap": args.evidence_cap,
+        "max_history_calls": max_history_calls,
+        "evidence_token_cap": evidence_cap,
+        "candidate_scan_limit": candidate_scan,
+        "count_search_and_open_separately": separate_calls,
+        "strict_citations": strict_cites,
         "tasks_py_sha256": _file_sha256(HERE / "tasks.py"),
         "runner_py_sha256": _file_sha256(HERE / "runner.py"),
         "latent_state_sha256": (
@@ -1682,26 +2089,63 @@ def main(argv: list[str] | None = None) -> int:
     }
     freeze_path = out_dir / "FREEZE.json"
     freeze_bytes = (json.dumps(freeze_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    freeze_path.write_bytes(freeze_bytes)
     freeze_sha = sha256(freeze_bytes).hexdigest()
+
+    if freeze_path.exists():
+        existing_sha = _file_sha256(freeze_path)
+        if not args.resume:
+            raise FileExistsError(
+                f"{freeze_path} already exists; use a new --out directory or pass --resume."
+            )
+        if existing_sha != freeze_sha:
+            raise ValueError(
+                f"Existing FREEZE.json ({existing_sha}) disagrees with current protocol ({freeze_sha}); "
+                "refusing to mix runs."
+            )
+    else:
+        freeze_path.write_bytes(freeze_bytes)
+
+    episodes_dir = out_dir / "episodes"
+    episodes_dir.mkdir(parents=True, exist_ok=True)
+    cli_base = out_dir / "_cli"
 
     episodes: list[dict[str, Any]] = []
     for task in selected_tasks:
         for arm in args.arms:
+            ep_file = episodes_dir / f"{task.persona}_{task.test_id}_{arm}.json"
+            if args.resume and ep_file.is_file():
+                ep = json.loads(ep_file.read_text(encoding="utf-8"))
+                episodes.append(ep)
+                print(
+                    f"[RESUMED {task.id} | {arm}] grade={ep['official_grade']['status']} "
+                    f"passed={ep['official_grade']['passed']}",
+                    flush=True,
+                )
+                continue
             ep_dir = out_dir / "receipts" / f"{task.persona}_{task.test_id}_{arm}"
-            agent = ClaudeCLIAgent(model=args.writer_model, receipt_dir=ep_dir)
+            agent = ClaudeCLIAgent(
+                model=args.writer_model,
+                cli_dir_base=cli_base,
+                receipt_dir=ep_dir,
+            )
             ep = run_task(
                 world,
                 task,
                 arm=arm,
                 agent=agent,
                 judge_mode=args.judge,
+                allow_heldout_gold=args.allow_heldout_gold,
                 claude_judge_model=args.judge_model,
                 max_steps=args.max_steps,
-                max_history_calls=args.max_history_calls,
-                evidence_token_cap=args.evidence_cap,
+                max_history_calls=max_history_calls,
+                evidence_token_cap=evidence_cap,
+                candidate_scan_limit=candidate_scan,
+                count_search_and_open_separately=separate_calls,
+                strict_citations=strict_cites,
+                cli_dir_base=cli_base,
                 receipt_dir=ep_dir,
             )
+            _atomic_write_json(ep_file, ep)
             episodes.append(ep)
             print(
                 f"[{task.id} | {arm}] grade={ep['official_grade']['status']} "
@@ -1719,7 +2163,7 @@ def main(argv: list[str] | None = None) -> int:
         "summary": summarize_episodes(episodes),
         "episodes": episodes,
     }
-    (out_dir / "RESULT.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "RESULT.json", result)
     print(json.dumps({"freeze_sha256": freeze_sha, "summary": result["summary"]}, indent=2))
     return 0
 

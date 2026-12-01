@@ -114,7 +114,9 @@ class NextNeedUnitTests(unittest.TestCase):
             led = run_retrieval_loop(
                 bank=b,
                 step_fn=step_fn,
-                read_unit_factory=lambda u, s: ReadUnit(index=u, vector=b.vectors[u], step=s),
+                read_unit_factory=lambda u, s: ReadUnit(
+                    index=u, vector=b.vectors[u], step=s, tie_key=int(b.tie_rank[u])
+                ),
                 budget_units=20,
                 steps=3,
             )
@@ -125,6 +127,23 @@ class NextNeedUnitTests(unittest.TestCase):
         self.assertEqual(orig, reordered)
         self.assertEqual(len(orig), 20)
         self.assertEqual(len(set(orig)), 20)
+
+        # Tied cosine scores must also break identically under row permutation via tie_key.
+        v_same = bank.vectors[0].copy()
+        ru_a = [
+            ReadUnit(index=0, vector=v_same, step=1, tie_key=50),
+            ReadUnit(index=1, vector=v_same, step=1, tie_key=10),
+        ]
+        ru_b = [
+            ReadUnit(index=1, vector=v_same, step=1, tie_key=10),
+            ReadUnit(index=0, vector=v_same, step=1, tie_key=50),
+        ]
+        ra = next_needs("", ru_a, mode="latent_bridge", task_vector=q, max_queries=5)
+        rb = next_needs("", ru_b, mode="latent_bridge", task_vector=q, max_queries=5)
+        self.assertEqual(ra.queries[2].anchor_indices, rb.queries[2].anchor_indices)
+        # Strict dedup_cos: identical vectors should emit only 1 bridge anchor, not duplicate backfill.
+        bridges = [x for x in ra.queries if x.kind == "latent_bridge"]
+        self.assertEqual(len(bridges), 1)
 
     def test_split_flat_equals_one_shot_flat_units_and_tokens(self):
         bank, _, q = _make_synthetic_bank(n=60, d=24, seed=31)
@@ -165,12 +184,67 @@ class NextNeedUnitTests(unittest.TestCase):
             "needs": [
                 {"label": "found_need", "alternatives": [[led.opened[0], led.opened[3]]], "authority": False, "zero_overlap": False},
                 {"label": "missed_need", "alternatives": [[led.opened[0], unopened]], "authority": True, "zero_overlap": True},
+                {"label": "empty_alt_guard", "alternatives": [[]], "authority": False, "zero_overlap": False},
             ],
         }
         sc = score_open_ledger_round2(led, entry)
         self.assertFalse(sc["complete"])
         self.assertEqual(sc["hits"], 1)
         self.assertEqual(sc["step_new_hits"], [0, 1])  # led.opened[3] arrived in step 2!
+
+    def test_step3_witness_recency_and_simple_modes(self):
+        bank, _, q = _make_synthetic_bank(n=40, d=16, seed=9)
+        prompts: list[str] = []
+
+        def mock_llm(prompt: str, schema: dict) -> dict:
+            prompts.append(prompt)
+            return {
+                "structured_output": {
+                    "queries": [{"query": "bridging circular 2025", "need_type": "bridge_hop", "rationale": "hop"}]
+                },
+                "usage": {"input_tokens": 80, "output_tokens": 20},
+                "live_cost_usd": 0.0005,
+                "replayed_cost_usd": 0.0,
+                "cached": False,
+            }
+
+        # 15 step-1 units + 15 step-2 units, max_witnesses=10 -> must include 5 step-1 + 5 step-2!
+        reads = [ReadUnit(index=i, vector=bank.vectors[i], text=f"S1_TEXT_{i}", step=1) for i in range(15)] + [
+            ReadUnit(index=15 + i, vector=bank.vectors[15 + i], text=f"S2_TEXT_{i}", step=2) for i in range(15)
+        ]
+        res = next_needs(
+            "task",
+            reads,
+            mode="llm_followup_simple",
+            task_vector=q,
+            max_queries=1,
+            llm_fn=mock_llm,
+            step=3,
+            config={"max_witnesses": 10},
+        )
+        self.assertEqual(len(res.queries), 1)
+        self.assertEqual(res.meta["witnesses_shown"], 10)
+        self.assertIn("S2_TEXT_0", prompts[-1])
+        self.assertIn("S2_TEXT_4", prompts[-1])
+        self.assertIn("S1_TEXT_0", prompts[-1])
+        self.assertNotIn("S1_TEXT_5", prompts[-1])
+        self.assertEqual(len(res.meta["witness_indices"]), 10)
+        self.assertIn(15, res.meta["witness_indices"])
+
+        # Matched no-witness control hides all excerpts
+        res_nw = next_needs(
+            "task",
+            reads,
+            mode="llm_followup_no_witness",
+            task_vector=q,
+            max_queries=1,
+            llm_fn=mock_llm,
+            step=2,
+        )
+        self.assertFalse(res_nw.meta["used_text"])
+        self.assertEqual(res_nw.meta["witnesses_shown"], 0)
+        self.assertNotIn("S1_TEXT_0", prompts[-1])
+        self.assertNotIn("opened_excerpts", prompts[-1])
 
     def test_llm_mock_dedup_and_truncation(self):
         bank, _, q = _make_synthetic_bank(n=20, d=16, seed=5)
@@ -229,6 +303,20 @@ class NextNeedUnitTests(unittest.TestCase):
         cands = engine.rank_candidates(res.queries, exclude={0, 1, 2}, limit=5)
         self.assertEqual(len(cands), 5)
         self.assertTrue(set(cands).isdisjoint({0, 1, 2}))
+
+        # Step >= 3 without step_by_index must fail loudly instead of defaulting to step 1.
+        with self.assertRaises(ValueError):
+            engine.propose("test task", [0, 1, 2], mode="latent_bridge", task_vector=q, step=3)
+
+        # BM25-only dispatch works with embed_fn=None.
+        from lexical import TOKEN, words
+
+        bm25 = BM25Index([f"document text alpha token{i}" for i in range(30)], TOKEN, words)
+        eng_lex = NextNeedEngine.from_latent_bank(DummyLatentBank(), bm25=bm25)
+        q_lex = [NextNeedQuery(1, "bm25_q", "alpha token7", None)]
+        lex_cands = eng_lex.rank_candidates(q_lex, exclude={0}, limit=5, retrieval_mode="bm25")
+        self.assertEqual(len(lex_cands), 5)
+        self.assertEqual(lex_cands[0], 7)
 
     def test_smoke_s1_flat_dense_exact_parity(self):
         """Verify our OpenLedger scorer reproduces published Round-2 S1 flat_dense to the integer."""

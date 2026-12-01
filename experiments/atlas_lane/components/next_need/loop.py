@@ -334,7 +334,7 @@ def score_open_ledger_round2(ledger: OpenLedger, entry: dict[str, Any]) -> dict[
         best_rank: int | None = None
         best_step: int | None = None
         for suff in alts:
-            if all(u in pos_map for u in suff):
+            if suff and all(u in pos_map for u in suff):
                 r = max(pos_map[u] for u in suff)
                 s = max(step_map[u] for u in suff)
                 if best_rank is None or r < best_rank:

@@ -176,19 +176,19 @@ class Repo:
                              and self.syms[r[1]].kind == "class"]
         self._uses()
         self.calls = defaultdict(set)      # caller -> callee (calls only)
+        self.site_index = defaultdict(set) # (caller, callee) -> {(doc, line)} of the invocations
         self.refs = defaultdict(set)       # caller -> referenced symbol (any non-import use)
         for u in self.uses:
             if u.kind == "import":
                 continue
             self.refs[u.caller].add(u.sym)
-            if u.kind == "ref" and u.sym.startswith(u.caller + ".<locals>."):
-                self.calls[u.caller].add(u.sym)
             if u.kind == "call":
                 target = u.sym
                 init = f"{u.sym}.__init__"
                 if self.syms[u.sym].kind == "class" and init in self.syms:
                     target = init
                 self.calls[u.caller].add(target)
+                self.site_index[(u.caller, target)].add((u.doc, u.line))
         self.rcalls = defaultdict(set)
         for a, bs in self.calls.items():
             for b in bs:
@@ -498,15 +498,7 @@ class Repo:
         return out
 
     def call_site_lines(self, caller: str, callee: str) -> list:
-        lines = set()
-        for u in self.uses:
-            if u.caller == caller and u.kind == "call":
-                t = u.sym
-                if self.syms[t].kind == "class" and f"{t}.__init__" == callee:
-                    t = callee
-                if t == callee:
-                    lines.add((u.doc, u.line))
-        return sorted(lines)
+        return sorted(self.site_index.get((caller, callee), ()))
 
     def import_closure(self, mod: str, reverse: bool) -> dict:
         graph = defaultdict(set)
@@ -579,8 +571,32 @@ class Repo:
                 continue
             return node
 
+    @staticmethod
+    def _bind_targets(node, p):
+        """(names, fields) that receive the value at node, or None if node is not bound here."""
+        if isinstance(p, ast.Assign) and p.value is node:
+            targets = p.targets
+        elif isinstance(p, (ast.AnnAssign, ast.NamedExpr)) and p.value is node:
+            targets = [p.target]
+        elif isinstance(p, (ast.For, ast.AsyncFor, ast.comprehension)) and p.iter is node:
+            targets = [p.target]
+        elif isinstance(p, ast.withitem) and p.context_expr is node and p.optional_vars is not None:
+            targets = [p.optional_vars]
+        else:
+            return None
+        names, fields = [], []
+        for t in targets:
+            for n in ast.walk(t):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    names.append(n.id)
+                elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name):
+                    fields.append((n.value.id, n.attr))
+        return names, fields
+
     def trace(self, node, depth=0, seen=None) -> set:
-        """Sites (doc, line) the value at node flows to: locals, module vars, callee params."""
+        """Sites (doc, line) the value at node flows to: bound locals (assignment, loop, comprehension,
+        with, walrus, destructuring), receiver fields read in the same class, module variables and
+        callee parameters. Flow-insensitive, at most 3 hops deep."""
         seen = seen if seen is not None else set()
         out = set()
         if depth > 3 or len(seen) > 400:
@@ -588,21 +604,35 @@ class Repo:
         mod, fsid = self._func_of(node)
         node = self._climb(node, mod, fsid)
         p = getattr(node, "parent", None)
-        target = (p.targets[0] if isinstance(p, ast.Assign) and len(p.targets) == 1 else
-                  p.target if isinstance(p, ast.AnnAssign) else None)
-        if target is not None and p.value is node and isinstance(target, ast.Name):
-            name = target.id
-            if fsid:
-                for n in self._name_loads(self.syms[fsid].node, name):
-                    key = (self.mods[mod], n.lineno, name)
-                    if key not in seen:
-                        seen.add(key)
-                        out.add((self.mods[mod], n.lineno))
-                        out |= self.trace(n, depth + 1, seen)
-            elif f"{mod}:{name}" in self.syms:
-                for u in self.uses:
-                    if u.sym == f"{mod}:{name}" and u.kind != "import":
-                        out.add((u.doc, u.line))
+
+        def follow(doc, n, label):
+            key = (doc, n.lineno, label)
+            if key not in seen:
+                seen.add(key)
+                out.add((doc, n.lineno))
+                out.update(self.trace(n, depth + 1, seen))
+
+        bound = self._bind_targets(node, p)
+        if bound is not None:
+            names, fields = bound
+            for name in names:
+                if fsid:
+                    for n in self._name_loads(self.syms[fsid].node, name):
+                        follow(self.mods[mod], n, name)
+                elif f"{mod}:{name}" in self.syms:
+                    out.update((u.doc, u.line) for u in self.uses
+                               if u.sym == f"{mod}:{name}" and u.kind != "import")
+            sym = self.syms.get(fsid) if fsid else None
+            for base, attr in fields:
+                if not (sym and sym.kind == "method" and sym.params and sym.params[0] == base):
+                    continue
+                cls = f"{mod}:{sym.qual.split('.')[0]}"
+                for m in self.syms.values():
+                    if m.kind == "method" and m.id.startswith(cls + ".") and m.params:
+                        for n in ast.walk(m.node):
+                            if isinstance(n, ast.Attribute) and n.attr == attr and isinstance(n.ctx, ast.Load) \
+                                    and isinstance(n.value, ast.Name) and n.value.id == m.params[0]:
+                                follow(m.doc, n, f"{base}.{attr}")
             return out
         if isinstance(p, ast.keyword):
             p, kw = p.parent, p.arg
@@ -628,11 +658,7 @@ class Repo:
             if not pname:
                 return out
             for n in self._name_loads(callee.node, pname):
-                key = (callee.doc, n.lineno, pname)
-                if key not in seen:
-                    seen.add(key)
-                    out.add((callee.doc, n.lineno))
-                    out |= self.trace(n, depth + 1, seen)
+                follow(callee.doc, n, pname)
         return out
 
     def flags(self):
@@ -861,9 +887,12 @@ def generate(repo: Repo, files) -> list:
         for c in sorted(up):
             via = sorted(repo.calls[c] & (set(up) | {sid}))
             lines = sorted({x for v in via for x in repo.call_site_lines(c, v)})
-            if lines:
-                groups.append({"label": f"caller {_short(repo, c)}", "mode": "any",
-                               "spans": [_span(d, l, role="call_site") for d, l in lines]})
+            if not lines:
+                break
+            groups.append({"label": f"caller {_short(repo, c)}", "mode": "any",
+                           "spans": [_span(d, l, role="call_site") for d, l in lines]})
+        if len(groups) != len(up):   # an uncitable required edge: no task
+            continue
         t = dict(id=f"code/{R}/callers/{sid}", repo=R, family="callers", tags=[],
                  question=(f"In the {R} codebase, which functions call `{sym.qual}` ({sym.doc}) directly "
                            f"or indirectly through other functions? Name each caller and cite the call site "
@@ -899,6 +928,8 @@ def generate(repo: Repo, files) -> list:
             edge_groups.append({"label": f"hop {hop + 1}: " + "; ".join(
                                     f"{_short(repo, a)} -> {_short(repo, b)}" for a, b in edges[:4]),
                                 "mode": "any", "spans": [_span(dd, l, role="call_site") for dd, l in sites]})
+        if not all(g["spans"] for g in edge_groups):
+            continue
         src_name = _short(repo, src)
         t = dict(id=f"code/{R}/call_path/{src}->{dst}", repo=R, family="call_path", tags=[],
                  question=(f"In the {R} codebase, show a static call chain from `{src_name}` to "
@@ -906,8 +937,9 @@ def generate(repo: Repo, files) -> list:
                  evidence=edge_groups,
                  answer={"shortest_length": d, "src_id": src, "dst_id": dst,
                          "shortest_paths": [[_short(repo, x) for x in p] for p in paths]},
-                 exact=True, rubric="Valid if check_call_path() accepts the chain (any length, every edge a real "
-                                    "static call). Bonus: shortest. Evidence spans scored by score_spans().")
+                 exact=True, rubric="Scored by score_path(): valid if the chain starts at the source, every hop "
+                                    "is a real static call and it ends at the destination (any length; bonus: "
+                                    "shortest); citations are scored against the submitted chain's own call sites.")
         t["tags"].append("chain")
         cands.append(_finalize(t, repo, files, _tok(src_name) | _tok(_short(repo, dst))))
     tasks += _pick(cands, 12, "path")
@@ -1161,18 +1193,28 @@ def _resolve_name(name: str, index: dict) -> set:
     return hits if len(hits) == 1 else set()
 
 
+def _typed_index(task: dict) -> dict:
+    """Normalized alias -> canonical gold-type entity, for the task's answer type only."""
+    g, a = _graph(task["repo"]), task["answer"]
+    if "callers" in a:
+        return {_norm(short): short for short in g["short"].values()}
+    if "modules" in a:
+        idx = {_norm(m): m for m in g["mod_file"]}
+        idx.update({_norm(f): m for m, f in g["mod_file"].items()})
+        return idx
+    idx = {_norm(f): f for f in g["mod_file"].values()}   # test files: doc ids, module names as aliases
+    idx.update({_norm(m): f for m, f in g["mod_file"].items()})
+    return idx
+
+
 def score_items(task: dict, items) -> dict:
     """Set scoring for named answers (callers, modules, test files). A name counts when it is the
-    canonical name, or a dotted suffix that uniquely identifies one corpus entity in the gold set."""
+    canonical name or an alias of it, or a dotted suffix that identifies exactly one entity."""
     a = task["answer"]
     gold = list(a.get("callers") or a.get("modules") or a.get("test_files") or [])
     if not gold:
         raise ValueError(f"{task['id']} has no set-valued answer")
-    index = dict(_graph(task["repo"])["universe"])
-    for g in gold:
-        index[_norm(g)] = g
-    for m, f in a.get("files", {}).items():
-        index[_norm(f)] = m
+    index = _typed_index(task)
     found, extra = set(), 0
     for it in items:
         hit = _resolve_name(it, index) & set(gold)
@@ -1187,23 +1229,45 @@ def score_items(task: dict, items) -> dict:
 
 def check_call_path(task: dict, chain) -> dict:
     """Validate a proposed chain (function names) against the static call graph: it must start at the
-    task's exact source, every hop must be a real call edge, and the exact destination must be reached."""
+    task's exact source, every hop must be a real call edge, and the exact destination must be reached.
+    Returns the resolved edges (for score_path)."""
     g = _graph(task["repo"])
     index = {_norm(short): sid for sid, short in g["short"].items()}
     index.update({_norm(sid): sid for sid in g["short"]})
     src, dst = task["answer"]["src_id"], task["answer"]["dst_id"]
-    out = {"length": len(chain) - 1, "shortest": task["answer"]["shortest_length"]}
+    out = {"length": len(chain) - 1, "shortest": task["answer"]["shortest_length"], "edges": []}
     if not chain:
         return {**out, "valid": False, "reason": "empty"}
     if src not in _resolve_name(chain[0], index):
         return {**out, "valid": False, "reason": "wrong or ambiguous source"}
-    cur = {src}
+    layers = [{src}]
     for k, name in enumerate(chain[1:], 1):
-        cur = {b for b in _resolve_name(name, index) if any(b in g["calls"].get(a, ()) for a in cur)}
-        if not cur:
+        nxt = {b for b in _resolve_name(name, index) if any(b in g["calls"].get(a, ()) for a in layers[-1])}
+        if not nxt:
             return {**out, "valid": False, "reason": f"hop {k} is not a static call (or name is ambiguous)"}
-    ok = dst in cur
-    return {**out, "valid": ok, **({} if ok else {"reason": "does not end at the destination"})}
+        layers.append(nxt)
+    if dst not in layers[-1]:
+        return {**out, "valid": False, "reason": "does not end at the destination"}
+    node, edges = dst, []
+    for layer in reversed(layers[:-1]):
+        prev = sorted(a for a in layer if node in g["calls"].get(a, ()))[0]
+        edges.append([prev, node])
+        node = prev
+    return {**out, "valid": True, "edges": edges[::-1]}
+
+
+def score_path(task: dict, chain, cited, max_extra: int = 3) -> dict:
+    """Score a call_path answer: chain validity plus citations against the call sites of the
+    submitted chain's own edges (so any valid route, including a longer one, can earn full credit)."""
+    v = check_call_path(task, chain)
+    if not v["valid"]:
+        return {**v, "group_recall": 0.0, "precision": 0.0, "f1": 0.0}
+    sites = _graph(task["repo"])["edge_sites"]
+    groups = [{"label": f"{a} -> {b}", "mode": "any",
+               "spans": [{"doc": d, "start": l, "end": l} for d, l in sites.get(f"{a}|{b}", [])]}
+              for a, b in v["edges"]]
+    docs = sorted({s["doc"] for gr in groups for s in gr["spans"]})
+    return {**v, **score_spans({"evidence": groups, "evidence_docs": docs}, cited, max_extra=max_extra)}
 
 
 def to_bench(repos="all", split=None):
@@ -1286,12 +1350,10 @@ def build():
         ts = generate(repo, files)
         all_tasks += ts
         ids = set(repo.syms) | set(repo.calls) | {b for v in repo.calls.values() for b in v}
-        universe = {_norm(_short(repo, x)): _short(repo, x) for x in ids}
-        universe.update({_norm(m): m for m in repo.trees})
-        universe.update({_norm(d): d for d in repo.files})
         graphs[name] = {"calls": {k: sorted(v) for k, v in repo.calls.items()},
                         "short": {x: _short(repo, x) for x in sorted(ids)},
-                        "universe": sorted(universe.items())}
+                        "mod_file": dict(sorted(repo.mods.items())),
+                        "edge_sites": {f"{a}|{b}": sorted(v) for (a, b), v in sorted(repo.site_index.items())}}
         audit += _lexical_audit(repo, files, ts)
         stats[name] = {"files": len(repo.files), "lines": sum(len(f["text"].split("\n")) for f in repo.files.values()),
                        "symbols": len(repo.syms), "resolved_uses": len(repo.uses),

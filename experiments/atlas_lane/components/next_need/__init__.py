@@ -16,6 +16,8 @@ from .llm import (
     FOLLOWUP_PROMPT,
     MULTI_INTERP_PROMPT,
     QUERY_LIST_SCHEMA,
+    SIMPLE_FOLLOWUP_PROMPT,
+    SIMPLE_NO_WITNESS_PROMPT,
     SYSTEM_PROMPT,
 )
 from .loop import (
@@ -50,6 +52,8 @@ __all__ = [
     "PERSPECTIVE_PROMPTS",
     "QUERY_LIST_SCHEMA",
     "ReadUnit",
+    "SIMPLE_FOLLOWUP_PROMPT",
+    "SIMPLE_NO_WITNESS_PROMPT",
     "SYSTEM_PROMPT",
     "combine_query_rankings",
     "latent_next_needs",

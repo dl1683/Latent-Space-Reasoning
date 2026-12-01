@@ -62,6 +62,7 @@ class ReadUnit:
     score: float | None = None
     step: int = 1
     late_vector: np.ndarray | None = None
+    tie_key: int | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,10 @@ def _validated_read_vectors(
     return out
 
 
+def _tie_id(ru: ReadUnit) -> int:
+    return int(ru.tie_key) if ru.tie_key is not None else int(ru.index)
+
+
 def _select_anchors(
     q: np.ndarray,
     pairs: list[tuple[ReadUnit, np.ndarray]],
@@ -135,6 +140,7 @@ def _select_anchors(
     step: int,
     dedup_cos: float = 0.92,
     recent_fraction: float = 0.5,
+    allow_backfill: bool = False,
 ) -> list[tuple[ReadUnit, np.ndarray]]:
     """Select diverse high-salience anchor units strictly from latent scores.
 
@@ -142,12 +148,14 @@ def _select_anchors(
     skipping near-duplicate units (``cos > dedup_cos``). In step >= 3, up to half
     the anchor slots are reserved for the most recently opened step's units (ranked
     by ``q @ z_u``) so multi-hop latent chains can advance from hop-2 discoveries.
+    Tie-breaks use ``ReadUnit.tie_key`` (content-hashed unit key) when provided so
+    selection is strictly invariant to physical row ordering.
     """
     if not pairs or k_anchors <= 0:
         return []
     scored = sorted(
         pairs,
-        key=lambda item: (-float(q @ item[1]), item[0].step, item[0].index),
+        key=lambda item: (-float(q @ item[1]), item[0].step, _tie_id(item[0])),
     )
 
     def pick_from(candidates: list[tuple[ReadUnit, np.ndarray]], limit: int, chosen: list[tuple[ReadUnit, np.ndarray]]) -> None:
@@ -175,8 +183,10 @@ def _select_anchors(
     else:
         pick_from(scored, k_anchors, picked)
 
-    # Backfill if cosine dedup filtered too aggressively.
-    if len(picked) < min(k_anchors, len(scored)):
+    # Guarantee at least one anchor if candidates exist; optional backfill if requested.
+    if not picked and scored:
+        picked.append(scored[0])
+    elif allow_backfill and len(picked) < min(k_anchors, len(scored)):
         chosen_ids = {ru.index for ru, _ in picked}
         for ru, vec in scored:
             if len(picked) >= k_anchors:
@@ -197,7 +207,7 @@ def _damped_centroid_residual(
     """Compute damped task-minus-covered residual against the top-k read centroid."""
     if not pairs:
         return q, (), False
-    top = sorted(pairs, key=lambda item: (-float(q @ item[1]), item[0].index))[:k_cover]
+    top = sorted(pairs, key=lambda item: (-float(q @ item[1]), _tie_id(item[0])))[:k_cover]
     mean_v = np.mean(np.stack([v for _, v in top], axis=0), axis=0)
     c, c_fb = normalize_vec(mean_v, fallback=q)
     if c_fb:
