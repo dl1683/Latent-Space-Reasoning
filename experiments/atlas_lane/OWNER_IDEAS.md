@@ -58,3 +58,8 @@
 - The atlas returns natural-language output to the harness.
 - The harness queries it 3–4 times, or with 3–4 alternative phrasings, to get multiple interpretations, then reconciles them.
 - That is all. No separate interpretation component, no latent-direction generation for this. Do not overcomplicate the build.
+
+## 2026-12-01 ~10:20 EST: the core advantage (owner)
+- The atlas gives the harness a big approximation of what knowledge the corpus contains and how it is organized.
+- After 3–4 atlas queries the harness KNOWS WHAT TO SEARCH FOR, so it is not searching blind. That is why it grounds better.
+- The test is SEARCH-ONLY (blind) against ATLAS-THEN-SEARCH: the same search tools, the same budget, and the final answers graded.

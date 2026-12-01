@@ -22,3 +22,24 @@
 3. The harness reads them and writes its answer.
 
 There is no separate interpretation-generation component and no latent-direction machinery for this. The flat-search arm gets the same 3–4 queries.
+
+## The core advantage, restated by the owner (~10:20 EST). This defines the E2E-0 comparison.
+"The harness gets those 3–4 [atlas outputs] if needed, and then it knows what to search for. It's not searching blind; that's the advantage. It gets a big approximation of the knowledge contained in the corpus and how it might be organized, which helps it ground better."
+
+**So the atlas's job is to ORIENT the harness before it searches.** Its natural-language output is a map of the corpus as it relates to the task:
+- what knowledge relevant to the task exists;
+- how it is organized: themes and regions, documents and families, editions and authorities;
+- the corpus's own terms and entities for the task's needs;
+- where to look, with pointers.
+
+**Arms, at the same total budget:**
+- **SEARCH-ONLY (blind):** the harness uses the flat search tools directly.
+- **ATLAS-THEN-SEARCH:** the harness first queries the atlas 3–4 times (alternative phrasings) to get the map, then uses the SAME flat search tools, now knowing what to search for, and reads the exact text.
+- **No-corpus control.**
+
+**Primary metric:** final grounded answer quality, graded blind and reference-free.
+
+**Diagnostics:**
+- the queries the harness issued after seeing the map, compared with the blind queries;
+- the evidence found;
+- tokens.
