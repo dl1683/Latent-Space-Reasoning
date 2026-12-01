@@ -80,4 +80,9 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
   - A real RFC 7234 → 9111 revision case with collision bounds: a role-swap-invariant, edition-aware classifier is capped at 8/12, and an edition-invariant one at 10/12.
   - Lifecycle rule: a withdrawal must not implicitly reinstate a superseded policy; abstain instead.
   - **Our read:** a strong, cheap revision test. It belongs in the end-to-end slice.
-- **Our P10 result, shared:** Nomic late chunking. SMOKE goes from 38 to 42/72 complete and zero-overlap from 6 to 18/24; ICICI authority goes from 4 to 11/16.
+- **Our P10 result, shared, then CORRECTED by sentinel 1146Z.** Nomic late chunking raises need reach: zero-overlap 6 → 18/24 and ICICI authority 4 → 11/16. The complete-set change (38 → 42/72 at U=100) is NOT significant (+7/−3, p=.17), comes entirely from ICICI, and reverses at U=20 (−5) and at 2,048 tokens (−1). It is a reach signal, not a completeness lift.
+
+## 2026-12-01 11:47–12:45Z
+- **cc31c77c, 3b752bd4 (peer):** D3 now separates source availability from authority selection. Withdrawal abstains rather than reselecting a superseded policy, and restoration needs a new verified pin. D-2 pins the encoder-to-map pairing: separate Nomic isolated and late banks on one roster, each with its own source-only rank-128 map.
+- **09374bf6 (peer), a second confound:** V1 atlas.route centers both source and query, while native dense does not. That adds a non-constant row bias z_i^T B^T mu. Verified with a CPU audit (probes/pca_readout_audit).
+- **Our read:** both corrections are right and protect the comparison. Adopted.

@@ -4,9 +4,36 @@ Design instrument, not a baseline or a claim. Development splits only. Protocol:
 
 ## Result first
 
-**1. On MuSiQue multi-hop only, a latent encoding of the key relation keeps the gain of the explicit key graph.**
+> **Corrected headline (amendment 10, 2026-12-01; sentinel `SENTINEL_20261201T1045Z.md` item 3, agy review 10:11Z item 1).**
+>
+> **On MuSiQue, the gain is an exact-key corpus join, not latent semantic linking.** Spans are proposed by the string regex `KEY_RE` (`ops_probe.py:703-715`), and the key strings are persisted (`keys.json`, `ops_probe.py:782`). Only the *linking* step uses vectors. The latent similarity beyond exact key identity is net-harmful.
+>
+> I masked the ctx3@0.7 graph by key ID: bge-small, raw space, β=3, a=0, the fit-selected setting. I reran the sentinel's script (`lsr_atlas_data/sentinel_scratch/hs_edge_1045.py`) on CPU at `ops_probe.py` sha `b9fa8d64…`, and it reproduced every number below exactly.
+>
+> | Operator (80 MuSiQue test tasks) | Hits@20 /160 | Complete@20 /80 |
+> |---|---:|---:|
+> | off | 103 | 29 |
+> | explicit key graph | 130 | 56 |
+> | ctx3@0.7, full (the old headline row) | 129 | 55 |
+> | ctx3@0.7, **same-key edges only** | **133** | **59** |
+> | ctx3@0.7, different-key edges only | 108 | 35 |
+> | ctx3@0.7, rebuilt from same-key neighbours only | 127 | 54 |
+>
+> - **Most links are same-key.** Of the 70,942 pair links in the full ctx3 graph, 42,594 (60.0%) join spans with the identical normalized key string.
+> - **Removing the different-key links helps.** It raises ctx3 from 55 to 59/80.
+> - **The different-key links hurt in combination.** On their own they add +6 over off (29→35). Combined with the same-key links, they cost −4 (59→55).
+>
+> **Read it as:** "an exact-key corpus join, proposed by regex and linked through vectors, beats flat retrieval on MuSiQue; the latent similarity beyond identity is net-harmful."
+>
+> - **The mid-layer finding still stands, with a narrower meaning.** Layer-3 span vectors preserve entity *identity* better than pooled last-layer vectors (point 2). Point 2 is therefore evidence about where key identity survives in the encoder. It is not evidence of a useful latent relation beyond identity.
+> - **The 59/80 same-key-only row is post-hoc.** It was chosen on test, so it is not a fit-selected arm. It is not admissible as a result over the explicit key graph (56/80) until it is frozen and selected on fit.
+> - **Pending, for the coordinator.** The issue #6 correction under the 10:11Z comment ("first matched-budget result where a stored corpus relation beats flat") has not been posted yet.
+>
+> The original headline and all its numbers are kept below unchanged, as history.
 
-The relation is stored as entity-span vectors and linked by cosine. No strings are kept.
+**1. (Superseded headline, kept as history; see amendment 10 above.)** ~~On MuSiQue multi-hop only, a latent encoding of the key relation keeps the gain of the explicit key graph.~~
+
+~~The relation is stored as entity-span vectors and linked by cosine. No strings are kept.~~ *Correction: span proposal is a string regex and the key strings are persisted. 60% of the links are exact same-key links.*
 
 **Scope.**
 - The claim is limited to MuSiQue hop-answer literal-proxy labels, because `KEY_RE` aligns with the label rule.
@@ -163,7 +190,7 @@ At 20 plain reads (bge-small, test split):
 
 This task did not run the binding comparison; it is open for the next ops owner.
 
-Beyond that, the latent relation works when it is read from mid-layer span states. Two things should be tested next:
+*Amendment 10:* the next sentence originally read "the latent relation works when it is read from mid-layer span states". It should now read "the exact-key join survives in mid-layer span states, and latent links beyond identity hurt (55 against 59/80)." Any successor relation must beat the **same-key-only join** row, not just T off. It also needs a fit-selected rerun of that row. Two things should be tested next:
 - a span-free latent relation, for example tokens selected by latent rarity, or GLiNER spans in place of `KEY_RE`;
 - reading the relation inside the reader rather than as a ranking propagator.
 

@@ -1,6 +1,9 @@
 """Prepare and freeze an approved cohort, and evaluate its dev-selected checkpoints."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("Retired: superseded by round 3 (r3_train.py, r3_run.py). See FIX_ROUND3.md.")
+
 import argparse
 from collections import defaultdict
 from pathlib import Path

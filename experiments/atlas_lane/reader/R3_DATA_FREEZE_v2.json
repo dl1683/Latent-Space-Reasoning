@@ -1,0 +1,60 @@
+{
+  "runtime": {
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.3.5",
+    "torch": "2.12.0.dev20260408+cu128",
+    "transformers": "5.12.1",
+    "tokenizers": "0.22.2",
+    "safetensors": "0.8.0",
+    "scikit-learn": "1.7.2",
+    "psutil": "6.1.1",
+    "threadpoolctl": "3.6.0"
+  },
+  "parents": [
+    "C:\\Users\\devan\\Projects\\Latent-Space-Reasoning-rr\\experiments\\atlas_lane\\reader\\R3_PROTOCOL_FREEZE_v2.json"
+  ],
+  "stage": "r3_data",
+  "worlds": {
+    "r3-dev-0": {
+      "units": 5014,
+      "tasks": 94,
+      "head_eligible": 88
+    },
+    "r3-dev-1": {
+      "units": 5370,
+      "tasks": 110,
+      "head_eligible": 105
+    },
+    "r3-dev-2": {
+      "units": 20389,
+      "tasks": 529,
+      "head_eligible": 516
+    },
+    "r3-train-0": {
+      "units": 5015,
+      "tasks": 100,
+      "head_eligible": 98
+    },
+    "r3-train-1": {
+      "units": 5364,
+      "tasks": 115,
+      "head_eligible": 113
+    },
+    "r3-train-2": {
+      "units": 20385,
+      "tasks": 623,
+      "head_eligible": 598
+    }
+  },
+  "verified_conflicts": {
+    "paragraph": 0,
+    "title": 0,
+    "fragment": 0,
+    "prompt": 0
+  },
+  "sha256": {
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split.json": "b4c9534a600eecb0d1cc3e37bd1d40dc2ffa2bc859438ebecc7a178ec7719eff",
+    "C:/Users/devan/lsr_atlas_data/reader/round3/r3_split_audit.json": "a3c98693c98843a0dd6a880634e90449489b0c4427b0eef413dff9f43991cbe9",
+    "R3_PROTOCOL_FREEZE_v2.json": "5414f6849169f606f87a99f2c5641bd8a304a95183ef56bf6fc9d5b723ac5c14"
+  }
+}

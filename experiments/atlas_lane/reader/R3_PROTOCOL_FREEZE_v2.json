@@ -1,0 +1,54 @@
+{
+  "runtime": {
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "numpy": "2.3.5",
+    "torch": "2.12.0.dev20260408+cu128",
+    "transformers": "5.12.1",
+    "tokenizers": "0.22.2",
+    "safetensors": "0.8.0",
+    "scikit-learn": "1.7.2",
+    "psutil": "6.1.1",
+    "threadpoolctl": "3.6.0"
+  },
+  "parents": [],
+  "stage": "r3_protocol",
+  "k1": {
+    "true_over_wrong": 77,
+    "per_corpus": 23,
+    "median_margin": 0.03,
+    "top1": 48
+  },
+  "k2": {
+    "complete": 41,
+    "over_best_control": 3,
+    "over_independent": 2,
+    "family_floor": -1,
+    "equal_tokens": 25
+  },
+  "controls": [
+    "flat_dense",
+    "bm25",
+    "dense_bm25_union",
+    "dense_bm25_rrf",
+    "region_centroid_cosine",
+    "region_max_witness",
+    "unit_max_witness",
+    "unit_centroid_cosine"
+  ],
+  "version": 2,
+  "sha256": {
+    "R3_PROTOCOL.md": "c5e0ee26aa12247994688e23d74c3dbbe363d99569e6f797f15b7c2b838ad503",
+    "R3_AMENDMENT_1.md": "6ea20d0b1e59581f87cb340e7a2b5aaf44e00416858bdaa063daf2994b3d9839",
+    "r3_model.py": "12b3a15491b7366e283ef1ca1c8584f5a798b9556bd36da09f1171099da85273",
+    "r3_data.py": "9016c66f8a651085bbd4acdfe819c752f400504575f10dfc6fa1c237e26a2362",
+    "r3_train.py": "6e016cb7f5084da1f50efc968c7f617c5d5ef8b96ff043405f1206ee639b0f20",
+    "r3_run.py": "5e454fffcb997a08ffa0bd4bc0dd0867e66bc78da4e4b903302b0c753bf94689",
+    "r2_contract.py": "cba915fbab33194aa5c7147281e4e1e143c08695409b91469a12fbfa8c5f0144",
+    "reader.py": "8db52e43d4c2ded79049586f5bc2b6f760b8d5ab1d62b1702e33cdf8a3a13514",
+    "smoke.py": "e388ca56966b06ef9f9078eac8afb625cb6bc5831781122d4c37a2bab32fb8d7",
+    "score_round2.py": "874b86a04082b8732859c7d92810cf42c31bf6e251d984eefa1b11cce2036538",
+    "round2_data.py": "f851e522384e3a0aefd166bb7849f2d66054e21cf42c268a7ccaad1accccedca",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/wsp-44e4f72a62b63247216c358b0e2d5ef14ca218abb2791be643df29780726674d.json": "fa824213692cc33d80a7a2d5a845893d7497f15b1290608217bc2d811a81712d",
+    "C:/Users/devan/lsr_atlas_data/reader/round2/s1-6b57d7ad3b24ab8867936415d55b2bc763f518337a983f740d323fcc130a013b.json": "a7d031ceaaaab3097333ae44678560645d900082e602fa145062ad62a568bf4c"
+  }
+}

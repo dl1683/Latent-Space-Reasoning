@@ -1,5 +1,7 @@
 # P10 · Document-enveloped encoding
 
+> **Label amendment (2026-12-01, sentinel `SENTINEL_20261201T1045Z.md` item 5).** "SMOKE" in this report means the **round-2 adjudicated** labels: OR-of-sufficient-span-sets with `score_round2.py`. It does **not** mean the retired literal-proxy SMOKE scoring. The numbers are directly comparable to the Reader round-2 reference of 38/72. See [Amendment: label provenance](#amendment-label-provenance-2026-12-01) at the end. The results are unchanged.
+
 **Both late-chunking arms passed the frozen U=100 SMOKE gate. Neither provenance-prefix arm passed.** Nomic late chunking had the largest gain. It completed **10/24 ICICI sets, up from 6/24**, and recovered **11/16 authority needs, up from 4/16**. Across the 72 SMOKE tasks, it moved from **38 to 42 complete sets** (+7/−3) and from **6/24 to 18/24 zero-overlap needs**. BGE late chunking improved from 37 to 38 complete sets (+6/−5) and from 2/16 to 7/16 ICICI authority needs. Its isolated content-mean control completed 39/72 sets and recovered 2/16 ICICI authority needs.
 
 **The gain depends on the opening budget.** At U=20, BGE and Nomic late chunking completed 20 and 23 of 72 tasks versus 23 and 28 for the isolated controls. At a fixed 2,048 delivered tokens, both late arms completed 4/24 ICICI sets versus 6/24 for isolated encoding, even as authority recovery rose from 1/16 to 6/16 for BGE and 9/16 for Nomic. Keep the late banks as candidates for a tighter-budget follow-up. Preserve isolated retrieval as the default.
@@ -171,3 +173,27 @@ The corrected main-queue job took 1,054.2 s wall and 507.2 s active after subtra
 Verified freeze SHA-256 `8675c302de0f7f25b0a0b4fd881082364e9a9b7a982b3e20bfc75b7f1644260a`. Initial unscored freeze `00c77a5693fad4e0dbed8d723d070d11a41075a60d691e2391e5963fddc44513`. Raw scores SHA-256 `4b8ef3dc977e5a60723e8bc0b622b97a84f3cfab3b2451d25931e557014ae615`. The raw score receipt contains all task-level gains/losses, sufficient-set ranks, logical bytes and delivered token counts. [Protocol](PROTOCOL.md) · [Freeze](FREEZE.json) · [Runner](p10.py) · [Result receipt](RESULTS.json) · [Initial attempt](receipts/INITIAL_PROTOCOL.md) · [Raw scores](<C:/Users/devan/lsr_atlas_data/probes/envelope/8675c302de0f7f25b0a0b4fd881082364e9a9b7a982b3e20bfc75b7f1644260a/SCORES.json>)
 
 On a fresh source-disjoint authority and exception panel, freeze the 2,048-token budget first and compare Nomic late as an additional candidate channel against isolated dense, BM25, deduplicated union, and RRF. Require gains in complete sufficient evidence sets and source-grounded answers. Include a same-document current-versus-withdrawn contrast and an edit/restore under one source pin before choosing the observation bank for the first end-to-end slice.
+
+## Amendment: label provenance (2026-12-01)
+
+The sentinel (`SENTINEL_20261201T1045Z.md` item 5) flagged a risk in this probe's brief. The brief said to use "the SMOKE harness from A/reader/smoke.py". If that had meant the older literal-proxy scoring, the numbers here would not be comparable to the round-2 reference. I checked what the run actually used, and nothing was rescored.
+
+- **Labels.** The verified freeze (`FREEZE.json`, sha256 `8675c302…`) pins the three round-2 adjudicated label files:
+  - `round2_dolphin_labels.json` `c6e9367a…`;
+  - `round2_musique_labels.json` `39431f08…`;
+  - `round2_icici_labels.json` `3fed6292…`.
+
+  On 2026-12-01 the files in `reader/` hash to exactly these values.
+- **Scorer.** It is `score_round2.py`, pinned at `874b86a0…`, which also matches the current file. `p10.py:421-489` scores through `r2.sufficient_needs`, `r2.EvidenceEvaluator.rank_cases`, `r2.flat_orders`, `r2.summarize` and `r2.paired`. `smoke.py` supplies only panel paths, I/O and hashing helpers.
+- **Controls.** The rows labelled "Nomic isolated" are the round-2 S1 **flat dense** control. They match it exactly, as do the other S1 controls (`FIX_ROUND2.md` S1 table):
+
+  | Control | U=100 | 2,048 tokens |
+  |---|---:|---:|
+  | Flat dense (Nomic isolated) | 38 | 21 |
+  | BM25 | 33 | 21 |
+  | Union | 33 | 23 |
+  | RRF | 37 | 24 |
+
+  So "38 → 42/72" for Nomic late chunking is measured against the same 38/72 flat-dense reference used by the Reader packet. The BGE rows use the same labels and scorer, but BGE has no round-2 S1 counterpart.
+- **Loong is outside the adjudicated set.** Its rows use the D2-v4 **citation-line proxy** labels. They are descriptive only, outside the 72-task denominator, and have no bearing on the gate. Do not pool them with the SMOKE numbers.
+- **Not done here: the same-key join row.** The sentinel asked for the same-key-only join from ops amendment 10 (`probes/ops/REPORT.md`) as a row, because some ICICI authority misses may be key-addressable. Adding it needs a new frozen run, which is outside this report-only fix. It belongs in the next envelope freeze, next to the 2,048-token follow-up. Note that ops found exact-key joins gave +0/−0 on ICICI under ops' own labels. Under the round-2 adjudicated labels the effect is unmeasured.

@@ -1,6 +1,9 @@
 """Reviewed entry point for the four SGD amendments to the WSP experiment."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("Retired: superseded by round 3 (r3_train.py, r3_run.py). See FIX_ROUND3.md.")
+
 import argparse
 import hashlib
 import json

@@ -78,3 +78,36 @@ Read research-review through `e14c7fb4`, including the third sentinel and `1eabb
 ## Decision
 
 Hand off the immutable packet for Round 2 adversarial review. Keep SGD gated. The current 50 usable WSP examples fall short of the 60-task future SGD floor, and the zero-SGD joint mechanism fails to recover more sufficient evidence than the matched controls. Any renewed test needs a new reviewed protocol with a distinct mechanism or new evidence, and an independently adjudicated fresh development split.
+
+## Amendment 1 (2026-12-01): mechanism wording, from sentinel `SENTINEL_20261201T1045Z.md` items 1 and 2
+
+This section is appended. Everything above it, including the `RESULTS_START`/`RESULTS_END` block, is frozen and unchanged. The sentinel recomputed every number from the receipts in `lsr_atlas_data/reader/round2/` and found no numeric error. Only the wording changes below.
+
+**1. The closed-form fit is worse than no fit (corrects line 36).** Line 36 says the controls "give no evidence of a useful joint-reading advantage." That understates the result. At 100 opened units, two arms without the fitted joint graft both beat it:
+- the **unfitted native typed-choice head: 33/72**;
+- **random bridges with the fitted head: 30/72**;
+- the **fitted joint graft: 28/72**.
+
+At 2,048 tokens the same order holds: 19 and 19 against 17. So the closed-form WSP fit *removes* evidence reach relative to leaving the native head alone. That is a stronger negative than "no joint advantage", and it bears on any future fit of this graft. A refit has to beat the native head first, and only then flat dense (38/72).
+
+**2. The witness slot carries no usable identity, and the cause is not yet measured (qualifies line 9).** Line 9 reports a median final scored-slot cosine of .8869 for the true witness and .8896 for the wrong witness. Per region, the wrong witness scores higher than the true one on **58/96** fidelity regions (`wsp-44e4f72a….json`, field `fidelity`):
+
+| Corpus | Wrong beats true | Median true / wrong |
+|---|---:|---:|
+| Dolphin | 17/32 | .8698 / .8736 |
+| MuSiQue | 17/32 | .8682 / .8669 |
+| ICICI | 24/32 | .9291 / .9313 |
+
+- **Positive regions.** On the 48 positive regions alone, the wrong witness wins 30, with a one-sided sign test p = 0.026.
+- **What follows.** The bound witness does not make the scored slot identify its own text. The median gap is about 0.003, and MuSiQue is at chance.
+- **What does not follow.** The phrase "collapsing to a generic background mean" (agy review 10:11Z, line 17) is a **hypothesis, not a measurement**. This packet does not establish it, and no document should cite it as the mechanism.
+
+**3. A CPU test to run before any SGD.** Using the saved `train-vectors-52d8dbb7….npz` and coefficients `d0649787…`, compare two cosines for each fidelity region:
+- the projected slot against the atlas-mean slot;
+- the projected slot against the true text.
+
+The background-collapse hypothesis holds only if the first cosine is systematically the larger.
+
+**4. Identity bar, stated in advance.** Any trained or refit projector for this slot must have the true witness beat the wrong witness on **at least 80% of fidelity regions, that is at least 77/96**, before its task scores count. The round-3 single-arm plan posted on issue #6 at 11:46Z uses this bar.
+
+**5. Unchanged.** The decision stands: SGD stays gated, with 50 audited fit tasks against the 60-task floor and no adjudicated fresh-dev split. The `NearIndex` first-hit hole (`agy_review…1011Z.md:79`) was not re-audited here.
