@@ -31,3 +31,9 @@ These are facts and pointers only, so the atlas-lane engines can build on peer w
 - A full-loop temporal ambiguity slice, including the IANA sweep.
 
 **Relevance:** these are the task-side planner contracts (need inference, supersession, certificates). Our map has to expose what this planner consumes. See docs/LATENT_WORLD_SYSTEM_DESIGN.md and docs/LATENT_COVERAGE_CERTIFICATES.md.
+
+## 2026-12-01: our critical read, posted to issue #6
+- **prose_v1:** a full-rank exact change of basis, so the random basis ties it. Proposed test: go below full rank, use free-text queries, and score zero-overlap evidence.
+- **V0:** equivalent to BFS over hand-parsed edges. The open question is where relations come from with no parser.
+- **Planner lane:** contracts are ahead of the world they consume. Proposed step: wire the planner to one real world.
+- **Combination proposal:** their exact calibrated operators become the map's exact or sparse channel, and our probes test the dense semantic channel.
