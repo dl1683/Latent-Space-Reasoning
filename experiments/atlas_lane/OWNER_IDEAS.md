@@ -22,3 +22,24 @@
   - A per-token head scores every region in one forward pass.
 - **The owner accepts some performance drop**, as long as it is clean and works well.
 - **Training bars are relaxed (owner):** small, fast training runs are allowed to move quickly. See DESIGN_PROGRAM.md for the gate.
+
+## 2026-12-01: apply WEIGHT-SPACE PROGRAMMING (WSP) here too (owner)
+**The method** is the one from Sutra (moonshot-sutra/astra/lm/wsp/README.md; "Sparks of Weight-Space Programming"):
+- reason about the exact function of each operator;
+- construct the weights in closed form, or graft them from donors, instead of SGD;
+- name which donor tensors map to which component, and by what exact transformation (copy, slice, closed-form ridge or SVD, or compilation).
+
+**For the Atlas Reader, the WSP arm comes BEFORE any SGD arm:**
+- **Projector, from atlas space to the encoder's input-embedding space:**
+  - encode the same passages with the atlas encoder AND through ModernBERT/Laya;
+  - fit a closed-form ridge or Procrustes map from atlas vectors to the encoder input vector (for example the mean of its token input embeddings) that best reproduces the encoder's own representation of that text;
+  - zero SGD.
+- **Usefulness head:**
+  - first, reuse Laya's own typed-decision head on soft tokens;
+  - otherwise, a closed-form ridge or LDA head on encoder hidden states, fitted on labelled TRAIN-split tasks.
+- **Graded tests:**
+  - **fidelity:** does a soft token behave like its text? Compare hidden-state agreement against the text-input run;
+  - **SMOKE recall:** compare against the cosine control.
+- **The SGD arm runs only if the WSP arm fails,** with a diagnosis of why it failed. Training needs the full adversarial review rounds.
+
+**Elsewhere:** relation operators and the corpus metric are already closed-form fits. Keep them that way unless a probe shows SGD is needed.
