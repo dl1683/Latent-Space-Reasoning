@@ -411,12 +411,12 @@ verification receipts:
   materiality; support and defeat tests; alternatives; unresolved condition;
   and one or more registered obligation projections selected from the task
   before operation output is visible. Keep each requested projection
-  independently trackable. Preserve parent/child links when needs are
-  decomposed or extended.
-- **NeedDiscoveryReceipt**: parent need ID; newly added child need IDs and
-  projection requirements; the exact prior receipt IDs that exposed the
-  subneed; and a concise rationale. Discovery is additive: the parent need,
-  its scope, and its requested projections remain unchanged. Finalization
+  independently trackable. Each child need carries its direct parent need ID;
+  preserve these links when needs are decomposed or extended.
+- **NeedDiscoveryReceipt**: parent task-need ID; each newly added child need ID
+  explicitly bound to that parent; the exact prior receipt IDs that exposed
+  the subneed; and a concise rationale. Discovery is additive: the parent
+  need, its scope, and its requested projections remain unchanged. Finalization
   accounts for the parent and every child separately.
 - **NeedRevisionReceipt**: prior and resulting need IDs; an exact prior-to-new
   value mapping for every changed need field and projection; the child needs
@@ -1366,10 +1366,14 @@ fallback. Give an equally informed exact conditional compiler and iterative
 text control the same source access and resource rights. This is a development
 preflight, not a new registered gate or authority to change held protocols.
 
-Add a need-discovery control where a verified source receipt reveals a new
-material subneed. Require an additive NeedDiscoveryReceipt, preserve the
+Add a paired need-discovery control: one verified source receipt reveals a
+truly task-material subneed, while a superficially related source must not add
+one. The positive case requires an additive NeedDiscoveryReceipt that binds
+the child to the parent task need and exact exposing receipt; preserve the
 parent's fields and projections byte-for-byte, and resolve or leave the child
-unknown independently.
+unknown independently. Repeat both cases with operation outcomes swapped and
+blind-grade that discovery follows the task-material relation, not the
+convenient result.
 
 Add a need-supersession control: one immutable task span explicitly corrects
 the earlier interpretation, while a superficially related span does not. The
