@@ -92,8 +92,57 @@ _CODE_EXT_TYPES = {
 }
 
 
+_HEX_GARBLE_RE = re.compile(r"[0-9A-Fa-f]{10,}")
+_PDF_SUFFIX_RE = re.compile(r"\.pdf$", re.I)
+
+
 def clean_whitespace(text: str, cap: int = 200) -> str:
     return " ".join((text or "").split())[:cap]
+
+
+def is_garbled_title(title: str) -> bool:
+    """Detect raw hex hashes, bare PDF filenames, or machine codes unsuitable as human labels."""
+    t = (title or "").strip()
+    if not t:
+        return True
+    if _HEX_GARBLE_RE.search(t):
+        words = [w for w in re.findall(r"[A-Za-z]{3,}", t) if not _HEX_GARBLE_RE.fullmatch(w)]
+        if len(words) < 2:
+            return True
+    if " " not in t and (t.upper().endswith(".PDF") or len(t) >= 20):
+        return True
+    return False
+
+
+def sanitize_display_title(
+    raw_title: str,
+    *,
+    doc_type: str = "",
+    ref_no: str = "",
+    date: str = "",
+    topics: tuple[str, ...] = (),
+) -> str:
+    """Clean noisy suffixes, underscores, and raw hash/PDF titles into crisp readable labels."""
+    t = clean_whitespace(raw_title, 180)
+    t = re.sub(r"\(\s*Updated as on\s*$", "", t, flags=re.I).strip(" -–—:(")
+    if _PDF_SUFFIX_RE.search(t):
+        stem = _PDF_SUFFIX_RE.sub("", t).replace("_", " ").strip()
+        if not is_garbled_title(stem) and len(stem.split()) >= 2:
+            t = clean_whitespace(stem, 160)
+    if is_garbled_title(t):
+        parts: list[str] = []
+        if doc_type:
+            parts.append(doc_type)
+        if topics:
+            parts.append(", ".join(tok.replace("_", " ") for tok in topics[:2]))
+        if ref_no:
+            parts.append(ref_no)
+        elif date:
+            parts.append(date)
+        elif not parts:
+            parts.append("Untitled document")
+        return clean_whitespace(" — ".join(p for p in parts if p) or "Untitled document", 160)
+    return t
 
 
 def _valid_ymd(y: int, mo: int, d: int) -> str:
@@ -185,6 +234,7 @@ class DocumentEnvelope:
     blob_start: int
     blob_end: int
     ref_no: str = ""
+    issuer: str = ""
     superseded_by: tuple[str, ...] = ()
     primary_region: int = -1
     coarse_region: int = -1
@@ -212,6 +262,7 @@ class DocumentEnvelope:
             blob_start=int(data["blob_start"]),
             blob_end=int(data["blob_end"]),
             ref_no=str(data.get("ref_no", "")),
+            issuer=str(data.get("issuer", "")),
             superseded_by=tuple(data.get("superseded_by") or ()),
             primary_region=int(data.get("primary_region", -1)),
             coarse_region=int(data.get("coarse_region", -1)),
@@ -284,7 +335,7 @@ def build_envelope_for_doc(
     explicit_ref_no: str = "",
     icici_manifest: dict[str, dict[str, Any]] | None = None,
     icici_supersession: dict[str, dict[str, Any]] | None = None,
-    obsoleted_rfcs: set[str] | None = None,
+    obsoleted_rfcs: dict[str, list[str]] | set[str] | None = None,
     source_bank: str = "base",
 ) -> DocumentEnvelope:
     """Create a normalized DocumentEnvelope for any supported corpus family."""
@@ -293,10 +344,12 @@ def build_envelope_for_doc(
     date = normalize_date(explicit_date) if explicit_date else ""
     status = clean_whitespace(explicit_status, 64)
     ref_no = clean_whitespace(explicit_ref_no, 64)
+    issuer = ""
     superseded_by: tuple[str, ...] = ()
 
     if corpus_kind.startswith("dolphin"):
         doc_type = doc_type or "diary entry"
+        issuer = "personal log"
         date = date or normalize_date(title) or normalize_date(text_head[:128])
         status = status or "recorded"
         if date and clean_title.startswith(date):
@@ -304,10 +357,28 @@ def build_envelope_for_doc(
     elif corpus_kind.startswith("icici"):
         mrow = (icici_manifest or {}).get(doc_id)
         srow = (icici_supersession or {}).get(doc_id)
+        doc_type = doc_type or infer_icici_type(doc_id, mrow)
+        topics_t: tuple[str, ...] = ()
         if mrow:
-            clean_title = clean_whitespace(mrow.get("title") or clean_title, 180)
+            raw_src = clean_whitespace(str(mrow.get("source") or ""), 32).upper()
+            issuer = {
+                "RBI": "RBI",
+                "INTERNAL": "Internal Bank",
+                "FIUIND": "FIU-IND",
+                "BIS": "BIS",
+                "EBA": "EBA",
+                "FATF": "FATF",
+            }.get(raw_src, raw_src or "Regulatory")
+            topics_t = tuple(str(x) for x in (mrow.get("topics") or ())[:3])
             date = date or normalize_date(mrow.get("doc_date", ""))
             ref_no = ref_no or clean_whitespace(str(mrow.get("ref_no") or ""), 64)
+            clean_title = sanitize_display_title(
+                mrow.get("title") or clean_title,
+                doc_type=doc_type,
+                ref_no=ref_no,
+                date=date,
+                topics=topics_t,
+            )
             base_status = clean_whitespace(str(mrow.get("status") or "active"), 48).lower()
             if srow and srow.get("derived_status") and srow["derived_status"] != base_status:
                 status = status or f"{base_status}; {srow['derived_status']} (derived)"
@@ -315,7 +386,8 @@ def build_envelope_for_doc(
                 status = status or base_status
             if srow and srow.get("superseded_by"):
                 superseded_by = tuple(dict.fromkeys(str(x) for x in srow["superseded_by"][:4]))
-        doc_type = doc_type or infer_icici_type(doc_id, mrow)
+        else:
+            clean_title = sanitize_display_title(clean_title, doc_type=doc_type, ref_no=ref_no, date=date)
         if not date or not status:
             h_date, h_status, h_ref = extract_header_metadata(text_head, clean_title)
             date = date or h_date
@@ -323,9 +395,12 @@ def build_envelope_for_doc(
             ref_no = ref_no or h_ref
     elif corpus_kind.startswith("musique"):
         doc_type = doc_type or "reference passage"
+        issuer = "encyclopedia"
         status = status or "active"
     elif corpus_kind.startswith("code"):
         doc_type = doc_type or infer_code_type(doc_id, source)
+        parts = Path(doc_id).parts
+        issuer = parts[0] if len(parts) > 1 else "root"
         clean_title = clean_whitespace(doc_id, 180)
         if not date and text_head:
             h_date, _, _ = extract_header_metadata(text_head, clean_title)
@@ -334,6 +409,7 @@ def build_envelope_for_doc(
     elif corpus_kind.startswith("rfc"):
         rfc_match = _RFC_NUM_RE.search(clean_title) or _RFC_NUM_RE.search(text_head[:512])
         rfc_num = rfc_match.group(1) if rfc_match else ""
+        issuer = f"RFC {rfc_num}" if rfc_num else "IETF/Fixture"
         if not date:
             if rfc_num == "7234":
                 date = "2014-06"
@@ -349,11 +425,16 @@ def build_envelope_for_doc(
                 doc_type = "RFC section"
             else:
                 doc_type = "fixture notice"
+        obs_witnesses: list[str] = []
+        if rfc_num and obsoleted_rfcs:
+            if isinstance(obsoleted_rfcs, dict):
+                obs_witnesses = [w for w in obsoleted_rfcs.get(rfc_num, ()) if w != doc_id]
+            elif rfc_num in obsoleted_rfcs:
+                obs_witnesses = ["supersession"]
         if not status:
-            if rfc_num and obsoleted_rfcs and rfc_num in obsoleted_rfcs:
-                status = "superseded"
-            else:
-                status = "active"
+            status = "superseded" if (rfc_num and obsoleted_rfcs and rfc_num in obsoleted_rfcs) else "active"
+        if obs_witnesses:
+            superseded_by = tuple(dict.fromkeys(obs_witnesses[:4]))
         if rfc_num and not ref_no:
             ref_no = f"RFC {rfc_num}"
     else:
@@ -362,6 +443,7 @@ def build_envelope_for_doc(
         date = date or h_date
         status = status or h_status or "active"
         ref_no = ref_no or h_ref
+        clean_title = sanitize_display_title(clean_title, doc_type=doc_type, ref_no=ref_no, date=date)
 
     return DocumentEnvelope(
         doc_idx=doc_idx,
@@ -378,6 +460,7 @@ def build_envelope_for_doc(
         blob_start=blob_start,
         blob_end=blob_end,
         ref_no=ref_no,
+        issuer=issuer,
         superseded_by=superseded_by,
         source_bank=source_bank,
     )
@@ -391,3 +474,15 @@ def detect_obsoleted_rfcs(texts: list[str]) -> set[str]:
             for token in re.findall(r"\d{3,5}", m.group(1)):
                 found.add(token)
     return found
+
+
+def detect_obsoleted_rfcs_map(doc_pairs: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Return {obsoleted_rfc_num: [witness_doc_id, ...]} from active (doc_id, text) pairs."""
+    mapping: dict[str, list[str]] = {}
+    for doc_id, text in doc_pairs:
+        for m in _OBSOLETES_RE.finditer(text[:2048]):
+            for token in re.findall(r"\d{3,5}", m.group(1)):
+                lst = mapping.setdefault(token, [])
+                if doc_id not in lst:
+                    lst.append(doc_id)
+    return mapping

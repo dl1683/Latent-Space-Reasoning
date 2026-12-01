@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any
 
 import psutil
@@ -53,7 +54,31 @@ def utc_now() -> str:
 
 
 def is_link(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    try:
+        st = os.lstat(path)
+        if getattr(st, "st_file_attributes", 0) & 0x400:  # Windows FILE_ATTRIBUTE_REPARSE_POINT
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_link_component(path: Path, stop_at: Path | None = None) -> bool:
+    cur = path
+    stop_res = stop_at.resolve(strict=False) if stop_at is not None else None
+    while True:
+        if cur.exists() or cur.is_symlink():
+            if is_link(cur):
+                return True
+        if stop_res is not None and cur.resolve(strict=False) == stop_res:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
 
 
 def allowed_path(path: Path) -> bool:
@@ -76,8 +101,8 @@ def checked_path(path: Path, root: Path | None = None, *, must_exist: bool = Tru
     path = Path(path)
     if not allowed_path(path):
         raise ValueError(f"Excluded path: {path.name}")
-    if is_link(path):
-        raise ValueError(f"Symlink/junction refused: {path}")
+    if _has_link_component(path, root):
+        raise ValueError(f"Symlink/junction/reparse-point refused: {path}")
     resolved = path.resolve(strict=must_exist)
     if not allowed_path(resolved):
         raise ValueError(f"Excluded resolved path: {resolved.name}")
@@ -130,6 +155,30 @@ def json_sha256(obj: Any) -> str:
     return bytes_sha256(canonical_json_bytes(obj))
 
 
+def _replace_with_retry(tmp_path: Path, dst_path: Path) -> None:
+    """Atomic replace with brief backoff on Windows AV transient WinError 32 locks."""
+    for delay in (0.02, 0.05, 0.10, 0.20, 0.40):
+        try:
+            tmp_path.replace(dst_path)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    tmp_path.replace(dst_path)
+
+
+def _unlink_quiet(tmp_path: Path) -> None:
+    for delay in (0.02, 0.05, 0.10):
+        try:
+            tmp_path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path = checked_path(path, must_exist=False)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,11 +191,11 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp_path.replace(path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            _unlink_quiet(tmp_path)
 
 
 def atomic_write_npy(path: Path, array: Any) -> None:
@@ -164,11 +213,11 @@ def atomic_write_npy(path: Path, array: Any) -> None:
             np.save(stream, array)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp_path.replace(path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            _unlink_quiet(tmp_path)
 
 
 def atomic_write_npz(path: Path, **arrays: Any) -> None:
@@ -186,11 +235,11 @@ def atomic_write_npz(path: Path, **arrays: Any) -> None:
             np.savez(stream, **arrays)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp_path.replace(path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            _unlink_quiet(tmp_path)
 
 
 def read_verified_bytes(path: Path, expected_sha256: str | None = None) -> bytes:

@@ -58,11 +58,14 @@ def _load_schema():
                 return mod
         except OSError:
             continue
-    spec = importlib.util.spec_from_file_location("atlas_lane_bench_schema", BENCH_SCHEMA_PATH)
+    spec = importlib.util.spec_from_file_location("bench.schema", BENCH_SCHEMA_PATH)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load benchmark schema at {BENCH_SCHEMA_PATH}")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["atlas_lane_bench_schema"] = mod
+    # Register canonical module names so subsequent `import schema`, `import bench.schema`,
+    # or `import experiments.atlas_lane.bench.schema` all return the exact same class objects.
+    for alias in ("atlas_lane_bench_schema", "bench.schema", "experiments.atlas_lane.bench.schema"):
+        sys.modules.setdefault(alias, mod)
     if "schema" not in sys.modules:
         sys.modules["schema"] = mod
     spec.loader.exec_module(mod)
@@ -115,6 +118,8 @@ HYDROGEN_MODEL = rubrics.HYDROGEN_MODEL
 RubricSpec = rubrics.RubricSpec
 build_judge_payload = rubrics.build_judge_payload
 enforce_claim_adjudication = rubrics.enforce_claim_adjudication
+grade_hydrogen_guarded = rubrics.grade_hydrogen_guarded
+hydrogen_batches = rubrics.hydrogen_batches
 render_rubric = rubrics.render_rubric
 score_claims_guarded = rubrics.score_claims_guarded
 to_e2e_claim_case = rubrics.to_e2e_claim_case
@@ -136,11 +141,10 @@ REPO_EVAL_FOLDERS: dict[str, str] = {
     "mapu": "mapu-recall-fix-memory-control-plane",
 }
 
-DEFAULT_PROJECTS_ROOT = Path(os.environ.get("LSR_PROJECTS_ROOT", "C:/Users/devan/Projects")).resolve()
-DEFAULT_STAGE_ROOT = (
-    Path(os.environ.get("LSR_ATLAS_DATA", "C:/Users/devan/lsr_atlas_data")) / "tasks" / "irys"
-).resolve()
-MANIFEST_PATH = (HERE / "manifest.json").resolve()
+# Keep defaults un-resolved at import time so every call checks ancestor link/reparse provenance.
+DEFAULT_PROJECTS_ROOT = Path(os.environ.get("LSR_PROJECTS_ROOT", "C:/Users/devan/Projects"))
+DEFAULT_STAGE_ROOT = Path(os.environ.get("LSR_ATLAS_DATA", "C:/Users/devan/lsr_atlas_data")) / "tasks" / "irys"
+MANIFEST_PATH = HERE / "manifest.json"
 OCR_DPI = 100
 
 # Deterministic replacement for excluded latent-space/q24 in the 30-task balanced subset
@@ -276,9 +280,23 @@ SERVICENOW_SEC_FORMS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 _WINDOWS_RESERVED_DEVICES = frozenset(
-    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+    {
+        "con",
+        "conin$",
+        "conout$",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
 )
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
 
 
 def _is_reparse_or_link(path: Path) -> bool:
@@ -306,6 +324,9 @@ def _is_safe_name(name: str) -> bool:
         return False
     stem_before_dot = name.split(".", 1)[0].casefold()
     if stem_before_dot in _WINDOWS_RESERVED_DEVICES:
+        return False
+    # Reject COM/LPT with Unicode superscript/digit suffixes (e.g., COM¹, LPT²).
+    if len(stem_before_dot) == 4 and stem_before_dot[:3] in {"com", "lpt"} and stem_before_dot[3].isdigit():
         return False
     return allowed(Path(name))
 
@@ -690,13 +711,31 @@ def _pkg_version(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _ocr_page_chunk(args: tuple[bytes, list[int], int]) -> list[tuple[int, str]]:
-    """Run single-threaded RapidOCR inside one worker process on verified PDF bytes."""
+    """Run strictly single-threaded RapidOCR inside one worker process on verified PDF bytes."""
     raw_bytes, page_indices, dpi = args
     import fitz
     import numpy as np
+    import onnxruntime as ort
+    import rapidocr_onnxruntime.utils as rapid_utils
     from rapidocr_onnxruntime import RapidOCR
 
-    ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+    # rapidocr_onnxruntime's OrtInferSession ignores intra_op_num_threads kwargs and defaults
+    # ONNX Runtime to all host cores, causing severe thread oversubscription across workers.
+    orig_session_options = rapid_utils.SessionOptions
+
+    def _single_thread_session_options() -> Any:
+        opts = orig_session_options()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return opts
+
+    rapid_utils.SessionOptions = _single_thread_session_options
+    try:
+        ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+    finally:
+        rapid_utils.SessionOptions = orig_session_options
+
     out: list[tuple[int, str]] = []
     with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
         for idx in page_indices:
@@ -708,27 +747,19 @@ def _ocr_page_chunk(args: tuple[bytes, list[int], int]) -> list[tuple[int, str]]
     return out
 
 
-_RAPIDOCR_FP_CACHE: str | None = None
-
-
 def _rapidocr_fingerprint() -> str:
-    """Bind OCR cache identity to RapidOCR's installed config and ONNX model files."""
-    global _RAPIDOCR_FP_CACHE
-    if _RAPIDOCR_FP_CACHE is not None:
-        return _RAPIDOCR_FP_CACHE
-    try:
-        import rapidocr_onnxruntime
+    """Bind OCR cache identity to RapidOCR's installed config and ONNX model files (fail-closed)."""
+    import rapidocr_onnxruntime
 
-        pkg_dir = Path(rapidocr_onnxruntime.__file__).resolve().parent
-        entries: list[dict[str, Any]] = []
-        for pat in ("*.yaml", "models/*.onnx"):
-            for fp in sorted(pkg_dir.glob(pat)):
-                if fp.is_file() and not _is_reparse_or_link(fp):
-                    entries.append({"rel": fp.relative_to(pkg_dir).as_posix(), "sha256": _sha256_bytes(fp.read_bytes())})
-        _RAPIDOCR_FP_CACHE = digest({"version": _pkg_version("rapidocr-onnxruntime"), "files": entries})
-    except Exception:
-        _RAPIDOCR_FP_CACHE = digest({"version": _pkg_version("rapidocr-onnxruntime"), "files": []})
-    return _RAPIDOCR_FP_CACHE
+    pkg_dir = Path(rapidocr_onnxruntime.__file__).resolve().parent
+    entries: list[dict[str, Any]] = []
+    for pat in ("*.yaml", "models/*.onnx"):
+        for fp in sorted(pkg_dir.glob(pat)):
+            if fp.is_file() and not _is_reparse_or_link(fp):
+                entries.append({"rel": fp.relative_to(pkg_dir).as_posix(), "sha256": _sha256_bytes(fp.read_bytes())})
+    if not entries:
+        raise RuntimeError(f"Could not fingerprint RapidOCR config/model files under {pkg_dir}")
+    return digest({"version": _pkg_version("rapidocr-onnxruntime"), "files": entries})
 
 
 def _ocr_cache_key(raw_sha: str, page_indices: list[int], dpi: int) -> str:
@@ -1050,6 +1081,8 @@ def _enumerate_corpus_candidates(
             if not _is_safe_entry(entry):
                 excluded.append({"reason": "forbidden_or_temp_or_link"})
                 continue
+            if entry.is_dir():
+                raise ValueError(f"{source_key}: unexpected nested directory in curated source_documents/: {entry.name}")
             if not entry.is_file():
                 continue
             if entry.suffix.casefold() not in {".md", ".txt", ".json"}:
@@ -1075,7 +1108,15 @@ def _enumerate_corpus_candidates(
     filings_dir = _safe_resolve_under("filings", root)
     idx_bytes, _ = _read_verified_bytes(Path("filings/index.csv"), root=root)
     records = list(csv.DictReader(idx_bytes.decode("utf-8-sig").splitlines()))
-    by_accession = {r["accession"]: r for r in records if r["form"] in forms}
+    all_by_accession: dict[str, dict[str, str]] = {}
+    for r in records:
+        acc = r["accession"]
+        if acc in all_by_accession and all_by_accession[acc] != r:
+            raise ValueError(f"{source_key}: conflicting duplicate SEC accession in index.csv: {acc!r}")
+        all_by_accession[acc] = r
+    by_accession: dict[str, dict[str, str]] = {
+        acc: r for acc, r in all_by_accession.items() if r["form"] in forms
+    }
 
     for sub in ("sec", "ir"):
         sub_dir = _safe_resolve_under(f"filings/{sub}", root)
@@ -1099,20 +1140,33 @@ def _enumerate_corpus_candidates(
                 if sub == "sec":
                     if suffix != ".pdf":
                         continue
-                    acc = candidate.stem[11:]
+                    if len(candidate.stem) <= 11 or candidate.stem[10] != "_":
+                        continue
+                    file_date, acc = candidate.stem[:10], candidate.stem[11:]
                     row = by_accession.get(acc)
                     if not row:
                         continue
+                    expected_form_dir = row["form"].replace("/", "_").replace(" ", "_")
+                    sec_rel_parts = candidate.relative_to(filings_dir).parts
+                    if file_date != row["filingDate"] or sec_rel_parts != ("sec", expected_form_dir, name):
+                        raise ValueError(
+                            f"{source_key}: SEC PDF {rel_from_filings!r} disagrees with index.csv "
+                            f"(form={row['form']!r}, filingDate={row['filingDate']!r})"
+                        )
+                    primary_doc = row.get("primaryDoc", "")
+                    if primary_doc and not _is_safe_name(primary_doc):
+                        excluded.append({"reason": "forbidden_metadata"})
+                        continue
                     title = (
                         f"{row['form']} filed {row['filingDate']} "
-                        f"report date {row['reportDate']} {row['primaryDoc']}"
+                        f"report date {row['reportDate']} {primary_doc}"
                     ).strip()
                     _safe_resolve_under(rel_from_root, root)
                     meta = {
                         "form": row["form"],
                         "filingDate": row["filingDate"],
                         "reportDate": row["reportDate"],
-                        "primaryDoc": row["primaryDoc"],
+                        "primaryDoc": primary_doc,
                         "accession": row["accession"],
                     }
                     work.append((rel_from_filings, str(root), rel_from_root, title, meta))
@@ -1348,12 +1402,14 @@ def resolve_servicenow_evidence(
             raise ValueError("servicenow: ir/documents/INDEX.md missing from corpus")
         return [grp(label, ["ir/documents/INDEX.md"], mode="all", exact_one=True)]
 
-    # Explicit filing date + form + optional parenthesized primaryDoc filename (e.g. "(now-20251231.htm)")
+    # Explicit filing date + supported form + optional parenthesized primaryDoc filename (e.g. "(now-20251231.htm)")
     m_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", label)
-    m_form = re.search(r"\b(10-K/A|10-K|10-Q/A|10-Q|DEF 14A|424B4|S-1/A|S-1|8-K/A|8-K)\b(?!/A\b)", label)
+    m_form = re.search(r"\b(10-K/A|10-K|10-Q|DEF 14A|424B4|S-1/A|S-1|8-K)\b(?!/A\b)", label)
     m_pdoc = re.search(r"\(([A-Za-z0-9_.-]+\.htm)\)", label)
     if m_date and (m_form or "IPO prospectus" in label):
         form_name = m_form.group(1) if m_form else "424B4"
+        if form_name not in SERVICENOW_SEC_FORMS:
+            raise ValueError(f"servicenow: unsupported SEC form {form_name!r} in requirement {label!r}")
         return [
             grp(
                 label,
@@ -1657,6 +1713,63 @@ def _format_file_manifest(obj: dict[str, Any]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+_ALLOWED_CORPUS_KEYS: frozenset[str] = frozenset(
+    {
+        "source_key",
+        "corpus_id",
+        "domain_kind",
+        "license",
+        "privacy_class",
+        "privacy_note",
+        "upstream_url",
+        "external_judge_ok",
+        "publish_file_list_in_git",
+        "question_bank_relpath",
+        "question_bank_sha256",
+        "question_bank_total_questions",
+        "gold_standard_relpath",
+        "gold_standard_sha256",
+        "snapshot_sha256",
+        "file_manifest_sha256",
+        "git_pin_relpath",
+        "staged_generation",
+        "staged_relpath",
+        "staged_documents_sha256",
+        "staged_documents_bytes",
+        "task_evidence_sha256",
+        "doc_count",
+        "ocr_doc_count",
+        "excluded_files_summary",
+        "total_source_bytes",
+        "total_extracted_chars",
+        "total_pages",
+        "admitted_task_count",
+        "reserve_question_ids",
+        "scope_rule",
+    }
+)
+_ALLOWED_TASK_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "source",
+        "corpus_id",
+        "task_dir",
+        "question_id",
+        "task_json_relpath",
+        "task_json_sha256",
+        "type",
+        "difficulty",
+        "cross_domain_angle",
+        "has_cross_domain_angle",
+        "in_smoke_manifest",
+        "in_balanced30",
+        "external_judge_ok",
+        "evidence_group_count",
+        "evidence_sha256",
+        "evidence",
+        "gold_exemplar",
+    }
+)
 _ALLOWED_EXCLUDED_TASK_KEYS: frozenset[str] = frozenset(
     {
         "id",
@@ -1670,6 +1783,17 @@ _ALLOWED_EXCLUDED_TASK_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _compute_staged_generation(cmeta: dict[str, Any]) -> str:
+    return digest(
+        {
+            "snapshot_sha256": cmeta["snapshot_sha256"],
+            "file_manifest_sha256": cmeta["file_manifest_sha256"],
+            "staged_documents_sha256": cmeta["staged_documents_sha256"],
+            "task_evidence_sha256": cmeta.get("task_evidence_sha256"),
+        }
+    )
+
+
 def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
     """Validate merged manifest invariants, privacy policy, canonical paths, and zero KEY_MATERIAL."""
     _assert_no_key_material_in_obj(manifest, "manifest")
@@ -1679,11 +1803,15 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
         raise ValueError("Manifest must contain at least one corpus")
     if not isinstance(tasks_list, list) or not tasks_list:
         raise ValueError("Manifest must contain at least one admitted task")
+    if not _is_hex64(manifest.get("smoke_v3_manifest_sha256")):
+        raise ValueError("Manifest missing valid smoke_v3_manifest_sha256")
 
     seen_tids: set[str] = set()
     for src, cmeta in corpora.items():
         if src not in SOURCE_CONFIGS:
             raise KeyError(f"Unknown source in manifest: {src!r}")
+        if not isinstance(cmeta, dict) or not set(cmeta) <= _ALLOWED_CORPUS_KEYS:
+            raise ValueError(f"{src}: manifest corpus contains disallowed keys")
         cfg = SOURCE_CONFIGS[src]
         if cmeta.get("source_key") != src or cmeta.get("corpus_id") != cfg.corpus_id:
             raise ValueError(f"{src}: manifest corpus_id/source_key disagrees with SOURCE_CONFIGS")
@@ -1707,9 +1835,14 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
         expected_pin = f"pins/{src}.json" if cfg.publish_file_list_in_git else None
         if cmeta.get("git_pin_relpath") != expected_pin:
             raise ValueError(f"{src}: unexpected git_pin_relpath {cmeta.get('git_pin_relpath')!r}")
+        for hfield in ("snapshot_sha256", "file_manifest_sha256", "staged_documents_sha256", "question_bank_sha256"):
+            if not _is_hex64(cmeta.get(hfield)):
+                raise ValueError(f"{src}: invalid {hfield}")
+        if not cfg.publish_file_list_in_git and not _is_hex64(cmeta.get("task_evidence_sha256")):
+            raise ValueError(f"{src}: private corpus missing valid task_evidence_sha256")
         staged_gen = cmeta.get("staged_generation")
-        if not isinstance(staged_gen, str) or len(staged_gen) != 64:
-            raise ValueError(f"{src}: missing or invalid staged_generation")
+        if not _is_hex64(staged_gen) or staged_gen != _compute_staged_generation(cmeta):
+            raise ValueError(f"{src}: missing, non-hex, or mismatched staged_generation")
         if cmeta.get("staged_relpath") != f"{src}/{staged_gen}":
             raise ValueError(f"{src}: unexpected staged_relpath {cmeta.get('staged_relpath')!r}")
         _validate_relpath(cmeta["staged_relpath"])
@@ -1724,6 +1857,8 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
             raise ValueError(f"Unknown source in excluded_tasks: {ex.get('source')!r}")
 
     for tentry in tasks_list:
+        if not isinstance(tentry, dict) or not set(tentry) <= _ALLOWED_TASK_KEYS:
+            raise ValueError(f"Manifest task entry contains disallowed keys: {tentry.get('id') if isinstance(tentry, dict) else type(tentry)}")
         tid = tentry["id"]
         src = tentry["source"]
         tdir_name = tentry.get("task_dir")
@@ -1741,8 +1876,14 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
         if tentry.get("task_json_relpath") != expected_tj_rel:
             raise ValueError(f"{tid}: task_json_relpath {tentry.get('task_json_relpath')!r} != {expected_tj_rel!r}")
         _validate_relpath(tentry["task_json_relpath"])
+        if not _is_hex64(tentry.get("task_json_sha256")) or not _is_hex64(tentry.get("evidence_sha256")):
+            raise ValueError(f"{tid}: missing or invalid task_json_sha256 or evidence_sha256")
         if bool(tentry.get("external_judge_ok")) != cfg.external_judge_ok:
             raise ValueError(f"{tid}: task external_judge_ok disagrees with policy")
+        if tentry.get("type") not in rubrics.TYPE_CRITERIA:
+            raise ValueError(f"{tid}: unsupported task type {tentry.get('type')!r}")
+        if tentry.get("difficulty") not in rubrics.DIFFICULTY_BARS:
+            raise ValueError(f"{tid}: unsupported difficulty {tentry.get('difficulty')!r}")
         if int(tentry.get("evidence_group_count", 0)) <= 0:
             raise ValueError(f"{tid}: task must have at least one evidence group")
         if cfg.publish_file_list_in_git:
@@ -1755,6 +1896,8 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
         else:
             if "evidence" in tentry or tentry.get("cross_domain_angle") is not None:
                 raise ValueError(f"{tid}: private corpus must not publish evidence or cross_domain_angle in git manifest")
+            if not re.fullmatch(r"\d+", str(tentry.get("question_id", ""))):
+                raise ValueError(f"{tid}: private corpus question_id must be strictly numeric")
 
 
 # ---------------------------------------------------------------------------
@@ -1810,8 +1953,9 @@ def stage_all(
 
     # Build everything in memory / pending writes first; publish atomically only after full validation.
     prior_manifest: dict[str, Any] | None = None
+    prior_manifest_sha: str | None = None
     if not _is_reparse_or_link(man_path) and man_path.exists():
-        prior_manifest, _ = _read_verified_json(man_path)
+        prior_manifest, prior_manifest_sha = _read_verified_json(man_path)
 
     # Collect trusted prior extracted_text_sha256 digests so warm OCR cache hits are verified
     # against a previously pinned manifest (unpinned/tampered OCR cache entries are rebuilt fresh).
@@ -1837,6 +1981,20 @@ def stage_all(
                 continue
 
     existing = prior_manifest if (prior_manifest is not None and set(sources_list) != set(SOURCES)) else None
+    if existing is not None:
+        _validate_manifest_structure(existing)
+        for ret_src, ret_cmeta in existing["corpora"].items():
+            if ret_src in set(sources_list):
+                continue
+            _load_file_manifest(
+                ret_src,
+                ret_cmeta,
+                manifest_path=man_path,
+                pins_dir=p_dir_abs,
+                stage_root=st_root,
+                verify_hashes=True,
+                verify_both_copies=SOURCE_CONFIGS[ret_src].publish_file_list_in_git,
+            )
 
     corpora_manifest: dict[str, Any] = dict(existing["corpora"]) if existing else {}
     all_tasks_manifest: list[dict[str, Any]] = (
@@ -1979,6 +2137,14 @@ def stage_all(
                 continue
             full_task_id = f"{source_key}/{tdir.name}"
             tdata, tjson_sha = _read_verified_json(Path(tdir.name) / "task.json", root=smoke_tasks_dir)
+            if tdata.get("task_id") is not None and tdata.get("task_id") != full_task_id:
+                raise ValueError(
+                    f"{full_task_id}: task.json internal task_id {tdata.get('task_id')!r} disagrees with {full_task_id!r}"
+                )
+            question_text = tdata.get("instructions")
+            if not isinstance(question_text, str) or not question_text.strip():
+                raise ValueError(f"{full_task_id}: blank or missing instructions in task.json")
+            _assert_no_key_material_in_obj(tdata, f"{full_task_id}.task_json")
             tmeta = tdata["metadata"]
             qid_str = str(tmeta["question_id"])
             seen_qids.add(qid_str)
@@ -1986,7 +2152,8 @@ def stage_all(
             orig = qbank_by_id.get(qid_str)
             if orig is None:
                 raise ValueError(f"{full_task_id}: question_id {qid_str!r} missing from {qbank_path}")
-            if orig["question"] != tdata["instructions"] or orig["requires_documents"] != tmeta["requires_documents"]:
+            _assert_no_key_material_in_obj(orig, f"{full_task_id}.qbank")
+            if orig["question"] != question_text or orig["requires_documents"] != tmeta["requires_documents"]:
                 raise ValueError(f"{full_task_id}: mismatch between smoke task.json and {qbank_path}")
 
             if source_key in REPO_EVAL_FOLDERS:
@@ -1999,6 +2166,8 @@ def stage_all(
                 for p in sorted(task_sd_resolved.iterdir(), key=lambda x: x.name):
                     if not _is_safe_entry(p):
                         continue
+                    if p.is_dir():
+                        raise ValueError(f"{full_task_id}: unexpected nested directory in task source_documents/: {p.name}")
                     if p.is_file() and p.suffix.casefold() in {".md", ".txt", ".json"}:
                         _, h = _read_verified_bytes(Path(p.name), root=task_sd_resolved)
                         task_sd_hashes[p.name] = h
@@ -2237,6 +2406,19 @@ def stage_all(
         _atomic_write_bytes(dst_path, raw_data, trusted_root=t_root, forbid_repo=forbid_repo)
 
     with _ManifestCommitLock(man_parent):
+        # CAS check: refuse committing if manifest.json changed or appeared concurrently.
+        if prior_manifest_sha is not None:
+            if _is_reparse_or_link(man_path) or not man_path.exists():
+                raise RuntimeError("Prior manifest disappeared before commit")
+            _, current_man_sha = _read_verified_bytes(man_path, root=man_parent)
+            if current_man_sha != prior_manifest_sha:
+                raise RuntimeError(
+                    "Concurrent manifest modification detected during staging (CAS mismatch); re-run stage."
+                )
+        elif _is_reparse_or_link(man_path) or man_path.exists():
+            raise RuntimeError(
+                "Concurrent manifest appeared during initial staging (CAS mismatch); re-run stage."
+            )
         if pending_pin_writes:
             _ensure_safe_dir_under(p_dir_abs, p_dir_abs, forbid_repo=False)
 
@@ -2301,6 +2483,7 @@ def assert_transport_allowed(source_or_task_id: str, *, external_transport: bool
 def load_manifest(manifest_path: Path = MANIFEST_PATH) -> dict[str, Any]:
     man_resolved = _safe_resolve_root(manifest_path)
     obj, _ = _read_verified_json(man_resolved)
+    _validate_manifest_structure(obj)
     return obj
 
 
@@ -2325,8 +2508,10 @@ def _assert_corpus_meta_policy(source_key: str, cmeta: dict[str, Any]) -> Source
     if cmeta.get("git_pin_relpath") != expected_pin:
         raise ValueError(f"{source_key}: unexpected git_pin_relpath {cmeta.get('git_pin_relpath')!r}")
     staged_gen = cmeta.get("staged_generation")
-    expected_staged = f"{source_key}/{staged_gen}" if isinstance(staged_gen, str) and len(staged_gen) == 64 else None
-    if expected_staged is None or cmeta.get("staged_relpath") != expected_staged:
+    if not _is_hex64(staged_gen) or staged_gen != _compute_staged_generation(cmeta):
+        raise ValueError(f"{source_key}: missing, non-hex, or mismatched staged_generation {staged_gen!r}")
+    expected_staged = f"{source_key}/{staged_gen}"
+    if cmeta.get("staged_relpath") != expected_staged:
         raise ValueError(f"{source_key}: invalid staged_relpath {cmeta.get('staged_relpath')!r}")
     _validate_relpath(cmeta["staged_relpath"])
     return cfg
@@ -2441,6 +2626,8 @@ def _verify_and_resolve_task_entry(
             f"{tentry['id']}: manifest external_judge_ok={tentry.get('external_judge_ok')} "
             f"disagrees with policy {cfg.external_judge_ok}"
         )
+    if verify_hashes and not _is_hex64(tentry.get("task_json_sha256")):
+        raise ValueError(f"{tentry['id']}: missing or invalid task_json_sha256")
     tdata, _ = _read_verified_json(
         Path(expected_tj_rel),
         root=smoke_tasks_root,
@@ -2450,6 +2637,9 @@ def _verify_and_resolve_task_entry(
         raise ValueError(
             f"{tentry['id']}: task.json internal task_id {tdata.get('task_id')!r} disagrees with manifest id"
         )
+    if not isinstance(tdata.get("instructions"), str) or not tdata["instructions"].strip():
+        raise ValueError(f"{tentry['id']}: blank or missing instructions in task.json")
+    _assert_no_key_material_in_obj(tdata, f"{tentry['id']}.task_json")
     reqs = list(tdata["metadata"]["requires_documents"])
     # Always reject forbidden task requirements even when verify_hashes=False.
     if any(not _is_safe_requirement(source_key, r) for r in reqs):
@@ -2496,6 +2686,7 @@ def verify_corpus_pin(
     st_root = _assert_no_links_in_ancestors(Path(stage_root), require_exists=check_staged_cache)
     man_path = _safe_resolve_root(manifest_path)
     manifest = load_manifest(man_path)
+    _validate_manifest_structure(manifest)
     if source_key not in manifest["corpora"]:
         raise KeyError(f"Unknown source: {source_key}")
     cmeta = manifest["corpora"][source_key]
@@ -2561,11 +2752,29 @@ def verify_corpus_pin(
     live_checked = 0
     if check_live_files:
         croot = _safe_resolve_root(paths["corpus_root"])  # type: ignore[arg-type]
+        expected_raw_by_name: dict[str, str] = {}
         for fentry in fman["files"]:
             raw, _ = _read_verified_bytes(Path(fentry["relpath"]), root=croot, expected_sha256=fentry["sha256"])
             if len(raw) != fentry["bytes"]:
                 raise ValueError(f"{source_key}/{fentry['id']}: live source size mismatch")
+            expected_raw_by_name[fentry["id"]] = fentry["sha256"]
             live_checked += 1
+        if source_key in REPO_EVAL_FOLDERS:
+            smoke_src_dir = _safe_resolve_under(source_key, smoke_tasks_root)
+            for t in source_tasks:
+                sd_rel = f"{t['task_dir']}/source_documents"
+                task_sd = _safe_resolve_under(sd_rel, smoke_src_dir)
+                task_sd_hashes: dict[str, str] = {}
+                for p in sorted(task_sd.iterdir(), key=lambda x: x.name):
+                    if not _is_safe_entry(p):
+                        continue
+                    if p.is_dir():
+                        raise ValueError(f"{t['id']}: unexpected nested directory in task source_documents/: {p.name}")
+                    if p.is_file() and p.suffix.casefold() in {".md", ".txt", ".json"}:
+                        _, h = _read_verified_bytes(Path(p.name), root=task_sd)
+                        task_sd_hashes[p.name] = h
+                if task_sd_hashes != expected_raw_by_name:
+                    raise ValueError(f"{t['id']}: live task source_documents differs from pinned snapshot")
 
     staged_ok = False
     if check_staged_cache:
@@ -2607,6 +2816,8 @@ def verify_all(
     check_staged_cache: bool = True,
     check_gold: bool = True,
 ) -> list[dict[str, Any]]:
+    manifest = load_manifest(manifest_path)
+    declared_sources = [src for src in SOURCES if src in manifest["corpora"]]
     return [
         verify_corpus_pin(
             src,
@@ -2619,7 +2830,7 @@ def verify_all(
             check_staged_cache=check_staged_cache,
             check_gold=check_gold,
         )
-        for src in SOURCES
+        for src in declared_sources
     ]
 
 
@@ -2656,6 +2867,7 @@ def load_exemplar(
         "usage_rule": rubrics.EXEMPLAR_DISCLAIMER,
         "task_id": task_id,
         "corpus_snapshot_sha256": cmeta["snapshot_sha256"],
+        "staged_generation": cmeta["staged_generation"],
         "source": cmeta["gold_standard_relpath"],
         "section": ex_meta["section"],
         "sha256": sec_sha,
@@ -2743,14 +2955,33 @@ def _load_documents_live(
             suffix=resolved.suffix.casefold(),
         )
         if res["status"] == "needs_ocr":
-            res = _finalize_ocr_row(
-                res,
-                ocr_cache_dir=ocr_cache_dir,
-                stage_root=st_root,
-                workers=1,
-                dpi=OCR_DPI,
-                trusted_text_sha256=fentry["extracted_text_sha256"] if verify_hashes else None,
-            )
+            if fentry.get("extraction_method") == "pymupdf_text_no_ocr":
+                native_body = "\n".join(res["page_texts"])
+                if not native_body.strip() or KEY_MATERIAL.search(native_body):
+                    raise ValueError(f"{source_key}/{fentry['id']}: invalid native text in no-OCR live load")
+                res = {
+                    "id": res["id"],
+                    "status": "admitted",
+                    "relpath": res["relpath"],
+                    "title": res["title"],
+                    "sha256": res["sha256"],
+                    "bytes": res["bytes"],
+                    "extracted_text_sha256": _sha256_bytes(native_body.encode("utf-8")),
+                    "extracted_chars": len(native_body),
+                    "extraction_method": "pymupdf_text_no_ocr",
+                    "page_count": res["page_count"],
+                    "meta": res.get("meta", {}),
+                    "text": native_body,
+                }
+            else:
+                res = _finalize_ocr_row(
+                    res,
+                    ocr_cache_dir=ocr_cache_dir,
+                    stage_root=st_root,
+                    workers=1,
+                    dpi=OCR_DPI,
+                    trusted_text_sha256=fentry["extracted_text_sha256"] if verify_hashes else None,
+                )
         if res["status"] != "admitted":
             raise ValueError(f"{source_key}/{fentry['id']}: live extraction failed ({res['status']})")
         if verify_hashes and res["extracted_text_sha256"] != fentry["extracted_text_sha256"]:
@@ -2894,6 +3125,7 @@ def load_corpus(
                     "usage_rule": rubrics.EXEMPLAR_DISCLAIMER,
                     "task_id": tentry["id"],
                     "corpus_snapshot_sha256": cmeta["snapshot_sha256"],
+                    "staged_generation": cmeta["staged_generation"],
                     "source": cmeta["gold_standard_relpath"],
                     "section": ex_meta["section"],
                     "sha256": sec_sha,
@@ -2906,6 +3138,7 @@ def load_corpus(
                     "loaded": False,
                     "task_id": tentry["id"],
                     "corpus_snapshot_sha256": cmeta["snapshot_sha256"],
+                    "staged_generation": cmeta["staged_generation"],
                     "section": ex_meta["section"],
                     "sha256": ex_meta["sha256"],
                 }
@@ -3008,17 +3241,22 @@ def build_independent_packet(
     *,
     max_excerpt_chars: int = 1200,
     max_docs_per_need: int = 2,
+    total_packet_chars: int = 12_000,
     unresolved_needs: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     """Build an independent judge evidence packet with reopened source excerpts and unresolved markers.
 
     Each entry corresponds to one evidence need in ``task.evidence``:
-    - If ``need`` is listed in ``unresolved_needs`` or has no loaded documents in ``corpus``,
-      emits an explicit ``{"need": ..., "unresolved": ...}`` marker so abstention rules apply.
-    - Otherwise reopens verified excerpts from ``corpus.documents`` with exact document IDs,
-      source paths, and content SHA-256 digests.
+    - If ``need`` is listed in ``unresolved_needs``, OR (for ``mode='all'``) ANY required document
+      in ``group.ids`` is missing from ``corpus``, OR (for ``mode='any'``) NO document in
+      ``group.ids`` is present, emits an explicit ``{"need": ..., "unresolved": ...}`` marker so
+      abstention rules apply cleanly.
+    - Otherwise reopens verified excerpts from ``corpus.documents`` bounded by ``total_packet_chars``
+      so multi-group tasks stay comfortably inside Hydrogen's Windows command budget.
     """
     unresolved_set = set(unresolved_needs)
+    n_groups = max(1, len(task.evidence))
+    per_group_cap = min(max_excerpt_chars, max(160, total_packet_chars // n_groups))
     packet: list[dict[str, Any]] = []
     for group in task.evidence:
         if group.label in unresolved_set:
@@ -3032,56 +3270,50 @@ def build_independent_packet(
                 }
             )
             continue
+        present_ids = [did for did in group.ids if did in corpus.documents]
+        missing_ids = [did for did in group.ids if did not in corpus.documents]
+        group_incomplete = (group.mode == "all" and bool(missing_ids)) or (not present_ids)
+        # Never silently drop required documents in an 'all' group; for 'any' groups expose omissions explicitly.
+        selected_ids = present_ids if group.mode == "all" else present_ids[:max_docs_per_need]
+        omitted_ids = [] if group.mode == "all" else present_ids[max_docs_per_need:]
+        per_doc_cap = max(80, per_group_cap // max(1, len(selected_ids)))
         excerpts: list[dict[str, Any]] = []
-        present_ids: list[str] = []
-        for did in group.ids:
-            doc = corpus.documents.get(did)
-            if doc is None:
-                continue
-            present_ids.append(did)
-            if len(excerpts) < max_docs_per_need:
-                snippet = doc.text[:max_excerpt_chars]
-                excerpts.append(
-                    {
-                        "document_id": doc.id,
-                        "source": doc.source,
-                        "title": doc.title,
-                        "text_sha256": _sha256_bytes(doc.text.encode("utf-8")),
-                        "excerpt": snippet,
-                        "truncated": len(doc.text) > max_excerpt_chars,
-                    }
-                )
-        if not present_ids:
-            packet.append(
+        for did in selected_ids:
+            doc = corpus.documents[did]
+            snippet = doc.text[:per_doc_cap]
+            excerpts.append(
                 {
-                    "need": group.label,
-                    "unresolved": group.label,
-                    "mode": group.mode,
-                    "document_ids": [],
-                    "excerpts": [],
+                    "document_id": doc.id,
+                    "source": doc.source,
+                    "title": doc.title,
+                    "text_sha256": _sha256_bytes(doc.text.encode("utf-8")),
+                    "excerpt": snippet,
+                    "truncated": len(doc.text) > per_doc_cap,
                 }
             )
-        else:
-            packet.append(
-                {
-                    "need": group.label,
-                    "mode": group.mode,
-                    "document_ids": present_ids,
-                    "excerpts": excerpts,
-                }
-            )
+        entry_dict: dict[str, Any] = {
+            "need": group.label,
+            "mode": group.mode,
+            "document_ids": present_ids,
+            "excerpts": excerpts,
+        }
+        if omitted_ids:
+            entry_dict["omitted_document_ids"] = omitted_ids
+        if group_incomplete:
+            entry_dict["unresolved"] = group.label
+            entry_dict["missing_document_ids"] = missing_ids
+        packet.append(entry_dict)
     return packet
 
 
 def to_e2e_agent_spec(corpus: Corpus, *, external_transport: bool = False) -> dict[str, Any]:
     """Export blind writer-facing inputs ONLY (no rubrics, curator evidence groups, or exemplars).
 
-    Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy:
-    passing ``external_transport=True`` for any non-external-ok corpus (e.g. ``animations``)
-    raises ``PermissionError``.
+    Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy and
+    screens all exported metadata and task instructions for ``KEY_MATERIAL``.
     """
     source_key, cfg = _verify_corpus_tasks_provenance(corpus, external_transport=external_transport)
-    return {
+    spec = {
         "corpus_id": corpus.id,
         "source_key": source_key,
         "privacy_class": cfg.privacy_class,
@@ -3105,6 +3337,8 @@ def to_e2e_agent_spec(corpus: Corpus, *, external_transport: bool = False) -> di
             for t in corpus.tasks
         ],
     }
+    _assert_no_key_material_in_obj(spec, f"{source_key}.agent_spec")
+    return spec
 
 
 def to_e2e_grader_spec(
@@ -3120,14 +3354,15 @@ def to_e2e_grader_spec(
 
     Enforces ``SOURCE_CONFIGS`` and per-task ``external_judge_ok`` transport privacy before
     returning any payload destined for an external judge transport. Always verifies
-    ``corpus_snapshot_sha256`` and every attached exemplar's section and SHA-256 against
-    the pinned manifest so caller-forged snapshot or exemplar values are rejected.
+    ``corpus_snapshot_sha256``, ``staged_generation``, and every attached exemplar's section
+    and SHA-256 against the pinned manifest, and screens all exported fields for ``KEY_MATERIAL``.
     """
     source_key, cfg = _verify_corpus_tasks_provenance(corpus, external_transport=external_transport)
     man = load_manifest(manifest_path if manifest_path is not None else MANIFEST_PATH)
     cmeta = man["corpora"][source_key]
     _assert_corpus_meta_policy(source_key, cmeta)
     pinned_snap = cmeta["snapshot_sha256"]
+    pinned_gen = cmeta["staged_generation"]
     if corpus_snapshot_sha256 is not None and corpus_snapshot_sha256 != pinned_snap:
         raise ValueError(
             f"{source_key}: caller corpus_snapshot_sha256 {corpus_snapshot_sha256[:12]} "
@@ -3163,6 +3398,10 @@ def to_e2e_grader_spec(
                 raise ValueError(
                     f"{t.id}: exemplar corpus_snapshot_sha256 disagrees with grader spec snapshot"
                 )
+            if t.gold.get("staged_generation") != pinned_gen:
+                raise ValueError(
+                    f"{t.id}: exemplar staged_generation disagrees with pinned manifest generation"
+                )
             if t.gold.get("section") != pinned_ex["section"] or t.gold.get("sha256") != pinned_ex["sha256"]:
                 raise ValueError(f"{t.id}: exemplar section or SHA-256 disagrees with pinned manifest")
             if isinstance(t.gold.get("text"), str):
@@ -3174,6 +3413,7 @@ def to_e2e_grader_spec(
             {
                 "id": t.id,
                 "corpus_snapshot_sha256": corpus_snapshot_sha256,
+                "staged_generation": pinned_gen,
                 "question": t.question,
                 "rubric": t.rubric,
                 "judge_model_default": HYDROGEN_MODEL,
@@ -3182,15 +3422,18 @@ def to_e2e_grader_spec(
                 "exemplar": exemplar,
             }
         )
-    return {
+    spec = {
         "corpus_id": corpus.id,
         "source_key": source_key,
         "corpus_snapshot_sha256": corpus_snapshot_sha256,
+        "staged_generation": pinned_gen,
         "privacy_class": cfg.privacy_class,
         "external_judge_ok": cfg.external_judge_ok,
         "judge_model_default": HYDROGEN_MODEL,
         "tasks": tasks_spec,
     }
+    _assert_no_key_material_in_obj(spec, f"{source_key}.grader_spec")
+    return spec
 
 
 def _cli() -> int:

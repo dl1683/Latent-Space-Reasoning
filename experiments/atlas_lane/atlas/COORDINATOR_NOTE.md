@@ -1,0 +1,1 @@
+Coordinator note: read A/ITERATION_2.md, which diagnoses the first end-to-end iteration. Build its map fixes (diagnosis items 1–4) into this library: clean labels, envelope status and dates, coarser organisation-level regions, hedged gaps, surfaced supersession and withdrawal, and maps for several phrasings in one cheap call.

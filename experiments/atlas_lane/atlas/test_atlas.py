@@ -29,7 +29,7 @@ from atlas.core import (
     UnavailablePointerError,
 )
 from atlas.encoders import BaseEncoder, l2_normalize_np
-from atlas.envelopes import normalize_date
+from atlas.envelopes import normalize_date, sanitize_display_title
 
 RFC_FIXTURE = Path("C:/Users/devan/lsr_atlas_data/e2e0/rfc-stage1a-20261201T145600Z")
 PYTHON_EXE = sys.executable
@@ -110,6 +110,13 @@ class TestDateNormalization(unittest.TestCase):
         self.assertEqual(normalize_date("2023-04-18T23:45:00-04:00"), "2023-04-18")
         self.assertEqual(normalize_date("June 2022"), "2022-06")
         self.assertEqual(normalize_date(""), "")
+
+    def test_invalid_calendar_dates_rejected(self) -> None:
+        self.assertEqual(normalize_date("2025-02-30"), "")
+        self.assertEqual(normalize_date("2025-13-01"), "")
+        self.assertEqual(normalize_date("February 31, 2025"), "")
+        self.assertEqual(normalize_date("2024-02-29"), "2024-02-29")
+        self.assertEqual(normalize_date("2025-02-29"), "")
 
 
 class TestAtlasCoreSynthetic(unittest.TestCase):
@@ -261,10 +268,11 @@ class TestAtlasCoreSynthetic(unittest.TestCase):
             k_coarse=2,
         )
         m1 = a.map("shard-keeper outage rollback incident", k_regions=3)
+        blob_rel = a.manifest["segments"][0]["docs_bin_path"]
         a.close()
 
         # Physically remove raw source bytes (docs.bin) to prove map() never touches corpus text.
-        (out_dir / "base" / "docs.bin").unlink()
+        (out_dir / blob_rel).unlink()
 
         a2 = Atlas.load(out_dir, verify_hashes=True, verify_source_blobs=False, encoder=self.enc)
         try:
@@ -290,11 +298,13 @@ class TestAtlasCoreSynthetic(unittest.TestCase):
             k_fine=4,
             k_coarse=2,
         )
-        ptr = a.map("python gpu thermal guard", k_regions=1).regions[0].pointers[0]
+        _ = a.map("python gpu thermal guard", k_regions=1).regions[0].pointers[0]
+        blob_path = out_dir / a.manifest["segments"][0]["docs_bin_path"]
+        vec_path = out_dir / a.manifest["segments"][0]["vectors_path"]
+        env_path = out_dir / "snapshots" / a.manifest["snapshot_id"] / "envelopes.json"
         a.close()
 
         # Mutate 1 byte in docs.bin -> open() MUST raise IntegrityError
-        blob_path = out_dir / "base" / "docs.bin"
         raw = bytearray(blob_path.read_bytes())
         raw[0] ^= 0x01
         blob_path.write_bytes(bytes(raw))
@@ -309,13 +319,33 @@ class TestAtlasCoreSynthetic(unittest.TestCase):
         finally:
             a2.close()
 
-        # Mutate 1 byte in vectors.npy -> Atlas.load(verify_hashes=True) MUST raise IntegrityError
-        vec_path = out_dir / "base" / "vectors.npy"
+        # Mutate 1 byte in vectors.npy -> Atlas.load(verify_hashes=True) and CLI map MUST fail closed!
         vraw = bytearray(vec_path.read_bytes())
         vraw[-1] ^= 0x01
         vec_path.write_bytes(bytes(vraw))
         with self.assertRaises(IntegrityError):
             Atlas.load(out_dir, verify_hashes=True, encoder=self.enc)
+
+        env = dict(os.environ, PYTHONPATH=str(ATLAS_LANE))
+        proc_map = subprocess.run(
+            [PYTHON_EXE, "-m", "atlas", "map", str(out_dir), "python thermal"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_map.returncode, 0)
+
+        # Mutate 1 byte in envelopes.json -> CLI open & info MUST fail closed by default!
+        eraw = bytearray(env_path.read_bytes())
+        eraw[-2] ^= 0x01
+        env_path.write_bytes(bytes(eraw))
+        for cmd in (
+            [PYTHON_EXE, "-m", "atlas", "info", str(out_dir)],
+            [PYTHON_EXE, "-m", "atlas", "open", str(out_dir), "ops-gpu-guard"],
+        ):
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(proc.returncode, 0, msg=f"Tampered CLI command unexpectedly passed: {cmd}")
 
     def test_update_add_remove_restore_withdrawal_ledger_and_history(self) -> None:
         out_dir = self.tmp / "a_upd"
@@ -505,6 +535,371 @@ class TestAtlasCoreSynthetic(unittest.TestCase):
             parsed = json.loads(proc.stdout)
             self.assertIsInstance(parsed, (dict, list))
 
+        # CLI --max-bytes guard rejects documents larger than max_bytes
+        proc_max = subprocess.run(
+            [PYTHON_EXE, "-m", "atlas", "open", str(out_dir), "policy.md", "--max-bytes", "8"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_max.returncode, 0)
+
+    def test_parent_child_independent_close_orders(self) -> None:
+        out_dir = self.tmp / "a_close_order"
+        a0 = Atlas.build(
+            self.docs,
+            out_dir,
+            corpus_id="close_order",
+            encoder="synthetic_64",
+            custom_encoder=self.enc,
+            custom_dim=64,
+            k_fine=4,
+            k_coarse=2,
+        )
+        # 1. Removal-only update: close parent FIRST, child must still map() and open() cleanly.
+        a1 = a0.update(remove=["rbi-rtgs-2020"], event="rm_one")
+        a0.close()
+        m1 = a1.map("HTTP cache invalidation RFC 9111", k_regions=2)
+        self.assertGreaterEqual(len(m1.regions), 1)
+        self.assertIn("RFC 9111", a1.open("rfc-9111-44").text)
+
+        # 2. Additive update: close child FIRST, parent must still map() and open() cleanly.
+        a2 = a1.update(
+            add=[{"doc_id": "astro-close", "title": "Astro Note", "text": "Astronomy telescope exoplanet survey note."}],
+            event="add_one",
+        )
+        a2.close()
+        m1_again = a1.map("python gpu queue thermal guard", k_regions=2)
+        self.assertGreaterEqual(len(m1_again.regions), 1)
+        self.assertIn("thermal", a1.open("ops-gpu-guard").text.lower())
+        a1.close()
+
+    def test_concurrent_initial_build_race_and_safe_overwrite(self) -> None:
+        out_dir = self.tmp / "a_init_race"
+        barrier = Barrier(2)
+
+        def build_worker(idx: int) -> str:
+            docs = list(self.docs) + [
+                {"doc_id": f"init-extra-{idx}", "title": f"Extra {idx}", "text": f"Quantum qubit test doc {idx}."}
+            ]
+            barrier.wait(timeout=10)
+            try:
+                a = Atlas.build(
+                    docs,
+                    out_dir,
+                    corpus_id="init_race",
+                    encoder="synthetic_64",
+                    custom_encoder=self.enc,
+                    custom_dim=64,
+                    k_fine=3,
+                    k_coarse=1,
+                )
+                a.close()
+                return "built"
+            except (FileExistsError, StalePinError):
+                return "lost"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = sorted(pool.map(build_worker, (1, 2)))
+        self.assertEqual(outcomes, ["built", "lost"])
+        with Atlas.load(out_dir, verify_hashes=True, encoder=self.enc) as live:
+            self.assertTrue(live.verify(check_source_blobs=True)["verified"])
+            orig_pin = live.pin
+
+        # Failed overwrite=True MUST leave existing live atlas completely untouched!
+        with self.assertRaises(ValueError):
+            Atlas.build(
+                [{"doc_id": "bad_only", "title": "Confirm Notice", "text": "disallowed"}],
+                out_dir,
+                corpus_id="init_race",
+                encoder="synthetic_64",
+                custom_encoder=self.enc,
+                custom_dim=64,
+                overwrite=True,
+            )
+        with Atlas.load(out_dir, verify_hashes=True, encoder=self.enc) as still_live:
+            self.assertEqual(still_live.pin, orig_pin)
+            self.assertTrue(still_live.verify(check_source_blobs=True)["verified"])
+
+        # Valid overwrite=True atomically swaps to new atlas.
+        with Atlas.build(
+            self.docs[:3],
+            out_dir,
+            corpus_id="init_race_v2",
+            encoder="synthetic_64",
+            custom_encoder=self.enc,
+            custom_dim=64,
+            k_fine=2,
+            k_coarse=1,
+            overwrite=True,
+        ) as replaced:
+            self.assertEqual(replaced.corpus_id, "init_race_v2")
+            self.assertEqual(replaced.stats()["active_docs"], 3)
+            self.assertTrue(replaced.verify(check_source_blobs=True)["verified"])
+
+    def test_pointer_uri_corpus_pin_and_span_sha_validation(self) -> None:
+        out_dir = self.tmp / "a_ptr_val"
+        a0 = Atlas.build(
+            self.docs,
+            out_dir,
+            corpus_id="ptr_corpus",
+            encoder="synthetic_64",
+            custom_encoder=self.enc,
+            custom_dim=64,
+            k_fine=4,
+            k_coarse=2,
+        )
+        m0 = a0.map("HTTP cache invalidation RFC 9111 POST Location", k_regions=2)
+        rep = next(
+            r for reg in m0.regions for r in reg.representatives if r["doc_id"] == "rfc-9111-44"
+        )
+        uri0 = rep["pointer_uri"]
+        sp0 = a0.open(uri0)
+        self.assertIn(a0.pin, uri0)
+
+        # Withdraw rfc-9111-44 at gen1
+        a1 = a0.update(remove=["rfc-9111-44"], event="withdraw_9111")
+        try:
+            # Cross-corpus URI rejected
+            bad_corpus_uri = uri0.replace("atlas://ptr_corpus@", "atlas://other_corpus@")
+            with self.assertRaises(ValueError):
+                a1.open(bad_corpus_uri)
+            # Conflicting explicit pin vs URI pin rejected
+            with self.assertRaises(ValueError):
+                a1.open(uri0, pin=a1.pin)
+            # Short (<8 char) pin rejected
+            with self.assertRaises(ValueError):
+                a1.open("rfc-9111-44", pin=a0.pin[:4])
+            # Historical URI opens gen0 directly through both a1.open() and top-level atlas.open(out_dir, uri0)
+            reopened = a1.open(uri0)
+            self.assertEqual(reopened.version_pin, a0.pin)
+            self.assertEqual(reopened.text, sp0.text)
+            top_opened = atlas_pkg.open(out_dir, uri0)
+            self.assertEqual(top_opened.version_pin, a0.pin)
+            self.assertEqual(top_opened.text, sp0.text)
+
+            # Pre-expansion span_sha256 verified BEFORE context_bytes expansion, and max_bytes checks requested slice!
+            sp_ctx = a1.open(
+                {"pointer_uri": uri0, "span_sha256": sp0.span_sha256},
+                context_bytes=120,
+            )
+            self.assertGreaterEqual(len(sp_ctx.text), len(sp0.text))
+            sp_slice_ok = a0.open("rfc-9111-44@0-16", max_bytes=32)
+            self.assertEqual(len(sp_slice_ok.text.encode("utf-8")), 16)
+            with self.assertRaises(ValueError):
+                a0.open("rfc-9111-44@0-16", max_bytes=8)
+            with self.assertRaises(IndexError):
+                a0.bank_isolated.take_rows(np.asarray([-1], dtype=np.int64))
+            with self.assertRaises(IntegrityError):
+                a1.open(
+                    {"pointer_uri": uri0, "span_sha256": "0" * 64},
+                    context_bytes=120,
+                )
+            # Half-specified byte span, bool/float offsets, and conflicting pointer_uri vs pointer rejected!
+            with self.assertRaises(ValueError):
+                a0.open({"doc_id": "rfc-9111-44", "start_byte": 0, "span_sha256": "0" * 64})
+            with self.assertRaises(ValueError):
+                a0.open({"doc_id": "rfc-9111-44", "start_byte": True, "end_byte": 10})
+            with self.assertRaises(ValueError):
+                a0.open({"doc_id": "rfc-9111-44", "start_byte": 0.5, "end_byte": 10})
+            with self.assertRaises(ValueError):
+                a0.open({"pointer_uri": uri0, "pointer": "ops-gpu-guard@0-10"})
+            with self.assertRaises(ValueError):
+                a0.open({"pointer_uri": uri0, "pointer": uri0.replace(a0.pin, a1.pin)})
+        finally:
+            a1.close()
+            a0.close()
+
+    def test_pure_latent_representative_order_and_status_contrasts(self) -> None:
+        # Four docs in the SAME topic cluster (k_fine=1), differing ONLY in status of the lowest-scoring doc.
+        base_docs = [
+            {"doc_id": "d1", "title": "KYC Rule 1", "status": "active", "text": "Customer KYC bank verification compliance policy alpha."},
+            {"doc_id": "d2", "title": "KYC Rule 2", "status": "active", "text": "Customer KYC bank verification compliance policy beta."},
+            {"doc_id": "d3", "title": "KYC Rule 3", "status": "active", "text": "Customer KYC bank verification compliance policy gamma."},
+            {"doc_id": "d4", "title": "KYC Rule 4", "status": "active", "text": "Bank customer document check note delta."},
+        ]
+        alt_docs = [dict(d) for d in base_docs]
+        alt_docs[3]["status"] = "withdrawn"
+
+        a_base = Atlas.build(
+            base_docs, self.tmp / "ord_base", corpus_id="ord_base", encoder="synthetic_64",
+            custom_encoder=self.enc, custom_dim=64, k_fine=1, k_coarse=1,
+        )
+        a_alt = Atlas.build(
+            alt_docs, self.tmp / "ord_alt", corpus_id="ord_alt", encoder="synthetic_64",
+            custom_encoder=self.enc, custom_dim=64, k_fine=1, k_coarse=1,
+        )
+        try:
+            q = "Customer KYC bank verification compliance policy alpha beta gamma"
+            m_base = a_base.map(q, k_regions=1, max_representatives=2)
+            m_alt = a_alt.map(q, k_regions=1, max_representatives=2)
+            # Representatives order MUST be 100% invariant to document status metadata!
+            self.assertEqual(
+                [r["doc_id"] for r in m_base.regions[0].representatives],
+                [r["doc_id"] for r in m_alt.regions[0].representatives],
+            )
+            # Withdrawn lower-scoring doc surfaces in status_contrasts, NOT by displacing top representatives.
+            self.assertEqual(m_base.regions[0].status_contrasts, [])
+            self.assertEqual([c["doc_id"] for c in m_alt.regions[0].status_contrasts], ["d4"])
+        finally:
+            a_base.close()
+            a_alt.close()
+
+    def test_strict_validation_and_rfc_supersession_update(self) -> None:
+        out_dir = self.tmp / "a_strict"
+        a0 = Atlas.build(
+            [
+                {
+                    "doc_id": "rfc-7234-sec",
+                    "title": "RFC 7234 section 4.4",
+                    "text": "RFC 7234 HTTP cache invalidation host rule.",
+                },
+                {
+                    "doc_id": "rfc-9111-sec",
+                    "title": "RFC 9111 section 4.4",
+                    "text": "RFC 9111 HTTP cache invalidation origin scheme and host rule.",
+                },
+            ],
+            out_dir,
+            corpus_id="rfc_strict_test",
+            encoder="synthetic_64",
+            custom_encoder=self.enc,
+            custom_dim=64,
+            k_fine=2,
+            k_coarse=1,
+        )
+        try:
+            self.assertEqual(a0.env_by_doc_id["rfc-7234-sec"].status, "active")
+            # Strict enum/range/bank guards
+            with self.assertRaises(ValueError):
+                a0.map("HTTP cache", bank="both")
+            with self.assertRaises(ValueError):
+                a0.map("HTTP cache", scan_mode="bogus")
+            with self.assertRaises(ValueError):
+                a0.map("HTTP cache", k_regions=0)
+            with self.assertRaises(ValueError):
+                a0.map("HTTP cache", max_representatives=0)
+            with self.assertRaises(StalePinError):
+                a0.update(remove=["rfc-7234-sec"], expected_pin="0" * 64)
+            # Zero-unit replacement document and blank Path replacement MUST fail before retiring existing doc!
+            with self.assertRaises(ValueError):
+                a0.update(add=[{"doc_id": "rfc-7234-sec", "title": "RFC 7234", "text": "... --- !!!"}])
+            blank_file = self.tmp / "blank.txt"
+            blank_file.write_text("   \n\t ", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                a0.update(add=[blank_file], remove=["rfc-7234-sec"])
+            self.assertEqual(a0.stats()["active_docs"], 2)
+
+            # Adding an Obsoletes: 7234 witness flips surviving RFC 7234 from active -> superseded AND links authority witness!
+            a1 = a0.update(
+                add=[{
+                    "doc_id": "supersession",
+                    "title": "RFC 9111 header",
+                    "text": "RFC 9111 HTTP Caching\nObsoletes: 7234\nJune 2022\n",
+                }],
+                event="add_supersession",
+            )
+            try:
+                self.assertEqual(a1.env_by_doc_id["rfc-7234-sec"].status, "superseded")
+                self.assertIn("supersession", a1.env_by_doc_id["rfc-7234-sec"].superseded_by)
+                m_auth = a1.map("RFC 7234 HTTP cache invalidation host rule", k_regions=2)
+                all_aw = [w["doc_id"] for r in m_auth.regions for w in r.authority_witnesses]
+                self.assertIn("supersession", all_aw)
+                # Non-reinstatement invariant: removing a supersession witness NEVER reinstates a superseded RFC to active!
+                a2 = a1.update(remove=["supersession"], event="remove_supersession")
+                try:
+                    self.assertEqual(a2.env_by_doc_id["rfc-7234-sec"].status, "superseded")
+                    self.assertEqual(a2.env_by_doc_id["rfc-7234-sec"].superseded_by, ())
+                finally:
+                    a2.close()
+            finally:
+                a1.close()
+
+            # Failed initial build must NOT leave uncommitted atlas.sqlite3 blocking retry!
+            retry_dir = self.tmp / "a_retry"
+            with self.assertRaises(ValueError):
+                Atlas.build(
+                    [{"doc_id": "bad", "title": "Confirm Notice", "text": "disallowed"}],
+                    retry_dir,
+                    corpus_id="retry_test",
+                    encoder="synthetic_64",
+                    custom_encoder=self.enc,
+                    custom_dim=64,
+                )
+            with Atlas.build(
+                self.docs[:2],
+                retry_dir,
+                corpus_id="retry_test",
+                encoder="synthetic_64",
+                custom_encoder=self.enc,
+                custom_dim=64,
+                k_fine=2,
+                k_coarse=1,
+            ) as retried:
+                self.assertEqual(retried.stats()["active_docs"], 2)
+                self.assertEqual(len(retried.history()), 1)
+        finally:
+            a0.close()
+
+    def test_iteration2_map_many_clean_labels_and_hedged_gaps(self) -> None:
+        # 1. Clean title sanitizer never emits raw hex hash titles (even without ref_no or date).
+        cleaned = sanitize_display_title(
+            "6T_2207202640ED4D36A4814429978D3E30FDED7",
+            doc_type="RBI bulletin",
+            date="2022-07-22",
+        )
+        self.assertIn("RBI bulletin", cleaned)
+        self.assertNotIn("40ED4D36A4814429978D3E30FDED7", cleaned)
+        cleaned_bare = sanitize_display_title("0123456789abcdef0123456789ab.PDF", doc_type="RBI bulletin")
+        self.assertEqual(cleaned_bare, "RBI bulletin")
+
+        # 2. map_many() batches multiple phrasings in ONE call with <=1 LLM call and separate map_cost!
+        out_dir = self.tmp / "a_multi"
+        with Atlas.build(
+            self.docs,
+            out_dir,
+            corpus_id="multi_test",
+            encoder="synthetic_64",
+            custom_encoder=self.enc,
+            custom_dim=64,
+            k_fine=4,
+            k_coarse=2,
+        ) as a:
+            llm_calls = []
+
+            def fake_multi_llm(facts):
+                llm_calls.append(facts)
+                return {
+                    "region_labels": {r["region_id"]: f"Topic {r['region_id']}" for r in facts["consensus_regions"]},
+                    "summary": "Combined multi-phrasing orientation summary from latent facts only.",
+                    "llm_model": "fake-hydrogen-multi",
+                }
+
+            mm = a.map_many(
+                [
+                    "HTTP POST cache invalidation RFC 9111",
+                    "Location URI origin scheme host invalidation",
+                    "RFC 7234 section 4.4 historical invalidation rule",
+                ],
+                k_regions=3,
+                summarizer=fake_multi_llm,
+            )
+            self.assertEqual(len(mm.maps), 3)
+            self.assertEqual(len(llm_calls), 1)
+            self.assertEqual(mm.map_cost["queries_batched"], 3)
+            self.assertEqual(mm.map_cost["llm_calls"], 1)
+            self.assertEqual(mm.map_cost["bytes_read_from_text"], 0)
+            self.assertGreaterEqual(len(mm.consensus_regions), 1)
+            self.assertGreaterEqual(len(mm.coarse_overview), 1)
+            self.assertIn("ATLAS MULTI-PHRASING ORIENTATION", mm.text)
+
+            # 3. Hedged gaps always carry gap_confidence and NEVER assert corpus-wide absence.
+            m_ood = a.map("quantum superconductor cryogenics 2029", k_regions=2)
+            self.assertIn(m_ood.absence.gap_confidence, {"low", "medium", "high"})
+            self.assertTrue(all("not found in the top" in g.lower() for g in m_ood.absence.temporal_gaps))
+            self.assertIn("never proves corpus-wide absence", m_ood.text.lower())
+
 
 class TestRealCorporaIntegration(unittest.TestCase):
     """Real end-to-end integration tests across precomputed enc_full banks and RFC docs."""
@@ -561,6 +956,10 @@ class TestRealCorporaIntegration(unittest.TestCase):
                 m1 = a1.map("HTTP POST 200 cache invalidation Location URI origin RFC 9111", k_regions=3)
                 self.assertIn("new-rule", [w["doc_id"] for w in m1.absence.withdrawn_nearby])
                 self.assertEqual(a1.env_by_doc_id["old-rule"].status, "superseded")
+                all_aw_g4 = [w for r in m1.regions for w in r.authority_witnesses]
+                sup_w = next(w for w in all_aw_g4 if w["doc_id"] == "supersession")
+                # Opening the surfaced authority witness pointer MUST include the exact Obsoletes: 7234 line!
+                self.assertIn("Obsoletes:", a1.open(sup_w["pointer"]).text)
                 with self.assertRaises(UnavailablePointerError):
                     a1.open("new-rule")
                 # Historical pin G0/gen0 still opens new-rule cleanly!

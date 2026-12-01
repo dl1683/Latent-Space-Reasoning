@@ -77,6 +77,10 @@ class SegmentedVectorBank:
         idx = np.asarray(indices, dtype=np.int64)
         if idx.size == 0:
             return np.zeros((0, self.dim), dtype=np.float32)
+        if int(idx.min()) < 0 or int(idx.max()) >= self.total_rows:
+            raise IndexError(
+                f"Unit row index out of bounds [0, {self.total_rows}): [{int(idx.min())}, {int(idx.max())}]"
+            )
         if len(self.segments) == 1:
             return np.asarray(self.segments[0][idx], dtype=np.float32)
         out = np.empty((idx.size, self.dim), dtype=np.float32)
@@ -316,9 +320,9 @@ def spherical_kmeans(
         labels = new_labels
         sums = np.zeros((k, d), dtype=np.float64)
         if w is None:
-            np.add.at(sums, labels, X)
+            _scatter_add_rows(sums, labels, X)
         else:
-            np.add.at(sums, labels, X * w[:, None])
+            _scatter_add_rows(sums, labels, X * w[:, None])
         norms = np.linalg.norm(sums, axis=1)
         non_empty = norms > 1e-12
         if not non_empty.any():
@@ -334,6 +338,10 @@ def spherical_kmeans(
             worst_order = np.argsort(sims)
             for j, eid in enumerate(empty_ids):
                 centers[eid] = X[worst_order[j % n]]
+    # Final assignment pass so returned labels match the final centroids exactly.
+    for s in range(0, n, 16_384):
+        e = min(n, s + 16_384)
+        labels[s:e] = (X[s:e] @ centers.T).argmax(axis=1)
     return centers, labels
 
 
@@ -372,6 +380,23 @@ def _compute_sibling_table(
             sibs[r, j] = o
             scos[r, j] = float(sim[r, o])
     return sibs, scos
+
+
+def _scatter_add_rows(target: np.ndarray, keys: np.ndarray, values: np.ndarray) -> None:
+    """Fast vectorized scatter-add into 2D float64 `target` (~50x faster than np.add.at on 2D arrays)."""
+    if len(keys) == 0:
+        return
+    if len(keys) > 1 and bool((keys[1:] < keys[:-1]).any()):
+        order = np.argsort(keys, kind="mergesort")
+        keys_s = keys[order]
+        vals_s = values[order]
+    else:
+        keys_s = keys
+        vals_s = values
+    change = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    uniq_keys = keys_s[starts]
+    target[uniq_keys] += np.add.reduceat(vals_s.astype(np.float64, copy=False), starts, axis=0)
 
 
 def _compute_calibration(
@@ -468,11 +493,12 @@ def build_hierarchy(
             continue
         # Accumulate doc sums for all non-excluded docs (so withdrawn docs still retain doc_vecs if needed).
         if non_excl.all():
-            np.add.at(doc_sums, d_ids, block)
-            np.add.at(doc_counts, d_ids, 1)
+            _scatter_add_rows(doc_sums, d_ids, block)
+            doc_counts += np.bincount(d_ids, minlength=n_docs)
         else:
-            np.add.at(doc_sums, d_ids[non_excl], block[non_excl])
-            np.add.at(doc_counts, d_ids[non_excl], 1)
+            d_ne = d_ids[non_excl]
+            _scatter_add_rows(doc_sums, d_ne, block[non_excl])
+            doc_counts += np.bincount(d_ne, minlength=n_docs)
 
         act_mask = doc_active[d_ids]
         if act_mask.any():
@@ -578,10 +604,10 @@ def build_hierarchy(
         global_ids = g_start + act_idx
         unit_fine_id[global_ids] = assigned.astype(np.int16)
 
-        np.add.at(fine_sum, assigned, sub)
-        np.add.at(fine_counts, assigned, 1)
-        np.add.at(fine_cos_sum, assigned, best_sim)
-        np.add.at(fine_cos_sq, assigned, best_sim.astype(np.float64) ** 2)
+        _scatter_add_rows(fine_sum, assigned, sub)
+        fine_counts += np.bincount(assigned, minlength=k_f)
+        fine_cos_sum += np.bincount(assigned, weights=best_sim.astype(np.float64), minlength=k_f)
+        fine_cos_sq += np.bincount(assigned, weights=best_sim.astype(np.float64) ** 2, minlength=k_f)
         np.minimum.at(fine_min_cos, assigned, best_sim)
 
         # Update medoid & top-doc exemplar candidates efficiently per present region.
@@ -781,6 +807,8 @@ def incremental_update_hierarchy(
             doc_unit_ends=doc_unit_ends,
             doc_active=doc_active,
             doc_excluded=doc_excluded,
+            k_fine=prev.k_fine,
+            k_coarse=prev.k_coarse,
         )
 
     # Copy mutable arrays so `prev` remains untouched.
@@ -830,7 +858,17 @@ def incremental_update_hierarchy(
             affected_regions.add(r_int)
         unit_fine_id[lo:hi] = -1
 
-    # 2. Assign newly added documents' units to existing active fine centroids and add to sums.
+    # Refresh centroids of regions that lost units BEFORE routing newly added units!
+    for r_int in sorted(affected_regions):
+        cnt = int(fine_counts[r_int])
+        if cnt <= 0:
+            fine_sum[r_int] = 0.0
+            fine_centroids[r_int] = 0.0
+        else:
+            norm = float(np.linalg.norm(fine_sum[r_int]))
+            fine_centroids[r_int] = (fine_sum[r_int] / max(norm, 1e-12)).astype(np.float32)
+
+    # 2. Assign newly added documents' units to refreshed active fine centroids and add to sums.
     non_empty_r = np.flatnonzero(fine_counts > 0)
     if non_empty_r.size == 0:
         return build_hierarchy(
@@ -840,6 +878,8 @@ def incremental_update_hierarchy(
             doc_unit_ends=doc_unit_ends,
             doc_active=doc_active,
             doc_excluded=doc_excluded,
+            k_fine=prev.k_fine,
+            k_coarse=prev.k_coarse,
         )
 
     valid_centers_T = fine_centroids[non_empty_r].T

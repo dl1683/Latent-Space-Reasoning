@@ -14,6 +14,7 @@ from .core import (
     Atlas,
     AtlasError,
     IntegrityError,
+    MultiOrientationMap,
     OpenedSpan,
     OrientationMap,
     RegionRecord,
@@ -21,12 +22,13 @@ from .core import (
     UnavailablePointerError,
     build,
     load,
+    map_many,
     map_query,
     open_pointer,
     update,
 )
 from .encoders import BaseEncoder, CallableEncoder, ENCODER_SPECS, LocalHFEncoder, make_encoder
-from .envelopes import DocumentEnvelope, normalize_date
+from .envelopes import DocumentEnvelope, normalize_date, sanitize_display_title
 from .hierarchy import LatentHierarchy, SegmentedVectorBank
 
 # Expose exact prompt API names cleanly while preserving `map_query` / `open_pointer` aliases.
@@ -44,6 +46,7 @@ __all__ = [
     "IntegrityError",
     "LatentHierarchy",
     "LocalHFEncoder",
+    "MultiOrientationMap",
     "OpenedSpan",
     "OrientationMap",
     "RegionRecord",
@@ -54,9 +57,11 @@ __all__ = [
     "load",
     "make_encoder",
     "map",
+    "map_many",
     "map_query",
     "normalize_date",
     "open",
     "open_pointer",
+    "sanitize_display_title",
     "update",
 ]

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import sys
 from typing import Sequence
 
 from .core import Atlas
@@ -42,13 +41,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--max-reps", type=int, default=3)
     p_map.add_argument("--pin", default=None)
     p_map.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    p_map.add_argument("--skip-vector-hash", action="store_true", help="Verify manifest/latent/envelopes/index only.")
     p_map.add_argument("--json", action="store_true", dest="as_json")
+
+    p_mm = sub.add_parser("map-many", help="Map several query phrasings in ONE cheap batched call.")
+    p_mm.add_argument("atlas_dir", type=Path)
+    p_mm.add_argument("queries", nargs="+", help="One or more query phrasings.")
+    p_mm.add_argument("-k", "--k-regions", type=int, default=4)
+    p_mm.add_argument("--bank", default="default", choices=("default", "isolated", "late", "both"))
+    p_mm.add_argument("--scan-mode", default="auto", choices=("auto", "exact", "hierarchical"))
+    p_mm.add_argument("--summarizer", default="none", choices=("none", "hydrogen"))
+    p_mm.add_argument("--max-reps", type=int, default=3)
+    p_mm.add_argument("--pin", default=None)
+    p_mm.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    p_mm.add_argument("--skip-vector-hash", action="store_true")
+    p_mm.add_argument("--json", action="store_true", dest="as_json")
 
     p_open = sub.add_parser("open", help="Open a pointer and verify exact source bytes.")
     p_open.add_argument("atlas_dir", type=Path)
-    p_open.add_argument("pointer", help="Pointer string (<doc_id>@<start>-<end> or <doc_id>).")
+    p_open.add_argument("pointer", help="Pointer string (<doc_id>@<start>-<end>, atlas:// URI, or <doc_id>).")
     p_open.add_argument("--pin", default=None)
     p_open.add_argument("--context-bytes", type=int, default=0)
+    p_open.add_argument("--max-bytes", type=int, default=None)
     p_open.add_argument("--json", action="store_true", dest="as_json")
 
     p_upd = sub.add_parser("update", help="Apply a versioned latent update (add/remove docs).")
@@ -78,7 +92,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "build":
-        atlas = Atlas.build(
+        with Atlas.build(
             args.source,
             args.out_dir,
             encoder=args.encoder,
@@ -91,65 +105,111 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             verify_source_hashes=not args.skip_hash_check,
             overwrite=args.overwrite,
-        )
-        print(json.dumps(atlas.stats(), indent=2, ensure_ascii=False))
+        ) as atlas:
+            print(json.dumps(atlas.stats(), indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "map":
-        atlas = Atlas.load(args.atlas_dir, pin=args.pin, verify_hashes=False, device=args.device)
-        omap = atlas.map(
-            args.query,
-            k_regions=args.k_regions,
-            bank=args.bank,
-            scan_mode=args.scan_mode,
-            summarizer=args.summarizer,
-            max_representatives=args.max_reps,
-        )
+        with Atlas.load(
+            args.atlas_dir,
+            pin=args.pin,
+            verify_hashes=True,
+            verify_vectors=not args.skip_vector_hash,
+            device=args.device,
+        ) as atlas:
+            omap = atlas.map(
+                args.query,
+                k_regions=args.k_regions,
+                bank=args.bank,
+                scan_mode=args.scan_mode,
+                summarizer=args.summarizer,
+                max_representatives=args.max_reps,
+            )
         if args.as_json:
             print(omap.to_json(indent=2))
         else:
             print(omap.text)
         return 0
 
+    if args.command == "map-many":
+        with Atlas.load(
+            args.atlas_dir,
+            pin=args.pin,
+            verify_hashes=True,
+            verify_vectors=not args.skip_vector_hash,
+            device=args.device,
+        ) as atlas:
+            mmap = atlas.map_many(
+                args.queries,
+                k_regions=args.k_regions,
+                bank=args.bank,
+                scan_mode=args.scan_mode,
+                summarizer=args.summarizer,
+                max_representatives=args.max_reps,
+            )
+        if args.as_json:
+            print(mmap.to_json(indent=2))
+        else:
+            print(mmap.text)
+        return 0
+
     if args.command == "open":
-        atlas = Atlas.load(args.atlas_dir, pin=args.pin, verify_hashes=False)
-        opened = atlas.open(args.pointer, context_bytes=args.context_bytes)
+        with Atlas.load(
+            args.atlas_dir,
+            pin=args.pin,
+            verify_hashes=True,
+            verify_vectors=False,
+            load_vectors=False,
+        ) as atlas:
+            opened = atlas.open(
+                args.pointer,
+                pin=args.pin,
+                context_bytes=args.context_bytes,
+                max_bytes=args.max_bytes,
+            )
         if args.as_json:
             print(json.dumps(opened.to_dict(), indent=2, ensure_ascii=False))
         else:
             print(f"# {opened.pointer} | {opened.title} ({opened.doc_type}, {opened.date or 'undated'}, {opened.status})")
+            print(f"# uri={opened.pointer_uri}")
             print(f"# pin={opened.version_pin[:12]} doc_sha256={opened.doc_sha256[:16]} span_sha256={opened.span_sha256[:16]}")
             print(opened.text)
         return 0
 
     if args.command == "update":
-        atlas = Atlas.load(args.atlas_dir, verify_hashes=True, device=args.device)
-        add_items = list(args.add_file)
-        if args.add_jsonl is not None:
-            add_items.extend(read_jsonl(args.add_jsonl))
-        updated = atlas.update(
-            add=add_items or None,
-            remove=args.remove or None,
-            expected_pin=args.expected_pin,
-            event=args.event,
-        )
-        print(json.dumps(updated.stats(), indent=2, ensure_ascii=False))
+        with Atlas.load(args.atlas_dir, verify_hashes=True, device=args.device) as atlas:
+            add_items = list(args.add_file)
+            if args.add_jsonl is not None:
+                add_items.extend(read_jsonl(args.add_jsonl))
+            with atlas.update(
+                add=add_items or None,
+                remove=args.remove or None,
+                expected_pin=args.expected_pin,
+                event=args.event,
+            ) as updated:
+                print(json.dumps(updated.stats(), indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "info":
-        atlas = Atlas.load(args.atlas_dir, pin=args.pin, verify_hashes=False)
-        print(json.dumps(atlas.stats(), indent=2, ensure_ascii=False))
+        with Atlas.load(
+            args.atlas_dir, pin=args.pin, verify_hashes=True, verify_vectors=False, load_vectors=False
+        ) as atlas:
+            print(json.dumps(atlas.stats(), indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "verify":
-        atlas = Atlas.load(args.atlas_dir, pin=args.pin, verify_hashes=False)
-        receipt = atlas.verify(check_source_blobs=not args.no_source_blobs)
-        print(json.dumps(receipt, indent=2, ensure_ascii=False))
+        with Atlas.load(
+            args.atlas_dir, pin=args.pin, verify_hashes=False, verify_vectors=False, load_vectors=False
+        ) as atlas:
+            receipt = atlas.verify(check_source_blobs=not args.no_source_blobs)
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "history":
-        atlas = Atlas.load(args.atlas_dir, verify_hashes=False)
-        print(json.dumps(atlas.history(), indent=2, ensure_ascii=False))
+        with Atlas.load(
+            args.atlas_dir, verify_hashes=True, verify_vectors=False, load_vectors=False
+        ) as atlas:
+            print(json.dumps(atlas.history(), indent=2, ensure_ascii=False))
         return 0
 
     return 2

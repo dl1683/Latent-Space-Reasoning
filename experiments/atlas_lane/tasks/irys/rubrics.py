@@ -11,7 +11,91 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
 from typing import Any
+
+# Mirror A/bench/schema.py KEY_MATERIAL so standalone rubric/judge dispatch can never leak secrets.
+_KEY_MATERIAL_RE = re.compile(
+    r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16})\b)"
+)
+
+_ALLOWED_CITATION_KEYS: frozenset[str] = frozenset(
+    {"ref", "source", "document_id", "unit_id", "title", "quote", "text", "excerpt", "span", "page"}
+)
+_ALLOWED_EXCERPT_KEYS: frozenset[str] = frozenset(
+    {"document_id", "source", "title", "text_sha256", "excerpt", "truncated"}
+)
+
+
+def _assert_no_key_material(obj: Any, label: str = "judge_payload") -> None:
+    if isinstance(obj, str):
+        if _KEY_MATERIAL_RE.search(obj):
+            raise ValueError(f"{label}: refused secret or private key material")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_key_material(k, label)
+            _assert_no_key_material(v, label)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_no_key_material(item, label)
+
+
+def _sanitize_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(citations, list):
+        raise ValueError("Judge citations must be a list")
+    cleaned: list[dict[str, Any]] = []
+    for entry in citations:
+        if not isinstance(entry, dict):
+            raise ValueError("Each citation entry must be a dict")
+        row: dict[str, Any] = {}
+        for k in _ALLOWED_CITATION_KEYS:
+            if k in entry and entry[k] is not None:
+                v = entry[k]
+                if not isinstance(v, (str, int, float, bool)):
+                    raise ValueError(f"Citation field {k!r} must be a scalar value")
+                row[k] = v
+        if not row:
+            raise ValueError("Citation entry must contain at least one allowlisted field")
+        cleaned.append(row)
+    return cleaned
+
+
+def _sanitize_packet(packet: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    _validate_packet(packet)
+    cleaned: list[dict[str, Any]] = []
+    for entry in packet:
+        row: dict[str, Any] = {}
+        if isinstance(entry.get("need"), str) and entry["need"].strip():
+            row["need"] = entry["need"]
+        if isinstance(entry.get("unresolved"), str) and entry["unresolved"].strip():
+            row["unresolved"] = entry["unresolved"]
+        if isinstance(entry.get("mode"), str) and entry["mode"] in {"all", "any"}:
+            row["mode"] = entry["mode"]
+        if isinstance(entry.get("document_ids"), list):
+            row["document_ids"] = [str(d) for d in entry["document_ids"]]
+        if isinstance(entry.get("missing_document_ids"), list) and entry["missing_document_ids"]:
+            row["missing_document_ids"] = [str(d) for d in entry["missing_document_ids"]]
+        if isinstance(entry.get("omitted_document_ids"), list) and entry["omitted_document_ids"]:
+            row["omitted_document_ids"] = [str(d) for d in entry["omitted_document_ids"]]
+        if isinstance(entry.get("excerpts"), list):
+            clean_ex: list[dict[str, Any]] = []
+            for ex in entry["excerpts"]:
+                if not isinstance(ex, dict):
+                    raise ValueError("Packet excerpt entry must be a dict")
+                ex_row = {
+                    k: ex[k]
+                    for k in _ALLOWED_EXCERPT_KEYS
+                    if k in ex and isinstance(ex[k], (str, int, float, bool))
+                }
+                clean_ex.append(ex_row)
+            row["excerpts"] = clean_ex
+        cleaned.append(row)
+    return cleaned
 
 
 CORE_REFERENCE_FREE_POLICY = (
@@ -274,6 +358,13 @@ def _validate_packet(packet: list[dict[str, Any]]) -> list[str]:
 
 HYDROGEN_MODEL = "gemini-4-hydrogen-medium"
 HYDROGEN_SCORES: tuple[str, ...] = ("grounded", "correctness", "usefulness")
+HYDROGEN_MAX_ITEM_UTF16_BYTES = 48_000
+HYDROGEN_MAX_CMD_UTF16_BYTES = 54_000
+_HYDROGEN_CMD_OVERHEAD_UTF16_BYTES = 4_000
+EXTERNAL_JUDGE_ALLOWED_SOURCES: frozenset[str] = frozenset({"datadog", "servicenow"})
+KNOWN_SOURCES: frozenset[str] = frozenset(
+    {"datadog", "servicenow", "gemini-cli", "latent-space", "mapu", "animations"}
+)
 CLAIM_NEED_CREDIT: dict[str, float] = {
     "answered": 1.0,
     "partial": 0.5,
@@ -281,6 +372,37 @@ CLAIM_NEED_CREDIT: dict[str, float] = {
     "missed": 0.0,
     "fabricated": 0.0,
 }
+
+
+def _policy_external_judge_ok(task_id: str) -> bool:
+    """Derive canonical external-judge eligibility from task_id source provenance."""
+    if not isinstance(task_id, str) or "/" not in task_id:
+        raise ValueError(f"Expected '<source>/<task>' task_id, got {task_id!r}")
+    src = task_id.split("/", 1)[0]
+    if src not in KNOWN_SOURCES:
+        raise ValueError(f"Unknown Stage-2 source in task_id: {task_id!r}")
+    return src in EXTERNAL_JUDGE_ALLOWED_SOURCES
+
+
+def _assert_payload_transport_policy(
+    task_id: str,
+    declared_external_ok: bool,
+    *,
+    external_transport: bool,
+) -> bool:
+    """Enforce source-derived external transport policy (never trusts caller-escalated flags)."""
+    policy_ok = _policy_external_judge_ok(task_id)
+    if bool(declared_external_ok) != policy_ok:
+        raise ValueError(
+            f"Declared external_judge_ok={declared_external_ok} for {task_id!r} "
+            f"disagrees with canonical source policy {policy_ok}"
+        )
+    if external_transport and not policy_ok:
+        raise PermissionError(
+            f"External judge transport refused for {task_id!r} (external_judge_ok=False). "
+            "Use a local judge transport only."
+        )
+    return policy_ok
 
 
 def build_judge_payload(
@@ -294,8 +416,10 @@ def build_judge_payload(
     packet: list[dict[str, Any]],
     rubric: str,
     exemplar: dict[str, Any] | None = None,
-    external_judge_ok: bool = False,
+    external_judge_ok: bool | None = None,
     external_transport: bool = False,
+    staged_generation: str | None = None,
+    expected_exemplar_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Assemble an isolated, reference-free judge packet.
 
@@ -304,16 +428,16 @@ def build_judge_payload(
     exemplar text) and the Antigravity Hydrogen blind item (``to_hydrogen_item``)
     from the full rubric/calibration envelope.
 
-    Enforces ``external_judge_ok`` when ``external_transport=True``. When an
-    exemplar is supplied, verifies exact ``task_id``,
-    ``corpus_snapshot_sha256``, ``mode='exemplar_only'``,
-    ``non_prescriptive=True``, and cryptographic SHA-256 of ``text``.
+    Enforces canonical source-derived ``external_judge_ok`` policy (never trusting
+    caller-escalated flags). When an exemplar is supplied, verifies exact ``task_id``,
+    ``corpus_snapshot_sha256``, ``mode='exemplar_only'``, ``non_prescriptive=True``,
+    cryptographic SHA-256 of ``text``, optional ``expected_exemplar_sha256``, and
+    ensures exemplar text does not leak inside ``citations`` or ``packet``.
     """
-    if external_transport and not external_judge_ok:
-        raise PermissionError(
-            f"External judge transport refused for {task_id!r} (external_judge_ok=False). "
-            "Use a local judge transport only."
-        )
+    policy_ok = _policy_external_judge_ok(task_id)
+    if external_judge_ok is None:
+        external_judge_ok = policy_ok
+    _assert_payload_transport_policy(task_id, bool(external_judge_ok), external_transport=external_transport)
     if not isinstance(key, str) or not key.strip():
         raise ValueError("Judge payload requires a non-empty anonymous 'key'")
     _validate_packet(packet)
@@ -329,9 +453,10 @@ def build_judge_payload(
         "key": key,
         "task_id": task_id,
         "corpus_snapshot_sha256": corpus_snapshot_sha256,
+        "staged_generation": staged_generation,
         "grading_mode": "reference_free",
         "judge_model_default": HYDROGEN_MODEL,
-        "external_judge_ok": bool(external_judge_ok),
+        "external_judge_ok": policy_ok,
         "question": question,
         "answer": answer,
         "citations": citations,
@@ -350,6 +475,11 @@ def build_judge_payload(
                 "Exemplar corpus_snapshot_sha256 mismatch: "
                 f"expected {corpus_snapshot_sha256!r}, got {exemplar.get('corpus_snapshot_sha256')!r}"
             )
+        if staged_generation is not None and exemplar.get("staged_generation") != staged_generation:
+            raise ValueError(
+                "Exemplar staged_generation mismatch: "
+                f"expected {staged_generation!r}, got {exemplar.get('staged_generation')!r}"
+            )
         if exemplar.get("mode") != "exemplar_only" or exemplar.get("non_prescriptive") is not True:
             raise ValueError("Exemplar must declare mode='exemplar_only' and non_prescriptive=True")
         ex_text = exemplar.get("text")
@@ -358,6 +488,10 @@ def build_judge_payload(
         ex_sha = exemplar.get("sha256")
         if not isinstance(ex_sha, str) or len(ex_sha) != 64:
             raise ValueError("Loaded exemplar must carry a valid 64-hex SHA-256 digest")
+        if expected_exemplar_sha256 is not None and ex_sha != expected_exemplar_sha256:
+            raise ValueError(
+                f"Exemplar digest disagrees with trusted pin: expected {expected_exemplar_sha256[:12]}, got {ex_sha[:12]}"
+            )
         actual_sha = sha256(ex_text.encode("utf-8")).hexdigest()
         if actual_sha != ex_sha:
             raise ValueError(
@@ -369,10 +503,12 @@ def build_judge_payload(
             "non_prescriptive": True,
             "task_id": task_id,
             "corpus_snapshot_sha256": corpus_snapshot_sha256,
+            "staged_generation": staged_generation or exemplar.get("staged_generation"),
             "section": exemplar.get("section"),
             "sha256": ex_sha,
             "text": ex_text,
         }
+    _assert_no_key_material(payload, f"{task_id}.judge_payload")
     return payload
 
 
@@ -383,23 +519,149 @@ def to_e2e_claim_case(
 ) -> dict[str, Any]:
     """Return an allowlisted case dict for ``e2e_grade.score_claims`` (never includes exemplar text).
 
-    Enforces ``external_judge_ok`` before exporting to an external transport.
+    Enforces canonical source-derived ``external_judge_ok``, reconstructs nested citations
+    and packet fields from typed allowlists, and screens all outbound text for ``KEY_MATERIAL``.
     """
-    if external_transport and not bool(payload.get("external_judge_ok")):
-        raise PermissionError(
-            f"External judge transport refused for {payload.get('task_id')!r} "
-            "(external_judge_ok=False). Use a local judge transport only."
-        )
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str):
+        raise ValueError("Judge payload must carry canonical 'task_id' for transport policy enforcement")
+    _assert_payload_transport_policy(
+        task_id,
+        bool(payload.get("external_judge_ok")),
+        external_transport=external_transport,
+    )
     base = payload.get("scored_case") if isinstance(payload.get("scored_case"), dict) else payload
     case = {
-        "key": base["key"],
-        "question": base["question"],
-        "answer": base["answer"],
-        "citations": base["citations"],
-        "packet": base["packet"],
+        "key": str(base["key"]),
+        "question": str(base["question"]),
+        "answer": str(base["answer"]),
+        "citations": _sanitize_citations(base["citations"]),
+        "packet": _sanitize_packet(base["packet"]),
     }
-    _validate_packet(case["packet"])
+    _assert_no_key_material(case, f"{task_id}.e2e_claim_case")
     return case
+
+
+def _hydrogen_batch_cmd_utf16_bytes(items: list[dict[str, Any]]) -> int:
+    batch_encoded = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    quoted_cmd = subprocess.list2cmdline(["-p", batch_encoded])
+    return _HYDROGEN_CMD_OVERHEAD_UTF16_BYTES + len(quoted_cmd.encode("utf-16-le"))
+
+
+def _hydrogen_item_u16_sizes(item: dict[str, Any]) -> tuple[int, int]:
+    """Return (raw_item_utf16_bytes, estimated_single_item_cmd_utf16_bytes)."""
+    raw_item = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return (
+        len(raw_item.encode("utf-16-le")),
+        _hydrogen_batch_cmd_utf16_bytes([item]),
+    )
+
+
+def hydrogen_batches(
+    items: list[dict[str, Any]],
+    *,
+    max_batch_size: int = 4,
+    max_cmd_utf16_bytes: int = HYDROGEN_MAX_CMD_UTF16_BYTES,
+) -> list[list[dict[str, Any]]]:
+    """Split blind Hydrogen items into batches strictly under Windows CreateProcess budget."""
+    if max_batch_size < 1:
+        raise ValueError("max_batch_size must be >= 1")
+    out: list[list[dict[str, Any]]] = []
+    group: list[dict[str, Any]] = []
+    for item in items:
+        trial = [*group, item]
+        if len(trial) > max_batch_size or _hydrogen_batch_cmd_utf16_bytes(trial) > max_cmd_utf16_bytes:
+            if not group:
+                raise ValueError(
+                    f"Single Hydrogen blind item {item.get('key')!r} exceeds Windows CreateProcess budget "
+                    f"({_hydrogen_batch_cmd_utf16_bytes([item])} > {max_cmd_utf16_bytes})"
+                )
+            out.append(group)
+            if _hydrogen_batch_cmd_utf16_bytes([item]) > max_cmd_utf16_bytes:
+                raise ValueError(
+                    f"Single Hydrogen blind item {item.get('key')!r} exceeds Windows CreateProcess budget "
+                    f"({_hydrogen_batch_cmd_utf16_bytes([item])} > {max_cmd_utf16_bytes})"
+                )
+            group = [item]
+        else:
+            group = trial
+    if group:
+        out.append(group)
+    return out
+
+
+def _strip_redundant_rubric_scope(rubric: str) -> str:
+    """Drop the repeated 'Expected source scope' list when source_evidence already carries every need."""
+    marker = "\n\nExpected source scope ("
+    idx = rubric.find(marker)
+    if idx == -1:
+        return rubric
+    tail = rubric[idx + 2 :]
+    sep = tail.find("\n\n")
+    if sep == -1:
+        return rubric[:idx].rstrip()
+    return (rubric[:idx].rstrip() + "\n\n" + tail[sep + 2 :].lstrip()).strip()
+
+
+def _compact_source_evidence_for_hydrogen(
+    packet: list[dict[str, Any]],
+    *,
+    max_total_chars: int = 10_000,
+    include_excerpts: bool = True,
+    max_doc_ids_per_need: int | None = None,
+    max_need_chars: int | None = None,
+) -> list[dict[str, Any]]:
+    """Keep Hydrogen blind items well below Windows CreateProcess 32,767 UTF-16 code-unit limit."""
+    if not packet:
+        return []
+    total_excerpts = sum(
+        len(entry["excerpts"])
+        for entry in packet
+        if isinstance(entry.get("excerpts"), list)
+    )
+    per_ex_chars = (max_total_chars // max(1, total_excerpts)) if (include_excerpts and max_total_chars > 0) else 0
+    emit_excerpts = include_excerpts and per_ex_chars >= 24
+
+    compact: list[dict[str, Any]] = []
+    for entry in packet:
+        row: dict[str, Any] = {}
+        if "need" in entry:
+            need_txt = str(entry["need"])
+            row["need"] = need_txt[:max_need_chars] if (max_need_chars and len(need_txt) > max_need_chars) else need_txt
+        if "unresolved" in entry:
+            unres_txt = str(entry["unresolved"])
+            row["unresolved"] = (
+                unres_txt[:max_need_chars] if (max_need_chars and len(unres_txt) > max_need_chars) else unres_txt
+            )
+        if "mode" in entry:
+            row["mode"] = entry["mode"]
+
+        doc_ids = list(entry.get("document_ids") or [])
+        excerpts_raw = entry.get("excerpts") if isinstance(entry.get("excerpts"), list) else []
+        excerpt_doc_ids = [ex.get("document_id") for ex in excerpts_raw if isinstance(ex, dict)]
+
+        if emit_excerpts and excerpts_raw:
+            trimmed_ex = []
+            for ex in excerpts_raw:
+                txt = str(ex.get("excerpt", ""))
+                trimmed_ex.append(
+                    {
+                        "document_id": ex.get("document_id"),
+                        "excerpt": txt[:per_ex_chars],
+                        "truncated": bool(ex.get("truncated")) or len(txt) > per_ex_chars,
+                    }
+                )
+            row["excerpts"] = trimmed_ex
+
+        # Omit document_ids when excerpts already enumerate the exact same document_id list.
+        if doc_ids and (not emit_excerpts or doc_ids != excerpt_doc_ids):
+            if max_doc_ids_per_need is not None and len(doc_ids) > max_doc_ids_per_need:
+                row["document_ids"] = doc_ids[:max_doc_ids_per_need]
+                row["document_count"] = len(doc_ids)
+            else:
+                row["document_ids"] = doc_ids
+        compact.append(row)
+    return compact
 
 
 def to_hydrogen_item(
@@ -407,22 +669,58 @@ def to_hydrogen_item(
     *,
     external_transport: bool = False,
     include_rubric: bool = True,
+    max_source_evidence_chars: int = 10_000,
 ) -> dict[str, Any]:
     """Return an allowlisted blind item for ``A/e2e0/hydrogen.py`` (``gemini-4-hydrogen-medium``).
 
-    Never includes exemplar text. Enforces ``external_judge_ok`` when ``external_transport=True``.
+    Never includes exemplar text. Enforces source-derived ``external_judge_ok`` when
+    ``external_transport=True``, and progressively compacts ``source_evidence`` (and
+    redundant rubric scope lists if needed) so even 36-group tasks stay strictly under
+    ``hydrogen.py``'s 58,000-byte Windows CreateProcess command budget. Raises
+    ``ValueError`` if a single item's question/answer/citations alone still exceed the cap.
     """
     case = to_e2e_claim_case(payload, external_transport=external_transport)
-    item: dict[str, Any] = {
-        "key": case["key"],
-        "question": case["question"],
-        "answer": case["answer"],
-        "citations": case["citations"],
-        "source_evidence": case["packet"],
-    }
-    if include_rubric and isinstance(payload.get("rubric"), str) and payload["rubric"].strip():
-        item["rubric"] = payload["rubric"]
-    return item
+    raw_rubric = payload.get("rubric") if (include_rubric and isinstance(payload.get("rubric"), str) and payload["rubric"].strip()) else None
+    concise_rubric = _strip_redundant_rubric_scope(raw_rubric) if raw_rubric else None
+
+    stages: list[tuple[int, bool, int | None, int | None, str | None]] = [
+        (max_source_evidence_chars, True, None, None, raw_rubric),
+        (max_source_evidence_chars, True, None, None, concise_rubric),
+        (min(max_source_evidence_chars, 6_000), True, None, None, concise_rubric),
+        (min(max_source_evidence_chars, 3_000), True, None, None, concise_rubric),
+        (min(max_source_evidence_chars, 1_500), True, 5, None, concise_rubric),
+        (0, False, 5, None, concise_rubric),
+        (0, False, 5, None, None),
+        (0, False, 3, 120, None),
+    ]
+
+    last_sizes = (0, 0)
+    for budget, use_ex, max_docs, max_need, rubric_val in stages:
+        item: dict[str, Any] = {
+            "key": case["key"],
+            "question": case["question"],
+            "answer": case["answer"],
+            "citations": case["citations"],
+            "source_evidence": _compact_source_evidence_for_hydrogen(
+                case["packet"],
+                max_total_chars=budget,
+                include_excerpts=use_ex,
+                max_doc_ids_per_need=max_docs,
+                max_need_chars=max_need,
+            ),
+        }
+        if rubric_val:
+            item["rubric"] = rubric_val
+        raw_u16, cmd_u16 = _hydrogen_item_u16_sizes(item)
+        last_sizes = (raw_u16, cmd_u16)
+        if raw_u16 <= HYDROGEN_MAX_ITEM_UTF16_BYTES and cmd_u16 <= HYDROGEN_MAX_CMD_UTF16_BYTES:
+            return item
+
+    raise ValueError(
+        f"Hydrogen blind item for {case['key']!r} still exceeds Windows CreateProcess budget after compaction "
+        f"(raw_utf16={last_sizes[0]}, est_cmd_utf16={last_sizes[1]}, limit={HYDROGEN_MAX_CMD_UTF16_BYTES}); "
+        "trim candidate answer/citations or use a stdin-capable grader."
+    )
 
 
 def enforce_claim_adjudication(raw: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
@@ -432,7 +730,9 @@ def enforce_claim_adjudication(raw: dict[str, Any], case: dict[str, Any]) -> dic
       entry in ``case['packet']`` carries an ``unresolved`` marker.
     - ``false_closure=True`` forces ``complete=False`` and caps ``grounded <= 4``.
     - Zero reopened citations on substantive resolvable claims caps ``grounded <= 3``.
-    - Populates concrete ``dimension_scores`` aligned with ``SCORING_DIMENSIONS``.
+    - Populates concrete ``dimension_scores`` aligned with ``SCORING_DIMENSIONS``
+      (leaving ``expert_reasoning_and_usefulness`` as ``None`` when the claim-only
+      schema did not score usefulness directly).
     """
     packet = case["packet"]
     labels = _validate_packet(packet)
@@ -501,10 +801,17 @@ def enforce_claim_adjudication(raw: dict[str, Any], case: dict[str, Any]) -> dic
     if unsupported:
         epistemic_score = max(0.0, epistemic_score - 2.0 * unsupported)
 
+    usefulness_raw = raw.get("usefulness")
+    usefulness_score = (
+        round(float(usefulness_raw), 2)
+        if isinstance(usefulness_raw, (int, float)) and not isinstance(usefulness_raw, bool)
+        else None
+    )
+
     dimension_scores = {
         "grounding_and_factual_exactness": round(grounded, 2),
         "obligation_coverage": round(10.0 * mean_credit, 2),
-        "expert_reasoning_and_usefulness": round(min(grounded, 10.0 * mean_credit), 2),
+        "expert_reasoning_and_usefulness": usefulness_score,
         "epistemic_hygiene_and_no_false_closure": round(epistemic_score, 2),
     }
 
@@ -531,16 +838,27 @@ def score_claims_guarded(
 ) -> dict[str, Any]:
     """Transport-gated wrapper around ``e2e_grade.score_claims`` with post-adjudication invariants.
 
-    Enforces ``external_judge_ok`` immediately before dispatch, serializes ONLY the
-    allowlisted claim case (no exemplar text), and applies ``enforce_claim_adjudication``.
+    Enforces canonical source-derived ``external_judge_ok`` immediately before dispatch,
+    serializes ONLY the allowlisted claim case (no exemplar text), and applies
+    ``enforce_claim_adjudication``.
     """
     case = to_e2e_claim_case(payload, external_transport=external_transport)
     raw = score_fn(case, model, receipt, max_cost=max_cost)
     return enforce_claim_adjudication(raw, case)
 
 
-def validate_hydrogen_grade(grade: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize a ``gemini-4-hydrogen-medium`` blind grade against policy caps."""
+def validate_hydrogen_grade(
+    grade: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    require_false_closure: bool = False,
+) -> dict[str, Any]:
+    """Validate and normalize a ``gemini-4-hydrogen-medium`` blind grade against policy caps.
+
+    Citation-free answers are exempt from the ``grounded <= 3`` cap ONLY when EVERY need in
+    ``item['source_evidence']`` is marked ``unresolved`` (mixed packets with any resolvable
+    need still enforce the cap).
+    """
     if not isinstance(grade, dict):
         raise ValueError("Hydrogen grade must be a dict")
     if grade.get("key") != item.get("key"):
@@ -551,16 +869,21 @@ def validate_hydrogen_grade(grade: dict[str, Any], item: dict[str, Any]) -> dict
         val = grade.get(field)
         if type(val) is not int or not 0 <= val <= 10:
             raise ValueError(f"Invalid Hydrogen score {field!r}: {val!r}")
-    false_closure = bool(grade.get("false_closure", False))
+    if require_false_closure and "false_closure" not in grade:
+        raise ValueError("Hydrogen grade missing required boolean 'false_closure' field")
     if "false_closure" in grade and type(grade["false_closure"]) is not bool:
         raise ValueError("Hydrogen grade 'false_closure' must be a bool when present")
+    false_closure = bool(grade.get("false_closure", False))
 
     grounded = int(grade["grounded"])
     complete = bool(grade["complete"])
     source_ev = item.get("source_evidence", [])
-    has_unresolved = any(isinstance(e, dict) and bool(e.get("unresolved")) for e in source_ev)
+    all_unresolved = bool(source_ev) and all(
+        isinstance(e, dict) and isinstance(e.get("unresolved"), str) and bool(e["unresolved"].strip())
+        for e in source_ev
+    )
     no_citation_capped = False
-    if not item.get("citations") and not has_unresolved and grounded > 3:
+    if not item.get("citations") and not all_unresolved and grounded > 3:
         grounded = 3
         complete = False
         no_citation_capped = True
@@ -579,3 +902,73 @@ def validate_hydrogen_grade(grade: dict[str, Any], item: dict[str, Any]) -> dict
         "no_citation_capped": no_citation_capped,
         "false_closure_capped": false_closure_capped,
     }
+
+
+def grade_hydrogen_guarded(
+    payloads: list[dict[str, Any]],
+    directory: Any,
+    *,
+    assess_fn: Any,
+    external_transport: bool = True,
+    include_rubric: bool = True,
+    max_batch_size: int = 4,
+    require_false_closure: bool = False,
+) -> list[dict[str, Any]]:
+    """Transport-gated, batch-budgeted wrapper around ``A/e2e0/hydrogen.assess``.
+
+    Verifies source-derived ``external_judge_ok`` and ``KEY_MATERIAL`` screening on EVERY
+    payload before converting to allowlisted, budget-bounded Hydrogen items (never sending
+    exemplar text), splits multi-item lists into Windows CreateProcess-safe batches via
+    ``hydrogen_batches``, validates/caps every returned grade, and persists
+    ``validated_grades.json`` when ``directory`` is an existing directory path.
+    """
+    if not payloads:
+        raise ValueError("grade_hydrogen_guarded requires at least one payload")
+    items: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for payload in payloads:
+        item = to_hydrogen_item(
+            payload,
+            external_transport=external_transport,
+            include_rubric=include_rubric,
+        )
+        _assert_no_key_material(item, f"{payload.get('task_id', 'item')}.hydrogen_item")
+        if item["key"] in by_key:
+            raise ValueError(f"Duplicate blind key in Hydrogen batch: {item['key']!r}")
+        by_key[item["key"]] = item
+        items.append(item)
+
+    batches = hydrogen_batches(items, max_batch_size=max_batch_size)
+    seen_keys: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    base_dir = Path(directory) if isinstance(directory, (str, Path)) else None
+    for idx, batch in enumerate(batches, 1):
+        if len(batches) == 1 or base_dir is None:
+            batch_dir = directory
+        else:
+            batch_dir = base_dir / f"batch-{idx:02d}"
+            batch_dir.mkdir(parents=True, exist_ok=True)
+        raw_grades = assess_fn(batch, batch_dir)
+        expected_batch_keys = {it["key"] for it in batch}
+        if not isinstance(raw_grades, list) or len(raw_grades) != len(batch):
+            raise ValueError("Hydrogen assess_fn returned mismatched grade roster length")
+        for raw in raw_grades:
+            key = raw.get("key") if isinstance(raw, dict) else None
+            if key not in expected_batch_keys or key in seen_keys:
+                raise ValueError(f"Hydrogen assess_fn returned unknown or duplicate key: {key!r}")
+            seen_keys.add(key)
+            validated.append(
+                validate_hydrogen_grade(
+                    raw,
+                    by_key[key],
+                    require_false_closure=require_false_closure,
+                )
+            )
+
+    if base_dir is not None and base_dir.is_dir():
+        out_path = base_dir / "validated_grades.json"
+        out_path.write_text(
+            json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return validated

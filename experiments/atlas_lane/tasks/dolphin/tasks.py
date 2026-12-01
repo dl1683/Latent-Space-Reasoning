@@ -1444,11 +1444,27 @@ def _ensure_cli_isolation_dir(base: Path | None = None) -> tuple[Path, Path]:
     if not empty_mcp.exists():
         empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
 
-    # Runtime-enforced Antigravity PreToolUse hook: hard-denies EVERY tool call
-    # BEFORE execution (even under --dangerously-skip-permissions) and logs any
-    # attempted tool call to DOLPHIN_HOOK_LOG so the caller rejects the turn.
+    # Runtime-enforced Antigravity lifecycle hooks:
+    # 1) SessionStart heartbeat proves .agents/hooks.json actually loaded in the child agy CLI;
+    # 2) PreToolUse hard-denies EVERY tool call BEFORE execution (even under
+    #    --dangerously-skip-permissions) and logs any attempted tool call to DOLPHIN_HOOK_LOG.
     agents_dir = cli_dir / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
+    session_script = agents_dir / "session_start_probe.py"
+    session_src = (
+        "import json, os\n"
+        "log_path = os.environ.get('DOLPHIN_SESSION_START_LOG')\n"
+        "uid = os.environ.get('DOLPHIN_ATTEMPT_UID', '')\n"
+        "if log_path:\n"
+        "    try:\n"
+        "        with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps({'event': 'SessionStart', 'attempt_uid': uid}) + '\\n')\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('{}')\n"
+    )
+    if not session_script.exists() or session_script.read_text(encoding="utf-8") != session_src:
+        session_script.write_text(session_src, encoding="utf-8")
     deny_script = agents_dir / "deny_all_tools.py"
     deny_src = (
         "import json, os, sys\n"
@@ -1466,6 +1482,13 @@ def _ensure_cli_isolation_dir(base: Path | None = None) -> tuple[Path, Path]:
         deny_script.write_text(deny_src, encoding="utf-8")
     hooks_cfg = {
         "dolphin-deny-all-tools": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f'"{sys.executable}" "{session_script}"',
+                    "timeout": 10,
+                }
+            ],
             "PreToolUse": [
                 {
                     "matcher": "*",
@@ -1477,7 +1500,7 @@ def _ensure_cli_isolation_dir(base: Path | None = None) -> tuple[Path, Path]:
                         }
                     ],
                 }
-            ]
+            ],
         }
     }
     hooks_path = agents_dir / "hooks.json"
@@ -1584,7 +1607,14 @@ def _write_receipt_atomic(path: Path, data: Any) -> None:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for _attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or _attempt == 7:
+                    raise
+                time.sleep(0.02 * (2 ** min(_attempt, 4)))
     except BaseException:
         try:
             tmp.unlink(missing_ok=True)
@@ -1660,6 +1690,34 @@ def _validate_dolphin_judge_json(
     return parsed
 
 
+_USAGE_COUNTER_KEYS: tuple[str, ...] = (
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "total_tokens",
+)
+
+
+def _validate_judge_usage_dict(usage_raw: Any) -> dict[str, int] | None:
+    """Validate optional judge usage object; reject non-int, bool, or negative token counts."""
+    if usage_raw is None:
+        return None
+    if not isinstance(usage_raw, dict):
+        raise ValueError(f"Hydrogen usage field must be an object or null, got {type(usage_raw).__name__}")
+    clean: dict[str, int] = {}
+    for k in _USAGE_COUNTER_KEYS:
+        if k not in usage_raw or usage_raw[k] is None:
+            continue
+        v = usage_raw[k]
+        if type(v) is not int or v < 0:
+            raise ValueError(f"Hydrogen usage[{k!r}] must be a non-negative int, got {v!r}")
+        clean[k] = v
+    return clean
+
+
 def _hydrogen_cli_judge_call(
     system_prompt: str,
     user_prompt: str,
@@ -1675,17 +1733,18 @@ def _hydrogen_cli_judge_call(
     """Run DolphinBench's exact v1/v2 judge prompt via Antigravity Hydrogen CLI.
 
     Defense-in-depth isolation and audit guarantees:
-      - installs a workspace ``.agents/hooks.json`` ``PreToolUse`` hook
-        (``matcher: "*" -> decision: "deny"``) inside an isolated empty working
-        directory so EVERY tool call is hard-blocked before execution even
-        under ``--dangerously-skip-permissions``;
-      - passes a per-launch ``DOLPHIN_HOOK_LOG`` sentinel and rejects any
-        attempt where a tool invocation was even attempted;
+      - installs workspace ``.agents/hooks.json`` with BOTH a ``SessionStart``
+        heartbeat probe (verifying the hook engine actually loaded for that
+        exact launch) AND a ``PreToolUse`` hook (``matcher: "*" -> decision:
+        "deny"``) hard-blocking EVERY tool call before execution even under
+        ``--dangerously-skip-permissions``;
+      - rejects any launch where ``SessionStart`` did not fire OR where any
+        tool call was attempted;
       - enforces the Windows CreateProcess UTF-16 command limit before launch;
-      - rejects duplicate JSON keys and non-finite numbers on both envelope and
-        verdict JSON, and requires exact integer ``num_turns == 1``;
+      - rejects duplicate JSON keys, non-finite numbers, malformed/negative
+        ``usage`` counters, and non-int ``num_turns != 1`` inside the retry loop;
       - records EVERY subprocess launch under a unique attempt ID (retaining
-        parsed envelope, usage, response, and validation error) and aggregates
+        parsed envelope, validated usage, response, and error) and aggregates
         attempt counts and token usage strictly from those records.
     """
     if not isinstance(model, str) or not model.strip():
@@ -1723,6 +1782,7 @@ def _hydrogen_cli_judge_call(
     for attempt in range(1, max_attempts + 1):
         started = time.monotonic()
         attempt_uid = uuid.uuid4().hex[:8]
+        session_log = cli_dir / ".agents" / f"session_start_{attempt_uid}.jsonl"
         hook_log = cli_dir / ".agents" / f"hook_log_{attempt_uid}.jsonl"
         attempt_receipt_path = (
             receipt_path.with_name(f"{receipt_path.stem}_attempt{attempt}_{attempt_uid}{receipt_path.suffix}")
@@ -1738,6 +1798,8 @@ def _hydrogen_cli_judge_call(
         }
         try:
             env = dict(os.environ)
+            env["DOLPHIN_ATTEMPT_UID"] = attempt_uid
+            env["DOLPHIN_SESSION_START_LOG"] = str(session_log)
             env["DOLPHIN_HOOK_LOG"] = str(hook_log)
             proc = subprocess.run(
                 cmd,
@@ -1753,6 +1815,21 @@ def _hydrogen_cli_judge_call(
             receipt["wall_seconds"] = elapsed
             receipt["stderr_bytes"] = len(proc.stderr)
 
+            session_hook_verified = False
+            if session_log.is_file():
+                for ln in session_log.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        rec = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("event") == "SessionStart" and rec.get("attempt_uid") == attempt_uid:
+                        session_hook_verified = True
+                        break
+            receipt["hooks_verified"] = session_hook_verified
+
             tool_attempts_logged = 0
             if hook_log.is_file():
                 lines = [ln for ln in hook_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
@@ -1763,16 +1840,23 @@ def _hydrogen_cli_judge_call(
             if not isinstance(envelope, dict):
                 raise ValueError("Hydrogen CLI returned non-object JSON envelope")
             response_text = envelope.get("response", "")
+            raw_usage = envelope.get("usage")
             receipt.update(
                 {
                     "status": envelope.get("status"),
                     "num_turns": envelope.get("num_turns"),
                     "conversation_id": envelope.get("conversation_id"),
                     "duration_seconds": envelope.get("duration_seconds"),
-                    "usage": envelope.get("usage"),
+                    "raw_usage": raw_usage,
                     "response": response_text,
                 }
             )
+            validated_usage = _validate_judge_usage_dict(raw_usage)
+            receipt["usage"] = validated_usage
+            if not session_hook_verified:
+                raise ValueError(
+                    "Hydrogen isolation hooks did not fire (missing SessionStart sentinel); refusing unverified run"
+                )
             if tool_attempts_logged > 0:
                 raise ValueError(
                     f"Hydrogen attempted {tool_attempts_logged} blocked tool call(s) during grading"
@@ -1816,17 +1900,18 @@ def _hydrogen_cli_judge_call(
             if usage_sink is not None:
                 usage_sink.append(receipt)
         finally:
-            try:
-                hook_log.unlink(missing_ok=True)
-            except OSError:
-                pass
+            for tmp_log in (session_log, hook_log):
+                try:
+                    tmp_log.unlink(missing_ok=True)
+                except OSError:
+                    pass
     raise RuntimeError(
         f"Hydrogen judge ({model}) failed after {max_attempts} attempt(s): {last_error}"
     ) from last_error
 
 
 def _aggregate_judge_usage(receipts: list[dict[str, Any]]) -> dict[str, int]:
-    """Sum token usage across all judge CLI launch records (including failed retries)."""
+    """Sum validated non-negative token usage across all judge CLI launch records."""
     totals = {
         "attempts": len(receipts),
         "known_usage_attempts": 0,
@@ -1840,12 +1925,18 @@ def _aggregate_judge_usage(receipts: list[dict[str, Any]]) -> dict[str, int]:
         u = r.get("usage")
         if not isinstance(u, dict):
             continue
+        try:
+            clean = _validate_judge_usage_dict(u)
+        except ValueError:
+            continue
+        if clean is None:
+            continue
         totals["known_usage_attempts"] += 1
-        in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-        cache_tok = int(u.get("cache_read_tokens") or u.get("cache_read_input_tokens") or 0)
-        out_tok = int(u.get("output_tokens") or 0)
-        think_tok = int(u.get("thinking_tokens") or 0)
-        tot_tok = int(u.get("total_tokens") or (in_tok + cache_tok + out_tok))
+        in_tok = clean.get("input_tokens", 0) + clean.get("cache_creation_input_tokens", 0)
+        cache_tok = clean.get("cache_read_tokens", clean.get("cache_read_input_tokens", 0))
+        out_tok = clean.get("output_tokens", 0)
+        think_tok = clean.get("thinking_tokens", 0)
+        tot_tok = clean.get("total_tokens", in_tok + cache_tok + out_tok)
         totals["input_tokens"] += in_tok
         totals["cache_read_tokens"] += cache_tok
         totals["output_tokens"] += out_tok

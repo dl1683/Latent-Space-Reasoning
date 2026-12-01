@@ -121,7 +121,12 @@ def _build_synthetic_projects(root: Path) -> tuple[Path, Path]:
     for q in repo_qbank[:2]:
         tdir = smoke_root / "tasks" / "gemini-cli" / f"q{q['id']}"
         tdir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(snap_dir, tdir / "source_documents")
+        task_snap = tdir / "source_documents"
+        task_snap.mkdir(parents=True, exist_ok=True)
+        # Copy only admitted files; create the forbidden sentinel independently without ever reading it.
+        for admitted_name in ("README.md", "tools.txt"):
+            shutil.copy2(snap_dir / admitted_name, task_snap / admitted_name)
+        (task_snap / "secret_holdout_check.txt").write_text("SHOULD NEVER BE OPENED\n", encoding="utf-8")
         task_obj = {
             "task_id": f"gemini-cli/q{q['id']}",
             "instructions": q["question"],
@@ -207,7 +212,8 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
     def test_schema_import_isolation_with_unrelated_preloaded_schema(self) -> None:
         bench_schema = _load_module_from_path("test_bench_schema_ref", BENCH_SCHEMA_PATH)
         prev_schema = sys.modules.get("schema")
-        prev_cached = sys.modules.pop("atlas_lane_bench_schema", None)
+        alias_names = ("atlas_lane_bench_schema", "bench.schema", "experiments.atlas_lane.bench.schema")
+        prev_aliases = {name: sys.modules.pop(name, None) for name in alias_names}
         try:
             dummy = types.ModuleType("schema")
             dummy.__file__ = str(Path(tempfile.gettempdir()) / "unrelated_schema.py")
@@ -223,8 +229,11 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                 sys.modules["schema"] = prev_schema
             else:
                 sys.modules.pop("schema", None)
-            if prev_cached is not None:
-                sys.modules["atlas_lane_bench_schema"] = prev_cached
+            for name, mod in prev_aliases.items():
+                if mod is not None:
+                    sys.modules[name] = mod
+                else:
+                    sys.modules.pop(name, None)
             sys.modules.pop("test_isolated_irys_tasks", None)
             sys.modules.pop("test_bench_schema_ref", None)
 
@@ -245,6 +254,9 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             "a\\b.txt",
             "a/file.txt:ads",
             "a/CON.txt",
+            "a/CONIN$",
+            "a/CONOUT$",
+            "a/COM\u00b9.txt",
             "a/nul",
             "a/trailingdot.",
             "a/trailingspace ",
@@ -607,6 +619,7 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
         # Verify direct compatibility with A/e2e0/e2e_grade.prepare_item.
         e2e_dir = str(E2E_GRADE_PATH.parent)
         added = False
+        had_judge = "judge" in sys.modules
         if e2e_dir not in sys.path:
             sys.path.insert(0, e2e_dir)
             added = True
@@ -616,6 +629,8 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             if added:
                 sys.path.remove(e2e_dir)
             sys.modules.pop("test_e2e_grade_contract", None)
+            if not had_judge:
+                sys.modules.pop("judge", None)
 
         ex_text = "Reasonable expert exemplar text."
         ex_sha = tasks._sha256_bytes(ex_text.encode("utf-8"))
@@ -745,6 +760,112 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
         self.assertEqual(h_capped["grounded"], 3)
         self.assertFalse(h_capped["complete"])
         self.assertTrue(h_capped["no_citation_capped"])
+
+        # Mixed packet (1 unresolved + 1 resolvable) must STILL enforce no-citation grounding cap <= 3!
+        h_mixed_item = {
+            **h_no_cit_item,
+            "source_evidence": [
+                {"need": "tools_memory.md", "mode": "all", "document_ids": ["tools_memory.md"]},
+                {"need": "missing.md", "unresolved": "missing.md", "mode": "all", "document_ids": []},
+            ],
+        }
+        h_mixed_capped = rubrics.validate_hydrogen_grade(
+            {"key": "cand-01", "grounded": 8, "correctness": 8, "usefulness": 8, "complete": True, "reason": "Mixed."},
+            h_mixed_item,
+        )
+        self.assertEqual(h_mixed_capped["grounded"], 3)
+        self.assertFalse(h_mixed_capped["complete"])
+
+        # grade_hydrogen_guarded enforces source policy (never trusts caller-escalated external_judge_ok=True!)
+        with self.assertRaisesRegex(ValueError, "disagrees with canonical source policy"):
+            rubrics.build_judge_payload(
+                key="cand-escalate",
+                task_id="animations/q1",
+                corpus_snapshot_sha256="snap123",
+                question="Q",
+                answer="A",
+                citations=[],
+                packet=[{"need": "doc.pdf"}],
+                rubric=sec_rubric,
+                external_judge_ok=True,
+                external_transport=True,
+            )
+        with tempfile.TemporaryDirectory() as htmp:
+            hdir = Path(htmp)
+            with self.assertRaises(PermissionError):
+                rubrics.grade_hydrogen_guarded(
+                    [payload],
+                    hdir,
+                    assess_fn=lambda items, d: [],
+                    external_transport=True,
+                )
+            # Stray exemplar/secret fields nested in citations are stripped; KEY_MATERIAL is rejected.
+            dd_payload = rubrics.build_judge_payload(
+                key="dd-01",
+                task_id="datadog/qddog-q001",
+                corpus_snapshot_sha256="snap123",
+                question="Q",
+                answer="A" * 15_000,
+                citations=[{"ref": "E01", "source": "doc.pdf", "text": "snippet", "exemplar": "LEAKED"}],
+                packet=[{"need": "FY2025 Form 10-K", "mode": "all", "document_ids": ["sec/10-K/x.pdf"]}],
+                rubric=sec_rubric,
+                external_judge_ok=True,
+                external_transport=True,
+            )
+            dd_case = rubrics.to_e2e_claim_case(dd_payload, external_transport=True)
+            self.assertNotIn("exemplar", dd_case["citations"][0])
+            with self.assertRaisesRegex(ValueError, "secret or private key material"):
+                rubrics.build_judge_payload(
+                    key="dd-secret",
+                    task_id="datadog/qddog-q001",
+                    corpus_snapshot_sha256="snap123",
+                    question="Q",
+                    answer="Leaked sk-ant-api03-1234567890abcdef",
+                    citations=[],
+                    packet=[{"need": "FY2025 Form 10-K", "mode": "all", "document_ids": ["sec/10-K/x.pdf"]}],
+                    rubric=sec_rubric,
+                    external_judge_ok=True,
+                    external_transport=True,
+                )
+            dd_payload2 = rubrics.build_judge_payload(
+                key="dd-02",
+                task_id="datadog/qddog-q001",
+                corpus_snapshot_sha256="snap123",
+                question="Q",
+                answer="B" * 15_000,
+                citations=[],
+                packet=[{"need": "FY2025 Form 10-K", "mode": "all", "document_ids": ["sec/10-K/x.pdf"]}],
+                rubric=sec_rubric,
+                external_judge_ok=True,
+                external_transport=True,
+            )
+            seen_batches: list[list[dict]] = []
+
+            def _stub_h(items, d):
+                seen_batches.append(items)
+                return [
+                    {"key": it["key"], "grounded": 9, "correctness": 9, "usefulness": 9, "complete": True, "reason": "OK"}
+                    for it in items
+                ]
+
+            graded_h = rubrics.grade_hydrogen_guarded(
+                [dd_payload, dd_payload2],
+                hdir,
+                assess_fn=_stub_h,
+                external_transport=True,
+            )
+            # Two 15,000-char ASCII answers together exceed 54,000 UTF-16 bytes -> MUST split into 2 batches!
+            self.assertEqual(len(seen_batches), 2)
+            self.assertEqual([len(b) for b in seen_batches], [1, 1])
+            self.assertEqual(len(graded_h), 2)
+            by_k = {r["key"]: r for r in graded_h}
+            self.assertEqual(by_k["dd-01"]["judge_model"], rubrics.HYDROGEN_MODEL)
+            self.assertEqual(by_k["dd-01"]["grounded"], 9)
+            self.assertEqual(by_k["dd-02"]["grounded"], 3)
+            self.assertFalse(by_k["dd-02"]["complete"])
+            self.assertTrue(by_k["dd-02"]["no_citation_capped"])
+            self.assertTrue((hdir / "validated_grades.json").is_file())
+        self.assertIsNone(scored["dimension_scores"]["expert_reasoning_and_usefulness"])
 
         # Enforce external transport policy on build_judge_payload and to_e2e_claim_case.
         with self.assertRaises(PermissionError):
@@ -995,7 +1116,20 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                 manifest_path=man_path,
                 verify_hashes=True,
             )
+            c_live = tasks.load_corpus(
+                "animations",
+                source_mode="live",
+                projects_root=projects,
+                animations_root=anim_root,
+                stage_root=stage_root,
+                manifest_path=man_path,
+                verify_hashes=True,
+            )
             self.assertIn("Thin Cover Page", c.documents["03-thin-cover-scan.pdf"].text)
+            self.assertEqual(
+                c.documents["03-thin-cover-scan.pdf"].text,
+                c_live.documents["03-thin-cover-scan.pdf"].text,
+            )
 
     def test_short_mixed_and_watermarked_pdf_ocr_retains_native_text(self) -> None:
         import fitz
@@ -1039,7 +1173,7 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             self.assertIn("559", done["text"])
 
     def test_fresh_process_schema_identity_and_security_edge_cases(self) -> None:
-        # Verify class identity with `is` in BOTH import orders in fresh subprocesses.
+        # Verify class identity with `is` across bare AND qualified import orders in fresh subprocesses.
         code_a = (
             f"import sys; sys.path.insert(0, {str(ATLAS_ROOT / 'bench')!r}); "
             f"import schema as S; sys.path.insert(0, {str(HERE)!r}); import tasks as T; "
@@ -1050,7 +1184,17 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             f"sys.path.insert(0, {str(ATLAS_ROOT / 'bench')!r}); import schema as S; "
             "assert T.Corpus is S.Corpus and T.Task is S.Task and T.Document is S.Document"
         )
-        for script in (code_a, code_b):
+        code_c = (
+            f"import sys; sys.path.insert(0, {str(ATLAS_ROOT)!r}); "
+            f"import bench.schema as S; sys.path.insert(0, {str(HERE)!r}); import tasks as T; "
+            "assert T.Corpus is S.Corpus and T.Task is S.Task and T.Document is S.Document"
+        )
+        code_d = (
+            f"import sys; sys.path.insert(0, {str(HERE)!r}); import tasks as T; "
+            f"sys.path.insert(0, {str(ATLAS_ROOT)!r}); import bench.schema as S; "
+            "assert T.Corpus is S.Corpus and T.Task is S.Task and T.Document is S.Document"
+        )
+        for script in (code_a, code_b, code_c, code_d):
             cp = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True)
             self.assertEqual(cp.returncode, 0, cp.stderr)
 
@@ -1096,7 +1240,8 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
                     verify_hashes=False,
                 )
 
-            # build_independent_packet supports reopened excerpts + explicit unresolved markers.
+            # build_independent_packet supports reopened excerpts + explicit unresolved markers
+            # and marks an 'all' group unresolved if any required document is missing.
             c_gc = tasks.load_corpus(
                 "gemini-cli",
                 projects_root=projects,
@@ -1111,6 +1256,53 @@ class TestSyntheticSecurityAndContracts(unittest.TestCase):
             self.assertNotIn("unresolved", by_need["README.md"])
             self.assertEqual(by_need["tools.txt"]["unresolved"], "tools.txt")
             self.assertEqual(by_need["tools.txt"]["excerpts"], [])
+
+            partial_task = tasks.Task(
+                id="gemini-cli/q1",
+                question=c_gc.tasks[0].question,
+                evidence=(tasks.Evidence("pair", ("README.md", "missing_doc.md"), "all"),),
+                rubric=c_gc.tasks[0].rubric,
+                external_judge_ok=False,
+            )
+            pkt_partial = tasks.build_independent_packet(c_gc, partial_task)
+            self.assertEqual(pkt_partial[0]["unresolved"], "pair")
+            self.assertEqual(pkt_partial[0]["missing_document_ids"], ["missing_doc.md"])
+
+            # KEY_MATERIAL inside task instructions must be rejected at staging AND export!
+            key_str = "AK" + "IA" + "23456789ABCDEFGH"
+            qbank_p = projects / "ant-irys/results/ad_hoc_repo_eval/tasks/gemini-cli-agent-tooling/questions.json"
+            qbank_orig = qbank_p.read_bytes()
+            tj_p = projects / "ant-irys/results/smoke_v3/ad_hoc/tasks/gemini-cli/q1/task.json"
+            tj_orig = tj_p.read_bytes()
+            try:
+                q_arr = json.loads(qbank_orig.decode("utf-8"))
+                q_arr[0]["question"] = f"Check key {key_str}"
+                qbank_p.write_text(json.dumps(q_arr), encoding="utf-8")
+                t_obj = json.loads(tj_orig.decode("utf-8"))
+                t_obj["instructions"] = f"Check key {key_str}"
+                tj_p.write_text(json.dumps(t_obj), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "KEY_MATERIAL"):
+                    tasks.stage_all(
+                        projects_root=projects,
+                        animations_root=anim_root,
+                        stage_root=stage_root,
+                        manifest_path=man_path,
+                        pins_dir=pins_dir,
+                        workers=1,
+                        sources=["gemini-cli"],
+                    )
+            finally:
+                qbank_p.write_bytes(qbank_orig)
+                tj_p.write_bytes(tj_orig)
+
+            # Non-hex staged_generation must be rejected!
+            bad_gen_man = json.loads(man_path.read_text(encoding="utf-8"))
+            bad_gen_man["corpora"]["gemini-cli"]["staged_generation"] = "a" * 31 + "/" + "b" * 32
+            bad_gen_man["corpora"]["gemini-cli"]["staged_relpath"] = (
+                "gemini-cli/" + bad_gen_man["corpora"]["gemini-cli"]["staged_generation"]
+            )
+            with self.assertRaisesRegex(ValueError, "staged_generation"):
+                tasks._validate_manifest_structure(bad_gen_man)
 
 
 class TestLiveIrysStage2TaskSet(unittest.TestCase):
@@ -1219,12 +1411,29 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
             for did in g.ids:
                 self.assertNotRegex(did, r"_q[234]_|q[234]-202|4Q25")
 
-        # q21 must cover all 13 quarters Q1 FY2023 .. Q1 FY2026 (26 IR release/presentation groups) + 10 10-Qs.
+        # q21 must cover all 13 quarters Q1 FY2023 .. Q1 FY2026 (26 IR release/presentation groups) + 10 10-Qs,
+        # AND its compacted Hydrogen blind item must stay safely under Windows CreateProcess 58,000-byte limit!
         q21 = next(t for t in snow.tasks if t.id == "servicenow/q21")
         q21_er_groups = [g for g in q21.evidence if "earnings releases and investor presentations" in g.label]
         q21_10q_groups = [g for g in q21.evidence if "Form 10-Q filings" in g.label]
         self.assertEqual(len(q21_er_groups), 26)
         self.assertEqual(len(q21_10q_groups), 10)
+        q21_pkt = tasks.build_independent_packet(snow, q21)
+        q21_payload = tasks.build_judge_payload(
+            key="sn-q21",
+            task_id=q21.id,
+            corpus_snapshot_sha256=self.manifest["corpora"]["servicenow"]["snapshot_sha256"],
+            question=q21.question,
+            answer="Sample answer [E01].",
+            citations=[{"ref": "E01", "source": q21.evidence[0].ids[0], "text": "snippet"}],
+            packet=q21_pkt,
+            rubric=q21.rubric,
+            external_judge_ok=True,
+            external_transport=True,
+        )
+        q21_h_item = tasks.to_hydrogen_item(q21_payload, external_transport=True)
+        q21_u16_len = len(json.dumps(q21_h_item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-16-le"))
+        self.assertLess(q21_u16_len, 50_000)
 
     def test_subsets_and_filters(self) -> None:
         smoke_all = tasks.load_all(subset="smoke_manifest", verify_hashes=False)
@@ -1308,8 +1517,15 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
             for fentry in pobj["files"]:
                 self.assertTrue(tasks.allowed(Path(fentry["id"])), fentry["id"])
                 self.assertTrue(tasks.allowed(Path(fentry["relpath"])), fentry["relpath"])
-        # Dynamically load every private animations filename and task text from staged/live private storage
-        # outside git and assert ZERO of them appear in git-tracked manifest.json or pins/*.json.
+        # Dynamically load every private animations filename, SHA-256, and task text from private storage
+        # outside git and assert ZERO of them leak into git-tracked manifest.json or pins/*.json.
+        manifest_text = git_blobs[0]
+        public_pin_basenames: set[str] = set()
+        for pin_name in sorted(expected_pins):
+            pobj, _ = tasks._read_verified_json(Path(pin_name), root=HERE / "pins")
+            for fentry in pobj["files"]:
+                public_pin_basenames.add(Path(fentry["id"]).name)
+                public_pin_basenames.add(Path(fentry["relpath"]).name)
         anim_meta = self.manifest["corpora"]["animations"]
         anim_fman = tasks._load_file_manifest(
             "animations",
@@ -1319,7 +1535,9 @@ class TestLiveIrysStage2TaskSet(unittest.TestCase):
         )
         self.assertGreater(len(anim_fman["files"]), 400)
         for fentry in anim_fman["files"]:
-            self.assertNotIn(fentry["id"], combined, f"Private animations filename leaked: {fentry['id']}")
+            self.assertNotIn(fentry["id"], manifest_text, "Private animations filename leaked in manifest.json")
+            self.assertNotIn(fentry["id"], public_pin_basenames, "Private animations filename leaked in public pin")
+            self.assertNotIn(fentry["sha256"], combined, "Private animations file SHA-256 leaked in git artifacts")
         anim_corpus = tasks.load_corpus("animations", source_mode="staged", verify_hashes=True)
         for atask in anim_corpus.tasks:
             self.assertNotIn(atask.question[:48], combined, f"Private animations question leaked: {atask.id}")

@@ -1,79 +1,19 @@
 {
   "corpus_id": "irys/latent-space",
   "doc_count": 7,
-  "excluded_files": [
-    {
-      "reason": "forbidden_or_temp_or_link",
-      "relpath": "evaluate_diffusion_selector_holdout.py.txt"
-    }
-  ],
-  "files": [
-    {
-      "bytes": 167265,
-      "extracted_chars": 167265,
-      "extracted_text_sha256": "5c3745e23539d976ed1f888ad0744aa0f5c6bb8652d91d1b7d5e076cb502c51a",
-      "id": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
-      "relpath": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md",
-      "sha256": "5c3745e23539d976ed1f888ad0744aa0f5c6bb8652d91d1b7d5e076cb502c51a",
-      "title": "DIFFUSION_NATIVE_REASONING_ARCHITECTURE"
-    },
-    {
-      "bytes": 2509,
-      "extracted_chars": 2509,
-      "extracted_text_sha256": "0f832040e1f8de73376d5828b4712e82b48e5fc70a6dfc6f0b24f0344716a013",
-      "id": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md",
-      "relpath": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md",
-      "sha256": "0f832040e1f8de73376d5828b4712e82b48e5fc70a6dfc6f0b24f0344716a013",
-      "title": "DIFFUSION_PHASE_SOURCE_POLICY_AUDIT"
-    },
-    {
-      "bytes": 3363,
-      "extracted_chars": 3363,
-      "extracted_text_sha256": "5eed5ee953f9f01b1449a6e9966d6edefa932b0ec5204bb71eeb99d205e96873",
-      "id": "DIFFUSION_SPEND_POLICY_DECISION.md",
-      "relpath": "DIFFUSION_SPEND_POLICY_DECISION.md",
-      "sha256": "5eed5ee953f9f01b1449a6e9966d6edefa932b0ec5204bb71eeb99d205e96873",
-      "title": "DIFFUSION_SPEND_POLICY_DECISION"
-    },
-    {
-      "bytes": 44109,
-      "extracted_chars": 44109,
-      "extracted_text_sha256": "4bc1fd357526b3ce3e0076de6af2abe3e1af1d38ff2805026f0a5370cc55b146",
-      "id": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
-      "relpath": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md",
-      "sha256": "4bc1fd357526b3ce3e0076de6af2abe3e1af1d38ff2805026f0a5370cc55b146",
-      "title": "LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL"
-    },
-    {
-      "bytes": 59595,
-      "extracted_chars": 59563,
-      "extracted_text_sha256": "6de1393aef999f7afbec46cdc5b1c358a587b663f4d5fb03a76ff8836cfd1737",
-      "id": "README.md",
-      "relpath": "README.md",
-      "sha256": "6de1393aef999f7afbec46cdc5b1c358a587b663f4d5fb03a76ff8836cfd1737",
-      "title": "README"
-    },
-    {
-      "bytes": 19389,
-      "extracted_chars": 19386,
-      "extracted_text_sha256": "eb5166904b6abfe2e022d9d25ccfd46a0496bd1fc47d143f16e4e25357f8f485",
-      "id": "analyze_diffusion_decomposed_selector.py.txt",
-      "relpath": "analyze_diffusion_decomposed_selector.py.txt",
-      "sha256": "ec7c98c835cb55158ee9692d0d5bfd3142a33de1e09b6dfc348ec8294630ac1a",
-      "title": "analyze_diffusion_decomposed_selector.py"
-    },
-    {
-      "bytes": 4206,
-      "extracted_chars": 4203,
-      "extracted_text_sha256": "a51ae2df0d34784b855ca90f7498a09278455acb3bcc9ab0346ee2e0a2c3399a",
-      "id": "test_summarize_diffusion_spend_policy_decision.py.txt",
-      "relpath": "test_summarize_diffusion_spend_policy_decision.py.txt",
-      "sha256": "8569428d302719d9fe83e8d3aa872b89f197fc9984e36e82bcaf3077183c9149",
-      "title": "test_summarize_diffusion_spend_policy_decision.py"
-    }
-  ],
+  "excluded_files_summary": {"by_reason": {"forbidden_or_temp_or_link": 1}, "total": 1},
+  "ocr_doc_count": 0,
   "snapshot_sha256": "43b3aca7869b02e895f0289a773d3fee4679351ad07cd2d23683dfd54526f10a",
   "source_key": "latent-space",
   "total_extracted_chars": 300398,
-  "total_source_bytes": 300436
+  "total_source_bytes": 300436,
+  "files": [
+    {"bytes":167265,"extracted_chars":167265,"extracted_text_sha256":"5c3745e23539d976ed1f888ad0744aa0f5c6bb8652d91d1b7d5e076cb502c51a","extraction_method":"utf8_text","id":"DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md","relpath":"DIFFUSION_NATIVE_REASONING_ARCHITECTURE.md","sha256":"5c3745e23539d976ed1f888ad0744aa0f5c6bb8652d91d1b7d5e076cb502c51a","title":"DIFFUSION_NATIVE_REASONING_ARCHITECTURE"},
+    {"bytes":2509,"extracted_chars":2509,"extracted_text_sha256":"0f832040e1f8de73376d5828b4712e82b48e5fc70a6dfc6f0b24f0344716a013","extraction_method":"utf8_text","id":"DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md","relpath":"DIFFUSION_PHASE_SOURCE_POLICY_AUDIT.md","sha256":"0f832040e1f8de73376d5828b4712e82b48e5fc70a6dfc6f0b24f0344716a013","title":"DIFFUSION_PHASE_SOURCE_POLICY_AUDIT"},
+    {"bytes":3363,"extracted_chars":3363,"extracted_text_sha256":"5eed5ee953f9f01b1449a6e9966d6edefa932b0ec5204bb71eeb99d205e96873","extraction_method":"utf8_text","id":"DIFFUSION_SPEND_POLICY_DECISION.md","relpath":"DIFFUSION_SPEND_POLICY_DECISION.md","sha256":"5eed5ee953f9f01b1449a6e9966d6edefa932b0ec5204bb71eeb99d205e96873","title":"DIFFUSION_SPEND_POLICY_DECISION"},
+    {"bytes":44109,"extracted_chars":44109,"extracted_text_sha256":"4bc1fd357526b3ce3e0076de6af2abe3e1af1d38ff2805026f0a5370cc55b146","extraction_method":"utf8_text","id":"LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md","relpath":"LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL.md","sha256":"4bc1fd357526b3ce3e0076de6af2abe3e1af1d38ff2805026f0a5370cc55b146","title":"LEAN_GPU_DIFFUSION_BENCHMARK_PROTOCOL"},
+    {"bytes":59595,"extracted_chars":59563,"extracted_text_sha256":"6de1393aef999f7afbec46cdc5b1c358a587b663f4d5fb03a76ff8836cfd1737","extraction_method":"utf8_text","id":"README.md","relpath":"README.md","sha256":"6de1393aef999f7afbec46cdc5b1c358a587b663f4d5fb03a76ff8836cfd1737","title":"README"},
+    {"bytes":19389,"extracted_chars":19386,"extracted_text_sha256":"eb5166904b6abfe2e022d9d25ccfd46a0496bd1fc47d143f16e4e25357f8f485","extraction_method":"utf8_text","id":"analyze_diffusion_decomposed_selector.py.txt","relpath":"analyze_diffusion_decomposed_selector.py.txt","sha256":"ec7c98c835cb55158ee9692d0d5bfd3142a33de1e09b6dfc348ec8294630ac1a","title":"analyze_diffusion_decomposed_selector.py"},
+    {"bytes":4206,"extracted_chars":4203,"extracted_text_sha256":"a51ae2df0d34784b855ca90f7498a09278455acb3bcc9ab0346ee2e0a2c3399a","extraction_method":"utf8_text","id":"test_summarize_diffusion_spend_policy_decision.py.txt","relpath":"test_summarize_diffusion_spend_policy_decision.py.txt","sha256":"8569428d302719d9fe83e8d3aa872b89f197fc9984e36e82bcaf3077183c9149","title":"test_summarize_diffusion_spend_policy_decision.py"}
+  ]
 }

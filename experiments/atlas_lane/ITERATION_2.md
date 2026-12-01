@@ -40,3 +40,9 @@ These are small samples; treat them as directional.
 - An LLM reads them and writes a clean, short orientation map.
 - **Phase A (now, zero SGD):** a capable interpreter, with a small local model as the fast alternative.
 - **Phase B (later):** TRAIN a small interpreter (distil the clean maps from Phase A into a small model, for example Qwen3-1.7B/4B or a Sutra donor) so it is fast and cheap. This goes through the adversarial review rounds before any training.
+
+## Corrections from the sentinel (2026-12-01 ~15:35 EST). These supersede the diagnosis above.
+- **Critical bug.** The atlas arm was charged about 650 evidence tokens for its maps, but the FINAL WRITER NEVER SAW THE MAP. The arm was handicapped.
+- **The iteration-1 result is NULL**, not "slightly worse". Same scale for ICICI (33 tasks): search 7.09 against atlas 6.45, W–T–L 11–4–18.
+- **Diagnosis 3 (q23, "a gap misled the harness") is a misdiagnosis.** Diagnosis 4 is wrong too: the map DID surface supersession and the right gap at G4. "Never assert absence" would break G4, so keep calibrated absence statements.
+- **There are three parallel map implementations; consolidate them** onto A/atlas.

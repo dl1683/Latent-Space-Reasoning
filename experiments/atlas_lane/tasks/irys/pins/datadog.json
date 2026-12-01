@@ -1,7 +1,7 @@
 {
   "corpus_id": "irys/datadog",
   "doc_count": 429,
-  "excluded_files": [{"reason": "forbidden_or_temp_or_link", "relpath": "filings/sec/424B4/~$19-09-19_0001193125-19-249577.pdf"}],
+  "excluded_files_summary": {"by_reason": {"forbidden_or_temp_or_link": 1}, "total": 1},
   "ocr_doc_count": 0,
   "snapshot_sha256": "a872cf5c677119760c078bf0a06cc98af1af80d778dd51cff1bc3aa24d057897",
   "source_key": "datadog",

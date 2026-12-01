@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-01T18:39:38.169889+00:00",
+  "updated_utc": "2026-12-01T20:25:35.306834+00:00",
   "data_root": "C:/Users/devan/lsr_atlas_data/enc_full",
   "encoders": {
     "bge_isolated": {
@@ -1094,7 +1094,7 @@
       "status": "in_progress",
       "documents": 17170,
       "units": 4732633,
-      "encoded_units": 941384,
+      "encoded_units": 2640536,
       "roster_sha256": "04b9c3e18af70558a123aad7d752177b58d827f4c987fb18a1909d7b4d810d9c",
       "roster_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/roster.jsonl",
       "array_path": "C:/Users/devan/lsr_atlas_data/enc_full/icici_full/nomic_isolated/vectors.npy",

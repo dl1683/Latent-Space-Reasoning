@@ -247,16 +247,27 @@ def execute(directory, stage, tasks, worlds, encoder, prior=None):
                     if path.is_file():
                         receipts[phase] = read(path)
 
-            def replay(model, prompt, receipt, *, max_cost, schema):
-                saved = receipts[receipt.stem]
-                write(receipt, saved)
-                return saved["structured_output"]
+            replayed, retries = [], []
 
-            replayable = len(receipts) == 4 and all(r.get("structured_output") for r in receipts.values())
+            def resume(model, prompt, receipt, *, max_cost, schema):
+                saved = receipts.get(receipt.stem, {})
+                if saved.get("structured_output") and saved.get("exit_code") == 0 and not saved.get("is_error"):
+                    write(receipt, saved)
+                    replayed.append(receipt.stem)
+                    return saved["structured_output"]
+                try:
+                    return claude(model, prompt, receipt, max_cost=max_cost, schema=schema)
+                except subprocess.TimeoutExpired:
+                    retries.append(receipt.stem)
+                    return claude(model, prompt, receipt, max_cost=max_cost, schema=schema)
+
             result = episode(arm, world, encoder, meter, task["question"], episodes / key,
-                             transport=replay if replayable else claude)
-            if replayable:
+                             transport=resume if prior is not None else claude)
+            if replayed:
                 result["replayed_writer_key"] = prior_row["key"]
+                result["replayed_writer_stages"] = replayed
+            if retries:
+                result["writer_timeout_retries"] = retries
             delivered = set(result["rows"])
             result.update({"arm": arm, "panel": task["panel"], "task": task["id"], "key": key,
                            "writer_usage": provider_usage(episodes / key),
@@ -317,7 +328,7 @@ def prepare(directory, prepared, fixture, icici=None, prior=None):
     files.update({str(path.resolve()): digest(path) for path in assets})
     directory.mkdir()
     write(directory / "FREEZE.json", {"files": files, "prepared": str(prepared), "fixture": str(fixture),
-          "icici": str(icici) if icici else None, "prior_stage0": str(prior) if prior else None,
+          "icici": str(icici) if icici else None, "prior_stage": str(prior) if prior else None,
           "inherited_freeze": old["freeze_sha256"],
           "tasks": TASK_IDS, "arms": ARMS, "seed": SEED, "orientation_neighbours": NEIGHBOURS,
           "orientation_regions": REGIONS, "tool_call_cap": CALL_CAP, "map_token_cap": MAP_TOKEN_CAP,
@@ -357,7 +368,8 @@ def run(directory, frozen, stage):
             else:
                 worlds = rfc_worlds(Path(spec["fixture"]), encoder, output)
                 tasks = rfc_tasks(worlds)
-        prior = Path(spec["prior_stage0"]) if stage == "stage0" and spec.get("prior_stage0") else None
+        inherited = spec.get("prior_stage") or spec.get("prior_stage0")
+        prior = Path(inherited) if inherited and Path(inherited).name == stage else None
         success = execute(output, stage, tasks, worlds, encoder, prior)
         encoder.thermal_pace(target_c=82, sync_cuda=False)
     Path(os.environ["ASTRA_QUEUE_OUTCOME"]).write_text(f"ran {output / 'result.json'}\\n")
@@ -367,16 +379,16 @@ def run(directory, frozen, stage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "run", "grade"))
+    parser.add_argument("phase", choices=("prepare", "run", "grade", "recover"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--prepared", type=Path)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--icici", type=Path)
-    parser.add_argument("--prior-stage0", type=Path)
+    parser.add_argument("--prior-stage", "--prior-stage0", type=Path)
     parser.add_argument("--stage", choices=("stage0", "stage1", "icici"), default="stage0")
     parser.add_argument("--freeze-sha")
     args = parser.parse_args()
-    for path in (args.prepared, args.fixture, args.icici, args.prior_stage0):
+    for path in (args.prepared, args.fixture, args.icici, args.prior_stage):
         if path is not None:
             smoke.checked(path, STORE.parent)
     if args.phase == "prepare":
@@ -387,7 +399,23 @@ def main():
         parent = smoke.checked(args.directory.parent, STORE)
         if args.prepared is None or args.fixture is None:
             parser.error("prepare requires --prepared and --fixture")
-        prepare(parent / args.directory.name, args.prepared, args.fixture, args.icici, args.prior_stage0)
+        prepare(parent / args.directory.name, args.prepared, args.fixture, args.icici, args.prior_stage)
+    elif args.phase == "recover":
+        from schema import allowed
+
+        prior = args.prior_stage
+        if prior is None or prior.name != args.stage or not allowed(args.directory):
+            parser.error("recover requires the prior receipt directory for this stage and an admissible output")
+        if not os.environ.get("ASTRA_QUEUE_OUTCOME"):
+            parser.error("recover must run on the GPU queue")
+        if read(prior / "result.json")["complete"]:
+            Path(os.environ["ASTRA_QUEUE_OUTCOME"]).write_text(f"cached {prior / 'result.json'}\n")
+            return
+        original = read(prior.parent / "FREEZE.json")
+        directory = smoke.checked(args.directory.parent, STORE) / args.directory.name
+        prepare(directory, Path(original["prepared"]), Path(original["fixture"]),
+                Path(original["icici"]) if original.get("icici") else None, prior)
+        run(directory, digest(directory / "FREEZE.json"), args.stage)
     elif args.phase == "grade":
         from hydrogen import grade_stage
         directory = smoke.checked(args.directory, STORE)
