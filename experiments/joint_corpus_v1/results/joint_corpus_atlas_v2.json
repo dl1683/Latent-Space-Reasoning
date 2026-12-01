@@ -1,0 +1,2585 @@
+{
+  "atlas_root": "$TEMP/lsr_joint_corpus_atlas_v2 (ephemeral generation; see README to reproduce)",
+  "corpus_overview": {
+    "atlas": {
+      "collections": {
+        "arguana": 8674,
+        "nano_hotpotqa": 5090,
+        "nfcorpus": 3633,
+        "scifact": 5183
+      },
+      "compression_ratio_vs_float32": 14.527670023084008,
+      "explained_variance_ratio": 0.6757912635803223,
+      "latent_rank": 128,
+      "per_source_code_compression_ratio_vs_float32": 16.0,
+      "shared_map_model_bytes": 528384,
+      "slot_count": 48,
+      "source_count": 22580,
+      "source_locator_bytes_estimate_excluded_from_latent_ratio": 6732461
+    },
+    "interpretation": "Areas are unsupervised latent neighborhoods, not human topic labels. Use their diverse source pointers to inspect representative originals and infer what is represented.",
+    "major_latent_areas": [
+      {
+        "chunk_count": 968,
+        "collection_chunk_counts": {
+          "arguana": 938,
+          "nano_hotpotqa": 28,
+          "nfcorpus": 2
+        },
+        "corpus_share": 0.042869796279893714,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7816094160079956,
+            "chunk_id": "arguana:test-law-sdfclhrppph-pro03b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:test-law-sdfclhrppph-pro03b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-law-sdfclhrppph-pro03b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.4811590015888214,
+            "chunk_id": "nano_hotpotqa:18938098",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:18938098",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/18938098",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 2,
+        "source_count": 968
+      },
+      {
+        "chunk_count": 900,
+        "collection_chunk_counts": {
+          "arguana": 881,
+          "nano_hotpotqa": 1,
+          "nfcorpus": 1,
+          "scifact": 17
+        },
+        "corpus_share": 0.03985828166519043,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7621212601661682,
+            "chunk_id": "arguana:training-education-uhwecpuu-con03a",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:training-education-uhwecpuu-con03a",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-education-uhwecpuu-con03a",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.4635416865348816,
+            "chunk_id": "nano_hotpotqa:4188995",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:4188995",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/4188995",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 0,
+        "source_count": 900
+      },
+      {
+        "chunk_count": 769,
+        "collection_chunk_counts": {
+          "arguana": 754,
+          "nano_hotpotqa": 13,
+          "nfcorpus": 1,
+          "scifact": 1
+        },
+        "corpus_share": 0.03405668733392383,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.8539611101150513,
+            "chunk_id": "arguana:training-philosophy-pphsipd-pro01b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:training-philosophy-pphsipd-pro01b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-philosophy-pphsipd-pro01b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.5109330415725708,
+            "chunk_id": "nano_hotpotqa:46419387",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:46419387",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/46419387",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 11,
+        "source_count": 769
+      },
+      {
+        "chunk_count": 746,
+        "collection_chunk_counts": {
+          "arguana": 736,
+          "nano_hotpotqa": 1,
+          "scifact": 9
+        },
+        "corpus_share": 0.03303808680248007,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7979247570037842,
+            "chunk_id": "arguana:test-international-sepiahbaaw-pro03b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:test-international-sepiahbaaw-pro03b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-international-sepiahbaaw-pro03b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.5414221286773682,
+            "chunk_id": "scifact:39593548",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:39593548",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/39593548",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 21,
+        "source_count": 746
+      },
+      {
+        "chunk_count": 725,
+        "collection_chunk_counts": {
+          "arguana": 701,
+          "nano_hotpotqa": 5,
+          "nfcorpus": 6,
+          "scifact": 13
+        },
+        "corpus_share": 0.03210806023029229,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.8051992654800415,
+            "chunk_id": "arguana:training-health-oeghsshwpsst-pro04b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:training-health-oeghsshwpsst-pro04b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-health-oeghsshwpsst-pro04b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.5813189744949341,
+            "chunk_id": "scifact:16855829",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:16855829",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/16855829",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 47,
+        "source_count": 725
+      },
+      {
+        "chunk_count": 686,
+        "collection_chunk_counts": {
+          "arguana": 661,
+          "nano_hotpotqa": 25
+        },
+        "corpus_share": 0.03038086802480071,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7958744764328003,
+            "chunk_id": "arguana:test-international-gpdwhwcusa-pro03a",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:test-international-gpdwhwcusa-pro03a",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-international-gpdwhwcusa-pro03a",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.54185950756073,
+            "chunk_id": "nano_hotpotqa:7581293",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:7581293",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/7581293",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 5,
+        "source_count": 686
+      },
+      {
+        "chunk_count": 682,
+        "collection_chunk_counts": {
+          "arguana": 5,
+          "nano_hotpotqa": 676,
+          "scifact": 1
+        },
+        "corpus_share": 0.030203720106288752,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7477372884750366,
+            "chunk_id": "nano_hotpotqa:159455",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:159455",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/159455",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.47872865200042725,
+            "chunk_id": "arguana:validation-science-cihbdmwpm-con02b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:validation-science-cihbdmwpm-con02b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/validation-science-cihbdmwpm-con02b",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 25,
+        "source_count": 682
+      },
+      {
+        "chunk_count": 672,
+        "collection_chunk_counts": {
+          "nfcorpus": 115,
+          "scifact": 557
+        },
+        "corpus_share": 0.029760850310008857,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7714836597442627,
+            "chunk_id": "scifact:45764440",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:45764440",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/45764440",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.6618300676345825,
+            "chunk_id": "nfcorpus:MED-4224",
+            "collection": "nfcorpus",
+            "end_char": null,
+            "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+            "source_id": "nfcorpus:MED-4224",
+            "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-4224",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 16,
+        "source_count": 672
+      },
+      {
+        "chunk_count": 661,
+        "collection_chunk_counts": {
+          "arguana": 2,
+          "nfcorpus": 610,
+          "scifact": 49
+        },
+        "corpus_share": 0.029273693534100975,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7244463562965393,
+            "chunk_id": "nfcorpus:MED-4249",
+            "collection": "nfcorpus",
+            "end_char": null,
+            "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+            "source_id": "nfcorpus:MED-4249",
+            "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-4249",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.6801338195800781,
+            "chunk_id": "scifact:71341302",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:71341302",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/71341302",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 9,
+        "source_count": 661
+      },
+      {
+        "chunk_count": 639,
+        "collection_chunk_counts": {
+          "arguana": 627,
+          "nano_hotpotqa": 2,
+          "scifact": 10
+        },
+        "corpus_share": 0.028299379982285208,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7745992541313171,
+            "chunk_id": "arguana:training-economy-befhwimsc-con02b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:training-economy-befhwimsc-con02b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-economy-befhwimsc-con02b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.6277642250061035,
+            "chunk_id": "scifact:145716849",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:145716849",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/145716849",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 15,
+        "source_count": 639
+      },
+      {
+        "chunk_count": 621,
+        "collection_chunk_counts": {
+          "arguana": 612,
+          "nano_hotpotqa": 6,
+          "nfcorpus": 1,
+          "scifact": 2
+        },
+        "corpus_share": 0.0275022143489814,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.7875863909721375,
+            "chunk_id": "arguana:training-law-hrilhshsi-con01b",
+            "collection": "arguana",
+            "end_char": null,
+            "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+            "source_id": "arguana:training-law-hrilhshsi-con01b",
+            "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-law-hrilhshsi-con01b",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.4659716486930847,
+            "chunk_id": "nano_hotpotqa:12512572",
+            "collection": "nano_hotpotqa",
+            "end_char": null,
+            "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+            "source_id": "nano_hotpotqa:12512572",
+            "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/12512572",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 29,
+        "source_count": 621
+      },
+      {
+        "chunk_count": 588,
+        "collection_chunk_counts": {
+          "nfcorpus": 51,
+          "scifact": 537
+        },
+        "corpus_share": 0.02604074402125775,
+        "representative_sources": [
+          {
+            "centroid_similarity": 0.8302865028381348,
+            "chunk_id": "scifact:10359591",
+            "collection": "scifact",
+            "end_char": null,
+            "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+            "source_id": "scifact:10359591",
+            "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/10359591",
+            "start_char": 0
+          },
+          {
+            "centroid_similarity": 0.6648225784301758,
+            "chunk_id": "nfcorpus:MED-4112",
+            "collection": "nfcorpus",
+            "end_char": null,
+            "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+            "source_id": "nfcorpus:MED-4112",
+            "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-4112",
+            "start_char": 0
+          }
+        ],
+        "slot_id": 13,
+        "source_count": 588
+      }
+    ],
+    "schema": "lsr-corpus-atlas-overview-v1"
+  },
+  "dataset_embedding_caches": {
+    "arguana": {
+      "cache_file": "arguana-v2-9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f.npz",
+      "cache_format": "v2",
+      "cache_key": "9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f",
+      "cache_sha256": "a2c9b984ef7132eddea60002704810c77b8429792b094fb5b522c135a89c328f",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 8674,
+          "name": "arguana",
+          "ordered_document_ids_sha256": "f2dab28f38484e3c67345034925ea54ed7ddf25ab63f7530f5dad636c9209eae",
+          "ordered_query_ids_sha256": "2ab440ad2954a346612a9cafbf217d0b56e19f772fbde9b48c036898acdc2776",
+          "query_count": 1406,
+          "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+          "source_files_sha256": {
+            "corpus.jsonl": "c5cb4da0f464e93f19577bf4cfb18e9833c3725da12631eb53554628013b0aa9",
+            "qrels\\test.jsonl": "391101246d5b5c404222b6ea408fa3924f0b6c6569c99aac028e29c882174b77",
+            "queries.jsonl": "963c899dd307c9d32416ef47d0701f0be778daeac610af71d735df0d789371a4"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        8674,
+        1024
+      ]
+    },
+    "nano_hotpotqa": {
+      "cache_file": "nano_hotpotqa-v2-0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d.npz",
+      "cache_format": "v2",
+      "cache_key": "0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d",
+      "cache_sha256": "e02f0f7bc959dbe347bb7e521b1c96b16e20131433a610412ce6ad1f33b5f91a",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 5090,
+          "name": "nano_hotpotqa",
+          "ordered_document_ids_sha256": "54e5c807fcba247fc8f433056766731c829e1a97c0d7b163c45391a2c3301ac9",
+          "ordered_query_ids_sha256": "c3f1a1a1601da2fcd1a09ed4b0e8cd309f77d7446f08a125968d4f4d142c085d",
+          "query_count": 50,
+          "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+          "source_files_sha256": {
+            "corpus\\train-00000-of-00001.parquet": "ba6b24a43534da33144886762af4984dadcd54c8969deeb3cf6689d9fd3174b9",
+            "qrels\\train-00000-of-00001.parquet": "22cdc93f1f37ad3c39b1a94f902c115e79d2f0fe349d77ab960d80cdd5444be5",
+            "queries\\train-00000-of-00001.parquet": "6b65aa944e0d12f9e9996a78fe6f3348c06c169da42cc85d6d4004eff9811890"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        5090,
+        1024
+      ]
+    },
+    "nfcorpus": {
+      "cache_file": "nfcorpus-v2-01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e.npz",
+      "cache_format": "v2",
+      "cache_key": "01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e",
+      "cache_sha256": "0f260a08e9e1ad2fa6cf252dcaea225dd5695835170a3788b992211b675f6cbf",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 3633,
+          "name": "nfcorpus",
+          "ordered_document_ids_sha256": "abf1045d1c1f2704cf94c129883c915db4f36138e6629ad7163d8a38f624c7a3",
+          "ordered_query_ids_sha256": "567380e64521464829cf8c3101e2f00ad5fc6ed6b8bef6794e26fc5dce46ff6e",
+          "query_count": 3237,
+          "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+          "source_files_sha256": {
+            "corpus.jsonl": "ee3db77bc2183e66b9c114e6eca4adf44de381705b1f8c94de8efdd232f0c4ff",
+            "qrels\\test.jsonl": "2f8df5be92d8b4c4bfe9e348059f8c4e85a1d952f3f501ce86b95e69d4f8226d",
+            "qrels\\train.jsonl": "6e9b9b36666414d0e57cf07395dfbea2b01e76bcc52edd5c05eb7d3e8c9afcff",
+            "queries.jsonl": "1b893f53f3f62e8f2949a6db619a9cb058e8d97901a5010e108e60c4ef5fd924"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        3633,
+        1024
+      ]
+    },
+    "scifact": {
+      "cache_file": "scifact-v2-1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7.npz",
+      "cache_format": "v2",
+      "cache_key": "1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7",
+      "cache_sha256": "2d63c3fecea29b0aa8b6ca45d8201b2e5dfd9bdc001ea683a4f5aecadbf2ce9f",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 5183,
+          "name": "scifact",
+          "ordered_document_ids_sha256": "01003c58416b1433a4468feb7b1b337d71e6929772ba8cca8f470770fa4852b5",
+          "ordered_query_ids_sha256": "a397b03dab0355c4ebcad4e1c16d9b3852162c8d023963b1b3e74e465cc5a6fd",
+          "query_count": 1109,
+          "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+          "source_files_sha256": {
+            "corpus.jsonl": "f0d32db0d156b526d75921ed7a76f2cb912902631c87248c5c97c617bad0b60c",
+            "qrels\\test.jsonl": "da33fc0edc7447d43908ea92bf11de010e361ac43228295f09bdcd33ce14730c",
+            "qrels\\train.jsonl": "6b678c672279ba5baa4ca3ef767152a1f7ef6af5e7a203c33f5ecf2c1f8d7e02",
+            "queries.jsonl": "9db7df096f7414435d52bafcbacf814c30cea50eb565c1e8fa6d11440759bba8"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        5183,
+        1024
+      ]
+    }
+  },
+  "evaluation": {
+    "datasets": {
+      "arguana": {
+        "collection_rows": 8674,
+        "dense_exact_qwen_retrieval": {
+          "hit_at_1": 0.0021413276231263384,
+          "mrr_at_10": 0.3293050315534256,
+          "ndcg_at_10": 0.4695812022344421,
+          "query_count": 1401,
+          "recall_at_10": 0.9000713775874375
+        },
+        "heldout_queries": 1401,
+        "joint_union_exact_top10_candidate_recall": {
+          "recall_at_100": 0.9925767309064953,
+          "recall_at_24": 0.9185581727337616,
+          "recall_at_250": 0.9988579586009994,
+          "recall_at_50": 0.9763026409707352
+        },
+        "joint_union_exact_top10_worst_rank_median": 21.0,
+        "low_rank_atlas_retrieval_within_collection": {
+          "hit_at_1": 0.004282655246252677,
+          "mrr_at_10": 0.290030647043495,
+          "ndcg_at_10": 0.42514292656457536,
+          "query_count": 1401,
+          "recall_at_10": 0.8472519628836546
+        },
+        "mean_reconstruction_cosine": 0.706829845905304,
+        "sample_route": {
+          "coarse_source_candidates": [
+            {
+              "approximate_similarity": 0.48192381858825684,
+              "chunk_id": "arguana:test-culture-ahrtsdlgra-con01a",
+              "collection": "arguana",
+              "end_char": null,
+              "rank": 1,
+              "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+              "source_id": "arguana:test-culture-ahrtsdlgra-con01a",
+              "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con01a",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.38104507327079773,
+              "chunk_id": "arguana:test-culture-ahrtsdlgra-pro03a",
+              "collection": "arguana",
+              "end_char": null,
+              "rank": 2,
+              "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+              "source_id": "arguana:test-culture-ahrtsdlgra-pro03a",
+              "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-pro03a",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.37717723846435547,
+              "chunk_id": "arguana:test-culture-ahrtsdlgra-con01b",
+              "collection": "arguana",
+              "end_char": null,
+              "rank": 3,
+              "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+              "source_id": "arguana:test-culture-ahrtsdlgra-con01b",
+              "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con01b",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.36442846059799194,
+              "chunk_id": "arguana:test-culture-ahrtsdlgra-pro02b",
+              "collection": "arguana",
+              "end_char": null,
+              "rank": 4,
+              "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+              "source_id": "arguana:test-culture-ahrtsdlgra-pro02b",
+              "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-pro02b",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.3456200957298279,
+              "chunk_id": "arguana:test-culture-ahrtsdlgra-con03a",
+              "collection": "arguana",
+              "end_char": null,
+              "rank": 5,
+              "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+              "source_id": "arguana:test-culture-ahrtsdlgra-con03a",
+              "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con03a",
+              "start_char": 0
+            }
+          ],
+          "coverage_signal": {
+            "calibrated_probability": null,
+            "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+            "top_slot_margin": 0.02567237615585327,
+            "top_slot_similarity": 0.4716227352619171
+          },
+          "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+          "likely_collections": {
+            "arguana": 8
+          },
+          "matching_latent_areas": [
+            {
+              "collection_chunk_counts": {
+                "arguana": 938,
+                "nano_hotpotqa": 28,
+                "nfcorpus": 2
+              },
+              "query_similarity": 0.4716227352619171,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7816094160079956,
+                  "chunk_id": "arguana:test-law-sdfclhrppph-pro03b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:test-law-sdfclhrppph-pro03b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-law-sdfclhrppph-pro03b",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.4811590015888214,
+                  "chunk_id": "nano_hotpotqa:18938098",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:18938098",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/18938098",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 2,
+              "supporting_chunk_count": 968,
+              "supporting_source_count": 968
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 514,
+                "nano_hotpotqa": 2,
+                "nfcorpus": 5,
+                "scifact": 7
+              },
+              "query_similarity": 0.44595035910606384,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7506968975067139,
+                  "chunk_id": "arguana:test-health-hpehwadvoee-pro01b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:test-health-hpehwadvoee-pro01b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-health-hpehwadvoee-pro01b",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.5012921690940857,
+                  "chunk_id": "nfcorpus:MED-748",
+                  "collection": "nfcorpus",
+                  "end_char": null,
+                  "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                  "source_id": "nfcorpus:MED-748",
+                  "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-748",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 6,
+              "supporting_chunk_count": 528,
+              "supporting_source_count": 528
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 612,
+                "nano_hotpotqa": 6,
+                "nfcorpus": 1,
+                "scifact": 2
+              },
+              "query_similarity": 0.3507009446620941,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7875863909721375,
+                  "chunk_id": "arguana:training-law-hrilhshsi-con01b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-law-hrilhshsi-con01b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-law-hrilhshsi-con01b",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.4659716486930847,
+                  "chunk_id": "nano_hotpotqa:12512572",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:12512572",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/12512572",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 29,
+              "supporting_chunk_count": 621,
+              "supporting_source_count": 621
+            }
+          ],
+          "query_id": "test-culture-ahrtsdlgra-con01a"
+        }
+      },
+      "nano_hotpotqa": {
+        "collection_rows": 5090,
+        "dense_exact_qwen_retrieval": {
+          "hit_at_1": 0.7,
+          "mrr_at_10": 0.825,
+          "ndcg_at_10": 0.7639394061308239,
+          "query_count": 10,
+          "recall_at_10": 0.85
+        },
+        "heldout_queries": 10,
+        "joint_union_exact_top10_candidate_recall": {
+          "recall_at_100": 0.9800000000000001,
+          "recall_at_24": 0.86,
+          "recall_at_250": 0.99,
+          "recall_at_50": 0.93
+        },
+        "joint_union_exact_top10_worst_rank_median": 35.0,
+        "low_rank_atlas_retrieval_within_collection": {
+          "hit_at_1": 0.6,
+          "mrr_at_10": 0.7309523809523809,
+          "ndcg_at_10": 0.6842510623554838,
+          "query_count": 10,
+          "recall_at_10": 0.8
+        },
+        "mean_reconstruction_cosine": 0.8319973945617676,
+        "sample_route": {
+          "coarse_source_candidates": [
+            {
+              "approximate_similarity": 0.349706768989563,
+              "chunk_id": "nano_hotpotqa:7613924",
+              "collection": "nano_hotpotqa",
+              "end_char": null,
+              "rank": 1,
+              "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+              "source_id": "nano_hotpotqa:7613924",
+              "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/7613924",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.3021514117717743,
+              "chunk_id": "nano_hotpotqa:43654129",
+              "collection": "nano_hotpotqa",
+              "end_char": null,
+              "rank": 2,
+              "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+              "source_id": "nano_hotpotqa:43654129",
+              "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/43654129",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.2879539132118225,
+              "chunk_id": "nano_hotpotqa:2028253",
+              "collection": "nano_hotpotqa",
+              "end_char": null,
+              "rank": 3,
+              "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+              "source_id": "nano_hotpotqa:2028253",
+              "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/2028253",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.2771017253398895,
+              "chunk_id": "nano_hotpotqa:42276046",
+              "collection": "nano_hotpotqa",
+              "end_char": null,
+              "rank": 4,
+              "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+              "source_id": "nano_hotpotqa:42276046",
+              "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/42276046",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.2712005376815796,
+              "chunk_id": "nano_hotpotqa:51060753",
+              "collection": "nano_hotpotqa",
+              "end_char": null,
+              "rank": 5,
+              "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+              "source_id": "nano_hotpotqa:51060753",
+              "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/51060753",
+              "start_char": 0
+            }
+          ],
+          "coverage_signal": {
+            "calibrated_probability": null,
+            "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+            "top_slot_margin": 0.03142976760864258,
+            "top_slot_similarity": 0.4873763620853424
+          },
+          "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+          "likely_collections": {
+            "nano_hotpotqa": 8
+          },
+          "matching_latent_areas": [
+            {
+              "collection_chunk_counts": {
+                "arguana": 1,
+                "nano_hotpotqa": 513
+              },
+              "query_similarity": 0.4873763620853424,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.6965391635894775,
+                  "chunk_id": "nano_hotpotqa:41065593",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:41065593",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/41065593",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.46768248081207275,
+                  "chunk_id": "arguana:test-free-speech-debate-fchbjaj-con01b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:test-free-speech-debate-fchbjaj-con01b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-free-speech-debate-fchbjaj-con01b",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 26,
+              "supporting_chunk_count": 514,
+              "supporting_source_count": 514
+            },
+            {
+              "collection_chunk_counts": {
+                "nano_hotpotqa": 384
+              },
+              "query_similarity": 0.45594659447669983,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.6959821581840515,
+                  "chunk_id": "nano_hotpotqa:54147671",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:54147671",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/54147671",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.6883492469787598,
+                  "chunk_id": "nano_hotpotqa:1589148",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:1589148",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/1589148",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 8,
+              "supporting_chunk_count": 384,
+              "supporting_source_count": 384
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 3,
+                "nano_hotpotqa": 184,
+                "nfcorpus": 1,
+                "scifact": 1
+              },
+              "query_similarity": 0.4139079451560974,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7916911840438843,
+                  "chunk_id": "nano_hotpotqa:23437253",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:23437253",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/23437253",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.46509578824043274,
+                  "chunk_id": "arguana:training-law-hrilhwsyh-pro01a",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-law-hrilhwsyh-pro01a",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-law-hrilhwsyh-pro01a",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 4,
+              "supporting_chunk_count": 189,
+              "supporting_source_count": 189
+            }
+          ],
+          "query_id": "5a7e0c045542995f4f4023c5"
+        }
+      },
+      "nfcorpus": {
+        "collection_rows": 3633,
+        "dense_exact_qwen_retrieval": {
+          "hit_at_1": 0.4891640866873065,
+          "mrr_at_10": 0.5713548577325667,
+          "ndcg_at_10": 0.3616404859153414,
+          "query_count": 323,
+          "recall_at_10": 0.17313814375963654
+        },
+        "heldout_queries": 323,
+        "joint_union_exact_top10_candidate_recall": {
+          "recall_at_100": 0.9724458204334366,
+          "recall_at_24": 0.8371517027863778,
+          "recall_at_250": 0.9922600619195047,
+          "recall_at_50": 0.9297213622291022
+        },
+        "joint_union_exact_top10_worst_rank_median": 32.0,
+        "low_rank_atlas_retrieval_within_collection": {
+          "hit_at_1": 0.42724458204334365,
+          "mrr_at_10": 0.5132586367880485,
+          "ndcg_at_10": 0.325420925707852,
+          "query_count": 323,
+          "recall_at_10": 0.15203675750638726
+        },
+        "mean_reconstruction_cosine": 0.8773895502090454,
+        "sample_route": {
+          "coarse_source_candidates": [
+            {
+              "approximate_similarity": 0.23933535814285278,
+              "chunk_id": "scifact:28338268",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 1,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:28338268",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/28338268",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.23214823007583618,
+              "chunk_id": "nfcorpus:MED-5223",
+              "collection": "nfcorpus",
+              "end_char": null,
+              "rank": 2,
+              "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+              "source_id": "nfcorpus:MED-5223",
+              "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-5223",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.21326597034931183,
+              "chunk_id": "scifact:10536636",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 3,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:10536636",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/10536636",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.20932090282440186,
+              "chunk_id": "scifact:457630",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 4,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:457630",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/457630",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.19787946343421936,
+              "chunk_id": "scifact:313394",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 5,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:313394",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/313394",
+              "start_char": 0
+            }
+          ],
+          "coverage_signal": {
+            "calibrated_probability": null,
+            "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+            "top_slot_margin": 0.036407843232154846,
+            "top_slot_similarity": 0.2216683030128479
+          },
+          "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+          "likely_collections": {
+            "nfcorpus": 1,
+            "scifact": 7
+          },
+          "matching_latent_areas": [
+            {
+              "collection_chunk_counts": {
+                "nano_hotpotqa": 108,
+                "nfcorpus": 2,
+                "scifact": 5
+              },
+              "query_similarity": 0.2216683030128479,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.8324949741363525,
+                  "chunk_id": "nano_hotpotqa:22183499",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:22183499",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/22183499",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.47481051087379456,
+                  "chunk_id": "scifact:40900242",
+                  "collection": "scifact",
+                  "end_char": null,
+                  "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                  "source_id": "scifact:40900242",
+                  "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/40900242",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 45,
+              "supporting_chunk_count": 115,
+              "supporting_source_count": 115
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 2,
+                "nano_hotpotqa": 168,
+                "nfcorpus": 1
+              },
+              "query_similarity": 0.18526045978069305,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7821977138519287,
+                  "chunk_id": "nano_hotpotqa:11971748",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:11971748",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/11971748",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.4961816072463989,
+                  "chunk_id": "arguana:training-education-testlchbp-pro04b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-education-testlchbp-pro04b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-education-testlchbp-pro04b",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 20,
+              "supporting_chunk_count": 171,
+              "supporting_source_count": 171
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 7,
+                "nano_hotpotqa": 367,
+                "scifact": 2
+              },
+              "query_similarity": 0.14973485469818115,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7383809089660645,
+                  "chunk_id": "nano_hotpotqa:38473076",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:38473076",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/38473076",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.4676244854927063,
+                  "chunk_id": "arguana:training-culture-mcthdwcj-con03b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-culture-mcthdwcj-con03b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-culture-mcthdwcj-con03b",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 32,
+              "supporting_chunk_count": 376,
+              "supporting_source_count": 376
+            }
+          ],
+          "query_id": "PLAIN-1008"
+        }
+      },
+      "scifact": {
+        "collection_rows": 5183,
+        "dense_exact_qwen_retrieval": {
+          "hit_at_1": 0.55,
+          "mrr_at_10": 0.6528373015873016,
+          "ndcg_at_10": 0.6895610040738714,
+          "query_count": 300,
+          "recall_at_10": 0.8248888888888889
+        },
+        "heldout_queries": 300,
+        "joint_union_exact_top10_candidate_recall": {
+          "recall_at_100": 0.9913333333333334,
+          "recall_at_24": 0.9053333333333334,
+          "recall_at_250": 0.9979999999999999,
+          "recall_at_50": 0.9706666666666667
+        },
+        "joint_union_exact_top10_worst_rank_median": 25.0,
+        "low_rank_atlas_retrieval_within_collection": {
+          "hit_at_1": 0.5066666666666667,
+          "mrr_at_10": 0.6093822751322752,
+          "ndcg_at_10": 0.6473539546476825,
+          "query_count": 300,
+          "recall_at_10": 0.7858888888888889
+        },
+        "mean_reconstruction_cosine": 0.8628860116004944,
+        "sample_route": {
+          "coarse_source_candidates": [
+            {
+              "approximate_similarity": 0.21085898578166962,
+              "chunk_id": "scifact:4346436",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 1,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:4346436",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/4346436",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.1976892054080963,
+              "chunk_id": "scifact:5764562",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 2,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:5764562",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/5764562",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.18242378532886505,
+              "chunk_id": "scifact:16736872",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 3,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:16736872",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/16736872",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.17930558323860168,
+              "chunk_id": "scifact:25435456",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 4,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:25435456",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/25435456",
+              "start_char": 0
+            },
+            {
+              "approximate_similarity": 0.17899660766124725,
+              "chunk_id": "scifact:1922901",
+              "collection": "scifact",
+              "end_char": null,
+              "rank": 5,
+              "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+              "source_id": "scifact:1922901",
+              "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/1922901",
+              "start_char": 0
+            }
+          ],
+          "coverage_signal": {
+            "calibrated_probability": null,
+            "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+            "top_slot_margin": 0.11602497100830078,
+            "top_slot_similarity": 0.3008944094181061
+          },
+          "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+          "likely_collections": {
+            "scifact": 8
+          },
+          "matching_latent_areas": [
+            {
+              "collection_chunk_counts": {
+                "nfcorpus": 14,
+                "scifact": 476
+              },
+              "query_similarity": 0.3008944094181061,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7138130068778992,
+                  "chunk_id": "scifact:1676568",
+                  "collection": "scifact",
+                  "end_char": null,
+                  "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                  "source_id": "scifact:1676568",
+                  "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/1676568",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.5968544483184814,
+                  "chunk_id": "nfcorpus:MED-2504",
+                  "collection": "nfcorpus",
+                  "end_char": null,
+                  "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                  "source_id": "nfcorpus:MED-2504",
+                  "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-2504",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 7,
+              "supporting_chunk_count": 490,
+              "supporting_source_count": 490
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 627,
+                "nano_hotpotqa": 2,
+                "scifact": 10
+              },
+              "query_similarity": 0.1848694384098053,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.7745992541313171,
+                  "chunk_id": "arguana:training-economy-befhwimsc-con02b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-economy-befhwimsc-con02b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-economy-befhwimsc-con02b",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.6277642250061035,
+                  "chunk_id": "scifact:145716849",
+                  "collection": "scifact",
+                  "end_char": null,
+                  "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                  "source_id": "scifact:145716849",
+                  "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/145716849",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 15,
+              "supporting_chunk_count": 639,
+              "supporting_source_count": 639
+            },
+            {
+              "collection_chunk_counts": {
+                "arguana": 577,
+                "nano_hotpotqa": 2,
+                "nfcorpus": 1,
+                "scifact": 2
+              },
+              "query_similarity": 0.17979690432548523,
+              "representative_sources": [
+                {
+                  "centroid_similarity": 0.8246934413909912,
+                  "chunk_id": "arguana:training-international-ghweunsc-con04b",
+                  "collection": "arguana",
+                  "end_char": null,
+                  "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                  "source_id": "arguana:training-international-ghweunsc-con04b",
+                  "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-international-ghweunsc-con04b",
+                  "start_char": 0
+                },
+                {
+                  "centroid_similarity": 0.5188877582550049,
+                  "chunk_id": "nano_hotpotqa:3991194",
+                  "collection": "nano_hotpotqa",
+                  "end_char": null,
+                  "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                  "source_id": "nano_hotpotqa:3991194",
+                  "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/3991194",
+                  "start_char": 0
+                }
+              ],
+              "slot_id": 33,
+              "supporting_chunk_count": 582,
+              "supporting_source_count": 582
+            }
+          ],
+          "query_id": "1"
+        }
+      }
+    },
+    "gold_evidence_routing": {
+      "at_100": {
+        "atlas_only_gold_rows_in_shortlist": 164,
+        "dense_only_gold_rows_in_shortlist": 381,
+        "gold_support_rows": 14094,
+        "mean_query_recall_dense_qwen": 0.8753519477631143,
+        "mean_query_recall_low_rank_atlas": 0.8640008054481946,
+        "micro_recall_dense_qwen": 0.2783453952036328,
+        "micro_recall_low_rank_atlas": 0.2629487725273166,
+        "query_count": 2034,
+        "zero_lexical_overlap_support_rows": 7617,
+        "zero_overlap_recall_dense_qwen": 0.06577392674281213,
+        "zero_overlap_recall_low_rank_atlas": 0.05881580674806354
+      },
+      "at_24": {
+        "atlas_only_gold_rows_in_shortlist": 106,
+        "dense_only_gold_rows_in_shortlist": 285,
+        "gold_support_rows": 14094,
+        "mean_query_recall_dense_qwen": 0.8335102281422836,
+        "mean_query_recall_low_rank_atlas": 0.8019528962497922,
+        "micro_recall_dense_qwen": 0.20122037746558818,
+        "micro_recall_low_rank_atlas": 0.18851993756208316,
+        "query_count": 2034,
+        "zero_lexical_overlap_support_rows": 7617,
+        "zero_overlap_recall_dense_qwen": 0.020349218852566627,
+        "zero_overlap_recall_low_rank_atlas": 0.01759222791125115
+      },
+      "at_250": {
+        "atlas_only_gold_rows_in_shortlist": 215,
+        "dense_only_gold_rows_in_shortlist": 511,
+        "gold_support_rows": 14094,
+        "mean_query_recall_dense_qwen": 0.8949382152773631,
+        "mean_query_recall_low_rank_atlas": 0.8833703676499007,
+        "micro_recall_dense_qwen": 0.35064566482191,
+        "micro_recall_low_rank_atlas": 0.329643820065276,
+        "query_count": 2034,
+        "zero_lexical_overlap_support_rows": 7617,
+        "zero_overlap_recall_dense_qwen": 0.13181042405146384,
+        "zero_overlap_recall_low_rank_atlas": 0.11553104896941054
+      },
+      "at_50": {
+        "atlas_only_gold_rows_in_shortlist": 124,
+        "dense_only_gold_rows_in_shortlist": 342,
+        "gold_support_rows": 14094,
+        "mean_query_recall_dense_qwen": 0.8594264279020079,
+        "mean_query_recall_low_rank_atlas": 0.8388087093519069,
+        "micro_recall_dense_qwen": 0.23839931885908897,
+        "micro_recall_low_rank_atlas": 0.22293174400454094,
+        "query_count": 2034,
+        "zero_lexical_overlap_support_rows": 7617,
+        "zero_overlap_recall_dense_qwen": 0.03794144676381778,
+        "zero_overlap_recall_low_rank_atlas": 0.03400288827622423
+      }
+    },
+    "joint_collection_routing": {
+      "dense_qwen_top10_recall_in_low_rank_shortlist": {
+        "recall_at_100": 0.9891347099311701,
+        "recall_at_24": 0.903392330383481,
+        "recall_at_250": 0.9976401179941004,
+        "recall_at_50": 0.9678466076696166
+      },
+      "interpretation": "Candidate recall measures whether the compact atlas points a harness toward passages found by dense Qwen search over the full joined corpus.",
+      "median_worst_rank_of_dense_top10": 23.0,
+      "query_count": 2034,
+      "worst_dense_top10_rank_percentiles": {
+        "p100": 1779.0,
+        "p90": 84.0,
+        "p95": 132.0,
+        "p99": 366.34000000000015
+      }
+    }
+  },
+  "fit_corpora": [
+    "scifact",
+    "nfcorpus",
+    "nano_hotpotqa"
+  ],
+  "fit_objective": "unsupervised least-squares reconstruction of frozen passage embeddings; no relevance labels or query judgments used",
+  "fit_seconds": 0.37144989997614175,
+  "generation_id": "1796153342441053800-2ee12c40c1fe",
+  "joined_collection_counts": {
+    "arguana": 8674,
+    "nano_hotpotqa": 5090,
+    "nfcorpus": 3633,
+    "scifact": 5183
+  },
+  "joined_collection_rows": 22580,
+  "limits": [
+    "The atlas is a coarse routing/index map, not final retrieval or answer evidence.",
+    "A weak latent match is not proof that a corpus lacks the requested information.",
+    "The slot names are latent IDs; representative source previews ground them for a harness.",
+    "Quality is measured on cached public retrieval corpora, not arbitrary private corpora."
+  ],
+  "map_model_path": "experiments/joint_corpus_v1/artifacts/joint_corpus_map_v2.safetensors",
+  "model": {
+    "explained_variance_ratio": 0.6757912635803223,
+    "fitted": true,
+    "input_width": 1024,
+    "rank": 128
+  },
+  "random_projection_control": {
+    "evaluation": {
+      "datasets": {
+        "arguana": {
+          "collection_rows": 8674,
+          "dense_exact_qwen_retrieval": {
+            "hit_at_1": 0.0021413276231263384,
+            "mrr_at_10": 0.3293050315534256,
+            "ndcg_at_10": 0.4695812022344421,
+            "query_count": 1401,
+            "recall_at_10": 0.9000713775874375
+          },
+          "heldout_queries": 1401,
+          "joint_union_exact_top10_candidate_recall": {
+            "recall_at_100": 0.9650249821556032,
+            "recall_at_24": 0.8553176302640972,
+            "recall_at_250": 0.9908636688079941,
+            "recall_at_50": 0.9293361884368309
+          },
+          "joint_union_exact_top10_worst_rank_median": 30.0,
+          "low_rank_atlas_retrieval_within_collection": {
+            "hit_at_1": 0.0021413276231263384,
+            "mrr_at_10": 0.2666170988976128,
+            "ndcg_at_10": 0.39375240149584684,
+            "query_count": 1401,
+            "recall_at_10": 0.7915774446823698
+          },
+          "mean_reconstruction_cosine": 0.4334675967693329,
+          "sample_route": {
+            "coarse_source_candidates": [
+              {
+                "approximate_similarity": 0.09870508313179016,
+                "chunk_id": "arguana:test-culture-ahrtsdlgra-con01a",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 1,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-culture-ahrtsdlgra-con01a",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con01a",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.07160089164972305,
+                "chunk_id": "arguana:test-culture-ahrtsdlgra-pro02a",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 2,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-culture-ahrtsdlgra-pro02a",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-pro02a",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.07133422791957855,
+                "chunk_id": "arguana:test-culture-ahrtsdlgra-pro02b",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 3,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-culture-ahrtsdlgra-pro02b",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-pro02b",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.07016663253307343,
+                "chunk_id": "arguana:test-culture-ahrtsdlgra-con03b",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 4,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-culture-ahrtsdlgra-con03b",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con03b",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.06916732341051102,
+                "chunk_id": "arguana:test-culture-ahrtsdlgra-con01b",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 5,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-culture-ahrtsdlgra-con01b",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-culture-ahrtsdlgra-con01b",
+                "start_char": 0
+              }
+            ],
+            "coverage_signal": {
+              "calibrated_probability": null,
+              "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+              "top_slot_margin": 0.0018000602722167969,
+              "top_slot_similarity": 0.3616456985473633
+            },
+            "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+            "likely_collections": {
+              "arguana": 8
+            },
+            "matching_latent_areas": [
+              {
+                "collection_chunk_counts": {
+                  "arguana": 321,
+                  "nano_hotpotqa": 3,
+                  "nfcorpus": 18,
+                  "scifact": 20
+                },
+                "query_similarity": 0.3616456985473633,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.8166120052337646,
+                    "chunk_id": "arguana:test-science-eassgbatj-pro01b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:test-science-eassgbatj-pro01b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-science-eassgbatj-pro01b",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.45327141880989075,
+                    "chunk_id": "scifact:6296189",
+                    "collection": "scifact",
+                    "end_char": null,
+                    "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                    "source_id": "scifact:6296189",
+                    "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/6296189",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 17,
+                "supporting_chunk_count": 362,
+                "supporting_source_count": 362
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 484,
+                  "nano_hotpotqa": 14,
+                  "nfcorpus": 1,
+                  "scifact": 1
+                },
+                "query_similarity": 0.3598456382751465,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.7519908547401428,
+                    "chunk_id": "arguana:training-free-speech-debate-nvhsibsv-con01b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:training-free-speech-debate-nvhsibsv-con01b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-free-speech-debate-nvhsibsv-con01b",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.46632352471351624,
+                    "chunk_id": "nano_hotpotqa:4384220",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:4384220",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/4384220",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 45,
+                "supporting_chunk_count": 500,
+                "supporting_source_count": 500
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 465,
+                  "nano_hotpotqa": 6,
+                  "nfcorpus": 7,
+                  "scifact": 11
+                },
+                "query_similarity": 0.34138059616088867,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.7254346013069153,
+                    "chunk_id": "arguana:test-philosophy-elhbrd-pro03a",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:test-philosophy-elhbrd-pro03a",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-philosophy-elhbrd-pro03a",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.43661901354789734,
+                    "chunk_id": "nano_hotpotqa:29553141",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:29553141",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/29553141",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 12,
+                "supporting_chunk_count": 489,
+                "supporting_source_count": 489
+              }
+            ],
+            "query_id": "test-culture-ahrtsdlgra-con01a"
+          }
+        },
+        "nano_hotpotqa": {
+          "collection_rows": 5090,
+          "dense_exact_qwen_retrieval": {
+            "hit_at_1": 0.7,
+            "mrr_at_10": 0.825,
+            "ndcg_at_10": 0.7639394061308239,
+            "query_count": 10,
+            "recall_at_10": 0.85
+          },
+          "heldout_queries": 10,
+          "joint_union_exact_top10_candidate_recall": {
+            "recall_at_100": 0.9199999999999999,
+            "recall_at_24": 0.67,
+            "recall_at_250": 0.96,
+            "recall_at_50": 0.8800000000000001
+          },
+          "joint_union_exact_top10_worst_rank_median": 56.0,
+          "low_rank_atlas_retrieval_within_collection": {
+            "hit_at_1": 0.4,
+            "mrr_at_10": 0.5535714285714286,
+            "ndcg_at_10": 0.5378208449678794,
+            "query_count": 10,
+            "recall_at_10": 0.7
+          },
+          "mean_reconstruction_cosine": 0.4827537536621094,
+          "sample_route": {
+            "coarse_source_candidates": [
+              {
+                "approximate_similarity": 0.06434857845306396,
+                "chunk_id": "nano_hotpotqa:7613924",
+                "collection": "nano_hotpotqa",
+                "end_char": null,
+                "rank": 1,
+                "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                "source_id": "nano_hotpotqa:7613924",
+                "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/7613924",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.051928773522377014,
+                "chunk_id": "nano_hotpotqa:2028253",
+                "collection": "nano_hotpotqa",
+                "end_char": null,
+                "rank": 2,
+                "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                "source_id": "nano_hotpotqa:2028253",
+                "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/2028253",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.04863649606704712,
+                "chunk_id": "nano_hotpotqa:4123537",
+                "collection": "nano_hotpotqa",
+                "end_char": null,
+                "rank": 3,
+                "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                "source_id": "nano_hotpotqa:4123537",
+                "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/4123537",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.048245400190353394,
+                "chunk_id": "nano_hotpotqa:43654129",
+                "collection": "nano_hotpotqa",
+                "end_char": null,
+                "rank": 4,
+                "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                "source_id": "nano_hotpotqa:43654129",
+                "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/43654129",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.04667035490274429,
+                "chunk_id": "nano_hotpotqa:53033190",
+                "collection": "nano_hotpotqa",
+                "end_char": null,
+                "rank": 5,
+                "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                "source_id": "nano_hotpotqa:53033190",
+                "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/53033190",
+                "start_char": 0
+              }
+            ],
+            "coverage_signal": {
+              "calibrated_probability": null,
+              "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+              "top_slot_margin": 0.05058854818344116,
+              "top_slot_similarity": 0.409705251455307
+            },
+            "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+            "likely_collections": {
+              "nano_hotpotqa": 8
+            },
+            "matching_latent_areas": [
+              {
+                "collection_chunk_counts": {
+                  "nano_hotpotqa": 538,
+                  "nfcorpus": 1,
+                  "scifact": 2
+                },
+                "query_similarity": 0.409705251455307,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.6698386669158936,
+                    "chunk_id": "nano_hotpotqa:54147671",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:54147671",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/54147671",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.25008535385131836,
+                    "chunk_id": "nfcorpus:MED-2093",
+                    "collection": "nfcorpus",
+                    "end_char": null,
+                    "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                    "source_id": "nfcorpus:MED-2093",
+                    "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-2093",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 18,
+                "supporting_chunk_count": 541,
+                "supporting_source_count": 541
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 3,
+                  "nano_hotpotqa": 585,
+                  "scifact": 2
+                },
+                "query_similarity": 0.35911670327186584,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.6642187833786011,
+                    "chunk_id": "nano_hotpotqa:43539422",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:43539422",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/43539422",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.3260170817375183,
+                    "chunk_id": "arguana:validation-free-speech-debate-fchbcuilre-pro02b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:validation-free-speech-debate-fchbcuilre-pro02b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/validation-free-speech-debate-fchbcuilre-pro02b",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 39,
+                "supporting_chunk_count": 590,
+                "supporting_source_count": 590
+              },
+              {
+                "collection_chunk_counts": {
+                  "nano_hotpotqa": 436,
+                  "nfcorpus": 2,
+                  "scifact": 1
+                },
+                "query_similarity": 0.32596856355667114,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.6682059168815613,
+                    "chunk_id": "nano_hotpotqa:9582532",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:9582532",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/9582532",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.24859146773815155,
+                    "chunk_id": "nfcorpus:MED-1097",
+                    "collection": "nfcorpus",
+                    "end_char": null,
+                    "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                    "source_id": "nfcorpus:MED-1097",
+                    "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-1097",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 15,
+                "supporting_chunk_count": 439,
+                "supporting_source_count": 439
+              }
+            ],
+            "query_id": "5a7e0c045542995f4f4023c5"
+          }
+        },
+        "nfcorpus": {
+          "collection_rows": 3633,
+          "dense_exact_qwen_retrieval": {
+            "hit_at_1": 0.4891640866873065,
+            "mrr_at_10": 0.5713548577325667,
+            "ndcg_at_10": 0.3616404859153414,
+            "query_count": 323,
+            "recall_at_10": 0.17313814375963654
+          },
+          "heldout_queries": 323,
+          "joint_union_exact_top10_candidate_recall": {
+            "recall_at_100": 0.7619195046439629,
+            "recall_at_24": 0.5284829721362229,
+            "recall_at_250": 0.8613003095975232,
+            "recall_at_50": 0.6594427244582043
+          },
+          "joint_union_exact_top10_worst_rank_median": 264.0,
+          "low_rank_atlas_retrieval_within_collection": {
+            "hit_at_1": 0.38699690402476783,
+            "mrr_at_10": 0.46778342916113813,
+            "ndcg_at_10": 0.2767929920295557,
+            "query_count": 323,
+            "recall_at_10": 0.13037381150854324
+          },
+          "mean_reconstruction_cosine": 0.5562110543251038,
+          "sample_route": {
+            "coarse_source_candidates": [
+              {
+                "approximate_similarity": 0.04540779069066048,
+                "chunk_id": "scifact:28338268",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 1,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:28338268",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/28338268",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.03998300060629845,
+                "chunk_id": "scifact:457630",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 2,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:457630",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/457630",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.03959730640053749,
+                "chunk_id": "scifact:36721932",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 3,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:36721932",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/36721932",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.03896835818886757,
+                "chunk_id": "scifact:21274919",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 4,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:21274919",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/21274919",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.03783813863992691,
+                "chunk_id": "scifact:10624000",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 5,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:10624000",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/10624000",
+                "start_char": 0
+              }
+            ],
+            "coverage_signal": {
+              "calibrated_probability": null,
+              "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+              "top_slot_margin": 0.01825287938117981,
+              "top_slot_similarity": 0.2767411470413208
+            },
+            "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+            "likely_collections": {
+              "nano_hotpotqa": 2,
+              "scifact": 6
+            },
+            "matching_latent_areas": [
+              {
+                "collection_chunk_counts": {
+                  "nano_hotpotqa": 270,
+                  "nfcorpus": 4,
+                  "scifact": 4
+                },
+                "query_similarity": 0.2767411470413208,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.6171128153800964,
+                    "chunk_id": "nano_hotpotqa:38473076",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:38473076",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/38473076",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.42658859491348267,
+                    "chunk_id": "nfcorpus:MED-4811",
+                    "collection": "nfcorpus",
+                    "end_char": null,
+                    "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                    "source_id": "nfcorpus:MED-4811",
+                    "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-4811",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 25,
+                "supporting_chunk_count": 278,
+                "supporting_source_count": 278
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 11,
+                  "nano_hotpotqa": 2,
+                  "nfcorpus": 259,
+                  "scifact": 240
+                },
+                "query_similarity": 0.258488267660141,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.5975540280342102,
+                    "chunk_id": "scifact:73473433",
+                    "collection": "scifact",
+                    "end_char": null,
+                    "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                    "source_id": "scifact:73473433",
+                    "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/73473433",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.5521950721740723,
+                    "chunk_id": "nfcorpus:MED-4325",
+                    "collection": "nfcorpus",
+                    "end_char": null,
+                    "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                    "source_id": "nfcorpus:MED-4325",
+                    "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-4325",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 5,
+                "supporting_chunk_count": 512,
+                "supporting_source_count": 512
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 323,
+                  "nano_hotpotqa": 9,
+                  "nfcorpus": 6,
+                  "scifact": 6
+                },
+                "query_similarity": 0.2114797830581665,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.7122308015823364,
+                    "chunk_id": "arguana:training-digital-freedoms-phbplpfsbop-pro01b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:training-digital-freedoms-phbplpfsbop-pro01b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-digital-freedoms-phbplpfsbop-pro01b",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.45550042390823364,
+                    "chunk_id": "nfcorpus:MED-1754",
+                    "collection": "nfcorpus",
+                    "end_char": null,
+                    "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+                    "source_id": "nfcorpus:MED-1754",
+                    "source_uri": "https://huggingface.co/datasets/mteb/nfcorpus/corpus/MED-1754",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 16,
+                "supporting_chunk_count": 344,
+                "supporting_source_count": 344
+              }
+            ],
+            "query_id": "PLAIN-1008"
+          }
+        },
+        "scifact": {
+          "collection_rows": 5183,
+          "dense_exact_qwen_retrieval": {
+            "hit_at_1": 0.55,
+            "mrr_at_10": 0.6528373015873016,
+            "ndcg_at_10": 0.6895610040738714,
+            "query_count": 300,
+            "recall_at_10": 0.8248888888888889
+          },
+          "heldout_queries": 300,
+          "joint_union_exact_top10_candidate_recall": {
+            "recall_at_100": 0.8400000000000001,
+            "recall_at_24": 0.6020000000000001,
+            "recall_at_250": 0.9253333333333335,
+            "recall_at_50": 0.7336666666666667
+          },
+          "joint_union_exact_top10_worst_rank_median": 176.5,
+          "low_rank_atlas_retrieval_within_collection": {
+            "hit_at_1": 0.48333333333333334,
+            "mrr_at_10": 0.5606732804232805,
+            "ndcg_at_10": 0.5888578352541928,
+            "query_count": 300,
+            "recall_at_10": 0.7048888888888889
+          },
+          "mean_reconstruction_cosine": 0.5532446503639221,
+          "sample_route": {
+            "coarse_source_candidates": [
+              {
+                "approximate_similarity": 0.04252691939473152,
+                "chunk_id": "arguana:test-philosophy-apessghwba-pro05b",
+                "collection": "arguana",
+                "end_char": null,
+                "rank": 1,
+                "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                "source_id": "arguana:test-philosophy-apessghwba-pro05b",
+                "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-philosophy-apessghwba-pro05b",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.04240397736430168,
+                "chunk_id": "scifact:4346436",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 2,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:4346436",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/4346436",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.04151739925146103,
+                "chunk_id": "scifact:21456232",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 3,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:21456232",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/21456232",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.04028811305761337,
+                "chunk_id": "scifact:25435456",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 4,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:25435456",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/25435456",
+                "start_char": 0
+              },
+              {
+                "approximate_similarity": 0.03959359601140022,
+                "chunk_id": "scifact:3874000",
+                "collection": "scifact",
+                "end_char": null,
+                "rank": 5,
+                "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                "source_id": "scifact:3874000",
+                "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/3874000",
+                "start_char": 0
+              }
+            ],
+            "coverage_signal": {
+              "calibrated_probability": null,
+              "interpretation": "A weak match means the atlas found no strong neighboring topic; it does not prove the corpus lacks the answer.",
+              "top_slot_margin": 0.031171351671218872,
+              "top_slot_similarity": 0.25301608443260193
+            },
+            "handoff": "Use these source references and latent areas to focus the harness's exact retrieval or document-reading step. Treat the scores as a lossy routing signal, not final evidence or an answer.",
+            "likely_collections": {
+              "arguana": 2,
+              "scifact": 6
+            },
+            "matching_latent_areas": [
+              {
+                "collection_chunk_counts": {
+                  "arguana": 321,
+                  "nano_hotpotqa": 3,
+                  "nfcorpus": 18,
+                  "scifact": 20
+                },
+                "query_similarity": 0.25301608443260193,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.8166120052337646,
+                    "chunk_id": "arguana:test-science-eassgbatj-pro01b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:test-science-eassgbatj-pro01b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-science-eassgbatj-pro01b",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.45327141880989075,
+                    "chunk_id": "scifact:6296189",
+                    "collection": "scifact",
+                    "end_char": null,
+                    "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                    "source_id": "scifact:6296189",
+                    "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/6296189",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 17,
+                "supporting_chunk_count": 362,
+                "supporting_source_count": 362
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 405,
+                  "nano_hotpotqa": 10,
+                  "nfcorpus": 2,
+                  "scifact": 5
+                },
+                "query_similarity": 0.22184473276138306,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.7982274293899536,
+                    "chunk_id": "arguana:training-politics-whwanw-con03b",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:training-politics-whwanw-con03b",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/training-politics-whwanw-con03b",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.4062649607658386,
+                    "chunk_id": "scifact:17805221",
+                    "collection": "scifact",
+                    "end_char": null,
+                    "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+                    "source_id": "scifact:17805221",
+                    "source_uri": "https://huggingface.co/datasets/mteb/scifact/corpus/17805221",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 2,
+                "supporting_chunk_count": 422,
+                "supporting_source_count": 422
+              },
+              {
+                "collection_chunk_counts": {
+                  "arguana": 465,
+                  "nano_hotpotqa": 6,
+                  "nfcorpus": 7,
+                  "scifact": 11
+                },
+                "query_similarity": 0.21276554465293884,
+                "representative_sources": [
+                  {
+                    "centroid_similarity": 0.7254346013069153,
+                    "chunk_id": "arguana:test-philosophy-elhbrd-pro03a",
+                    "collection": "arguana",
+                    "end_char": null,
+                    "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+                    "source_id": "arguana:test-philosophy-elhbrd-pro03a",
+                    "source_uri": "https://huggingface.co/datasets/mteb/arguana/corpus/test-philosophy-elhbrd-pro03a",
+                    "start_char": 0
+                  },
+                  {
+                    "centroid_similarity": 0.43661901354789734,
+                    "chunk_id": "nano_hotpotqa:29553141",
+                    "collection": "nano_hotpotqa",
+                    "end_char": null,
+                    "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+                    "source_id": "nano_hotpotqa:29553141",
+                    "source_uri": "https://huggingface.co/datasets/zeta-alpha-ai/NanoHotpotQA/corpus/29553141",
+                    "start_char": 0
+                  }
+                ],
+                "slot_id": 12,
+                "supporting_chunk_count": 489,
+                "supporting_source_count": 489
+              }
+            ],
+            "query_id": "1"
+          }
+        }
+      },
+      "gold_evidence_routing": {
+        "at_100": {
+          "atlas_only_gold_rows_in_shortlist": 157,
+          "dense_only_gold_rows_in_shortlist": 1007,
+          "gold_support_rows": 14094,
+          "mean_query_recall_dense_qwen": 0.8753519477631143,
+          "mean_query_recall_low_rank_atlas": 0.8415621370040712,
+          "micro_recall_dense_qwen": 0.2783453952036328,
+          "micro_recall_low_rank_atlas": 0.21803604370654178,
+          "query_count": 2034,
+          "zero_lexical_overlap_support_rows": 7617,
+          "zero_overlap_recall_dense_qwen": 0.06577392674281213,
+          "zero_overlap_recall_low_rank_atlas": 0.027963765261914138
+        },
+        "at_24": {
+          "atlas_only_gold_rows_in_shortlist": 100,
+          "dense_only_gold_rows_in_shortlist": 644,
+          "gold_support_rows": 14094,
+          "mean_query_recall_dense_qwen": 0.8335102281422836,
+          "mean_query_recall_low_rank_atlas": 0.7636142039288157,
+          "micro_recall_dense_qwen": 0.20122037746558818,
+          "micro_recall_low_rank_atlas": 0.16262239250744998,
+          "query_count": 2034,
+          "zero_lexical_overlap_support_rows": 7617,
+          "zero_overlap_recall_dense_qwen": 0.020349218852566627,
+          "zero_overlap_recall_low_rank_atlas": 0.007877116975187082
+        },
+        "at_250": {
+          "atlas_only_gold_rows_in_shortlist": 195,
+          "dense_only_gold_rows_in_shortlist": 1421,
+          "gold_support_rows": 14094,
+          "mean_query_recall_dense_qwen": 0.8949382152773631,
+          "mean_query_recall_low_rank_atlas": 0.862514693504113,
+          "micro_recall_dense_qwen": 0.35064566482191,
+          "micro_recall_low_rank_atlas": 0.26365829430963533,
+          "query_count": 2034,
+          "zero_lexical_overlap_support_rows": 7617,
+          "zero_overlap_recall_dense_qwen": 0.13181042405146384,
+          "zero_overlap_recall_low_rank_atlas": 0.05619010108966785
+        },
+        "at_50": {
+          "atlas_only_gold_rows_in_shortlist": 120,
+          "dense_only_gold_rows_in_shortlist": 805,
+          "gold_support_rows": 14094,
+          "mean_query_recall_dense_qwen": 0.8594264279020079,
+          "mean_query_recall_low_rank_atlas": 0.8059516866982331,
+          "micro_recall_dense_qwen": 0.23839931885908897,
+          "micro_recall_low_rank_atlas": 0.18979707677025684,
+          "query_count": 2034,
+          "zero_lexical_overlap_support_rows": 7617,
+          "zero_overlap_recall_dense_qwen": 0.03794144676381778,
+          "zero_overlap_recall_low_rank_atlas": 0.016673230930812657
+        }
+      },
+      "joint_collection_routing": {
+        "dense_qwen_top10_recall_in_low_rank_shortlist": {
+          "recall_at_100": 0.9141101278269421,
+          "recall_at_24": 0.7651425762045232,
+          "recall_at_250": 0.96047197640118,
+          "recall_at_50": 0.8573746312684366
+        },
+        "interpretation": "Candidate recall measures whether the compact atlas points a harness toward passages found by dense Qwen search over the full joined corpus.",
+        "median_worst_rank_of_dense_top10": 51.0,
+        "query_count": 2034,
+        "worst_dense_top10_rank_percentiles": {
+          "p100": 11253.0,
+          "p90": 588.0,
+          "p95": 1212.0,
+          "p99": 3629.6800000000003
+        }
+      }
+    },
+    "fit_objective": "same-rank mean-centered random orthogonal projection",
+    "fit_seconds": 0.1530172000057064,
+    "model": {
+      "explained_variance_ratio": 0.12571485340595245,
+      "fitted": true,
+      "input_width": 1024,
+      "rank": 128
+    }
+  },
+  "run_artifact_note": "Paths normalized for portability. The compact transform map and manifest are checked in; the full source-code Atlas generation and embedding caches remain local build artifacts.",
+  "schema": "lsr-joint-corpus-atlas-v1-results",
+  "storage": {
+    "compression_ratio_vs_float32": 14.527670023084008,
+    "corpus_slot_and_assignment_bytes": 57448,
+    "full_float32_embedding_bytes": 92487680,
+    "latent_state_payload_bytes_estimate": 6366312,
+    "per_source_code_bytes_float16": 256,
+    "per_source_code_compression_ratio_vs_float32": 16.0,
+    "shared_map_model_bytes": 528384,
+    "source_locator_bytes_estimate_excluded_from_latent_ratio": 6732461
+  }
+}

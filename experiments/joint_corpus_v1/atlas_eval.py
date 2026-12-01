@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -13,14 +14,18 @@ import numpy as np
 import torch
 
 from experiments.joint_corpus_v1.atlas import CorpusAtlas, LowRankCorpusMap
-from experiments.joint_corpus_v1.embedder import Qwen3TextEmbedder
+from experiments.joint_corpus_v1.embedder import Qwen3TextEmbedder, fingerprint_tokenizer
 from experiments.joint_corpus_v1.train_eval import (
     DEFAULT_EMBEDDER_PATH,
     CorpusDataset,
-    _embedding_cache_key,
+    _embedding_cache_key_v2,
+    _embedding_manifest_json,
+    _sha256_file,
+    build_embedding_execution_manifest,
     embed_dataset,
     _load_mteb,
     _load_nano_hotpot,
+    model_snapshot_file_hashes,
     _query_index,
     _positive_ids,
     _ranking_metrics,
@@ -31,20 +36,34 @@ def _load_cached_embeddings(
     data: CorpusDataset,
     *,
     cache_dir: Path,
-    model_path: Path,
-    max_length: int,
+    execution_manifest: dict,
 ) -> bool:
-    key = _embedding_cache_key(data, model_path, max_length)
-    path = cache_dir / f"{data.name}-{key}.npz"
+    key = _embedding_cache_key_v2(data, execution_manifest)
+    path = cache_dir / f"{data.name}-v2-{key}.npz"
     if not path.is_file():
         return False
     with np.load(path, allow_pickle=False) as cache:
+        if (str(cache["cache_key"].item()) != key
+                or str(cache["execution_manifest_json"].item())
+                != _embedding_manifest_json(execution_manifest)):
+            raise ValueError(f"v2 embedding cache manifest differs for {data.name}")
         if not np.array_equal(cache["document_ids"], np.asarray(data.document_ids, dtype=np.str_)):
             raise ValueError(f"cached document IDs differ for {data.name}")
         if not np.array_equal(cache["query_ids"], np.asarray(sorted(data.queries), dtype=np.str_)):
             raise ValueError(f"cached query IDs differ for {data.name}")
-        data.document_vectors = cache["document_vectors"].astype(np.float32, copy=False)
-        data.query_vectors = cache["query_vectors"].astype(np.float32, copy=False)
+        document_vectors = cache["document_vectors"]
+        query_vectors = cache["query_vectors"]
+        if (document_vectors.dtype != np.float32 or query_vectors.dtype != np.float32
+                or document_vectors.shape[0] != len(data.chunks)
+                or query_vectors.shape[0] != len(data.queries)
+                or document_vectors.ndim != 2 or query_vectors.ndim != 2
+                or document_vectors.shape[1] != query_vectors.shape[1]
+                or document_vectors.shape[1] != execution_manifest["model"]["output_width"]
+                or not np.isfinite(document_vectors).all()
+                or not np.isfinite(query_vectors).all()):
+            raise ValueError(f"cached vectors are invalid for {data.name}")
+        data.document_vectors = document_vectors
+        data.query_vectors = query_vectors
     return True
 
 
@@ -288,6 +307,17 @@ def run(
     result_path = result_path or Path(__file__).resolve().parent / "results" / "joint_corpus_atlas_v1.json"
     if not model_path.is_dir():
         raise FileNotFoundError(f"cached embedding model snapshot is missing: {model_path}")
+    config_path = model_path / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"embedding model config is missing: {config_path}")
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path, local_files_only=True, trust_remote_code=False, use_fast=True,
+    )
+    tokenizer.padding_side = "right"
+    tokenizer_fingerprint = fingerprint_tokenizer(tokenizer)
+    model_config_sha256 = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    model_file_hashes = model_snapshot_file_hashes(model_path)
     if not torch.cuda.is_available() and device_name.startswith("cuda"):
         device_name = "cpu"
     device = torch.device(device_name)
@@ -298,13 +328,25 @@ def run(
         "nano_hotpotqa": _load_nano_hotpot(),
         "arguana": _load_mteb("arguana", "test", "test"),
     }
+    execution_manifests = {
+        name: build_embedding_execution_manifest(
+            data,
+            model_path=model_path,
+            tokenizer=tokenizer,
+            device=device,
+            batch_size=embed_batch_size,
+            max_length=384,
+            shard_size=embed_shard_size,
+            model_file_hashes=model_file_hashes,
+        )
+        for name, data in datasets.items()
+    }
     missing = []
     for data in datasets.values():
         if not _load_cached_embeddings(
             data,
             cache_dir=cache_dir,
-            model_path=model_path,
-            max_length=384,
+            execution_manifest=execution_manifests[data.name],
         ):
             missing.append(data)
     if missing:
@@ -323,12 +365,30 @@ def run(
                 max_length=384,
                 shard_size=embed_shard_size,
                 pause_seconds=pause_seconds,
+                execution_manifest=execution_manifests[data.name],
             )
             print(
                 f"Embedded {data.name}: {stats['document_count']} passages, "
                 f"{stats['query_count']} queries, cache_reused={stats['reused']}",
                 flush=True,
             )
+
+    dataset_embedding_caches = {}
+    for name, data in datasets.items():
+        manifest = execution_manifests[name]
+        key = _embedding_cache_key_v2(data, manifest)
+        cache_path = cache_dir / f"{name}-v2-{key}.npz"
+        if not cache_path.is_file():
+            raise FileNotFoundError(f"v2 embedding cache is missing for {name}: {cache_path}")
+        dataset_embedding_caches[name] = {
+            "cache_format": "v2",
+            "cache_key": key,
+            "cache_sha256": _sha256_file(cache_path),
+            "cache_file": cache_path.name,
+            "execution_manifest": manifest,
+            "vector_shape": [len(data.chunks), int(data.document_vectors.shape[1])],
+            "vector_dtype": str(data.document_vectors.dtype),
+        }
 
     fit_names = ("scifact", "nfcorpus", "nano_hotpotqa")
     fit_matrix = np.concatenate(
@@ -364,11 +424,14 @@ def run(
     atlas.metadata["embedding_space"] = {
         "model": "Qwen/Qwen3-Embedding-0.6B",
         "snapshot": model_path.name,
+        "model_config_sha256": model_config_sha256,
+        "tokenizer_fingerprint": tokenizer_fingerprint,
         "width": int(all_vectors.shape[1]),
         "document_pooling": "last attended token, L2-normalized",
-        "query_instruction": "Instruct: Given a web search query, retrieve relevant passages that answer the query.\\nQuery:{text}",
+        "query_instruction": Qwen3TextEmbedder.query_text("{text}"),
         "max_length": 384,
     }
+    atlas.metadata["dataset_embedding_caches"] = dataset_embedding_caches
     atlas.metadata["dataset_manifests"] = {
         name: {"revision": data.revision, "files_sha256": data.source_files}
         for name, data in datasets.items()
@@ -380,6 +443,7 @@ def run(
             "fit_objective": atlas.metadata["fit_objective"],
             "embedding_space": atlas.metadata["embedding_space"],
             "dataset_manifests": atlas.metadata["dataset_manifests"],
+            "dataset_embedding_caches": atlas.metadata["dataset_embedding_caches"],
         },
     )
     generation_id = atlas.save(artifact_root)
@@ -415,6 +479,7 @@ def run(
         "atlas_root": str(artifact_root),
         "map_model_path": str(map_model_path),
         "generation_id": generation_id,
+        "dataset_embedding_caches": dataset_embedding_caches,
         "model": atlas.metadata["model"],
         "storage": atlas.metadata["storage"],
         "fit_corpora": list(fit_names),

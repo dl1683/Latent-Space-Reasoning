@@ -1,0 +1,193 @@
+{
+  "atlas_code_parity": {
+    "acceptance_rule": "every cached source vector re-encodes to persisted Atlas codes within one FP16 ULP per code value",
+    "code_values_over_one_fp16_ulp": 0,
+    "maximum_absolute_prequantization_error": 0.00020551681518554688,
+    "maximum_fp16_ulp_distance": 1.0,
+    "maximum_row_l2_prequantization_error": 0.0002396460040472448,
+    "row_order_binding": "dataset cache vectors are assembled by exact (collection, chunk_id) atlas locators",
+    "rows_checked": 22580,
+    "rows_exact_after_fp16_quantization": 18515,
+    "rows_matching_within_one_fp16_ulp": 22580,
+    "rows_over_one_fp16_ulp": 0,
+    "rows_with_any_fp16_code_delta": 4065,
+    "status": "passed"
+  },
+  "atlas_generation_id": "1796139628752211000-71a746bce6f5",
+  "atlas_manifest_sha256": "d4823959c9ab215cb4feef49940886bff1f8083fd5db861ceaa9a46b0474d548",
+  "checked": {
+    "failed_rows": 0,
+    "maximum_cached_norm_deviation": 1.1920928955078125e-07,
+    "maximum_component_absolute_error": 0.004357784986495972,
+    "maximum_reencoded_norm_deviation": 1.1920928955078125e-07,
+    "maximum_row_l2_error": 0.025299567729234695,
+    "mean_cosine": 0.9999988332905528,
+    "minimum_cosine": 0.9996801018714905,
+    "per_dataset": {
+      "arguana": {
+        "dataset_revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+        "failed_rows": 0,
+        "maximum_cached_norm_deviation": 1.1920928955078125e-07,
+        "maximum_component_absolute_error": 0.004357784986495972,
+        "maximum_reencoded_norm_deviation": 1.1920928955078125e-07,
+        "maximum_row_l2_error": 0.025299567729234695,
+        "mean_cosine": 0.9999995637330312,
+        "minimum_cosine": 0.9996801018714905,
+        "row_count": 8674,
+        "rows_above_component_error_bound": 0,
+        "rows_above_l2_error_bound": 0,
+        "rows_below_cosine_threshold": 0,
+        "rows_outside_norm_tolerance": 0
+      },
+      "nano_hotpotqa": {
+        "dataset_revision": "d79c0cdda980aba54842756770928035e1b61a51",
+        "failed_rows": 0,
+        "maximum_cached_norm_deviation": 1.1920928955078125e-07,
+        "maximum_component_absolute_error": 0.003122188150882721,
+        "maximum_reencoded_norm_deviation": 1.1920928955078125e-07,
+        "maximum_row_l2_error": 0.022255975753068924,
+        "mean_cosine": 0.9999998441145321,
+        "minimum_cosine": 0.999752402305603,
+        "row_count": 5090,
+        "rows_above_component_error_bound": 0,
+        "rows_above_l2_error_bound": 0,
+        "rows_below_cosine_threshold": 0,
+        "rows_outside_norm_tolerance": 0
+      },
+      "nfcorpus": {
+        "dataset_revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+        "failed_rows": 0,
+        "maximum_cached_norm_deviation": 1.1920928955078125e-07,
+        "maximum_component_absolute_error": 0.004169713705778122,
+        "maximum_reencoded_norm_deviation": 1.1920928955078125e-07,
+        "maximum_row_l2_error": 0.019981274381279945,
+        "mean_cosine": 0.9999958818489745,
+        "minimum_cosine": 0.9998003840446472,
+        "row_count": 3633,
+        "rows_above_component_error_bound": 0,
+        "rows_above_l2_error_bound": 0,
+        "rows_below_cosine_threshold": 0,
+        "rows_outside_norm_tolerance": 0
+      },
+      "scifact": {
+        "dataset_revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+        "failed_rows": 0,
+        "maximum_cached_norm_deviation": 1.1920928955078125e-07,
+        "maximum_component_absolute_error": 0.0034360215067863464,
+        "maximum_reencoded_norm_deviation": 1.1920928955078125e-07,
+        "maximum_row_l2_error": 0.018465973436832428,
+        "mean_cosine": 0.9999986869728108,
+        "minimum_cosine": 0.9998295307159424,
+        "row_count": 5183,
+        "rows_above_component_error_bound": 0,
+        "rows_above_l2_error_bound": 0,
+        "rows_below_cosine_threshold": 0,
+        "rows_outside_norm_tolerance": 0
+      }
+    },
+    "rows": 22580,
+    "rows_above_component_error_bound": 0,
+    "rows_above_l2_error_bound": 0,
+    "rows_below_cosine_threshold": 0,
+    "rows_outside_norm_tolerance": 0,
+    "thresholds": {
+      "maximum_cached_and_reencoded_norm_deviation": 0.0001,
+      "maximum_component_absolute_error": 0.005,
+      "maximum_row_l2_error": 0.04,
+      "minimum_cosine": 0.9995
+    }
+  },
+  "device": {
+    "cooldown_seconds": 656.102010600036,
+    "cuda_version": "13.0",
+    "max_observed_temperature_c": 80,
+    "name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "peak_allocated_bytes": 1401555456,
+    "peak_reserved_bytes": 1457520640,
+    "temperature_checks": 1739,
+    "torch_version": "2.12.0+cu130"
+  },
+  "document_vector_caches": {
+    "arguana": {
+      "cache_key": "9233cd604a86560a53ca6c3a22956db03003229e1984c0af7777467afa8c55da",
+      "cache_sha256": "46929398f29bd99e1055b5328cd06ebb6b7e20005d7dfa8622709b8230d89142",
+      "dataset_file_count": 3,
+      "dataset_revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+      "model_snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    },
+    "nano_hotpotqa": {
+      "cache_key": "c7f71f02ccff04508076cace3b5f41e3d91a2490479d3240a33ba7e46a7b0da3",
+      "cache_sha256": "96f2a88452c5e84f7d6e4c5def7f6bc1590e52f295fb4b9cdb43eb3e5bfc7588",
+      "dataset_file_count": 3,
+      "dataset_revision": "d79c0cdda980aba54842756770928035e1b61a51",
+      "model_snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    },
+    "nfcorpus": {
+      "cache_key": "d6e3669c9f581b57b3cd1d508d569399a0b97bacebc8e5784c2360670be66ed2",
+      "cache_sha256": "1ee6745ef6edcfd0bd863ae1bfcd8eec35fa1c3fa2c1131913e8bf284fbecfdf",
+      "dataset_file_count": 4,
+      "dataset_revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+      "model_snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    },
+    "scifact": {
+      "cache_key": "39a4ca3d5d58725e305271f28876242b9a44e91c240b758e0f04d99daa19729e",
+      "cache_sha256": "c13c105fe6cd2107a5086aaa92f71c79ae77d3640b60840cc2ab10c0c568a82c",
+      "dataset_file_count": 4,
+      "dataset_revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+      "model_snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    }
+  },
+  "embedding_space_validation": {
+    "checked_fields": {
+      "max_length": 384,
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "model_config_sha256": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+      "query_instruction": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}",
+      "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+      "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058",
+      "width": 1024
+    },
+    "status": "matched"
+  },
+  "implementation_sha256": "c7b25f721b864594bda48e51671b27d5baf1de7fae44da758974dee77f845743",
+  "model": {
+    "config_sha256": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+    "document_reencode_batch_size": 4,
+    "files_sha256": {
+      "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+      "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+      "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+      "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+      "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+      "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+      "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+      "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+      "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+      "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    },
+    "fingerprint_sha256": "02645d8bfdaddaea7379fc588e140e64c52b1f0e82b897801011c6f803f8e7de",
+    "max_length": 384,
+    "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+  },
+  "orientation_result": {
+    "binding_validation": {
+      "checks": {
+        "atlas_generation_id": true,
+        "atlas_manifest_sha256": true,
+        "document_vector_cache_receipts": true,
+        "qwen_model_fingerprint": true
+      },
+      "status": "matched"
+    },
+    "path": "C:\\Users\\Devansh\\Desktop\\Latent-Space-Reasoning\\experiments\\joint_corpus_v1\\results\\joint_corpus_orientation_screen_v1.json",
+    "sha256": "f97ffeac923c8ef5aebe087b0bad17397d5771fadce1bf759f33af4bd3dbb3ed"
+  },
+  "runtime": {
+    "wall_seconds": 1087.012481999991
+  },
+  "schema": "lsr-joint-corpus-document-cache-parity-v1",
+  "scope": "full-row numerical parity of current document caches against the pinned Qwen snapshot, plus exact FP16-code parity after reapplying the pinned Atlas projection in atlas row order. This links current cache vectors to the Atlas generation; it does not recover the historical cache file digest that the Atlas manifest itself did not store",
+  "source_snapshot_sha256": "ff483a58c4358d9e6ba294fc00416f4eb4b7fc7b08626637b79ed5b9ccdac3e2",
+  "status": "passed"
+}

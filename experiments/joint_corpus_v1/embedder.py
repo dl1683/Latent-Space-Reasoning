@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import time
@@ -11,6 +13,35 @@ import torch
 import torch.nn.functional as F
 
 from experiments.joint_corpus_v1.joint_corpus import QUERY_INSTRUCTION, CorpusChunk
+
+
+def fingerprint_tokenizer(tokenizer: object) -> str:
+    """Hash the active vocabulary and settings used by a fast HF tokenizer."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not hasattr(tokenizer, "get_vocab"):
+        raise TypeError("a fast tokenizer with an inspectable vocabulary is required")
+    backend_state = json.loads(backend.to_str())
+    # FastTokenizers mutates these fields to reflect the most recent call to
+    # tokenizer(..., padding=..., truncation=...). They are call settings, not
+    # part of the saved tokenizer identity; hashing them made the fingerprint
+    # change after the first encode.
+    if isinstance(backend_state, dict):
+        backend_state["padding"] = None
+        backend_state["truncation"] = None
+    stable_backend_json = json.dumps(
+        backend_state, ensure_ascii=False, separators=(",", ":")
+    )
+    payload = {
+        "backend": stable_backend_json,
+        "vocabulary": sorted(tokenizer.get_vocab().items()),
+        "special_tokens": {key: str(value) for key, value in
+                           sorted(getattr(tokenizer, "special_tokens_map", {}).items())},
+        "model_max_length": getattr(tokenizer, "model_max_length", None),
+        "padding_side": getattr(tokenizer, "padding_side", None),
+        "truncation_side": getattr(tokenizer, "truncation_side", None),
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
 
 class Qwen3TextEmbedder:

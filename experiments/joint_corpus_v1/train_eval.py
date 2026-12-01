@@ -6,10 +6,12 @@ import argparse
 from collections import defaultdict
 from dataclasses import dataclass, field
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
 import subprocess
 import tempfile
@@ -21,7 +23,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-from experiments.joint_corpus_v1.embedder import Qwen3TextEmbedder
+from experiments.joint_corpus_v1.embedder import Qwen3TextEmbedder, fingerprint_tokenizer
 from experiments.joint_corpus_v1.joint_corpus import (
     CorpusChunk,
     JointCorpusModel,
@@ -78,7 +80,7 @@ def _read_jsonl(path: Path) -> list[dict]:
     ]
 
 
-def _snapshot(dataset_name: str) -> Path:
+def _snapshot(dataset_name: str, revision: str | None = None) -> Path:
     root = (
         Path.home()
         / ".cache"
@@ -87,14 +89,25 @@ def _snapshot(dataset_name: str) -> Path:
         / f"datasets--{dataset_name.replace('/', '--')}"
         / "snapshots"
     )
+    if revision is not None:
+        pinned = root / revision
+        if pinned.is_dir():
+            return pinned
+        raise FileNotFoundError(f"pinned HuggingFace dataset revision is not cached: {pinned}")
     snapshots = sorted(path for path in root.glob("*") if path.is_dir())
     if not snapshots:
         raise FileNotFoundError(f"cached HuggingFace dataset snapshot not found: {root}")
     return snapshots[-1]
 
 
-def _load_mteb(name: str, train_split: str, test_split: str) -> CorpusDataset:
-    root = _snapshot(f"mteb--{name}")
+def _load_mteb(
+    name: str,
+    train_split: str,
+    test_split: str,
+    *,
+    revision: str | None = None,
+) -> CorpusDataset:
+    root = _snapshot(f"mteb--{name}", revision=revision)
     corpus_path = root / "corpus.jsonl"
     queries_path = root / "queries.jsonl"
     train_qrels_path = root / "qrels" / f"{train_split}.jsonl"
@@ -175,10 +188,10 @@ def _load_mteb(name: str, train_split: str, test_split: str) -> CorpusDataset:
     )
 
 
-def _load_nano_hotpot() -> CorpusDataset:
+def _load_nano_hotpot(*, revision: str | None = None) -> CorpusDataset:
     from pyarrow import parquet
 
-    root = _snapshot("zeta-alpha-ai--NanoHotpotQA")
+    root = _snapshot("zeta-alpha-ai--NanoHotpotQA", revision=revision)
     corpus_path = root / "corpus" / "train-00000-of-00001.parquet"
     queries_path = root / "queries" / "train-00000-of-00001.parquet"
     qrels_path = root / "qrels" / "train-00000-of-00001.parquet"
@@ -230,7 +243,8 @@ def _load_nano_hotpot() -> CorpusDataset:
     )
 
 
-def _embedding_cache_key(data: CorpusDataset, model_path: Path, max_length: int) -> str:
+def _embedding_cache_key_v1(data: CorpusDataset, model_path: Path, max_length: int) -> str:
+    """Frozen legacy cache identity; keep this byte-for-byte stable."""
     digest = hashlib.sha256()
     digest.update(model_path.name.encode("ascii"))
     digest.update(str(max_length).encode("ascii"))
@@ -241,6 +255,179 @@ def _embedding_cache_key(data: CorpusDataset, model_path: Path, max_length: int)
     return digest.hexdigest()
 
 
+# Existing Atlas generations refer to this exact pre-manifest cache path.
+_embedding_cache_key = _embedding_cache_key_v1
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def model_snapshot_file_hashes(model_path: Path) -> dict[str, str]:
+    files = {
+        item.relative_to(model_path).as_posix(): _sha256_file(item)
+        for item in sorted(path for path in model_path.rglob("*") if path.is_file())
+    }
+    if not files:
+        raise ValueError("the local embedding-model snapshot contains no files")
+    return files
+
+
+def _dataset_embedding_identity(data: CorpusDataset) -> dict:
+    document_ids = list(data.document_ids)
+    query_ids = sorted(data.queries)
+    return {
+        "name": data.name,
+        "revision": data.revision,
+        "source_files_sha256": dict(sorted(data.source_files.items())),
+        "document_count": len(document_ids),
+        "query_count": len(query_ids),
+        "ordered_document_ids_sha256": hashlib.sha256(
+            json.dumps(document_ids, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "ordered_query_ids_sha256": hashlib.sha256(
+            json.dumps(query_ids, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def embedding_runtime_fields(device: str | torch.device) -> dict:
+    """Capture numerical runtime settings shared by document and query caches."""
+    selected_device = torch.device(device)
+    try:
+        transformers_version = importlib.metadata.version("transformers")
+        tokenizers_version = importlib.metadata.version("tokenizers")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RuntimeError("Transformers and Tokenizers versions are required for cache identity") from exc
+    device_name = None
+    compute_capability = None
+    driver_version = None
+    if selected_device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA cache identity requested while CUDA is unavailable")
+        device_name = torch.cuda.get_device_name(selected_device)
+        compute_capability = list(torch.cuda.get_device_capability(selected_device))
+        try:
+            gpu_index = selected_device.index
+            if gpu_index is None:
+                gpu_index = torch.cuda.current_device()
+            driver = subprocess.run(
+                ["nvidia-smi", f"--id={gpu_index}", "--query-gpu=driver_version", "--format=csv,noheader"],
+                check=True, capture_output=True, text=True, timeout=5,
+            )
+            driver_version = driver.stdout.strip().splitlines()[0].strip()
+        except (OSError, IndexError, subprocess.SubprocessError):
+            driver_version = "unavailable"
+    return {
+        "device_type": selected_device.type,
+        "device_index": selected_device.index,
+        "device_name": device_name,
+        "compute_capability": compute_capability,
+        "cuda_driver": driver_version,
+        "torch": str(torch.__version__),
+        "torch_cuda": torch.version.cuda,
+        "transformers": transformers_version,
+        "tokenizers": tokenizers_version,
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "cudnn": torch.backends.cudnn.version(),
+        "allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+        "sdpa_kernels_enabled": {
+            "flash": bool(torch.backends.cuda.flash_sdp_enabled()),
+            "memory_efficient": bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+            "math": bool(torch.backends.cuda.math_sdp_enabled()),
+        },
+    }
+
+
+def build_embedding_execution_manifest(
+    data: CorpusDataset,
+    *,
+    model_path: Path,
+    tokenizer: object,
+    device: str | torch.device,
+    batch_size: int,
+    max_length: int,
+    shard_size: int,
+    model_file_hashes: dict[str, str] | None = None,
+) -> dict:
+    """Describe every setting that can change one dataset's encoded vectors."""
+    if batch_size <= 0 or max_length <= 0 or shard_size <= 0:
+        raise ValueError("embedding batch, maximum length, and shard size must be positive")
+    selected_device = torch.device(device)
+    model_path = Path(model_path).resolve()
+    files = model_file_hashes or model_snapshot_file_hashes(model_path)
+    config_path = model_path / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    output_width = config.get("hidden_size")
+    if type(output_width) is not int or output_width <= 0:
+        raise ValueError("model config must expose a positive hidden_size for cache identity")
+    tokenizer_id = fingerprint_tokenizer(tokenizer)
+    numerics = embedding_runtime_fields(selected_device)
+    implementation_root = Path(__file__).resolve().parent
+    implementation_files = (
+        implementation_root / "embedder.py",
+        Path(__file__).resolve(),
+    )
+    return {
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "dataset": _dataset_embedding_identity(data),
+        "model": {
+            "snapshot": model_path.name,
+            "files_sha256": dict(sorted(files.items())),
+            "output_width": output_width,
+        },
+        "tokenizer_fingerprint": tokenizer_id,
+        "instructions": {
+            "document": "",
+            "query": Qwen3TextEmbedder.query_text("{text}"),
+        },
+        "tokenization": {
+            "max_length": max_length,
+            "padding": True,
+            "truncation": True,
+            "padding_side": getattr(tokenizer, "padding_side", None),
+            "truncation_side": getattr(tokenizer, "truncation_side", None),
+        },
+        "pooling": "last-attended-token",
+        "normalization": "l2",
+        "internal_batch_size": batch_size,
+        "outer_shard_size": shard_size,
+        "model_dtype": "bfloat16" if selected_device.type == "cuda" else "float32",
+        "output_dtype": "float32",
+        "attention_implementation": "sdpa",
+        "numerics": numerics,
+        "implementation_sha256": {
+            path.name: _sha256_file(path) for path in implementation_files
+        },
+    }
+
+
+def _embedding_cache_key_v2(data: CorpusDataset, execution_manifest: dict) -> str:
+    if execution_manifest.get("schema") != "lsr-joint-corpus-embedding-execution-v2":
+        raise ValueError("v2 cache identity requires an execution manifest")
+    if execution_manifest.get("dataset") != _dataset_embedding_identity(data):
+        raise ValueError("embedding execution manifest belongs to another dataset")
+    canonical = json.dumps(
+        execution_manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _embedding_manifest_json(execution_manifest: dict) -> str:
+    return json.dumps(
+        execution_manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
 def embed_dataset(
     data: CorpusDataset,
     embedder: Qwen3TextEmbedder,
@@ -249,32 +436,65 @@ def embed_dataset(
     max_length: int,
     shard_size: int = 128,
     pause_seconds: float = 0.15,
+    execution_manifest: dict | None = None,
 ) -> dict:
     if shard_size <= 0 or pause_seconds < 0:
         raise ValueError("embedding shard size must be positive and pause nonnegative")
+    if max_length != embedder.max_length:
+        raise ValueError("requested max_length differs from the embedder configuration")
+    if execution_manifest is not None and not isinstance(execution_manifest, dict):
+        raise TypeError("execution manifest must be an object")
+    expected_manifest = build_embedding_execution_manifest(
+        data,
+        model_path=Path(embedder.model_path),
+        tokenizer=embedder.tokenizer,
+        device=embedder.device,
+        batch_size=embedder.batch_size,
+        max_length=max_length,
+        shard_size=shard_size,
+    )
+    if (execution_manifest is not None
+            and _embedding_manifest_json(execution_manifest) != _embedding_manifest_json(expected_manifest)):
+        raise ValueError("execution manifest differs from the live model/tokenizer/runtime")
+    execution_manifest = expected_manifest
+    if embedder.width != execution_manifest["model"]["output_width"]:
+        raise ValueError("embedder output width differs from the model execution manifest")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key = _embedding_cache_key(data, Path(embedder.model_path), max_length)
-    cache_path = cache_dir / f"{data.name}-{key}.npz"
+    key = _embedding_cache_key_v2(data, execution_manifest)
+    manifest_json = _embedding_manifest_json(execution_manifest)
+    cache_path = cache_dir / f"{data.name}-v2-{key}.npz"
     document_ids = np.asarray(data.document_ids, dtype=np.str_)
     query_ids = np.asarray(sorted(data.queries), dtype=np.str_)
     if cache_path.is_file():
         with np.load(cache_path, allow_pickle=False) as cache:
-            if (
-                np.array_equal(cache["document_ids"], document_ids)
-                and np.array_equal(cache["query_ids"], query_ids)
-            ):
-                data.document_vectors = cache["document_vectors"]
-                data.query_vectors = cache["query_vectors"]
-                return {
-                    "cache": str(cache_path),
-                    "reused": True,
-                    "document_count": len(document_ids),
-                    "query_count": len(query_ids),
-                }
+            if str(cache["cache_key"].item()) != key or str(cache["execution_manifest_json"].item()) != manifest_json:
+                raise ValueError(f"v2 embedding cache manifest differs for {data.name}")
+            if (not np.array_equal(cache["document_ids"], document_ids)
+                    or not np.array_equal(cache["query_ids"], query_ids)):
+                raise ValueError(f"v2 embedding cache source order differs for {data.name}")
+            document_vectors = cache["document_vectors"]
+            query_vectors = cache["query_vectors"]
+            if (document_vectors.shape != (len(document_ids), embedder.width)
+                    or query_vectors.shape != (len(query_ids), embedder.width)
+                    or document_vectors.dtype != np.float32 or query_vectors.dtype != np.float32
+                    or not np.isfinite(document_vectors).all()
+                    or not np.isfinite(query_vectors).all()):
+                raise ValueError(f"v2 embedding cache vectors are invalid for {data.name}")
+            data.document_vectors = document_vectors
+            data.query_vectors = query_vectors
+            return {
+                "cache": str(cache_path),
+                "cache_key": key,
+                "cache_format": "v2",
+                "execution_manifest": execution_manifest,
+                "reused": True,
+                "document_count": len(document_ids),
+                "query_count": len(query_ids),
+            }
 
     before_tokens = embedder.token_positions_processed
     start = perf_counter()
-    part_dir = cache_dir / "embedding_parts" / f"{data.name}-{key}"
+    part_dir = cache_dir / "embedding_parts" / f"{data.name}-v2-{key}"
     part_dir.mkdir(parents=True, exist_ok=True)
 
     def encode_collection(label: str, texts: list[str], *, query: bool) -> np.ndarray:
@@ -286,7 +506,8 @@ def embed_dataset(
             expected_shape = (part_stop - part_start, embedder.width)
             if part_path.is_file():
                 part = np.load(part_path, allow_pickle=False)
-                if part.shape != expected_shape or part.dtype != np.float32:
+                if (part.shape != expected_shape or part.dtype != np.float32
+                        or not np.isfinite(part).all()):
                     part_path.unlink()
                     part = None
             else:
@@ -332,6 +553,8 @@ def embed_dataset(
         with temp_path.open("wb") as stream:
             np.savez_compressed(
                 stream,
+                cache_key=np.asarray(key),
+                execution_manifest_json=np.asarray(manifest_json),
                 document_ids=document_ids,
                 query_ids=query_ids,
                 document_vectors=data.document_vectors,
@@ -348,6 +571,9 @@ def embed_dataset(
         pass
     return {
         "cache": str(cache_path),
+        "cache_key": key,
+        "cache_format": "v2",
+        "execution_manifest": execution_manifest,
         "reused": False,
         "document_count": len(document_ids),
         "query_count": len(query_ids),
@@ -652,8 +878,19 @@ def run(args: argparse.Namespace) -> dict:
         f"embedding {sum(len(data.chunks) for data in datasets.values())} corpus rows.",
         flush=True,
     )
+    model_files = model_snapshot_file_hashes(Path(embedder.model_path))
     embedding_stats = {}
     for data in datasets.values():
+        execution_manifest = build_embedding_execution_manifest(
+            data,
+            model_path=Path(embedder.model_path),
+            tokenizer=embedder.tokenizer,
+            device=embedder.device,
+            batch_size=embedder.batch_size,
+            max_length=args.max_length,
+            shard_size=args.embed_shard_size,
+            model_file_hashes=model_files,
+        )
         embedding_stats[data.name] = embed_dataset(
             data,
             embedder,
@@ -661,6 +898,7 @@ def run(args: argparse.Namespace) -> dict:
             max_length=args.max_length,
             shard_size=args.embed_shard_size,
             pause_seconds=args.pause_seconds,
+            execution_manifest=execution_manifest,
         )
         print(
             f"Embedded {data.name}: {len(data.chunks)} sources, "

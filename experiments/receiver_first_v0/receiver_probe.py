@@ -29,8 +29,8 @@ def _run(model, ids, start=0):
 
 
 def _layer(model, layer):
-    if type(layer) is not int or not 0 <= layer < len(model.model.layers):
-        raise ValueError('invalid layer')
+    if type(layer) is not int or not 1 <= layer < len(model.model.layers):
+        raise ValueError('receiver layer must follow at least one contextual block')
     return model.model.layers[layer]
 
 
@@ -154,6 +154,10 @@ class TestProbe(unittest.TestCase):
 
     def test_full_source_self_swap(self):
         torch.testing.assert_close(read(self.m,self.w,self.q,prefix=self.c), full_text(self.m,self.c,self.s,self.q))
+
+    def test_encode_rejects_uncontextualized_layer_zero(self):
+        with self.assertRaisesRegex(ValueError, 'contextual block'):
+            encode(self.m,self.c,self.s,0)
 
     def test_no_replay_and_reuse(self):
         first = read(self.m,self.w,self.q)

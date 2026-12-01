@@ -1,0 +1,36 @@
+{
+  "candidate_source_ids": [
+    "demo:filter-trial",
+    "demo:control-review",
+    "demo:budget-memo",
+    "demo:maintenance-log"
+  ],
+  "collection": "demo",
+  "generation_id": "1796154585253641800-5e5088690f1a",
+  "interpretation": "A fresh four-source corpus built and routed with the checked-in map. This validates load/build/query plumbing only; no answer was generated or graded. Shared map overhead exceeds the dense-vector payload at this tiny corpus size.",
+  "latent_rank": 128,
+  "likely_collections": {
+    "demo": 4
+  },
+  "map_model": "experiments/joint_corpus_v1/artifacts/joint_corpus_map_v2.safetensors",
+  "matching_area_ids": [
+    1,
+    3,
+    0
+  ],
+  "query": "What evidence links filter installation to turbidity changes, including comparison sites?",
+  "route_status": null,
+  "schema": "lsr-joint-corpus-v2-general-corpus-smoke-v1",
+  "slot_count": 4,
+  "source_rows": 4,
+  "storage": {
+    "compression_ratio_vs_float32": 0.030887565040343866,
+    "corpus_slot_and_assignment_bytes": 1032,
+    "full_float32_embedding_bytes": 16384,
+    "latent_state_payload_bytes_estimate": 530440,
+    "per_source_code_bytes_float16": 256,
+    "per_source_code_compression_ratio_vs_float32": 16.0,
+    "shared_map_model_bytes": 528384,
+    "source_locator_bytes_estimate_excluded_from_latent_ratio": 796
+  }
+}

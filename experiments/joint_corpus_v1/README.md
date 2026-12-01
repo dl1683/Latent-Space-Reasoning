@@ -45,6 +45,148 @@ reopen exact pinned bytes before treating a passage as evidence. A weak atlas
 match is not proof that the corpus lacks an answer; this version has no
 calibrated absence detector.
 
+## Multi-call harness session
+
+`harness_loop.py` wraps one explicit saved atlas generation in a session for a
+host harness. It reopens the exact cached dataset revisions and file hashes
+recorded in that generation, seals the derived source bytes, and refuses a
+candidate whose collection, revision, identity, or span does not resolve. It
+does not read `CURRENT` implicitly.
+
+The current cached-evaluation adapter is deliberately scoped to its one
+full-document row per source. It checks every atlas locator against the pinned
+dataset row, including URI and offsets. Chunked atlases require a full original
+source snapshot and a complete chunk-to-source locator table; this adapter
+rejects partial chunks instead of treating a passage as a whole source.
+
+Older `atlas_eval` generations may have a query-instruction fingerprint that
+does not match the encoder's actual instruction. The session checks this and
+refuses mismatches. New atlas evaluations now store the instruction directly
+from `Qwen3TextEmbedder.query_text`; publish a fresh generation after this fix
+rather than editing an old immutable generation in place.
+
+Each `route_view` call represents one interpretation, rewrite, or
+post-read follow-up. A rewrite points to the same frozen `obligation_id`;
+it does not create a new coverage item. A genuinely new follow-up uses
+`relation="new_need"`, an `unscored_need_id`, and its parent route view. Later
+views of that follow-up keep the same unscored ID. The ID is never added to the
+frozen denominator. Candidate routes always remain unresolved. `read_exact`
+matches the returned locator to its indexed row, verifies source and span
+hashes, charges every delivery against the evidence-token cap (including
+citation metadata), and returns text with `BYTE_IDENTITY_ONLY` provenance.
+Route responses also preserve the Atlas orientation: likely collections,
+matching latent areas, and pinned representative-source handles. The handles
+open only through `read_exact`, so any map passage used by the harness is
+verified and charged as evidence. The concise orientation text describes these
+areas as unlabeled routing hints, not topics or a coverage certificate. This
+adapter supplies orientation and exact reads; the host still runs its ordinary
+search tool after seeing the map and decides whether evidence supports the
+answer. Re-reading charges again.
+`route_view` is map-only by default (`candidate_count=0`); set a positive count
+only when the harness also wants direct coarse candidates. Representative spans
+already offered by earlier views are omitted from later maps, while their
+previous handles remain valid in the episode. This keeps repeated paraphrases
+from spending evidence budget on the same map examples. The default map is
+three latent areas with one representative pointer per area; a harness can ask
+for a wider map when its shared context budget allows it.
+
+The denominator is a pre-run `FrozenObligationManifest`; its digest and exact
+obligation IDs are copied into the run receipt. Support alternatives are
+OR-of-AND sets of source-span IDs. A required obligation with an empty
+`alternatives` list is frozen without support annotations; the included demo
+manifest uses this mode because it has no curated gold support labels. Every
+annotated span ID must resolve to a `chunk_id` in the pinned atlas before a
+session can start. The receipt distinguishes annotations from their successful
+resolution; neither status claims that a source supports an answer. The host
+evaluator still adjudicates semantic support.
+
+Example library use by an agent harness:
+
+~~~python
+from experiments.joint_corpus_v1.harness_loop import (
+    EpisodeBudget, FrozenObligationManifest, JointCorpusSession,
+    fingerprint_tokenizer, load_pinned_cached_sources,
+)
+from experiments.joint_corpus_v1.atlas import CorpusAtlas
+
+atlas = CorpusAtlas.load(atlas_root, generation_id=pinned_generation, device="cpu")
+sources = load_pinned_cached_sources(atlas)
+manifest = FrozenObligationManifest.from_file(task_manifest_path)
+tokenizer_id = fingerprint_tokenizer(host_tokenizer)
+budget = EpisodeBudget(
+    max_total_calls=12,
+    max_tool_calls=12,
+    max_evidence_tokens=2048,
+    max_total_model_tokens=8192,
+    tokenizer_fingerprint=tokenizer_id,
+    _token_count=host_token_counter,
+)
+session = JointCorpusSession(
+    atlas, sources, qwen_embedder,
+    obligation_manifest=manifest,
+    token_count=host_token_counter,
+    tokenizer_fingerprint=tokenizer_id,
+    budget=budget,
+)
+first = session.route_view(
+    query="Which evidence links the policy change to the reported outcome?",
+    view_id="v1", relation="rewrite", obligation_id="policy-outcome",
+)
+# Or open a representative source from the map before choosing search terms:
+map_reference = first["orientation"]["latent_areas"][0]["representative_sources"][0]
+map_evidence = session.read_exact(map_reference["handle"])
+# Use the opened evidence to form an adaptive query, then call route_view again
+# with the same session and the same remaining episode budget.
+# Before each harness model call, reserve its exact prompt and maximum output.
+session.reserve_model_call(
+    input_tokens=prompt_token_count, max_output_tokens=1024,
+)
+# After the call, record exact provider usage (which includes tool messages).
+session.record_model_usage(input_tokens=prompt_tokens, output_tokens=completion_tokens)
+~~~
+
+Use a fresh `EpisodeBudget` for each comparison arm with identical limits.
+The total-call limit includes tool calls and harness model generations, while
+`max_tool_calls` also provides a tool-only ceiling. Reserve the prompt and
+maximum completion before every generation, then report the provider's actual
+input/output counts. The model and tokenizer fingerprints, atlas manifest,
+source snapshot and obligation manifest are included in the receipt. The
+session uses one token counter for evidence and tool-payload diagnostics; its
+fingerprint must be the same across arms. Provider usage includes tool
+messages, so tool-payload counts are diagnostic and are not charged twice.
+`source_bytes_hashed_in_memory` is the sum of the verifier's reported
+`source_bytes_read` across read attempts; it is not a measurement of total hash
+work. The adapter pins bytes in memory, so this count does not imply disk I/O.
+This session enforces calls and exact-evidence delivery. The host must use
+the reservation API for every model generation; overruns invalidate the
+episode. Custom local route backends must provide a frozen fingerprint and
+cost profile declaring zero remote model calls/tokens; route compute time is
+recorded. Tool exceptions are retained as failed receipt events and invalidate
+the episode. A matched comparison rejects invalid or unsettled episodes,
+requires a finite total model-token cap, and matches source, query-encoder,
+tokenizer, task and budget pins. Provider-call accounting still depends on the
+host instrumenting every model call; a custom-backend zero-cost profile is an
+operator assertion, not an independent measurement. The
+CLI below makes no answer-model calls, so it demonstrates orientation, routing
+and source custody, not final-answer quality or a fair multi-arm comparison.
+
+After running `atlas_eval` with the corrected query-instruction metadata, copy
+its generation ID and pass that immutable generation to the route-and-read
+replay. Repeat `--query` for each view. The command uses the pinned Qwen
+tokenizer for its evidence cap, not an answer model's tokenizer:
+
+~~~powershell
+python -m experiments.joint_corpus_v1.harness_loop `
+  --atlas-root $env:TEMP\lsr_joint_corpus_atlas_v1 `
+  --generation-id YOUR_PINNED_GENERATION_ID `
+  --obligation-manifest experiments\joint_corpus_v1\examples\demo_obligation_manifest.json `
+  --query "Which evidence connects the policy to the reported result?" `
+  --query "What alternative explanation or conflicting finding is present?"
+~~~
+
+This replay demonstrates multi-view routing and pinned readout. It does not
+generate or grade an answer, and its retrieval scores remain diagnostics.
+
 This prototype has no task-to-need planner or next-action policy. An open-weight
 typed decision model could choose which area or candidate to inspect from a
 compact route summary, with the host still responsible for exact reads. Its
@@ -69,6 +211,16 @@ This writes a reusable map and manifest to
 `artifacts/joint_corpus_map_v1.json`. The joined evaluation atlas lives under
 the system temporary directory; aggregate measurements are written to
 `results/joint_corpus_atlas_v1.json`.
+
+New embedding caches use a separate `v2` filename namespace. Their execution
+manifest binds model-file and tokenizer hashes, ordered source/query IDs,
+instructions, tokenization and pooling, batch/shard sizes, dtype, device and
+numerical-library settings. This identifies the execution recipe; parity
+checks still measure numeric behavior because hardware kernels need not be
+bitwise identical. Each new Atlas generation records every cache key and
+SHA-256. Older generations have no builder manifest; reopening their cache
+requires the explicit `--legacy-v1-cache` option and keeps the historical
+builder batch size unknown.
 
 ## Pilot result
 
@@ -107,7 +259,7 @@ training:
 ~~~powershell
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.atlas_cli build `
   --corpus .\corpus.jsonl `
-  --map-model .\experiments\joint_corpus_v1\artifacts\joint_corpus_map_v1.safetensors `
+  --map-model .\experiments\joint_corpus_v1\artifacts\joint_corpus_map_v2.safetensors `
   --atlas-root .\my-atlas `
   --embedder C:\path\to\Qwen3-Embedding-0.6B
 ~~~
@@ -147,6 +299,215 @@ Older versions remain queryable with `--generation-id`. List them with:
 ~~~powershell
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.atlas_cli history `
   --atlas-root .\my-atlas
+~~~
+
+## Orientation screen: deterministic retrieval-controller diagnostic
+
+`orientation_screen.py` compares a flat-search harness with a harness that
+first receives three unlabeled Atlas areas for each of three fixed query
+templates (`original`, `evidence`, and `limits`). It selects the first offered
+representative pointer per view and attempts one exact read; the evidence cap
+can prevent a read from being delivered. Flat search instead selects one seed
+candidate per view. Both arms then use the same deterministic top-IDF unigram
+expansion from their own seed text before ordinary dense-Qwen plus BM25 search.
+The views are fixed templates, not harness-generated rewrites. The area map is
+not interpreted by a language model, and no answer model is called. This
+isolates one example-to-lexical-feedback controller, not natural-language map
+reasoning, task planning, evidence synthesis, or final-answer quality.
+
+The complete run used 22,580 pinned source rows and 2,034 test queries, with
+three task-only views per query. Each arm had a 12-tool-call ceiling, a 2,048
+exact-delivery evidence-token cap, and a 32 MiB verified-source-byte cap.
+Returned tool-payload tokens were measured but not hard-capped, so this is not
+an equal-total-context comparison. The same test-family qrels had appeared in
+earlier aggregate retrieval reporting; this is not a fresh confirmatory holdout.
+
+| Collection | Queries | Flat search macro qrel recall | Atlas then search | Atlas minus search |
+| --- | ---: | ---: | ---: | ---: |
+| ArguAna | 1,401 | 68.2% | 31.4% | -36.8 pp |
+| NanoHotpotQA | 10 | 90.0% | 50.0% | -40.0 pp |
+| NFCorpus | 323 | 9.8% | 1.6% | -8.2 pp |
+| SciFact | 300 | 70.5% | 30.5% | -39.9 pp |
+| **All queries (query-weighted)** | **2,034** | **59.4%** | **26.6%** | **-32.8 pp** |
+
+For the paired per-query macro difference, a collection-stratified bootstrap
+gave a 95% percentile interval of [-34.8, -30.8] percentage points. Flat
+search opened 979 query–source qrel pairs that the Atlas arm did not; Atlas
+opened 35 pairs that flat search did not. ArguAna supplies 1,401 of the 2,034 queries, so the
+per-collection rows matter alongside the pooled result. The tiny NanoHotpotQA
+stratum is especially uncertain.
+
+Across all 14,094 positive qrel pairs, micro recall was 11.0% for flat search
+and 4.3% for Atlas then search.
+
+This is a negative result for the tested deterministic controller: seeding
+search from Atlas-selected examples reduced judged-source recall substantially
+on these tasks. It does not show that an actual natural-language map/planner
+would fail. Cross-collection opened sources are unjudged because each
+benchmark's qrel roster is collection-local; they should not be described as
+irrelevant. Mean Qwen-tokenizer-counted tool-payload tokens were 14,009 for
+flat search and 11,553 for Atlas then search; these diagnostics were uncapped
+and are not answer-model input usage. The Atlas arm's lower payload count does
+not rescue its retrieval result or establish a total-context cost comparison.
+
+Reproduce against the immutable generation and pinned local corpus caches:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.orientation_screen `
+  --atlas-root "$env:TEMP\lsr_joint_corpus_harness_1796139628751557900" `
+  --generation-id 1796139628752211000-71a746bce6f5 `
+  --device cuda
+~~~
+
+## Full-row cache and Atlas-code audit
+
+`verify_document_cache.py` re-encodes every source in the same pinned Qwen
+snapshot and re-applies the stored Atlas projection in exact atlas-row order.
+The audit binds the result to the orientation receipt, four live cache-file
+hashes, dataset revisions and source hashes, full model-file fingerprint, Atlas
+generation and Atlas manifest. The persisted Atlas manifest does not contain
+the historical cache-file hashes or document encoder batch size, so the audit
+binds those live cache files to the scored orientation receipt but cannot
+recover the original build-time execution settings.
+
+The full batch-4 run checked all 22,580 document vectors against explicit
+tolerances: cosine >= 0.9995, unit-norm deviation <= 1e-4, row L2 error <=
+0.04, and component absolute error <= 0.005. It passed with zero failed rows;
+minimum cosine was 0.999680, maximum row L2 error 0.025300, maximum component
+error 0.004358, and maximum norm deviation 1.19e-7. This is a tolerance-based
+match, not bitwise vector identity. Reprojecting the cached vectors reproduced
+all 22,580 persisted Atlas codes within one directional FP16 ULP per value:
+18,515 rows were exact after quantization, 4,065 had at least one one-ULP
+delta, and no code value exceeded one ULP. Maximum pre-quantization code error
+was 0.000206.
+
+The batch-16 diagnostic is retained at
+`results/joint_corpus_document_cache_parity_batch16_diagnostic.json`. It failed
+the component-error limit on 11/22,580 rows (maximum 0.006102); its cosine,
+norm, and row-L2 checks passed, and Atlas code parity remained within one ULP.
+The legacy v1 document-cache key omits batch size and numerical execution
+settings, so this difference exposes a cache-identity defect as well as the
+missing historical batch metadata. The batch-4 setting matches the current
+`atlas_eval` default and passes the full tolerance audit, but the old Atlas
+receipt cannot prove that was the original generation setting. New builds now
+use v2 cache keys and record the execution manifest plus each cache SHA in the
+Atlas generation; the legacy path keeps the builder batch size unknown.
+
+`query_encoder.attended_query_token_positions` in the orientation JSON also
+includes the 12 document vectors used by its spot check; read it as a combined
+encoder-workload count, not a query-only count. The cache verifier now
+normalizes FastTokenizer's mutable per-call padding/truncation fields before
+fingerprinting, preserving the pinned tokenizer hash across encode calls.
+The earlier batch-16 diagnostic predates that metadata fix; its numerical
+metrics are unaffected.
+
+Reproduce the full-row check using the same local generation, source caches,
+and model snapshot:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.verify_document_cache `
+  --atlas-root "$env:TEMP\lsr_joint_corpus_harness_1796139628751557900" `
+  --generation-id 1796139628752211000-71a746bce6f5 `
+  --cache-dir "$env:TEMP\lsr_joint_corpus_v1" `
+  --orientation-result experiments\joint_corpus_v1\results\joint_corpus_orientation_screen_v1.json `
+  --embed-batch-size 4 --batch-rows 256 --device cuda `
+  --legacy-v1-cache `
+  --output experiments\joint_corpus_v1\results\joint_corpus_document_cache_parity_v1.json
+~~~
+
+## Fresh v2 build and rank sensitivity
+
+A fresh cache-aware build used the pinned Qwen3-Embedding-0.6B snapshot with
+batch size 4, shard size 128, max length 384, bfloat16 model weights and
+float32 output on an RTX 5070 Laptop GPU. The rank-128 map was fitted without
+qrels on SciFact, NFCorpus and NanoHotpotQA, then evaluated over the joined
+22,580-passage corpus including ArguAna. Its reusable weights and exact data,
+encoder and cache manifests are in `artifacts/joint_corpus_map_v2.safetensors`
+and `artifacts/joint_corpus_map_v2.json`. Cache arrays remain local; their
+content hashes and execution recipes are recorded in the sidecar.
+
+The new document caches load through the v2 pinned-dataset path without the
+legacy flag. A direct comparison against the old v1 caches checked ordered
+document and query IDs first. All 22,580 document vectors pass the recorded
+cosine, row-L2, component and norm tolerances: minimum cosine 0.999680,
+maximum row-L2 error 0.025300 and maximum component error 0.004358. Across the
+5,802 query-cache rows, minimum cosine is 0.999517 and maximum row-L2 error is
+0.031095. Three NFCorpus queries exceed the document-specific 0.005 component
+limit; that limit was not established as a query-cache acceptance rule. The
+old cache has no builder manifest, so its batch size remains unknown. These
+are tolerance comparisons, not bitwise identity or proof that both generations
+used the same recipe. See `results/joint_corpus_v2_cache_compatibility.json`.
+
+At rank 128, the fresh generation retained the same 98.91% of dense Qwen's
+top-10 candidates in its top 100. Its held-out micro qrel recall was 26.29%
+versus 27.83% for dense Qwen; on the 7,617 zero-overlap positive rows it was
+5.88% versus 6.58%. These are essentially the earlier generation's retrieval
+measurements. The v2 cache format improves provenance and safe reuse, not
+retrieval quality.
+
+The rank sweep varies code width while holding the four v2 caches, fit
+corpora, 48 latent areas and held-out queries fixed. Each fitted PCA map has a
+same-rank mean-centered random orthogonal control. The table reports total
+compression including the shared map, dense top-10 candidate retention at a
+100-source shortlist, positive-qrel micro recall, and qrel recall on sources
+with zero exact query-token overlap:
+
+| Rank | Total compression | PCA variance | Dense top-10 retained | PCA qrel recall@100 | PCA zero-overlap@100 | Random qrel recall@100 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 56.8× | 36.5% | 62.4% | 19.1% | 5.0% | 11.9% |
+| 64 | 28.8× | 51.0% | 91.2% | 24.6% | 5.7% | 19.0% |
+| 128 | 14.5× | 67.6% | 98.9% | 26.3% | 5.9% | 21.8% |
+| 256 | 7.3× | 83.5% | 99.9% | 26.7% | 5.7% | 24.4% |
+| 512 | 3.7× | 95.4% | 99.9% | 26.7% | 5.4% | 25.8% |
+
+Dense Qwen scores 27.8% qrel recall and 6.6% zero-overlap recall at 100. The
+fitted subspace clearly beats random at rank 32, but the gap narrows at high
+rank: rank 512's random control gets 25.8% qrel recall versus 26.7% for PCA.
+Increasing rank from 128 to 256 nearly doubles the payload for only a 0.4
+percentage-point qrel-recall gain; rank 512 approaches dense candidate
+retention but still does not beat dense evidence recall. Zero-overlap recall
+peaks at rank 128 and then declines slightly; no rank beats dense. These are
+exploratory point estimates without bootstrap intervals. The sweep measures
+index retrieval and does not score latent reasoning or answers. Full
+per-collection counts and both arms are in
+`results/joint_corpus_atlas_rank_sweep_v2.json`.
+
+Reproduce the sweep from the pinned v2 caches:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.rank_sweep `
+  --cache-dir "$env:TEMP\lsr_joint_corpus_v2_cache" `
+  --output experiments\joint_corpus_v1\results\joint_corpus_atlas_rank_sweep_v2.json
+~~~
+
+The script writes intermediate rank-specific maps and Atlas generations under
+the system temporary directory. Generate the v2 caches first with
+`atlas_eval.run(embed_batch_size=4, embed_shard_size=128, ...)`; its
+`result_path` argument lets the caller keep that receipt separate from the
+historical rank-128 result.
+
+A multi-call smoke against the fresh rank-128 generation routed two query
+views and reopened one pinned representative span for each. It used four tool
+calls and 1,236 evidence tokens, made no answer-model calls, and kept coverage
+unresolved. Both reads passed byte-identity verification. This confirms the
+v2 map/cache/source-reader handoff, not that the two excerpts answer the demo
+task; the receipt is `results/joint_corpus_atlas_v2_harness_smoke.json`.
+
+A separate `atlas_cli build` smoke used the checked-in map on four new source
+records, then routed a query and returned all four source locators. This
+confirms the map loads for a new corpus. Its shared 528 KB map dwarfs the tiny
+corpus: the estimated latent payload is 530 KB versus 16 KB for dense vectors.
+Small corpora are therefore a format-compatibility check here, not a storage
+win. See `results/joint_corpus_atlas_v2_general_build_smoke.json`.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.harness_loop `
+  --atlas-root "$env:TEMP\lsr_joint_corpus_atlas_v2" `
+  --generation-id 1796153342441053800-2ee12c40c1fe `
+  --obligation-manifest experiments\joint_corpus_v1\examples\demo_obligation_manifest.json `
+  --query "Which evidence links the policy change to the reported outcome?" `
+  --query "What alternative explanation or conflicting finding is present?" `
+  --read-orientation-per-view 1 --device cuda
 ~~~
 
 ## What remains unproven

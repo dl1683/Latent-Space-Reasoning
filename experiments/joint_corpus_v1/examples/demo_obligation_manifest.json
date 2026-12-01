@@ -1,0 +1,11 @@
+{
+  "schema": "lsr-joint-corpus-obligations-v1",
+  "task_id": "multi-view-route-demo",
+  "obligations": [
+    {
+      "id": "policy-outcome",
+      "required": true,
+      "alternatives": []
+    }
+  ]
+}

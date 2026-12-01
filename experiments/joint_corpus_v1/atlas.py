@@ -466,8 +466,8 @@ class CorpusAtlas:
         device: str | torch.device = "cpu",
     ) -> dict:
         """Return a coarse map for a harness to guide exact search and reading."""
-        if candidate_count <= 0 or slot_count <= 0 or examples_per_slot <= 0:
-            raise ValueError("candidate, slot, and example counts must be positive")
+        if candidate_count < 0 or slot_count <= 0 or examples_per_slot <= 0:
+            raise ValueError("candidate count must be nonnegative; slot and example counts must be positive")
         query = torch.as_tensor(query_embedding, dtype=torch.float32, device=device)
         if query.ndim == 2:
             if query.shape[0] != 1:
@@ -477,11 +477,15 @@ class CorpusAtlas:
             raise ValueError(f"query embedding must have shape [{self.model.input_width}]")
 
         query_code = self.model.encode(query.unsqueeze(0))[0]
-        codes = self.codes.to(device=device, dtype=torch.float32)
-        raw_scores = codes @ query_code
-        top_scores, top_indices = torch.topk(
-            raw_scores, k=min(candidate_count, len(self.records))
-        )
+        if candidate_count:
+            codes = self.codes.to(device=device, dtype=torch.float32)
+            raw_scores = codes @ query_code
+            top_scores, top_indices = torch.topk(
+                raw_scores, k=min(candidate_count, len(self.records))
+            )
+        else:
+            top_scores = torch.empty(0, dtype=torch.float32, device=device)
+            top_indices = torch.empty(0, dtype=torch.long, device=device)
 
         normalized_query = F.normalize(query_code, dim=0)
         centers = self.slot_centers.to(device=device, dtype=torch.float32)
@@ -512,6 +516,19 @@ class CorpusAtlas:
                     ),
                 }
             )
+
+        area_collection_mix: dict[str, float] = {}
+        if slot_values.numel():
+            slot_weights = torch.softmax(slot_values, dim=0)
+            for weight, area in zip(slot_weights.tolist(), slot_summaries):
+                counts = area["collection_chunk_counts"]
+                total = sum(counts.values())
+                if total <= 0:
+                    continue
+                for name, count in counts.items():
+                    area_collection_mix[name] = area_collection_mix.get(name, 0.0) + (
+                        float(weight) * count / total
+                    )
 
         candidates = []
         route_counts: dict[str, int] = {}
@@ -558,6 +575,10 @@ class CorpusAtlas:
                 ),
             },
             "likely_collections": dict(sorted(route_counts.items())),
+            "area_collection_mix": dict(sorted(area_collection_mix.items())),
+            "area_collection_mix_interpretation": (
+                "Uncalibrated composition of the selected latent areas; not a probability of relevance."
+            ),
             "matching_latent_areas": slot_summaries,
             "coarse_source_candidates": candidates,
             "handoff": (

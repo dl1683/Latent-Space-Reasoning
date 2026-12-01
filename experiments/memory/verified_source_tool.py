@@ -88,6 +88,16 @@ class VerifiedSourceTool:
         tool._content = MappingProxyType(dict(content))
         return tool
 
+    @classmethod
+    def from_content(cls, versions, content):
+        """Build a verifier from bytes already read from a trusted snapshot.
+
+        The caller establishes which versions are authoritative. This factory
+        pins those exact bytes in memory; hashes alone do not establish that a
+        snapshot is current or complete.
+        """
+        return cls._from_content(versions, content)
+
     def _bind_versions(self, versions):
         versions = dict(versions)
         for identity, version in versions.items():
@@ -161,6 +171,12 @@ class VerifiedSourceTool:
         return dict(result, status="VERIFIED_SOURCE_BYTES", text=text,
                     returned_utf8_bytes=len(fragment), role="EVIDENCE",
                     verification="BYTE_IDENTITY_ONLY")
+
+    def matches_content_snapshot(self, versions, content):
+        """Check that this verifier owns the exact immutable in-memory snapshot."""
+        return (self._content is not None
+                and dict(self.versions) == dict(versions)
+                and dict(self._content) == dict(content))
 
     def _verified_source_size(self, source_id):
         expected = self.versions.get(source_id)

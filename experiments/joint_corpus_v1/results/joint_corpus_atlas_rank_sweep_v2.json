@@ -1,0 +1,780 @@
+{
+  "cache_directory_name": "lsr_joint_corpus_v2_cache",
+  "cache_format": "v2",
+  "dataset_embedding_caches": {
+    "arguana": {
+      "cache_file": "arguana-v2-9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f.npz",
+      "cache_format": "v2",
+      "cache_key": "9a55c336a6beeeaf18578069751f091ff01d8035cf554cb678ab25488203ff6f",
+      "cache_sha256": "a2c9b984ef7132eddea60002704810c77b8429792b094fb5b522c135a89c328f",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 8674,
+          "name": "arguana",
+          "ordered_document_ids_sha256": "f2dab28f38484e3c67345034925ea54ed7ddf25ab63f7530f5dad636c9209eae",
+          "ordered_query_ids_sha256": "2ab440ad2954a346612a9cafbf217d0b56e19f772fbde9b48c036898acdc2776",
+          "query_count": 1406,
+          "revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+          "source_files_sha256": {
+            "corpus.jsonl": "c5cb4da0f464e93f19577bf4cfb18e9833c3725da12631eb53554628013b0aa9",
+            "qrels\\test.jsonl": "391101246d5b5c404222b6ea408fa3924f0b6c6569c99aac028e29c882174b77",
+            "queries.jsonl": "963c899dd307c9d32416ef47d0701f0be778daeac610af71d735df0d789371a4"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        8674,
+        1024
+      ]
+    },
+    "nano_hotpotqa": {
+      "cache_file": "nano_hotpotqa-v2-0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d.npz",
+      "cache_format": "v2",
+      "cache_key": "0b8fad18118911cf239efa810b69d0e5896ca729a30b7cf77b0d323512b2282d",
+      "cache_sha256": "e02f0f7bc959dbe347bb7e521b1c96b16e20131433a610412ce6ad1f33b5f91a",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 5090,
+          "name": "nano_hotpotqa",
+          "ordered_document_ids_sha256": "54e5c807fcba247fc8f433056766731c829e1a97c0d7b163c45391a2c3301ac9",
+          "ordered_query_ids_sha256": "c3f1a1a1601da2fcd1a09ed4b0e8cd309f77d7446f08a125968d4f4d142c085d",
+          "query_count": 50,
+          "revision": "d79c0cdda980aba54842756770928035e1b61a51",
+          "source_files_sha256": {
+            "corpus\\train-00000-of-00001.parquet": "ba6b24a43534da33144886762af4984dadcd54c8969deeb3cf6689d9fd3174b9",
+            "qrels\\train-00000-of-00001.parquet": "22cdc93f1f37ad3c39b1a94f902c115e79d2f0fe349d77ab960d80cdd5444be5",
+            "queries\\train-00000-of-00001.parquet": "6b65aa944e0d12f9e9996a78fe6f3348c06c169da42cc85d6d4004eff9811890"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        5090,
+        1024
+      ]
+    },
+    "nfcorpus": {
+      "cache_file": "nfcorpus-v2-01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e.npz",
+      "cache_format": "v2",
+      "cache_key": "01895b7872898b7743792fc919c4d020c2ea6bc7a91736547ca59f4f7c04523e",
+      "cache_sha256": "0f260a08e9e1ad2fa6cf252dcaea225dd5695835170a3788b992211b675f6cbf",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 3633,
+          "name": "nfcorpus",
+          "ordered_document_ids_sha256": "abf1045d1c1f2704cf94c129883c915db4f36138e6629ad7163d8a38f624c7a3",
+          "ordered_query_ids_sha256": "567380e64521464829cf8c3101e2f00ad5fc6ed6b8bef6794e26fc5dce46ff6e",
+          "query_count": 3237,
+          "revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+          "source_files_sha256": {
+            "corpus.jsonl": "ee3db77bc2183e66b9c114e6eca4adf44de381705b1f8c94de8efdd232f0c4ff",
+            "qrels\\test.jsonl": "2f8df5be92d8b4c4bfe9e348059f8c4e85a1d952f3f501ce86b95e69d4f8226d",
+            "qrels\\train.jsonl": "6e9b9b36666414d0e57cf07395dfbea2b01e76bcc52edd5c05eb7d3e8c9afcff",
+            "queries.jsonl": "1b893f53f3f62e8f2949a6db619a9cb058e8d97901a5010e108e60c4ef5fd924"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        3633,
+        1024
+      ]
+    },
+    "scifact": {
+      "cache_file": "scifact-v2-1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7.npz",
+      "cache_format": "v2",
+      "cache_key": "1afe39c0140be41828a22425888ec30993a83a4fd3462446c47ab6dfd780eaa7",
+      "cache_sha256": "2d63c3fecea29b0aa8b6ca45d8201b2e5dfd9bdc001ea683a4f5aecadbf2ce9f",
+      "execution_manifest": {
+        "attention_implementation": "sdpa",
+        "dataset": {
+          "document_count": 5183,
+          "name": "scifact",
+          "ordered_document_ids_sha256": "01003c58416b1433a4468feb7b1b337d71e6929772ba8cca8f470770fa4852b5",
+          "ordered_query_ids_sha256": "a397b03dab0355c4ebcad4e1c16d9b3852162c8d023963b1b3e74e465cc5a6fd",
+          "query_count": 1109,
+          "revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+          "source_files_sha256": {
+            "corpus.jsonl": "f0d32db0d156b526d75921ed7a76f2cb912902631c87248c5c97c617bad0b60c",
+            "qrels\\test.jsonl": "da33fc0edc7447d43908ea92bf11de010e361ac43228295f09bdcd33ce14730c",
+            "qrels\\train.jsonl": "6b678c672279ba5baa4ca3ef767152a1f7ef6af5e7a203c33f5ecf2c1f8d7e02",
+            "queries.jsonl": "9db7df096f7414435d52bafcbacf814c30cea50eb565c1e8fa6d11440759bba8"
+          }
+        },
+        "implementation_sha256": {
+          "embedder.py": "dbeac586049be993394f832c3b075423234eebaf2e7721afa2152abd2415c191",
+          "train_eval.py": "52b80052b85432cdef7d7f01e8e3b429368eced4320d0c2cb06f3e3b60932b57"
+        },
+        "instructions": {
+          "document": "",
+          "query": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:{text}"
+        },
+        "internal_batch_size": 4,
+        "model": {
+          "files_sha256": {
+            "1_Pooling/config.json": "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd",
+            "README.md": "c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3",
+            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            "config_sentence_transformers.json": "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+            "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+          },
+          "output_width": 1024,
+          "snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        },
+        "model_dtype": "bfloat16",
+        "normalization": "l2",
+        "numerics": {
+          "allow_tf32": false,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "cuda_driver": "596.08",
+          "cudnn": 92000,
+          "cudnn_benchmark": false,
+          "cudnn_deterministic": false,
+          "deterministic_algorithms": false,
+          "device_index": null,
+          "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+          "device_type": "cuda",
+          "float32_matmul_precision": "highest",
+          "numpy": "2.3.5",
+          "python": "3.13.14",
+          "sdpa_kernels_enabled": {
+            "flash": true,
+            "math": true,
+            "memory_efficient": true
+          },
+          "tokenizers": "0.22.2",
+          "torch": "2.12.0+cu130",
+          "torch_cuda": "13.0",
+          "transformers": "5.12.1"
+        },
+        "outer_shard_size": 128,
+        "output_dtype": "float32",
+        "pooling": "last-attended-token",
+        "schema": "lsr-joint-corpus-embedding-execution-v2",
+        "tokenization": {
+          "max_length": 384,
+          "padding": true,
+          "padding_side": "right",
+          "truncation": true,
+          "truncation_side": "right"
+        },
+        "tokenizer_fingerprint": "sha256:febf49b88f9d2a1f4622c74221debf2bba0958e5a476bababf37a3e23306d058"
+      },
+      "vector_dtype": "float32",
+      "vector_shape": [
+        5183,
+        1024
+      ]
+    }
+  },
+  "evaluation_protocol": {
+    "candidate_recall": "per-query fraction of dense Qwen top-10 found in the joined atlas top-100",
+    "gold_recall": "micro recall over positive held-out qrel rows at 100 joined candidates",
+    "heldout_query_count": 2034,
+    "uncertainty": "exploratory point estimates; no bootstrap intervals",
+    "zero_overlap": "positive held-out qrel rows whose source text has no exact query-token overlap"
+  },
+  "fit_objective": "unsupervised PCA over the same three frozen fit corpora; no qrels used",
+  "internal_batch_size": 4,
+  "limits": [
+    "This measures a static low-rank routing index, not latent reasoning or answer quality.",
+    "Qrel recall is collection-local; cross-collection candidates are unjudged.",
+    "The random control is a random orthogonal projection at the same rank, fitted on the same corpus mean."
+  ],
+  "model_snapshot": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+  "outer_shard_size": 128,
+  "ranks": [
+    {
+      "generation_id": "1796153918290030100-4a22d46ff190",
+      "pca": {
+        "atlas_only_gold_rows_at_100": 297,
+        "compression_ratio_vs_float32": 56.79247414830644,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 1529,
+        "dense_top10_candidate_recall_at_100": 0.623598820058997,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.3653302490711212,
+        "gold_micro_recall_at_100": 0.1909323116219668,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.3369022127052106,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.35,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.08401805096737272,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.555,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 64.0,
+        "zero_overlap_gold_recall_at_100": 0.05041354864119732,
+        "zero_overlap_support_rows": 7617
+      },
+      "random_orthogonal": {
+        "atlas_only_gold_rows_at_100": 75,
+        "compression_ratio_vs_float32": 56.79247414830644,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 2323,
+        "dense_top10_candidate_recall_at_100": 0.5314650934119961,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.030484728515148163,
+        "gold_micro_recall_at_100": 0.11884489853838513,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.39900071377587437,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.35,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.060803069565555,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.396,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 64.0,
+        "zero_overlap_gold_recall_at_100": 0.008533543389786005,
+        "zero_overlap_support_rows": 7617
+      },
+      "rank": 32
+    },
+    {
+      "generation_id": "1796153934526634600-2d56df38e331",
+      "pca": {
+        "atlas_only_gold_rows_at_100": 239,
+        "compression_ratio_vs_float32": 28.83226551413686,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 695,
+        "dense_top10_candidate_recall_at_100": 0.9117010816125861,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.5099508166313171,
+        "gold_micro_recall_at_100": 0.24599120192989926,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.6630977872947894,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.7,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.1332807516045731,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.7574444444444445,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 32.0,
+        "zero_overlap_gold_recall_at_100": 0.0565839569384272,
+        "zero_overlap_support_rows": 7617
+      },
+      "random_orthogonal": {
+        "atlas_only_gold_rows_at_100": 171,
+        "compression_ratio_vs_float32": 28.83226551413686,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 1412,
+        "dense_top10_candidate_recall_at_100": 0.7716814159292035,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.06238015368580818,
+        "gold_micro_recall_at_100": 0.19029374201787994,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.6152748037116346,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.65,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.09233392510738166,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.6028888888888889,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 32.0,
+        "zero_overlap_gold_recall_at_100": 0.027044768281475645,
+        "zero_overlap_support_rows": 7617
+      },
+      "rank": 64
+    },
+    {
+      "generation_id": "1796153951305539100-07f0803e7707",
+      "pca": {
+        "atlas_only_gold_rows_at_100": 164,
+        "compression_ratio_vs_float32": 14.527670023084008,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 381,
+        "dense_top10_candidate_recall_at_100": 0.9891347099311701,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.6757912635803223,
+        "gold_micro_recall_at_100": 0.2629487725273166,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.8472519628836546,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.8,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.15203675750638726,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.7858888888888889,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 16.0,
+        "zero_overlap_gold_recall_at_100": 0.05881580674806354,
+        "zero_overlap_support_rows": 7617
+      },
+      "random_orthogonal": {
+        "atlas_only_gold_rows_at_100": 157,
+        "compression_ratio_vs_float32": 14.527670023084008,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 1007,
+        "dense_top10_candidate_recall_at_100": 0.9141101278269421,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.12571485340595245,
+        "gold_micro_recall_at_100": 0.21803604370654178,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.7915774446823698,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.7,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.13037381150854324,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.7048888888888889,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 16.0,
+        "zero_overlap_gold_recall_at_100": 0.027963765261914138,
+        "zero_overlap_support_rows": 7617
+      },
+      "rank": 128
+    },
+    {
+      "generation_id": "1796153967154444000-9ea9ec7d8ce9",
+      "pca": {
+        "atlas_only_gold_rows_at_100": 114,
+        "compression_ratio_vs_float32": 7.292044195201148,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 278,
+        "dense_top10_candidate_recall_at_100": 0.9988200589970501,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.83476722240448,
+        "gold_micro_recall_at_100": 0.2667092379736058,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.8965024982155603,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.85,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.1643639911074694,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.8255555555555555,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 8.0,
+        "zero_overlap_gold_recall_at_100": 0.05671524222134699,
+        "zero_overlap_support_rows": 7617
+      },
+      "random_orthogonal": {
+        "atlas_only_gold_rows_at_100": 188,
+        "compression_ratio_vs_float32": 7.292044195201148,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 671,
+        "dense_top10_candidate_recall_at_100": 0.9736479842674534,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.25269147753715515,
+        "gold_micro_recall_at_100": 0.2440754931176387,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.8700927908636689,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.75,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.15253573563485331,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.7893333333333333,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 8.0,
+        "zero_overlap_gold_recall_at_100": 0.04476828147564658,
+        "zero_overlap_support_rows": 7617
+      },
+      "rank": 256
+    },
+    {
+      "generation_id": "1796153982618751400-fbd1f259977b",
+      "pca": {
+        "atlas_only_gold_rows_at_100": 103,
+        "compression_ratio_vs_float32": 3.653115554944647,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 269,
+        "dense_top10_candidate_recall_at_100": 0.9994591937069813,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.9535884857177734,
+        "gold_micro_recall_at_100": 0.266567333617142,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.9057815845824411,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.85,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.1653457312221348,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.8288888888888889,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 4.0,
+        "zero_overlap_gold_recall_at_100": 0.05448339241171065,
+        "zero_overlap_support_rows": 7617
+      },
+      "random_orthogonal": {
+        "atlas_only_gold_rows_at_100": 138,
+        "compression_ratio_vs_float32": 3.653115554944647,
+        "dense_gold_micro_recall_at_100": 0.2783453952036328,
+        "dense_only_gold_rows_at_100": 419,
+        "dense_top10_candidate_recall_at_100": 0.9953294001966568,
+        "dense_zero_overlap_gold_recall_at_100": 0.06577392674281213,
+        "explained_variance_ratio": 0.501564085483551,
+        "gold_micro_recall_at_100": 0.25840783312047677,
+        "gold_support_rows": 14094,
+        "per_collection": {
+          "arguana": {
+            "atlas_recall_at_10": 0.8872234118486795,
+            "dense_qwen_recall_at_10": 0.9000713775874375,
+            "heldout_queries": 1401
+          },
+          "nano_hotpotqa": {
+            "atlas_recall_at_10": 0.85,
+            "dense_qwen_recall_at_10": 0.85,
+            "heldout_queries": 10
+          },
+          "nfcorpus": {
+            "atlas_recall_at_10": 0.16578759226360915,
+            "dense_qwen_recall_at_10": 0.17313814375963654,
+            "heldout_queries": 323
+          },
+          "scifact": {
+            "atlas_recall_at_10": 0.8064444444444444,
+            "dense_qwen_recall_at_10": 0.8248888888888889,
+            "heldout_queries": 300
+          }
+        },
+        "per_source_code_compression_ratio_vs_float32": 4.0,
+        "zero_overlap_gold_recall_at_100": 0.05067611920703689,
+        "zero_overlap_support_rows": 7617
+      },
+      "rank": 512
+    }
+  ],
+  "schema": "lsr-joint-corpus-rank-sweep-v1",
+  "slot_count": 48
+}
