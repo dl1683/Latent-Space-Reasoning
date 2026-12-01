@@ -411,9 +411,18 @@ verification receipts:
   materiality; support and defeat tests; alternatives; unresolved condition;
   and one or more registered obligation projections selected from the task
   before operation output is visible. Keep each requested projection
-  independently trackable.
+  independently trackable. Preserve parent/child links when needs are
+  decomposed or extended.
+- **NeedRevisionReceipt**: prior and resulting need IDs; changed fields and
+  projection requirements; the task text or prior receipt IDs that prompted
+  the revision; and a concise rationale. Revisions are append-only. The planner
+  may add or decompose obligations as it learns, but cannot silently delete or
+  weaken an unresolved material obligation after seeing an operation result.
+  A genuine correction remains linked to the prior need and preserves its
+  history for finalization and independent grading.
 - **WorldAction**: a tagged action for address, select/apply, exact read,
-  hypothesis branch, or finish. Every action names its need and prior receipt.
+  hypothesis branch, need declaration/revision, or finish. Every action names
+  its need and prior receipt.
   Select/apply references one handle returned for that need and one registered
   projection. The host executes that selected handle exactly and cannot
   substitute a semantic alternative. Exact read names a source locator from a
