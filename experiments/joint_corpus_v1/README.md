@@ -588,6 +588,80 @@ reasoning. Full fit receipts, generation hashes, per-collection values and
 paired bootstrap draws are in
 `results/joint_corpus_atlas_collection_balanced_fit_v1.json`.
 
+### Does adding training-query covariance help the joint map?
+
+I tested whether the query side of the shared map should reflect the observed
+query workload by row count or give each fit collection equal influence. The
+document covariance, total query mass, ranks, source universe, Atlas settings,
+and held-out evaluation rows stay fixed. The query mixture weight grid is
+0.1%, 1%, 2.5%, 5%, 7.5%, 10%, 25% and 50%; the document distribution
+receives the remaining weight. Queries are
+selected by training ID only; relevance values do not enter the fitter. Train
+and test query IDs are asserted disjoint and both lists are hashed in the
+receipt.
+
+The fit pools documents by row count in both modes. Only the query component
+changes: the pooled mode gives each row equal probability, while the other
+gives SciFact, NFCorpus and NanoHotpotQA one third each. Their training-query
+counts are 809, 2,590 and 40, so equal collection weighting upweights Nano's
+share by about 28.7 times. ArguAna contributes neither fit documents nor fit
+queries, but remains in the joined candidate index and evaluation. The query
+covariance includes both within-collection covariance and between-collection
+mean shifts.
+
+The pooled-by-row query component generally lowers mean collection qrel recall
+as its covariance mass grows. At 5% mass the change versus document-only PCA
+is -0.063 percentage points at rank 128 (95% interval -0.105 to -0.023) and
+-0.042 points at rank 256 (-0.077 to -0.009). At 50%, dense top-10 candidate
+retention also falls for the pooled-query fit. Equal collection weighting
+changes some of these deltas, but does not give a consistent improvement over
+document-only PCA: its rank-256 mean-collection deltas at 25% and 50% query
+mass are +0.069 points (interval -0.034 to +0.240) and +0.077 points
+(-0.029 to +0.249), respectively.
+
+The direct equal-query minus pooled-query contrast is:
+
+| Query mass | Rank 128 mean-collection qrel delta, pp (95% interval) | Rank 256 mean-collection qrel delta, pp (95% interval) |
+| ---: | ---: | ---: |
+| 0.1% | -0.002 (-0.007, 0.000) | -0.002 (-0.007, 0.000) |
+| 1% | +0.014 (0.000, +0.032) | +0.014 (+0.004, +0.027) |
+| 2.5% | +0.010 (-0.012, +0.033) | +0.032 (+0.014, +0.052) |
+| 5% | -0.057 (-0.232, +0.049) | +0.022 (-0.002, +0.045) |
+| 7.5% | +0.009 (-0.042, +0.053) | +0.016 (-0.016, +0.047) |
+| 10% | +0.054 (-0.080, +0.237) | +0.036 (+0.004, +0.067) |
+| 25% | -0.102 (-0.415, +0.182) | +0.164 (+0.058, +0.337) |
+| 50% | +0.150 (-0.090, +0.410) | +0.135 (+0.082, +0.191) |
+
+These are exploratory, unadjusted intervals across 32 fitted variants and 16
+direct contrasts; they are conditional on the fixed embeddings, documents,
+query populations and maps. The 4-collection mean gives NanoHotpotQA 25%
+weight despite only 10 held-out queries, selected by the deterministic
+SHA-256 query-ID split rather than an official test split. The dataset
+documents participate in fitting, so this is query/qrel holdout, not
+corpus-level generalization. Candidate-retention and per-collection results,
+paired intervals, query-ID hashes, map receipts and runtime details are in
+`results/joint_corpus_atlas_query_augmented_fit_v2.json`.
+
+This is a bounded low-rank retrieval result. It does not show better final
+answers, cross-unit multi-hop evidence, or latent-world reasoning. The mixed
+query-weight effects are not a reason to continue tuning PCA on this test
+family. The next task-level discriminator is a pinned real-text multi-hop
+corpus with bound composition, exact source reads and matched retrieval and
+explicit-key controls.
+
+Reproduce the two query distributions, eight query masses and paired
+10,000-query-cluster bootstrap on the pinned caches and temporary rank maps:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.query_augmented_fit `
+  --cache-dir "$env:TEMP\lsr_joint_corpus_v2_cache" `
+  --work-dir "$env:TEMP\lsr_joint_corpus_rank_sweep_v2" `
+  --ranks 128 256 `
+  --query-masses 0.001 0.01 0.025 0.05 0.075 0.10 0.25 0.50 `
+  --query-distribution-modes pooled_by_query_row equal_weight_by_fit_collection `
+  --device cuda --replicates 10000 --seed 20261201
+~~~
+
 Reproduce the sweep from the pinned v2 caches:
 
 ~~~powershell
