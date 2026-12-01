@@ -414,18 +414,20 @@ verification receipts:
   independently trackable. Preserve parent/child links when needs are
   decomposed or extended.
 - **NeedRevisionReceipt**: prior and resulting need IDs; changed fields and
-  projection requirements; the task text or prior receipt IDs that prompted
-  the revision; and a concise rationale. Revisions are append-only. The planner
-  may add or decompose obligations as it learns, but cannot silently delete or
-  weaken an unresolved material obligation after seeing an operation result.
-  A genuine correction remains linked to the prior need and preserves its
-  history for finalization and independent grading. Supersession requires a
-  task-level correction, explicit clarification, or cited task text that
-  resolves an earlier ambiguity; an inconvenient result, missing witness, or
-  expensive route is not authority to weaken the need. If task text leaves
-  multiple readings, retain the alternatives or report unknown. Finalization
-  accounts for every original material need and child projection as
-  supported, defeated, conflicted, unknown, or justified-superseded.
+  projection requirements; the exact immutable task-text span ID and digest or
+  prior receipt IDs that prompted the revision; and a concise rationale.
+  Revisions are append-only. The planner may add or decompose obligations as it
+  learns, but cannot silently delete or weaken an unresolved material
+  obligation after seeing an operation result. A genuine correction remains
+  linked to the prior need and preserves its history for finalization and
+  independent grading. Supersession requires an explicit task correction or a
+  cited immutable span that directly corrects the earlier reading or
+  unambiguously resolves its scope; a merely related sentence is insufficient.
+  An inconvenient result, missing witness, or expensive route is not authority
+  to weaken the need. If task text leaves multiple readings, retain the
+  alternatives or report unknown. Finalization accounts for every original
+  material need and child projection as supported, defeated, conflicted,
+  unknown, or justified-superseded.
 - **WorldAction**: a tagged action for address, select/apply, exact read,
   hypothesis branch, need declaration/revision, or finish. Every action names
   its need and prior receipt.
@@ -1358,6 +1360,14 @@ external deliberation; charge its full internal execution, maintenance, and
 fallback. Give an equally informed exact conditional compiler and iterative
 text control the same source access and resource rights. This is a development
 preflight, not a new registered gate or authority to change held protocols.
+
+Add a need-supersession control: one immutable task span explicitly corrects
+the earlier interpretation, while a superficially related span does not. The
+first may supersede only the corrected fields; the second must retain both
+readings or report unknown. Repeat the pair across differing operation
+outcomes and check that the need/projection revision follows the task span,
+not the convenient result. Keep the earlier need and its exact span links in
+both ledgers.
 
 #### Adversarial extension to the registered mission gates
 
