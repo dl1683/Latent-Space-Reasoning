@@ -10,7 +10,7 @@ On a source-sealed synthetic corpus of 72 DEV needs (1,584 sentences, 1,320 admi
 - **Normalization-resolvable aliases:** bound loses (32/36 vs 36/36 pre-open).
 - **Spelling aliases:** bound wins (13/24 vs 0/24 non-empty answers after opening).
 
-**In the harness loop,** at an opened budget of 4 sentences, bound gets 37/48 non-empty answers verified against source, versus 10/48 for the best iterative flat arm (dense). Bound opens only 1.8 sentences on average. Dense-iterative needs B=8 to reach the same 37/48.
+**In the harness loop,** at an opened budget of 4 sentences, bound gets 37/48 non-empty answers verified against source, versus 10/48 for iterative dense. The matched unbound unit-walk gets 35/48 at B=4 (reported bound-vs-unbound p = 0.50), and both get 37/48 at B=8. Thus this synthetic result shows a bound-loop gain over iterative dense, but does not establish that binding caused the gain. The separate pre-open trap result remains 14/24 bound versus 0/24 unbound on synthetic rows; neither result establishes real-prose or joint-corpus efficacy. Bound opens 1.8 sentences on average.
 
 **Frozen verdict:** 2 of 4 criteria pass.
 
