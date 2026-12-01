@@ -716,6 +716,86 @@ corpus: the estimated latent payload is 530 KB versus 16 KB for dense vectors.
 Small corpora are therefore a format-compatibility check here, not a storage
 win. See `results/joint_corpus_atlas_v2_general_build_smoke.json`.
 
+## Fixed-search HotpotQA task-level pilot
+
+On 2026-12-01, I ran the frozen rank-128 joint Atlas through a small answer
+harness comparison. This is a task-level integration probe, not a new Atlas fit
+or evidence of persistent latent-world reasoning. The ten NanoHotpotQA test IDs
+come from the existing deterministic SHA-256 split and have appeared in earlier
+retrieval diagnostics. They are joined by ID to answer and support labels in
+the [official HotpotQA dev file](https://github.com/hotpotqa/hotpot); the local
+file is pinned by SHA-256
+`4e9ecb5c8d3b719f624d66b60f8d56bf227f03914f5f0753d6fa1b359d7104ea` and its
+expected format is described on the [dataset mirror page](https://huggingface.co/datasets/RAGLAB/data/blob/main/eval_datasets/HotPotQA/hotpot_dev_distractor_v1.json).
+All 20 NanoHotpotQA qrel passages were checked against the corresponding two
+official supporting paragraphs. No qrel labels or answer text were exposed to
+the planner or route backend.
+
+Both arms use the same local Qwen3-0.6B planner and answerer, frozen Atlas,
+Qwen dense plus BM25 reciprocal-rank fusion, three search routes, and a maximum
+of seven exact search reads. The Atlas arm additionally reads up to three map
+references and sends the orientation plus those passages to both planner and
+answerer. Its map calls are additional cost; this holds the search allowance
+fixed rather than total calls. The full runner records actual prompt hashes,
+source spans and returned-text hashes, per-lane evidence costs, and model/tool
+tokens. All 166 source-span hashes matched the returned text hashes. The
+answerer used deterministic decoding with a 1,024-token cap; an unfinished
+`<think>` generation is scored as an empty answer, not as a partial reasoning
+trace.
+
+| Measure | Search only | Atlas to planner and writer |
+| --- | ---: | ---: |
+| Mean Hotpot token F1 | 0.607 | 0.233 |
+| Exact matches | 5/10 | 2/10 |
+| Mean support-qrel recall among opened sources | 0.70 | 0.45 |
+| Complete answers | 9/10 | 9/10 |
+| Mean tool calls | 9.9 | 13.7 |
+| Mean input plus output model tokens | 1,615 | 2,979 |
+
+Atlas had zero support-qrel passages among its 30 representative map reads.
+The map arm's search component opened 9 of the 20 annotated support passages,
+compared with 14/20 for search only. Per-task Atlas F1 wins/ties/losses were
+0/5/5. The map context added a mean 547 standalone tokenizer tokens; its exact
+map reads averaged 1,367 evidence-meter tokens. These costs overlap in the
+final prompts and should not be added as if disjoint. This ten-query family is
+small and previously used, so these are descriptive development results, not
+a confirmatory estimate. Since the Atlas arm also changes generated queries,
+the retrieval difference does not isolate map geometry by itself. The scores
+use answer-string exact match/token F1; no independent blind grader was run.
+
+A selected one-task writer-hidden counterfactual is in
+`results/joint_corpus_hotpot_writer_hidden_counterfactual_v1.json`. On that
+task, the blind and Atlas planners produced identical queries, and both search
+arms opened the same six passages. Hiding all Atlas material from the final
+writer reproduced the search-only writer prompt SHA-256 and answer exactly;
+including the three map passages changed the answer to an unrelated person
+named by those passages. This is a useful transport warning for that case, not
+the full evidence-set-by-map-visibility 2x2 replay proposed in the independent
+review. Keep exact search reads authoritative and do not treat representative
+map passages as answer evidence without query-local support.
+
+Reproduce the regression checks and ten-task run after placing the verified
+HotpotQA dev JSON at
+`$env:TEMP\lsr_joint_corpus_hotpot_eval\hotpot_dev_distractor_v1.json`:
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m unittest experiments.joint_corpus_v1.test_task_level_hotpot_pilot -v
+.\.venv\Scripts\python.exe -B -m experiments.joint_corpus_v1.task_level_hotpot_pilot `
+  --output experiments\joint_corpus_v1\results\joint_corpus_hotpot_task_level_fixed_search_v1.json
+.\.venv\Scripts\python.exe -B -m experiments.joint_corpus_v1.task_level_hotpot_pilot `
+  --limit 1 --hide-map-from-writer `
+  --output experiments\joint_corpus_v1\results\joint_corpus_hotpot_writer_hidden_counterfactual_v1.json
+~~~
+
+The runner refuses an answer file with a different checksum and verifies the
+frozen Atlas generation, source snapshot, model snapshot, and embedding caches
+before use. The task-level test is still weaker than the next requested
+cross-document discriminator: a fresh MuSiQue slice is a better fit for
+challenging disconnected reasoning shortcuts than adding another HotpotQA
+retrieval run. See the [MuSiQue paper](https://aclanthology.org/2022.tacl-1.31/)
+and the independent admission/attribution review in
+`experiments/atlas_lane/derivations/ITER2_ADMISSION_AND_ATTRIBUTION_REVIEW.md`.
+
 ~~~powershell
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.harness_loop `
   --atlas-root "$env:TEMP\lsr_joint_corpus_atlas_v2" `
