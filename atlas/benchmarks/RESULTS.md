@@ -206,3 +206,50 @@ second-churn abstention, and a synthetic 2,900-unit CPU cost measurement. The
 result JSON is
 [`atlas_custody_pin_microbench.json`](results/atlas_custody_pin_microbench.json).
 This is a custody/update microbenchmark, not a retrieval-quality or scale gate.
+
+## 2026-12-02: native corpus mechanism pilot audit (pre-result)
+
+The packed Qwen3-1.7B free-generation receipt reports 6/6 single-unit and
+2/2 two-unit successes on constructed cases. This justifies the current
+native-KV path, not real-document parity. The new corpus pilot at
+`df16fd9` is a useful independent-graft vs exact-prefix vs cross-chunk
+refresh comparison. Its 10 constructed counterfactual pairs are a
+mechanism screen; no pilot result is claimed here.
+
+The existing free-generation judge accepts any occurrence of the target,
+including "Not Lisbon" and "Python or Rust". Forced-choice paired accuracy
+does not establish paired free-generation accuracy. A separate read-only
+diagnostic (`python -m atlas.benchmarks.native_kv_audit RECEIPT.json`)
+reports strict normalized short-answer correctness and both-variant
+correctness, listing disagreements with the original substring judge for
+manual review. It does not replace semantic grading or change existing
+receipts. Six CPU tests pass (`python -m unittest
+atlas.tests.test_native_kv_audit`), covering negation/ambiguity, invariant
+predictions, normalization and malformed/incomplete panels.
+
+Interpretation and next decision: variant-specific shuffling changes order
+as well as content, and both variants are stored in one manifest; neither
+constitutes a withdrawal or a pure content intervention. In a separately
+authorized public real-document pilot, use the same unit order and token
+position policy across variants, publish one active world per variant, and
+evaluate a source edit or withdrawal after reuse. Keep query-blind refreshed
+banks resident and validate/publish or reject their derived state as a whole;
+a cross-chunk refreshed block inherits dependencies on prior chunks, not
+only its own source digest. At serve time keep inference inside the accepted
+generation read boundary; a loaded tensor cannot be revoked by a later disk
+manifest change alone. Compare exact-prefix, independent and refreshed
+memory plus memory-off, and score free answers before any optimization.
+The present pilot computes query-blind refresh once per corpus/arm/variant
+and reuses it within that loop, but does not persist that derived bank
+across restart or implement a validated shared-world write. Do not conflate
+refresh with task-conditioned iterative latent reasoning.
+
+The 173-task untouched BGE code split has 110/173 complete sets for graph-free
+Atlas vs 90/173 iterative hybrid, while forced graph quota loses seven
+complete sets relative to the seed-only arm. Preserve this result and do
+not tune the split. The independently frozen train-only MuSiQue panel has
+a pre-outcome support-occurrence ceiling of 2,062/6,404 (32.20%) and a
+complete-set ceiling of 164/2,417 (6.79%); report both unconditional and
+present-support conditional results, with index-token feedback distinguished
+from disk-byte reseeding. Neither panel establishes the blinded full-search
+Gate 4a. No new model execution, training or held-out evaluation here.
