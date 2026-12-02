@@ -454,7 +454,9 @@ class GeneratorTests(unittest.TestCase):
                 self.assertEqual(wd, T.withdraw(ep))  # deterministic
                 self.assertEqual(len(wd.units), T.N_UNITS)
                 self.assertEqual((wd.hop1_unit, wd.hop2_unit, wd.answer), (ep.hop1_unit, -1, T.UNKNOWN))
-                self.assertEqual((wd.alt_answer, wd.rival_answers), (ep.answer, (*ep.rival_answers, ep.alt_answer)))
+                self.assertEqual(wd.alt_answer, ep.answer)
+                self.assertEqual(wd.rival_answers[:-1], (*ep.rival_answers, ep.alt_answer))
+                self.assertIn(wd.rival_answers[-1], wd.units[j])  # decoy hop-2 answer is also a rival
                 self.assertEqual([u for k, u in enumerate(wd.units) if k != j], [u for k, u in enumerate(ep.units) if k != j])
                 d = wd.units[j]
                 self.assertNotEqual(d, ep.units[j])
@@ -466,6 +468,26 @@ class GeneratorTests(unittest.TestCase):
                 hop_names = {w.lower() for t in (ep.units[ep.hop1_unit], ep.question, ep.answer, ep.alt_answer,
                                                  *ep.rival_answers) for w in re.findall(r"[A-Za-z]+", t)}
                 self.assertEqual(d_names & hop_names, set())  # no bridge / subject / answer reuse
+                # Relation-count parity: factual, swap, and withdrawn all have 3 hop-2 relation facts.
+                hop2_t = T._CHAINS[split][ep.chain_idx][1]
+                marker = re.sub(r"\{[a-z]\}", "", hop2_t).strip(" .").lower()
+                # Extract the longest literal span between {b} and {a}
+                between = hop2_t.split("{b}", 1)[1].split("{a}", 1)[0].strip().lower()
+                self.assertTrue(between and marker)
+                self.assertEqual(sum(u.lower().count(between) for u in ep.units), 3)
+                self.assertEqual(sum(u.lower().count(between) for u in wd.units), 3)
+
+    def test_dead_end_paired_query_shares_exact_bank(self) -> None:
+        for split in ("train", "heldout"):
+            ep = T.make_episode(split, 0)
+            dep = T.dead_end_query_episode(ep)
+            self.assertEqual(dep.units, ep.units)
+            self.assertEqual(dep.unit_tokens, ep.unit_tokens)
+            self.assertEqual((dep.variant, dep.answer, dep.alt_answer), ("paired_unknown", T.UNKNOWN, ep.answer))
+            self.assertIn(ep.dead_end_subject, dep.question)
+            self.assertNotEqual(dep.question, ep.question)
+            self.assertEqual(T.grade("unknown", dep), (True, True))
+            self.assertEqual(T.grade(ep.answer, dep), (False, False))
 
     def test_sampling_deterministic_and_grading(self) -> None:
         a, b = T.sample_train(17, seed=3), T.sample_train(17, seed=3)
@@ -547,6 +569,11 @@ class CpuDryRunTests(unittest.TestCase):
             self.assertEqual(set(pr), {"answerable", "withdrawn", "all"})
             self.assertEqual((pr["answerable"]["n_episodes"], pr["answerable"]["n_items"]), (2, 4))
             self.assertIn("K1_unestablished_memory_signal", res["verdict"]["kill_criteria"])
+            diag = res["paired_same_bank_diagnostic"]
+            self.assertTrue(diag["diagnostic_only"])
+            self.assertEqual(diag["n_episodes"], 2)
+            self.assertIn(T.PRIMARY, diag["arms"])
+            self.assertIn("raw_text", diag["arms"])
             b = res["bytes"]
             self.assertGreaterEqual(b["l0_2_checkpoint_bytes_per_unit"] / b["gist_m16_bytes_per_unit"], 30.0)
             self.assertTrue((Path(d) / "dry" / "gist_ckpt.safetensors").exists())

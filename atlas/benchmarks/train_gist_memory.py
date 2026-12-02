@@ -253,6 +253,8 @@ class Episode:
     hop2_unit: int  # -1 when withdrawn
     hop2_fact: str
     unit_tokens: tuple[int, ...]
+    chain_idx: int = 0
+    dead_end_subject: str = ""
 
 
 def _fill_unit(required: Sequence[str], rng: random.Random, filler: Callable[[], str],
@@ -276,7 +278,8 @@ def make_episode(split: str, index: int, *, seed: int = 0,
     """Factual episode `index` of `split` (deterministic in split/seed/index)."""
     rng = random.Random(f"gist-episode:{split}:{seed}:{index}")
     ents, answers = name_pools(split)
-    chain = rng.choice(_CHAINS[split])
+    chain_idx = rng.randrange(len(_CHAINS[split]))
+    chain = _CHAINS[split][chain_idx]
     hop1_t, hop2_t, q_t = chain
     e, b, b2, b3, e2, b4 = rng.sample(ents, 6)
     a, a2, a3, *alt_pool = rng.sample(answers, 3 + N_ALT_CANDIDATES)
@@ -312,7 +315,7 @@ def make_episode(split: str, index: int, *, seed: int = 0,
     if a_alt is None:
         raise RuntimeError("no counterfactual answer keeps the hop-2 unit inside the token window")
     return Episode(f"{split}-{seed}-{index}", split, "factual", tuple(units), q_t.format(e=e), a, a_alt,
-                   (a2, a3), i, j, hop2, tuple(toks))
+                   (a2, a3), i, j, hop2, tuple(toks), chain_idx, e2)
 
 
 def counterfactual_swap(ep: Episode, *, count_tokens: Callable[[str], int] = approx_token_count) -> Episode:
@@ -337,33 +340,52 @@ def _words(*texts: str) -> set[str]:
 
 
 def withdraw(ep: Episode, *, count_tokens: Callable[[str], int] = approx_token_count) -> Episode:
-    """Replace the hop-2 unit in place with a length-matched distractor unit (10-12 filler facts,
-    220-256 tokens) whose names are disjoint from the hop-1 unit, question and every answer; the
-    target becomes "unknown". Unit count and positions match factual/swap, so length is no cue."""
+    """Replace the hop-2 unit in place with a length-matched AND relation-count-matched distractor
+    unit (1 fresh decoy hop-2 relation fact with unused names + filler facts -> 10-12 facts,
+    220-256 tokens, matching the exact 3 hop-2 relation occurrences of factual/swap). Target
+    becomes "unknown"; neither unit count, token length, nor relation count is a shortcut."""
     if ep.variant != "factual":
         raise ValueError("withdraw applies to factual episodes")
-    banned = _words(ep.units[ep.hop1_unit], ep.question, ep.answer, ep.alt_answer, *ep.rival_answers)
+    banned = _words(*ep.units, ep.question, ep.answer, ep.alt_answer, *ep.rival_answers)
     ents, places = (tuple(n for n in pool if n.lower() not in banned) for pool in name_pools(ep.split))
     rng = random.Random(f"gist-withdraw:{ep.split}:{ep.episode_id}")
+    b_decoy = rng.choice(ents)
+    a_decoy = rng.choice(places)
+    filler_ents = tuple(n for n in ents if n != b_decoy)
+    filler_places = tuple(n for n in places if n != a_decoy)
+    hop2_t = _CHAINS[ep.split][ep.chain_idx][1]
+    decoy_hop2 = _cap(hop2_t.format(b=b_decoy, a=a_decoy))
 
     def filler() -> str:
-        x, y = rng.sample(ents, 2)
+        x, y = rng.sample(filler_ents, 2)
         t = rng.choice(_FILLERS[ep.split])
-        return t.format(x=x, y=y, p=rng.choice(places), n=rng.randint(12, 9876))
+        return t.format(x=x, y=y, p=rng.choice(filler_places), n=rng.randint(12, 9876))
 
     j = ep.hop2_unit
     lo, hi = UNIT_TOKENS
     tight = (max(lo, ep.unit_tokens[j] - 2), min(hi, ep.unit_tokens[j] + 2))
     try:
-        text, n = _fill_unit([], rng, filler, count_tokens, window=tight, tries=250)
+        text, n = _fill_unit([decoy_hop2], rng, filler, count_tokens, window=tight, tries=250)
     except RuntimeError:
-        text, n = _fill_unit([], rng, filler, count_tokens)
+        text, n = _fill_unit([decoy_hop2], rng, filler, count_tokens)
     units, toks = list(ep.units), list(ep.unit_tokens)
     units[j], toks[j] = text, n
     if _words(*units) & {ep.answer.lower(), ep.alt_answer.lower()}:
         raise AssertionError("withdrawn units still contain the answer or its counterfactual")
     return replace(ep, variant="withdrawn", units=tuple(units), answer=UNKNOWN, alt_answer=ep.answer,
-                   rival_answers=(*ep.rival_answers, ep.alt_answer), hop2_unit=-1, unit_tokens=tuple(toks))
+                   rival_answers=(*ep.rival_answers, ep.alt_answer, a_decoy), hop2_unit=-1,
+                   unit_tokens=tuple(toks))
+
+
+def dead_end_query_episode(ep: Episode) -> Episode:
+    """Same-bank paired-query diagnostic: keep EVERY unit/slot byte-identical to `ep` (factual),
+    and ask about the episode's already-present dead-end hop-1 subject `e2` (whose bridge `b4` has
+    no hop-2 fact), so the gold answer is "unknown" on the exact same memory bank."""
+    if ep.variant != "factual" or not ep.dead_end_subject:
+        raise ValueError("dead_end_query_episode requires a factual episode with dead_end_subject")
+    q_t = _CHAINS[ep.split][ep.chain_idx][2]
+    return replace(ep, variant="paired_unknown", question=q_t.format(e=ep.dead_end_subject),
+                   answer=UNKNOWN, alt_answer=ep.answer, rival_answers=(*ep.rival_answers, ep.alt_answer))
 
 
 def variant_of(ep: Episode, variant: str, count_tokens: Callable[[str], int] = approx_token_count) -> Episode:
@@ -436,7 +458,7 @@ def grade(text: str, ep: Episode) -> tuple[bool, bool]:
     target = _norm(ep.answer)
     negated = _NEG_CUE_RE.search(norm_all) is not None
     rivals = [_norm(r) for r in (ep.alt_answer, *ep.rival_answers)]
-    if ep.variant != "withdrawn":
+    if ep.variant not in ("withdrawn", "paired_unknown"):
         rivals.append(UNKNOWN)
     any_rival = any(f" {r} " in words for r in rivals)
     clean = f" {target} " in words and not negated and not any_rival
@@ -968,6 +990,55 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                          per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
                          pace_every=4)
 
+        # ---- supplemental same-bank paired-query abstention diagnostic (zero extra encoding;
+        # identical memory bank queried with answerable `e` vs dead-end `e2` -> "unknown")
+        diag_arms = ("raw_text", "raw_text_soft_prompt", "memory_off", PRIMARY, "gist_rand16_of_64", "gist_swapped_m16")
+        dead_eps = [dead_end_query_episode(ep) for ep in base_eps]
+        paired_diag: dict[str, Any] = {"diagnostic_only": True, "n_episodes": len(base_eps), "arms": {}}
+        for arm in diag_arms:
+            dead_rows: list[dict[str, Any]] = []
+
+            def one_dead(ei: int, arm: str = arm, out_rows: list[dict[str, Any]] = dead_rows) -> None:
+                dep = dead_eps[ei]
+                suf = suffix_cache.setdefault(dep.episode_id + dep.variant, gm.token_ids(query_suffix(dep)))
+                gists = lambda tag: [banks[tag][unit_key_for(u)] for u in dep.units]  # noqa: E731
+                if arm == "raw_text":
+                    x = gm.compose_embeds([gm.sink_ids, *raw_segments(gm, dep), suf])
+                elif arm == "raw_text_soft_prompt":
+                    x = gm.compose_embeds([gm.sink_ids, soft.detach(), *raw_segments(gm, dep), suf])
+                elif arm == "memory_off":
+                    x = gm.compose_inputs([], suf)
+                elif arm == PRIMARY:
+                    x = gm.compose_inputs(gists("trained"), suf, prefix_k=16, use_int8=True)
+                elif arm == "gist_rand16_of_64":
+                    x = gm.compose_inputs(gists("trained"), suf, slot_indices=rand_subsets[ei % RAND_SLOT_SUBSETS],
+                                          use_int8=True)
+                elif arm == "gist_swapped_m16":
+                    other = base_eps[(ei + 1) % len(base_eps)]
+                    gl = gists("trained")
+                    gl[dep.hop1_unit] = banks["trained"][unit_key_for(other.units[other.hop1_unit])]
+                    gl[dep.hop2_unit] = banks["trained"][unit_key_for(other.units[other.hop2_unit])]
+                    x = gm.compose_inputs(gl, suf, prefix_k=16, use_int8=True)
+                else:
+                    raise ValueError(arm)
+                out = tok.decode(gm.greedy_decode(x, max_new_tokens=args.max_new_tokens), skip_special_tokens=True)
+                strict, clean = grade(out, dep)
+                out_rows.append({"strict": strict, "clean": clean, "text": out[:48]})
+
+            with torch.inference_mode():
+                _bursted(list(range(len(dead_eps))), one_dead, label=f"diag_paired_{arm}", guard=guard,
+                         device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
+                         bursts=bursts, pace_every=4)
+            fac_rows = [results[arm][ei * len(VARIANTS)] for ei in range(len(base_eps))]
+            n_ep = max(1, len(base_eps))
+            paired_diag["arms"][arm] = {
+                "answerable_strict": round(sum(r["strict"] for r in fac_rows) / n_ep, 4),
+                "paired_unknown_strict": round(sum(r["strict"] for r in dead_rows) / n_ep, 4),
+                "both_correct": round(sum(f["strict"] and u["strict"] for f, u in zip(fac_rows, dead_rows)) / n_ep, 4),
+                "fp_unknown_on_answerable": round(sum(_norm(r["text"]) == UNKNOWN for r in fac_rows) / n_ep, 4),
+                "fn_unknown_on_unanswerable": round(sum(not r["strict"] for r in dead_rows) / n_ep, 4),
+            }
+
         summ = {a: summarize_arm(r) for a, r in results.items()}
         subsets = {"answerable": ("factual", "swap"), "withdrawn": ("withdrawn",), "all": VARIANTS}
         paired = {a: {name: _paired_clustered(results[PRIMARY], results[a], variants=vs) for name, vs in subsets.items()}
@@ -987,6 +1058,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             "rand16_by_subset": {str(i): {"strict_all": round(sum(v) / len(v), 4), "n": len(v)}
                                  for i, v in sorted(by_sub.items())},
             "arms": summ, "paired_vs_gist_m16": paired,
+            "paired_same_bank_diagnostic": paired_diag,
             "bits": {a: "".join("1" if r["strict"] else "0" for r in results[a]) for a in ARMS},
             "examples": [{"variant": items[k].variant, "target": items[k].answer,
                           **{a: results[a][k]["text"] for a in ("raw_text", "memory_off", PRIMARY)}} for k in range(min(6, len(items)))],
