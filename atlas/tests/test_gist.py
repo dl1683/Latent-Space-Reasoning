@@ -908,6 +908,29 @@ class FrontierPointerTests(unittest.TestCase):
             G.frontier_pointer_loss(torch.zeros(0), s, [])
 
 
+    def test_partial_frontier_retains_pointer_supervision_but_teaches_insufficiency(self) -> None:
+        # A necessary first hop is visible, but the second required hop is outside
+        # the frontier (or the annotated evidence cannot fit the open budget).
+        grads = []
+        for complete in (None, False, True):
+            z = torch.zeros(4, requires_grad=True)
+            s = torch.tensor(0.0, requires_grad=True)
+            G.frontier_pointer_loss(z, s, [[0]], frontier_sufficient=complete).backward()
+            self.assertLess(float(z.grad[0]), 0.0)
+            self.assertTrue(bool((z.grad[1:] > 0).all()))
+            self.assertAlmostEqual(float(s.grad), 0.125 if complete is False else -0.125)
+            grads.append(z.grad.clone())
+        self.assertTrue(torch.equal(grads[0], grads[1]))
+        self.assertTrue(torch.equal(grads[1], grads[2]))
+        z, s = torch.tensor([1.0, -2.0, 3.0, 0.0]), torch.tensor(0.5)
+        torch.testing.assert_close(G.frontier_pointer_loss(z, s, []),
+                                   G.frontier_pointer_loss(z, s, [], frontier_sufficient=False))
+        with self.assertRaises(ValueError):
+            G.frontier_pointer_loss(z, s, [], frontier_sufficient=True)
+        with self.assertRaises(ValueError):
+            G.frontier_pointer_loss(z, s, [[0]], frontier_sufficient=1)
+
+
 class GpuLockTests(unittest.TestCase):
     def test_second_acquisition_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as d:
