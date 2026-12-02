@@ -1,6 +1,0 @@
-{
-  "resident_queries": 256,
-  "rejected_requests": 4,
-  "unadmitted_refusal": true,
-  "removed_state_after_first_query": true
-}

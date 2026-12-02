@@ -1,9 +1,18 @@
-# Secrets and private local process material must never be committed.
+# Private local process, data, and secrets must never be committed.
 .env
 .env.*
 AGENTS.md
+data_local/
+internal/
+assets/
+archives/
+.blackboard/
+.benchmarks/
+.codex*
+.claude*
+.agents/
 
-# Generated environments, caches, indexes, model weights and outputs.
+# Generated environments, caches, indexes, model weights, and large artifacts.
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -26,9 +35,5 @@ htmlcov/
 *.db
 models/
 checkpoints/
-experiments/results/
 .DS_Store
 Thumbs.db
-.*
-!.gitignore
-workspace/

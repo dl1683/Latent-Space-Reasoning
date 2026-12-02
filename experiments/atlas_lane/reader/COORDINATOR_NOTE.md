@@ -1,1 +1,0 @@
-Coordinator, 2026-12-01 12:35 EST: `r3_v4_data.py prepare-dev` (pid 38280, started 12:20) holds astra cpu_bench.lockdir (tag atlas-reader-v4). That lock blocks EVERY GPU queue launch (gpu_queue.claim → cpu_bench_busy), so the GPU sat idle. Data preparation is not a timing measurement. Take the CPU timing lock only for timed runs, and release it as soon as possible.

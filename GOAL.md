@@ -1,104 +1,28 @@
 # Goal
 
-Build one model that reasons in a persistent latent space over a whole,
-changing multimodal corpus. A person or agent can attach this memory to
-the same call the model uses to reason without it. Encoders and decoders
-handle input and output. Intermediate reasoning and routine maintenance
-should usually operate on the retained state without decoding it to text.
+## End Goal
 
-The first user-facing test is reasoning about a task over a large knowledge
-repository. Given a task, the system should infer what information
-and relationships matter, find and evaluate direct and indirect evidence,
-connect distributed or conflicting facts, consider relevant alternatives or
-hypothetical changes, and expose consequential unknowns. It should return
-source-grounded findings, provenance, uncertainty, conflicts, and useful
-follow-up questions so a downstream agent or person can form the final
-strategy or answer.
+Build **one multimodal model that reasons in a persistent latent space over everything you have**, instead of searching blind and re-reading text from scratch on every query.
 
-This is task-directed reasoning over encoded knowledge. The target is not
-merely to find passages that resemble the wording of a query. In particular,
-broad tasks such as preparing a defense strategy require identifying what
-evidence would bear on the task, including evidence that does not use the
-task's words.
+- Encode an entire changing corpus **once** into a persistent latent representation.
+- Attach that memory as an **optional parameter of the same call** (the model reasons in latent space with or without memory).
+- Reason, explore, connect, and update inside latent space without decoding to text at every step.
+- Leave latent space only when exact verbatim details, citations, or external tools are needed.
 
-## Whole-corpus direction
+The question flips from *"did I happen to search for the right words?"* to *"everything is already in—what matters, how does it fit together, what changed or conflicts, and what is missing?"*
 
-The current architectural ambition is a persistent, revisable latent world in
-which source observations, provenance, uncertainty, learned relations,
-maintenance, and later reasoning can share one evolving state. A task planner
-should use the task and that world to infer evidence needs and direct
-exploration. Query-blind workers should also maintain useful links, conflicts,
-and gaps before a particular question is known. These functions belong to one
-system, but they answer different questions: the planner asks what matters for
-this task; maintenance asks what changed, is uncertain, or may be useful to
-future tasks.
+## Immediate Focus: A Free-Flowing Latent Atlas
 
-Continuing workers should discover, challenge, revise and retract
-connections and reusable computations on the same shared state used by
-the reasoner. Preserve source provenance, unresolved alternatives and
-historical reads. Compare distinct latent reasoning mechanisms, including
-reused-block recurrence and joint-state revision, and test whether
-pretrained components can carry useful reasoning into either one.
+Before building the full standalone model, the immediate concrete target is a **Latent Atlas** that works with any agent harness:
 
-The next proof has to join maintenance and later reasoning. Freeze a
-changing corpus, keep the task hidden from maintenance until publication,
-and independently grade a later answer that uses something the workers
-acquired. Remove that contribution at the same source pin and restore it
-to test causal use. Exercise the same reasoner with memory omitted. Give
-an incremental exact evaluator and a strong text agent equivalent evidence
-and charge encoding, maintenance, verification, readout and fallbacks.
-A text-first pass would be a slice of the multimodal target.
+1. **One whole-corpus latent snapshot (domain-agnostic):** An approximation—low-rank for global shape, higher-rank or multiscale where fine detail matters—of the **entire structure of the data at once**. No hardcoded domain schemas, regex parsers, fixed edge taxonomies, or rigid templates. It must adapt naturally to any input (code, regulatory docs, contracts, personal logs, research papers, and eventually multimodal data).
+2. **Dumb, verified source pointers:** Exact raw files stay behind simple, domain-agnostic pointers `(source_id, span, hash)` so anything referenced can be opened verbatim when exact facts or citations are needed. *The Atlas orients; the source verifies.*
+3. **Free-flowing local interaction with a harness:** A small local reader—co-evolved with the latent state—reads the snapshot directly (zero raw corpus text reads, zero cloud model calls reading or writing the map at serve time) and responds in free-form natural language plus pointers to whatever the harness asks, across as many turns or phrasings as needed.
+4. **How we judge success:** Same harness, same search budget—**Blind Search** vs. **Atlas-then-Search**—graded blind and reference-free on grounded, expert-quality answers and whether the Atlas helps the harness find relevant evidence blind search misses (especially evidence sharing zero words with the query). Token savings are a bonus.
 
-## Anti-drift rule
+## Operating Rules
 
-Do not treat a representation or mechanism as the goal. Adding more vectors,
-latent slots, generated queries, graph edges, compression, or a longer retrieval
-loop is not progress by itself. Similarity-based retrieval can propose
-candidates; it does not establish that the task's evidence needs were inferred,
-that evidence was evaluated and connected, or that important gaps were found.
-
-Before pursuing an idea, write down:
-
-1. Which task-level capability or failure it addresses.
-2. What observable result would show that capability improved.
-3. Which strong text-search or iterative-RAG control it must beat or
-   complement, under a fair cost and context budget.
-4. What result would falsify the idea or show it is only a retrieval,
-   compression, or engineering improvement.
-
-A supporting slice earns another iteration when a concrete failure in
-the whole loop calls for it. Otherwise, use the slice as a control and
-return to that loop. Choose latent reasoning and maintenance mechanisms
-by their effect on independently graded answers, correct revisions and
-full cost, including what happens when the needed evidence is missing.
-
-## Evidence and project hygiene
-
-- Read the results and failure ledgers before proposing a repeated experiment.
-- Separate established findings, hypotheses, and unrun work; preserve negative
-  results and exact denominators.
-- Keep source provenance and version links with evidence. Distinguish observed
-  facts from simulated or hypothetical consequences.
-- Keep experiments bounded, reproducible, and compared against competent
-  controls; account for build, storage, inference, and delivered-context costs.
-- For each next step, consider more than one plausible approach before
-  committing compute. State the question the run can answer, the signals it
-  cannot establish, the cheapest CPU/GPU or non-model alternative, and what
-  result would justify the next step. Prefer several small, fast experiments
-  that distinguish design choices over one large run with ambiguous outcomes.
-- Use the laptop's CPU and GPU when they can produce a useful signal. Prefer
-  several small, decision-oriented pilots with explicit stop/scale rules over
-  a large speculative run. Preflight memory, disk and expected duration; monitor
-  thermal and utilization limits, checkpoint long jobs, and scale up only when
-  a small pilot clears its gate. Do not leave useful compute idle merely out of
-  caution, and do not spend it on repeated experiments whose failure mode is
-  already established.
-- Keep generative model experiments at the user's current 0.6B scale preference
-  unless the user changes it; available compute is permission to run useful
-  experiments, not a reason to scale the model without a discriminating signal.
-- Update the relevant documentation and this repository's status when work
-  changes the project state. Keep generated artifacts out of the source tree
-  unless they are intentional project deliverables.
-- Use Git to review and commit coherent changes. Do not describe retrieval,
-  similarity, vector count, token-position ratios, or latent-looking state as
-  proof of task-level reasoning.
+- **Keep it simple and unified:** One clean architecture in one folder. No side subprojects, no speculative frameworks, no multi-thousand-line spec/counterexample bloat.
+- **No cloud model at serve time for the Atlas:** The Atlas snapshot and its reader run locally. Cloud models may be used only as offline teachers or for authorized public grading.
+- **Honest science:** Every change states the capability it targets, the simplest control it must beat (blind search / dense / BM25), and what would falsify it. Never mistake approximation, similarity, or metadata for proof of truth or completeness.
+- **Hardware and custody discipline:** Keep private data (`data_local/`, `internal/`, `assets/`, sealed evaluators) out of Git. Respect laptop thermal/RAM safety on GPU runs and validate on small fast pilots before scaling.

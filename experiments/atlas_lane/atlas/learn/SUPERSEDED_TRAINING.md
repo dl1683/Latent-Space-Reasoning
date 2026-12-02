@@ -1,1 +1,0 @@
-Coordinator, 2026-12-01 18:35 EST: the training arms here (distilled interpreter, encoder adapter, WSP-init) are SUPERSEDED by A/coevolve (owner core direction: co-evolve the latent state and a local reader). Fold the review findings in A/atlas/learn/reviews/ROUND1_*.md into the coevolve plan. Keep this folder's WSP refits (ranker, scorer, term selector) as loop components.

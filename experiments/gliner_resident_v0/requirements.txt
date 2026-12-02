@@ -1,7 +1,0 @@
-# Install torch==2.11.0 from https://download.pytorch.org/whl/cpu first.
-# The wheel below is source-pinned rather than relying on a moving package release.
-gliner @ git+https://github.com/urchade/GLiNER.git@beb41b3839267952d0f063c04dd6236e9fd93a38
-transformers==4.57.0
-numpy==2.5.5
-tokenizers==0.22.2
-sentencepiece==0.2.3
