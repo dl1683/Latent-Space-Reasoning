@@ -78,3 +78,26 @@ All four folders are the SAME repository (`git worktree list`). They are separat
   - the moonshot-sutra-side files in section 3 (private repository history);
   - the system changes in section 5;
   - the Claude memory folders in section 4, which were updated to point at the one folder.
+
+## Second cleanup (2026-12-01, owner: "move everything you can into the LSR project, delete everything else")
+- **The atlas lane is trimmed to the working system** (`experiments/atlas_lane/`):
+  - kept: atlas, e2e0, coevolve, tasks, precompute, plus the bench, reader, probes/space and probes/envelope folders, which the kept code imports;
+  - kept: the peers' files (two reviews, e2e_helpers, four peer probes, four peer derivations);
+  - added: README.md (the handoff) and INSIGHTS.md (the distilled lessons).
+  - **Deleted:** components, design, sentinel, reviews, the reader review rounds, atlas_icici, training, our own derivations and probes, and the old plan and log docs. They remain in git history.
+- **`data_local/` trimmed from 35 GB:**
+  - deleted: authority, ops, ops_debug, judge, sentinel_*, atlas_grade_smoke, potion-base-32M, atlas_icici, components, binding_canary, the memory backups, and probes other than envelope and space;
+  - kept: enc_full, enc, e2e0, reader, the atlas builds, coevolve, tasks and hf.
+- **moonshot-sutra is clean of this project:**
+  - the 110 delegation entries, the 101 prompts, `lsr_review.sh` and the handoff were removed from that repository;
+  - copies of the prompts, `lsr_review.sh` and the handoff (renamed OPERATIONS.md) are in `data_local/_ops/`;
+  - 109 queue lines were removed.
+- **Claude memory:**
+  - ONE memory folder for this project: `~/.claude/projects/C--Users-devan-Projects-Latent-Space-Reasoning/memory/`, now also holding the atlas lane rules and the grading rule;
+  - the duplicate OneDrive-path folder and the `-rr` session folder were deleted;
+  - the Sutra memory keeps only a one-line pointer.
+- **What is still outside this folder, and why:**
+  - `C:/Users/devan/lsr_atlas_data` is only a junction into `data_local/`, because frozen receipts pin that path;
+  - the boot-time "GPU clock cap" task is a machine setting;
+  - the shared tools thermal_guard and gpu_queue live in moonshot-sutra and are used by both projects;
+  - the Hugging Face model cache.
