@@ -193,13 +193,21 @@ def frontier_pointer_loss(
     *,
     bce_weight: float = 0.5,
     suff_weight: float = 0.25,
+    frontier_sufficient: bool | None = None,
 ) -> torch.Tensor:
     """Per-fact-group coverage + pos-weighted multi-label BCE + sufficiency BCE.
 
     coverage = mean over required groups g of `logsumexp(all) - logsumexp(unit_logits[g])` (each
     group must be covered by SOME unit, so mass split across two required facts beats piling it on
-    one); 0 when `fact_groups` is empty (unanswerable). BCE labels y_j = 1 iff j is in any group,
-    pos_weight = max(1, n_neg / n_pos) when 0 < n_pos < N. Sufficiency target = 1 iff any group."""
+    one); 0 when no annotated fact is present. BCE labels y_j = 1 iff j is in any group,
+    pos_weight = max(1, n_neg / n_pos) when 0 < n_pos < N.
+
+    `fact_groups` lists visible supporting groups, including useful partial evidence. Explicit
+    `frontier_sufficient=False` keeps their pointer supervision while training insufficiency.
+    Supply this label from independently annotated complete-support coverage at the intended
+    open budget, not from the reader score. `None` retains the legacy complete-or-empty
+    convention for existing callers; do not use that default for partially observed frontiers.
+    This predicts frontier sufficiency, not absence from the full corpus."""
     if unit_logits.ndim != 1 or int(unit_logits.shape[0]) == 0:
         raise ValueError("unit_logits must be a non-empty [N] tensor")
     n = int(unit_logits.shape[0])
@@ -207,6 +215,11 @@ def frontier_pointer_loss(
     groups = [sorted({int(i) for i in g}) for g in fact_groups]
     if any(not g or g[0] < 0 or g[-1] >= n for g in groups):
         raise ValueError(f"every fact group must be non-empty with indices in [0, {n})")
+    if frontier_sufficient is not None and not isinstance(frontier_sufficient, bool):
+        raise ValueError("frontier_sufficient must be a bool or None")
+    complete = bool(groups) if frontier_sufficient is None else frontier_sufficient
+    if complete and not groups:
+        raise ValueError("a sufficient frontier must contain at least one fact group")
     if groups:
         lse_all = torch.logsumexp(z, dim=0)
         cov = torch.stack([lse_all - torch.logsumexp(z[torch.tensor(g, device=z.device)], dim=0)
@@ -221,7 +234,7 @@ def frontier_pointer_loss(
     pw = max(1.0, (n - n_pos) / n_pos) if 0 < n_pos < n else 1.0
     bce = F.binary_cross_entropy_with_logits(z, y, pos_weight=z.new_tensor(pw))
     s = suff_logit.float().reshape(())
-    suff = F.binary_cross_entropy_with_logits(s, s.new_tensor(1.0 if groups else 0.0))
+    suff = F.binary_cross_entropy_with_logits(s, s.new_tensor(float(complete)))
     return cov + float(bce_weight) * bce + float(suff_weight) * suff
 
 
