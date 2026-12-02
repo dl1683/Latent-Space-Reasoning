@@ -6,8 +6,11 @@ Reader (`NativeKvReader`, Qwen3 backbones):
     FP32 inverse RoPE before quantization and FP32 forward RoPE at composed positions.
   - Optional bf16 hidden-state capture at early layers (`PackedUnitKV.hidden`) enables
     latent-only CacheBlend-lite refresh (`compose_bank_refreshed`): no raw tokens are stored.
-  - Launch gates: `verify_cache_parity` (cached vs full prefill) and `verify_refresh_parity`
-    (r=0 exact identity, r=1/l0=0 joint-prefill parity).
+  - Checkpoint-only units (`encode_unit(checkpoint_l0=l0)`) early-stop the encode at decoder
+    layer l0 and persist only layers [0, l0) K/V + bf16 `hidden[l0]`; `compose_bank_from_checkpoint`
+    recomputes layers l0..L-1 at compose time (global joint attention or block-local isolation).
+  - Launch gates: `verify_cache_parity` (cached vs full prefill), `verify_refresh_parity`
+    (r=0 exact identity, r=1/l0=0 joint-prefill parity), and `verify_checkpoint_parity`.
   - Attention runs through `atlas_masked_sdpa`: stock SDPA passthrough unless `kv_mask()` is
     active, which hides chosen memory slots per (layer, kv_head) with the sink always visible.
 
@@ -106,9 +109,14 @@ def _unpack_int8(q: Any, scale: Any, dtype: Any) -> Any:
 
 
 def value_norm_salience(v_stack: Any) -> Any:
-    """Default slot salience: mean V-norm over the middle third of layers. v_stack [L, H, T, D]."""
+    """Default slot salience: mean V-norm over the middle third of layers. v_stack [L, H, T, D].
+
+    Shallow stacks with an empty middle third (e.g. a 1-layer checkpoint slice) use all layers.
+    """
     n_layers = int(v_stack.shape[0])
     mid_s, mid_e = n_layers // 3, (2 * n_layers) // 3
+    if mid_e <= mid_s:
+        mid_s, mid_e = 0, n_layers
     return v_stack[mid_s:mid_e].float().norm(dim=-1).mean(dim=(0, 1)).contiguous()
 
 
@@ -237,6 +245,10 @@ class PackedUnitKV:
       - salience: [n_slots] float32 (higher = more informative token position)
       - hidden: {layer l: [n_slots, hidden_size] bf16 INPUT to decoder layer l} (optional,
         for latent-only refresh; layer 0 is the token embedding and is parity-only)
+
+    Checkpoint-only units (`checkpoint_l0 = l0`): K/V tensors hold ONLY layers [0, l0) and
+    `hidden[l0]` is mandatory; layers l0..full_n_layers-1 are recomputed at compose time
+    (`NativeKvReader.compose_bank_from_checkpoint`). `packed_bytes` then counts only [0, l0).
     """
 
     unit_key: str
@@ -249,6 +261,8 @@ class PackedUnitKV:
     k_bf16: Any | None = None
     v_bf16: Any | None = None
     hidden: dict[int, Any] = field(default_factory=dict)
+    checkpoint_l0: int | None = None
+    full_n_layers: int | None = None
 
     @property
     def packed_bytes(self) -> int:
@@ -262,6 +276,11 @@ class PackedUnitKV:
     @property
     def hidden_bytes(self) -> int:
         return int(sum(h.numel() * h.element_size() for h in self.hidden.values()))
+
+    @property
+    def total_bytes(self) -> int:
+        """Persisted tensor bytes: packed K/V + scales, hidden captures, and salience."""
+        return self.packed_bytes + self.hidden_bytes + int(self.salience.numel() * self.salience.element_size())
 
     def packed_bytes_for_slots(self, max_slots: int | None) -> int:
         m = self.n_slots if max_slots is None else min(self.n_slots, int(max_slots))
@@ -278,6 +297,10 @@ class PackedUnitKV:
 
 
 # --------------------------------------------------------------------------- reader
+
+
+class _EarlyStopEncode(Exception):
+    """Raised by the layer-l0 pre-hook so checkpoint-only encodes never run layers l0..L-1."""
 
 
 class NativeKvReader:
@@ -478,6 +501,7 @@ class NativeKvReader:
         max_length: int = 256,
         capture_layers: Sequence[int] = (),
         salience: str = "value_norm",
+        checkpoint_l0: int | None = None,
     ) -> PackedUnitKV:
         """Encode one unit ONCE offline into position-free packed INT8 Pre-RoPE KV slots.
 
@@ -489,6 +513,11 @@ class NativeKvReader:
         V-norm; "attn_received" is the mean attention probability each unit token receives from
         LATER unit tokens during this encode, averaged over query heads and layers (the last
         token has no later reader and scores 0).
+
+        `checkpoint_l0 = l0` (1 <= l0 <= L-2): checkpoint-only persistence. The forward stops
+        at the input of decoder layer l0 (layers l0..L-1 never run); the unit keeps packed K/V
+        for layers [0, l0) plus bf16 `hidden[l0]`. Requires value_norm salience (computed over
+        the kept layers) and capture layers <= l0.
         """
         import torch
 
@@ -498,6 +527,17 @@ class NativeKvReader:
         for l_c in layers_to_capture:
             if not 0 <= l_c <= self.n_layers - 2:
                 raise ValueError(f"capture layer {l_c} outside [0, {self.n_layers - 2}]")
+        ckpt: int | None = None
+        if checkpoint_l0 is not None:
+            ckpt = int(checkpoint_l0)
+            if not 1 <= ckpt <= self.n_layers - 2:
+                raise ValueError(f"checkpoint_l0 must be in [1, {self.n_layers - 2}], got {checkpoint_l0}")
+            if salience != "value_norm":
+                raise ValueError("checkpoint-only encode requires salience='value_norm' (layers >= l0 never run)")
+            above = [l_c for l_c in layers_to_capture if l_c > ckpt]
+            if above:
+                raise ValueError(f"capture layers {above} exceed checkpoint_l0={ckpt}")
+            layers_to_capture = sorted(set(layers_to_capture) | {ckpt})
         mid_layers = range(self.n_layers // 3, (2 * self.n_layers) // 3)
         if salience == "attn_received":
             self._check_refresh_arch()
@@ -516,6 +556,8 @@ class NativeKvReader:
                     captured[layer_idx] = hs[0, self.sink_len :].to(self.dtype).clone()
                 if salience == "attn_received" and layer_idx in mid_layers:
                     mid_hidden[layer_idx] = hs.detach()
+                if layer_idx == ckpt:
+                    raise _EarlyStopEncode
 
             return _hook
 
@@ -526,20 +568,31 @@ class NativeKvReader:
                     self.model.model.layers[l_c].register_forward_pre_hook(_make_hook(l_c), with_kwargs=True)
                 )
             with torch.inference_mode():
-                out = self.model.model(input_ids=ids, use_cache=True)
+                if ckpt is None:
+                    pkv = self.model.model(input_ids=ids, use_cache=True).past_key_values
+                else:
+                    from transformers.cache_utils import DynamicCache
+
+                    pkv = DynamicCache()
+                    try:
+                        self.model.model(input_ids=ids, past_key_values=pkv, use_cache=True)
+                    except _EarlyStopEncode:
+                        pass
+                    else:
+                        raise RuntimeError(f"early stop at layer {ckpt} never fired")
         finally:
             for h in handles:
                 h.remove()
 
+        n_kv_layers = self.n_layers if ckpt is None else ckpt
         with torch.inference_mode():
-            pkv = out.past_key_values
             orig_pos = torch.arange(self.sink_len, total_len, dtype=torch.long, device=self.device).unsqueeze(0)
             k0, _ = _extract_cache_layer_kv(pkv, 0)
             cos_o, sin_o = self.model.model.rotary_emb(k0[:, :, self.sink_len :, :], orig_pos)
 
             ks_pre = []
             vs_raw = []
-            for l_i in range(self.n_layers):
+            for l_i in range(n_kv_layers):
                 kl, vl = _extract_cache_layer_kv(pkv, l_i)
                 ku = kl[:, :, self.sink_len :, :]
                 vu = vl[:, :, self.sink_len :, :]
@@ -571,6 +624,8 @@ class NativeKvReader:
             k_bf16=k_stack.clone() if keep_bf16 else None,
             v_bf16=v_stack.clone() if keep_bf16 else None,
             hidden=captured,
+            checkpoint_l0=ckpt,
+            full_n_layers=None if ckpt is None else self.n_layers,
         )
 
     def compose_bank(
@@ -580,11 +635,20 @@ class NativeKvReader:
         max_slots_per_unit: int | Sequence[int | None] | None = None,
         use_packed_int8: bool = True,
     ) -> tuple[Any, Any, int]:
-        """Compose shared sink + arbitrary list of Pre-RoPE packed units into stacked [L, H, M, D] KV."""
+        """Compose shared sink + arbitrary list of Pre-RoPE packed units into stacked [L, H, M, D] KV.
+
+        Full-depth units only; checkpoint-only units go through `compose_bank_from_checkpoint`.
+        """
         import torch
 
         if not units:
             return self._sink_k.clone(), self._sink_v.clone(), self.sink_len
+        partial = [u.unit_key for u in units if u.checkpoint_l0 is not None or int(u.k_q.shape[0]) != self.n_layers]
+        if partial:
+            raise ValueError(
+                f"compose_bank needs full-depth units; {partial[:5]} are checkpoint-only "
+                "(use compose_bank_from_checkpoint)"
+            )
 
         if isinstance(max_slots_per_unit, (list, tuple)):
             if len(max_slots_per_unit) != len(units):
@@ -648,22 +712,27 @@ class NativeKvReader:
         ):
             raise NotImplementedError("latent refresh requires full attention in every layer")
 
-    def _qkv(self, layer: Any, h: Any, pos: Any) -> tuple[Any, Any, Any]:
+    def _qkv(
+        self, layer: Any, h: Any, pos: Any, *, cos_sin: tuple[Any, Any] | None = None, need_q: bool = True
+    ) -> tuple[Any, Any, Any]:
         """Qwen3 q/k/v for hidden rows `h` [1, n, hidden] at absolute positions `pos` [n].
 
         Mirrors Qwen3Attention: per-head RMS q/k norm, bf16 RoPE. Returns q [1, Hq, n, D]
-        and k, v [Hkv, n, D].
+        (None when `need_q=False`) and k, v [Hkv, n, D]. `cos_sin` = precomputed
+        `rotary_emb(x_bf16, pos.unsqueeze(0))` for exactly these positions (reused across layers).
         """
         attn = layer.self_attn
         n = int(h.shape[1])
         x = layer.input_layernorm(h)
-        q = attn.q_norm(attn.q_proj(x).view(1, n, -1, self.head_dim)).transpose(1, 2)
         k = attn.k_norm(attn.k_proj(x).view(1, n, -1, self.head_dim)).transpose(1, 2)
         v = attn.v_proj(x).view(1, n, -1, self.head_dim).transpose(1, 2)
-        cos, sin = self.model.model.rotary_emb(v, pos.unsqueeze(0))
+        cos, sin = cos_sin if cos_sin is not None else self.model.model.rotary_emb(v, pos.unsqueeze(0))
         c, s = cos.unsqueeze(1), sin.unsqueeze(1)
-        q = (q * c) + (_rotate_half(q) * s)
         k = (k * c) + (_rotate_half(k) * s)
+        if not need_q:
+            return None, k[0], v[0]
+        q = attn.q_norm(attn.q_proj(x).view(1, n, -1, self.head_dim)).transpose(1, 2)
+        q = (q * c) + (_rotate_half(q) * s)
         return q, k[0], v[0]
 
     def _attn_received(self, mid_hidden: Mapping[int, Any], pkv: Any, total_len: int) -> Any:
@@ -689,15 +758,21 @@ class NativeKvReader:
             acc += (probs * later).sum(dim=1).mean(dim=0) / n_later
         return (acc / len(mid_hidden)).contiguous()
 
-    def _attend_mlp(self, layer: Any, h: Any, q: Any, pos: Any, k_l: Any, v_l: Any) -> Any:
-        """Causal attention of rows at `pos` over the full composed layer K/V, then MLP."""
+    def _attend_mlp(
+        self, layer: Any, h: Any, q: Any, pos: Any, k_l: Any, v_l: Any, *, mask: Any | None = None
+    ) -> Any:
+        """Attention of rows at `pos` over the full composed layer K/V, then MLP.
+
+        `mask` (bool [1, 1, n, k_len], True = may attend) overrides the default causal mask.
+        """
         import torch
         import torch.nn.functional as F
 
         attn = layer.self_attn
         n = int(h.shape[1])
-        key_pos = torch.arange(int(k_l.shape[1]), device=pos.device)
-        mask = (key_pos.unsqueeze(0) <= pos.unsqueeze(1)).view(1, 1, n, -1)
+        if mask is None:
+            key_pos = torch.arange(int(k_l.shape[1]), device=pos.device)
+            mask = (key_pos.unsqueeze(0) <= pos.unsqueeze(1)).view(1, 1, n, -1)
         use_gqa = int(q.shape[1]) != int(k_l.shape[0])
         o = F.scaled_dot_product_attention(
             q, k_l.unsqueeze(0), v_l.unsqueeze(0), attn_mask=mask, scale=attn.scaling, enable_gqa=use_gqa
@@ -772,7 +847,7 @@ class NativeKvReader:
             q, _, _ = self._qkv(layers[l0], h, pos)
             h = self._attend_mlp(layers[l0], h, q, pos, k_out[l0], v_out[l0])
 
-            _, k_next, _ = self._qkv(layers[l0 + 1], h, pos)
+            _, k_next, _ = self._qkv(layers[l0 + 1], h, pos, need_q=False)
             delta = (k_next.float() - base_k[l0 + 1][:, start:].float()).norm(dim=(0, 2))  # [N]
             if selection == "kv_delta":
                 sel = torch.topk(delta, k=n_sel).indices.sort().values
@@ -782,8 +857,9 @@ class NativeKvReader:
 
             h = h[:, sel]
             pos_sel = pos[sel]
+            cos_sin = self.model.model.rotary_emb(k_out[0:1, :, : int(pos_sel.numel())], pos_sel.unsqueeze(0))
             for j in range(l0 + 1, self.n_layers):
-                q, k_new, v_new = self._qkv(layers[j], h, pos_sel)
+                q, k_new, v_new = self._qkv(layers[j], h, pos_sel, cos_sin=cos_sin, need_q=j < self.n_layers - 1)
                 k_out[j][:, pos_sel] = k_new
                 v_out[j][:, pos_sel] = v_new
                 if j < self.n_layers - 1:
@@ -797,6 +873,246 @@ class NativeKvReader:
             seconds=round(time.perf_counter() - t0, 4),
         )
         return (k_out.contiguous(), v_out.contiguous(), mem_len), info
+
+    def compose_bank_from_checkpoint(
+        self,
+        units: Sequence[PackedUnitKV],
+        *,
+        l0: int | None = None,
+        block_local: bool = False,
+        use_packed_int8: bool = True,
+        max_composed_tokens: int = 2048,
+        checkpoint_fn: Callable[[str], None] | None = None,
+        pace_every_layers: int = 6,
+    ) -> tuple[tuple[Any, Any, int], dict[str, Any]]:
+        """Compose a full-depth bank from layer-l0 checkpoints (query-independent).
+
+        Fails closed (`ValueError`) before any allocation when sink + unit slots exceed
+        `max_composed_tokens`. `checkpoint_fn(label)` (thermal pacing) runs every
+        `pace_every_layers` recomputed layers, starting at layer l0.
+
+        Layers [0, l0) come from the stored Pre-RoPE K/V (FP32 forward RoPE at composed
+        positions). Layers l0..L-1 are recomputed for every unit token from its stored bf16
+        `hidden[l0]`, attending over the sink plus either all earlier slots (`block_local=False`:
+        a joint prefill from layer l0 on) or only the token's own unit (`block_local=True`:
+        every unit is isolated, so its K/V never depend on another unit's contents).
+
+        Accepts checkpoint-only units (`checkpoint_l0 == l0`) and full units carrying
+        `hidden[l0]` (their K/V are sliced to [:l0]; deeper stored layers are ignored).
+        """
+        import torch
+
+        t0 = time.perf_counter()
+        if not units:
+            info = {"l0": None if l0 is None else int(l0), "block_local": bool(block_local), "n_units": 0, "n_slots": 0,
+                    "seconds": round(time.perf_counter() - t0, 4)}
+            return (self._sink_k.clone(), self._sink_v.clone(), self.sink_len), info
+        if l0 is None:
+            found = {u.checkpoint_l0 for u in units}
+            if len(found) != 1 or None in found:
+                raise ValueError(f"cannot infer l0 from unit checkpoint_l0 values {sorted(map(str, found))}")
+            l0 = found.pop()
+        l0 = int(l0)
+        if not 1 <= l0 <= self.n_layers - 2:
+            raise ValueError(f"l0 must be in [1, {self.n_layers - 2}], got {l0}")
+        self._check_refresh_arch()
+        for u in units:
+            if u.checkpoint_l0 is not None and int(u.checkpoint_l0) != l0:
+                raise ValueError(f"unit {u.unit_key!r} is a layer-{u.checkpoint_l0} checkpoint, not layer {l0}")
+            if u.full_n_layers is not None and int(u.full_n_layers) != self.n_layers:
+                raise ValueError(f"unit {u.unit_key!r} was encoded for {u.full_n_layers} layers, reader has {self.n_layers}")
+            if l0 not in u.hidden:
+                raise ValueError(f"unit {u.unit_key!r} lacks layer-{l0} hidden capture")
+            if int(u.k_q.shape[0]) < l0:
+                raise ValueError(f"unit {u.unit_key!r} stores {int(u.k_q.shape[0])} K/V layers < l0={l0}")
+            if int(u.hidden[l0].shape[0]) != u.n_slots:
+                raise ValueError(f"unit {u.unit_key!r} hidden rows {int(u.hidden[l0].shape[0])} != n_slots {u.n_slots}")
+        layers = self.model.model.layers
+        sink = self.sink_len
+        planned = sink + sum(int(u.n_slots) for u in units)
+        if planned > int(max_composed_tokens):
+            raise ValueError(f"composed bank of {planned} tokens exceeds max_composed_tokens={int(max_composed_tokens)}")
+        pace_every = max(1, int(pace_every_layers))
+
+        with torch.inference_mode():
+            k_parts, v_parts = [], []
+            for u in units:
+                if use_packed_int8:
+                    k_parts.append(_unpack_int8(u.k_q[:l0], u.k_s[:l0], self.dtype))
+                    v_parts.append(_unpack_int8(u.v_q[:l0], u.v_s[:l0], self.dtype))
+                else:
+                    if u.k_bf16 is None or u.v_bf16 is None:
+                        raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
+                    k_parts.append(u.k_bf16[:l0])
+                    v_parts.append(u.v_bf16[:l0])
+            k_pre = torch.cat(k_parts, dim=2).to(self.device)  # [l0, H, M_u, D] Pre-RoPE
+            v_low = torch.cat(v_parts, dim=2).to(self.device)
+            m_u = int(k_pre.shape[2])
+            mem_len = sink + m_u
+            if mem_len != planned:
+                raise ValueError(f"stored K/V slots {m_u} != declared unit slots {planned - sink}")
+            pos = torch.arange(sink, mem_len, dtype=torch.long, device=self.device)
+            # One RoPE table for every layer: _qkv's own call would use the same bf16 dtype/positions.
+            cos_n, sin_n = self.model.model.rotary_emb(k_pre[0:1], pos.unsqueeze(0))
+            kf = k_pre.float()
+            c, s = cos_n.float().unsqueeze(1), sin_n.float().unsqueeze(1)
+            k_rot = ((kf * c) + (_rotate_half(kf) * s)).to(self.dtype)
+
+            shape = (self.n_layers, self.n_kv_heads, mem_len, self.head_dim)
+            k_out = torch.empty(shape, dtype=self.dtype, device=self.device)
+            v_out = torch.empty(shape, dtype=self.dtype, device=self.device)
+            k_out[:, :, :sink] = self._sink_k
+            v_out[:, :, :sink] = self._sink_v
+            k_out[:l0, :, sink:] = k_rot
+            v_out[:l0, :, sink:] = v_low
+
+            key_pos = torch.arange(mem_len, device=self.device)
+            causal = key_pos.unsqueeze(0) <= pos.unsqueeze(1)  # [m_u, mem_len]
+            if block_local:
+                q_uid = torch.cat(
+                    [torch.full((u.n_slots,), i, dtype=torch.long, device=self.device) for i, u in enumerate(units)]
+                )
+                k_uid = torch.cat([torch.full((sink,), -1, dtype=torch.long, device=self.device), q_uid])
+                key_is_sink = key_pos < sink
+                attn_mask = (causal & (key_is_sink.unsqueeze(0) | (k_uid.unsqueeze(0) == q_uid.unsqueeze(1)))).view(
+                    1, 1, m_u, -1
+                )
+            else:
+                attn_mask = causal.view(1, 1, m_u, -1)
+
+            h = torch.cat([u.hidden[l0] for u in units], dim=0).to(self.device, self.dtype).unsqueeze(0)
+            cos_sin = (cos_n, sin_n)
+            for j in range(l0, self.n_layers):
+                if checkpoint_fn is not None and (j - l0) % pace_every == 0:
+                    checkpoint_fn(f"ckpt_compose_l{j}")
+                q, k_new, v_new = self._qkv(layers[j], h, pos, cos_sin=cos_sin, need_q=j < self.n_layers - 1)
+                k_out[j, :, sink:] = k_new
+                v_out[j, :, sink:] = v_new
+                if j < self.n_layers - 1:
+                    h = self._attend_mlp(layers[j], h, q, pos, k_out[j], v_out[j], mask=attn_mask)
+        info = {"l0": l0, "block_local": bool(block_local), "n_units": len(units), "n_slots": m_u,
+                "seconds": round(time.perf_counter() - t0, 4)}
+        return (k_out.contiguous(), v_out.contiguous(), mem_len), info
+
+    def verify_checkpoint_parity(
+        self,
+        texts: Sequence[str],
+        query: str,
+        *,
+        l0: int = 2,
+        max_length: int = 256,
+        checkpoint_fn: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Launch gate for checkpoint-only persistence + `compose_bank_from_checkpoint`.
+
+        - Early-stopped encode is bit-identical to the full encode on layers [0, l0) (packed INT8
+          and BF16 reference K/V) and hidden[l0].
+        - Byte accounting: full-depth packed bank (no hidden) vs checkpoint (layers [0, l0) + hidden).
+        - Global checkpoint compose vs `compose_bank_refreshed(l0, r=1)` on units 2..k (K/V + logits;
+          they differ only by bf16 rounding of the recomputed layer-l0 K/V).
+        - Causal isolation: perturbing unit 0 (hidden[l0] + N(0,1), K/V sign flip) leaves unit 1's
+          recomputed layers bit-identical under block_local and changes them under global attention.
+
+        `checkpoint_fn(label)` (thermal pacing) runs between stages; intermediate banks are freed
+        as soon as their comparisons finish.
+        """
+        import dataclasses
+        import torch
+
+        if len(texts) < 2:
+            raise ValueError("checkpoint parity needs >= 2 units")
+        l0 = int(l0)
+
+        def _stage(label: str) -> None:
+            if checkpoint_fn is not None:
+                checkpoint_fn(f"ckpt_gate_{label}")
+
+        def _finite(bank: tuple[Any, Any, int]) -> bool:
+            return bool(torch.isfinite(bank[0]).all() and torch.isfinite(bank[1]).all())
+
+        _stage("encode")
+        full_units = [self.encode_unit(t, keep_bf16=True, max_length=max_length, capture_layers=(l0,)) for t in texts]
+        ckpt_units = [self.encode_unit(t, keep_bf16=True, max_length=max_length, checkpoint_l0=l0) for t in texts]
+        exact = all(
+            torch.equal(c.k_q, f.k_q[:l0]) and torch.equal(c.k_s, f.k_s[:l0])
+            and torch.equal(c.v_q, f.v_q[:l0]) and torch.equal(c.v_s, f.v_s[:l0])
+            and torch.equal(c.hidden[l0], f.hidden[l0])
+            for c, f in zip(ckpt_units, full_units)
+        )
+        bf16_exact = all(
+            torch.equal(c.k_bf16, f.k_bf16[:l0]) and torch.equal(c.v_bf16, f.v_bf16[:l0])
+            for c, f in zip(ckpt_units, full_units)
+        )
+        bytes_full = sum(f.total_bytes - f.hidden_bytes for f in full_units)
+        bytes_ckpt = sum(c.total_bytes for c in ckpt_units)
+        start = self.sink_len + full_units[0].n_slots
+        lo1, hi1 = start, start + full_units[1].n_slots
+
+        def _perturbed(units: Sequence[PackedUnitKV]) -> list[PackedUnitKV]:
+            out = [dataclasses.replace(u, hidden=dict(u.hidden)) for u in units]
+            u0 = out[0]
+            gen = torch.Generator(device="cpu").manual_seed(0)
+            noise = torch.randn(tuple(u0.hidden[l0].shape), generator=gen).to(u0.hidden[l0].device, u0.hidden[l0].dtype)
+            out[0] = dataclasses.replace(u0, k_q=-u0.k_q, v_q=-u0.v_q, hidden={**u0.hidden, l0: u0.hidden[l0] + noise})
+            return out
+
+        def _unit1_diff(a: tuple[Any, Any, int], b: tuple[Any, Any, int]) -> tuple[float, bool]:
+            ka, va, kb, vb = (x[l0:, :, lo1:hi1] for x in (a[0], a[1], b[0], b[1]))
+            same = bool(torch.equal(ka, kb) and torch.equal(va, vb))
+            diff = torch.maximum((ka.float() - kb.float()).abs().max(), (va.float() - vb.float()).abs().max())
+            return float(diff.item()), same
+
+        with torch.inference_mode():
+            _stage("compose_global_refreshed")
+            g_bank, _ = self.compose_bank_from_checkpoint(ckpt_units, l0=l0, block_local=False, use_packed_int8=False)
+            r_bank, _ = self.compose_bank_refreshed(full_units, l0=l0, r=1.0, use_packed_int8=False)
+            dk = (g_bank[0][:, :, start:].float() - r_bank[0][:, :, start:].float()).abs().max()
+            dv = (g_bank[1][:, :, start:].float() - r_bank[1][:, :, start:].float()).abs().max()
+            kv_diff = float(torch.maximum(dk, dv).item())
+            lg_glob = self._last_logits(g_bank, query)
+            lg_refr = self._last_logits(r_bank, query)
+            finite = _finite(g_bank) and _finite(r_bank)
+            del g_bank, r_bank, dk, dv
+            logit_diff = float((lg_glob - lg_refr).abs().max().item())
+            top1 = int(lg_glob.argmax().item()) == int(lg_refr.argmax().item())
+            finite = finite and bool(torch.isfinite(lg_glob).all() and torch.isfinite(lg_refr).all())
+            del lg_glob, lg_refr, full_units
+
+            _stage("isolation")
+            pert_units = _perturbed(ckpt_units)
+            bl_clean, _ = self.compose_bank_from_checkpoint(ckpt_units, l0=l0, block_local=True)
+            bl_pert, _ = self.compose_bank_from_checkpoint(pert_units, l0=l0, block_local=True)
+            bl_diff, bl_same = _unit1_diff(bl_clean, bl_pert)
+            finite = finite and _finite(bl_clean) and _finite(bl_pert)
+            del bl_clean, bl_pert
+            gl_clean, _ = self.compose_bank_from_checkpoint(ckpt_units, l0=l0, block_local=False)
+            gl_pert, _ = self.compose_bank_from_checkpoint(pert_units, l0=l0, block_local=False)
+            gl_diff, _ = _unit1_diff(gl_clean, gl_pert)
+            finite = finite and _finite(gl_clean) and _finite(gl_pert)
+            del gl_clean, gl_pert, pert_units, ckpt_units
+        _stage("done")
+        res = {
+            "l0": l0,
+            "n_units": len(texts),
+            "early_stop_kv_exact": bool(exact),
+            "early_stop_bf16_exact": bool(bf16_exact),
+            "bytes_full": int(bytes_full),
+            "bytes_ckpt": int(bytes_ckpt),
+            "compression_ratio": round(bytes_full / bytes_ckpt, 4),
+            "global_vs_refreshed_kv_max_abs_diff": kv_diff,
+            "global_vs_refreshed_logit_max_abs_diff": logit_diff,
+            "global_vs_refreshed_top1_match": top1,
+            "block_local_unit1_kv_max_abs_diff": bl_diff,
+            "block_local_unit1_bit_identical": bl_same,
+            "global_unit1_kv_max_abs_diff": gl_diff,
+            "all_finite": bool(finite),
+        }
+        res["passed"] = bool(
+            res["early_stop_kv_exact"] and res["early_stop_bf16_exact"] and res["block_local_unit1_bit_identical"]
+            and res["block_local_unit1_kv_max_abs_diff"] == 0.0 and res["global_unit1_kv_max_abs_diff"] > 0.0
+            and res["all_finite"]
+        )
+        return res
 
     def _last_logits(self, bank: tuple[Any, Any, int], query: str) -> Any:
         import torch
@@ -1234,6 +1550,7 @@ class BankConflict(RuntimeError):
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _HIDDEN_KEY_RE = re.compile(r"h(\d+)")
 _REQUIRED_KEYS = frozenset({"format", "fingerprint", "source_sha256", "k_q", "k_s", "v_q", "v_s", "salience"})
+_CKPT_KEYS = frozenset({"checkpoint_l0", "full_n_layers"})  # optional pair (checkpoint-only units)
 
 
 def _is_sha256(s: Any) -> bool:
@@ -1302,13 +1619,40 @@ def _unit_to_arrays(
     for layer, h in unit.hidden.items():
         h = h[idx] if idx is not None else h
         arrays[f"h{int(layer)}"] = h.detach().to(torch.bfloat16).contiguous().view(torch.int16).cpu().numpy()
+    if unit.checkpoint_l0 is not None:
+        if unit.full_n_layers is None or int(unit.k_q.shape[0]) != int(unit.checkpoint_l0):
+            raise BankIntegrityError(
+                f"checkpoint unit needs full_n_layers and k_q layers == checkpoint_l0 "
+                f"(got full_n_layers={unit.full_n_layers}, k_q layers={int(unit.k_q.shape[0])}, l0={unit.checkpoint_l0})"
+            )
+        arrays["checkpoint_l0"] = np.array(int(unit.checkpoint_l0), dtype=np.int32)
+        arrays["full_n_layers"] = np.array(int(unit.full_n_layers), dtype=np.int32)
     return arrays
+
+
+def _ckpt_meta(arrays: Mapping[str, np.ndarray]) -> tuple[int | None, int]:
+    """(checkpoint_l0 or None, full layer count) of already-validated object arrays."""
+    if "checkpoint_l0" in arrays:
+        return int(arrays["checkpoint_l0"]), int(arrays["full_n_layers"])
+    return None, int(arrays["k_q"].shape[0])
+
+
+_BF16_EXP_MASK = np.uint16(0x7F80)
+
+
+def _bf16_bits_finite(bits: np.ndarray) -> bool:
+    """CPU finiteness of bf16 values stored as raw int16 bits (NaN/Inf <=> all exponent bits set).
+
+    Bit-exact with `torch.isfinite(torch.from_numpy(bits).view(torch.bfloat16))`, without
+    building a tensor before the batch is validated.
+    """
+    return not bool(((bits.view(np.uint16) & _BF16_EXP_MASK) == _BF16_EXP_MASK).any())
 
 
 def _validate_arrays(arrays: Mapping[str, np.ndarray], *, fingerprint: str, source_sha256: str) -> None:
     """CPU-only layout/binding validation; raises before anything reaches a device."""
     keys = set(arrays)
-    extra = {k for k in keys - _REQUIRED_KEYS if not _HIDDEN_KEY_RE.fullmatch(k)}
+    extra = {k for k in keys - _REQUIRED_KEYS - _CKPT_KEYS if not _HIDDEN_KEY_RE.fullmatch(k)}
     if not _REQUIRED_KEYS <= keys or extra:
         raise BankIntegrityError(f"bad object keys: missing={sorted(_REQUIRED_KEYS - keys)} extra={sorted(extra)}")
     for name in ("format", "fingerprint", "source_sha256"):
@@ -1333,11 +1677,31 @@ def _validate_arrays(arrays: Mapping[str, np.ndarray], *, fingerprint: str, sour
             raise BankIntegrityError(f"{name} has non-finite or non-positive scales")
     if sal.dtype != np.float32 or sal.shape != (n_slots,) or not np.isfinite(sal).all():
         raise BankIntegrityError(f"bad salience layout {sal.dtype}{sal.shape}")
-    for key in keys - _REQUIRED_KEYS:
+    ckpt_present = keys & _CKPT_KEYS
+    if ckpt_present and ckpt_present != _CKPT_KEYS:
+        raise BankIntegrityError(f"checkpoint metadata must be the pair {sorted(_CKPT_KEYS)}, got {sorted(ckpt_present)}")
+    full_layers, max_hidden = n_layers, n_layers - 2
+    if ckpt_present:
+        for name in sorted(_CKPT_KEYS):
+            if arrays[name].dtype != np.int32 or arrays[name].shape != ():
+                raise BankIntegrityError(f"{name} must be a 0-d int32 scalar, got {arrays[name].dtype}{arrays[name].shape}")
+        ckpt_l0, full_layers = int(arrays["checkpoint_l0"]), int(arrays["full_n_layers"])
+        if not 1 <= ckpt_l0 <= full_layers - 2:
+            raise BankIntegrityError(f"checkpoint_l0={ckpt_l0} outside [1, {full_layers - 2}]")
+        if n_layers != ckpt_l0:
+            raise BankIntegrityError(f"checkpoint object stores {n_layers} K/V layers, expected checkpoint_l0={ckpt_l0}")
+        if f"h{ckpt_l0}" not in keys:
+            raise BankIntegrityError(f"checkpoint object lacks mandatory hidden capture h{ckpt_l0}")
+        max_hidden = ckpt_l0  # layers above l0 were never executed
+    for key in sorted(keys - _REQUIRED_KEYS - _CKPT_KEYS):
         layer = int(_HIDDEN_KEY_RE.fullmatch(key).group(1))
+        if key != f"h{layer}":  # e.g. "h02" would alias layer 2
+            raise BankIntegrityError(f"non-canonical hidden key {key!r} (expected 'h{layer}')")
         h = arrays[key]
-        if not 1 <= layer < n_layers - 1 or h.dtype != np.int16 or h.ndim != 2 or h.shape[0] != n_slots or h.shape[1] <= 0:
-            raise BankIntegrityError(f"bad hidden capture {key}: {h.dtype}{h.shape} (layer must be in [1, {n_layers - 2}])")
+        if not 1 <= layer <= max_hidden or h.dtype != np.int16 or h.ndim != 2 or h.shape[0] != n_slots or h.shape[1] <= 0:
+            raise BankIntegrityError(f"bad hidden capture {key}: {h.dtype}{h.shape} (layer must be in [1, {max_hidden}])")
+        if not _bf16_bits_finite(h):
+            raise BankIntegrityError(f"hidden capture {key} has non-finite bf16 values")
 
 
 def _arrays_to_unit(unit_id: str, arrays: Mapping[str, np.ndarray], device: str) -> PackedUnitKV:
@@ -1360,6 +1724,8 @@ def _arrays_to_unit(unit_id: str, arrays: Mapping[str, np.ndarray], device: str)
         v_s=_t("v_s", torch.float16),
         salience=_t("salience", torch.float32),
         hidden=hidden,
+        checkpoint_l0=int(arrays["checkpoint_l0"]) if "checkpoint_l0" in arrays else None,
+        full_n_layers=int(arrays["full_n_layers"]) if "full_n_layers" in arrays else None,
     )
 
 
@@ -1754,9 +2120,16 @@ class KvBankStore:
         entries = [(u, units_map[u]) for u in unit_ids]
         self._check_revoked(entries)
         loaded = [self._load_object_cpu(e) for _, e in entries]
-        geoms = {(a["k_q"].shape[0], a["k_q"].shape[1], a["k_q"].shape[3]) for a in loaded}
+        metas = [_ckpt_meta(a) for a in loaded]
+        geoms = {(full, a["k_q"].shape[1], a["k_q"].shape[3]) for a, (_, full) in zip(loaded, metas)}
         if len(geoms) > 1 or (geometry is not None and geoms and geoms != {tuple(geometry)}):
             raise BankIntegrityError(f"geometry mismatch in batch: {sorted(geoms)} vs expected {geometry}")
+        ckpts = {c for c, _ in metas}
+        if len(ckpts) > 1:
+            raise BankIntegrityError(f"mixed checkpoint_l0 in batch: {sorted(map(str, ckpts))}")
+        hidden_sizes = {int(a[k].shape[1]) for a in loaded for k in a if _HIDDEN_KEY_RE.fullmatch(k)}
+        if len(hidden_sizes) > 1:
+            raise BankIntegrityError(f"mixed hidden_size in batch: {sorted(hidden_sizes)}")
         self._check_revoked(entries)
         return [_arrays_to_unit(u, a, device) for (u, _), a in zip(entries, loaded)]
 
