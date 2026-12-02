@@ -1,0 +1,1 @@
+OWNER RULE (2026-12-01 ~20:15): the hosted or cloud interpreter backends may NOT be used to produce maps at serve time. Only LOCAL backends (deterministic rendering, or a small local model) are allowed in the loop. Cloud outputs may serve only as offline distillation targets.

@@ -98,3 +98,9 @@ The atlas gives the SHAPE of a valuable answer: about 3 in 4 atlas-arm answers s
 - **Co-evolve** a LEARNED latent corpus state and a small LOCAL reader that consumes it directly. Train them together offline, using self-supervised corpus objectives plus the loop logs, with the cloud maps used only as an offline distillation teacher.
 - WSP-init first; SGD after clean reviews.
 - Work is in A/coevolve/.
+
+## 2026-12-01 ~20:15 EST (owner): NO cloud model may read the latent map
+"Stop using the cloud model as a reader for the latent space map. There is no point: if I can do that, why would I not just run it normally?"
+- The map is produced LOCALLY from the latent state: deterministic rendering of the region records, or a small local model.
+- The cloud model may be used at most as an OFFLINE teacher for training the local reader, never at serve time.
+- Hydrogen GRADING is unaffected (it is evaluation, not the system).
