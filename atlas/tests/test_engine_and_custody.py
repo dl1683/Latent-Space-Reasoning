@@ -779,6 +779,34 @@ class TestSaveReloadParity(unittest.TestCase):
         self.assertEqual(_view_digest(atlas.snapshot), snapshot_before)
         _assert_moment_state(self, atlas.snapshot, moments_before)
 
+    def test_p0_maintain_publish_rejection_rolls_back_adopted_candidate(self) -> None:
+        enc = HashingEncoder(dim=32, seed=12)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")],
+            enc,
+        )
+        atlas = Atlas(snap, enc)
+        head_before = atlas.head()
+        snapshot_before = _view_digest(atlas.snapshot)
+        moments_before = _moment_state(atlas.snapshot)
+
+        with patch.object(atlas._publication, "publish", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "publication head changed"):
+                atlas.maintain(
+                    add_or_edit_sources=[("a.py", b"replacement alpha zeta")]
+                )
+
+        self.assertIs(atlas.head(), head_before)
+        self.assertEqual(_view_digest(atlas.snapshot), snapshot_before)
+        _assert_moment_state(self, atlas.snapshot, moments_before)
+        with tempfile.TemporaryDirectory() as td:
+            atlas.save(td)
+            reloaded = AtlasSnapshot.load(td)
+        self.assertEqual(reloaded.data_version, head_before.payload.data_version)
+        self.assertEqual(tuple(sorted(reloaded.active_ids)), (0, 1))
+        self.assertEqual(_view_digest(reloaded), snapshot_before)
+        _assert_moment_state(self, reloaded, moments_before)
+
     def test_p1_edge_budget_zero_returns_partial_instead_of_crashing(self) -> None:
         enc = HashingEncoder(dim=32, seed=11)
         snap = AtlasSnapshot.build_from_sources(
