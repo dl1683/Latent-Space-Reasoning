@@ -503,20 +503,22 @@ class Atlas:
         max_lmass = max(log_masses.values()) if log_masses else 1.0
 
         # Anchor-bridge bonus from top-3 strongest seeds' outgoing co-inspection edges
-        top3_seeds = [uid for uid, _ in chosen_seeds[:3]]
+        # (Strictly disabled when steps <= 0 so seed-only ablations are 100% graph-free.)
         anchor_bridge: dict[int, float] = {}
-        for rank_s, s_uid in enumerate(top3_seeds):
-            s_decay = 1.0 / (1.0 + 0.35 * rank_s)
-            row_s = state.rows.get(s_uid, {})
-            if not row_s:
-                continue
-            r_max = max(row_s.values())
-            for dst, w_edge in row_s.items():
-                if dst not in active_set or dst == s_uid:
+        if steps > 0:
+            top3_seeds = [uid for uid, _ in chosen_seeds[:3]]
+            for rank_s, s_uid in enumerate(top3_seeds):
+                s_decay = 1.0 / (1.0 + 0.35 * rank_s)
+                row_s = state.rows.get(s_uid, {})
+                if not row_s:
                     continue
-                val = s_decay * (float(w_edge) / max(float(r_max), 1e-9))
-                if val > anchor_bridge.get(dst, 0.0):
-                    anchor_bridge[dst] = val
+                r_max = max(row_s.values())
+                for dst, w_edge in row_s.items():
+                    if dst not in active_set or dst == s_uid:
+                        continue
+                    val = s_decay * (float(w_edge) / max(float(r_max), 1e-9))
+                    if val > anchor_bridge.get(dst, 0.0):
+                        anchor_bridge[dst] = val
 
         direct_scores: dict[int, float] = {}
         rank_scores: dict[int, float] = {}
@@ -533,11 +535,14 @@ class Atlas:
                 + 0.20 * max(mv_max, 0.0)
                 + 0.35 * l_val
             )
-            rank_scores[uid] = (
-                0.45 * norm_lmass
-                + 0.35 * direct_scores[uid]
-                + 0.20 * ab_val
-            )
+            if steps <= 0:
+                rank_scores[uid] = direct_scores[uid]
+            else:
+                rank_scores[uid] = (
+                    0.45 * norm_lmass
+                    + 0.35 * direct_scores[uid]
+                    + 0.20 * ab_val
+                )
 
         # Greedy latent diversity selection over frontier (suppresses near-duplicate copies)
         eff_quota = min(max(transport_quota, 0), k)

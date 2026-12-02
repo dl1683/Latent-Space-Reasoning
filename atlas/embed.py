@@ -124,6 +124,7 @@ class LocalTransformerEncoder:
         query_prefix: str = "search_query: ",
         trust_remote_code: bool = True,
         matryoshka: bool = True,
+        pooling: str = "auto",
         checkpoint_fn: Any | None = None,
     ) -> None:
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -139,6 +140,12 @@ class LocalTransformerEncoder:
         self._doc_prefix = doc_prefix
         self._query_prefix = query_prefix
         self._matryoshka = matryoshka
+        if pooling == "auto":
+            self._pooling = "cls" if "bge" in self._path.name.lower() else "mean"
+        elif pooling in ("cls", "mean"):
+            self._pooling = pooling
+        else:
+            raise ValueError(f"Unsupported pooling={pooling!r}; expected 'auto', 'cls', or 'mean'.")
         self._checkpoint_fn = checkpoint_fn
         self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -168,7 +175,7 @@ class LocalTransformerEncoder:
 
     @property
     def model_id(self) -> str:
-        return f"hf:{self._path.name}:d={self._dim}"
+        return f"hf:{self._path.name}:d={self._dim}:pool={self._pooling}"
 
     def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
         if not texts:
@@ -189,8 +196,11 @@ class LocalTransformerEncoder:
                     return_tensors="pt",
                 ).to(self._device)
                 hs = self._model(**enc).last_hidden_state.float()
-                mask = enc["attention_mask"].unsqueeze(-1).float()
-                pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                if self._pooling == "cls":
+                    pooled = hs[:, 0]
+                else:
+                    mask = enc["attention_mask"].unsqueeze(-1).float()
+                    pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
                 arr = pooled.detach().cpu().numpy().astype(np.float32)
                 if self._matryoshka and arr.shape[1] >= self._dim:
                     arr = arr[:, : self._dim]
@@ -206,25 +216,32 @@ class LocalTransformerEncoder:
         if max_subspans <= 1:
             return routing, [routing[i : i + 1] for i in range(len(texts))]
         flat_subs: list[str] = []
-        counts: list[int] = []
+        plan: list[tuple[bool, int]] = []  # (reuse_routing, count)
         for t in texts:
             subs = subspan_texts(t, max_subspans=max_subspans)
-            flat_subs.extend(subs)
-            counts.append(len(subs))
-        sub_vecs = self._encode_raw(flat_subs, self._doc_prefix)
+            if len(subs) == 1 and subs[0] == t:
+                plan.append((True, 1))
+            else:
+                flat_subs.extend(subs)
+                plan.append((False, len(subs)))
+        sub_vecs = self._encode_raw(flat_subs, self._doc_prefix) if flat_subs else np.zeros((0, self._dim), dtype=np.float32)
         multivecs: list[np.ndarray] = []
         pos = 0
-        for c in counts:
-            multivecs.append(sub_vecs[pos : pos + c])
-            pos += c
+        for idx, (reuse_routing, c) in enumerate(plan):
+            if reuse_routing:
+                multivecs.append(routing[idx : idx + 1])
+            else:
+                multivecs.append(sub_vecs[pos : pos + c])
+                pos += c
         return routing, multivecs
 
     def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
         return self._encode_raw(queries, self._query_prefix)
 
     def close(self) -> None:
-        del self._model
-        if self._device == "cuda":
+        if hasattr(self, "_model"):
+            del self._model
+        if str(self._device).startswith("cuda"):
             self._torch.cuda.empty_cache()
 
 

@@ -220,8 +220,8 @@ def run_code_panel(
                 smi_idx = resolve_nvidia_smi_index(0)
                 guard = GpuThermalGuard(
                     gpu_index=smi_idx,
-                    max_temp_c=80.0,
-                    soft_temp_c=71.0,
+                    max_temp_c=74.0,
+                    soft_temp_c=70.0,
                     resume_temp_c=65.0,
                     max_burst_seconds=180.0,
                     require_ac=True,
@@ -231,6 +231,7 @@ def run_code_panel(
                 snap_path,
                 dim=dim,
                 matryoshka=(encoder_kind == "nomic"),
+                pooling=("cls" if encoder_kind == "bge" else "mean"),
                 doc_prefix=("search_document: " if encoder_kind == "nomic" else ""),
                 query_prefix=(
                     "search_query: "
@@ -241,7 +242,7 @@ def run_code_panel(
                 batch_size=6,
                 device=device,
                 checkpoint_fn=(
-                    (lambda lbl: (guard.pace(soft_temp_c=71.0, sleep_s=1.0, duty_sleep_s=0.03), guard.checkpoint(lbl)))
+                    (lambda lbl: (guard.pace(soft_temp_c=70.0, sleep_s=1.0, duty_sleep_s=0.03), guard.checkpoint(lbl)))
                     if guard is not None
                     else None
                 ),
@@ -352,6 +353,19 @@ def run_code_panel(
                 lat_ms: list[float] = []
                 half_k = max(1, open_budget // 2)
                 max_bytes_budget = open_budget * 2048
+                arm_reseed_cache: dict[str, np.ndarray] = {}
+
+                def _encode_reseed(q_orig: str, q_orig_vec: np.ndarray, snips: list[str]) -> tuple[str, np.ndarray]:
+                    if not snips:
+                        return q_orig, q_orig_vec
+                    txt = q_orig + "\n" + "\n".join(snips)
+                    vec = arm_reseed_cache.get(txt)
+                    if vec is None:
+                        if guard is not None:
+                            guard.checkpoint("reseed_encode")
+                        vec = np.asarray(raw_enc.encode_queries([txt])[0], dtype=np.float32)
+                        arm_reseed_cache[txt] = vec
+                    return txt, vec
 
                 for i, task in enumerate(tasks):
                     q = task["question"]
@@ -373,22 +387,24 @@ def run_code_panel(
                         step1 = hybrid_rrf(q, q_raw, half_k)
                         d1, snips = _open_batch_with_ledger(ledger, step1, limit=half_k, seen_uids=seen_uids)
                         opened_docs.extend(d1)
-                        reseed_txt = q + "\n" + "\n".join(snips)
-                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        reseed_txt, reseed_q = _encode_reseed(q, q_raw, snips)
                         step2 = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids]
                         d2, _ = _open_batch_with_ledger(ledger, step2, limit=open_budget - ledger.calls, seen_uids=seen_uids)
                         opened_docs.extend(d2)
                     elif arm_name == "atlas_seed_only":
-                        res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
+                        res = atlas.orient(
+                            q, k=open_budget, n_seeds=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0
+                        )
                         d1, _ = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers], limit=open_budget, seen_uids=seen_uids)
                         opened_docs.extend(d1)
                     elif arm_name == "atlas_seed_then_search":
-                        # Strong non-graph comparator: exact same calibrated seed scorer + verified-byte step-2 reseed
-                        res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
+                        # Strong 100% graph-free comparator: calibrated seed scorer (full k seeds, steps=0) + verified-byte reseed
+                        res = atlas.orient(
+                            q, k=open_budget, n_seeds=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0
+                        )
                         d1, snips = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers[:half_k]], limit=half_k, seen_uids=seen_uids)
                         opened_docs.extend(d1)
-                        reseed_txt = q + "\n" + "\n".join(snips)
-                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        reseed_txt, reseed_q = _encode_reseed(q, q_raw, snips)
                         rem_seed = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in seen_uids]
                         step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids and u not in rem_seed]
                         merged = []
@@ -411,8 +427,7 @@ def run_code_panel(
                         res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
                         d1, snips = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers[:half_k]], limit=half_k, seen_uids=seen_uids)
                         opened_docs.extend(d1)
-                        reseed_txt = q + "\n" + "\n".join(snips)
-                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        reseed_txt, reseed_q = _encode_reseed(q, q_raw, snips)
                         rem_atlas = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in seen_uids]
                         step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids and u not in rem_atlas]
                         merged = []
@@ -456,7 +471,7 @@ def run_code_panel(
                     "lexmiss_mean_recall": round(float(np.mean(lexmiss_recall)), 4) if lexmiss_recall else 0.0,
                     "open_calls_total": int(total_calls),
                     "open_verified_total": int(total_verified),
-                    "sha256_failures": int(total_rejected),
+                    "open_rejections": int(total_rejected),
                     "budget_denied_total": int(total_denied),
                     "mean_opened_bytes": int(round(total_bytes / max(len(tasks), 1))),
                     "latency_p50_ms": round(float(np.percentile(lat_ms, 50)), 2),
@@ -530,9 +545,12 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "atlas/benchmarks/results/gate4a_code_panel_receipt.json",
+        default=None,
     )
     args = parser.parse_args()
+    out_path = args.output or (
+        ROOT / f"atlas/benchmarks/results/gate4a_code_{args.encoder}_{args.split}_openledger_receipt.json"
+    )
 
     res = run_code_panel(
         encoder_kind=args.encoder,
@@ -542,15 +560,15 @@ def main() -> int:
         whiten=args.whiten,
         device=args.device,
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
     print(f"\n=== GATE 4A CODE PANEL ({args.encoder}, K={args.k}, N={res['n_tasks']} {args.split} tasks, {res['wall_seconds']}s) ===")
     for a, d in res["arms"].items():
         print(
             f"  {a:22s} | complete={d['complete_count']:3d}/{d['n_tasks']} ({d['complete_rate']*100:5.1f}%) "
             f"| doc_rec={d['mean_doc_recall']*100:5.1f}% | lexmiss_rec={d['lexmiss_mean_recall']*100:5.1f}% "
-            f"| sha_fail={d['sha256_failures']} | p50={d['latency_p50_ms']:5.2f}ms"
+            f"| rejects={d['open_rejections']} | p50={d['latency_p50_ms']:5.2f}ms"
         )
     print("\nPaired 95% Bootstrap CIs (atlas_then_search):")
     for k, v in res["paired_bootstrap_ci95"].items():

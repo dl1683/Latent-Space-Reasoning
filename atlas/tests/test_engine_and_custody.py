@@ -578,6 +578,59 @@ class TestSaveReloadParity(unittest.TestCase):
                 del re
                 gc.collect()
 
+    def test_steps_zero_is_strictly_graph_free(self) -> None:
+        enc = HashingEncoder(dim=64, seed=42)
+        sources = [
+            (f"doc_{i}.txt", f"common xyz item_{i} value_{i} marker_{i % 3}".encode())
+            for i in range(10)
+        ]
+        snap = AtlasSnapshot.build_from_sources(sources, enc, max_subspans=1)
+        atlas = Atlas(snap, enc)
+        state = atlas.head().payload
+        q = "common xyz item_3 value_3"
+        vec = enc.encode_queries([q])[0]
+        opts = dict(
+            k=10,
+            n_seeds=10,
+            steps=0,
+            alpha=0.45,
+            frontier_cap=512,
+            edge_budget=16384,
+            transport_quota=0,
+            empty_seed_floor=0.0,
+            drop_warn_threshold=0.35,
+        )
+        base = atlas._orient_once(q, vec, replace(state, rows={}), **opts)
+        u = [p.unit_id for p in base.pointers]
+        changed = atlas._orient_once(q, vec, replace(state, rows={u[0]: {u[-1]: 1.0}}), **opts)
+        v = [p.unit_id for p in changed.pointers]
+        self.assertEqual(len(u), 10)
+        self.assertEqual(u, v)
+
+    def test_gpu_guard_fail_closed_cooldown_and_trip_sticky(self) -> None:
+        import time
+        from atlas.gpu_guard import GpuTelemetry, GpuThermalGuard
+
+        g = GpuThermalGuard(gpu_index=0, max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0)
+        g.t_start = time.perf_counter()
+        g.samples.append(
+            GpuTelemetry(
+                timestamp=time.perf_counter(),
+                gpu_index=0,
+                name="mock",
+                temp_c=71.5,
+                power_w=30.0,
+                vram_used_mib=100.0,
+                vram_total_mib=8192.0,
+                ac_online=True,
+            )
+        )
+        with self.assertRaises(RuntimeError):
+            g.pace(soft_temp_c=70.0, sleep_s=0.01, max_wait_s=0.02)
+        g._trip_reason = "synthetic watchdog trip"
+        with self.assertRaises(RuntimeError):
+            g.checkpoint("final", force_poll=True)
+
 
 if __name__ == "__main__":
     unittest.main()

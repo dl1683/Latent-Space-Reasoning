@@ -226,6 +226,11 @@ class GpuThermalGuard:
 
     def checkpoint(self, label: str = "", *, force_poll: bool = False) -> GpuTelemetry:
         """Fail-closed in-memory watchdog check; only explicit force_poll=True calls nvidia-smi."""
+        with self._lock:
+            trip = self._trip_reason
+            last = self.samples[-1] if self.samples else None
+        if trip is not None:
+            raise RuntimeError(f"Watchdog tripped before {label!r}: {trip}")
         if force_poll:
             t = query_gpu_telemetry(gpu_index=self.gpu_index)
             err: str | None = None
@@ -237,19 +242,15 @@ class GpuThermalGuard:
                 self.samples.append(t)
                 if err is not None and self._trip_reason is None:
                     self._trip_reason = err
-            if err is not None:
-                raise RuntimeError(err)
+                trip_after = self._trip_reason
+            if trip_after is not None:
+                raise RuntimeError(trip_after)
             if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
                 raise RuntimeError(
                     f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
                 )
             return t
 
-        with self._lock:
-            trip = self._trip_reason
-            last = self.samples[-1] if self.samples else None
-        if trip is not None:
-            raise RuntimeError(f"Watchdog tripped before {label!r}: {trip}")
         if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
             raise RuntimeError(
                 f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
@@ -269,7 +270,7 @@ class GpuThermalGuard:
         duty_sleep_s: float = 0.0,
         max_wait_s: float = 25.0,
     ) -> None:
-        """True duty-cycle pacing: optional micro-breather + smooth cooldown when >= soft_temp_c."""
+        """True duty-cycle pacing: optional micro-breather + fail-closed cooldown when >= soft_temp_c."""
         if duty_sleep_s > 0.0:
             time.sleep(float(duty_sleep_s))
         soft = self.soft_temp_c if soft_temp_c is None else float(soft_temp_c)
@@ -284,6 +285,11 @@ class GpuThermalGuard:
             t = self.checkpoint("pace_cool_wait")
             if t.temp_c <= self.resume_temp_c:
                 return
+        t = self.checkpoint("pace_cool_timeout")
+        if t.temp_c > self.resume_temp_c:
+            raise RuntimeError(
+                f"GPU failed to cool to <= {self.resume_temp_c:.1f}C after {waited:.1f}s (still {t.temp_c:.1f}C; fail-closed)."
+            )
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
