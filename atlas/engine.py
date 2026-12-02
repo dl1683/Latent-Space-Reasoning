@@ -208,75 +208,140 @@ class _EnginePinState:
         return self.z_matrix[pos]
 
 
-def _readonly(array: np.ndarray) -> np.ndarray:
-    array.setflags(write=False)
-    return array
+@dataclass(frozen=True, slots=True)
+class _FrozenPointers(Mapping[int, Pointer]):
+    """Lazy O(1) read-only pointer table backed by an immutable CoW frozen snapshot."""
+
+    _frozen: AtlasSnapshot
+    _active_set: frozenset[int]
+
+    def __getitem__(self, uid: int) -> Pointer:
+        uid = int(uid)
+        if uid not in self._active_set:
+            raise KeyError(uid)
+        return self._frozen._pointer_at(uid)
+
+    def __iter__(self):
+        return iter(self._active_set)
+
+    def __len__(self) -> int:
+        return len(self._active_set)
+
+    def __contains__(self, uid: object) -> bool:
+        return isinstance(uid, (int, np.integer)) and int(uid) in self._active_set
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenSparseSigs(Mapping[int, Mapping[str, float]]):
+    """Lazy O(1) read-only sparse-signature table backed by an immutable CoW frozen snapshot."""
+
+    _frozen: AtlasSnapshot
+    _active_set: frozenset[int]
+
+    def __getitem__(self, uid: int) -> Mapping[str, float]:
+        uid = int(uid)
+        if uid not in self._active_set:
+            raise KeyError(uid)
+        return MappingProxyType(self._frozen._sparse_sigs[uid])
+
+    def __iter__(self):
+        return iter(self._active_set)
+
+    def __len__(self) -> int:
+        return len(self._active_set)
+
+    def __contains__(self, uid: object) -> bool:
+        return isinstance(uid, (int, np.integer)) and int(uid) in self._active_set
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenPostings(Mapping[str, tuple[tuple[int, float], ...]]):
+    """Lazy O(1) read-only postings view backed by an immutable CoW frozen snapshot."""
+
+    _frozen: AtlasSnapshot
+    _active_set: frozenset[int]
+
+    def __getitem__(self, term: str) -> tuple[tuple[int, float], ...]:
+        entries = self._frozen.postings[term]
+        active = self._active_set
+        return tuple((int(uid), float(w)) for uid, w in entries.items() if int(uid) in active)
+
+    def __iter__(self):
+        return iter(self._frozen.postings)
+
+    def __len__(self) -> int:
+        return len(self._frozen.postings)
+
+    def __contains__(self, term: object) -> bool:
+        return term in self._frozen.postings
+
+
+def _ro_view(array: np.ndarray) -> np.ndarray:
+    """Zero-copy read-only view (leaves the underlying array's write flag untouched)."""
+    view = array.view()
+    view.setflags(write=False)
+    return view
 
 
 def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
-    """Capture the exact latent providers used by orient as immutable state."""
-    with snapshot._lock:
-        active_view, z_view = snapshot._ensure_z_matrix()
-        active_ids = _readonly(np.array(active_view, dtype=np.int32, copy=True))
-        z_matrix = _readonly(np.array(z_view, copy=True))
-        active_set = frozenset(int(uid) for uid in active_ids)
-        id_to_pos = np.full(snapshot._n, -1, dtype=np.int32)
-        if active_ids.size:
-            id_to_pos[active_ids] = np.arange(active_ids.size, dtype=np.int32)
-        id_to_pos = _readonly(id_to_pos)
+    """Capture the exact latent providers used by orient as a CoW immutable pin.
 
-        sparse_signatures = MappingProxyType({
-            uid: MappingProxyType(dict(snapshot._sparse_sigs[uid]))
-            for uid in active_set
-        })
-        postings = MappingProxyType({
-            term: tuple(
-                (int(uid), float(weight))
-                for uid, weight in entries.items()
-                if int(uid) in active_set
-            )
-            for term, entries in snapshot.postings.items()
-        })
+    Backed by `snapshot.freeze()`, which marks every mutable column/posting container
+    copy-on-write on the live snapshot; avoids O(N) deep copies of column arrays and
+    full-corpus pointer/signature/posting dict rebuilds on pin capture and maintenance.
+    """
+    with snapshot._lock:
+        frozen = snapshot.freeze()
+        n = int(frozen._n)
+        _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
+        active_ids = _ro_view(active_view)
+        z_matrix = _ro_view(z_view)
+        id_to_pos = _ro_view(id_to_pos_view)
+        active_set = frozen.active_frozenset()
+
+        sparse_signatures = _FrozenSparseSigs(frozen, active_set)
+        postings = _FrozenPostings(frozen, active_set)
         delta = MappingProxyType({
-            int(uid): MappingProxyType(dict(row))
-            for uid, row in snapshot._delta_adj.items()
+            int(uid): MappingProxyType(row)
+            for uid, row in frozen._delta_adj.items()
             if int(uid) in active_set
         })
         rows = _PinnedRows(
             active_set,
-            _readonly(np.array(snapshot._adj_dst[: snapshot._n], copy=True)),
-            _readonly(np.array(snapshot._adj_w[: snapshot._n], copy=True)),
-            _readonly(np.array(snapshot._adj_len[: snapshot._n], copy=True)),
+            _ro_view(frozen._adj_dst[:n]),
+            _ro_view(frozen._adj_w[:n]),
+            _ro_view(frozen._adj_len[:n]),
             delta,
         )
 
-        mv_off = _readonly(np.array(snapshot._mv_off[: snapshot._n + 1], copy=True))
+        mv_off = _ro_view(frozen._mv_off[: n + 1])
         used_mv = int(mv_off[-1]) if mv_off.size else 0
-        mv_q = _readonly(np.array(snapshot._mvq[:used_mv], copy=True))
-        mv_s = _readonly(np.array(snapshot._mvs[:used_mv], copy=True))
-        pointers = MappingProxyType({uid: snapshot._pointer_at(uid) for uid in active_set})
-        whiten_w0 = (
-            _readonly(np.array(snapshot.whiten_w0, dtype=np.float32, copy=True))
-            if snapshot.whiten_w0 is not None
-            else None
-        )
+        mv_q = _ro_view(frozen._mvq[:used_mv])
+        mv_s = _ro_view(frozen._mvs[:used_mv])
+        pointers = _FrozenPointers(frozen, active_set)
+        center = np.array(frozen.mu_epoch, dtype=np.float32, copy=True)
+        center.setflags(write=False)
+        whiten_w0 = None
+        if frozen.whiten_w0 is not None:
+            whiten_w0 = np.array(frozen.whiten_w0, dtype=np.float32, copy=True)
+            whiten_w0.setflags(write=False)
 
         return _EnginePinState(
-            epoch_id=int(snapshot.epoch_id),
-            data_version=int(snapshot.data_version),
+            epoch_id=int(frozen.epoch_id),
+            data_version=int(frozen.data_version),
             active_ids=active_ids,
             active_set=active_set,
             id_to_pos=id_to_pos,
             z_matrix=z_matrix,
-            center=_readonly(np.array(snapshot.mu_epoch, dtype=np.float32, copy=True)),
-            idf_epoch=MappingProxyType(dict(snapshot.idf_epoch)),
-            epoch_unit_count=int(snapshot.epoch_unit_count),
-            sparse_top_l=int(snapshot.sparse_top_l),
-            posting_df_cap=int(snapshot.posting_df_cap),
+            center=center,
+            idf_epoch=MappingProxyType(dict(frozen.idf_epoch)),
+            epoch_unit_count=int(frozen.epoch_unit_count),
+            sparse_top_l=int(frozen.sparse_top_l),
+            posting_df_cap=int(frozen.posting_df_cap),
             sparse_signatures=sparse_signatures,
             postings=postings,
             rows=rows,
-            max_degree=int(snapshot.max_degree),
+            max_degree=int(frozen.max_degree),
             mv_off=mv_off,
             mv_q=mv_q,
             mv_s=mv_s,
@@ -832,10 +897,14 @@ class Atlas:
         try:
             published = self._publication.publish(expected, replacement)
         except BaseException:
-            self.snapshot.__dict__ = previous_state
+            # Only roll back if the CAS did NOT already commit `replacement` as head
+            # (prevents post-commit KeyboardInterrupt from desyncing live buffers from head).
+            if self._publication.head() is not replacement:
+                self.snapshot.__dict__ = previous_state
             raise
         if not published:
-            self.snapshot.__dict__ = previous_state
+            if self._publication.head() is not replacement:
+                self.snapshot.__dict__ = previous_state
             raise RuntimeError("Atlas publication head changed during serialized maintenance")
 
     def _prune_sessions(self, pin_version: int) -> None:

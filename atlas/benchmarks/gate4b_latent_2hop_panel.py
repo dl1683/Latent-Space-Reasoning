@@ -169,16 +169,10 @@ def build_tier0(raw_files: dict[str, bytes], encoder: Encoder) -> Atlas:
 
 
 def signature_clue(state: Any, pointers: Sequence[Pointer], query: str, *, n_terms: int = SIG_TERMS) -> str:
-    """Zero-LLM control clue: top Tier-0 sparse-signature terms of the hop-1 seeds, query terms
-    excluded (deterministic tie-break)."""
-    q_toks = set(tokenize_generic(query))
-    agg: Counter[str] = Counter()
-    for p in pointers:
-        for term, w in state.sparse_signatures[p.unit_id].items():
-            if term not in q_toks:
-                agg[term] += float(w)
-    top = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))[: max(int(n_terms), 0)]
-    return " ".join(t for t, _ in top)
+    """Zero-LLM control clue: delegates to `atlas.engine.signature_clue` with benchmark default SIG_TERMS."""
+    from atlas.engine import signature_clue as _engine_signature_clue
+
+    return _engine_signature_clue(state, pointers, query, n_terms=n_terms)
 
 
 def swap_pointers(
