@@ -151,9 +151,12 @@ class _EnginePinState:
         default_idf = math.log(max(self.epoch_unit_count, 2) + 1.0)
         scored = []
         for token in set(tokens):
+            plist = self.postings.get(token)
+            if not plist or len(plist) > self.posting_df_cap:
+                continue
             idf = self.idf_epoch.get(token, default_idf)
             if idf > 0.0:
-                scored.append((idf * idf, token))
+                scored.append((idf, token))
         scored.sort(key=lambda item: (-item[0], item[1]))
         top = scored[: self.sparse_top_l]
         norm = math.sqrt(sum(weight * weight for weight, _ in top))
@@ -416,22 +419,28 @@ class Atlas:
                     if wu > 0.0:
                         lex_hits[uid] += wq * wu
 
-        # Build hybrid seed pool: dense centered baseline + strictly additive rare-IDF boost
-        # (never shrink dense scores when a unit also has a lexical hit!)
+        # Build hybrid seed pool: dense centered baseline + scale-calibrated sparse match.
+        # Unit sparse signatures are L2-normalized over up to `sparse_top_l` terms, so a crisp
+        # rare-term hit has raw dot product ~1/sqrt(L); scale by sqrt(L)/2 (capped at 1.0)
+        # to restore [0, 1] scale parity with centered dense cosine across prose, code, and logs.
         top_d = min(max(n_seeds * 4, 32), n_act)
         if top_d < n_act:
             d_idx = np.argpartition(-dense_scores, top_d - 1)[:top_d]
         else:
             d_idx = np.arange(n_act)
 
+        lex_scale = 0.5 * math.sqrt(max(int(state.sparse_top_l), 1))
+        lex_cal: dict[int, float] = {
+            uid: min(float(lsc) * lex_scale, 1.0) for uid, lsc in lex_hits.items()
+        }
         seed_cand: dict[int, float] = {}
         for pos in d_idx:
             uid = int(active_ids_arr[pos])
             seed_cand[uid] = max(float(dense_scores[pos]), 0.0)
-        for uid, lsc in lex_hits.items():
+        for uid, l_cal in lex_cal.items():
             pos = int(id_to_pos[uid])
             d_val = max(float(dense_scores[pos]), 0.0) if pos >= 0 else 0.0
-            boosted = d_val + 0.20 * min(float(lsc), 1.0)
+            boosted = d_val + 0.85 * l_cal
             if boosted > seed_cand.get(uid, 0.0):
                 seed_cand[uid] = boosted
 
@@ -516,13 +525,13 @@ class Atlas:
             mv_max = float(np.max(mv @ q_raw))
             pos = int(id_to_pos[uid])
             d_cent = float(dense_scores[pos]) if pos >= 0 else 0.0
-            l_val = float(lex_hits.get(uid, 0.0))
+            l_val = lex_cal.get(uid, 0.0)
             norm_lmass = log_masses[uid] / max(max_lmass, 1e-12)
             ab_val = anchor_bridge.get(uid, 0.0)
             direct_scores[uid] = (
-                0.55 * max(d_cent, 0.0)
-                + 0.25 * max(mv_max, 0.0)
-                + 0.20 * min(l_val, 1.0)
+                0.45 * max(d_cent, 0.0)
+                + 0.20 * max(mv_max, 0.0)
+                + 0.35 * l_val
             )
             rank_scores[uid] = (
                 0.45 * norm_lmass

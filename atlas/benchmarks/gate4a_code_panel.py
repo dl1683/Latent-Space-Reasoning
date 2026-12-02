@@ -39,7 +39,38 @@ from atlas.embed import (
     discover_default_nomic_snapshot,
 )
 from atlas.engine import Atlas
+from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
 from atlas.snapshot import AtlasSnapshot
+
+
+class _CachedQueryEncoder:
+    """Wraps an Encoder to cache query embeddings by exact text (zero redundant GPU forwards!)."""
+
+    def __init__(self, inner: Encoder, guard: GpuThermalGuard | None = None) -> None:
+        self._inner = inner
+        self._guard = guard
+        self._cache: dict[str, np.ndarray] = {}
+        self.dim = inner.dim
+        self.model_id = inner.model_id
+
+    def encode_units(self, texts: list[str], *, max_subspans: int = 4) -> tuple[np.ndarray, list[np.ndarray]]:
+        if self._guard is not None:
+            self._guard.checkpoint("encode_units")
+        return self._inner.encode_units(texts, max_subspans=max_subspans)
+
+    def encode_queries(self, texts: list[str]) -> np.ndarray:
+        missing = [t for t in texts if t not in self._cache]
+        if missing:
+            if self._guard is not None:
+                self._guard.checkpoint("encode_queries")
+            vecs = self._inner.encode_queries(missing)
+            for t, v in zip(missing, vecs):
+                self._cache[t] = np.asarray(v, dtype=np.float32)
+        return np.stack([self._cache[t] for t in texts], axis=0)
+
+    def close(self) -> None:
+        if hasattr(self._inner, "close"):
+            self._inner.close()
 
 ROOT = Path(__file__).resolve().parents[2]
 TASKS_CODE_DIR = ROOT / "data_local/tasks_code"
@@ -168,224 +199,238 @@ def run_code_panel(
         raise RuntimeError(f"No tasks found for split={split!r}")
 
     # 3. Build frozen Atlas snapshot over all 177 files (zero domain parsers)
-    enc: Encoder
-    if encoder_kind == "hash":
-        enc = HashingEncoder(dim=dim, seed=20261202)
-    elif encoder_kind == "nomic":
-        snap_path = discover_default_nomic_snapshot()
-        if snap_path is None:
-            raise RuntimeError("Local nomic-embed-text-v1.5 snapshot not found.")
-        enc = LocalTransformerEncoder(snap_path, dim=dim, matryoshka=True, batch_size=32, device=device)
-    else:
-        raise ValueError(f"Unsupported encoder_kind={encoder_kind!r}")
+    guard: GpuThermalGuard | None = None
+    raw_enc: Encoder | None = None
+    enc: _CachedQueryEncoder | None = None
+    try:
+        if encoder_kind == "hash":
+            raw_enc = HashingEncoder(dim=dim, seed=20261202)
+        elif encoder_kind == "nomic":
+            snap_path = discover_default_nomic_snapshot()
+            if snap_path is None:
+                raise RuntimeError("Local nomic-embed-text-v1.5 snapshot not found.")
+            if device.startswith("cuda"):
+                smi_idx = resolve_nvidia_smi_index(0)
+                guard = GpuThermalGuard(gpu_index=smi_idx, max_temp_c=76.0, max_burst_seconds=90.0, require_ac=True)
+                guard.admit()
+            raw_enc = LocalTransformerEncoder(
+                snap_path, dim=dim, matryoshka=True, batch_size=6, device=device
+            )
+        else:
+            raise ValueError(f"Unsupported encoder_kind={encoder_kind!r}")
+        enc = _CachedQueryEncoder(raw_enc, guard=guard)
 
-    t_build0 = time.perf_counter()
-    snap = AtlasSnapshot.build_from_sources(
-        sources,
-        enc,
-        min_bytes=400,
-        max_bytes=1200,
-        max_subspans=4,
-        max_degree=16,
-        enable_moments=True,
-        whiten=whiten,
-    )
-    atlas = Atlas(snap, enc)
-    atlas_shuf = _build_shuffled_atlas(atlas, seed=20261202)
-    t_build = time.perf_counter() - t_build0
+        t_build0 = time.perf_counter()
+        snap = AtlasSnapshot.build_from_sources(
+            sources,
+            enc,
+            min_bytes=400,
+            max_bytes=1200,
+            max_subspans=4,
+            max_degree=16,
+            enable_moments=True,
+            whiten=whiten,
+        )
+        atlas = Atlas(snap, enc)
+        atlas_shuf = _build_shuffled_atlas(atlas, seed=20261202)
+        t_build = time.perf_counter() - t_build0
 
-    # Precompute unit texts strictly for BM25/raw-open harness verification (Atlas orient NEVER reads raw_files!)
-    n_units = int(snap._n)
-    unit_ptrs = [snap._pointer_at(u) for u in range(n_units)]
-    unit_texts: list[str] = []
-    for p in unit_ptrs:
-        span_bytes = raw_files[p.source_id][p.byte_start : p.byte_end]
-        if hashlib.sha256(span_bytes).hexdigest() != p.sha256:
-            raise RuntimeError(f"Unit pointer SHA-256 verification failed on {p.source_id}")
-        unit_texts.append(span_bytes.decode("utf-8", errors="replace"))
+        # Precompute unit texts strictly for BM25/raw-open harness verification (Atlas orient NEVER reads raw_files!)
+        n_units = int(snap._n)
+        unit_ptrs = [snap._pointer_at(u) for u in range(n_units)]
+        unit_texts: list[str] = []
+        for p in unit_ptrs:
+            span_bytes = raw_files[p.source_id][p.byte_start : p.byte_end]
+            if hashlib.sha256(span_bytes).hexdigest() != p.sha256:
+                raise RuntimeError(f"Unit pointer SHA-256 verification failed on {p.source_id}")
+            unit_texts.append(span_bytes.decode("utf-8", errors="replace"))
 
-    bm25 = _UnitBm25(unit_texts)
-    pin_state = atlas.head().payload
-    Z = pin_state.z_matrix
-    active_ids = pin_state.active_ids
+        bm25 = _UnitBm25(unit_texts)
+        pin_state = atlas.head().payload
+        Z = pin_state.z_matrix
+        active_ids = pin_state.active_ids
 
-    # Encode all task queries ONCE (fair across dense/hybrid/Atlas arms)
-    q_texts = [t["question"] for t in tasks]
-    Q_raw = enc.encode_queries(q_texts)
+        # Encode all task queries ONCE (cached inside _CachedQueryEncoder -> zero redundant GPU calls!)
+        q_texts = [t["question"] for t in tasks]
+        Q_raw = enc.encode_queries(q_texts)
 
-    def verify_and_open_uids(uids: list[int], budget: int) -> tuple[list[str], int, int]:
-        """Harness-side verified raw open: checks exact SHA-256 of every opened byte span!"""
-        opened_docs: list[str] = []
-        seen_uids: set[int] = set()
-        sha_failures = 0
-        opened_bytes = 0
-        for uid in uids:
-            if len(seen_uids) >= budget:
-                break
-            if uid in seen_uids or uid < 0 or uid >= n_units:
-                continue
-            p = unit_ptrs[uid]
-            raw_span = raw_files[p.source_id][p.byte_start : p.byte_end]
-            if hashlib.sha256(raw_span).hexdigest() != p.sha256:
-                sha_failures += 1
-                continue
-            seen_uids.add(uid)
-            opened_bytes += len(raw_span)
-            opened_docs.append(p.source_id)
-        return opened_docs, sha_failures, opened_bytes
+        def verify_and_open_uids(uids: list[int], budget: int) -> tuple[list[str], int, int]:
+            """Harness-side verified raw open: checks exact SHA-256 of every opened byte span!"""
+            opened_docs: list[str] = []
+            seen_uids: set[int] = set()
+            sha_failures = 0
+            opened_bytes = 0
+            for uid in uids:
+                if len(seen_uids) >= budget:
+                    break
+                if uid in seen_uids or uid < 0 or uid >= n_units:
+                    continue
+                p = unit_ptrs[uid]
+                raw_span = raw_files[p.source_id][p.byte_start : p.byte_end]
+                if hashlib.sha256(raw_span).hexdigest() != p.sha256:
+                    sha_failures += 1
+                    continue
+                seen_uids.add(uid)
+                opened_bytes += len(raw_span)
+                opened_docs.append(p.source_id)
+            return opened_docs, sha_failures, opened_bytes
 
-    def dense_topk(q_raw: np.ndarray, k: int) -> list[int]:
-        qc = pin_state.center_vector(q_raw)
-        sc = Z @ qc
-        top = np.argpartition(-sc, min(k, len(sc)) - 1)[: min(k, len(sc))]
-        top = top[np.argsort(-sc[top])]
-        return [int(active_ids[i]) for i in top]
+        def dense_topk(q_raw: np.ndarray, k: int) -> list[int]:
+            qc = pin_state.center_vector(q_raw)
+            sc = Z @ qc
+            top = np.argpartition(-sc, min(k, len(sc)) - 1)[: min(k, len(sc))]
+            top = top[np.argsort(-sc[top])]
+            return [int(active_ids[i]) for i in top]
 
-    def hybrid_rrf(q_text: str, q_raw: np.ndarray, k: int) -> list[int]:
-        b_ids = bm25.search(q_text, top_k=max(k * 3, 32))
-        d_ids = dense_topk(q_raw, max(k * 3, 32))
-        rrf: dict[int, float] = defaultdict(float)
-        for r, uid in enumerate(b_ids):
-            rrf[uid] += 1.0 / (20.0 + r)
-        for r, uid in enumerate(d_ids):
-            rrf[uid] += 1.0 / (20.0 + r)
-        return [uid for uid, _ in sorted(rrf.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]
+        def hybrid_rrf(q_text: str, q_raw: np.ndarray, k: int) -> list[int]:
+            b_ids = bm25.search(q_text, top_k=max(k * 3, 32))
+            d_ids = dense_topk(q_raw, max(k * 3, 32))
+            rrf: dict[int, float] = defaultdict(float)
+            for r, uid in enumerate(b_ids):
+                rrf[uid] += 1.0 / (20.0 + r)
+            for r, uid in enumerate(d_ids):
+                rrf[uid] += 1.0 / (20.0 + r)
+            return [uid for uid, _ in sorted(rrf.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]
 
-    def eval_arm(arm_name: str) -> dict[str, Any]:
-        complete_arr = np.zeros(len(tasks), dtype=np.float64)
-        recall_arr = np.zeros(len(tasks), dtype=np.float64)
-        lexmiss_mask = np.zeros(len(tasks), dtype=bool)
-        lexmiss_complete = []
-        lexmiss_recall = []
-        total_sha_fail = 0
-        total_bytes = 0
-        lat_ms: list[float] = []
-        half_k = max(1, open_budget // 2)
+        def eval_arm(arm_name: str) -> dict[str, Any]:
+            complete_arr = np.zeros(len(tasks), dtype=np.float64)
+            recall_arr = np.zeros(len(tasks), dtype=np.float64)
+            lexmiss_mask = np.zeros(len(tasks), dtype=bool)
+            lexmiss_complete = []
+            lexmiss_recall = []
+            total_sha_fail = 0
+            total_bytes = 0
+            lat_ms: list[float] = []
+            half_k = max(1, open_budget // 2)
 
-        for i, task in enumerate(tasks):
-            q = task["question"]
-            q_raw = Q_raw[i]
-            t_q = time.perf_counter()
+            for i, task in enumerate(tasks):
+                q = task["question"]
+                q_raw = Q_raw[i]
+                t_q = time.perf_counter()
 
-            if arm_name == "blind_bm25":
-                cand_uids = bm25.search(q, top_k=open_budget)
-            elif arm_name == "flat_dense":
-                cand_uids = dense_topk(q_raw, open_budget)
-            elif arm_name == "iter_hybrid_reseed":
-                step1 = hybrid_rrf(q, q_raw, half_k)
-                # Read opened raw spans to reseed step 2 (fair equal total K opens!)
-                reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
-                reseed_q = enc.encode_queries([reseed_txt])[0]
-                step2 = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1]
-                cand_uids = (step1 + step2)[:open_budget]
-            elif arm_name == "atlas_seed_only":
-                res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
-                cand_uids = [p.unit_id for p in res.pointers]
-            elif arm_name == "atlas_shuffled_graph":
-                res = atlas_shuf.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                cand_uids = [p.unit_id for p in res.pointers]
-            elif arm_name == "atlas_real_graph":
-                res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                cand_uids = [p.unit_id for p in res.pointers]
-            elif arm_name == "atlas_then_search":
-                res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                step1 = [p.unit_id for p in res.pointers[:half_k]]
-                reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
-                reseed_q = enc.encode_queries([reseed_txt])[0]
-                # Combine remaining Atlas pointers + reseeded hybrid search within exact K budget
-                rem_atlas = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in step1]
-                step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1 and u not in rem_atlas]
-                # Interleave Atlas bridges + reseeded search up to exact K
-                merged = list(step1)
-                for a_u, h_u in zip(rem_atlas + [None] * open_budget, step2_h + [None] * open_budget):
-                    if a_u is not None and a_u not in merged and len(merged) < open_budget:
-                        merged.append(a_u)
-                    if h_u is not None and h_u not in merged and len(merged) < open_budget:
-                        merged.append(h_u)
-                    if len(merged) >= open_budget:
-                        break
-                cand_uids = merged[:open_budget]
-            else:
-                raise ValueError(arm_name)
+                if arm_name == "blind_bm25":
+                    cand_uids = bm25.search(q, top_k=open_budget)
+                elif arm_name == "flat_dense":
+                    cand_uids = dense_topk(q_raw, open_budget)
+                elif arm_name == "iter_hybrid_reseed":
+                    step1 = hybrid_rrf(q, q_raw, half_k)
+                    reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
+                    reseed_q = enc.encode_queries([reseed_txt])[0]
+                    step2 = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1]
+                    cand_uids = (step1 + step2)[:open_budget]
+                elif arm_name == "atlas_seed_only":
+                    res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
+                    cand_uids = [p.unit_id for p in res.pointers]
+                elif arm_name == "atlas_shuffled_graph":
+                    res = atlas_shuf.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                    cand_uids = [p.unit_id for p in res.pointers]
+                elif arm_name == "atlas_real_graph":
+                    res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                    cand_uids = [p.unit_id for p in res.pointers]
+                elif arm_name == "atlas_then_search":
+                    res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                    step1 = [p.unit_id for p in res.pointers[:half_k]]
+                    reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
+                    reseed_q = enc.encode_queries([reseed_txt])[0]
+                    rem_atlas = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in step1]
+                    step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1 and u not in rem_atlas]
+                    merged = list(step1)
+                    for a_u, h_u in zip(rem_atlas + [None] * open_budget, step2_h + [None] * open_budget):
+                        if a_u is not None and a_u not in merged and len(merged) < open_budget:
+                            merged.append(a_u)
+                        if h_u is not None and h_u not in merged and len(merged) < open_budget:
+                            merged.append(h_u)
+                        if len(merged) >= open_budget:
+                            break
+                    cand_uids = merged[:open_budget]
+                else:
+                    raise ValueError(arm_name)
 
-            lat_ms.append((time.perf_counter() - t_q) * 1000.0)
-            opened_docs, sha_fail, obytes = verify_and_open_uids(cand_uids, open_budget)
-            total_sha_fail += sha_fail
-            total_bytes += obytes
+                lat_ms.append((time.perf_counter() - t_q) * 1000.0)
+                opened_docs, sha_fail, obytes = verify_and_open_uids(cand_uids, open_budget)
+                total_sha_fail += sha_fail
+                total_bytes += obytes
 
-            opened_set = set(opened_docs)
-            gold_docs = set(task.get("evidence_docs", []))
-            if gold_docs:
-                hit_n = len(gold_docs & opened_set)
-                recall_arr[i] = hit_n / len(gold_docs)
-                complete_arr[i] = 1.0 if hit_n == len(gold_docs) else 0.0
-            lm_docs = set(task.get("lexical_miss_docs", []))
-            if lm_docs:
-                lexmiss_mask[i] = True
-                lm_hit = len(lm_docs & opened_set)
-                lexmiss_recall.append(lm_hit / len(lm_docs))
-                lexmiss_complete.append(1.0 if lm_hit == len(lm_docs) else 0.0)
+                opened_set = set(opened_docs)
+                gold_docs = set(task.get("evidence_docs", []))
+                if gold_docs:
+                    hit_n = len(gold_docs & opened_set)
+                    recall_arr[i] = hit_n / len(gold_docs)
+                    complete_arr[i] = 1.0 if hit_n == len(gold_docs) else 0.0
+                lm_docs = set(task.get("lexical_miss_docs", []))
+                if lm_docs:
+                    lexmiss_mask[i] = True
+                    lm_hit = len(lm_docs & opened_set)
+                    lexmiss_recall.append(lm_hit / len(lm_docs))
+                    lexmiss_complete.append(1.0 if lm_hit == len(lm_docs) else 0.0)
 
-        return {
-            "complete_rate": round(float(complete_arr.mean()), 4),
-            "complete_count": int(complete_arr.sum()),
-            "n_tasks": len(tasks),
-            "mean_doc_recall": round(float(recall_arr.mean()), 4),
-            "lexmiss_n": int(lexmiss_mask.sum()),
-            "lexmiss_complete_rate": round(float(np.mean(lexmiss_complete)), 4) if lexmiss_complete else 0.0,
-            "lexmiss_mean_recall": round(float(np.mean(lexmiss_recall)), 4) if lexmiss_recall else 0.0,
-            "sha256_failures": int(total_sha_fail),
-            "mean_opened_bytes": int(round(total_bytes / max(len(tasks), 1))),
-            "latency_p50_ms": round(float(np.percentile(lat_ms, 50)), 2),
-            "latency_p95_ms": round(float(np.percentile(lat_ms, 95)), 2),
-            "_complete_vec": complete_arr,
-            "_recall_vec": recall_arr,
-            "_lm_mask": lexmiss_mask,
-        }
-
-    arm_order = [
-        "blind_bm25",
-        "flat_dense",
-        "iter_hybrid_reseed",
-        "atlas_seed_only",
-        "atlas_shuffled_graph",
-        "atlas_real_graph",
-        "atlas_then_search",
-    ]
-    raw_arms = {a: eval_arm(a) for a in arm_order}
-
-    # Compute paired 95% bootstrap CIs for Atlas arms vs baselines
-    paired_deltas: dict[str, Any] = {}
-    for target in ("atlas_real_graph", "atlas_then_search"):
-        for base_arm in ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "atlas_shuffled_graph"):
-            key = f"{target}_vs_{base_arm}"
-            paired_deltas[key] = {
-                "complete": _paired_bootstrap_ci(raw_arms[target]["_complete_vec"], raw_arms[base_arm]["_complete_vec"]),
-                "doc_recall": _paired_bootstrap_ci(raw_arms[target]["_recall_vec"], raw_arms[base_arm]["_recall_vec"]),
+            return {
+                "complete_rate": round(float(complete_arr.mean()), 4),
+                "complete_count": int(complete_arr.sum()),
+                "n_tasks": len(tasks),
+                "mean_doc_recall": round(float(recall_arr.mean()), 4),
+                "lexmiss_n": int(lexmiss_mask.sum()),
+                "lexmiss_complete_rate": round(float(np.mean(lexmiss_complete)), 4) if lexmiss_complete else 0.0,
+                "lexmiss_mean_recall": round(float(np.mean(lexmiss_recall)), 4) if lexmiss_recall else 0.0,
+                "sha256_failures": int(total_sha_fail),
+                "mean_opened_bytes": int(round(total_bytes / max(len(tasks), 1))),
+                "latency_p50_ms": round(float(np.percentile(lat_ms, 50)), 2),
+                "latency_p95_ms": round(float(np.percentile(lat_ms, 95)), 2),
+                "_complete_vec": complete_arr,
+                "_recall_vec": recall_arr,
+                "_lm_mask": lexmiss_mask,
             }
 
-    if hasattr(enc, "close"):
-        enc.close()
+        arm_order = [
+            "blind_bm25",
+            "flat_dense",
+            "iter_hybrid_reseed",
+            "atlas_seed_only",
+            "atlas_shuffled_graph",
+            "atlas_real_graph",
+            "atlas_then_search",
+        ]
+        raw_arms = {a: eval_arm(a) for a in arm_order}
 
-    clean_arms = {
-        a: {k: v for k, v in d.items() if not k.startswith("_")}
-        for a, d in raw_arms.items()
-    }
-    return {
-        "benchmark": "gate4a_code_corpus_first_equal_budget",
-        "split": split,
-        "encoder_id": snap.encoder_id,
-        "dim": dim,
-        "whiten": whiten,
-        "open_budget_k": open_budget,
-        "n_corpus_files": len(sources),
-        "n_atlas_units": n_units,
-        "n_tasks": len(tasks),
-        "build_seconds": round(t_build, 2),
-        "arms": clean_arms,
-        "paired_bootstrap_ci95": paired_deltas,
-        "wall_seconds": round(time.perf_counter() - t0, 2),
-    }
+        paired_deltas: dict[str, Any] = {}
+        for target in ("atlas_real_graph", "atlas_then_search"):
+            for base_arm in ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "atlas_shuffled_graph"):
+                key = f"{target}_vs_{base_arm}"
+                paired_deltas[key] = {
+                    "complete": _paired_bootstrap_ci(raw_arms[target]["_complete_vec"], raw_arms[base_arm]["_complete_vec"]),
+                    "doc_recall": _paired_bootstrap_ci(raw_arms[target]["_recall_vec"], raw_arms[base_arm]["_recall_vec"]),
+                }
+
+        clean_arms = {
+            a: {k: v for k, v in d.items() if not k.startswith("_")}
+            for a, d in raw_arms.items()
+        }
+        out = {
+            "benchmark": "gate4a_code_corpus_first_equal_budget",
+            "split": split,
+            "encoder_id": snap.encoder_id,
+            "dim": dim,
+            "whiten": whiten,
+            "open_budget_k": open_budget,
+            "n_corpus_files": len(sources),
+            "n_atlas_units": n_units,
+            "n_tasks": len(tasks),
+            "build_seconds": round(t_build, 2),
+            "arms": clean_arms,
+            "paired_bootstrap_ci95": paired_deltas,
+            "wall_seconds": round(time.perf_counter() - t0, 2),
+        }
+        if guard is not None:
+            guard.checkpoint("after_final_arm", force_poll=True)
+            out["hardware_telemetry"] = guard.summary()
+        return out
+    finally:
+        if guard is not None:
+            guard.stop()
+        if enc is not None:
+            enc.close()
+        elif raw_enc is not None and hasattr(raw_enc, "close"):
+            raw_enc.close()
 
 
 def main() -> int:

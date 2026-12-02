@@ -244,7 +244,7 @@ def run_compact_model(
             "prerope_10slot_packed_int8": eval_arm("kv", max_slots=10, use_packed_int8=True),
             "prerope_6slot_packed_int8": eval_arm("kv", max_slots=6, use_packed_int8=True),
         }
-        guard.checkpoint("after_final_arm")
+        guard.checkpoint("after_final_arm", force_poll=True)
         return {
             "model": model_name,
             "checkpoint": str(snap.name),
@@ -263,6 +263,7 @@ def run_compact_model(
         failed_exc = exc
         raise
     finally:
+        guard.stop()
         # Sole owner of CUDA cleanup: clear exception frames, unit_bank, reader, gc, empty_cache ONCE!
         if failed_exc is not None:
             cur: BaseException | None = failed_exc

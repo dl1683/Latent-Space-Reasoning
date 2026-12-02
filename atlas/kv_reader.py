@@ -570,3 +570,230 @@ class NativeKvReader:
             "gen": gen_txt,
             "gen_tokens": n_gen,
         }
+
+    def orient_from_bank(
+        self,
+        units: Sequence[PackedUnitKV],
+        query: str,
+        *,
+        max_slots_per_unit: int | None = None,
+        max_new_tokens: int = 36,
+        decode_chunk: int = 4,
+        checkpoint_fn: Any | None = None,
+    ) -> str:
+        """Generate free-form planner orientation strictly from persisted Packed-INT8 KV slots.
+
+        Zero raw source reads at orient() time. If `units` is empty, abstains cleanly.
+        """
+        import torch
+
+        if max_new_tokens < 0 or max_new_tokens > 512:
+            raise ValueError(f"max_new_tokens must be in [0, 512], got {max_new_tokens}")
+        if not units:
+            return "INSUFFICIENT_LATENT_MEMORY: No active KV units available for deep orientation."
+        if max_new_tokens == 0:
+            return ""
+        bank = self.compose_bank(
+            units, max_slots_per_unit=max_slots_per_unit, use_packed_int8=True
+        )
+        q_prompt = (
+            f"Question: {query}\n"
+            "Briefly orient the planner (key entities, relations, or caveats from memory):"
+        )
+        q_ids = self.tokenizer(q_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(self.device)
+        q_len = int(q_ids.shape[1])
+        mem_len = int(bank[2])
+
+        with torch.inference_mode():
+            pos_q = torch.arange(mem_len, mem_len + q_len, dtype=torch.long, device=self.device).unsqueeze(0)
+            attn_q = torch.ones((1, mem_len + q_len), dtype=torch.long, device=self.device)
+            out_q = self.model.model(
+                input_ids=q_ids,
+                attention_mask=attn_q,
+                position_ids=pos_q,
+                past_key_values=self._build_dynamic_cache(bank[0], bank[1]),
+                use_cache=True,
+            )
+            cache_g = out_q.past_key_values
+            base_len = mem_len + q_len
+            first_tok = self.model.lm_head(out_q.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
+
+            gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
+            gen_buf[0] = first_tok[0, 0]
+            pos_grid = torch.arange(base_len, base_len + max_new_tokens, dtype=torch.long, device=self.device)
+            stop_set = set(self.stop_ids)
+            emitted: list[int] = []
+            stopped = False
+            chunk_sz = max(1, int(decode_chunk))
+            chunk_start = 0
+            next_tok = first_tok
+            written = 1
+            while chunk_start < max_new_tokens and not stopped:
+                chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
+                for s_i in range(max(1, chunk_start), chunk_end):
+                    pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
+                    out_t = self.model.model(
+                        input_ids=next_tok,
+                        attention_mask=None,
+                        position_ids=pos_t,
+                        past_key_values=cache_g,
+                        use_cache=True,
+                    )
+                    cache_g = out_t.past_key_values
+                    next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
+                    gen_buf[s_i] = next_tok[0, 0]
+                    written = s_i + 1
+                for tid in gen_buf[chunk_start:written].cpu().tolist():
+                    if tid in stop_set:
+                        stopped = True
+                        break
+                    emitted.append(tid)
+                if checkpoint_fn is not None:
+                    checkpoint_fn("orient_decode_chunk")
+                chunk_start = chunk_end
+            return self.tokenizer.decode(emitted, skip_special_tokens=True).strip()
+
+
+class PackedKvStore:
+    """Disk-backed store for per-unit real Packed-INT8 Pre-RoPE KV slots inside an Atlas dir.
+
+    Zero raw corpus text is stored or read here; each file holds ONLY compressed int8 K/V
+    payloads + fp16 scales + salience scores keyed by `unit_id`. Withdrawing a unit removes
+    its file cleanly so retired latent memory is physically purged.
+    """
+
+    def __init__(self, bank_dir: str | Path) -> None:
+        self.bank_dir = Path(bank_dir)
+        self.bank_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = self.bank_dir / "kv_manifest.json"
+
+    def write_manifest(
+        self,
+        *,
+        model_name: str,
+        checkpoint: str,
+        max_slots: int | None,
+        epoch_id: int = 1,
+        sink_prefix: str = SINK_PREFIX,
+    ) -> None:
+        import json
+        import os
+        import tempfile
+
+        meta = {
+            "format": "packed-int8-prerope-kv-v1",
+            "model_name": model_name,
+            "checkpoint": checkpoint,
+            "epoch_id": int(epoch_id),
+            "max_slots": max_slots,
+            "sink_prefix": sink_prefix,
+        }
+        payload = json.dumps(meta, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=".kv_manifest_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload)
+                f.flush()
+            os.replace(tmp_name, self.manifest_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def read_manifest(self) -> dict[str, Any] | None:
+        import json
+
+        try:
+            return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+
+    def _unit_path(self, unit_id: int) -> Path:
+        return self.bank_dir / f"u{int(unit_id):07d}.npz"
+
+    def put(self, unit_id: int, unit_kv: PackedUnitKV, *, max_slots: int | None = None) -> int:
+        """Atomically persist real Packed-INT8 K/V arrays for `unit_id` via temp file + os.replace."""
+        import os
+        import tempfile
+
+        idx = unit_kv.select_indices(max_slots)
+        k_q = (unit_kv.k_q[:, :, idx, :] if idx is not None else unit_kv.k_q).detach().cpu().numpy()
+        k_s = (unit_kv.k_s[:, :, idx, :] if idx is not None else unit_kv.k_s).detach().cpu().numpy()
+        v_q = (unit_kv.v_q[:, :, idx, :] if idx is not None else unit_kv.v_q).detach().cpu().numpy()
+        v_s = (unit_kv.v_s[:, :, idx, :] if idx is not None else unit_kv.v_s).detach().cpu().numpy()
+        sal = (unit_kv.salience[idx] if idx is not None else unit_kv.salience).detach().cpu().numpy()
+        path = self._unit_path(unit_id)
+        fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=f".u{int(unit_id):07d}_", suffix=".npz")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                np.savez(f, k_q=k_q, k_s=k_s, v_q=v_q, v_s=v_s, salience=sal)
+                f.flush()
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return int(path.stat().st_size)
+
+    def get(
+        self,
+        unit_id: int,
+        *,
+        device: str = "cuda",
+        expected_checkpoint: str | None = None,
+        expected_epoch_id: int | None = None,
+    ) -> PackedUnitKV | None:
+        """Load persisted Packed-INT8 KV block, validating manifest checkpoint/epoch if requested."""
+        import torch
+
+        if expected_checkpoint is not None or expected_epoch_id is not None:
+            meta = self.read_manifest()
+            if meta is None:
+                return None
+            if expected_checkpoint is not None and meta.get("checkpoint") != expected_checkpoint:
+                raise ValueError(
+                    f"KV bank checkpoint mismatch: {meta.get('checkpoint')!r} != {expected_checkpoint!r}"
+                )
+            if expected_epoch_id is not None and int(meta.get("epoch_id", -1)) != int(expected_epoch_id):
+                raise ValueError(
+                    f"KV bank epoch mismatch: {meta.get('epoch_id')!r} != {expected_epoch_id!r}"
+                )
+
+        path = self._unit_path(unit_id)
+        try:
+            with np.load(path) as data:
+                k_q = torch.from_numpy(data["k_q"]).to(device=device, dtype=torch.int8)
+                k_s = torch.from_numpy(data["k_s"]).to(device=device, dtype=torch.float16)
+                v_q = torch.from_numpy(data["v_q"]).to(device=device, dtype=torch.int8)
+                v_s = torch.from_numpy(data["v_s"]).to(device=device, dtype=torch.float16)
+                sal = torch.from_numpy(data["salience"]).to(device=device, dtype=torch.float32)
+        except FileNotFoundError:
+            return None
+        if k_q.ndim != 4 or v_q.shape != k_q.shape or k_s.shape[:3] != k_q.shape[:3] or sal.shape != (k_q.shape[2],):
+            raise ValueError(f"Corrupt PackedUnitKV layout in {path}: k_q={tuple(k_q.shape)}, sal={tuple(sal.shape)}")
+        return PackedUnitKV(
+            unit_key=f"u{int(unit_id)}",
+            n_slots=int(k_q.shape[2]),
+            k_q=k_q,
+            k_s=k_s,
+            v_q=v_q,
+            v_s=v_s,
+            salience=sal,
+            k_bf16=None,
+            v_bf16=None,
+        )
+
+    def prune(self, retired_unit_ids: Sequence[int]) -> int:
+        """Physically delete KV files for retired units (race-safe exact withdrawal)."""
+        removed = 0
+        for uid in retired_unit_ids:
+            try:
+                self._unit_path(uid).unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+        return removed
