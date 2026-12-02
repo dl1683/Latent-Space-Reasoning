@@ -2,12 +2,18 @@
 
 Zero raw file reads inside orient(). Zero cloud calls at serve time.
 Calling agent harnesses open returned verified pointers directly with their own tools.
+
+Optional Tier 1 (`kv_store` + `kv_reader`): `orient(deep=True)` composes the hop-1 units'
+persisted KV checkpoints, emits a one-line latent clue, and runs a second whole-corpus Tier-0
+lookup, all inside one pinned Tier-0 read. Tier-1 units are bound to Tier-0 pointers by
+`Pointer.binding_sha256`; `maintain()` durably revokes retired bindings before publishing.
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import math
 from pathlib import Path
 from threading import Lock
@@ -22,6 +28,14 @@ from .transport import Transport, diffuse, select_candidates
 from .chunk import iter_directory_sources, tokenize_generic
 from .custody import Pin, Publication
 from .embed import Encoder, HashingEncoder
+from .kv_reader import (
+    BankConflict,
+    BankIntegrityError,
+    BankRevokedError,
+    KvBankStore,
+    ModelFingerprintMismatch,
+    NativeKvReader,
+)
 from .snapshot import (
     AtlasSnapshot,
     EdgeScorerFn,
@@ -29,6 +43,9 @@ from .snapshot import (
     Pointer,
     dequantize_multivec,
 )
+
+_DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
+_MAX_CLUE_CHARS = 256
 
 
 @dataclass(frozen=True)
@@ -42,9 +59,17 @@ class FunnelTelemetry:
     selected_direct_seeds: int
     selected_diffused_bridges: int
     route_ms: float
+    # Set only by orient(deep=True); omitted from to_dict() otherwise.
+    latent_clue: str | None = None
+    hop2_added: int | None = None
+    deep_meta: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        for key in _DEEP_FIELDS:
+            if out[key] is None:
+                del out[key]
+        return out
 
 
 @dataclass(frozen=True)
@@ -252,6 +277,312 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         )
 
 
+# ----------------------------------------------------------------------
+# Tier 1: latent hop clue, two-hop merge, binding custody
+# ----------------------------------------------------------------------
+
+
+def clean_clue(text: str) -> str:
+    """Single-line, whitespace-collapsed clue capped at `_MAX_CLUE_CHARS` characters."""
+    return " ".join(str(text).split())[:_MAX_CLUE_CHARS]
+
+
+def hop2_query(query: str, clue: str) -> str:
+    """Whole-corpus hop-2 lookup text: the question plus the (latent or control) clue."""
+    return f"{query}\n{clue.strip()}"
+
+
+def merge_two_hop(
+    hop1: OrientationResult,
+    hop2: OrientationResult | None,
+    *,
+    k: int,
+    hop2_quota: int,
+) -> tuple[tuple[Pointer, ...], tuple[str, ...], tuple[float, ...], int]:
+    """K-slot allocation shared by every two-hop arm: the first `k - q2` hop-1 pointers, then up
+    to `q2` NEW hop-2 pointers (absent from every hop-1 pointer), then the hop-1 tail as backfill.
+
+    Returns (pointers, roles, scores, hop2_added); hop-2 pointers carry role "hop2".
+    """
+    k = max(int(k), 0)
+    q2 = min(max(int(hop2_quota), 0), k)
+    n1 = k - q2
+    h1 = list(zip(hop1.pointers, hop1.pointer_roles, hop1.pointer_scores))
+    out = h1[:n1]
+    hop1_ids = {p.unit_id for p in hop1.pointers}
+    added = 0
+    if hop2 is not None:
+        for p, score in zip(hop2.pointers, hop2.pointer_scores):
+            if added >= q2:
+                break
+            if p.unit_id in hop1_ids or any(p.unit_id == o[0].unit_id for o in out):
+                continue
+            out.append((p, "hop2", float(score)))
+            added += 1
+    for item in h1[n1:]:
+        if len(out) >= k:
+            break
+        out.append(item)
+    return (
+        tuple(p for p, _, _ in out),
+        tuple(r for _, r, _ in out),
+        tuple(float(s) for _, _, s in out),
+        added,
+    )
+
+
+def latent_hop_clue(
+    kv_store: KvBankStore,
+    kv_reader: NativeKvReader,
+    pointers: Sequence[Pointer],
+    query: str,
+    *,
+    max_new_tokens: int = 32,
+    max_composed_tokens: int = 2048,
+    checkpoint_fn: Any | None = None,
+) -> dict[str, Any]:
+    """One pinned Tier-1 read: binding-verify -> all-or-nothing load -> `emit_hop_clue`.
+
+    Every unit is admitted only if its manifest entry's source_sha256 equals the Tier-0
+    pointer's `binding_sha256` and the binding is not revoked; the store re-checks revocation
+    around the load. Custody failures never raise: they return `status` != "ok" and no clue
+    (fail closed). Empty `pointers` is the query-only baseline on the same path.
+    """
+    seeds = list(pointers)
+    meta: dict[str, Any] = {
+        "status": "ok", "tier1_generation": None, "seed_units": len(seeds), "units_loaded": 0,
+        "missing_units": [], "binding_mismatch_units": [], "revoked_units": [], "clue": "",
+    }
+    if kv_reader.fingerprint != kv_store.fingerprint:
+        meta["status"] = "fingerprint_mismatch"
+        return meta
+
+    def _fence(keys: Sequence[str], units_map: Mapping[str, Any]) -> None:
+        """Revocation fence: no admitted binding may be revoked at this point."""
+        revoked_now = kv_store.revoked()
+        bad = [key for key in keys if units_map[key].source_sha256 in revoked_now]
+        if bad:
+            raise BankRevokedError(f"binding(s) revoked during the latent hop: units {bad[:8]}")
+
+    def _pinned(bp: Any) -> tuple[Any, ...]:
+        units_map = bp.manifest.units
+        revoked = kv_store.revoked()
+        keys: list[str] = []
+        missing: list[str] = []
+        mismatch: list[str] = []
+        rev: list[str] = []
+        for p in seeds:
+            key = str(p.unit_id)
+            entry = units_map.get(key)
+            if entry is None:
+                missing.append(key)
+            elif entry.source_sha256 != p.binding_sha256:
+                mismatch.append(key)
+            elif entry.source_sha256 in revoked:
+                rev.append(key)
+            else:
+                keys.append(key)
+        if seeds and not keys:
+            return bp.generation, keys, missing, mismatch, rev, None
+        units = bp.load(keys, device=kv_reader.device, geometry=kv_reader.geometry) if keys else []
+        try:
+            if [u.unit_key for u in units] != keys:
+                raise BankIntegrityError("loaded Tier-1 unit keys differ from the verified bindings")
+            _fence(keys, units_map)  # admission: nothing revoked after load reaches composition
+            info = kv_reader.emit_hop_clue(
+                units, query, max_new_tokens=max_new_tokens,
+                max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
+            )
+            _fence(keys, units_map)  # release: a clue from since-revoked memory is discarded
+        finally:
+            units.clear()
+        return bp.generation, keys, missing, mismatch, rev, info
+
+    try:
+        read = kv_store.read(_pinned)
+    except BankRevokedError as exc:
+        meta.update(status="revoked", error=str(exc)[:200])
+        return meta
+    except (BankIntegrityError, ModelFingerprintMismatch, OSError) as exc:
+        meta.update(status="integrity_error", error=f"{type(exc).__name__}: {exc}"[:200])
+        return meta
+    if read.partial or read.value is None:
+        meta["status"] = "tier1_churn"
+        return meta
+    gen, keys, missing, mismatch, rev, info = read.value
+    meta.update(
+        tier1_generation=gen, units_loaded=len(keys), missing_units=missing,
+        binding_mismatch_units=mismatch, revoked_units=rev,
+    )
+    if info is None:
+        meta["status"] = "no_memory"
+        return meta
+    meta.update(info)
+    if missing or mismatch or rev:
+        meta["status"] = "partial_memory"
+    return meta
+
+
+def revoke_tier1(kv_store: KvBankStore, pointers: Sequence[Pointer], *, reason: str) -> dict[str, Any]:
+    """Durably revoke the pointers' bindings, then publish removal of every revoked Tier-1 unit.
+
+    Revocation is fsynced before the removal is published (and before the caller publishes
+    Tier 0), so a crash anywhere in between leaves those units unloadable (fail closed). The
+    removal set covers the whole ledger, healing any earlier crash between the two steps.
+    """
+    bindings = {p.binding_sha256 for p in pointers}
+    if not bindings:
+        return {"revoked_bindings": 0, "removed_units": 0, "tier1_generation": kv_store.head().generation}
+    kv_store.revoke(bindings, reason=reason)
+    for attempt in (0, 1):
+        head = kv_store.refresh()  # another writer process may have advanced HEAD
+        revoked = kv_store.revoked()
+        removals = sorted(key for key, e in head.manifest.units.items() if e.source_sha256 in revoked)
+        if not removals:
+            return {"revoked_bindings": len(bindings), "removed_units": 0, "tier1_generation": head.generation}
+        try:
+            gen = kv_store.publish(head, removals=removals).generation
+        except BankConflict:
+            if attempt:
+                raise  # revocation is already durable: loads stay fail-closed regardless
+            continue
+        return {"revoked_bindings": len(bindings), "removed_units": len(removals), "tier1_generation": gen}
+    raise AssertionError("unreachable")
+
+
+def sync_tier1(
+    snapshot: AtlasSnapshot,
+    kv_store: KvBankStore,
+    kv_reader: NativeKvReader | None,
+    *,
+    sources_text: Mapping[str, str | bytes] | None = None,
+    checkpoint_l0: int | None = 2,
+    max_length: int = 320,
+    pace_fn: Callable[[str], None] | None = None,
+    max_units: int | None = None,
+) -> dict[str, Any]:
+    """Reconcile the Tier-1 KV bank with the snapshot's active units (one published generation).
+
+    Unit key `str(unit_id)`, bound by `Pointer.binding_sha256` as `source_sha256`. Units already
+    bound correctly are skipped; stale or foreign entries are revoked and removed. Missing
+    units are encoded (`checkpoint_l0=None` -> full depth) from `sources_text[source_id]`;
+    span bytes must hash to the pointer's sha256 or the unit is skipped. `max_units` caps the
+    encodes per call (thermal bursts); `remaining` reports the rest. With `kv_reader=None` only
+    reconciliation runs. Truncation at `max_length` tokens is counted exactly.
+    """
+    t0 = time.perf_counter()
+    if max_length < 2:
+        raise ValueError("max_length must be >= 2")
+    if kv_reader is not None and kv_reader.fingerprint != kv_store.fingerprint:
+        raise ModelFingerprintMismatch("kv_reader fingerprint does not match the Tier-1 store")
+    if kv_reader is not None:
+        # Every unit in one bank shares one encoding policy (a reused bank must match the run).
+        kv_store.bind_policy({
+            "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
+            "max_length": int(max_length),
+            "sink_prefix": kv_reader.sink_prefix,
+        })
+    with snapshot._lock:
+        active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
+        ptrs = {str(uid): snapshot._pointer_at(uid) for uid in active}
+        tier0 = (int(snapshot.epoch_id), int(snapshot.data_version))
+    live_bindings = {p.binding_sha256 for p in ptrs.values()}
+    head = kv_store.refresh()
+    units_map = head.manifest.units
+    revoked = kv_store.revoked()
+    stale = sorted(
+        key for key, e in units_map.items()
+        if key not in ptrs or e.source_sha256 != ptrs[key].binding_sha256 or e.source_sha256 in revoked
+    )
+    stale_set = set(stale)
+    todo: list[str] = []
+    revoked_active = 0
+    for key, p in ptrs.items():
+        if key in units_map and key not in stale_set:
+            continue
+        if p.binding_sha256 in revoked:
+            revoked_active += 1  # retired binding still active in Tier 0: never re-admitted
+            continue
+        todo.append(key)
+    already = len(ptrs) - len(todo) - revoked_active
+    batch = todo if max_units is None else todo[: max(int(max_units), 0)]
+    if kv_reader is None:
+        batch = []
+
+    upserts: dict[str, Any] = {}
+    counts = Counter()
+    slots = 0
+    tokens_dropped = 0
+    for i, key in enumerate(batch):
+        p = ptrs[key]
+        src = None if sources_text is None else sources_text.get(p.source_id)
+        if src is None:
+            counts["missing_text"] += 1
+            continue
+        raw = src.encode("utf-8") if isinstance(src, str) else bytes(src)
+        span = raw[p.byte_start : p.byte_end]
+        if hashlib.sha256(span).hexdigest() != p.sha256:
+            counts["sha_mismatch"] += 1
+            continue
+        text = span.decode("utf-8", errors="replace")
+        n_tok = int(kv_reader.tokenizer(
+            f"{kv_reader.sink_prefix}- {text}\n", add_special_tokens=True, return_tensors="pt"
+        )["input_ids"].shape[1])
+        if n_tok > max_length:
+            counts["truncated_units"] += 1
+            tokens_dropped += n_tok - max_length
+        if pace_fn is not None:
+            pace_fn(f"tier1_encode_{key}")
+        unit = kv_reader.encode_unit(
+            text, unit_key=key, keep_bf16=False, max_length=max_length, checkpoint_l0=checkpoint_l0
+        )
+        slots += int(unit.n_slots)
+        upserts[key] = kv_store.put(unit, source_id=p.source_id, source_sha256=p.binding_sha256)
+        del unit
+        counts["encoded"] += 1
+
+    # Check-to-commit under the snapshot lock (same order as Atlas.maintain: snapshot lock,
+    # then bank locks), so Tier 0 cannot change between the view check and the bank commit.
+    # A miskeyed entry whose binding is still live elsewhere is removed, never revoked; and
+    # nothing is revoked or published from a Tier-0 view that changed during the encodes.
+    with snapshot._lock:
+        tier0_changed = (int(snapshot.epoch_id), int(snapshot.data_version)) != tier0
+        fresh_revocations = {units_map[key].source_sha256 for key in stale} - revoked - live_bindings
+        if fresh_revocations and not tier0_changed:
+            kv_store.revoke(fresh_revocations, reason="sync_tier1: stale or foreign binding")
+        generation = head.generation
+        published = bool(upserts or stale) and not tier0_changed
+        if published:
+            epoch = head.epoch_id + 1 if head.epoch_id < tier0[0] else head.epoch_id
+            generation = kv_store.publish(
+                head, upserts=upserts, removals=stale, epoch_id=epoch,
+                data_version=max(tier0[1], head.data_version),
+            ).generation
+    encoded = counts["encoded"]
+    return {
+        "tier0_epoch_id": tier0[0],
+        "tier0_data_version": tier0[1],
+        "n_active": len(ptrs),
+        "already_synced": already,
+        "encoded": encoded,
+        "remaining": len(todo) - (0 if tier0_changed else len(batch)),
+        "removed_stale": len(stale),
+        "revoked_active": revoked_active,
+        "missing_text": counts["missing_text"],
+        "sha_mismatch": counts["sha_mismatch"],
+        "truncated_units": counts["truncated_units"],
+        "truncation_rate": round(counts["truncated_units"] / encoded, 4) if encoded else 0.0,
+        "tokens_dropped": tokens_dropped,
+        "total_slots": slots,
+        "max_length": int(max_length),
+        "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
+        "tier1_generation": generation,
+        "published": published,
+        "tier0_changed": tier0_changed,
+        "seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
 class Atlas:
     """Free-flowing Latent Atlas: orient(query) + maintain() only."""
 
@@ -261,11 +592,22 @@ class Atlas:
         encoder: Encoder,
         *,
         reader_fn: Callable[[str, OrientationResult], str] | None = None,
+        kv_store: KvBankStore | None = None,
+        kv_reader: NativeKvReader | None = None,
+        kv_dir: str | Path | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.encoder = encoder
         # Optional co-evolved local latent reader hook (Milestone 2)
         self.reader_fn = reader_fn
+        # Optional Tier 1 (persistent KV checkpoints). Absent -> orient/maintain are Tier-0 only.
+        # `kv_dir` lets maintain() reopen an existing bank (no model weights) to revoke units.
+        if kv_store is not None and kv_reader is not None and kv_store.fingerprint != kv_reader.fingerprint:
+            raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
+        self.kv_store = kv_store
+        self.kv_reader = kv_reader
+        self.kv_dir = Path(kv_dir) if kv_dir is not None else None
+        self.last_tier1_revocation: dict[str, Any] | None = None
         # Ephemeral session scratchpad keyed by session_id -> (epoch_id, data_version, seen_uids)
         self._sessions: dict[str, tuple[int, int, set[int]]] = {}
         self._session_lock = Lock()
@@ -296,13 +638,22 @@ class Atlas:
         encoder: Encoder,
         *,
         edge_scorer: EdgeScorerFn | None = None,
+        kv_store: KvBankStore | None = None,
+        kv_reader: NativeKvReader | None = None,
+        kv_dir: str | Path | None = None,
     ) -> "Atlas":
         snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer)
-        return cls(snap, encoder)
+        return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir)
 
     def save(self, atlas_dir: str | Path) -> Path:
         with self._maintenance_lock:
             return self.snapshot.save(atlas_dir)
+
+    def _tier1_store(self) -> KvBankStore | None:
+        """Attached Tier-1 store, or an existing bank reopened from `kv_dir` (no model needed)."""
+        if self.kv_store is None and self.kv_dir is not None and (self.kv_dir / "HEAD").exists():
+            self.kv_store = KvBankStore.open_existing(self.kv_dir)
+        return self.kv_store
 
     # ------------------------------------------------------------------
     # Job 1: maintain() — grow, update, enrich, withdraw, rotate
@@ -318,8 +669,15 @@ class Atlas:
         new_edge_scorer: EdgeScorerFn | None = None,
         max_subspans: int = 4,
     ) -> MaintenanceReport:
-        """Continuously grow, edit, withdraw, enrich, or rotate the Atlas."""
+        """Continuously grow, edit, withdraw, enrich, or rotate the Atlas.
+
+        With Tier 1 attached (or an existing bank at `kv_dir`), every retired unit's
+        `binding_sha256` is durably revoked in Tier 1 after the candidate is fully built and
+        BEFORE the new Tier-0 head is published, so a crash in between fails closed.
+        """
         with self._maintenance_lock:
+            self.last_tier1_revocation = None
+            store = self._tier1_store()
             expected = self._publication.head()
             with self.snapshot._lock:
                 candidate = self.snapshot._fork_mutable()
@@ -345,6 +703,18 @@ class Atlas:
                         expected.version + 1,
                         replacement_state,
                     )
+                    if store is not None:
+                        old_ids = expected.payload.active_ids
+                        gone = old_ids[~np.isin(old_ids, replacement_state.active_ids)]
+                        if gone.size:
+                            self.last_tier1_revocation = revoke_tier1(
+                                store,
+                                [expected.payload.pointers[int(uid)] for uid in gone],
+                                reason=(
+                                    f"atlas.maintain retired units -> tier0 "
+                                    f"e{report.epoch_id}.v{report.data_version}"
+                                ),
+                            )
                     previous_state = self.snapshot.__dict__
                     self.snapshot._adopt_mutable(candidate)
                     try:
@@ -707,6 +1077,107 @@ class Atlas:
         )
         return result
 
+    def _orient_deep_once(
+        self,
+        query: str,
+        q_raw: np.ndarray,
+        state: _EnginePinState,
+        *,
+        k: int,
+        n_seeds: int,
+        alpha: float,
+        frontier_cap: int,
+        edge_budget: int | None,
+        empty_seed_floor: float,
+        drop_warn_threshold: float,
+        hop1_seeds: int,
+        hop2_quota: int,
+        max_new_tokens: int,
+        max_composed_tokens: int,
+        checkpoint_fn: Callable[[str], None] | None,
+    ) -> OrientationResult:
+        """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
+        t0 = time.perf_counter()
+        lookup = dict(
+            k=k, n_seeds=max(int(n_seeds), int(k)), steps=0, alpha=alpha, frontier_cap=frontier_cap,
+            edge_budget=edge_budget, transport_quota=0, empty_seed_floor=empty_seed_floor,
+            drop_warn_threshold=drop_warn_threshold,
+        )
+        # Hop 2 ranks k + q2 candidates so q2 NEW pointers exist even if all k hop-1 units recur.
+        lookup2 = dict(lookup, k=k + hop2_quota, n_seeds=max(int(n_seeds), int(k) + int(hop2_quota)))
+        hop1 = self._orient_once(query, q_raw, state, **lookup)
+        seeds = hop1.pointers[: int(hop1_seeds)]
+        if hop1_seeds > 0 and not seeds:
+            meta: dict[str, Any] = {"status": "hop1_empty", "seed_units": 0, "units_loaded": 0, "clue": ""}
+        else:
+            meta = latent_hop_clue(
+                self.kv_store, self.kv_reader, seeds, query, max_new_tokens=max_new_tokens,
+                max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
+            )
+        status = meta["status"]
+        clue = ""
+        if status in ("ok", "partial_memory"):
+            clue = clean_clue(meta.get("clue", ""))
+        hop2: OrientationResult | None = None
+        if clue:
+            q2 = hop2_query(query, clue)
+            hop2 = self._orient_once(q2, self.encoder.encode_queries([q2])[0], state, **lookup2)
+        if clue:
+            # Final fence: a clue whose memory was revoked while hop 2 ran is not released.
+            used = set(meta.get("unit_keys_used", ()))
+            used_bindings = {p.binding_sha256 for p in seeds if str(p.unit_id) in used}
+            try:
+                fenced = "revoked" if used_bindings & self.kv_store.revoked() else None
+            except (BankIntegrityError, OSError) as exc:
+                fenced, meta["error"] = "integrity_error", f"{type(exc).__name__}: {exc}"[:200]
+            if fenced is not None:
+                status = fenced
+                meta["status"] = status
+                meta["clue"] = ""
+                meta.setdefault("error", "binding revoked before release")
+                clue, hop2 = "", None
+        ptrs, roles, scores, added = merge_two_hop(hop1, hop2, k=k, hop2_quota=hop2_quota)
+        meta["hop2_selected"] = sum(r == "hop2" for r in roles)
+        meta["hop1_kept"] = len(ptrs) - meta["hop2_selected"]
+
+        parts = [hop1.orientation_text]
+        if clue:
+            hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
+            summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
+            parts.append(
+                f"Latent 2-hop (Tier-1 g{meta.get('tier1_generation')}, {meta.get('units_used', 0)} memory "
+                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{clue}\"; added {added} new "
+                f"hop-2 span(s)" + (f": {summary}." if summary else ".")
+            )
+        else:
+            tag = "NO_CLUE" if status == "ok" else status.upper()
+            parts.append(f"LATENT_HOP_{tag}: no hop-2 lookup ran; pointers are hop-1 only.")
+        if status == "partial_memory":
+            parts.append(
+                "LATENT_MEMORY_PARTIAL: some hop-1 units had no verified Tier-1 checkpoint "
+                f"(missing={len(meta['missing_units'])}, binding_mismatch={len(meta['binding_mismatch_units'])}, "
+                f"revoked={len(meta['revoked_units'])})."
+            )
+        funnel = replace(
+            hop1.funnel,
+            selected_total=len(ptrs),
+            selected_direct_seeds=sum(r == "direct" for r in roles),
+            selected_diffused_bridges=sum(r == "bridge" for r in roles),
+            route_ms=(time.perf_counter() - t0) * 1000.0,
+            latent_clue=clue,
+            hop2_added=added,
+            deep_meta=meta,
+        )
+        return replace(
+            hop1,
+            orientation_text=" ".join(parts),
+            pointers=ptrs,
+            pointer_roles=roles,
+            pointer_scores=scores,
+            partial=bool(hop1.partial or status not in ("ok", "hop1_empty")),
+            funnel=funnel,
+        )
+
     def orient(
         self,
         query: str,
@@ -721,17 +1192,60 @@ class Atlas:
         transport_quota: int = 6,
         empty_seed_floor: float = 0.05,
         drop_warn_threshold: float = 0.35,
+        deep: bool = False,
+        hop1_seeds: int = 6,
+        hop2_quota: int = 3,
+        max_new_tokens: int = 32,
+        max_composed_tokens: int = 2048,
+        checkpoint_fn: Callable[[str], None] | None = None,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
         Every latent provider is bound to one immutable publication pin. Any
         head change retries the complete orientation once; a second change
         returns an empty-pointer churn abstention.
+
+        `deep=True` (needs `kv_store` + `kv_reader`) runs a latent two-hop inside that one
+        pin: a graph-free (`steps=0`) hop-1 lookup with `max(n_seeds, k)` seeds; the top
+        `hop1_seeds` hop-1 units' Tier-1 KV checkpoints are binding-verified, composed, and
+        decoded into a one-line clue; a second whole-corpus `steps=0` lookup on
+        `query + clue` (ranking `k + hop2_quota` candidates) contributes up to `hop2_quota` NEW
+        pointers (`merge_two_hop`).
+        `steps`, `transport_quota` are ignored in deep mode. `hop1_seeds=0` is the query-only
+        baseline. Zero raw file opens; custody failures return hop-1 pointers with
+        `partial=True` and the reason in `funnel.deep_meta["status"]`.
         """
         started = time.perf_counter()
         q_raw = self.encoder.encode_queries([query])[0]
-        read = self._publication.read(
-            lambda pin: self._orient_once(
+        if deep:
+            store = self._tier1_store()
+            if store is None or self.kv_reader is None:
+                raise ValueError("orient(deep=True) requires an attached kv_store (or kv_dir bank) and kv_reader")
+            if store.fingerprint != self.kv_reader.fingerprint:
+                raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
+            if hop1_seeds < 0 or not 0 <= hop2_quota <= k:
+                raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
+            callback: Callable[[Pin[_EnginePinState]], OrientationResult] = (
+                lambda pin: self._orient_deep_once(
+                    query,
+                    q_raw,
+                    pin.payload,
+                    k=k,
+                    n_seeds=n_seeds,
+                    alpha=alpha,
+                    frontier_cap=frontier_cap,
+                    edge_budget=edge_budget,
+                    empty_seed_floor=empty_seed_floor,
+                    drop_warn_threshold=drop_warn_threshold,
+                    hop1_seeds=hop1_seeds,
+                    hop2_quota=hop2_quota,
+                    max_new_tokens=max_new_tokens,
+                    max_composed_tokens=max_composed_tokens,
+                    checkpoint_fn=checkpoint_fn,
+                )
+            )
+        else:
+            callback = lambda pin: self._orient_once(  # noqa: E731
                 query,
                 q_raw,
                 pin.payload,
@@ -745,7 +1259,7 @@ class Atlas:
                 empty_seed_floor=empty_seed_floor,
                 drop_warn_threshold=drop_warn_threshold,
             )
-        )
+        read = self._publication.read(callback)
         if read.partial or read.value is None:
             state = read.pin.payload
             return OrientationResult(

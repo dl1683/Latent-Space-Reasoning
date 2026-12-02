@@ -13,6 +13,8 @@ Reader (`NativeKvReader`, Qwen3 backbones):
     (r=0 exact identity, r=1/l0=0 joint-prefill parity), and `verify_checkpoint_parity`.
   - Attention runs through `atlas_masked_sdpa`: stock SDPA passthrough unless `kv_mask()` is
     active, which hides chosen memory slots per (layer, kv_head) with the sink always visible.
+  - `emit_hop_clue`: one-line latent hop-2 clue from a composed bank (Qwen3 no-think chat format,
+    single prefill + greedy decode); an empty bank is the query-only baseline on the same path.
 
 Custody (`KvBankStore`):
   - Model fingerprint binds every artifact to (config.json, tokenizer.json, sink IDs, codec).
@@ -25,7 +27,8 @@ Custody (`KvBankStore`):
   - An append-only `source_sha256` revocation ledger is checked before and after every
     multi-unit load, so held pins, HEAD rollbacks, and restarts cannot resurrect revoked data.
   - Single writer process; GC keeps HEAD, every manifest still held by a live pin, and
-    staged-but-unpublished objects.
+    staged-but-unpublished objects. `KvBankStore.open_existing` reopens a bank from its HEAD
+    fingerprint alone, so maintenance can revoke Tier-1 units without loading model weights.
 """
 from __future__ import annotations
 
@@ -50,13 +53,30 @@ import zipfile
 import numpy as np
 
 from atlas.custody import Pin, Publication, Read
+from atlas.snapshot import _save_lock as _dir_writer_lock
 
 SINK_PREFIX = "Retrieved latent memory:\n"
 CODEC = "packed-int8-prerope-kv-v2"
 MANIFEST_FORMAT = "atlas-kv-bank-manifest-v1"
 HEAD_FORMAT = "atlas-kv-bank-head-v1"
 
+# Validated Qwen3 no-think chat format (see benchmarks/wsp_retrieval_head_pilot.py launch gates):
+# sink + "- unit\n"... + hop_clue_suffix(query) == apply_chat_template(..., enable_thinking=False).
+CHAT_SINK_PREFIX = "<|im_start|>user\n"
+CHAT_QUERY_TAIL = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+HOP_CLUE_INSTRUCTION = (
+    "Reply with ONE short line naming the specific missing symbol, file, entity, or bridge term "
+    "needed to answer the question from memory."
+)
+_CHAT_CONTROL_RE = re.compile(r"<\|im_(?:start|end)\|>|</?think>")
+
 R = TypeVar("R")
+
+
+def hop_clue_suffix(query: str) -> str:
+    """Query suffix for `NativeKvReader.emit_hop_clue` (chat control tokens stripped from query)."""
+    q = _CHAT_CONTROL_RE.sub(" ", query).strip()
+    return f"Question: {q}\n{HOP_CLUE_INSTRUCTION}{CHAT_QUERY_TAIL}"
 
 
 # --------------------------------------------------------------------------- tensor helpers
@@ -1476,56 +1496,104 @@ class NativeKvReader:
             "gen_tokens": res["gen_tokens"],
         }
 
-    def orient_from_bank(
+    def emit_hop_clue(
         self,
         units: Sequence[PackedUnitKV],
         query: str,
         *,
-        max_slots_per_unit: int | None = None,
-        max_new_tokens: int = 36,
-        decode_chunk: int = 4,
+        max_new_tokens: int = 32,
+        max_composed_tokens: int = 2048,
         checkpoint_fn: Any | None = None,
-    ) -> str:
-        """Generate free-form planner orientation strictly from persisted Packed-INT8 KV slots.
+    ) -> dict[str, Any]:
+        """Latent hop-2 clue: ONE short line naming the missing bridge term, from memory only.
 
-        Zero raw source reads at orient() time. If `units` is empty, abstains cleanly.
+        Exact validated Qwen3 no-think chat format: the composed bank starts with the
+        `CHAT_SINK_PREFIX` sink, the query suffix is `hop_clue_suffix(query)`; one prefill and
+        one greedy decode (`stop_at_newline=True`). Checkpoint-only units compose through
+        `compose_bank_from_checkpoint(block_local=False)` (global joint recompute), full units
+        through `compose_bank`; mixing both raises. Empty `units` is the query-only baseline on
+        the exact same path (sink-only bank). Trailing units are dropped whole until
+        sink + slots <= `max_composed_tokens`. Pure: no raw source reads, no side effects
+        beyond `checkpoint_fn` pacing (whose time is excluded from `compose_s`/`decode_s`).
         """
         import torch
 
-        if max_new_tokens < 0 or max_new_tokens > 512:
-            raise ValueError(f"max_new_tokens must be in [0, 512], got {max_new_tokens}")
-        if not units:
-            return "INSUFFICIENT_LATENT_MEMORY: No active KV units available for deep orientation."
-        if max_new_tokens == 0:
-            return ""
-        bank = self.compose_bank(units, max_slots_per_unit=max_slots_per_unit, use_packed_int8=True)
-        q_prompt = (
-            f"Question: {query}\n"
-            "Briefly orient the planner (key entities, relations, or caveats from memory):"
-        )
-        q_ids = self.tokenizer(q_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(self.device)
-        q_len = int(q_ids.shape[1])
-        mem_len = int(bank[2])
+        from atlas.native_generate import generate_from_bank
 
-        with torch.inference_mode():
-            out_q = self.model.model(
-                input_ids=q_ids,
-                attention_mask=torch.ones((1, mem_len + q_len), dtype=torch.long, device=self.device),
-                position_ids=torch.arange(mem_len, mem_len + q_len, dtype=torch.long, device=self.device).unsqueeze(0),
-                past_key_values=self._build_dynamic_cache(bank[0], bank[1]),
-                use_cache=True,
+        if self.sink_prefix != CHAT_SINK_PREFIX:
+            raise ValueError(f"emit_hop_clue requires sink_prefix {CHAT_SINK_PREFIX!r}, reader has {self.sink_prefix!r}")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query must be nonempty")
+        if int(max_composed_tokens) <= self.sink_len:
+            raise ValueError(f"max_composed_tokens={max_composed_tokens} leaves no room past the {self.sink_len}-token sink")
+        kinds = {u.checkpoint_l0 is not None for u in units}
+        if len(kinds) > 1:
+            raise ValueError("emit_hop_clue needs all-checkpoint or all-full units, got a mix")
+        mode = "qonly" if not units else ("checkpoint" if kinds == {True} else "full")
+        kept: list[PackedUnitKV] = []
+        total = self.sink_len
+        for u in units:
+            if total + int(u.n_slots) > int(max_composed_tokens):
+                break
+            kept.append(u)
+            total += int(u.n_slots)
+
+        paced = 0.0
+        on_cuda = str(self.device).startswith("cuda")
+        sync_on_pace = True  # compose: drain queued kernels so paced time is idle time
+
+        def _sync() -> None:
+            if on_cuda:
+                torch.cuda.synchronize()
+
+        def _pace(label: str) -> None:
+            nonlocal paced
+            if checkpoint_fn is None:
+                return
+            if sync_on_pace:
+                _sync()
+            t_p = time.perf_counter()
+            checkpoint_fn(label)
+            paced += time.perf_counter() - t_p
+
+        bank: Any = None
+        try:
+            _sync()
+            t_c = time.perf_counter()
+            if mode == "checkpoint" and kept:
+                bank = self.compose_bank_from_checkpoint(
+                    kept, block_local=False, max_composed_tokens=int(max_composed_tokens), checkpoint_fn=_pace
+                )[0]
+            else:
+                bank = self.compose_bank(kept, use_packed_int8=True)
+            _sync()
+            compose_s = time.perf_counter() - t_c - paced
+            composed = int(bank[2])
+            paced_compose = paced
+            sync_on_pace = False  # decode already syncs once per chunk (token copy to host)
+            t_d = time.perf_counter()
+            out = generate_from_bank(
+                self, bank, hop_clue_suffix(query), max_new_tokens=int(max_new_tokens), stop_at_newline=True,
+                checkpoint_fn=_pace,
             )
-            first_tok = self.model.lm_head(out_q.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-            emitted = self._greedy_decode(
-                out_q.past_key_values,
-                first_tok,
-                mem_len + q_len,
-                max_new_tokens,
-                decode_chunk,
-                checkpoint_fn,
-                "orient_decode_chunk",
-            )
-            return self.tokenizer.decode(emitted, skip_special_tokens=True).strip()
+            _sync()
+            decode_s = time.perf_counter() - t_d - (paced - paced_compose)
+        finally:
+            bank = None
+        return {
+            "clue": out["text"],
+            "mode": mode,
+            "units_used": len(kept),
+            "units_dropped": len(units) - len(kept),
+            "unit_keys_used": [u.unit_key for u in kept],
+            "composed_tokens": composed,
+            "prompt_tokens": int(out["prompt_tokens"]),
+            "generated_tokens": int(out["generated_tokens"]),
+            "stop_reason": out["stop_reason"],
+            "compose_s": round(max(compose_s, 0.0), 4),
+            "decode_s": round(max(decode_s, 0.0), 4),
+            "paced_s": round(paced, 4),
+        }
 
 
 # --------------------------------------------------------------------------- bank custody
@@ -1569,7 +1637,14 @@ def _atomic_write(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for attempt in range(100):  # Windows: a concurrent reader holding `path` blocks replace
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 99:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -1792,14 +1867,16 @@ class BankPin:
 
 
 class KvBankStore:
-    """Content-addressed immutable KV bank (single writer process, any number of reader threads).
+    """Content-addressed immutable KV bank (any number of writer processes and reader threads).
 
     Layout under `bank_dir`: `objects/<sha256>.npz`, `manifests/<sha256>.json`, `HEAD`,
-    `revoked.jsonl`. Write order is objects -> manifest -> HEAD, so a crash at any point leaves
-    the previous HEAD fully valid; orphans are reclaimed by `gc()`.
+    `revoked.jsonl`, `policy.json`. Write order is objects -> manifest -> HEAD, so a crash at
+    any point leaves the previous HEAD fully valid; orphans are reclaimed by `gc()`.
+    Ledger appends and HEAD swaps run under one cross-process writer lock, and `publish` CASes
+    against the on-disk HEAD, so a writer in another process is never silently overwritten.
     """
 
-    def __init__(self, bank_dir: str | Path, *, fingerprint: str) -> None:
+    def __init__(self, bank_dir: str | Path, *, fingerprint: str, _create: bool = True) -> None:
         if not _is_sha256(fingerprint):
             raise ValueError("fingerprint must be a sha256 hex digest")
         self.root = Path(bank_dir)
@@ -1807,6 +1884,9 @@ class KvBankStore:
         self.manifests_dir = self.root / "manifests"
         self.head_path = self.root / "HEAD"
         self.ledger_path = self.root / "revoked.jsonl"
+        self.policy_path = self.root / "policy.json"
+        if not _create and not self.head_path.exists():
+            raise FileNotFoundError(f"no KV bank HEAD at {self.head_path}")
         self.objects_dir.mkdir(parents=True, exist_ok=True)
         self.manifests_dir.mkdir(parents=True, exist_ok=True)
         self.fingerprint = fingerprint
@@ -1817,9 +1897,68 @@ class KvBankStore:
         self._ledger_size = -1
         self._staged: set[str] = set()
         self._live: weakref.WeakSet[BankManifest] = weakref.WeakSet()
-        head = self._open_head()
+        with self._writer_lock():
+            head = self._open_head(create=_create)
         self._live.add(head)
         self._pub: Publication[BankManifest] = Publication(Pin(head.epoch_id, head.generation, head))
+
+    @classmethod
+    def open_existing(cls, bank_dir: str | Path) -> "KvBankStore":
+        """Open an existing bank using the fingerprint recorded in its HEAD (no model weights).
+
+        Lets maintenance revoke and withdraw Tier-1 units without loading the reader model.
+        Raises FileNotFoundError if HEAD is absent (never creates a genesis bank) and
+        BankIntegrityError if HEAD or the manifest it names is corrupt.
+        """
+        root = Path(bank_dir)
+        head_path = root / "HEAD"
+        try:
+            raw = head_path.read_bytes()
+        except FileNotFoundError:
+            raise FileNotFoundError(f"no KV bank HEAD at {head_path}") from None
+        try:
+            head = json.loads(raw)
+        except ValueError as exc:
+            raise BankIntegrityError("HEAD is not valid JSON") from exc
+        if not isinstance(head, dict) or head.get("format") != HEAD_FORMAT:
+            raise BankIntegrityError(f"HEAD format {head.get('format') if isinstance(head, dict) else None!r}")
+        fingerprint = head.get("fingerprint")
+        if not _is_sha256(fingerprint):
+            raise BankIntegrityError("HEAD fingerprint is not a sha256 hex digest")
+        return cls(root, fingerprint=fingerprint, _create=False)
+
+    def _writer_lock(self) -> Any:
+        """Cross-process exclusive lock for ledger appends, policy and HEAD swaps of this bank."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        return _dir_writer_lock(self.root)
+
+    # ---- encoding policy
+
+    def policy(self) -> dict[str, Any] | None:
+        """Encoding policy every unit of this bank was built under (None if never recorded)."""
+        try:
+            body = json.loads(self.policy_path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
+            raise BankIntegrityError("policy.json is not valid JSON") from exc
+        if not isinstance(body, dict) or body.get("fingerprint") != self.fingerprint:
+            raise BankIntegrityError("policy.json does not belong to this bank fingerprint")
+        return {k: v for k, v in body.items() if k != "fingerprint"}
+
+    def bind_policy(self, policy: Mapping[str, Any]) -> None:
+        """Record the encoding policy, or raise BankIntegrityError if the bank was built under
+        a different one. An unrecorded policy is adopted only while the bank has no units."""
+        want = {str(k): v for k, v in policy.items()}
+        with self._writer_lock():
+            have = self.policy()
+            if have is not None:
+                if have != want:
+                    raise BankIntegrityError(f"bank encoding policy {have} != requested {want}")
+                return
+            if self._read_disk_head()[1].units:
+                raise BankIntegrityError("bank has units but no recorded encoding policy; use a fresh bank dir")
+            _atomic_write(self.policy_path, _canonical_json({**want, "fingerprint": self.fingerprint}))
 
     # ---- manifests / HEAD
 
@@ -1883,15 +2022,24 @@ class KvBankStore:
         sha = self._write_manifest(body)
         return BankManifest(generation, epoch_id, data_version, self.fingerprint, parent, sha, MappingProxyType(dict(units)))
 
-    def _open_head(self) -> BankManifest:
+    def _open_head(self, *, create: bool = True) -> BankManifest:
         if not self.head_path.exists():
+            if not create:
+                raise FileNotFoundError(f"no KV bank HEAD at {self.head_path}")
             genesis = self._new_manifest(generation=0, epoch_id=0, data_version=0, parent=None, units={})
             self._write_head(0, genesis.manifest_sha256)
             return genesis
+        return self._read_disk_head()[1]
+
+    def _read_disk_head(self) -> tuple[dict[str, Any], BankManifest]:
         try:
             head = json.loads(self.head_path.read_bytes())
+        except FileNotFoundError:
+            raise FileNotFoundError(f"no KV bank HEAD at {self.head_path}") from None
         except ValueError as exc:
             raise BankIntegrityError("HEAD is not valid JSON") from exc
+        if not isinstance(head, dict):
+            raise BankIntegrityError("HEAD is not a JSON object")
         if head.get("format") != HEAD_FORMAT:
             raise BankIntegrityError(f"HEAD format {head.get('format')!r}")
         if head.get("fingerprint") != self.fingerprint:
@@ -1901,7 +2049,26 @@ class KvBankStore:
         manifest = self._read_manifest(head["manifest"])
         if manifest.generation != head["generation"]:
             raise BankIntegrityError("HEAD generation does not match its manifest")
-        return manifest
+        return head, manifest
+
+    def refresh(self) -> BankPin:
+        """Adopt the on-disk HEAD if another writer process advanced it; returns the head pin."""
+        with self._write_lock, self._writer_lock():
+            _, disk = self._read_disk_head()
+            cur = self._pub.head()
+            if disk.manifest_sha256 != cur.payload.manifest_sha256:
+                if disk.generation <= cur.version:
+                    raise BankIntegrityError(
+                        f"on-disk HEAD generation {disk.generation} does not advance {cur.version}"
+                    )
+                if disk.epoch_id < cur.epoch or disk.data_version < cur.payload.data_version:
+                    raise BankIntegrityError("on-disk HEAD regresses epoch or data_version")
+                # Another writer may have advanced several generations: adopt the disk head
+                # as a new publication. Pins from the old one stay readable (revocation is the
+                # fence) and can no longer CAS.
+                self._pub = Publication(Pin(disk.epoch_id, disk.generation, disk))
+                self._live.add(disk)
+            return self.head()
 
     # ---- revocation ledger
 
@@ -1918,15 +2085,20 @@ class KvBankStore:
                 found = set()
                 for line in lines[:-1]:  # trailing fragment = torn append, never acknowledged
                     if line.strip():
-                        rec = json.loads(line)
-                        if not _is_sha256(rec.get("source_sha256")):
+                        try:
+                            rec = json.loads(line)
+                        except ValueError as exc:
+                            raise BankIntegrityError("corrupt revocation ledger record") from exc
+                        if not isinstance(rec, dict) or not _is_sha256(rec.get("source_sha256")):
                             raise BankIntegrityError("corrupt revocation ledger record")
                         found.add(rec["source_sha256"])
                 new_rev = self._revoked | found
                 if len(new_rev) != len(self._revoked):
                     self._revocation_gen += 1
                 self._revoked = new_rev
-                self._ledger_size = size
+                # A torn tail may be repaired to the same size with a new record: never cache
+                # a size that ends mid-record (re-read next time instead).
+                self._ledger_size = len(data) if data.endswith(b"\n") or not data else -1
             return self._revoked
 
     def revocation_generation(self) -> int:
@@ -1946,7 +2118,7 @@ class KvBankStore:
         records = b"".join(
             _canonical_json({"source_sha256": s, "reason": str(reason), "ts": ts}) + b"\n" for s in shas
         )
-        with self._ledger_lock:
+        with self._writer_lock(), self._ledger_lock:
             self.ledger_path.touch(exist_ok=True)
             with open(self.ledger_path, "r+b") as f:
                 existing = f.read()
@@ -2038,11 +2210,16 @@ class KvBankStore:
         """CAS a successor generation. Upserts are REVISIONS (old pins keep their old objects)."""
         upserts = dict(upserts or {})
         removals = list(removals)
-        with self._write_lock:
+        with self._write_lock, self._writer_lock():
             cur = self._pub.head()
             if cur is not expected.pin:
                 raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
-            ep = cur.epoch if epoch_id is None else int(epoch_id)
+            _, disk = self._read_disk_head()
+            if disk.manifest_sha256 != cur.payload.manifest_sha256:
+                raise BankConflict(
+                    f"on-disk HEAD is generation {disk.generation} (another writer); refresh() and retry"
+                )
+            ep =cur.epoch if epoch_id is None else int(epoch_id)
             dv = cur.payload.data_version + 1 if data_version is None else int(data_version)
             if ep not in (cur.epoch, cur.epoch + 1):
                 raise ValueError(f"epoch_id {ep} is not a successor of {cur.epoch}")
@@ -2087,6 +2264,12 @@ class KvBankStore:
             cur = self._pub.head()
             if cur is not expected.pin:
                 raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
+            with self._writer_lock():
+                _, disk = self._read_disk_head()
+            if disk.manifest_sha256 != cur.payload.manifest_sha256:
+                # Check BEFORE revoking: a stale withdraw must not revoke a binding that
+                # another writer may have re-bound live.
+                raise BankConflict(f"on-disk HEAD is generation {disk.generation} (another writer); refresh()")
             missing = [u for u in unit_ids if u not in cur.payload.units]
             if missing:
                 raise KeyError(f"units not in generation {cur.version}: {missing}")
@@ -2138,11 +2321,13 @@ class KvBankStore:
     def gc(self) -> dict[str, int]:
         """Delete unreferenced objects/manifests and stray tmp files (writer lock held).
 
-        Roots: HEAD, every manifest still referenced by a live pin, and staged objects.
+        Roots: the on-disk HEAD, this process's HEAD, every manifest still referenced by a live
+        pin, and staged objects. Pins and staged objects of OTHER processes are not visible:
+        run gc only when no other process is using the bank.
         """
         removed = {"objects": 0, "manifests": 0, "tmp": 0}
-        with self._write_lock:
-            roots = [self._pub.head().payload, *list(self._live)]
+        with self._write_lock, self._writer_lock():
+            roots = [self._read_disk_head()[1], self._pub.head().payload, *list(self._live)]
             keep_manifests = {m.manifest_sha256 for m in roots}
             keep_objects = {e.npz_sha256 for m in roots for e in m.units.values()} | self._staged
             for directory, keep, kind in (

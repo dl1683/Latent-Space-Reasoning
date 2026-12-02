@@ -1,10 +1,17 @@
 """CLI entrypoint for the Latent Atlas — usable directly by Antigravity, Claude Code, Codex, or any harness.
 
 Commands:
-  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge]
-  python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json]
+  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge] [--deep --kv-model <snap>]
+  python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap>]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
-  python -m atlas info     <atlas_dir>
+  python -m atlas info     <atlas_dir>  [--deep]
+
+Tier 1 (optional persistent KV checkpoints) lives in `--kv-dir` (default: the bank recorded in
+`<atlas_dir>/tier1.json` at build time, else sibling `<atlas_dir>.kv`). `--kv-model` is a local
+Qwen3 snapshot directory. `maintain` (and an in-place `build`) always reopens the attached bank
+from its HEAD (no model weights) and revokes retired units before the new Tier-0 head is
+published; with `--kv-model` it also encodes the new units. Tier-1 receipts appear in the JSON
+output only when a Tier-1 flag is passed.
 """
 from __future__ import annotations
 
@@ -12,6 +19,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from .chunk import iter_directory_sources
 from .embed import (
@@ -21,7 +29,9 @@ from .embed import (
     discover_default_bge_snapshot,
     discover_default_nomic_snapshot,
 )
-from .engine import Atlas
+from .engine import Atlas, revoke_tier1, sync_tier1
+from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
+from .snapshot import AtlasSnapshot
 
 
 def _make_encoder(name: str, dim: int = 256) -> Encoder:
@@ -74,6 +84,131 @@ def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None) -> Encod
     )
 
 
+# ---------------------------------------------------------------------- Tier 1 helpers
+
+
+TIER1_LINK = "tier1.json"  # in the atlas dir: the Tier-1 bank this atlas is attached to
+
+
+def _default_kv_dir(atlas_dir: Path) -> Path:
+    atlas_dir = Path(atlas_dir)
+    return atlas_dir.parent / f"{atlas_dir.name}.kv"
+
+
+def _linked_kv_dir(atlas_dir: Path) -> Path | None:
+    try:
+        body = json.loads((Path(atlas_dir) / TIER1_LINK).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Unreadable {TIER1_LINK} in {atlas_dir}: {exc} (fail-closed).")
+    if not isinstance(body, dict) or not isinstance(body.get("kv_dir"), str):
+        raise SystemExit(f"Malformed {TIER1_LINK} in {atlas_dir} (fail-closed).")
+    return Path(body["kv_dir"])
+
+
+def _resolve_kv_dir(atlas_dir: Path, explicit: Path | None) -> Path:
+    """Explicit --kv-dir, else the bank recorded at build time, else `<atlas_dir>.kv`.
+
+    An explicit dir that differs from the recorded attachment is refused: retirements must
+    reach the bank that actually holds this atlas's units.
+    """
+    linked = _linked_kv_dir(atlas_dir)
+    if explicit is not None:
+        if linked is not None and linked.resolve() != explicit.resolve():
+            raise SystemExit(
+                f"{atlas_dir} is attached to Tier-1 bank {linked}; refusing --kv-dir {explicit}."
+            )
+        return explicit
+    return linked if linked is not None else _default_kv_dir(atlas_dir)
+
+
+def _link_kv_dir(atlas_dir: Path, kv_dir: Path) -> None:
+    path = Path(atlas_dir) / TIER1_LINK
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"kv_dir": str(Path(kv_dir).resolve())}), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _revoke_replaced(atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path) -> dict[str, Any] | None:
+    """In-place rebuild: revoke every old active binding absent from the new snapshot in the
+    attached bank BEFORE the new Tier-0 manifest is saved (fail closed on a crash)."""
+    if not (Path(atlas_dir) / "manifest.json").exists() or not (kv_dir / "HEAD").exists():
+        return None
+    old = AtlasSnapshot.load(atlas_dir)
+    new_bindings = {new_snapshot._pointer_at(int(u)).binding_sha256 for u in new_snapshot.active_ids}
+    gone = [p for p in (old._pointer_at(int(u)) for u in old.active_ids) if p.binding_sha256 not in new_bindings]
+    return revoke_tier1(KvBankStore.open_existing(kv_dir), gone, reason="atlas build: in-place rebuild")
+
+
+def _make_kv_reader(model_dir: Path) -> NativeKvReader:
+    """Load the local Qwen3 KV reader in the validated chat-sink format."""
+    import torch
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    return NativeKvReader(model_dir, device=device, sink_prefix=CHAT_SINK_PREFIX)
+
+
+def _close_kv_reader(reader: NativeKvReader | None) -> None:
+    if reader is None:
+        return
+    reader.close()
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _kv_model_fingerprint(model_dir: Path) -> str:
+    """Reader fingerprint from tokenizer + files only (no weights loaded)."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    sink_ids = tok(CHAT_SINK_PREFIX, add_special_tokens=True)["input_ids"]
+    return model_fingerprint(model_dir, sink_ids)
+
+
+def _open_or_create_store(kv_dir: Path, reader: NativeKvReader) -> KvBankStore:
+    if (kv_dir / "HEAD").exists():
+        store = KvBankStore.open_existing(kv_dir)
+        if store.fingerprint != reader.fingerprint:
+            raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
+        return store
+    return KvBankStore(kv_dir, fingerprint=reader.fingerprint)
+
+
+def _tier1_info(kv_dir: Path, *, model_dir: Path | None = None) -> dict[str, Any]:
+    if not (kv_dir / "HEAD").exists():
+        return {"kv_dir": str(kv_dir), "present": False}
+    store = KvBankStore.open_existing(kv_dir)
+    head = store.head()
+    info = {
+        "kv_dir": str(kv_dir),
+        "present": True,
+        "fingerprint": store.fingerprint[:16],
+        "generation": head.generation,
+        "epoch_id": head.epoch_id,
+        "data_version": head.data_version,
+        "units": len(head.unit_ids),
+        "revoked_bindings": len(store.revoked()),
+    }
+    if model_dir is not None:
+        info["fingerprint_match"] = _kv_model_fingerprint(model_dir) == store.fingerprint
+    return info
+
+
+def _add_tier1_flags(p: argparse.ArgumentParser, *, deep_help: str) -> None:
+    p.add_argument("--deep", action="store_true", help=deep_help)
+    p.add_argument("--kv-dir", type=Path, default=None, help="Tier-1 KV bank dir (default: <atlas_dir>.kv)")
+    p.add_argument("--kv-model", type=Path, default=None, help="Local Qwen3 snapshot dir for the Tier-1 KV reader")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m atlas", description="Free-flowing Latent Atlas CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -84,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--encoder", choices=("hash", "nomic", "bge"), default="hash")
     p_build.add_argument("--dim", type=int, default=256)
     p_build.add_argument("--no-moments", action="store_true")
+    _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
 
     p_orient = sub.add_parser("orient", help="Orient over an existing Latent Atlas (zero raw file reads)")
     p_orient.add_argument("atlas_dir", type=Path)
@@ -93,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("--quota", type=int, default=4)
     p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge"), default=None)
     p_orient.add_argument("--json", action="store_true", dest="as_json")
+    _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
 
     p_maint = sub.add_parser("maintain", help="Incrementally add, edit, withdraw, sync, enrich, or rotate an Atlas")
     p_maint.add_argument("atlas_dir", type=Path)
@@ -103,38 +240,73 @@ def main(argv: list[str] | None = None) -> int:
     p_maint.add_argument("--enrich", action="store_true")
     p_maint.add_argument("--rotate", action="store_true")
     p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge"), default=None)
+    _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")
     p_info.add_argument("atlas_dir", type=Path)
+    _add_tier1_flags(p_info, deep_help="Also report the Tier-1 KV bank")
 
     args = parser.parse_args(argv)
+    if args.cmd in ("build", "orient") and args.deep and args.kv_model is None:
+        parser.error("--deep requires --kv-model")
+    tier1_flags = args.deep or args.kv_dir is not None or args.kv_model is not None
+    kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
     if args.cmd == "build":
         enc = _make_encoder(args.encoder, dim=args.dim)
-        atlas = Atlas.build_directory(
-            args.corpus_dir, encoder=enc, enable_moments=not args.no_moments
-        )
+        tier1 = args.deep or args.kv_model is not None
+        if tier1:
+            sources = iter_directory_sources(str(args.corpus_dir))
+            atlas = Atlas(
+                AtlasSnapshot.build_from_sources(sources, enc, enable_moments=not args.no_moments), enc
+            )
+        else:
+            atlas = Atlas.build_directory(
+                args.corpus_dir, encoder=enc, enable_moments=not args.no_moments
+            )
+        replaced = _revoke_replaced(args.out, atlas.snapshot, kv_dir)
         manifest = atlas.save(args.out)
         rep = atlas.snapshot.drift_report()
-        print(
-            json.dumps(
-                {
-                    "manifest": str(manifest),
-                    "encoder_id": atlas.snapshot.encoder_id,
-                    "epoch_id": rep.epoch_id,
-                    "data_version": rep.data_version,
-                    "active_units": rep.active_units,
-                    "sources": len(atlas.snapshot.source_to_units),
-                },
-                indent=2,
-            )
-        )
+        out: dict[str, Any] = {
+            "manifest": str(manifest),
+            "encoder_id": atlas.snapshot.encoder_id,
+            "epoch_id": rep.epoch_id,
+            "data_version": rep.data_version,
+            "active_units": rep.active_units,
+            "sources": len(atlas.snapshot.source_to_units),
+        }
+        if tier1:
+            reader = _make_kv_reader(args.kv_model)
+            try:
+                store = _open_or_create_store(kv_dir, reader)
+                _link_kv_dir(args.out, kv_dir)
+                out["tier1"] = sync_tier1(atlas.snapshot, store, reader, sources_text=dict(sources))
+                out["tier1"]["kv_dir"] = str(kv_dir)
+            finally:
+                _close_kv_reader(reader)
+        if replaced is not None and tier1_flags:
+            out.setdefault("tier1", {"kv_dir": str(kv_dir)})["replaced"] = replaced
+        print(json.dumps(out, indent=2))
         return 0
 
     if args.cmd == "orient":
         enc = _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
-        atlas = Atlas.load(args.atlas_dir, encoder=enc)
-        res = atlas.orient(args.query, k=args.k, steps=args.steps, transport_quota=args.quota)
+        reader = None
+        try:
+            if args.deep:
+                if not (kv_dir / "HEAD").exists():
+                    raise SystemExit(f"--deep: no Tier-1 bank at {kv_dir} (build with --deep first).")
+                store = KvBankStore.open_existing(kv_dir)
+                reader = _make_kv_reader(args.kv_model)
+                if store.fingerprint != reader.fingerprint:
+                    raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
+                atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
+                res = atlas.orient(args.query, k=args.k, deep=True)
+            else:
+                atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                res = atlas.orient(args.query, k=args.k, steps=args.steps, transport_quota=args.quota)
+        finally:
+            _close_kv_reader(reader)
         if args.as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
@@ -149,62 +321,86 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "maintain":
         enc = _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
-        atlas = Atlas.load(args.atlas_dir, encoder=enc)
-        adds: list[tuple[str, bytes]] = []
-        withdraws: list[str] = list(args.withdraw)
-        if args.sync is not None:
-            from .chunk import sha256_bytes
+        reader = None
+        try:
+            store = KvBankStore.open_existing(kv_dir) if (kv_dir / "HEAD").exists() else None
+            if args.deep or args.kv_model is not None:
+                if args.kv_model is None:
+                    parser.error("--deep requires --kv-model")
+                reader = _make_kv_reader(args.kv_model)
+                if store is None:
+                    store = KvBankStore(kv_dir, fingerprint=reader.fingerprint)
+                elif store.fingerprint != reader.fingerprint:
+                    raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
+                _link_kv_dir(args.atlas_dir, kv_dir)
+            atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
+            adds: list[tuple[str, bytes]] = []
+            withdraws: list[str] = list(args.withdraw)
+            live_sources: dict[str, bytes] = {}
+            if args.sync is not None:
+                from .chunk import sha256_bytes
 
-            live_sources = dict(iter_directory_sources(str(args.sync)))
-            # Existing source -> source_version (first 16 hex of full-file sha256)
-            existing_ver: dict[str, str] = {}
-            for sid, uids in atlas.snapshot.source_to_units.items():
-                if uids:
-                    existing_ver[sid] = atlas.snapshot.pointers[uids[0]].source_version
-            for sid, raw in live_sources.items():
-                cur_ver = sha256_bytes(raw)[:16]
-                if existing_ver.get(sid) != cur_ver:
-                    adds.append((sid, raw))
-            for sid in existing_ver:
-                if sid not in live_sources:
-                    withdraws.append(sid)
-        base = args.root.resolve() if args.root else None
-        for p in args.add:
-            rp = p.resolve()
-            if rp.is_dir():
-                adds.extend(iter_directory_sources(str(rp)))
-            elif rp.is_file():
-                sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
-                adds.append((sid, rp.read_bytes()))
-        rep = atlas.maintain(
-            add_or_edit_sources=adds,
-            withdraw_sources=withdraws,
-            enrich=args.enrich,
-            rotate_epoch=args.rotate,
-        )
-        if args.sync is not None and not args.rotate and rep.recommend_rotate:
-            rep = atlas.maintain(rotate_epoch=True)
-        atlas.save(args.atlas_dir)
-        print(json.dumps(rep.__dict__, indent=2))
+                live_sources = dict(iter_directory_sources(str(args.sync)))
+                # Existing source -> source_version (first 16 hex of full-file sha256)
+                existing_ver: dict[str, str] = {}
+                for sid, uids in atlas.snapshot.source_to_units.items():
+                    if uids:
+                        existing_ver[sid] = atlas.snapshot.pointers[uids[0]].source_version
+                for sid, raw in live_sources.items():
+                    cur_ver = sha256_bytes(raw)[:16]
+                    if existing_ver.get(sid) != cur_ver:
+                        adds.append((sid, raw))
+                for sid in existing_ver:
+                    if sid not in live_sources:
+                        withdraws.append(sid)
+            base = args.root.resolve() if args.root else None
+            for p in args.add:
+                rp = p.resolve()
+                if rp.is_dir():
+                    adds.extend(iter_directory_sources(str(rp)))
+                elif rp.is_file():
+                    sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
+                    adds.append((sid, rp.read_bytes()))
+            rep = atlas.maintain(
+                add_or_edit_sources=adds,
+                withdraw_sources=withdraws,
+                enrich=args.enrich,
+                rotate_epoch=args.rotate,
+            )
+            revocation = atlas.last_tier1_revocation
+            if args.sync is not None and not args.rotate and rep.recommend_rotate:
+                rep = atlas.maintain(rotate_epoch=True)
+            atlas.save(args.atlas_dir)
+            out: dict[str, Any] = dict(rep.__dict__)
+            # Revocation is automatic whenever a bank is attached; the receipt is opt-in so
+            # plain `maintain` keeps its JSON shape.
+            if store is not None and tier1_flags:
+                tier1: dict[str, Any] = {"kv_dir": str(kv_dir), "revocation": revocation}
+                if reader is not None:
+                    tier1["sync"] = sync_tier1(
+                        atlas.snapshot, store, reader, sources_text={**live_sources, **dict(adds)}
+                    )
+                out["tier1"] = tier1
+        finally:
+            _close_kv_reader(reader)
+        print(json.dumps(out, indent=2))
         return 0
 
     if args.cmd == "info":
         meta = json.loads((args.atlas_dir / "manifest.json").read_text(encoding="utf-8"))
-        print(
-            json.dumps(
-                {
-                    "format": meta.get("format"),
-                    "encoder_id": meta.get("encoder_id"),
-                    "dim": meta.get("dim"),
-                    "epoch_id": meta.get("epoch_id"),
-                    "data_version": meta.get("data_version"),
-                    "total_unit_records": meta.get("n_units", len(meta.get("pointers", []))),
-                    "epoch_unit_count": meta.get("epoch_unit_count"),
-                    "retired_in_epoch": meta.get("retired_in_epoch"),
-                },
-                indent=2,
-            )
-        )
+        out = {
+            "format": meta.get("format"),
+            "encoder_id": meta.get("encoder_id"),
+            "dim": meta.get("dim"),
+            "epoch_id": meta.get("epoch_id"),
+            "data_version": meta.get("data_version"),
+            "total_unit_records": meta.get("n_units", len(meta.get("pointers", []))),
+            "epoch_unit_count": meta.get("epoch_unit_count"),
+            "retired_in_epoch": meta.get("retired_in_epoch"),
+        }
+        if tier1_flags:
+            out["tier1"] = _tier1_info(kv_dir, model_dir=args.kv_model)
+        print(json.dumps(out, indent=2))
         return 0
 
     return 1

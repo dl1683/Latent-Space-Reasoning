@@ -19,15 +19,19 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping as _MappingABC, Set as _SetABC
+import contextlib
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 import shutil
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
+import uuid
 
 import numpy as np
 
@@ -62,6 +66,139 @@ class Pointer:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def binding_sha256(self) -> str:
+        """Content-and-identity binding of this unit for Tier-1 custody.
+
+        sha256 over the canonical JSON of (unit_id, source_id, source_version, byte_start,
+        byte_end, sha256). Unit ids are append-only and never reused, so identical span bytes
+        in two files (or a file withdrawn and re-added) bind differently, and revoking one
+        binding never blocks another. Epoch rotation does not change it (epoch_id and
+        data_version are excluded: latent KV content depends only on the span).
+        """
+        payload = json.dumps(
+            ["atlas-pointer-binding-v1", int(self.unit_id), self.source_id, self.source_version,
+             int(self.byte_start), int(self.byte_end), self.sha256],
+            separators=(",", ":"), ensure_ascii=True,
+        )
+        return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+# ----------------------------------------------------------------------
+# Cross-process save lock (one writer per atlas directory)
+# ----------------------------------------------------------------------
+
+_SAVE_LOCK_NAME = ".atlas-save.lock"
+_PROCESS_SAVE_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _try_os_lock(fd: int) -> bool:
+    """Non-blocking exclusive OS lock on byte 0 (released by the OS if the process dies)."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _os_unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _save_lock(directory: str | Path, *, timeout_s: float = 120.0) -> Iterator[None]:
+    """Serialize savers of one atlas directory across threads AND processes.
+
+    The lock file is never deleted (deleting a lock file races with waiters); a crashed
+    holder's OS lock is released by the kernel, so there is no stale-lock state.
+    Raises TimeoutError if the lock is not acquired within `timeout_s`.
+    """
+    root = Path(directory)
+    key = os.path.normcase(str(root.resolve()))
+    with _PROCESS_SAVE_LOCKS_GUARD:
+        tlock = _PROCESS_SAVE_LOCKS.setdefault(key, threading.Lock())
+    deadline = time.monotonic() + max(float(timeout_s), 0.0)
+    if not tlock.acquire(timeout=max(float(timeout_s), 0.0)):
+        raise TimeoutError(f"atlas save lock busy (in-process): {root}")
+    try:
+        fd = os.open(str(root / _SAVE_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            while not _try_os_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"atlas save lock busy (another process): {root}")
+                time.sleep(0.02)
+            try:
+                yield
+            finally:
+                _os_unlock(fd)
+        finally:
+            os.close(fd)
+    finally:
+        tlock.release()
+
+
+_ARRAYS_GRACE_S = 120.0  # superseded column sets outlive their supersession by this long
+
+
+class SnapshotConflict(RuntimeError):
+    """save() refused: the directory was republished after this snapshot was loaded/saved."""
+
+
+def _disk_key(directory: str | Path) -> str:
+    return os.path.normcase(str(Path(directory).resolve()))
+
+
+def _read_published_arrays(final: Path) -> tuple[str | None, dict[str, float], bool]:
+    """(arrays_dir, retained {dir: superseded_ts}, readable) of the published manifest.
+
+    A missing manifest is readable with no column set; a v1 manifest has no arrays_dir.
+    """
+    try:
+        meta = json.loads(final.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, {}, True
+    except (OSError, ValueError):
+        return None, {}, False
+    if not isinstance(meta, dict):
+        return None, {}, False
+    prev = meta.get("arrays_dir")
+    raw = meta.get("retained_arrays")
+    retained: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for d, ts in raw.items():
+            if isinstance(d, str) and d.startswith("arrays_") and isinstance(ts, (int, float)):
+                retained[d] = float(ts)
+    return (str(prev) if prev is not None else None), retained, True
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
+    """os.replace that tolerates Windows sharing violations from concurrent manifest readers."""
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.02)
 
 
 @dataclass(frozen=True)
@@ -601,6 +738,9 @@ class AtlasSnapshot:
                 _frozen_ver_len=len(self._ver_names),
                 _frozen_has_moments=self.moments is not None,
                 _frozen_moments=None,
+                # Independent save lineage: the view must not inherit the live writer's
+                # later CAS tokens (that would let a stale view restore withdrawn units).
+                _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
             )
             view.__dict__.update(state)
             self._shared = set(_COW_FIELDS)
@@ -1583,11 +1723,6 @@ class AtlasSnapshot:
                 arrays["whiten_w0"] = np.asarray(self.whiten_w0, dtype=np.float32)
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
-            adir = out / arrays_dir
-            adir.mkdir()
-            for name, arr in arrays.items():
-                np.save(adir / f"{name}.npy", np.ascontiguousarray(arr), allow_pickle=False)
-
             meta = {
                 "format": FORMAT_V2,
                 "arrays_dir": arrays_dir,
@@ -1604,21 +1739,75 @@ class AtlasSnapshot:
                 "src_names": self._src_names[:n_src],
                 "ver_names": self._ver_names[:n_ver],
             }
-            tmp = out / "manifest.json.tmp"
             final = out / "manifest.json"
-            tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
-            tmp.replace(final)
-
-            # Best-effort cleanup of superseded column sets (may be mmapped elsewhere)
-            for old in out.glob("arrays_*"):
-                if old.is_dir() and old.name != arrays_dir:
-                    shutil.rmtree(old, ignore_errors=True)
-            legacy = out / "arrays.npz"
-            if legacy.exists():
+            # One writer per directory across threads and processes: column write, manifest
+            # swap, and pruning all happen under the lock, so no saver can prune another
+            # saver's not-yet-published column set.
+            with _save_lock(out):
+                key = _disk_key(out)
+                bases = self.__dict__.setdefault("_disk_bases", {})
+                prev_dir, retained, readable = _read_published_arrays(final)
+                # CAS against the manifest this instance loaded or last saved: a stale
+                # instance must never roll back another writer's publication (e.g. restore
+                # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
+                base = bases.get(key)
+                if base is not None and (not readable or prev_dir != base):
+                    raise SnapshotConflict(
+                        f"{out} was republished by another writer (on disk {prev_dir!r}, this "
+                        f"snapshot is based on {base!r}); reload before saving"
+                    )
+                # Superseded column sets stay for `_ARRAYS_GRACE_S` after being superseded, so
+                # any reader that pinned them finishes loading (a time-bounded read lease).
+                adir = out / arrays_dir
+                adir.mkdir()
+                for name, arr in arrays.items():
+                    np.save(adir / f"{name}.npy", np.ascontiguousarray(arr), allow_pickle=False)
+                # Timestamped right before the swap, so a slow column write cannot eat the
+                # predecessor's grace window.
+                now = time.time()
+                retained = {
+                    d: ts for d, ts in retained.items()
+                    if now - ts < _ARRAYS_GRACE_S and (out / d).is_dir()
+                }
+                if prev_dir is not None:
+                    retained[prev_dir] = now
+                meta["retained_arrays"] = retained
+                tmp = out / f"manifest.{os.getpid()}.{uuid.uuid4().hex}.tmp"
                 try:
-                    legacy.unlink()
-                except OSError:
-                    pass
+                    tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+                    _replace_with_retry(tmp, final)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
+                    raise
+                bases[key] = arrays_dir
+
+                # Prune only when the predecessor manifest was readable (otherwise its
+                # column set is unknown). Keep ours, the predecessor, and every set within
+                # its grace window. A set is renamed aside before deletion, so a set that is
+                # still mapped (Windows) is skipped whole instead of half-deleted.
+                if readable:
+                    keep = {arrays_dir, *retained}
+                    for old in out.glob("arrays_*"):
+                        if old.is_dir() and old.name not in keep:
+                            trash = out / f".trash_{old.name}_{uuid.uuid4().hex[:8]}"
+                            try:
+                                os.rename(old, trash)
+                            except OSError:
+                                continue
+                            shutil.rmtree(trash, ignore_errors=True)
+                    for trash in out.glob(".trash_arrays_*"):
+                        shutil.rmtree(trash, ignore_errors=True)
+                # Every saver holds the lock, so any other tmp manifest is a crashed leftover.
+                for stale in (*out.glob("manifest.*.tmp"), out / "manifest.json.tmp"):
+                    with contextlib.suppress(OSError):
+                        stale.unlink()
+                legacy = out / "arrays.npz"
+                if legacy.exists():
+                    try:
+                        legacy.unlink()
+                    except OSError:
+                        pass
             return final
 
     @classmethod
@@ -1634,7 +1823,28 @@ class AtlasSnapshot:
         With mmap=True the large v2 columns are opened as read-only memory maps and are
         copied into memory on the first maintain(). On Windows a mapped directory cannot
         be deleted while the snapshot is alive.
+
+        A concurrent save() may publish a new manifest and prune the column set this load
+        pinned; the resulting FileNotFoundError (or a Windows sharing violation on the
+        manifest swap) triggers exactly one clean retry from a fresh manifest read.
         """
+        for attempt in (0, 1):
+            try:
+                return cls._load_once(directory, edge_scorer=edge_scorer, mmap=mmap)
+            except (FileNotFoundError, PermissionError):
+                if attempt:
+                    raise
+                time.sleep(0.05)
+        raise AssertionError("unreachable")
+
+    @classmethod
+    def _load_once(
+        cls,
+        directory: str | Path,
+        *,
+        edge_scorer: EdgeScorerFn | None,
+        mmap: bool,
+    ) -> "AtlasSnapshot":
         root = Path(directory)
         meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         snap = cls(
@@ -1660,6 +1870,8 @@ class AtlasSnapshot:
         if meta.get("format") == FORMAT_V2:
             anchors = snap._load_v2(root, meta, mmap=mmap)
             has_moments = bool(meta.get("has_moments", True))
+            # save() CASes against the column set this load pinned.
+            snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = str(meta["arrays_dir"])
         else:
             anchors = snap._load_v1(root, meta)
             has_moments = True
