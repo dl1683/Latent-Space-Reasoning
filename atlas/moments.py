@@ -182,6 +182,55 @@ class MomentForest:
         self._blocks: dict[Hashable, _BlockMoment] = {}
         self._unit_paths: dict[str, tuple[Hashable, ...]] = {}
         self._unit_contributions: dict[str, bytes] = {}
+        self._shared_blocks: set[Hashable] = set()
+        self._unit_paths_shared = False
+        self._unit_contributions_shared = False
+
+    def fork(self) -> "MomentForest":
+        """Return a cheap mutable fork; copy block accumulators only when written.
+
+        The epoch feature maps are immutable. The fork gets its own block table,
+        while untouched block arrays and membership maps are shared until the
+        first update. This lets a snapshot candidate stage a small maintenance
+        delta without copying every corpus moment.
+        """
+        fork = object.__new__(MomentForest)
+        fork.key_map = self.key_map
+        fork.query_map = self.query_map
+        fork.value_dim = self.value_dim
+        fork.mass_epsilon = self.mass_epsilon
+        fork._blocks = dict(self._blocks)
+        fork._unit_paths = self._unit_paths
+        fork._unit_contributions = self._unit_contributions
+
+        shared = set(self._blocks)
+        self._shared_blocks.update(shared)
+        self._unit_paths_shared = True
+        self._unit_contributions_shared = True
+        fork._shared_blocks = shared
+        fork._unit_paths_shared = True
+        fork._unit_contributions_shared = True
+        return fork
+
+    def _own_block(self, block_id: Hashable) -> None:
+        if block_id not in self._shared_blocks:
+            return
+        moment = self._blocks.get(block_id)
+        if moment is not None:
+            self._blocks[block_id] = _BlockMoment(
+                total=moment.total.copy(),
+                mass=moment.mass.copy(),
+                count=moment.count,
+            )
+        self._shared_blocks.discard(block_id)
+
+    def _own_unit_maps(self) -> None:
+        if self._unit_paths_shared:
+            self._unit_paths = dict(self._unit_paths)
+            self._unit_paths_shared = False
+        if self._unit_contributions_shared:
+            self._unit_contributions = dict(self._unit_contributions)
+            self._unit_contributions_shared = False
 
     @property
     def active_count(self) -> int:
@@ -213,6 +262,10 @@ class MomentForest:
         value = self._validate_value(value_vector)
         contribution = np.outer(key_features, value)
 
+        # Detach metadata before any accumulator write so allocation failures
+        # cannot leave shared parent/child membership out of sync.
+        self._own_unit_maps()
+
         for block_id in path:
             moment = self._blocks.get(block_id)
             if moment is None:
@@ -221,6 +274,9 @@ class MomentForest:
                     mass=np.zeros(self.key_map.output_dim, dtype=np.float64),
                 )
                 self._blocks[block_id] = moment
+            else:
+                self._own_block(block_id)
+                moment = self._blocks[block_id]
             moment.total += contribution
             moment.mass += key_features
             moment.count += 1
@@ -255,6 +311,11 @@ class MomentForest:
             moment = self._blocks.get(block_id)
             if moment is None or moment.count <= 0:
                 raise RuntimeError(f"corrupt block membership for {unit_id}")
+
+        # Detach all touched state before subtracting any contribution.
+        self._own_unit_maps()
+        for block_id in path:
+            self._own_block(block_id)
 
         for block_id in path:
             moment = self._blocks[block_id]

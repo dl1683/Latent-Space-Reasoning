@@ -120,7 +120,7 @@ def _grow(arr: np.ndarray, need: int, fill: Any = 0) -> np.ndarray:
     """Return arr (or an amortized-doubled copy) with leading capacity >= need."""
     cap = arr.shape[0]
     if need <= cap:
-        return arr
+        return arr if arr.flags.writeable else np.array(arr)
     new_cap = max(int(need), 2 * cap, 16)
     out = np.full((new_cap,) + arr.shape[1:], fill, dtype=arr.dtype)
     out[:cap] = arr
@@ -607,6 +607,53 @@ class AtlasSnapshot:
             self._plist_shared = True
             self._owned_terms = set()
             return view
+
+    def _fork_mutable(self) -> "AtlasSnapshot":
+        """Create a cheap mutable candidate for transactional maintenance.
+
+        Append-only columns and untouched graph/posting containers stay shared;
+        fields that maintenance may rewrite below the current unit count detach
+        on first write. Small lookup tables and counters are copied eagerly, and
+        the additive moment forest has its own block-level copy-on-write fork.
+        The caller must hold ``_lock`` until it either adopts or discards the
+        candidate.
+        """
+        if self.frozen:
+            raise TypeError("frozen AtlasSnapshot views are read-only")
+        state = dict(self.__dict__)
+        for name in (
+            "_frozen_vocab_len", "_frozen_src_len", "_frozen_ver_len",
+            "_frozen_has_moments", "_frozen_moments",
+        ):
+            state.pop(name, None)
+        state.update(
+            _lock=self._lock,
+            _shared=set(_COW_FIELDS) - {"source_to_units"},
+            _plist_shared=True,
+            _owned_terms=set(),
+            build_timings=dict(self.build_timings),
+            _live_x_sum=self._live_x_sum.copy(),
+            _term_source_counts=Counter(self._term_source_counts),
+            _src_names=list(self._src_names),
+            _src_lookup=dict(self._src_lookup),
+            _ver_names=list(self._ver_names),
+            _ver_lookup=dict(self._ver_lookup),
+            _vocab=list(self._vocab),
+            _vocab_lookup=dict(self._vocab_lookup),
+            # Maintenance removes old source entries and appends only to new
+            # entries; existing per-source lists are never mutated in place.
+            source_to_units=defaultdict(list, self.source_to_units),
+            moments=self.moments.fork() if self.moments is not None else None,
+        )
+        candidate = object.__new__(AtlasSnapshot)
+        candidate.__dict__.update(state)
+        return candidate
+
+    def _adopt_mutable(self, candidate: "AtlasSnapshot") -> None:
+        """Commit a successful candidate while preserving this snapshot object."""
+        if candidate.frozen or candidate._lock is not self._lock:
+            raise ValueError("candidate must be a mutable fork of this snapshot")
+        self.__dict__ = candidate.__dict__
 
     def _has_moments(self) -> bool:
         return self.moments is not None
@@ -1095,10 +1142,48 @@ class AtlasSnapshot:
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        with self._lock:
+            candidate = self._fork_mutable()
+            report = candidate._maintain_in_place(
+                add_or_edit_sources=add_or_edit_sources,
+                withdraw_sources=withdraw_sources,
+                encoder=encoder,
+                max_subspans=max_subspans,
+                min_bytes=min_bytes,
+                max_bytes=max_bytes,
+                enrich=enrich,
+                rotate_epoch=rotate_epoch,
+                new_edge_scorer=new_edge_scorer,
+            )
+            if (
+                candidate.epoch_id != self.epoch_id
+                or candidate.data_version != self.data_version
+            ):
+                self._adopt_mutable(candidate)
+            return report
+
+    def _maintain_in_place(
+        self,
+        *,
+        add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
+        withdraw_sources: Sequence[str] = (),
+        encoder: Encoder | None = None,
+        max_subspans: int = 4,
+        min_bytes: int = 300,
+        max_bytes: int = 1024,
+        enrich: bool = False,
+        rotate_epoch: bool = False,
+        new_edge_scorer: EdgeScorerFn | None = None,
+    ) -> MaintenanceReport:
+        """Apply maintenance to a private candidate; callers own rollback."""
+        if self.frozen:
+            raise TypeError("frozen AtlasSnapshot views are read-only")
         if add_or_edit_sources and encoder is None:
             raise ValueError("encoder is required when adding or editing sources")
         with self._lock:
-            self._ensure_writable()
+            # Avoid eagerly copying every read-only mmap column. Rewritten rows
+            # detach through _own(); append-only columns detach in _grow only
+            # when the current mapping is read-only or lacks the needed capacity.
             v_start = self.data_version
 
             # Pre-stage and validate ALL replacement chunks + embeddings BEFORE mutating

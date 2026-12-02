@@ -322,7 +322,8 @@ class Atlas:
         with self._maintenance_lock:
             expected = self._publication.head()
             with self.snapshot._lock:
-                report = self.snapshot.maintain(
+                candidate = self.snapshot._fork_mutable()
+                report = candidate._maintain_in_place(
                     add_or_edit_sources=add_or_edit_sources,
                     withdraw_sources=withdraw_sources,
                     encoder=self.encoder if add_or_edit_sources else None,
@@ -336,13 +337,23 @@ class Atlas:
                     or report.data_version != expected.payload.data_version
                 )
                 if changed:
-                    replacement_state = _capture_engine_pin(self.snapshot)
+                    # Pin capture can allocate and validate many providers. Keep
+                    # the live snapshot untouched until that entire step succeeds.
+                    replacement_state = _capture_engine_pin(candidate)
                     replacement = Pin(
                         replacement_state.epoch_id,
                         expected.version + 1,
                         replacement_state,
                     )
-                    if not self._publication.publish(expected, replacement):
+                    previous_state = self.snapshot.__dict__
+                    self.snapshot._adopt_mutable(candidate)
+                    try:
+                        published = self._publication.publish(expected, replacement)
+                    except BaseException:
+                        self.snapshot.__dict__ = previous_state
+                        raise
+                    if not published:
+                        self.snapshot.__dict__ = previous_state
                         raise RuntimeError(
                             "Atlas publication head changed during serialized maintenance"
                         )

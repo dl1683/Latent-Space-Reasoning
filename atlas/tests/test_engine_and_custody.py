@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -65,6 +66,32 @@ def _view_digest(v: AtlasSnapshot) -> str:
         sorted(v.active_ids),
     )).encode())
     return h.hexdigest()
+
+
+def _moment_state(v: AtlasSnapshot):
+    if v.moments is None:
+        return None
+    return {
+        "blocks": {
+            block_id: v.moments.block_state(block_id)
+            for block_id in v.moments.block_ids
+        },
+        "paths": dict(v.moments._unit_paths),
+        "contributions": dict(v.moments._unit_contributions),
+    }
+
+
+def _assert_moment_state(test: unittest.TestCase, snap: AtlasSnapshot, expected) -> None:
+    actual = _moment_state(snap)
+    test.assertEqual(actual["paths"], expected["paths"])
+    test.assertEqual(actual["contributions"], expected["contributions"])
+    test.assertEqual(set(actual["blocks"]), set(expected["blocks"]))
+    for block_id, before in expected["blocks"].items():
+        after = actual["blocks"][block_id]
+        assert before is not None and after is not None
+        np.testing.assert_array_equal(after[0], before[0])
+        np.testing.assert_array_equal(after[1], before[1])
+        test.assertEqual(after[2], before[2])
 
 
 class TestChunkingAndCustody(unittest.TestCase):
@@ -539,6 +566,21 @@ class TestSaveReloadParity(unittest.TestCase):
             {t: dict(pl) for t, pl in snap.postings.items()},
         )
 
+    def test_readonly_mmap_snapshot_can_stage_add_and_withdraw(self) -> None:
+        enc = HashingEncoder(dim=64, seed=34)
+        original = AtlasSnapshot.build_from_sources(_corpus(6), enc)
+        with tempfile.TemporaryDirectory() as td:
+            original.save(td)
+            mapped = AtlasSnapshot.load(td, mmap=True)
+            atlas = Atlas(mapped, enc)
+            added = atlas.maintain(
+                add_or_edit_sources=[("fresh.txt", b"A newly added routing ledger entry.")]
+            )
+            self.assertEqual(added.active_units, 7)
+            withdrawn = atlas.maintain(withdraw_sources=["doc_00.txt"])
+            self.assertEqual(withdrawn.active_units, 6)
+            self.assertNotIn("doc_00.txt", atlas.snapshot.source_to_units)
+
     def test_whitened_snapshot_save_reload_and_default_unchanged(self) -> None:
         enc = HashingEncoder(dim=64, seed=33)
         plain = AtlasSnapshot.build_from_sources(_corpus(), enc)
@@ -658,6 +700,84 @@ class TestSaveReloadParity(unittest.TestCase):
         self.assertEqual(atlas.snapshot._n_active, 2)
         self.assertEqual(atlas.head().payload.n_active, 2)
         self.assertEqual(atlas.snapshot.data_version, 1)
+
+    def test_p0_snapshot_maintain_failure_after_edit_is_atomic(self) -> None:
+        enc = HashingEncoder(dim=32, seed=8)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")],
+            enc,
+        )
+        before = _view_digest(snap)
+        moments_before = _moment_state(snap)
+
+        with patch.object(snap, "_build_edges_for_units", side_effect=RuntimeError("injected edge failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected edge failure"):
+                snap.maintain(
+                    add_or_edit_sources=[("a.py", b"replacement alpha zeta")],
+                    encoder=enc,
+                )
+
+        self.assertEqual(_view_digest(snap), before)
+        _assert_moment_state(self, snap, moments_before)
+
+    def test_p0_maintain_edge_failure_preserves_snapshot_head_and_save(self) -> None:
+        enc = HashingEncoder(dim=32, seed=9)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")],
+            enc,
+        )
+        atlas = Atlas(snap, enc)
+        head_before = atlas.head()
+        snapshot_before = _view_digest(atlas.snapshot)
+        moments_before = _moment_state(atlas.snapshot)
+
+        with patch.object(
+            atlas.snapshot,
+            "_build_edges_for_units",
+            side_effect=RuntimeError("injected edge failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected edge failure"):
+                atlas.maintain(
+                    add_or_edit_sources=[("a.py", b"replacement alpha zeta")]
+                )
+
+        self.assertIs(atlas.head(), head_before)
+        self.assertEqual(_view_digest(atlas.snapshot), snapshot_before)
+        _assert_moment_state(self, atlas.snapshot, moments_before)
+        with tempfile.TemporaryDirectory() as td:
+            atlas.save(td)
+            reloaded = AtlasSnapshot.load(td)
+        self.assertEqual(reloaded.data_version, head_before.payload.data_version)
+        self.assertEqual(tuple(sorted(reloaded.active_ids)), (0, 1))
+        self.assertEqual(_view_digest(reloaded), snapshot_before)
+        _assert_moment_state(self, reloaded, moments_before)
+
+    def test_p0_maintain_pin_capture_failure_preserves_snapshot_and_head(self) -> None:
+        import atlas.engine as engine_module
+
+        enc = HashingEncoder(dim=32, seed=10)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")],
+            enc,
+        )
+        atlas = Atlas(snap, enc)
+        head_before = atlas.head()
+        snapshot_before = _view_digest(atlas.snapshot)
+        moments_before = _moment_state(atlas.snapshot)
+
+        with patch.object(
+            engine_module,
+            "_capture_engine_pin",
+            side_effect=RuntimeError("injected pin capture failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected pin capture failure"):
+                atlas.maintain(
+                    add_or_edit_sources=[("a.py", b"replacement alpha zeta")]
+                )
+
+        self.assertIs(atlas.head(), head_before)
+        self.assertEqual(_view_digest(atlas.snapshot), snapshot_before)
+        _assert_moment_state(self, atlas.snapshot, moments_before)
 
     def test_p1_edge_budget_zero_returns_partial_instead_of_crashing(self) -> None:
         enc = HashingEncoder(dim=32, seed=11)

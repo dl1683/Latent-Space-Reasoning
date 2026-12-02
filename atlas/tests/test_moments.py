@@ -136,6 +136,29 @@ class MomentForestTests(unittest.TestCase):
         np.testing.assert_array_equal(after[1], before[1])
         self.assertEqual(after[2], before[2])
 
+    def test_forked_forest_detaches_touched_blocks_and_membership(self) -> None:
+        parent = self.forest
+        fork = parent.fork()
+        parent_before = {
+            block_id: parent.block_state(block_id) for block_id in parent.block_ids
+        }
+        self.assertIs(parent._blocks["root"], fork._blocks["root"])
+
+        fork.remove(self.units[0][0], self.units[0][2], self.units[0][3])
+        fork.add("u4", ("root", "right", "leaf-2"), [0.2, 0.8], [2.0, 1.0])
+
+        self.assertEqual(parent.active_count, 3)
+        self.assertEqual(fork.active_count, 3)
+        self.assertNotIn("u4", parent._unit_paths)
+        self.assertIn("u4", fork._unit_paths)
+        self.assertIsNot(parent._blocks["root"], fork._blocks["root"])
+        for block_id, expected in parent_before.items():
+            actual = parent.block_state(block_id)
+            assert expected is not None and actual is not None
+            np.testing.assert_array_equal(actual[0], expected[0])
+            np.testing.assert_array_equal(actual[1], expected[1])
+            self.assertEqual(actual[2], expected[2])
+
     def test_multivector_value_transform(self) -> None:
         vectors = np.asarray([[1.0, 3.0], [3.0, 5.0]])
         np.testing.assert_array_equal(mean_multivector_value(vectors), [2.0, 4.0])
