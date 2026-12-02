@@ -823,10 +823,18 @@ def _burst_elapsed_s(guard: Any, fallback_t0: float) -> float:
     return time.perf_counter() - fallback_t0
 
 
-def _sync_pace(guard: Any, device: Any, *, sleep_s: float = 1.5, cap_s: float = 60.0, reserve_s: float = 25.0) -> None:
-    import torch
+def _sync_pace(
+    guard: Any,
+    device: Any,
+    *,
+    sleep_s: float = 1.5,
+    cap_s: float = 60.0,
+    reserve_s: float = 25.0,
+    sync: bool = True,
+) -> None:
+    if sync and device.type == "cuda":
+        import torch
 
-    if device.type == "cuda":
         torch.cuda.synchronize(device)
     if guard is not None:
         wait_cap = min(float(cap_s), max(0.0, _burst_remaining_s(guard) - float(reserve_s)))
@@ -846,9 +854,12 @@ def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
 
 def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, guard: Any, device: Any,
              per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8,
-             active: list[bool] | None = None) -> None:
+             item_sleep_s: float = 0.0, active: list[bool] | None = None) -> None:
     """Run fn over items in thermal bursts capped by count and BURST_FILL of the guard's burst deadline;
     `_maybe_burst` rests `_duty_rest` after every burst."""
+    sleep_s = float(item_sleep_s)
+    if not math.isfinite(sleep_s) or sleep_s < 0.0 or sleep_s > 2.0:
+        raise ValueError("item_sleep_s must be finite and in [0, 2.0]")
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
     pos = 0
     while pos < len(items):
@@ -865,8 +876,17 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
                 fn(items[pos])
                 pos += 1
                 done += 1
+                synced = False
+                if device.type == "cuda" and sleep_s > 0.0:
+                    import torch
+
+                    torch.cuda.synchronize(device)
+                    synced = True
+                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
+                    if rem_cap > 0.0:
+                        time.sleep(min(sleep_s, rem_cap))
                 if done % pace_every == 0:
-                    _sync_pace(guard, device)
+                    _sync_pace(guard, device, sync=not synced)
                     if _burst_elapsed_s(guard, t0) > budget:
                         break
 
@@ -1098,10 +1118,10 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             with _maybe_burst(guard, f"load_adapter_{tag}", 0.0, bursts):
                 adapter_sha = gm.load_adapter(adapter)
             enc: list[GistUnit] = []
-            _bursted([texts[b:b + 8] for b in range(0, len(texts), 8)],
+            _bursted([texts[b:b + 4] for b in range(0, len(texts), 4)],
                      lambda batch: enc.extend(gm.encode_units(batch, keep_bf16=False)),
                      label=f"encode_{tag}", guard=guard, device=device, per_burst=args.eval_items_per_burst,
-                     cooldown_s=args.cooldown_s, bursts=bursts, pace_every=2)  # <= 16 units per pace check
+                     cooldown_s=args.cooldown_s, bursts=bursts, pace_every=1, item_sleep_s=0.30, active=in_burst)
             save_gist_bank(bank_dir / f"{tag}_m64.safetensors", enc, fingerprint=fingerprint, adapter_sha256=adapter_sha)
             loaded = load_gist_bank(bank_dir / f"{tag}_m64.safetensors", fingerprint=fingerprint,
                                     adapter_sha256=adapter_sha)
@@ -1186,7 +1206,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             with torch.inference_mode():
                 _bursted(list(range(len(items))), one, label=f"eval_{arm}", guard=guard, device=device,
                          per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
-                         pace_every=4)
+                         pace_every=1, item_sleep_s=0.10, active=in_burst)
 
         # ---- supplemental same-bank paired-query abstention diagnostic (zero extra encoding;
         # identical memory bank queried with answerable `e` vs dead-end `e2` -> "unknown")
@@ -1226,7 +1246,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             with torch.inference_mode():
                 _bursted(list(range(len(dead_eps))), one_dead, label=f"diag_paired_{arm}", guard=guard,
                          device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
-                         bursts=bursts, pace_every=4)
+                         bursts=bursts, pace_every=1, item_sleep_s=0.10, active=in_burst)
             fac_rows = [results[arm][ei * len(VARIANTS)] for ei in range(len(base_eps))]
             n_ep = max(1, len(base_eps))
             paired_diag["arms"][arm] = {
