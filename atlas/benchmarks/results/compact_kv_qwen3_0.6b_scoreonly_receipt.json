@@ -1,0 +1,854 @@
+{
+  "model": "qwen3_0.6b",
+  "checkpoint": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "generate_enabled": false,
+  "bytes_per_slot_bf16": 114688,
+  "bytes_per_slot_packed_int8": 58240,
+  "unique_units_encoded": 19,
+  "load_seconds": 27.479,
+  "encode_seconds": 1.389,
+  "parity_gate": {
+    "exact_token_ids_match": true,
+    "ans_prefix_ok": true,
+    "cache_advance_ok": true,
+    "all_finite": true,
+    "bf16_max_abs_logit_diff": 0.283203125,
+    "int8_max_abs_logit_diff": 0.703125,
+    "decode1_max_abs_logit_diff": 0.1875,
+    "bf16_top1_exact_match": true,
+    "int8_top1_exact_match": true,
+    "decode1_top1_exact_match": true
+  },
+  "arms": {
+    "no_memory": {
+      "single_flips": "0/6",
+      "single_pos_shift": "0/6",
+      "single_mean_shift": 0.0,
+      "multi_flips": "0/2",
+      "multi_rev_order_flips": "0/2",
+      "arm_seconds": 1.293,
+      "single": {
+        "refund_days": {
+          "m_A": -2.1911983489990234,
+          "m_B": -2.1911983489990234,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": -0.375,
+          "m_B": -0.375,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -0.21875,
+          "m_B": -0.21875,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": -1.9528026580810547,
+          "m_B": -1.9528026580810547,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": -5.752521514892578,
+          "m_B": -5.752521514892578,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": -3.75,
+          "m_B": -3.75,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": -11.691398620605469,
+          "m_B": -11.691398620605469,
+          "shift": 0.0,
+          "flip": false,
+          "rev_order_m_A": -11.691398620605469,
+          "rev_order_m_B": -11.691398620605469,
+          "rev_order_flip": false,
+          "m_omit_u1": -11.691398620605469,
+          "m_distractor_u1": -11.691398620605469,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 1.625,
+          "m_B": 1.625,
+          "shift": 0.0,
+          "flip": false,
+          "rev_order_m_A": 1.625,
+          "rev_order_m_B": 1.625,
+          "rev_order_flip": false,
+          "m_omit_u1": 1.625,
+          "m_distractor_u1": 1.625,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      }
+    },
+    "sink_only": {
+      "single_flips": "0/6",
+      "single_pos_shift": "0/6",
+      "single_mean_shift": 0.0,
+      "multi_flips": "0/2",
+      "multi_rev_order_flips": "0/2",
+      "arm_seconds": 1.098,
+      "single": {
+        "refund_days": {
+          "m_A": -1.9583988189697266,
+          "m_B": -1.9583988189697266,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": -2.25,
+          "m_B": -2.25,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -2.03125,
+          "m_B": -2.03125,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 0.7033901214599609,
+          "m_B": 0.7033901214599609,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": -1.9899520874023438,
+          "m_B": -1.9899520874023438,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": -5.0,
+          "m_B": -5.0,
+          "shift": 0.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": -12.33437728881836,
+          "m_B": -12.33437728881836,
+          "shift": 0.0,
+          "flip": false,
+          "rev_order_m_A": -12.33437728881836,
+          "rev_order_m_B": -12.33437728881836,
+          "rev_order_flip": false,
+          "m_omit_u1": -12.33437728881836,
+          "m_distractor_u1": -12.33437728881836,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": -0.1875,
+          "m_B": -0.1875,
+          "shift": 0.0,
+          "flip": false,
+          "rev_order_m_A": -0.1875,
+          "rev_order_m_B": -0.1875,
+          "rev_order_flip": false,
+          "m_omit_u1": -0.1875,
+          "m_distractor_u1": -0.1875,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      }
+    },
+    "raw_oracle": {
+      "single_flips": "5/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 15.979,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 2.677,
+      "single": {
+        "refund_days": {
+          "m_A": 7.079622268676758,
+          "m_B": -8.323896408081055,
+          "shift": 15.403518676757812,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": 10.0625,
+          "m_B": -12.5,
+          "shift": 22.5625,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -1.1875,
+          "m_B": -4.0,
+          "shift": 2.8125,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 12.855239868164062,
+          "m_B": -10.575428009033203,
+          "shift": 23.430667877197266,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": 13.255014419555664,
+          "m_B": -8.283994674682617,
+          "shift": 21.53900909423828,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": 1.625,
+          "m_B": -8.5,
+          "shift": 10.125,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 2.232259750366211,
+          "m_B": 1.8565788269042969,
+          "shift": 0.37568092346191406,
+          "flip": false,
+          "rev_order_m_A": -0.9292240142822266,
+          "rev_order_m_B": -1.5601005554199219,
+          "rev_order_flip": false,
+          "m_omit_u1": 2.220897674560547,
+          "m_distractor_u1": 1.4761199951171875,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 12.4375,
+          "m_B": -5.9375,
+          "shift": 18.375,
+          "flip": true,
+          "rev_order_m_A": 9.5625,
+          "rev_order_m_B": -5.6875,
+          "rev_order_flip": true,
+          "m_omit_u1": 1.6875,
+          "m_distractor_u1": 1.96875,
+          "matched_distractor_slots": null,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      }
+    },
+    "prerope_full_bf16": {
+      "single_flips": "5/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 16.004,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 2.652,
+      "single": {
+        "refund_days": {
+          "m_A": 7.121053695678711,
+          "m_B": -8.428834915161133,
+          "shift": 15.549888610839844,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": 10.0625,
+          "m_B": -12.625,
+          "shift": 22.6875,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -1.1875,
+          "m_B": -3.90625,
+          "shift": 2.71875,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 13.041526794433594,
+          "m_B": -10.324047088623047,
+          "shift": 23.36557388305664,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": 12.986873626708984,
+          "m_B": -8.58985710144043,
+          "shift": 21.576730728149414,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": 1.5,
+          "m_B": -8.625,
+          "shift": 10.125,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 1.5962200164794922,
+          "m_B": 1.3469657897949219,
+          "shift": 0.2492542266845703,
+          "flip": false,
+          "rev_order_m_A": 1.4950199127197266,
+          "rev_order_m_B": 0.9994773864746094,
+          "rev_order_flip": false,
+          "m_omit_u1": 2.3257999420166016,
+          "m_distractor_u1": 2.21856689453125,
+          "matched_distractor_slots": 16,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 11.6875,
+          "m_B": -6.0625,
+          "shift": 17.75,
+          "flip": true,
+          "rev_order_m_A": 11.3125,
+          "rev_order_m_B": -6.0625,
+          "rev_order_flip": true,
+          "m_omit_u1": 1.9375,
+          "m_distractor_u1": 1.71875,
+          "matched_distractor_slots": 16,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      },
+      "mean_packed_bytes_per_unit": 1038613
+    },
+    "prerope_full_packed_int8": {
+      "single_flips": "5/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 15.658,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 2.424,
+      "single": {
+        "refund_days": {
+          "m_A": 7.045927047729492,
+          "m_B": -8.349512100219727,
+          "shift": 15.395439147949219,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": 10.03125,
+          "m_B": -12.75,
+          "shift": 22.78125,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -1.3125,
+          "m_B": -3.6875,
+          "shift": 2.375,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 12.654569625854492,
+          "m_B": -9.279485702514648,
+          "shift": 21.93405532836914,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": 11.932830810546875,
+          "m_B": -9.28228759765625,
+          "shift": 21.215118408203125,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": 1.625,
+          "m_B": -8.625,
+          "shift": 10.25,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 1.9582328796386719,
+          "m_B": 1.7022171020507812,
+          "shift": 0.2560157775878906,
+          "flip": false,
+          "rev_order_m_A": 1.6123085021972656,
+          "rev_order_m_B": 1.3134326934814453,
+          "rev_order_flip": false,
+          "m_omit_u1": 2.4456329345703125,
+          "m_distractor_u1": 2.360849380493164,
+          "matched_distractor_slots": 16,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 11.0,
+          "m_B": -5.625,
+          "shift": 16.625,
+          "flip": true,
+          "rev_order_m_A": 10.9375,
+          "rev_order_m_B": -5.8125,
+          "rev_order_flip": true,
+          "m_omit_u1": 1.8125,
+          "m_distractor_u1": 1.875,
+          "matched_distractor_slots": 16,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      },
+      "mean_packed_bytes_per_unit": 1038613
+    },
+    "prerope_10slot_packed_int8": {
+      "single_flips": "5/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 12.812,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 2.415,
+      "single": {
+        "refund_days": {
+          "m_A": 3.094606399536133,
+          "m_B": -5.523256301879883,
+          "shift": 8.617862701416016,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": 10.15625,
+          "m_B": -11.21875,
+          "shift": 21.375,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -1.4375,
+          "m_B": -3.75,
+          "shift": 2.3125,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 3.642353057861328,
+          "m_B": -11.708263397216797,
+          "shift": 15.350616455078125,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": 11.205192565917969,
+          "m_B": -8.009683609008789,
+          "shift": 19.214876174926758,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": 2.1875,
+          "m_B": -7.8125,
+          "shift": 10.0,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 2.2107982635498047,
+          "m_B": 1.8959293365478516,
+          "shift": 0.3148689270019531,
+          "flip": false,
+          "rev_order_m_A": 2.441049575805664,
+          "rev_order_m_B": 2.1225051879882812,
+          "rev_order_flip": false,
+          "m_omit_u1": 2.931539535522461,
+          "m_distractor_u1": 2.988189697265625,
+          "matched_distractor_slots": 10,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 8.0625,
+          "m_B": -5.9375,
+          "shift": 14.0,
+          "flip": true,
+          "rev_order_m_A": 7.375,
+          "rev_order_m_B": -6.6875,
+          "rev_order_flip": true,
+          "m_omit_u1": -0.875,
+          "m_distractor_u1": -0.6875,
+          "matched_distractor_slots": 10,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      },
+      "mean_packed_bytes_per_unit": 582400
+    },
+    "prerope_6slot_packed_int8": {
+      "single_flips": "4/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 10.332,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 2.421,
+      "single": {
+        "refund_days": {
+          "m_A": 1.5505218505859375,
+          "m_B": -4.596134185791016,
+          "shift": 6.146656036376953,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "deploy_region": {
+          "m_A": 9.6875,
+          "m_B": -12.15625,
+          "shift": 21.84375,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "auth_polarity": {
+          "m_A": -1.09375,
+          "m_B": -4.0625,
+          "shift": 2.96875,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "module_domain": {
+          "m_A": 2.938497543334961,
+          "m_B": -10.847282409667969,
+          "shift": 13.78577995300293,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "animal_topic": {
+          "m_A": 8.323753356933594,
+          "m_B": -4.233037948608398,
+          "shift": 12.556791305541992,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        },
+        "language_topic": {
+          "m_A": -3.0625,
+          "m_B": -7.75,
+          "shift": 4.6875,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "",
+          "gen_B": ""
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": -12.73503303527832,
+          "m_B": -13.004684448242188,
+          "shift": 0.2696514129638672,
+          "flip": false,
+          "rev_order_m_A": -12.774822235107422,
+          "rev_order_m_B": -12.799293518066406,
+          "rev_order_flip": false,
+          "m_omit_u1": -12.497371673583984,
+          "m_distractor_u1": -12.52435302734375,
+          "matched_distractor_slots": 6,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        },
+        "two_hop_entity": {
+          "m_A": 7.8125,
+          "m_B": -6.875,
+          "shift": 14.6875,
+          "flip": true,
+          "rev_order_m_A": 7.4375,
+          "rev_order_m_B": -7.3125,
+          "rev_order_flip": true,
+          "m_omit_u1": -0.5,
+          "m_distractor_u1": -0.125,
+          "matched_distractor_slots": 6,
+          "gen_A": "",
+          "gen_B": "",
+          "gen_omit": "",
+          "gen_dist": ""
+        }
+      },
+      "mean_packed_bytes_per_unit": 349440
+    }
+  },
+  "hardware_telemetry": {
+    "gpu_index": 0,
+    "gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "samples": 65,
+    "start_temp_c": 55.0,
+    "peak_temp_c": 66.0,
+    "end_temp_c": 66.0,
+    "mean_power_w": 43.0,
+    "peak_power_w": 50.9,
+    "est_gpu_joules": 1238.2,
+    "peak_vram_mib": 1944.0,
+    "ac_online": true
+  },
+  "wall_seconds": 44.41
+}
