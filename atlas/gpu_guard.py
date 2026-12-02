@@ -126,17 +126,19 @@ def query_gpu_telemetry(*, gpu_index: int = 0) -> GpuTelemetry:
 
 
 class GpuThermalGuard:
-    """Fail-closed burst supervisor with independent 1s watchdog thread (zero hot-path polling lag)."""
+    """Fail-closed burst supervisor with 1s watchdog: smooth cooldown at >=72C, hard abort at >=80C."""
 
-    HARD_MAX_TEMP_C = 76.0
+    HARD_MAX_TEMP_C = 80.0
 
     def __init__(
         self,
         *,
         gpu_index: int = 0,
-        max_temp_c: float = 76.0,
-        max_burst_seconds: float = 45.0,
-        poll_interval_s: float = 1.0,
+        max_temp_c: float = 80.0,
+        soft_temp_c: float = 72.0,
+        resume_temp_c: float = 66.0,
+        max_burst_seconds: float = 120.0,
+        poll_interval_s: float = 0.5,
         require_ac: bool = True,
     ) -> None:
         if not math.isfinite(max_temp_c) or max_temp_c <= 30.0 or max_temp_c > self.HARD_MAX_TEMP_C:
@@ -147,11 +149,14 @@ class GpuThermalGuard:
             raise ValueError(f"max_burst_seconds must be positive finite, got {max_burst_seconds}")
         self.gpu_index = int(gpu_index)
         self.max_temp_c = float(max_temp_c)
+        self.soft_temp_c = float(min(soft_temp_c, max_temp_c - 2.0))
+        self.resume_temp_c = float(min(resume_temp_c, self.soft_temp_c - 2.0))
         self.max_burst_seconds = float(max_burst_seconds)
         self.poll_interval_s = max(0.25, float(poll_interval_s))
         self.require_ac = bool(require_ac)
         self.samples: list[GpuTelemetry] = []
         self.t_start: float | None = None
+        self.cooldown_pauses: int = 0
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._trip_reason: str | None = None
@@ -171,13 +176,19 @@ class GpuThermalGuard:
         while not self._stop_evt.wait(self.poll_interval_s):
             try:
                 t = query_gpu_telemetry(gpu_index=self.gpu_index)
+                err: str | None = None
+                try:
+                    self._validate(t, "watchdog")
+                    if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
+                        err = f"GPU burst deadline exceeded in watchdog: > {self.max_burst_seconds:.1f}s."
+                except BaseException as exc:
+                    err = str(exc)
                 with self._lock:
                     self.samples.append(t)
-                self._validate(t, "watchdog")
-                if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
-                    raise RuntimeError(
-                        f"GPU burst deadline exceeded in watchdog: > {self.max_burst_seconds:.1f}s."
-                    )
+                    if err is not None and self._trip_reason is None:
+                        self._trip_reason = err
+                if err is not None:
+                    return
             except BaseException as exc:
                 with self._lock:
                     if self._trip_reason is None:
@@ -187,28 +198,24 @@ class GpuThermalGuard:
     def admit(self) -> GpuTelemetry:
         """Fail-closed admission check + start independent 1s watchdog thread."""
         t = query_gpu_telemetry(gpu_index=self.gpu_index)
+        self._validate(t, "admission")
         with self._lock:
             self.samples.append(t)
-        self._validate(t, "admission")
+            self._trip_reason = None
         self.t_start = time.perf_counter()
         self._stop_evt.clear()
-        self._trip_reason = None
         self._watchdog = threading.Thread(target=self._watchdog_loop, name="gpu-thermal-watchdog", daemon=True)
         self._watchdog.start()
         return t
 
     def stop(self) -> None:
-        """Stop background watchdog cleanly and capture one final telemetry sample."""
+        """Stop background watchdog cleanly without issuing an extra synchronous poll."""
         self._stop_evt.set()
-        if self._watchdog is not None:
-            self._watchdog.join(timeout=3.0)
-            self._watchdog = None
-        try:
-            t = query_gpu_telemetry(gpu_index=self.gpu_index)
-            with self._lock:
-                self.samples.append(t)
-        except Exception:
-            pass
+        wd = self._watchdog
+        if wd is not None:
+            wd.join(timeout=3.0)
+            if not wd.is_alive():
+                self._watchdog = None
 
     def __enter__(self) -> "GpuThermalGuard":
         self.admit()
@@ -218,7 +225,26 @@ class GpuThermalGuard:
         self.stop()
 
     def checkpoint(self, label: str = "", *, force_poll: bool = False) -> GpuTelemetry:
-        """Instant in-memory watchdog + deadline check (zero hot-path subprocess stall)."""
+        """Fail-closed in-memory watchdog check; only explicit force_poll=True calls nvidia-smi."""
+        if force_poll:
+            t = query_gpu_telemetry(gpu_index=self.gpu_index)
+            err: str | None = None
+            try:
+                self._validate(t, label)
+            except BaseException as exc:
+                err = str(exc)
+            with self._lock:
+                self.samples.append(t)
+                if err is not None and self._trip_reason is None:
+                    self._trip_reason = err
+            if err is not None:
+                raise RuntimeError(err)
+            if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
+                raise RuntimeError(
+                    f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
+                )
+            return t
+
         with self._lock:
             trip = self._trip_reason
             last = self.samples[-1] if self.samples else None
@@ -228,13 +254,36 @@ class GpuThermalGuard:
             raise RuntimeError(
                 f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
             )
-        if force_poll or last is None or (time.perf_counter() - last.timestamp) > (self.poll_interval_s * 3.0):
-            t = query_gpu_telemetry(gpu_index=self.gpu_index)
-            with self._lock:
-                self.samples.append(t)
-            self._validate(t, label)
-            return t
+        if last is None:
+            raise RuntimeError(f"GPU telemetry missing at {label!r} (fail-closed).")
+        age = time.perf_counter() - last.timestamp
+        if age > max(self.poll_interval_s * 4.0, 5.0):
+            raise RuntimeError(f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed).")
         return last
+
+    def pace(
+        self,
+        *,
+        soft_temp_c: float | None = None,
+        sleep_s: float = 1.5,
+        duty_sleep_s: float = 0.0,
+        max_wait_s: float = 25.0,
+    ) -> None:
+        """True duty-cycle pacing: optional micro-breather + smooth cooldown when >= soft_temp_c."""
+        if duty_sleep_s > 0.0:
+            time.sleep(float(duty_sleep_s))
+        soft = self.soft_temp_c if soft_temp_c is None else float(soft_temp_c)
+        t = self.checkpoint("pace_check")
+        if t.temp_c < soft:
+            return
+        self.cooldown_pauses += 1
+        waited = 0.0
+        while waited < max_wait_s:
+            time.sleep(float(sleep_s))
+            waited += float(sleep_s)
+            t = self.checkpoint("pace_cool_wait")
+            if t.temp_c <= self.resume_temp_c:
+                return
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
@@ -259,5 +308,6 @@ class GpuThermalGuard:
             "peak_power_w": round(max(watts), 1),
             "est_gpu_joules": round(joules, 1),
             "peak_vram_mib": round(max(vram), 1),
+            "cooldown_pauses": self.cooldown_pauses,
             "ac_online": all(s.ac_online is True for s in samples),
         }

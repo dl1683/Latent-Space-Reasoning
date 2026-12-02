@@ -657,15 +657,19 @@ class NativeKvReader:
 class PackedKvStore:
     """Disk-backed store for per-unit real Packed-INT8 Pre-RoPE KV slots inside an Atlas dir.
 
-    Zero raw corpus text is stored or read here; each file holds ONLY compressed int8 K/V
-    payloads + fp16 scales + salience scores keyed by `unit_id`. Withdrawing a unit removes
-    its file cleanly so retired latent memory is physically purged.
+    Zero raw corpus text is stored or read here; each file embeds its `(checkpoint, epoch_id)`
+    binding alongside compressed int8 K/V payloads + fp16 scales + salience scores keyed by
+    `unit_id`. A shared lock serializes reads, atomic publication, and retirement pruning.
     """
 
     def __init__(self, bank_dir: str | Path) -> None:
+        import threading
+
         self.bank_dir = Path(bank_dir)
         self.bank_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.bank_dir / "kv_manifest.json"
+        self._lock = threading.Lock()
+        self._retired: set[int] = set()
 
     def write_manifest(
         self,
@@ -689,18 +693,19 @@ class PackedKvStore:
             "sink_prefix": sink_prefix,
         }
         payload = json.dumps(meta, indent=2).encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=".kv_manifest_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(payload)
-                f.flush()
-            os.replace(tmp_name, self.manifest_path)
-        except Exception:
+        with self._lock:
+            fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=".kv_manifest_", suffix=".tmp")
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+                    f.flush()
+                os.replace(tmp_name, self.manifest_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
     def read_manifest(self) -> dict[str, Any] | None:
         import json
@@ -713,31 +718,53 @@ class PackedKvStore:
     def _unit_path(self, unit_id: int) -> Path:
         return self.bank_dir / f"u{int(unit_id):07d}.npz"
 
-    def put(self, unit_id: int, unit_kv: PackedUnitKV, *, max_slots: int | None = None) -> int:
-        """Atomically persist real Packed-INT8 K/V arrays for `unit_id` via temp file + os.replace."""
+    def put(
+        self,
+        unit_id: int,
+        unit_kv: PackedUnitKV,
+        *,
+        checkpoint: str = "",
+        epoch_id: int = 1,
+        max_slots: int | None = None,
+    ) -> int:
+        """Atomically persist real Packed-INT8 K/V arrays bound to (checkpoint, epoch_id)."""
         import os
         import tempfile
 
+        uid = int(unit_id)
         idx = unit_kv.select_indices(max_slots)
         k_q = (unit_kv.k_q[:, :, idx, :] if idx is not None else unit_kv.k_q).detach().cpu().numpy()
         k_s = (unit_kv.k_s[:, :, idx, :] if idx is not None else unit_kv.k_s).detach().cpu().numpy()
         v_q = (unit_kv.v_q[:, :, idx, :] if idx is not None else unit_kv.v_q).detach().cpu().numpy()
         v_s = (unit_kv.v_s[:, :, idx, :] if idx is not None else unit_kv.v_s).detach().cpu().numpy()
         sal = (unit_kv.salience[idx] if idx is not None else unit_kv.salience).detach().cpu().numpy()
-        path = self._unit_path(unit_id)
-        fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=f".u{int(unit_id):07d}_", suffix=".npz")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                np.savez(f, k_q=k_q, k_s=k_s, v_q=v_q, v_s=v_s, salience=sal)
-                f.flush()
-            os.replace(tmp_name, path)
-        except Exception:
+        with self._lock:
+            if uid in self._retired:
+                raise ValueError(f"Refusing to write retired KV unit_id={uid}")
+            path = self._unit_path(uid)
+            fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=f".u{uid:07d}_", suffix=".npz")
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        return int(path.stat().st_size)
+                with os.fdopen(fd, "wb") as f:
+                    np.savez(
+                        f,
+                        k_q=k_q,
+                        k_s=k_s,
+                        v_q=v_q,
+                        v_s=v_s,
+                        salience=sal,
+                        checkpoint=np.array(str(checkpoint)),
+                        epoch_id=np.array(int(epoch_id), dtype=np.int64),
+                    )
+                    f.flush()
+                size_bytes = int(os.stat(tmp_name).st_size)
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return size_bytes
 
     def get(
         self,
@@ -747,53 +774,67 @@ class PackedKvStore:
         expected_checkpoint: str | None = None,
         expected_epoch_id: int | None = None,
     ) -> PackedUnitKV | None:
-        """Load persisted Packed-INT8 KV block, validating manifest checkpoint/epoch if requested."""
+        """Load persisted Packed-INT8 KV block, validating embedded metadata & shapes BEFORE CUDA transfer."""
         import torch
 
-        if expected_checkpoint is not None or expected_epoch_id is not None:
-            meta = self.read_manifest()
-            if meta is None:
+        uid = int(unit_id)
+        with self._lock:
+            if uid in self._retired:
                 return None
-            if expected_checkpoint is not None and meta.get("checkpoint") != expected_checkpoint:
-                raise ValueError(
-                    f"KV bank checkpoint mismatch: {meta.get('checkpoint')!r} != {expected_checkpoint!r}"
-                )
-            if expected_epoch_id is not None and int(meta.get("epoch_id", -1)) != int(expected_epoch_id):
-                raise ValueError(
-                    f"KV bank epoch mismatch: {meta.get('epoch_id')!r} != {expected_epoch_id!r}"
-                )
+            path = self._unit_path(uid)
+            try:
+                with np.load(path, allow_pickle=False) as data:
+                    k_q_np = np.asarray(data["k_q"])
+                    k_s_np = np.asarray(data["k_s"])
+                    v_q_np = np.asarray(data["v_q"])
+                    v_s_np = np.asarray(data["v_s"])
+                    sal_np = np.asarray(data["salience"])
+                    unit_ckpt = str(data["checkpoint"].item()) if "checkpoint" in data else None
+                    unit_epoch = int(data["epoch_id"].item()) if "epoch_id" in data else None
+            except FileNotFoundError:
+                return None
 
-        path = self._unit_path(unit_id)
-        try:
-            with np.load(path) as data:
-                k_q = torch.from_numpy(data["k_q"]).to(device=device, dtype=torch.int8)
-                k_s = torch.from_numpy(data["k_s"]).to(device=device, dtype=torch.float16)
-                v_q = torch.from_numpy(data["v_q"]).to(device=device, dtype=torch.int8)
-                v_s = torch.from_numpy(data["v_s"]).to(device=device, dtype=torch.float16)
-                sal = torch.from_numpy(data["salience"]).to(device=device, dtype=torch.float32)
-        except FileNotFoundError:
-            return None
-        if k_q.ndim != 4 or v_q.shape != k_q.shape or k_s.shape[:3] != k_q.shape[:3] or sal.shape != (k_q.shape[2],):
-            raise ValueError(f"Corrupt PackedUnitKV layout in {path}: k_q={tuple(k_q.shape)}, sal={tuple(sal.shape)}")
+        # Validate per-unit binding & tensor shapes strictly on CPU BEFORE transferring to CUDA!
+        if expected_checkpoint is not None and unit_ckpt != expected_checkpoint:
+            raise ValueError(
+                f"Unit {uid} checkpoint mismatch: {unit_ckpt!r} != {expected_checkpoint!r}"
+            )
+        if expected_epoch_id is not None and unit_epoch != int(expected_epoch_id):
+            raise ValueError(
+                f"Unit {uid} epoch mismatch: {unit_epoch!r} != {expected_epoch_id!r}"
+            )
+        if (
+            k_q_np.ndim != 4
+            or v_q_np.shape != k_q_np.shape
+            or k_s_np.shape != (*k_q_np.shape[:3], 1)
+            or v_s_np.shape != (*k_q_np.shape[:3], 1)
+            or sal_np.shape != (k_q_np.shape[2],)
+        ):
+            raise ValueError(
+                f"Corrupt PackedUnitKV layout in {path}: k_q={k_q_np.shape}, sal={sal_np.shape}"
+            )
         return PackedUnitKV(
-            unit_key=f"u{int(unit_id)}",
-            n_slots=int(k_q.shape[2]),
-            k_q=k_q,
-            k_s=k_s,
-            v_q=v_q,
-            v_s=v_s,
-            salience=sal,
+            unit_key=f"u{uid}",
+            n_slots=int(k_q_np.shape[2]),
+            k_q=torch.from_numpy(k_q_np).to(device=device, dtype=torch.int8),
+            k_s=torch.from_numpy(k_s_np).to(device=device, dtype=torch.float16),
+            v_q=torch.from_numpy(v_q_np).to(device=device, dtype=torch.int8),
+            v_s=torch.from_numpy(v_s_np).to(device=device, dtype=torch.float16),
+            salience=torch.from_numpy(sal_np).to(device=device, dtype=torch.float32),
             k_bf16=None,
             v_bf16=None,
         )
 
     def prune(self, retired_unit_ids: Sequence[int]) -> int:
-        """Physically delete KV files for retired units (race-safe exact withdrawal)."""
+        """Record retirement and physically delete KV files under bank lock."""
         removed = 0
-        for uid in retired_unit_ids:
-            try:
-                self._unit_path(uid).unlink()
-                removed += 1
-            except FileNotFoundError:
-                pass
+        with self._lock:
+            for uid in retired_unit_ids:
+                u = int(uid)
+                self._retired.add(u)
+                try:
+                    self._unit_path(u).unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
         return removed

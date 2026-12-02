@@ -1,0 +1,242 @@
+{
+  "benchmark": "gate4a_code_corpus_first_equal_budget",
+  "split": "dev",
+  "encoder_id": "hf:5c38ec7c405ec4b44b94cc5a9bb96e735b38267a:d=256",
+  "dim": 256,
+  "whiten": false,
+  "open_budget_k": 10,
+  "n_corpus_files": 177,
+  "n_atlas_units": 3352,
+  "n_tasks": 203,
+  "build_seconds": 100.74,
+  "arms": {
+    "blind_bm25": {
+      "complete_rate": 0.2808,
+      "complete_count": 57,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.4111,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.1667,
+      "lexmiss_mean_recall": 0.2575,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 10179,
+      "latency_p50_ms": 0.63,
+      "latency_p95_ms": 1.15
+    },
+    "flat_dense": {
+      "complete_rate": 0.3793,
+      "complete_count": 77,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.5227,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.1875,
+      "lexmiss_mean_recall": 0.3331,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 8881,
+      "latency_p50_ms": 0.27,
+      "latency_p95_ms": 0.43
+    },
+    "iter_hybrid_reseed": {
+      "complete_rate": 0.4532,
+      "complete_count": 92,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.581,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.2708,
+      "lexmiss_mean_recall": 0.4171,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 9649,
+      "latency_p50_ms": 53.87,
+      "latency_p95_ms": 59.71
+    },
+    "atlas_seed_only": {
+      "complete_rate": 0.5025,
+      "complete_count": 102,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.6422,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.2292,
+      "lexmiss_mean_recall": 0.3047,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 7242,
+      "latency_p50_ms": 1.08,
+      "latency_p95_ms": 1.86
+    },
+    "atlas_shuffled_graph": {
+      "complete_rate": 0.4778,
+      "complete_count": 97,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.6248,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.2083,
+      "lexmiss_mean_recall": 0.3087,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 9194,
+      "latency_p50_ms": 14.8,
+      "latency_p95_ms": 18.8
+    },
+    "atlas_real_graph": {
+      "complete_rate": 0.5222,
+      "complete_count": 106,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.6641,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.2917,
+      "lexmiss_mean_recall": 0.4053,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 9233,
+      "latency_p50_ms": 13.67,
+      "latency_p95_ms": 18.29
+    },
+    "atlas_then_search": {
+      "complete_rate": 0.5419,
+      "complete_count": 110,
+      "n_tasks": 203,
+      "mean_doc_recall": 0.6984,
+      "lexmiss_n": 48,
+      "lexmiss_complete_rate": 0.3125,
+      "lexmiss_mean_recall": 0.4554,
+      "sha256_failures": 0,
+      "mean_opened_bytes": 9290,
+      "latency_p50_ms": 70.72,
+      "latency_p95_ms": 86.09
+    }
+  },
+  "paired_bootstrap_ci95": {
+    "atlas_real_graph_vs_blind_bm25": {
+      "complete": {
+        "delta": 0.2414,
+        "ci95_low": 0.1724,
+        "ci95_high": 0.3105
+      },
+      "doc_recall": {
+        "delta": 0.253,
+        "ci95_low": 0.1923,
+        "ci95_high": 0.3183
+      }
+    },
+    "atlas_real_graph_vs_flat_dense": {
+      "complete": {
+        "delta": 0.1429,
+        "ci95_low": 0.0788,
+        "ci95_high": 0.2069
+      },
+      "doc_recall": {
+        "delta": 0.1413,
+        "ci95_low": 0.0831,
+        "ci95_high": 0.2019
+      }
+    },
+    "atlas_real_graph_vs_iter_hybrid_reseed": {
+      "complete": {
+        "delta": 0.069,
+        "ci95_low": 0.0049,
+        "ci95_high": 0.133
+      },
+      "doc_recall": {
+        "delta": 0.0831,
+        "ci95_low": 0.026,
+        "ci95_high": 0.1465
+      }
+    },
+    "atlas_real_graph_vs_atlas_seed_only": {
+      "complete": {
+        "delta": 0.0197,
+        "ci95_low": -0.005,
+        "ci95_high": 0.0493
+      },
+      "doc_recall": {
+        "delta": 0.0219,
+        "ci95_low": -0.001,
+        "ci95_high": 0.0426
+      }
+    },
+    "atlas_real_graph_vs_atlas_shuffled_graph": {
+      "complete": {
+        "delta": 0.0443,
+        "ci95_low": 0.0148,
+        "ci95_high": 0.0788
+      },
+      "doc_recall": {
+        "delta": 0.0393,
+        "ci95_low": 0.0206,
+        "ci95_high": 0.0608
+      }
+    },
+    "atlas_then_search_vs_blind_bm25": {
+      "complete": {
+        "delta": 0.2611,
+        "ci95_low": 0.197,
+        "ci95_high": 0.335
+      },
+      "doc_recall": {
+        "delta": 0.2873,
+        "ci95_low": 0.2309,
+        "ci95_high": 0.3548
+      }
+    },
+    "atlas_then_search_vs_flat_dense": {
+      "complete": {
+        "delta": 0.1626,
+        "ci95_low": 0.0936,
+        "ci95_high": 0.2365
+      },
+      "doc_recall": {
+        "delta": 0.1756,
+        "ci95_low": 0.1155,
+        "ci95_high": 0.24
+      }
+    },
+    "atlas_then_search_vs_iter_hybrid_reseed": {
+      "complete": {
+        "delta": 0.0887,
+        "ci95_low": 0.0197,
+        "ci95_high": 0.1528
+      },
+      "doc_recall": {
+        "delta": 0.1174,
+        "ci95_low": 0.0589,
+        "ci95_high": 0.1813
+      }
+    },
+    "atlas_then_search_vs_atlas_seed_only": {
+      "complete": {
+        "delta": 0.0394,
+        "ci95_low": -0.0049,
+        "ci95_high": 0.0837
+      },
+      "doc_recall": {
+        "delta": 0.0562,
+        "ci95_low": 0.0193,
+        "ci95_high": 0.0941
+      }
+    },
+    "atlas_then_search_vs_atlas_shuffled_graph": {
+      "complete": {
+        "delta": 0.064,
+        "ci95_low": 0.0245,
+        "ci95_high": 0.1084
+      },
+      "doc_recall": {
+        "delta": 0.0736,
+        "ci95_low": 0.0404,
+        "ci95_high": 0.1088
+      }
+    }
+  },
+  "wall_seconds": 147.56,
+  "hardware_telemetry": {
+    "gpu_index": 0,
+    "gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "samples": 253,
+    "start_temp_c": 62.0,
+    "peak_temp_c": 71.0,
+    "end_temp_c": 66.0,
+    "mean_power_w": 22.4,
+    "peak_power_w": 41.7,
+    "est_gpu_joules": 3259.8,
+    "peak_vram_mib": 456.0,
+    "cooldown_pauses": 1,
+    "ac_online": true
+  }
+}

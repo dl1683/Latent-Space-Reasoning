@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 import time
 import traceback
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -46,8 +46,10 @@ def run_compact_model(
     *,
     generate: bool = True,
     max_new_tokens: int = 14,
-    max_temp_c: float = 76.0,
-    max_burst_s: float = 45.0,
+    max_temp_c: float = 80.0,
+    max_burst_s: float = 150.0,
+    arm_cooldown_s: float = 4.0,
+    selected_arms: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     if model_name not in MODEL_SNAPSHOTS:
         raise ValueError(f"Unsupported model {model_name!r}; allowed: {sorted(MODEL_SNAPSHOTS)}")
@@ -64,7 +66,6 @@ def run_compact_model(
         max_burst_seconds=max_burst_s,
         require_ac=True,
     )
-    guard.admit()
 
     t0 = time.perf_counter()
     reader: NativeKvReader | None = None
@@ -72,6 +73,7 @@ def run_compact_model(
     failed_exc: BaseException | None = None
 
     try:
+        guard.admit()
         reader = NativeKvReader(snap, device=device_str)
         t_load = time.perf_counter() - t0
         guard.checkpoint("after_load")
@@ -130,6 +132,7 @@ def run_compact_model(
             packed_bytes_list: list[int] = []
 
             for p in SINGLE_UNIT_SWAPS:
+                guard.pace(soft_temp_c=71.0, sleep_s=1.5, duty_sleep_s=0.18)
                 guard.checkpoint(f"single_{mode}_{p['id']}")
                 if mode == "no_memory":
                     ra = reader.score_and_generate(None, p["query"], p["ans_a"], p["ans_b"], generate=generate, max_new_tokens=max_new_tokens, checkpoint_fn=guard.checkpoint)
@@ -168,6 +171,7 @@ def run_compact_model(
             m_order_flips = 0
             m_details: dict[str, Any] = {}
             for p in MULTI_UNIT_COMPOSITION:
+                guard.pace(soft_temp_c=71.0, sleep_s=1.5, duty_sleep_s=0.25)
                 guard.checkpoint(f"multi_{mode}_{p['id']}")
                 matched_slots: int | None = None
                 if mode == "no_memory":
@@ -235,15 +239,24 @@ def run_compact_model(
                 arm_out["mean_packed_bytes_per_unit"] = int(round(float(np.mean(packed_bytes_list))))
             return arm_out
 
-        arms = {
-            "no_memory": eval_arm("no_memory"),
-            "sink_only": eval_arm("sink_only"),
-            "raw_oracle": eval_arm("raw_oracle"),
-            "prerope_full_bf16": eval_arm("kv", max_slots=None, use_packed_int8=False),
-            "prerope_full_packed_int8": eval_arm("kv", max_slots=None, use_packed_int8=True),
-            "prerope_10slot_packed_int8": eval_arm("kv", max_slots=10, use_packed_int8=True),
-            "prerope_6slot_packed_int8": eval_arm("kv", max_slots=6, use_packed_int8=True),
-        }
+        all_arm_specs = [
+            ("no_memory", "no_memory", None, True),
+            ("sink_only", "sink_only", None, True),
+            ("raw_oracle", "raw_oracle", None, True),
+            ("prerope_full_bf16", "kv", None, False),
+            ("prerope_full_packed_int8", "kv", None, True),
+            ("prerope_10slot_packed_int8", "kv", 10, True),
+            ("prerope_6slot_packed_int8", "kv", 6, True),
+        ]
+        if selected_arms is not None:
+            want = set(selected_arms)
+            all_arm_specs = [s for s in all_arm_specs if s[0] in want]
+        arms = {}
+        for idx_a, (arm_key, mode, m_slots, use_i8) in enumerate(all_arm_specs):
+            if idx_a > 0 and arm_cooldown_s > 0.0:
+                time.sleep(float(arm_cooldown_s))
+                guard.checkpoint(f"cooldown_before_{arm_key}")
+            arms[arm_key] = eval_arm(mode, max_slots=m_slots, use_packed_int8=use_i8)
         guard.checkpoint("after_final_arm", force_poll=True)
         return {
             "model": model_name,
@@ -263,27 +276,29 @@ def run_compact_model(
         failed_exc = exc
         raise
     finally:
-        guard.stop()
-        # Sole owner of CUDA cleanup: clear exception frames, unit_bank, reader, gc, empty_cache ONCE!
-        if failed_exc is not None:
-            cur: BaseException | None = failed_exc
-            seen: set[int] = set()
-            while cur is not None and id(cur) not in seen:
-                seen.add(id(cur))
-                if cur.__traceback__ is not None:
-                    traceback.clear_frames(cur.__traceback__)
-                cur = cur.__cause__ or cur.__context__
-        unit_bank.clear()
-        if reader is not None:
-            reader.close()
-            reader = None
-        gc.collect()
+        # Sole owner of CUDA cleanup: clear exception frames, unit_bank, reader, gc, empty_cache, THEN stop watchdog!
         try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+            if failed_exc is not None:
+                cur: BaseException | None = failed_exc
+                seen: set[int] = set()
+                while cur is not None and id(cur) not in seen:
+                    seen.add(id(cur))
+                    if cur.__traceback__ is not None:
+                        traceback.clear_frames(cur.__traceback__)
+                    cur = cur.__cause__ or cur.__context__
+            unit_bank.clear()
+            if reader is not None:
+                reader.close()
+                reader = None
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        finally:
+            guard.stop()
 
 
 def main() -> int:
@@ -291,11 +306,14 @@ def main() -> int:
     parser.add_argument("--model", type=str, required=True, choices=sorted(MODEL_SNAPSHOTS))
     parser.add_argument("--score-only", action="store_true", help="Skip greedy decode for fast score-only burst")
     parser.add_argument("--max-new-tokens", type=int, default=14)
-    parser.add_argument("--max-temp-c", type=float, default=76.0)
-    parser.add_argument("--max-burst-s", type=float, default=45.0)
+    parser.add_argument("--max-temp-c", type=float, default=80.0)
+    parser.add_argument("--max-burst-s", type=float, default=150.0)
+    parser.add_argument("--cooldown-s", type=float, default=4.0, help="Thermal duty-cycle pause between arms")
+    parser.add_argument("--arms", type=str, default="", help="Optional comma-separated subset of arms")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
+    sel_arms = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     out_path = args.output or (
         ROOT / f"atlas/benchmarks/results/compact_kv_{args.model}{'_scoreonly' if args.score_only else ''}_receipt.json"
     )
@@ -305,6 +323,8 @@ def main() -> int:
         max_new_tokens=args.max_new_tokens,
         max_temp_c=args.max_temp_c,
         max_burst_s=args.max_burst_s,
+        arm_cooldown_s=args.cooldown_s,
+        selected_arms=sel_arms,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")

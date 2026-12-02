@@ -124,6 +124,7 @@ class LocalTransformerEncoder:
         query_prefix: str = "search_query: ",
         trust_remote_code: bool = True,
         matryoshka: bool = True,
+        checkpoint_fn: Any | None = None,
     ) -> None:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -138,18 +139,19 @@ class LocalTransformerEncoder:
         self._doc_prefix = doc_prefix
         self._query_prefix = query_prefix
         self._matryoshka = matryoshka
+        self._checkpoint_fn = checkpoint_fn
         self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
         self._tok = AutoTokenizer.from_pretrained(
             str(self._path), local_files_only=True, trust_remote_code=trust_remote_code
         )
-        self._model = (
-            AutoModel.from_pretrained(
-                str(self._path), local_files_only=True, trust_remote_code=trust_remote_code
-            )
-            .to(self._device)
-            .eval()
-        )
+        load_kwargs: dict[str, Any] = {
+            "local_files_only": True,
+            "trust_remote_code": trust_remote_code,
+        }
+        if str(self._device).startswith("cuda"):
+            load_kwargs["dtype"] = torch.bfloat16
+        self._model = AutoModel.from_pretrained(str(self._path), **load_kwargs).to(self._device).eval()
         native_dim = int(getattr(self._model.config, "hidden_size", dim))
         self._native_dim = native_dim
         if not matryoshka and native_dim != self._dim:
@@ -176,6 +178,8 @@ class LocalTransformerEncoder:
         prefixed = [prefix + t for t in texts]
         with torch.inference_mode():
             for i in range(0, len(prefixed), self._batch_size):
+                if self._checkpoint_fn is not None:
+                    self._checkpoint_fn(f"embed_batch_{i}")
                 batch = prefixed[i : i + self._batch_size]
                 enc = self._tok(
                     batch,
@@ -184,7 +188,7 @@ class LocalTransformerEncoder:
                     max_length=self._max_length,
                     return_tensors="pt",
                 ).to(self._device)
-                hs = self._model(**enc).last_hidden_state
+                hs = self._model(**enc).last_hidden_state.float()
                 mask = enc["attention_mask"].unsqueeze(-1).float()
                 pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
                 arr = pooled.detach().cpu().numpy().astype(np.float32)

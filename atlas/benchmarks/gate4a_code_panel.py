@@ -36,6 +36,7 @@ from atlas.embed import (
     Encoder,
     HashingEncoder,
     LocalTransformerEncoder,
+    discover_default_bge_snapshot,
     discover_default_nomic_snapshot,
 )
 from atlas.engine import Atlas
@@ -59,7 +60,7 @@ class _CachedQueryEncoder:
         return self._inner.encode_units(texts, max_subspans=max_subspans)
 
     def encode_queries(self, texts: list[str]) -> np.ndarray:
-        missing = [t for t in texts if t not in self._cache]
+        missing = list(dict.fromkeys(t for t in texts if t not in self._cache))
         if missing:
             if self._guard is not None:
                 self._guard.checkpoint("encode_queries")
@@ -205,16 +206,43 @@ def run_code_panel(
     try:
         if encoder_kind == "hash":
             raw_enc = HashingEncoder(dim=dim, seed=20261202)
-        elif encoder_kind == "nomic":
-            snap_path = discover_default_nomic_snapshot()
+        elif encoder_kind in ("nomic", "bge"):
+            snap_path = (
+                discover_default_nomic_snapshot()
+                if encoder_kind == "nomic"
+                else discover_default_bge_snapshot()
+            )
             if snap_path is None:
-                raise RuntimeError("Local nomic-embed-text-v1.5 snapshot not found.")
+                raise RuntimeError(f"Local {encoder_kind} snapshot not found.")
             if device.startswith("cuda"):
                 smi_idx = resolve_nvidia_smi_index(0)
-                guard = GpuThermalGuard(gpu_index=smi_idx, max_temp_c=76.0, max_burst_seconds=90.0, require_ac=True)
+                guard = GpuThermalGuard(
+                    gpu_index=smi_idx,
+                    max_temp_c=80.0,
+                    soft_temp_c=71.0,
+                    resume_temp_c=65.0,
+                    max_burst_seconds=180.0,
+                    require_ac=True,
+                )
                 guard.admit()
             raw_enc = LocalTransformerEncoder(
-                snap_path, dim=dim, matryoshka=True, batch_size=6, device=device
+                snap_path,
+                dim=dim,
+                matryoshka=(encoder_kind == "nomic"),
+                doc_prefix=("search_document: " if encoder_kind == "nomic" else ""),
+                query_prefix=(
+                    "search_query: "
+                    if encoder_kind == "nomic"
+                    else "Represent this sentence for searching relevant passages: "
+                ),
+                trust_remote_code=(encoder_kind == "nomic"),
+                batch_size=6,
+                device=device,
+                checkpoint_fn=(
+                    (lambda lbl: (guard.pace(soft_temp_c=71.0, sleep_s=1.0, duty_sleep_s=0.03), guard.checkpoint(lbl)))
+                    if guard is not None
+                    else None
+                ),
             )
         else:
             raise ValueError(f"Unsupported encoder_kind={encoder_kind!r}")
@@ -226,7 +254,7 @@ def run_code_panel(
             enc,
             min_bytes=400,
             max_bytes=1200,
-            max_subspans=4,
+            max_subspans=2,
             max_degree=16,
             enable_moments=True,
             whiten=whiten,
@@ -435,7 +463,7 @@ def run_code_panel(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--encoder", choices=("hash", "nomic"), default="hash")
+    parser.add_argument("--encoder", choices=("hash", "nomic", "bge"), default="hash")
     parser.add_argument("--dim", type=int, default=256)
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--split", type=str, default="dev")
