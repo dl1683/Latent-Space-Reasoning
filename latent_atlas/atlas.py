@@ -77,6 +77,46 @@ class DetailRef:
     end_byte: int
 
 
+def rank_detail_candidates(
+    refs: Sequence[DetailRef],
+    pointer_scores: torch.Tensor | None,
+    *,
+    top_sources: int = 5,
+    top_handles: int | None = None,
+) -> list[dict[str, Any]]:
+    """Select exact handles; an explicit handle budget permits repeated sources.
+
+    Without top_handles, keep the legacy one-best-span-per-source policy.
+    Scores are copied once; ties retain the first source/span in pin order.
+    This selects candidates, not verified evidence or a completeness certificate.
+    """
+    budget = top_sources if top_handles is None else top_handles
+    if type(budget) is not int or budget < 0:
+        raise ValueError("candidate budget must be a nonnegative integer")
+    if not refs:
+        return []
+    if pointer_scores is None or tuple(pointer_scores.shape) != (1, len(refs)):
+        raise ValueError("pointer scores must align with detail refs")
+    scores = pointer_scores.detach().float().cpu()[0]
+    if not bool(torch.isfinite(scores).all()):
+        raise ValueError("pointer scores must be finite")
+    values = scores.tolist()
+    if top_handles is None:
+        best_by_source: dict[str, int] = {}
+        for i, ref in enumerate(refs):
+            previous = best_by_source.get(ref.source_id)
+            if previous is None or values[i] > values[previous]:
+                best_by_source[ref.source_id] = i
+        indices = list(best_by_source.values())
+    else:
+        indices = list(range(len(refs)))
+    indices.sort(key=lambda i: values[i], reverse=True)
+    return [
+        {"source_id": refs[i].source_id, "handle": refs[i].handle, "score": values[i]}
+        for i in indices[:budget]
+    ]
+
+
 class SourceVersionError(ValueError):
     pass
 
@@ -798,8 +838,9 @@ class ICAEAtlas(nn.Module):
         *,
         max_new_tokens: int = 96,
         top_sources: int = 5,
+        top_handles: int | None = None,
     ) -> dict[str, Any]:
-        """Return free-form guidance and hash-resolvable source handles."""
+        """Return guidance and handles; top_handles overrides the source budget."""
         result = self.reader_forward(query, snapshot)
         prompt_ids = self._prompt_ids(query)
         query_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
@@ -846,25 +887,10 @@ class ICAEAtlas(nn.Module):
         continuation = generated[0, input_ids.shape[1] :]
         text = self.tokenizer.decode(continuation, skip_special_tokens=True).strip()
 
-        citations: list[dict[str, Any]] = []
-        if result["source_scores"]:
-            ordered = sorted(
-                result["source_scores"].items(), key=lambda pair: pair[1], reverse=True
-            )
-            for source_id, score in ordered[:top_sources]:
-                indices = [
-                    i
-                    for i, ref in enumerate(result["detail_refs"])
-                    if ref.source_id == source_id
-                ]
-                best_index = max(
-                    indices,
-                    key=lambda i: float(result["pointer_scores"][0, i].detach().float().cpu()),
-                )
-                best_ref = result["detail_refs"][best_index]
-                citations.append(
-                    {"source_id": source_id, "handle": best_ref.handle, "score": score}
-                )
+        citations = rank_detail_candidates(
+            result["detail_refs"], result["pointer_scores"],
+            top_sources=top_sources, top_handles=top_handles,
+        )
         return {"guidance": text, "candidates": citations}
 
 
