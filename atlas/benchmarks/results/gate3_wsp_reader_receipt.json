@@ -1,0 +1,131 @@
+{
+  "benchmark": "gate3_wsp_layer0_fullseq_causal_swap",
+  "backbone": "Qwen3-4B (frozen base + rank-8 Q/V attention adapters layers 0..11)",
+  "inject_layer": 0,
+  "slots_per_unit": 4,
+  "wsp_ridge_solve_ms": 964.13,
+  "train_steps": 180,
+  "train_seconds": {
+    "random": 50.25,
+    "wsp": 56.79
+  },
+  "arms": [
+    {
+      "label": "random_init_step0",
+      "val_layer0_cos_mean": 0.004,
+      "causal_swap_direction_acc": "1/6",
+      "causal_swap_mean_logit_shift": -0.224,
+      "causal_swap_per_case": {
+        "refund_days": 0.0,
+        "deploy_region": -0.562,
+        "auth_polarity": -0.219,
+        "module_domain": 2.656,
+        "animal_topic": -1.094,
+        "language_topic": -2.125
+      },
+      "mean_withdraw_ptr_drop": -0.0027,
+      "sample_counterfactual_gens": {
+        "language_topic": {
+          "A": "The programming language used is Python.\nNow, I need to write a function that",
+          "B": "The programming language used is C.\nThe answer is: C.\n\nMemory slots:"
+        },
+        "animal_topic": {
+          "A": "The primary subject of the passage is the <U0> and <U1",
+          "B": "The primary subject of this passage is the <U0> and <U1"
+        },
+        "deploy_region": {
+          "A": "The deployment servers are hosted in the city of [city name]. \n\nNow,",
+          "B": "The deployment servers are hosted in the city of [city name]. \n\nNow,"
+        }
+      }
+    },
+    {
+      "label": "wsp_ridge_step0",
+      "val_layer0_cos_mean": 0.6581,
+      "causal_swap_direction_acc": "2/6",
+      "causal_swap_mean_logit_shift": -0.0104,
+      "causal_swap_per_case": {
+        "refund_days": 0.0,
+        "deploy_region": 0.0,
+        "auth_polarity": 0.0,
+        "module_domain": 0.0,
+        "animal_topic": -0.062,
+        "language_topic": 0.0
+      },
+      "mean_withdraw_ptr_drop": 0.0047,
+      "sample_counterfactual_gens": {
+        "language_topic": {
+          "A": "C\nThe answer is C. But the answer is not in the memory slots",
+          "B": "The programming language used is C.\nThe answer is correct.\nThe answer is correct"
+        },
+        "animal_topic": {
+          "A": "The primary subject of the passage is the memory slots on a computer's motherboard,",
+          "B": "The primary subject of the passage is the memory slots on a computer, specifically the"
+        },
+        "deploy_region": {
+          "A": "The city is <U0>.\nOkay, let's try to figure out which",
+          "B": "The city is <U0>.\nOkay, let's try to figure out which"
+        }
+      }
+    },
+    {
+      "label": "random_plus_adapters_180s",
+      "val_layer0_cos_mean": 0.0044,
+      "causal_swap_direction_acc": "2/6",
+      "causal_swap_mean_logit_shift": -0.0052,
+      "causal_swap_per_case": {
+        "refund_days": 0.0,
+        "deploy_region": -0.063,
+        "auth_polarity": 0.125,
+        "module_domain": -0.094,
+        "animal_topic": 0.062,
+        "language_topic": -0.062
+      },
+      "mean_withdraw_ptr_drop": 0.0563,
+      "sample_counterfactual_gens": {
+        "language_topic": {
+          "A": "C. The code is written in C. The code is written in C.",
+          "B": "C.  The answer is C.  The answer is C.  The"
+        },
+        "animal_topic": {
+          "A": "the history of the United States. (The passage is about the history of the",
+          "B": "the history of the United States. (The passage is about the history of the"
+        },
+        "deploy_region": {
+          "A": "San Francisco. (The servers are hosted in San Francisco, California.) The answer",
+          "B": "San Francisco. (The servers are hosted in San Francisco, but the question is"
+        }
+      }
+    },
+    {
+      "label": "wsp_ridge_plus_adapters_180s",
+      "val_layer0_cos_mean": 0.0256,
+      "causal_swap_direction_acc": "1/6",
+      "causal_swap_mean_logit_shift": -0.026,
+      "causal_swap_per_case": {
+        "refund_days": 0.0,
+        "deploy_region": 0.0,
+        "auth_polarity": -0.062,
+        "module_domain": 0.031,
+        "animal_topic": -0.062,
+        "language_topic": -0.063
+      },
+      "mean_withdraw_ptr_drop": 0.2725,
+      "sample_counterfactual_gens": {
+        "language_topic": {
+          "A": "C++. The correct answer is that it was used in the 199",
+          "B": "C++. The correct answer is that it was used in the 199"
+        },
+        "animal_topic": {
+          "A": "history and politics. The passage discusses the history of the United States and its political",
+          "B": "history and politics. The passage discusses the history of the United States and its political"
+        },
+        "deploy_region": {
+          "A": "San Francisco. The answer is correct. The reasoning is that the deployment servers were",
+          "B": "San Francisco. The answer is correct. The reasoning is that the deployment servers were"
+        }
+      }
+    }
+  ],
+  "wall_seconds": 175.69
+}

@@ -1,0 +1,242 @@
+"""Pluggable local encoders for the Latent Atlas (zero cloud calls).
+
+Supports:
+  - HashingEncoder: zero-dependency fast CPU encoder for unit tests / offline fallback.
+  - LocalTransformerEncoder: offline HF transformer encoder (e.g. nomic-embed-text-v1.5,
+    bge-small-en-v1.5, Qwen3-Embedding-0.6B) with optional Matryoshka/orthogonal projection
+    to target dimension d (default 256) and sub-span multivector codes E_i.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from typing import Protocol, Sequence
+
+import numpy as np
+
+from .chunk import subspan_texts, tokenize_generic
+
+
+class Encoder(Protocol):
+    """Minimal local encoder contract."""
+
+    @property
+    def dim(self) -> int: ...
+
+    @property
+    def model_id(self) -> str: ...
+
+    def encode_units(
+        self, texts: Sequence[str], *, max_subspans: int = 4
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        """Return (routing_vecs [N, d] unit-norm fp32, multivecs list of [m_i, d] unit-norm fp32)."""
+        ...
+
+    def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
+        """Return query vectors [Q, d] unit-norm fp32."""
+        ...
+
+
+def _l2_normalize(x: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(x, axis=-1, keepdims=True)
+    return (x / np.maximum(norms, 1e-12)).astype(np.float32, copy=False)
+
+
+class HashingEncoder:
+    """Deterministic char-ngram + word-token signed random projection encoder (CPU, <1ms)."""
+
+    def __init__(self, dim: int = 256, seed: int = 20261202) -> None:
+        self._dim = int(dim)
+        self._seed = int(seed)
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def model_id(self) -> str:
+        return f"hash-v1:d={self._dim}:s={self._seed}"
+
+    def _embed_one(self, text: str) -> np.ndarray:
+        vec = np.zeros(self._dim, dtype=np.float32)
+        toks = tokenize_generic(text)
+        if not toks:
+            toks = [text.lower().strip()[:32] or "_empty_"]
+        for t in toks:
+            h = hashlib.blake2b(f"{self._seed}:{t}".encode("utf-8"), digest_size=8).digest()
+            val = int.from_bytes(h, "little")
+            idx = val % self._dim
+            sign = 1.0 if ((val >> 16) & 1) else -1.0
+            vec[idx] += sign
+            # Also hash 4-char trigrams for morphology/symbol similarity
+            if len(t) >= 4:
+                for k in range(0, min(len(t) - 3, 8)):
+                    ng = t[k : k + 4]
+                    h2 = hashlib.blake2b(
+                        f"{self._seed}:g:{ng}".encode("utf-8"), digest_size=8
+                    ).digest()
+                    v2 = int.from_bytes(h2, "little")
+                    vec[v2 % self._dim] += 0.35 if ((v2 >> 16) & 1) else -0.35
+        n = float(np.linalg.norm(vec))
+        if n > 1e-12:
+            vec /= n
+        return vec
+
+    def encode_units(
+        self, texts: Sequence[str], *, max_subspans: int = 4
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        routing = np.zeros((len(texts), self._dim), dtype=np.float32)
+        multivecs: list[np.ndarray] = []
+        for i, t in enumerate(texts):
+            v = self._embed_one(t)
+            routing[i] = v
+            subs = subspan_texts(t, max_subspans=max_subspans)
+            if len(subs) == 1:
+                multivecs.append(v[None, :])
+            else:
+                mv = np.stack([self._embed_one(s) for s in subs], axis=0)
+                multivecs.append(mv)
+        return routing, multivecs
+
+    def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
+        if not queries:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        return np.stack([self._embed_one(q) for q in queries], axis=0)
+
+
+class LocalTransformerEncoder:
+    """Offline local HuggingFace embedding encoder (e.g. nomic-embed-text-v1.5 or bge-small).
+
+    Supports Matryoshka truncation (for nomic) or deterministic orthogonal projection
+    to target dimension ``dim``. Runs in bounded batches with explicit VRAM cleanup.
+    """
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        dim: int = 256,
+        device: str | None = None,
+        batch_size: int = 32,
+        max_length: int = 512,
+        doc_prefix: str = "search_document: ",
+        query_prefix: str = "search_query: ",
+        trust_remote_code: bool = True,
+        matryoshka: bool = True,
+    ) -> None:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        self._torch = torch
+        self._path = Path(model_path)
+        self._dim = int(dim)
+        self._batch_size = int(batch_size)
+        self._max_length = int(max_length)
+        self._doc_prefix = doc_prefix
+        self._query_prefix = query_prefix
+        self._matryoshka = matryoshka
+        self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        self._tok = AutoTokenizer.from_pretrained(
+            str(self._path), local_files_only=True, trust_remote_code=trust_remote_code
+        )
+        self._model = (
+            AutoModel.from_pretrained(
+                str(self._path), local_files_only=True, trust_remote_code=trust_remote_code
+            )
+            .to(self._device)
+            .eval()
+        )
+        native_dim = int(getattr(self._model.config, "hidden_size", dim))
+        self._native_dim = native_dim
+        if not matryoshka and native_dim != self._dim:
+            rng = np.random.default_rng(20261202)
+            mat = rng.standard_normal((native_dim, self._dim)).astype(np.float32)
+            q, _ = np.linalg.qr(mat)
+            self._proj: np.ndarray | None = q[:, : self._dim].astype(np.float32)
+        else:
+            self._proj = None
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def model_id(self) -> str:
+        return f"hf:{self._path.name}:d={self._dim}"
+
+    def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        torch = self._torch
+        out_chunks: list[np.ndarray] = []
+        prefixed = [prefix + t for t in texts]
+        with torch.inference_mode():
+            for i in range(0, len(prefixed), self._batch_size):
+                batch = prefixed[i : i + self._batch_size]
+                enc = self._tok(
+                    batch,
+                    padding=True,
+                    truncation=True,
+                    max_length=self._max_length,
+                    return_tensors="pt",
+                ).to(self._device)
+                hs = self._model(**enc).last_hidden_state
+                mask = enc["attention_mask"].unsqueeze(-1).float()
+                pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                arr = pooled.detach().cpu().numpy().astype(np.float32)
+                if self._matryoshka and arr.shape[1] >= self._dim:
+                    arr = arr[:, : self._dim]
+                elif self._proj is not None:
+                    arr = arr @ self._proj
+                out_chunks.append(_l2_normalize(arr))
+        return np.vstack(out_chunks)
+
+    def encode_units(
+        self, texts: Sequence[str], *, max_subspans: int = 4
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        routing = self._encode_raw(texts, self._doc_prefix)
+        if max_subspans <= 1:
+            return routing, [routing[i : i + 1] for i in range(len(texts))]
+        flat_subs: list[str] = []
+        counts: list[int] = []
+        for t in texts:
+            subs = subspan_texts(t, max_subspans=max_subspans)
+            flat_subs.extend(subs)
+            counts.append(len(subs))
+        sub_vecs = self._encode_raw(flat_subs, self._doc_prefix)
+        multivecs: list[np.ndarray] = []
+        pos = 0
+        for c in counts:
+            multivecs.append(sub_vecs[pos : pos + c])
+            pos += c
+        return routing, multivecs
+
+    def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
+        return self._encode_raw(queries, self._query_prefix)
+
+    def close(self) -> None:
+        del self._model
+        if self._device == "cuda":
+            self._torch.cuda.empty_cache()
+
+
+def discover_default_nomic_snapshot() -> Path | None:
+    """Locate cached local nomic-embed-text-v1.5 snapshot if present."""
+    base = Path.home() / ".cache/huggingface/hub/models--nomic-ai--nomic-embed-text-v1.5/snapshots"
+    if not base.exists():
+        return None
+    snaps = [p for p in sorted(base.iterdir()) if p.is_dir()]
+    return snaps[0] if snaps else None
+
+
+def discover_default_bge_snapshot() -> Path | None:
+    """Locate cached local bge-small-en-v1.5 snapshot if present."""
+    base = Path.home() / ".cache/huggingface/hub/models--BAAI--bge-small-en-v1.5/snapshots"
+    if not base.exists():
+        return None
+    snaps = [p for p in sorted(base.iterdir()) if p.is_dir()]
+    return snaps[0] if snaps else None

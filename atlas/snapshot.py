@@ -1,0 +1,1495 @@
+"""Epoch-versioned persistent Latent Atlas snapshot (orient + maintain).
+
+Implements the persistent mathematical object A_{e,v} from DESIGN.md:
+  - Frozen representation epoch parameters Theta_e (center mu_e, pinned IDF, feature map)
+  - Compressed multivector fine codes E_i (int8 + fp16 per-code scale)
+  - Epoch-centered routing vectors z_i^{(e)} and rare-term sparse signatures s_i^{(e)}
+  - Decoupled sparse co-inspection operator G_{e,v} (fixed-width base + bounded delta)
+  - Optional whole-corpus additive moments (MomentForest) for exact algebraic deletion
+  - Atomic manifest (epoch_id, data_version) + disk save/load persistence
+
+Storage is columnar: per-unit vectors, pointer fields, and adjacency live in
+growable numpy arrays; multivectors, sparse signatures, and token sets are CSR.
+The legacy per-unit attributes (``_z_epoch[u]``, ``_mv_q[u]``, ``_sparse_sigs[u]``,
+``pointers[u]``, ``active_ids``...) remain available as read views.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Mapping as _MappingABC, Set as _SetABC
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import secrets
+import shutil
+import threading
+from typing import Any, Callable, Iterator, Mapping, Sequence
+
+import numpy as np
+
+from .chunk import RawUnit, chunk_bytes, tokenize_generic
+from .embed import Encoder
+from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
+
+FORMAT_V1 = "latent-atlas-v1"
+FORMAT_V2 = "latent-atlas-v2"
+_MMAP_MIN_BYTES = 1 << 16
+
+
+@dataclass(frozen=True)
+class Pointer:
+    """Dumb verified source pointer emitted by orient(). Never opened by Atlas."""
+
+    unit_id: int
+    source_id: str
+    source_version: str
+    byte_start: int
+    byte_end: int
+    sha256: str
+    epoch_id: int
+    data_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class MaintenanceReport:
+    epoch_id: int
+    data_version: int
+    added_units: int
+    retired_units: int
+    active_units: int
+    mean_drift_l2: float
+    deletion_ratio: float
+    recommend_rotate: bool
+
+
+def quantize_multivec(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize [m, d] fp32 codes to int8 + fp16 per-row scales."""
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    scales = np.maximum(np.max(np.abs(arr), axis=1), 1e-8) / 127.0
+    q = np.clip(np.round(arr / scales[:, None]), -127, 127).astype(np.int8)
+    return q, scales.astype(np.float16)
+
+
+def dequantize_multivec(q: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    return q.astype(np.float32) * scales.astype(np.float32)[:, None]
+
+
+EdgeScorerFn = Callable[
+    [int, int, np.ndarray, np.ndarray, float, float, bool], float
+]
+
+
+def default_edge_scorer(
+    src: int,
+    dst: int,
+    z_src: np.ndarray,
+    z_dst: np.ndarray,
+    dense_sim: float,
+    lex_sim: float,
+    same_source_adj: bool,
+) -> float:
+    """M1 fixed co-inspection utility scorer (centered dense + rare-IDF + adjacency)."""
+    score = 0.50 * max(dense_sim, 0.0) + 0.50 * max(lex_sim, 0.0)
+    if same_source_adj:
+        score += 0.25
+    return float(score)
+
+
+# ----------------------------------------------------------------------
+# Columnar storage helpers and backward-compatible read views
+# ----------------------------------------------------------------------
+
+
+def _grow(arr: np.ndarray, need: int, fill: Any = 0) -> np.ndarray:
+    """Return arr (or an amortized-doubled copy) with leading capacity >= need."""
+    cap = arr.shape[0]
+    if need <= cap:
+        return arr
+    new_cap = max(int(need), 2 * cap, 16)
+    out = np.full((new_cap,) + arr.shape[1:], fill, dtype=arr.dtype)
+    out[:cap] = arr
+    return out
+
+
+def _intern(names: list[str], lookup: dict[str, int], value: str) -> int:
+    idx = lookup.get(value)
+    if idx is None:
+        idx = len(names)
+        names.append(value)
+        lookup[value] = idx
+    return idx
+
+
+class _RaggedView:
+    """Row view over a CSR (data, offsets) pair: view[i] -> data[off[i]:off[i+1]]."""
+
+    __slots__ = ("_data", "_off", "_n")
+
+    def __init__(self, data: np.ndarray, off: np.ndarray, n: int) -> None:
+        self._data, self._off, self._n = data, off, n
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        i = int(i)
+        if not 0 <= i < self._n:
+            raise IndexError(i)
+        return self._data[int(self._off[i]) : int(self._off[i + 1])]
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        for i in range(self._n):
+            yield self[i]
+
+
+class _SigRow(_MappingABC):
+    """Read-only mapping term -> weight for one unit's sparse signature."""
+
+    __slots__ = ("_snap", "_uid", "_dict")
+
+    def __init__(self, snap: "AtlasSnapshot", uid: int) -> None:
+        self._snap, self._uid, self._dict = snap, uid, None
+
+    def _materialize(self) -> dict[str, float]:
+        if self._dict is None:
+            s = self._snap
+            a, b = int(s._sig_off[self._uid]), int(s._sig_off[self._uid + 1])
+            voc = s._vocab
+            self._dict = {
+                voc[t]: w
+                for t, w in zip(s._sig_tid[a:b].tolist(), s._sig_w[a:b].tolist())
+            }
+        return self._dict
+
+    def get(self, term: str, default: Any = None) -> Any:
+        if self._dict is None:
+            # Fast path: posted (unit, term) weights equal signature weights.
+            plist = self._snap.postings.get(term)
+            if plist is not None:
+                w = plist.get(self._uid)
+                if w is not None:
+                    return w
+        return self._materialize().get(term, default)
+
+    def __getitem__(self, term: str) -> float:
+        return self._materialize()[term]
+
+    def __contains__(self, term: object) -> bool:
+        return term in self._materialize()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._materialize())
+
+    def __len__(self) -> int:
+        s = self._snap
+        return int(s._sig_off[self._uid + 1] - s._sig_off[self._uid])
+
+    def items(self):  # type: ignore[override]
+        return self._materialize().items()
+
+    def keys(self):  # type: ignore[override]
+        return self._materialize().keys()
+
+    def values(self):  # type: ignore[override]
+        return self._materialize().values()
+
+
+class _IndexedView:
+    """Generic length-n view whose items are produced by a per-index getter."""
+
+    __slots__ = ("_n", "_get")
+
+    def __init__(self, n: int, getter: Callable[[int], Any]) -> None:
+        self._n, self._get = n, getter
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, i: int) -> Any:
+        i = int(i)
+        if not 0 <= i < self._n:
+            raise IndexError(i)
+        return self._get(i)
+
+    def __iter__(self) -> Iterator[Any]:
+        for i in range(self._n):
+            yield self._get(i)
+
+
+class _ActiveView(_SetABC):
+    """Set-like read view over the boolean active mask."""
+
+    __slots__ = ("_snap",)
+
+    def __init__(self, snap: "AtlasSnapshot") -> None:
+        self._snap = snap
+
+    @classmethod
+    def _from_iterable(cls, it):  # set algebra results are plain sets
+        return set(it)
+
+    def __contains__(self, uid: object) -> bool:
+        try:
+            i = int(uid)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        s = self._snap
+        return 0 <= i < s._n and bool(s._active[i])
+
+    def __iter__(self) -> Iterator[int]:
+        s = self._snap
+        return iter(np.flatnonzero(s._active[: s._n]).tolist())
+
+    def __len__(self) -> int:
+        return self._snap._n_active
+
+    def __repr__(self) -> str:
+        return f"ActiveIds({len(self)} active)"
+
+
+class AtlasSnapshot:
+    """Mutable-under-atomic-manifest epoch-versioned Latent Atlas store."""
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        encoder_id: str = "unknown",
+        max_degree: int = 16,
+        sparse_top_l: int = 96,
+        posting_source_cap: int = 16,
+        posting_df_cap: int = 160,
+        dense_candidates: int = 32,
+        lex_candidates: int = 32,
+        enable_moments: bool = True,
+        moment_features: int = 32,
+        moment_leaf_size: int = 128,
+        edge_scorer: EdgeScorerFn | None = None,
+    ) -> None:
+        self.dim = int(dim)
+        self.encoder_id = str(encoder_id)
+        self.max_degree = int(max_degree)
+        self.sparse_top_l = int(sparse_top_l)
+        self.posting_source_cap = int(posting_source_cap)
+        self.posting_df_cap = int(posting_df_cap)
+        self.dense_candidates = int(dense_candidates)
+        self.lex_candidates = int(lex_candidates)
+        self.enable_moments = bool(enable_moments)
+        self.moment_features = int(moment_features)
+        self.moment_leaf_size = int(moment_leaf_size)
+        self.edge_scorer: EdgeScorerFn = edge_scorer or default_edge_scorer
+
+        self._lock = threading.RLock()
+
+        # Atomic manifest version counters
+        self.epoch_id: int = 0
+        self.data_version: int = 0
+
+        # Frozen epoch parameters Theta_e
+        self.mu_epoch: np.ndarray = np.zeros(self.dim, dtype=np.float32)
+        self.idf_epoch: dict[str, float] = {}
+        self.epoch_unit_count: int = 0
+        self.moment_map: FixedPositiveRbfMap | None = None
+        self.moments: MomentForest | None = None
+
+        # Live drift diagnostics (additive sum of raw endpoint-local x_i)
+        self._live_x_sum: np.ndarray = np.zeros(self.dim, dtype=np.float64)
+        self._retired_in_epoch: int = 0
+
+        # Columnar unit table (append-only unit_ids; retired units masked inactive)
+        d, deg = self.dim, self.max_degree
+        self._n: int = 0
+        self._n_active: int = 0
+        self._active = np.zeros(0, dtype=np.bool_)
+        self._X = np.zeros((0, d), dtype=np.float32)  # uncentered normalized x_i
+        self._Zb = np.zeros((0, d), dtype=np.float32)  # epoch-centered z_i^{(e)}
+        # Pointer columns (+ interned source / source_version tables)
+        self._p_src = np.zeros(0, dtype=np.int32)
+        self._p_ver = np.zeros(0, dtype=np.int32)
+        self._p_b0 = np.zeros(0, dtype=np.int64)
+        self._p_b1 = np.zeros(0, dtype=np.int64)
+        self._p_sha = np.zeros(0, dtype="S64")
+        self._p_epoch = np.zeros(0, dtype=np.int32)
+        self._p_dv = np.zeros(0, dtype=np.int64)
+        self._src_names: list[str] = []
+        self._src_lookup: dict[str, int] = {}
+        self._ver_names: list[str] = []
+        self._ver_lookup: dict[str, int] = {}
+        # CSR multivector codes: int8 [M, d] + fp16 [M]
+        self._mv_off = np.zeros(1, dtype=np.int64)
+        self._mvq = np.zeros((0, d), dtype=np.int8)
+        self._mvs = np.zeros(0, dtype=np.float16)
+        # CSR sparse signatures (term ids in signature order, fp64 weights)
+        self._sig_off = np.zeros(1, dtype=np.int64)
+        self._sig_tid = np.zeros(0, dtype=np.int32)
+        self._sig_w = np.zeros(0, dtype=np.float64)
+        # CSR unique generic token ids (for epoch rotation IDF refresh)
+        self._tok_off = np.zeros(1, dtype=np.int64)
+        self._tok_tid = np.zeros(0, dtype=np.int32)
+        self._vocab: list[str] = []
+        self._vocab_lookup: dict[str, int] = {}
+
+        self.source_to_units: dict[str, list[int]] = defaultdict(list)
+
+        # Dense matrix cache for fast vectorized search (rebuilt lazily on version bump)
+        self._z_matrix_ver: int = -1
+        self._z_matrix_n: int = -1
+        self._z_matrix: np.ndarray = np.zeros((0, self.dim), dtype=np.float32)
+        self._active_row_ids: np.ndarray = np.zeros((0,), dtype=np.int32)
+        self._id_to_pos: np.ndarray = np.zeros((0,), dtype=np.int32)
+
+        # Capped inverted postings: term -> {unit_id: signature weight}
+        self.postings: dict[str, dict[int, float]] = {}
+        self._term_source_counts: Counter[tuple[str, str]] = Counter()
+
+        # Decoupled sparse co-inspection operator G_{e,v}:
+        # fixed-width base rows + bounded delta overlay (folded into base when full)
+        self._adj_dst = np.full((0, deg), -1, dtype=np.int32)
+        self._adj_w = np.zeros((0, deg), dtype=np.float64)
+        self._adj_len = np.zeros(0, dtype=np.int32)
+        self._delta_adj: dict[int, dict[int, float]] = {}
+
+    # ------------------------------------------------------------------
+    # Backward-compatible read views
+    # ------------------------------------------------------------------
+
+    @property
+    def active_ids(self) -> _ActiveView:
+        return _ActiveView(self)
+
+    @property
+    def pointers(self) -> _IndexedView:
+        return _IndexedView(self._n, self._pointer_at)
+
+    @property
+    def _raw_x(self) -> np.ndarray:
+        return self._X[: self._n]
+
+    @property
+    def _z_epoch(self) -> np.ndarray:
+        return self._Zb[: self._n]
+
+    @property
+    def _mv_q(self) -> _RaggedView:
+        return _RaggedView(self._mvq, self._mv_off, self._n)
+
+    @property
+    def _mv_s(self) -> _RaggedView:
+        return _RaggedView(self._mvs, self._mv_off, self._n)
+
+    @property
+    def _sparse_sigs(self) -> _IndexedView:
+        return _IndexedView(self._n, lambda i: _SigRow(self, i))
+
+    @property
+    def _unit_tokens(self) -> _IndexedView:
+        return _IndexedView(self._n, self._tokens_at)
+
+    @property
+    def _block_paths(self) -> _IndexedView:
+        return _IndexedView(self._n, self._block_path_for)
+
+    def _pointer_at(self, i: int) -> Pointer:
+        return Pointer(
+            unit_id=i,
+            source_id=self._src_names[int(self._p_src[i])],
+            source_version=self._ver_names[int(self._p_ver[i])],
+            byte_start=int(self._p_b0[i]),
+            byte_end=int(self._p_b1[i]),
+            sha256=self._p_sha[i].decode("ascii"),
+            epoch_id=int(self._p_epoch[i]),
+            data_version=int(self._p_dv[i]),
+        )
+
+    def _tokens_at(self, i: int) -> tuple[str, ...]:
+        a, b = int(self._tok_off[i]), int(self._tok_off[i + 1])
+        return tuple(self._vocab[t] for t in self._tok_tid[a:b].tolist())
+
+    def _sig_items(self, uid: int) -> list[tuple[str, float]]:
+        a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
+        voc = self._vocab
+        return [
+            (voc[t], w)
+            for t, w in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist())
+        ]
+
+    def _is_active(self, uid: int) -> bool:
+        return 0 <= uid < self._n and bool(self._active[uid])
+
+    def _term_id(self, term: str) -> int:
+        return _intern(self._vocab, self._vocab_lookup, term)
+
+    def _token_ids(self, tokens: Sequence[str]) -> np.ndarray:
+        return np.array(sorted({self._term_id(w) for w in tokens}), dtype=np.int32)
+
+    def _append_unit(
+        self,
+        unit: RawUnit,
+        *,
+        x: np.ndarray,
+        z: np.ndarray,
+        mv_q: np.ndarray,
+        mv_s: np.ndarray,
+        tok_tids: np.ndarray,
+        sig: Mapping[str, float],
+        data_version: int,
+    ) -> int:
+        """Append one unit to every column and return its unit_id."""
+        sha = unit.sha256.encode("ascii")
+        if len(sha) > 64:
+            raise ValueError("sha256 field longer than 64 ascii characters")
+        uid = self._n
+        need = uid + 1
+        self._active = _grow(self._active, need, False)
+        self._X = _grow(self._X, need)
+        self._Zb = _grow(self._Zb, need)
+        self._p_src = _grow(self._p_src, need)
+        self._p_ver = _grow(self._p_ver, need)
+        self._p_b0 = _grow(self._p_b0, need)
+        self._p_b1 = _grow(self._p_b1, need)
+        self._p_sha = _grow(self._p_sha, need, b"")
+        self._p_epoch = _grow(self._p_epoch, need)
+        self._p_dv = _grow(self._p_dv, need)
+        self._adj_dst = _grow(self._adj_dst, need, -1)
+        self._adj_w = _grow(self._adj_w, need)
+        self._adj_len = _grow(self._adj_len, need)
+        self._mv_off = _grow(self._mv_off, need + 1)
+        self._sig_off = _grow(self._sig_off, need + 1)
+        self._tok_off = _grow(self._tok_off, need + 1)
+
+        self._X[uid] = x
+        self._Zb[uid] = z
+        self._p_src[uid] = _intern(self._src_names, self._src_lookup, unit.source_id)
+        self._p_ver[uid] = _intern(self._ver_names, self._ver_lookup, unit.source_version)
+        self._p_b0[uid] = unit.byte_start
+        self._p_b1[uid] = unit.byte_end
+        self._p_sha[uid] = sha
+        self._p_epoch[uid] = self.epoch_id
+        self._p_dv[uid] = data_version
+        self._adj_dst[uid] = -1
+        self._adj_w[uid] = 0.0
+        self._adj_len[uid] = 0
+
+        a = int(self._mv_off[uid])
+        m = int(mv_q.shape[0])
+        self._mvq = _grow(self._mvq, a + m)
+        self._mvs = _grow(self._mvs, a + m)
+        self._mvq[a : a + m] = mv_q
+        self._mvs[a : a + m] = mv_s
+        self._mv_off[uid + 1] = a + m
+
+        a = int(self._sig_off[uid])
+        k = len(sig)
+        self._sig_tid = _grow(self._sig_tid, a + k)
+        self._sig_w = _grow(self._sig_w, a + k)
+        if k:
+            self._sig_tid[a : a + k] = [self._term_id(t) for t in sig]
+            self._sig_w[a : a + k] = list(sig.values())
+        self._sig_off[uid + 1] = a + k
+
+        a = int(self._tok_off[uid])
+        k = int(tok_tids.shape[0])
+        self._tok_tid = _grow(self._tok_tid, a + k)
+        self._tok_tid[a : a + k] = tok_tids
+        self._tok_off[uid + 1] = a + k
+
+        self._active[uid] = True
+        self._n_active += 1
+        self._n = need
+        return uid
+
+    def _post_unit(self, uid: int, source_id: str, sig: Mapping[str, float]) -> None:
+        """Insert uid into capped postings (per-source fan-out cap)."""
+        for term, w in sig.items():
+            key = (term, source_id)
+            if self._term_source_counts[key] < self.posting_source_cap:
+                self.postings.setdefault(term, {})[uid] = w
+                self._term_source_counts[key] += 1
+
+    # ------------------------------------------------------------------
+    # Epoch-pinned helpers
+    # ------------------------------------------------------------------
+
+    def center_vector(self, x: np.ndarray) -> np.ndarray:
+        """Apply frozen epoch centering z = (x - mu_e) / max(||x - mu_e||, eta)."""
+        diff = np.asarray(x, dtype=np.float32) - self.mu_epoch
+        n = float(np.linalg.norm(diff))
+        if n < 1e-8:
+            return np.asarray(x, dtype=np.float32).copy()
+        return (diff / n).astype(np.float32, copy=False)
+
+    def _compute_sparse_sig(
+        self, tokens: Sequence[str], *, allow_novel: bool = True
+    ) -> dict[str, float]:
+        """Compute normalized top-L rare-IDF sparse signature under frozen idf_epoch.
+
+        Common terms (df > posting_df_cap) are recorded with idf_epoch[w] == 0.0 so they
+        can never masquerade as rare novel terms. During initial epoch build, allow_novel=False
+        also skips df==1 singletons so they cannot crowd out cross-document bridge terms.
+        """
+        if not tokens:
+            return {}
+        uniq = set(tokens)
+        scored: list[tuple[float, str]] = []
+        default_idf = math.log(max(self.epoch_unit_count, 2) + 1.0)
+        for w in uniq:
+            idf = self.idf_epoch.get(w)
+            if idf is None:
+                if not allow_novel:
+                    continue
+                idf = default_idf
+            if idf > 0.0:
+                scored.append((idf * idf, w))
+        if not scored:
+            return {}
+        scored.sort(key=lambda p: (-p[0], p[1]))
+        top = scored[: self.sparse_top_l]
+        norm = math.sqrt(sum(w * w for w, _ in top))
+        if norm <= 1e-12:
+            return {}
+        return {t: float(w / norm) for w, t in top}
+
+    def _block_path_for(self, uid: int) -> tuple[str, ...]:
+        leaf = uid // self.moment_leaf_size
+        parent = leaf // 16
+        return ("root", f"p{parent}", f"l{leaf}")
+
+    def _ensure_z_matrix(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._z_matrix_ver == self.data_version and self._z_matrix_n == self._n:
+            return self._active_row_ids, self._z_matrix
+        ids = np.flatnonzero(self._active[: self._n]).astype(np.int32)
+        self._active_row_ids = ids
+        if ids.size:
+            self._z_matrix = np.ascontiguousarray(self._Zb[ids], dtype=np.float32)
+        else:
+            self._z_matrix = np.zeros((0, self.dim), dtype=np.float32)
+        id_to_pos = np.full(self._n, -1, dtype=np.int32)
+        id_to_pos[ids] = np.arange(ids.size, dtype=np.int32)
+        self._id_to_pos = id_to_pos
+        self._z_matrix_ver = self.data_version
+        self._z_matrix_n = self._n
+        return self._active_row_ids, self._z_matrix
+
+    # ------------------------------------------------------------------
+    # Graph row access (bounded degree <= max_degree, lazy provider)
+    # ------------------------------------------------------------------
+
+    def get_row(self, uid: int) -> dict[int, float]:
+        """Return bounded outgoing adjacency row for uid (delta overrides base)."""
+        uid = int(uid)
+        if not self._is_active(uid):
+            return {}
+        row = self._delta_adj.get(uid)
+        if row is not None:
+            return row
+        k = int(self._adj_len[uid])
+        if k == 0:
+            return {}
+        return dict(zip(self._adj_dst[uid, :k].tolist(), self._adj_w[uid, :k].tolist()))
+
+    def row_provider(self) -> Mapping[int, Mapping[int, float]]:
+        """Lazy Mapping wrapper compatible with atlas_transport.diffuse()."""
+        snap = self
+
+        class _LazyRows(Mapping[int, Mapping[int, float]]):
+            def __getitem__(self, key: int) -> Mapping[int, float]:
+                return snap.get_row(key)
+
+            def get(self, key: int, default: Any = None) -> Any:
+                return snap.get_row(key)
+
+            def __iter__(self):
+                raise RuntimeError("full-graph iteration is forbidden on lazy row provider")
+
+            def __len__(self) -> int:
+                return snap._n_active
+
+        return _LazyRows()
+
+    def _write_base_row(self, uid: int, row: Mapping[int, float]) -> None:
+        k = len(row)
+        self._adj_dst[uid] = -1
+        self._adj_w[uid] = 0.0
+        if k:
+            self._adj_dst[uid, :k] = list(row.keys())
+            self._adj_w[uid, :k] = list(row.values())
+        self._adj_len[uid] = k
+
+    def _delta_limit(self) -> int:
+        return max(4096, self._n // 8)
+
+    def _compact_delta(self) -> None:
+        """Fold the delta overlay into the fixed-width base (get_row is unchanged)."""
+        for uid, row in self._delta_adj.items():
+            self._write_base_row(uid, row)
+        self._delta_adj.clear()
+
+    def _set_row(self, uid: int, row: dict[int, float], *, to_base: bool = False) -> None:
+        uid = int(uid)
+        # Enforce strict degree bound
+        if len(row) > self.max_degree:
+            top = sorted(row.items(), key=lambda kv: (-kv[1], kv[0]))[: self.max_degree]
+            row = dict(top)
+        if to_base:
+            self._write_base_row(uid, row)
+            self._delta_adj.pop(uid, None)
+        else:
+            self._delta_adj[uid] = dict(row)
+            if len(self._delta_adj) > self._delta_limit():
+                self._compact_delta()
+
+    def _clear_row(self, uid: int) -> None:
+        self._delta_adj.pop(uid, None)
+        self._adj_dst[uid] = -1
+        self._adj_w[uid] = 0.0
+        self._adj_len[uid] = 0
+
+    def _incoming_rows(self, retired: Sequence[int]) -> set[int]:
+        """Vectorized reverse lookup: units whose effective row points into `retired`."""
+        if not retired:
+            return set()
+        n = self._n
+        rset = set(int(u) for u in retired)
+        targets = np.fromiter(rset, dtype=np.int32, count=len(rset))
+        hit = np.isin(self._adj_dst[:n], targets).any(axis=1)
+        out: set[int] = set()
+        if self._delta_adj:
+            keys = np.fromiter(self._delta_adj.keys(), dtype=np.int64, count=len(self._delta_adj))
+            hit[keys] = False  # base row is overridden by delta
+            for u, row in self._delta_adj.items():
+                if any(d in rset for d in row):
+                    out.add(u)
+        out.update(np.flatnonzero(hit).tolist())
+        return out
+
+    def _build_edges_for_units(
+        self, target_uids: Sequence[int], *, to_base: bool = False
+    ) -> None:
+        """Build bounded top-k co-inspection edges for target_uids without N^2 scan."""
+        if len(target_uids) == 0 or self._n_active <= 1:
+            for u in target_uids:
+                self._set_row(int(u), {}, to_base=to_base)
+            return
+
+        active_ids_arr, Z = self._ensure_z_matrix()
+        id_to_pos = self._id_to_pos
+        n_act = len(active_ids_arr)
+        act = self._active
+        Zf = self._Zb
+        voc = self._vocab
+        pos_cache: dict[str, dict[int, int]] = {}
+
+        # Process dense candidate retrieval in bounded batches to cap RAM
+        batch = 256
+        valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
+        for b0 in range(0, len(valid_targets), batch):
+            chunk = valid_targets[b0 : b0 + batch]
+            Q = Zf[chunk]  # [B, d]
+            S_dense = Q @ Z.T  # [B, n_act]
+            k_d = min(self.dense_candidates + 1, n_act)
+            if k_d < n_act:
+                top_idx = np.argpartition(-S_dense, k_d - 1, axis=1)[:, :k_d]
+            else:
+                top_idx = np.broadcast_to(np.arange(n_act)[None, :], (len(chunk), n_act))
+
+            for bi, u in enumerate(chunk):
+                cands: dict[int, tuple[float, float, bool]] = {}
+                # (a) Dense centered candidates
+                cols = top_idx[bi]
+                for v, dsim in zip(active_ids_arr[cols].tolist(), S_dense[bi, cols].tolist()):
+                    if v == u:
+                        continue
+                    cands[v] = (dsim, 0.0, False)
+
+                # (b) Rare-term sparse posting candidates (zero domain parsers)
+                a, b = int(self._sig_off[u]), int(self._sig_off[u + 1])
+                if b > a:
+                    lex_acc: dict[int, float] = defaultdict(float)
+                    for tid, wu in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist()):
+                        plist = self.postings.get(voc[tid])
+                        if not plist or len(plist) > self.posting_df_cap:
+                            continue
+                        for v, wv in plist.items():
+                            if v == u or not act[v]:
+                                continue
+                            if wv > 0.0:
+                                lex_acc[v] += wu * wv
+                    if lex_acc:
+                        top_lex = sorted(
+                            lex_acc.items(), key=lambda kv: (-kv[1], kv[0])
+                        )[: self.lex_candidates]
+                        for v, lsim in top_lex:
+                            if v in cands:
+                                dsim, _, adj = cands[v]
+                                cands[v] = (dsim, float(lsim), adj)
+                            else:
+                                pos_v = int(id_to_pos[v])
+                                dsim = float(S_dense[bi, pos_v]) if pos_v >= 0 else 0.0
+                                cands[v] = (dsim, float(lsim), False)
+
+                # (c) Same-source adjacent units
+                src = self._src_names[int(self._p_src[u])]
+                src_units = self.source_to_units.get(src, [])
+                if len(src_units) > 1:
+                    pm = pos_cache.get(src)
+                    if pm is None:
+                        pm = {x: i for i, x in enumerate(src_units)}
+                        pos_cache[src] = pm
+                    s_idx = pm.get(u, -1)
+                    if s_idx != -1:
+                        for off in (-1, 1):
+                            ni = s_idx + off
+                            if 0 <= ni < len(src_units):
+                                v = src_units[ni]
+                                if act[v] and v != u:
+                                    if v in cands:
+                                        dsim, lsim, _ = cands[v]
+                                        cands[v] = (dsim, lsim, True)
+                                    else:
+                                        pos_v = int(id_to_pos[v])
+                                        dsim = float(S_dense[bi, pos_v]) if pos_v >= 0 else 0.0
+                                        cands[v] = (dsim, 0.0, True)
+
+                # Score candidates via pluggable co-inspection scorer & retain top-k
+                scored_edges: list[tuple[float, int]] = []
+                zu = Zf[u]
+                for v, (dsim, lsim, adj) in cands.items():
+                    sc = self.edge_scorer(u, v, zu, Zf[v], dsim, lsim, adj)
+                    if sc > 0.0 and math.isfinite(sc):
+                        scored_edges.append((sc, v))
+                scored_edges.sort(key=lambda p: (-p[0], p[1]))
+                row = {v: float(sc) for sc, v in scored_edges[: self.max_degree]}
+                self._set_row(u, row, to_base=to_base)
+
+    # ------------------------------------------------------------------
+    # Initial build (Epoch 1)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def build_from_sources(
+        cls,
+        sources: Sequence[tuple[str, bytes]],
+        encoder: Encoder,
+        *,
+        max_subspans: int = 4,
+        min_bytes: int = 300,
+        max_bytes: int = 1024,
+        overlap_bytes: int = 0,
+        **kwargs: Any,
+    ) -> "AtlasSnapshot":
+        """Build a fresh Epoch-1 AtlasSnapshot from raw (source_id, bytes) pairs."""
+        raw_units: list[RawUnit] = []
+        for source_id, data in sources:
+            raw_units.extend(
+                chunk_bytes(
+                    source_id,
+                    data,
+                    min_bytes=min_bytes,
+                    max_bytes=max_bytes,
+                    overlap_bytes=overlap_bytes,
+                )
+            )
+        texts = [u.text for u in raw_units]
+        routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
+        return cls.build_from_precomputed(
+            raw_units, routing, multivecs, encoder_id=encoder.model_id, **kwargs
+        )
+
+    @classmethod
+    def build_from_precomputed(
+        cls,
+        units: Sequence[RawUnit],
+        routing_vecs: np.ndarray,
+        multivecs: Sequence[np.ndarray],
+        *,
+        encoder_id: str = "precomputed",
+        **kwargs: Any,
+    ) -> "AtlasSnapshot":
+        """Build Epoch-1 AtlasSnapshot directly from precomputed unit vectors."""
+        routing_vecs = np.asarray(routing_vecs, dtype=np.float32)
+        if routing_vecs.ndim != 2:
+            raise ValueError("routing_vecs must be 2D [N, d]")
+        n, d = routing_vecs.shape
+        if len(units) != n or len(multivecs) != n:
+            raise ValueError("units, routing_vecs, and multivecs must have equal length")
+
+        snap = cls(dim=d, encoder_id=encoder_id, **kwargs)
+        snap.epoch_id = 1
+        snap.data_version = 1
+        snap.epoch_unit_count = n
+
+        if n == 0:
+            return snap
+
+        # Normalize raw endpoint-local vectors
+        norms = np.maximum(np.linalg.norm(routing_vecs, axis=1, keepdims=True), 1e-12)
+        X = (routing_vecs / norms).astype(np.float32)
+
+        # Freeze epoch center mu_e
+        snap.mu_epoch = X.mean(axis=0).astype(np.float32)
+        snap._live_x_sum = X.astype(np.float64).sum(axis=0)
+
+        # Tokenize & freeze epoch IDF table (record common terms as 0.0 so they never act as novel)
+        tok_lists = [tuple(tokenize_generic(u.text)) for u in units]
+        df: Counter[str] = Counter()
+        for ts in tok_lists:
+            for w in set(ts):
+                df[w] += 1
+        for w, c in df.items():
+            if c > snap.posting_df_cap:
+                snap.idf_epoch[w] = 0.0
+            elif c >= 2:
+                snap.idf_epoch[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
+
+        # Pre-size unit-level columns (amortized growth handles CSR payloads)
+        for name, fill in (
+            ("_active", False), ("_X", 0), ("_Zb", 0), ("_p_src", 0), ("_p_ver", 0),
+            ("_p_b0", 0), ("_p_b1", 0), ("_p_sha", b""), ("_p_epoch", 0), ("_p_dv", 0),
+            ("_adj_dst", -1), ("_adj_w", 0), ("_adj_len", 0),
+        ):
+            setattr(snap, name, _grow(getattr(snap, name), n, fill))
+        for name in ("_mv_off", "_sig_off", "_tok_off"):
+            setattr(snap, name, _grow(getattr(snap, name), n + 1))
+
+        # Populate unit tables
+        Z_all = np.zeros((n, d), dtype=np.float32)
+        for uid, u in enumerate(units):
+            x_i = X[uid]
+            z_i = snap.center_vector(x_i)
+            Z_all[uid] = z_i
+            q_mv, s_mv = quantize_multivec(multivecs[uid])
+            sig = snap._compute_sparse_sig(tok_lists[uid], allow_novel=False)
+            new_uid = snap._append_unit(
+                u,
+                x=x_i,
+                z=z_i,
+                mv_q=q_mv,
+                mv_s=s_mv,
+                tok_tids=snap._token_ids(tok_lists[uid]),
+                sig=sig,
+                data_version=snap.data_version,
+            )
+            snap.source_to_units[u.source_id].append(new_uid)
+            # Populate capped postings (per-source fan-out cap prevents boilerplate hijacking)
+            snap._post_unit(new_uid, u.source_id, sig)
+
+        # Build optional additive MomentForest for whole-corpus summary & algebraic deletion
+        if snap.enable_moments and n > 0:
+            n_feat = min(snap.moment_features, n)
+            snap.moment_map = FixedPositiveRbfMap.fit(
+                Z_all.astype(np.float64),
+                unit_ids=[str(i) for i in range(n)],
+                n_features=n_feat,
+                seed=20261202 + snap.epoch_id,
+            )
+            snap.moments = MomentForest(snap.moment_map, value_dim=d)
+            for uid in range(n):
+                snap._moment_add(uid)
+
+        # Build decoupled sparse co-inspection base graph
+        snap._build_edges_for_units(list(range(n)), to_base=True)
+        return snap
+
+    def _moment_value(self, uid: int) -> np.ndarray:
+        a, b = int(self._mv_off[uid]), int(self._mv_off[uid + 1])
+        return mean_multivector_value(dequantize_multivec(self._mvq[a:b], self._mvs[a:b]))
+
+    def _moment_add(self, uid: int) -> None:
+        assert self.moments is not None
+        self.moments.add(str(uid), self._block_path_for(uid), self._Zb[uid], self._moment_value(uid))
+
+    # ------------------------------------------------------------------
+    # Continuous Maintenance: maintain() — grow, edit, withdraw, enrich
+    # ------------------------------------------------------------------
+
+    def _ensure_writable(self) -> None:
+        """Detach read-only memory maps before the first in-place mutation."""
+        for name in (
+            "_active", "_X", "_Zb", "_p_src", "_p_ver", "_p_b0", "_p_b1", "_p_sha",
+            "_p_epoch", "_p_dv", "_mv_off", "_mvq", "_mvs", "_sig_off", "_sig_tid",
+            "_sig_w", "_tok_off", "_tok_tid", "_adj_dst", "_adj_w", "_adj_len",
+        ):
+            arr = getattr(self, name)
+            if not arr.flags.writeable:
+                setattr(self, name, np.array(arr))
+
+    def maintain(
+        self,
+        *,
+        add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
+        withdraw_sources: Sequence[str] = (),
+        encoder: Encoder | None = None,
+        max_subspans: int = 4,
+        min_bytes: int = 300,
+        max_bytes: int = 1024,
+        enrich: bool = False,
+        rotate_epoch: bool = False,
+        new_edge_scorer: EdgeScorerFn | None = None,
+    ) -> MaintenanceReport:
+        """Atomically update, grow, withdraw, enrich, or rotate the Atlas snapshot."""
+        with self._lock:
+            self._ensure_writable()
+            if new_edge_scorer is not None:
+                self.edge_scorer = new_edge_scorer
+
+            to_withdraw = set(withdraw_sources)
+            for src_id, _ in add_or_edit_sources:
+                if src_id in self.source_to_units:
+                    to_withdraw.add(src_id)
+
+            retired_uids: list[int] = []
+            affected_neighbors: set[int] = set()
+
+            # 1. Withdraw retired sources (exact subtraction from moments & postings)
+            for src_id in sorted(to_withdraw):
+                old_uids = self.source_to_units.pop(src_id, [])
+                for uid in old_uids:
+                    if not self._is_active(uid):
+                        continue
+                    self._active[uid] = False
+                    self._n_active -= 1
+                    retired_uids.append(uid)
+                    self._retired_in_epoch += 1
+                    self._live_x_sum -= self._X[uid].astype(np.float64)
+
+                    # Exact moment deletion using deterministic frozen-epoch inputs
+                    if self.moments is not None:
+                        self.moments.remove(str(uid), self._Zb[uid], self._moment_value(uid))
+
+                    # Remove from inverted postings
+                    for term, _ in self._sig_items(uid):
+                        plist = self.postings.get(term)
+                        if plist is not None:
+                            plist.pop(uid, None)
+                            if not plist:
+                                del self.postings[term]
+                        key = (term, src_id)
+                        if self._term_source_counts[key] > 0:
+                            self._term_source_counts[key] -= 1
+
+            # Track incoming neighbors for bounded local refill (vectorized reverse scan)
+            if retired_uids:
+                affected_neighbors.update(self._incoming_rows(retired_uids))
+                for uid in retired_uids:
+                    self._clear_row(uid)
+
+            # 2. Ingest added / edited sources
+            added_uids: list[int] = []
+            if add_or_edit_sources:
+                if encoder is None:
+                    raise ValueError("encoder is required when adding or editing sources")
+                new_units: list[RawUnit] = []
+                for src_id, data in add_or_edit_sources:
+                    new_units.extend(
+                        chunk_bytes(
+                            src_id, data, min_bytes=min_bytes, max_bytes=max_bytes
+                        )
+                    )
+                if new_units:
+                    routing, multivecs = encoder.encode_units(
+                        [u.text for u in new_units], max_subspans=max_subspans
+                    )
+                    norms = np.maximum(
+                        np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
+                    )
+                    X_new = (routing / norms).astype(np.float32)
+                    next_ver = self.data_version + 1
+                    for idx, u in enumerate(new_units):
+                        x_i = X_new[idx]
+                        z_i = self.center_vector(x_i)
+                        q_mv, s_mv = quantize_multivec(multivecs[idx])
+                        toks = tuple(tokenize_generic(u.text))
+                        sig = self._compute_sparse_sig(toks)
+                        uid = self._append_unit(
+                            u,
+                            x=x_i,
+                            z=z_i,
+                            mv_q=q_mv,
+                            mv_s=s_mv,
+                            tok_tids=self._token_ids(toks),
+                            sig=sig,
+                            data_version=next_ver,
+                        )
+                        self.source_to_units[u.source_id].append(uid)
+                        self._live_x_sum += x_i.astype(np.float64)
+
+                        for term, w in sig.items():
+                            key = (term, u.source_id)
+                            if self._term_source_counts[key] < self.posting_source_cap:
+                                plist = self.postings.setdefault(term, {})
+                                plist[uid] = w
+                                self._term_source_counts[key] += 1
+                                # Existing units sharing rare terms may benefit from refill
+                                for existing in plist:
+                                    if existing != uid and self._is_active(existing):
+                                        if len(affected_neighbors) < 256:
+                                            affected_neighbors.add(existing)
+
+                        if self.moments is not None:
+                            self._moment_add(uid)
+
+                        added_uids.append(uid)
+
+            # 3. Publish new data_version before rebuilding affected delta rows
+            if retired_uids or added_uids or enrich or new_edge_scorer is not None:
+                self.data_version += 1
+
+            # 4. Bounded local adjacency repair (or full enrich / scorer refresh)
+            if enrich or new_edge_scorer is not None:
+                self._build_edges_for_units(sorted(self.active_ids), to_base=True)
+            else:
+                repair_targets = list(added_uids) + [
+                    u for u in sorted(affected_neighbors) if self._is_active(u)
+                ]
+                if repair_targets:
+                    self._build_edges_for_units(repair_targets, to_base=False)
+
+            # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
+            if rotate_epoch:
+                self._rotate_epoch_locked()
+
+            return self.drift_report(
+                added_units=len(added_uids), retired_units=len(retired_uids)
+            )
+
+    def _rotate_epoch_locked(self) -> None:
+        """Rebuild frozen epoch parameters Theta_{e+1} cleanly from surviving active units."""
+        self.epoch_id += 1
+        self.data_version += 1
+        n_all = self._n
+        active_arr = np.flatnonzero(self._active[:n_all])
+        active = active_arr.tolist()
+        n = len(active)
+        self.epoch_unit_count = n
+        self._retired_in_epoch = 0
+
+        self.postings.clear()
+        self._term_source_counts.clear()
+        self._delta_adj.clear()
+        self._adj_dst[:n_all] = -1
+        self._adj_w[:n_all] = 0.0
+        self._adj_len[:n_all] = 0
+
+        if n == 0:
+            self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
+            self.idf_epoch = {}
+            self.moments = None
+            return
+
+        X_act = self._X[active_arr]
+        self.mu_epoch = X_act.mean(axis=0).astype(np.float32)
+        self._live_x_sum = X_act.astype(np.float64).sum(axis=0)
+
+        # Recompute epoch IDF on surviving units only (vectorized df over token CSR)
+        self.idf_epoch.clear()
+        tok_counts = np.diff(self._tok_off[: n_all + 1])
+        owner_active = np.repeat(self._active[:n_all], tok_counts)
+        tids = self._tok_tid[: int(self._tok_off[n_all])][owner_active]
+        df = np.bincount(tids, minlength=len(self._vocab)) if tids.size else np.zeros(0, np.int64)
+        for tid in np.flatnonzero(df).tolist():
+            c = int(df[tid])
+            w = self._vocab[tid]
+            if c > self.posting_df_cap:
+                self.idf_epoch[w] = 0.0
+            elif c >= 2:
+                self.idf_epoch[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
+
+        # Re-center and re-sign active units; retired units keep their frozen rows
+        active_mask = self._active[:n_all]
+        new_off = np.zeros(n_all + 1, dtype=np.int64)
+        tid_parts: list[np.ndarray] = []
+        w_parts: list[np.ndarray] = []
+        new_sigs: dict[int, dict[str, float]] = {}
+        Z_act = np.zeros((n, self.dim), dtype=np.float32)
+        pos = 0
+        for u in range(n_all):
+            if active_mask[u]:
+                z_i = self.center_vector(self._X[u])
+                self._Zb[u] = z_i
+                Z_act[pos] = z_i
+                pos += 1
+                sig = self._compute_sparse_sig(self._tokens_at(u), allow_novel=False)
+                new_sigs[u] = sig
+                tid_parts.append(np.array([self._term_id(t) for t in sig], dtype=np.int32))
+                w_parts.append(np.array(list(sig.values()), dtype=np.float64))
+            else:
+                a, b = int(self._sig_off[u]), int(self._sig_off[u + 1])
+                tid_parts.append(np.array(self._sig_tid[a:b]))
+                w_parts.append(np.array(self._sig_w[a:b]))
+            new_off[u + 1] = new_off[u] + tid_parts[-1].shape[0]
+        self._sig_off = new_off
+        self._sig_tid = np.concatenate(tid_parts) if tid_parts else np.zeros(0, np.int32)
+        self._sig_w = np.concatenate(w_parts) if w_parts else np.zeros(0, np.float64)
+        self._p_epoch[active_arr] = self.epoch_id
+        self._p_dv[active_arr] = self.data_version
+        for u in active:
+            self._post_unit(u, self._src_names[int(self._p_src[u])], new_sigs[u])
+
+        if self.enable_moments:
+            n_feat = min(self.moment_features, n)
+            self.moment_map = FixedPositiveRbfMap.fit(
+                Z_act.astype(np.float64),
+                unit_ids=[str(u) for u in active],
+                n_features=n_feat,
+                seed=20261202 + self.epoch_id,
+            )
+            self.moments = MomentForest(self.moment_map, value_dim=self.dim)
+            for u in active:
+                self._moment_add(u)
+
+        self._build_edges_for_units(active, to_base=True)
+
+    def drift_report(
+        self, *, added_units: int = 0, retired_units: int = 0
+    ) -> MaintenanceReport:
+        n_act = self._n_active
+        if n_act > 0:
+            mu_live = (self._live_x_sum / n_act).astype(np.float32)
+            drift = float(np.linalg.norm(mu_live - self.mu_epoch))
+        else:
+            drift = 0.0
+        del_ratio = float(self._retired_in_epoch / max(self.epoch_unit_count, 1))
+        recommend = drift > 0.08 or del_ratio > 0.25
+        return MaintenanceReport(
+            epoch_id=self.epoch_id,
+            data_version=self.data_version,
+            added_units=added_units,
+            retired_units=retired_units,
+            active_units=n_act,
+            mean_drift_l2=drift,
+            deletion_ratio=del_ratio,
+            recommend_rotate=recommend,
+        )
+
+    # ------------------------------------------------------------------
+    # Atomic Disk Persistence (save / load)
+    # ------------------------------------------------------------------
+
+    def _params(self) -> dict[str, Any]:
+        return {
+            "dim": self.dim,
+            "encoder_id": self.encoder_id,
+            "max_degree": self.max_degree,
+            "sparse_top_l": self.sparse_top_l,
+            "posting_source_cap": self.posting_source_cap,
+            "posting_df_cap": self.posting_df_cap,
+            "dense_candidates": self.dense_candidates,
+            "lex_candidates": self.lex_candidates,
+            "enable_moments": self.enable_moments,
+            "moment_features": self.moment_features,
+            "moment_leaf_size": self.moment_leaf_size,
+        }
+
+    def save(self, directory: str | Path) -> Path:
+        """Persist the snapshot as v2 column .npy files; the manifest swap is the commit."""
+        out = Path(directory)
+        out.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            n = self._n
+            act = np.array(self._active[:n])
+            # Merged adjacency (base + delta) for active units only
+            adj_dst = np.array(self._adj_dst[:n])
+            adj_w = np.array(self._adj_w[:n])
+            adj_len = np.array(self._adj_len[:n])
+            for uid, row in self._delta_adj.items():
+                k = len(row)
+                adj_dst[uid] = -1
+                adj_w[uid] = 0.0
+                adj_dst[uid, :k] = list(row.keys())
+                adj_w[uid, :k] = list(row.values())
+                adj_len[uid] = k
+            adj_dst[~act] = -1
+            adj_w[~act] = 0.0
+            adj_len[~act] = 0
+
+            # Exact posting membership flag per signature entry (survives cap history)
+            n_sig = int(self._sig_off[n])
+            sig_posted = np.zeros(n_sig, dtype=np.bool_)
+            voc = self._vocab
+            for uid in np.flatnonzero(act).tolist():
+                a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
+                for j, tid in enumerate(self._sig_tid[a:b].tolist()):
+                    plist = self.postings.get(voc[tid])
+                    if plist is not None and uid in plist:
+                        sig_posted[a + j] = True
+
+            tc = [
+                (self._vocab_lookup[t], self._src_lookup[s], c)
+                for (t, s), c in self._term_source_counts.items()
+                if c > 0 and t in self._vocab_lookup and s in self._src_lookup
+            ]
+            tc_arr = np.array(tc, dtype=np.int64).reshape(-1, 3)
+            idf_items = [(self._term_id(t), v) for t, v in self.idf_epoch.items()]
+
+            arrays: dict[str, np.ndarray] = {
+                "mu_epoch": np.asarray(self.mu_epoch, dtype=np.float32),
+                "raw_x": self._X[:n],
+                "z_epoch": self._Zb[:n],
+                "active": act,
+                "p_src": self._p_src[:n],
+                "p_ver": self._p_ver[:n],
+                "p_b0": self._p_b0[:n],
+                "p_b1": self._p_b1[:n],
+                "p_sha": self._p_sha[:n],
+                "p_epoch": self._p_epoch[:n],
+                "p_dv": self._p_dv[:n],
+                "mv_off": self._mv_off[: n + 1],
+                "mv_q": self._mvq[: int(self._mv_off[n])],
+                "mv_s": self._mvs[: int(self._mv_off[n])],
+                "sig_off": self._sig_off[: n + 1],
+                "sig_tid": self._sig_tid[:n_sig],
+                "sig_w": self._sig_w[:n_sig],
+                "sig_posted": sig_posted,
+                "tok_off": self._tok_off[: n + 1],
+                "tok_tid": self._tok_tid[: int(self._tok_off[n])],
+                "adj_dst": adj_dst,
+                "adj_w": adj_w,
+                "adj_len": adj_len,
+                "term_src_counts": tc_arr,
+                "idf_tid": np.array([t for t, _ in idf_items], dtype=np.int32),
+                "idf_val": np.array([v for _, v in idf_items], dtype=np.float64),
+            }
+            if self.moment_map is not None:
+                arrays["moment_anchors"] = self.moment_map.anchors
+                arrays["moment_bandwidth"] = np.array(
+                    [self.moment_map.bandwidth, self.moment_map.floor], dtype=np.float64
+                )
+
+            arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
+            adir = out / arrays_dir
+            adir.mkdir()
+            for name, arr in arrays.items():
+                np.save(adir / f"{name}.npy", np.ascontiguousarray(arr), allow_pickle=False)
+
+            meta = {
+                "format": FORMAT_V2,
+                "arrays_dir": arrays_dir,
+                **self._params(),
+                "epoch_id": self.epoch_id,
+                "data_version": self.data_version,
+                "epoch_unit_count": self.epoch_unit_count,
+                "retired_in_epoch": self._retired_in_epoch,
+                "n_units": n,
+                "n_active": self._n_active,
+                "has_moments": self.moments is not None,
+                "vocab": self._vocab,
+                "src_names": self._src_names,
+                "ver_names": self._ver_names,
+            }
+            tmp = out / "manifest.json.tmp"
+            final = out / "manifest.json"
+            tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(final)
+
+            # Best-effort cleanup of superseded column sets (may be mmapped elsewhere)
+            for old in out.glob("arrays_*"):
+                if old.is_dir() and old.name != arrays_dir:
+                    shutil.rmtree(old, ignore_errors=True)
+            legacy = out / "arrays.npz"
+            if legacy.exists():
+                try:
+                    legacy.unlink()
+                except OSError:
+                    pass
+            return final
+
+    @classmethod
+    def load(
+        cls,
+        directory: str | Path,
+        *,
+        edge_scorer: EdgeScorerFn | None = None,
+        mmap: bool = False,
+    ) -> "AtlasSnapshot":
+        """Reload a persisted AtlasSnapshot (v2 columns, optionally memory-mapped; v1 fallback).
+
+        With mmap=True the large v2 columns are opened as read-only memory maps and are
+        copied into memory on the first maintain(). On Windows a mapped directory cannot
+        be deleted while the snapshot is alive.
+        """
+        root = Path(directory)
+        meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        snap = cls(
+            dim=meta["dim"],
+            encoder_id=meta["encoder_id"],
+            max_degree=meta["max_degree"],
+            sparse_top_l=meta["sparse_top_l"],
+            posting_source_cap=meta["posting_source_cap"],
+            posting_df_cap=meta["posting_df_cap"],
+            dense_candidates=meta["dense_candidates"],
+            lex_candidates=meta["lex_candidates"],
+            enable_moments=meta["enable_moments"],
+            moment_features=meta["moment_features"],
+            moment_leaf_size=meta["moment_leaf_size"],
+            edge_scorer=edge_scorer,
+        )
+        snap.epoch_id = int(meta["epoch_id"])
+        snap.data_version = int(meta["data_version"])
+        snap.epoch_unit_count = int(meta["epoch_unit_count"])
+        snap._retired_in_epoch = int(meta["retired_in_epoch"])
+        if meta.get("format") == FORMAT_V2:
+            anchors = snap._load_v2(root, meta, mmap=mmap)
+            has_moments = bool(meta.get("has_moments", True))
+        else:
+            anchors = snap._load_v1(root, meta)
+            has_moments = True
+        snap._restore_moments(anchors, has_moments)
+        return snap
+
+    def _load_v2(
+        self, root: Path, meta: dict[str, Any], *, mmap: bool
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        adir = root / meta["arrays_dir"]
+
+        def col(name: str) -> np.ndarray:
+            path = adir / f"{name}.npy"
+            if mmap and path.stat().st_size >= _MMAP_MIN_BYTES:
+                return np.load(path, mmap_mode="r", allow_pickle=False)
+            return np.load(path, allow_pickle=False)
+
+        n = int(meta["n_units"])
+        self._n = n
+        self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
+        self._active = np.array(col("active"), dtype=np.bool_)
+        self._n_active = int(self._active.sum())
+        self._X = col("raw_x")
+        self._Zb = col("z_epoch")
+        self._p_src = col("p_src")
+        self._p_ver = col("p_ver")
+        self._p_b0 = col("p_b0")
+        self._p_b1 = col("p_b1")
+        self._p_sha = col("p_sha")
+        self._p_epoch = col("p_epoch")
+        self._p_dv = col("p_dv")
+        self._mv_off = col("mv_off")
+        self._mvq = col("mv_q")
+        self._mvs = col("mv_s")
+        self._sig_off = col("sig_off")
+        self._sig_tid = col("sig_tid")
+        self._sig_w = col("sig_w")
+        self._tok_off = col("tok_off")
+        self._tok_tid = col("tok_tid")
+        self._adj_dst = col("adj_dst")
+        self._adj_w = col("adj_w")
+        self._adj_len = col("adj_len")
+        self._vocab = list(meta["vocab"])
+        self._vocab_lookup = {t: i for i, t in enumerate(self._vocab)}
+        self._src_names = list(meta["src_names"])
+        self._src_lookup = {s: i for i, s in enumerate(self._src_names)}
+        self._ver_names = list(meta["ver_names"])
+        self._ver_lookup = {s: i for i, s in enumerate(self._ver_names)}
+        self.idf_epoch = {
+            self._vocab[t]: v
+            for t, v in zip(col("idf_tid").tolist(), col("idf_val").tolist())
+        }
+        for t, s, c in col("term_src_counts").tolist():
+            self._term_source_counts[(self._vocab[t], self._src_names[s])] = c
+
+        posted = np.load(adir / "sig_posted.npy", allow_pickle=False)
+        voc = self._vocab
+        act_ids = np.flatnonzero(self._active[:n]).tolist()
+        for uid in act_ids:
+            self.source_to_units[self._src_names[int(self._p_src[uid])]].append(uid)
+            a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
+            for tid, w, ok in zip(
+                self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist(), posted[a:b].tolist()
+            ):
+                if ok:
+                    self.postings.setdefault(voc[tid], {})[uid] = w
+        if act_ids:
+            self._live_x_sum = np.asarray(self._X[act_ids], dtype=np.float64).sum(axis=0)
+
+        if (adir / "moment_anchors.npy").exists():
+            return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
+        return None
+
+    def _load_v1(
+        self, root: Path, meta: dict[str, Any]
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Legacy latent-atlas-v1 (arrays.npz + JSON pointers/signatures) reader."""
+        arrs = np.load(root / "arrays.npz")
+        self.mu_epoch = arrs["mu_epoch"].astype(np.float32)
+        self.idf_epoch = {k: float(v) for k, v in meta["idf_epoch"].items()}
+        raw_x = arrs["raw_x"].astype(np.float32)
+        z_ep = arrs["z_epoch"].astype(np.float32)
+        mv_offsets = arrs["mv_offsets"]
+        mv_q = arrs["mv_q"]
+        mv_s = arrs["mv_s"]
+        active_mask = arrs["active_mask"]
+        adj_offsets = arrs["adj_offsets"]
+        adj_dst = arrs["adj_dst"]
+        adj_w = arrs["adj_w"].astype(np.float32)
+
+        sigs = meta["sparse_sigs"]
+        for i, pd in enumerate(meta["pointers"]):
+            sig = {k: float(v) for k, v in sigs[i].items()}
+            unit = RawUnit(
+                source_id=pd["source_id"],
+                source_version=pd["source_version"],
+                byte_start=int(pd["byte_start"]),
+                byte_end=int(pd["byte_end"]),
+                sha256=pd["sha256"],
+                text="",
+            )
+            a, b = int(mv_offsets[i]), int(mv_offsets[i + 1])
+            uid = self._append_unit(
+                unit,
+                x=raw_x[i],
+                z=z_ep[i],
+                mv_q=mv_q[a:b],
+                mv_s=mv_s[a:b],
+                tok_tids=self._token_ids(tuple(sig.keys())),
+                sig=sig,
+                data_version=int(pd["data_version"]),
+            )
+            self._p_epoch[uid] = int(pd["epoch_id"])
+            if bool(active_mask[i]):
+                self.source_to_units[pd["source_id"]].append(uid)
+                self._live_x_sum += raw_x[i].astype(np.float64)
+                self._post_unit(uid, pd["source_id"], sig)
+            else:
+                self._active[uid] = False
+                self._n_active -= 1
+
+        for i in range(self._n):
+            if not bool(active_mask[i]):
+                continue
+            a, b = int(adj_offsets[i]), int(adj_offsets[i + 1])
+            row = {int(adj_dst[k]): float(adj_w[k]) for k in range(a, b)}
+            self._set_row(i, row, to_base=True)
+
+        if "moment_anchors" in arrs.files and "moment_bandwidth" in arrs.files:
+            return arrs["moment_anchors"], arrs["moment_bandwidth"]
+        return None
+
+    def _restore_moments(
+        self, anchors: tuple[np.ndarray, np.ndarray] | None, has_moments: bool
+    ) -> None:
+        """Rebuild additive moments deterministically using the exact saved anchor bank."""
+        active = np.flatnonzero(self._active[: self._n]).tolist()
+        if not (self.enable_moments and has_moments and active):
+            return
+        if anchors is not None:
+            bank, bw_arr = anchors
+            self.moment_map = FixedPositiveRbfMap(
+                anchors=np.asarray(bank),
+                bandwidth=float(bw_arr[0]),
+                floor=float(bw_arr[1]),
+            )
+        else:
+            Z_act = np.asarray(self._Zb[active], dtype=np.float64)
+            self.moment_map = FixedPositiveRbfMap.fit(
+                Z_act,
+                unit_ids=[str(u) for u in active],
+                n_features=min(self.moment_features, len(active)),
+                seed=20261202 + self.epoch_id,
+            )
+        self.moments = MomentForest(self.moment_map, value_dim=self.dim)
+        for u in active:
+            self._moment_add(u)

@@ -1,0 +1,171 @@
+{
+  "benchmark": "gate1_gate2_multidomain_m1",
+  "musique": {
+    "n_questions": 100,
+    "pool_size": 8192,
+    "dim": 768,
+    "build_seconds": 21.087,
+    "orient_p50_ms": 14.31,
+    "orient_p95_ms": 29.56,
+    "funnel": {
+      "oracle_edge_h1_to_h2": 62,
+      "frontier_both": 82,
+      "final_both_q0": 55,
+      "final_both_q6": 54
+    },
+    "arms": {
+      "bm25": {
+        "complete": 33,
+        "complete_rate": 0.33,
+        "sup_recall": 124,
+        "sup_recall_rate": 0.62,
+        "zero_overlap_hits": 0,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.0
+      },
+      "flat_dense_late": {
+        "complete": 51,
+        "complete_rate": 0.51,
+        "sup_recall": 148,
+        "sup_recall_rate": 0.74,
+        "zero_overlap_hits": 6,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.1714
+      },
+      "flat_dense_cent": {
+        "complete": 51,
+        "complete_rate": 0.51,
+        "sup_recall": 147,
+        "sup_recall_rate": 0.735,
+        "zero_overlap_hits": 5,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.1429
+      },
+      "dense_bm25_rrf": {
+        "complete": 46,
+        "complete_rate": 0.46,
+        "sup_recall": 143,
+        "sup_recall_rate": 0.715,
+        "zero_overlap_hits": 2,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.0571
+      },
+      "iter_hybrid_reseed": {
+        "complete": 50,
+        "complete_rate": 0.5,
+        "sup_recall": 147,
+        "sup_recall_rate": 0.735,
+        "zero_overlap_hits": 2,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.0571
+      },
+      "random_basis_64d": {
+        "complete": 17,
+        "complete_rate": 0.17,
+        "sup_recall": 92,
+        "sup_recall_rate": 0.46,
+        "zero_overlap_hits": 0,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.0
+      },
+      "atlas_shuffled_graph": {
+        "complete": 24,
+        "complete_rate": 0.24,
+        "sup_recall": 110,
+        "sup_recall_rate": 0.55,
+        "zero_overlap_hits": 4,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.1143
+      },
+      "atlas_orient_q0": {
+        "complete": 55,
+        "complete_rate": 0.55,
+        "sup_recall": 146,
+        "sup_recall_rate": 0.73,
+        "zero_overlap_hits": 11,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.3143
+      },
+      "atlas_orient_q6": {
+        "complete": 54,
+        "complete_rate": 0.54,
+        "sup_recall": 145,
+        "sup_recall_rate": 0.725,
+        "zero_overlap_hits": 11,
+        "zero_overlap_total": 35,
+        "zero_overlap_rate": 0.3143
+      }
+    },
+    "paired_bootstrap_complete": {
+      "atlas_q6_minus_flat_dense_late": {
+        "delta": 0.03,
+        "ci95": [
+          -0.06,
+          0.12
+        ]
+      },
+      "atlas_q6_minus_flat_dense_cent": {
+        "delta": 0.03,
+        "ci95": [
+          -0.06,
+          0.12
+        ]
+      },
+      "atlas_q6_minus_iter_hybrid_reseed": {
+        "delta": 0.04,
+        "ci95": [
+          -0.06,
+          0.14
+        ]
+      },
+      "atlas_q6_minus_atlas_shuffled_graph": {
+        "delta": 0.3,
+        "ci95": [
+          0.21,
+          0.39
+        ]
+      },
+      "atlas_q6_minus_bm25": {
+        "delta": 0.21,
+        "ci95": [
+          0.1,
+          0.32
+        ]
+      }
+    },
+    "wall_seconds": 83.29
+  },
+  "code_lsr_experiments": {
+    "n_docs": 692,
+    "n_import_pairs": 120,
+    "build_seconds": 0.804,
+    "atlas_bridge_at_16": {
+      "hits": 87,
+      "rate": 0.725
+    },
+    "cosine_knn_at_16": {
+      "hits": 68,
+      "rate": 0.5667
+    },
+    "shuffled_at_16": {
+      "hits": 4,
+      "rate": 0.0333
+    },
+    "gate2_withdraw_50_ms": 75.57,
+    "gate2_active_after_withdraw": 642,
+    "gate2_root_moment_l2_err": 1.523456061926495e-16,
+    "wall_seconds": 1.2
+  },
+  "dolphin_alex": {
+    "n_docs": 5011,
+    "build_seconds": 4.825,
+    "withdraw_250_ms": 254.92,
+    "active_after_withdraw": 4761,
+    "save_ms": 203.49,
+    "load_ms": 798.45,
+    "retired_pointers_emitted": 0,
+    "orient_p50_ms": 6.28,
+    "orient_p95_ms": 12.09,
+    "wall_seconds": 6.51
+  }
+}
