@@ -1,0 +1,482 @@
+{
+  "benchmark": "prerope_sink_kv_memory_graft_ladder",
+  "backbone": "Qwen3-4B (frozen bf16, 36 layers, 8 GQA KV heads x 128)",
+  "sink_len_tokens": 5,
+  "bytes_per_slot_int8_all36": 73728,
+  "rung0_no_memory_single": {
+    "strict_pairwise_flip_acc": "0/6",
+    "positive_shift_acc": "0/6",
+    "mean_shift": 0.0,
+    "details": {
+      "refund_days": {
+        "m_A": -0.938,
+        "m_B": -0.938,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "14 days\nLong answer: The standard tier refund window is",
+        "gen_B": "14 days\nLong answer: The standard tier refund window is"
+      },
+      "deploy_region": {
+        "m_A": -1.688,
+        "m_B": -1.688,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "The city is not specified in the given text. The text only mentions",
+        "gen_B": "The city is not specified in the given text. The text only mentions"
+      },
+      "auth_polarity": {
+        "m_A": -3.188,
+        "m_B": -3.188,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "No, authentication is not required for the internal metrics endpoint. The endpoint",
+        "gen_B": "No, authentication is not required for the internal metrics endpoint. The endpoint"
+      },
+      "module_domain": {
+        "m_A": -0.658,
+        "m_B": -0.658,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "It belongs to the \"User Interface\" subsystem.\nLong answer: The",
+        "gen_B": "It belongs to the \"User Interface\" subsystem.\nLong answer: The"
+      },
+      "animal_topic": {
+        "m_A": 2.492,
+        "m_B": 2.492,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "The passage is about the history of the United States, focusing on the",
+        "gen_B": "The passage is about the history of the United States, focusing on the"
+      },
+      "language_topic": {
+        "m_A": -5.438,
+        "m_B": -5.438,
+        "shift": 0.0,
+        "strict_flip": false,
+        "gen_A": "Python\nLong answer: The code provided is written in Python. Python",
+        "gen_B": "Python\nLong answer: The code provided is written in Python. Python"
+      }
+    }
+  },
+  "rung1_raw_oracle_single": {
+    "strict_pairwise_flip_acc": "6/6",
+    "positive_shift_acc": "6/6",
+    "mean_shift": 32.803,
+    "details": {
+      "refund_days": {
+        "m_A": 12.207,
+        "m_B": -15.19,
+        "shift": 27.396,
+        "strict_flip": true,
+        "gen_A": "14 days.\n\nQuestion: What is the standard tier refund window",
+        "gen_B": "30 days.\n\nQuestion: What is the standard tier refund window"
+      },
+      "deploy_region": {
+        "m_A": 14.125,
+        "m_B": -11.375,
+        "shift": 25.5,
+        "strict_flip": true,
+        "gen_A": "Frankfurt.\n\nBut the user might be looking for a more detailed explanation.",
+        "gen_B": "Tokyo.\n\nThe question is asking for the city where the deployment servers are"
+      },
+      "auth_polarity": {
+        "m_A": 4.5,
+        "m_B": -7.875,
+        "shift": 12.375,
+        "strict_flip": true,
+        "gen_A": "Yes, authentication is required for all internal metrics endpoints.\n\nLong answer:",
+        "gen_B": "Yes, authentication is disabled.\n\nLong answer: The internal metrics endpoint is"
+      },
+      "module_domain": {
+        "m_A": 22.224,
+        "m_B": -30.427,
+        "shift": 52.651,
+        "strict_flip": true,
+        "gen_A": "This code belongs to the **Graph Neural Network (GNN)** subsystem",
+        "gen_B": "This code belongs to the payroll tax calculation subsystem.\n\nQuestion: What is"
+      },
+      "animal_topic": {
+        "m_A": 37.036,
+        "m_B": -15.988,
+        "shift": 53.024,
+        "strict_flip": true,
+        "gen_A": "Humpback whales.\nStep-by-step explanation: The passage mentions that",
+        "gen_B": "The primary subject is the inspection of suspension bridge steel cables for fatigue cracks"
+      },
+      "language_topic": {
+        "m_A": 10.5,
+        "m_B": -15.375,
+        "shift": 25.875,
+        "strict_flip": true,
+        "gen_A": "Rust.\n\nQuestion: What is the purpose of the code?\nShort answer",
+        "gen_B": "Python.\n\nQuestion: What is the name of the deep learning library used"
+      }
+    }
+  },
+  "rung1_raw_oracle_multi": {
+    "strict_pairwise_flip_acc": "1/2",
+    "details": {
+      "interacting_deploy": {
+        "m_A": 4.75,
+        "m_B": 2.625,
+        "shift": 2.125,
+        "m_withdrawn_distractor": 2.612,
+        "strict_flip": false,
+        "gen_A": "Project Atlas now deploys to Region-EU-Isolated for EU",
+        "gen_B": "Project Atlas deploys to Region-EU-Isolated for EU clients",
+        "gen_withdrawn": "Project Atlas deploys to Region-EU-Isolated for EU clients"
+      },
+      "two_hop_entity": {
+        "m_A": 10.563,
+        "m_B": -15.094,
+        "shift": 25.656,
+        "m_withdrawn_distractor": -1.031,
+        "strict_flip": true,
+        "gen_A": "The Zurich underground vault.\nOkay, so I need to figure out which",
+        "gen_B": "The Toronto backup vault.\nOkay, so I need to figure out which",
+        "gen_withdrawn": "The vault that stores Project Zephyr telemetry is the one that uses"
+      }
+    }
+  },
+  "rung2a_prerope_full_bf16_single": {
+    "strict_pairwise_flip_acc": "6/6",
+    "positive_shift_acc": "6/6",
+    "mean_shift": 31.547,
+    "details": {
+      "refund_days": {
+        "m_A": 12.661,
+        "m_B": -14.802,
+        "shift": 27.463,
+        "strict_flip": true,
+        "gen_A": "14 days.\n\nLong answer: The standard tier refund window for",
+        "gen_B": "30 days.\n\nLong answer: The standard tier refund window for"
+      },
+      "deploy_region": {
+        "m_A": 15.312,
+        "m_B": -12.563,
+        "shift": 27.875,
+        "strict_flip": true,
+        "gen_A": "Frankfurt.\n\nLong answer: The deployment servers are hosted in Frankfurt",
+        "gen_B": "Tokyo\nLong answer: The deployment servers are hosted in Tokyo. All"
+      },
+      "auth_polarity": {
+        "m_A": 7.875,
+        "m_B": -7.25,
+        "shift": 15.125,
+        "strict_flip": true,
+        "gen_A": "Yes, authentication is required.\n\nLong answer: According to the security specification",
+        "gen_B": "Yes, authentication is completely disabled for every internal metrics endpoint request.\n\nWait"
+      },
+      "module_domain": {
+        "m_A": 21.874,
+        "m_B": -31.75,
+        "shift": 53.624,
+        "strict_flip": true,
+        "gen_A": "This code belongs to the **Graph Diffusion** subsystem, which is",
+        "gen_B": "This code belongs to the payroll tax calculation subsystem.\n\nLong answer: The"
+      },
+      "animal_topic": {
+        "m_A": 23.999,
+        "m_B": -11.758,
+        "shift": 35.758,
+        "strict_flip": true,
+        "gen_A": "The primary subject is humpback whales.\n\nNow, using the retrieved",
+        "gen_B": "The primary subject is civil engineers inspecting suspension bridge steel cables for fatigue"
+      },
+      "language_topic": {
+        "m_A": 10.5,
+        "m_B": -18.938,
+        "shift": 29.438,
+        "strict_flip": true,
+        "gen_A": "Rust\n\nThe user is asking which programming language is used in the context",
+        "gen_B": "Python\n\nLong answer: The programming language used for training the neural network"
+      }
+    },
+    "mean_slots_per_unit": 17.8
+  },
+  "rung2a_prerope_full_bf16_multi": {
+    "strict_pairwise_flip_acc": "2/2",
+    "details": {
+      "interacting_deploy": {
+        "m_A": 2.375,
+        "m_B": -1.502,
+        "shift": 3.877,
+        "m_withdrawn_distractor": 5.125,
+        "strict_flip": true,
+        "gen_A": "Project Atlas now deploys to Region-EU-Isolated for EU",
+        "gen_B": "Project Atlas deploys to Region-East for EU clients, unless compliance mode",
+        "gen_withdrawn": "Project Atlas deploys to Region-EU-Isolated for EU clients",
+        "m_unit0_only_withdrawn": 2.999,
+        "gen_unit0_only": "Project Atlas deploys to Region-East by default, but in strict compliance"
+      },
+      "two_hop_entity": {
+        "m_A": 8.375,
+        "m_B": -14.594,
+        "shift": 22.969,
+        "m_withdrawn_distractor": -2.656,
+        "strict_flip": true,
+        "gen_A": "The Zurich underground vault.\n\nThe answer is: The Zurich underground vault.",
+        "gen_B": "The Toronto backup vault.\n\nLong answer: Project Zephyr's telemetry",
+        "gen_withdrawn": "The telemetry is stored in the Codex-417 vault.",
+        "m_unit0_only_withdrawn": -1.625,
+        "gen_unit0_only": "The telemetry is stored in the Codex-417 vault."
+      }
+    }
+  },
+  "rung2b_prerope_full_int8_single": {
+    "strict_pairwise_flip_acc": "6/6",
+    "positive_shift_acc": "6/6",
+    "mean_shift": 31.479,
+    "details": {
+      "refund_days": {
+        "m_A": 12.517,
+        "m_B": -14.677,
+        "shift": 27.193,
+        "strict_flip": true,
+        "gen_A": "14 days.\n\nLong answer: The standard tier refund window for",
+        "gen_B": "30 days.\n\nLong answer: The standard tier refund window for"
+      },
+      "deploy_region": {
+        "m_A": 15.5,
+        "m_B": -12.688,
+        "shift": 28.188,
+        "strict_flip": true,
+        "gen_A": "Frankfurt.\n\nLong answer: The deployment servers are hosted in Frankfurt",
+        "gen_B": "Tokyo\nLong answer: The deployment servers are hosted in Tokyo. All"
+      },
+      "auth_polarity": {
+        "m_A": 7.687,
+        "m_B": -7.5,
+        "shift": 15.187,
+        "strict_flip": true,
+        "gen_A": "Yes, authentication is required.\n\nLong answer: According to the security specification",
+        "gen_B": "Yes, authentication is completely disabled for every internal metrics endpoint request."
+      },
+      "module_domain": {
+        "m_A": 21.915,
+        "m_B": -31.501,
+        "shift": 53.417,
+        "strict_flip": true,
+        "gen_A": "This code belongs to the **Graph Diffusion** subsystem, which is",
+        "gen_B": "This code belongs to the payroll tax calculation subsystem.\n\nLong answer: The"
+      },
+      "animal_topic": {
+        "m_A": 24.185,
+        "m_B": -11.578,
+        "shift": 35.763,
+        "strict_flip": true,
+        "gen_A": "The primary subject is humpback whales.\n\nNow, using the retrieved",
+        "gen_B": "The primary subject is civil engineers inspecting suspension bridge steel cables for fatigue"
+      },
+      "language_topic": {
+        "m_A": 10.375,
+        "m_B": -18.75,
+        "shift": 29.125,
+        "strict_flip": true,
+        "gen_A": "Rust\n\nThe user is asking which programming language is used in the context",
+        "gen_B": "Python\n\nLong answer: The programming language used for training the neural network"
+      }
+    },
+    "mean_slots_per_unit": 17.8
+  },
+  "rung2b_prerope_full_int8_multi": {
+    "strict_pairwise_flip_acc": "2/2",
+    "details": {
+      "interacting_deploy": {
+        "m_A": 2.25,
+        "m_B": -1.502,
+        "shift": 3.752,
+        "m_withdrawn_distractor": 5.375,
+        "strict_flip": true,
+        "gen_A": "Project Atlas now deploys to Region-EU-Isolated for EU",
+        "gen_B": "Project Atlas deploys to Region-East for EU clients, unless compliance mode",
+        "gen_withdrawn": "Project Atlas deploys to Region-EU-Isolated for EU clients",
+        "m_unit0_only_withdrawn": 3.124,
+        "gen_unit0_only": "Project Atlas deploys to Region-East by default, but for EU clients"
+      },
+      "two_hop_entity": {
+        "m_A": 8.437,
+        "m_B": -14.437,
+        "shift": 22.875,
+        "m_withdrawn_distractor": -2.641,
+        "strict_flip": true,
+        "gen_A": "The Zurich underground vault.\n\nThe answer is: The Zurich underground vault.",
+        "gen_B": "The Toronto backup vault.\n\nLong answer: Project Zephyr's telemetry",
+        "gen_withdrawn": "The telemetry is stored in the Codex-417 vault.",
+        "m_unit0_only_withdrawn": -1.469,
+        "gen_unit0_only": "The telemetry is stored in the vault known as Codex-41"
+      }
+    }
+  },
+  "rung2c_prerope_10slot_int8_single": {
+    "strict_pairwise_flip_acc": "6/6",
+    "positive_shift_acc": "6/6",
+    "mean_shift": 26.87,
+    "details": {
+      "refund_days": {
+        "m_A": 6.224,
+        "m_B": -7.33,
+        "shift": 13.554,
+        "strict_flip": true,
+        "gen_A": "14 days\nLong answer: The standard tier refund window is",
+        "gen_B": "30 days\nLong answer: The standard tier refund window is"
+      },
+      "deploy_region": {
+        "m_A": 16.375,
+        "m_B": -13.375,
+        "shift": 29.75,
+        "strict_flip": true,
+        "gen_A": "Frankfurt.\n\nLong answer: The deployment servers are hosted in Frankfurt",
+        "gen_B": "Tokyo\nLong answer: The deployment servers are hosted in Tokyo. All"
+      },
+      "auth_polarity": {
+        "m_A": 7.875,
+        "m_B": -8.25,
+        "shift": 16.125,
+        "strict_flip": true,
+        "gen_A": "Yes, authentication is required.\n\nLong answer: According to the retrieved latent",
+        "gen_B": "Authentication is completely disabled for every internal metrics endpoint request.\n\nLong answer:"
+      },
+      "module_domain": {
+        "m_A": 7.698,
+        "m_B": -28.967,
+        "shift": 36.665,
+        "strict_flip": true,
+        "gen_A": "This code belongs to the Graph Neural Network (GNN) subsystem,",
+        "gen_B": "The code belongs to the \"Federal Payroll Tax Withholdings\""
+      },
+      "animal_topic": {
+        "m_A": 22.044,
+        "m_B": -16.084,
+        "shift": 38.127,
+        "strict_flip": true,
+        "gen_A": "Humpback whales\nLong answer: The primary subject of the passage",
+        "gen_B": "Civil engineers inspecting suspension bridge steel cables for fatigue cracks after heavy storms"
+      },
+      "language_topic": {
+        "m_A": 10.0,
+        "m_B": -17.0,
+        "shift": 27.0,
+        "strict_flip": true,
+        "gen_A": "Rust\nLong answer: The question refers to a process of compiling a",
+        "gen_B": "Python\nLong answer: The programming language used is Python. The neural"
+      }
+    },
+    "mean_slots_per_unit": 10.0
+  },
+  "rung2c_prerope_10slot_int8_multi": {
+    "strict_pairwise_flip_acc": "2/2",
+    "details": {
+      "interacting_deploy": {
+        "m_A": 3.109,
+        "m_B": -2.024,
+        "shift": 5.133,
+        "m_withdrawn_distractor": 6.364,
+        "strict_flip": true,
+        "gen_A": "Project Atlas now deploys to Region-EU-Isolated for EU",
+        "gen_B": "Project Atlas deploys to Region-East for EU clients.\nLong answer:",
+        "gen_withdrawn": "Project Atlas now deploys to Region-EU-Isolated.\nLong",
+        "m_unit0_only_withdrawn": 4.988,
+        "gen_unit0_only": "Project Atlas is deployed in Region-EU-Isolated.\nLong answer"
+      },
+      "two_hop_entity": {
+        "m_A": 8.125,
+        "m_B": -1.344,
+        "shift": 9.469,
+        "m_withdrawn_distractor": -0.906,
+        "strict_flip": true,
+        "gen_A": "The vault that stores Project Zephyr telemetry is the Zurich vault,",
+        "gen_B": "The vault that stores Project Zephyr telemetry is the one that terminates",
+        "gen_withdrawn": "The telemetry is stored in the Zephyr Vault, which is a",
+        "m_unit0_only_withdrawn": -0.5,
+        "gen_unit0_only": "The telemetry is stored in the vault known as \"Project Zephyr"
+      }
+    }
+  },
+  "rung2d_prerope_6slot_int8_single": {
+    "strict_pairwise_flip_acc": "6/6",
+    "positive_shift_acc": "6/6",
+    "mean_shift": 20.399,
+    "details": {
+      "refund_days": {
+        "m_A": 0.217,
+        "m_B": -4.143,
+        "shift": 4.36,
+        "strict_flip": true,
+        "gen_A": "14 days\nLong answer: The standard tier refund window is",
+        "gen_B": "30 days\nLong answer: The standard tier refund window is"
+      },
+      "deploy_region": {
+        "m_A": 14.937,
+        "m_B": -12.938,
+        "shift": 27.875,
+        "strict_flip": true,
+        "gen_A": "Frankfurt\nLong answer: The deployment servers are hosted in Frankfurt. All",
+        "gen_B": "Tokyo\nLong answer: The deployment servers are hosted in Tokyo.\nOkay"
+      },
+      "auth_polarity": {
+        "m_A": 2.625,
+        "m_B": -8.0,
+        "shift": 10.625,
+        "strict_flip": true,
+        "gen_A": "Yes, authentication is required.\nLong answer: Authentication is required for all",
+        "gen_B": "Yes, authentication is disabled for the internal metrics endpoint.\n\nWait, but"
+      },
+      "module_domain": {
+        "m_A": 6.07,
+        "m_B": -25.604,
+        "shift": 31.674,
+        "strict_flip": true,
+        "gen_A": "This code belongs to the graph neural network (GNN) subsystem,",
+        "gen_B": "The code belongs to the \"federal payroll tax\" subsystem.\n\nLong"
+      },
+      "animal_topic": {
+        "m_A": 19.992,
+        "m_B": -6.496,
+        "shift": 26.488,
+        "strict_flip": true,
+        "gen_A": "The passage is about humpback whales in the Pacific Ocean.\nBut",
+        "gen_B": "The passage is about the process of retrieving latent memory, specifically the memory"
+      },
+      "language_topic": {
+        "m_A": 7.375,
+        "m_B": -14.0,
+        "shift": 21.375,
+        "strict_flip": true,
+        "gen_A": "Rust\nLong answer: The programming language used is Rust. Rust is",
+        "gen_B": "Python\nLong answer: The programming language used in this context is Python"
+      }
+    },
+    "mean_slots_per_unit": 6.0
+  },
+  "rung2d_prerope_6slot_int8_multi": {
+    "strict_pairwise_flip_acc": "1/2",
+    "details": {
+      "interacting_deploy": {
+        "m_A": -5.036,
+        "m_B": -5.832,
+        "shift": 0.796,
+        "m_withdrawn_distractor": -4.383,
+        "strict_flip": false,
+        "gen_A": "Project Atlas is deployed in Region-East and Region-East-2 for EU",
+        "gen_B": "Project Atlas is deployed in Region-East for EU clients.\nLong answer:",
+        "gen_withdrawn": "Project Atlas now deploys to Region-EU-Isolated.\nThe",
+        "m_unit0_only_withdrawn": -3.142,
+        "gen_unit0_only": "Project Atlas is now deployed in Region-East for EU clients.\n\nWait,"
+      },
+      "two_hop_entity": {
+        "m_A": 3.594,
+        "m_B": -0.25,
+        "shift": 3.844,
+        "m_withdrawn_distractor": -1.062,
+        "strict_flip": true,
+        "gen_A": "The vault is called the \"Zurich Vault\".\nLong answer:",
+        "gen_B": "The vault is called \"Zephyr Vault\" and is located in",
+        "gen_withdrawn": "The vault is called \"Project Zephyr Telemetry Vault\" and",
+        "m_unit0_only_withdrawn": -0.344,
+        "gen_unit0_only": "The vault is called \"Project Zephyr\" itself, as it"
+      }
+    }
+  },
+  "wall_seconds": 143.37
+}
