@@ -130,6 +130,7 @@ class _EnginePinState:
     mv_q: np.ndarray
     mv_s: np.ndarray
     pointers: Mapping[int, Pointer]
+    whiten_w0: np.ndarray | None = None
 
     @property
     def n_active(self) -> int:
@@ -137,6 +138,8 @@ class _EnginePinState:
 
     def center_vector(self, x: np.ndarray) -> np.ndarray:
         diff = np.asarray(x, dtype=np.float32) - self.center
+        if self.whiten_w0 is not None:
+            diff = diff @ self.whiten_w0.T
         norm = float(np.linalg.norm(diff))
         if norm < 1e-8:
             return np.asarray(x, dtype=np.float32).copy()
@@ -216,6 +219,11 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         mv_q = _readonly(np.array(snapshot._mvq[:used_mv], copy=True))
         mv_s = _readonly(np.array(snapshot._mvs[:used_mv], copy=True))
         pointers = MappingProxyType({uid: snapshot._pointer_at(uid) for uid in active_set})
+        whiten_w0 = (
+            _readonly(np.array(snapshot.whiten_w0, dtype=np.float32, copy=True))
+            if snapshot.whiten_w0 is not None
+            else None
+        )
 
         return _EnginePinState(
             epoch_id=int(snapshot.epoch_id),
@@ -237,6 +245,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             mv_q=mv_q,
             mv_s=mv_s,
             pointers=pointers,
+            whiten_w0=whiten_w0,
         )
 
 
@@ -260,6 +269,10 @@ class Atlas:
         self._maintenance_lock = Lock()
         initial_state = _capture_engine_pin(snapshot)
         self._publication = Publication(Pin(initial_state.epoch_id, 0, initial_state))
+
+    def head(self) -> Pin[_EnginePinState]:
+        """Return the currently published immutable orientation pin."""
+        return self._publication.head()
 
     @classmethod
     def build_directory(

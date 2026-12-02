@@ -12,7 +12,66 @@ from atlas.wsp import (
     WspContrastiveMetric,
     WspLinearProjector,
     WspWeightPatch,
+    fit_shrinkage_whitener,
 )
+
+
+class TestShrinkageWhitener(unittest.TestCase):
+    def _data(self, n: int = 300, d: int = 24, seed: int = 5) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        A = rng.standard_normal((d, d)) * np.linspace(0.1, 3.0, d)[None, :]
+        return (rng.standard_normal((n, d)) @ A + 2.0).astype(np.float32)
+
+    def test_oas_shrinkage_matches_sklearn(self) -> None:
+        try:
+            from sklearn.covariance import oas
+        except ImportError:  # pragma: no cover
+            self.skipTest("scikit-learn not installed")
+        for n, d in ((300, 24), (20, 24), (2000, 8)):
+            X = self._data(n, d)
+            _, _, alpha = fit_shrinkage_whitener(X)
+            _, ref = oas(X.astype(np.float64))
+            self.assertAlmostEqual(alpha, float(ref), places=10)
+
+    def test_chunked_two_pass_is_chunk_invariant_and_whitens(self) -> None:
+        X = self._data(5000, 16)
+        kw = dict(shrinkage=0.0, eig_floor=0.0)
+        mu1, W1, a1 = fit_shrinkage_whitener(X, chunk_size=7, **kw)
+        mu2, W2, a2 = fit_shrinkage_whitener(X, chunk_size=1 << 20, **kw)
+        self.assertEqual(a1, a2)
+        self.assertLess(float(np.max(np.abs(mu1 - mu2))), 1e-12)
+        self.assertLess(float(np.max(np.abs(W1 - W2))), 1e-9)
+        self.assertTrue(np.allclose(W1, W1.T, atol=1e-12))
+        U = (X.astype(np.float64) - mu1) @ W1
+        cov = U.T @ U / (len(U) - 1)
+        self.assertLess(float(np.max(np.abs(cov - np.eye(16)))), 1e-8)
+        with self.assertRaises(ValueError):
+            fit_shrinkage_whitener(X, shrinkage=1.5)
+        with self.assertRaises(ValueError):
+            fit_shrinkage_whitener(X, shrinkage="ledoit")
+
+    def test_contrastive_metric_whitening_matches_legacy_inline_formula(self) -> None:
+        Z = self._data(120, 32, seed=2026).astype(np.float64)
+        idx = np.arange(40)
+        metric = WspContrastiveMetric.fit_closed_form(
+            Z, idx, idx + 40, idx + 80, rank=8, lam=0.5, beta_preserve=1.0
+        )
+        # Pre-refactor inline whitening (shrinkage=0.15, ddof=1, floored eig, unit RMS)
+        mu = Z.mean(axis=0)
+        Zc = Z - mu
+        cov = (Zc.T @ Zc) / (len(Z) - 1)
+        tr_avg = float(np.trace(cov)) / 32
+        ev, V = np.linalg.eigh(0.85 * cov + 0.15 * tr_avg * np.eye(32))
+        ev = np.maximum(ev, 1e-3 * max(tr_avg, 1e-6))
+        W0 = (V * (1.0 / np.sqrt(ev))[None, :]) @ V.T
+        U = Zc @ W0.T
+        W0 = W0 / np.sqrt(np.mean(np.sum(U * U, axis=1)))
+        self.assertLess(float(np.max(np.abs(metric.W0 - W0.astype(np.float32)))), 1e-5)
+        self.assertLess(float(np.max(np.abs(metric.mu - mu.astype(np.float32)))), 1e-6)
+        oas_metric = WspContrastiveMetric.fit_closed_form(
+            Z, idx, idx + 40, idx + 80, rank=8, shrinkage="oas"
+        )
+        self.assertEqual(oas_metric.W0.shape, (32, 32))
 
 
 class TestWspPrimitives(unittest.TestCase):

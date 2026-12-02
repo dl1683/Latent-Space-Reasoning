@@ -1,6 +1,8 @@
 """Weight-Space Programming (WSP) primitives for the Latent Atlas.
 
 First-class analytical & surgical weight adaptation tools:
+  0. fit_shrinkage_whitener: two-pass fp64 OAS / fixed-shrinkage whitening shared by
+     WspContrastiveMetric and opt-in AtlasSnapshot epoch whitening.
   1. WspBridgeOperator: closed-form asymmetric low-rank bilinear bridge operator
      M = I + U_r S_r V_r^T + closed-form ridge utility head for co-inspection edges.
      Plugs directly into AtlasSnapshot / Atlas.maintain(new_edge_scorer=...).
@@ -17,6 +19,58 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+def fit_shrinkage_whitener(
+    X: np.ndarray,
+    *,
+    shrinkage: str | float = "oas",
+    eig_floor: float = 1e-3,
+    chunk_size: int = 8192,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fit a symmetric shrinkage whitener W = C_shrunk^{-1/2}; returns (mu, W, alpha).
+
+    Covariance is accumulated in two fp64 passes over row chunks (mean, then centered
+    scatter), so mmapped or fp16/fp32 inputs never materialize a full fp64 copy.
+    C = scatter / (n - 1); C_shrunk = (1 - alpha) C + alpha (tr(C)/d) I.
+    ``shrinkage='oas'`` uses the Oracle Approximating Shrinkage closed form
+    (Chen et al. 2010, computed on the MLE covariance); a float in [0, 1] is used as is.
+    Eigenvalues are floored at ``eig_floor * tr(C)/d`` before the inverse square root.
+    """
+    n, d = X.shape
+    if n < 1:
+        raise ValueError("cannot fit a whitener on zero rows")
+    step = max(int(chunk_size), 1)
+    total = np.zeros(d, dtype=np.float64)
+    for a in range(0, n, step):
+        total += np.asarray(X[a : a + step], dtype=np.float64).sum(axis=0)
+    mu = total / n
+    scatter = np.zeros((d, d), dtype=np.float64)
+    for a in range(0, n, step):
+        Xc = np.asarray(X[a : a + step], dtype=np.float64) - mu
+        scatter += Xc.T @ Xc
+    cov = scatter / max(n - 1, 1)
+    tr_avg = float(np.trace(cov)) / d
+
+    if isinstance(shrinkage, str):
+        if shrinkage.lower() != "oas":
+            raise ValueError(f"unknown shrinkage {shrinkage!r}; use 'oas' or a float in [0, 1]")
+        emp = scatter / n
+        mu_tr = float(np.trace(emp)) / d
+        alpha_sq = float(np.mean(emp * emp))
+        num = alpha_sq + mu_tr * mu_tr
+        den = (n + 1.0) * (alpha_sq - mu_tr * mu_tr / d)
+        alpha = 1.0 if den <= 0.0 else min(num / den, 1.0)
+    else:
+        alpha = float(shrinkage)
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError("float shrinkage must lie in [0, 1]")
+
+    c_shrunk = (1.0 - alpha) * cov + alpha * tr_avg * np.eye(d, dtype=np.float64)
+    eigvals, eigvecs = np.linalg.eigh(c_shrunk)
+    eigvals = np.maximum(eigvals, eig_floor * max(tr_avg, 1e-6))
+    W = (eigvecs * (1.0 / np.sqrt(eigvals))[None, :]) @ eigvecs.T  # symmetric [d, d]
+    return mu, W, float(alpha)
 
 
 @dataclass(frozen=True)
@@ -186,7 +240,7 @@ class WspContrastiveMetric:
         *,
         preserve_pairs: tuple[np.ndarray, np.ndarray] | None = None,
         rank: int = 16,
-        shrinkage: float = 0.15,
+        shrinkage: str | float = 0.15,
         eig_floor: float = 1e-3,
         margin: float = 1.5,
         lam: float = 10.0,
@@ -195,17 +249,11 @@ class WspContrastiveMetric:
     ) -> "WspContrastiveMetric":
         """Fit shrinkage whitening + rank-r contrastive metric entirely in closed form on CPU."""
         Z = np.asarray(train_vecs, dtype=np.float64)
-        n, d = Z.shape
-        mu = Z.mean(axis=0)
-        Zc = Z - mu
+        d = Z.shape[1]
 
         # 1. Shrinkage-regularized whitening W0 = C^{-1/2} with eigenvalue floor
-        cov = (Zc.T @ Zc) / max(n - 1, 1)
-        tr_avg = float(np.trace(cov)) / d
-        C_shrunk = (1.0 - shrinkage) * cov + shrinkage * tr_avg * np.eye(d, dtype=np.float64)
-        eigvals, eigvecs = np.linalg.eigh(C_shrunk)
-        eigvals = np.maximum(eigvals, eig_floor * max(tr_avg, 1e-6))
-        W0 = (eigvecs * (1.0 / np.sqrt(eigvals))[None, :]) @ eigvecs.T  # symmetric [d, d]
+        mu, W0, _ = fit_shrinkage_whitener(Z, shrinkage=shrinkage, eig_floor=eig_floor)
+        Zc = Z - mu
 
         # Transform training vectors into whitened space u = (z - mu) @ W0^T (= W0 (z - mu))
         U_all = Zc @ W0.T  # [n, d]

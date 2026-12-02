@@ -7,6 +7,8 @@ Implements the persistent mathematical object A_{e,v} from DESIGN.md:
   - Decoupled sparse co-inspection operator G_{e,v} (fixed-width base + bounded delta)
   - Optional whole-corpus additive moments (MomentForest) for exact algebraic deletion
   - Atomic manifest (epoch_id, data_version) + disk save/load persistence
+  - O(1) copy-on-write frozen read views (freeze()) for lock-free pinned orientation
+  - Opt-in per-epoch OAS shrinkage whitening of centered routing vectors (whiten=True)
 
 Storage is columnar: per-unit vectors, pointer fields, and adjacency live in
 growable numpy arrays; multivectors, sparse signatures, and token sets are CSR.
@@ -24,6 +26,7 @@ from pathlib import Path
 import secrets
 import shutil
 import threading
+import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
@@ -31,10 +34,17 @@ import numpy as np
 from .chunk import RawUnit, chunk_bytes, tokenize_generic
 from .embed import Encoder
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
+from .wsp import fit_shrinkage_whitener
 
 FORMAT_V1 = "latent-atlas-v1"
 FORMAT_V2 = "latent-atlas-v2"
 _MMAP_MIN_BYTES = 1 << 16
+# Containers a frozen view shares with the live snapshot that maintain() would
+# otherwise mutate in place below the frozen unit count (copied on first write).
+_COW_FIELDS = frozenset({
+    "_active", "_Zb", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
+    "_delta_adj", "postings", "source_to_units",
+})
 
 
 @dataclass(frozen=True)
@@ -256,6 +266,8 @@ class _ActiveView(_SetABC):
 class AtlasSnapshot:
     """Mutable-under-atomic-manifest epoch-versioned Latent Atlas store."""
 
+    frozen: bool = False
+
     def __init__(
         self,
         dim: int,
@@ -271,6 +283,8 @@ class AtlasSnapshot:
         moment_features: int = 32,
         moment_leaf_size: int = 128,
         edge_scorer: EdgeScorerFn | None = None,
+        whiten: bool = False,
+        whiten_shrinkage: str | float = "oas",
     ) -> None:
         self.dim = int(dim)
         self.encoder_id = str(encoder_id)
@@ -284,8 +298,18 @@ class AtlasSnapshot:
         self.moment_features = int(moment_features)
         self.moment_leaf_size = int(moment_leaf_size)
         self.edge_scorer: EdgeScorerFn = edge_scorer or default_edge_scorer
+        # Opt-in per-epoch shrinkage whitening of centered routing vectors
+        self.whiten = bool(whiten)
+        self.whiten_shrinkage: str | float = whiten_shrinkage
+        self.whiten_w0: np.ndarray | None = None  # [d, d] fp32 symmetric, frozen per epoch
+        self.whiten_alpha: float | None = None
 
         self._lock = threading.RLock()
+        # Copy-on-write bookkeeping for containers shared with frozen views
+        self._shared: set[str] = set()
+        self._plist_shared: bool = False
+        self._owned_terms: set[str] = set()
+        self.build_timings: dict[str, float] = {}
 
         # Atomic manifest version counters
         self.epoch_id: int = 0
@@ -337,12 +361,10 @@ class AtlasSnapshot:
 
         self.source_to_units: dict[str, list[int]] = defaultdict(list)
 
-        # Dense matrix cache for fast vectorized search (rebuilt lazily on version bump)
-        self._z_matrix_ver: int = -1
-        self._z_matrix_n: int = -1
-        self._z_matrix: np.ndarray = np.zeros((0, self.dim), dtype=np.float32)
-        self._active_row_ids: np.ndarray = np.zeros((0,), dtype=np.int32)
-        self._id_to_pos: np.ndarray = np.zeros((0,), dtype=np.int32)
+        # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
+        # so concurrent readers of a frozen view never observe a half-built cache.
+        self._zcache: tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._active_fs: tuple[int, int, frozenset[int]] | None = None
 
         # Capped inverted postings: term -> {unit_id: signature weight}
         self.postings: dict[str, dict[int, float]] = {}
@@ -509,20 +531,125 @@ class AtlasSnapshot:
         for term, w in sig.items():
             key = (term, source_id)
             if self._term_source_counts[key] < self.posting_source_cap:
-                self.postings.setdefault(term, {})[uid] = w
+                self._plist_for_write(term, create=True)[uid] = w
                 self._term_source_counts[key] += 1
+
+    # ------------------------------------------------------------------
+    # Copy-on-write frozen read views
+    # ------------------------------------------------------------------
+
+    def _own(self, *names: str) -> None:
+        """Detach containers shared with a frozen view before mutating them in place."""
+        shared = self._shared
+        if not shared:
+            return
+        for name in names:
+            if name not in shared:
+                continue
+            shared.discard(name)
+            obj = getattr(self, name)
+            if name == "source_to_units":
+                new: Any = defaultdict(list, obj)
+            elif isinstance(obj, dict):
+                new = dict(obj)
+            else:
+                new = np.array(obj)
+            setattr(self, name, new)
+
+    def _plist_for_write(self, term: str, *, create: bool = False) -> dict[int, float] | None:
+        """Return a privately owned posting list for term (copying it if a view shares it)."""
+        self._own("postings")
+        plist = self.postings.get(term)
+        if plist is None:
+            if not create:
+                return None
+            plist = {}
+            self.postings[term] = plist
+            if self._plist_shared:
+                self._owned_terms.add(term)
+        elif self._plist_shared and term not in self._owned_terms:
+            plist = dict(plist)
+            self.postings[term] = plist
+            self._owned_terms.add(term)
+        return plist
+
+    def freeze(self) -> "AtlasSnapshot":
+        """Return an immutable O(1) read view of the current state (copy-on-write).
+
+        The view shares column storage with this snapshot. Columns are append-only
+        above the frozen unit count, and every container maintain() mutates in place
+        below it is detached by the live snapshot on first write (``_COW_FIELDS``,
+        inner posting lists, drift sums), so the view stays bit-identical while the
+        live snapshot keeps changing. Moments are rebuilt lazily on first access.
+        """
+        with self._lock:
+            if self.frozen:
+                return self
+            view = object.__new__(_FrozenSnapshot)
+            state = dict(self.__dict__)
+            state.pop("moments", None)
+            state.update(
+                _lock=threading.RLock(),
+                _live_x_sum=self._live_x_sum.copy(),
+                _term_source_counts=None,
+                _shared=set(),
+                _plist_shared=False,
+                _owned_terms=set(),
+                build_timings=dict(self.build_timings),
+                _frozen_vocab_len=len(self._vocab),
+                _frozen_src_len=len(self._src_names),
+                _frozen_ver_len=len(self._ver_names),
+                _frozen_has_moments=self.moments is not None,
+                _frozen_moments=None,
+            )
+            view.__dict__.update(state)
+            self._shared = set(_COW_FIELDS)
+            self._plist_shared = True
+            self._owned_terms = set()
+            return view
+
+    def _has_moments(self) -> bool:
+        return self.moments is not None
+
+    def _name_table_lens(self) -> tuple[int, int, int]:
+        return len(self._vocab), len(self._src_names), len(self._ver_names)
 
     # ------------------------------------------------------------------
     # Epoch-pinned helpers
     # ------------------------------------------------------------------
 
     def center_vector(self, x: np.ndarray) -> np.ndarray:
-        """Apply frozen epoch centering z = (x - mu_e) / max(||x - mu_e||, eta)."""
+        """Apply frozen epoch centering z = W_e (x - mu_e) / ||W_e (x - mu_e)|| (W_e = I unless whitened)."""
         diff = np.asarray(x, dtype=np.float32) - self.mu_epoch
+        if self.whiten_w0 is not None:
+            diff = diff @ self.whiten_w0
         n = float(np.linalg.norm(diff))
         if n < 1e-8:
             return np.asarray(x, dtype=np.float32).copy()
         return (diff / n).astype(np.float32, copy=False)
+
+    def center_matrix(self, X: np.ndarray) -> np.ndarray:
+        """Batched center_vector over rows of X (bit-identical when unwhitened; gemm vs gemv
+        rounding only when whitened)."""
+        X = np.asarray(X, dtype=np.float32)
+        D = X - self.mu_epoch
+        if self.whiten_w0 is not None:
+            D = D @ self.whiten_w0
+        norms = np.array([float(np.linalg.norm(r)) for r in D], dtype=np.float64)
+        out = np.empty_like(D, dtype=np.float32)
+        ok = norms >= 1e-8
+        out[ok] = D[ok] / norms[ok].astype(np.float32)[:, None]
+        out[~ok] = X[~ok]
+        return out
+
+    def _fit_epoch_center(self, X: np.ndarray) -> None:
+        """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X."""
+        self.mu_epoch = X.mean(axis=0).astype(np.float32)
+        self.whiten_w0, self.whiten_alpha = None, None
+        if self.whiten and X.shape[0] >= 2:
+            _, W, alpha = fit_shrinkage_whitener(X, shrinkage=self.whiten_shrinkage)
+            self.whiten_w0 = W.astype(np.float32)
+            self.whiten_alpha = alpha
 
     def _compute_sparse_sig(
         self, tokens: Sequence[str], *, allow_novel: bool = True
@@ -560,21 +687,35 @@ class AtlasSnapshot:
         parent = leaf // 16
         return ("root", f"p{parent}", f"l{leaf}")
 
-    def _ensure_z_matrix(self) -> tuple[np.ndarray, np.ndarray]:
-        if self._z_matrix_ver == self.data_version and self._z_matrix_n == self._n:
-            return self._active_row_ids, self._z_matrix
-        ids = np.flatnonzero(self._active[: self._n]).astype(np.int32)
-        self._active_row_ids = ids
+    def _z_views(self) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
+        """Return the cached (data_version, n, active_ids, Z_active, id_to_pos) tuple."""
+        c = self._zcache
+        if c is not None and c[0] == self.data_version and c[1] == self._n:
+            return c
+        n = self._n
+        ids = np.flatnonzero(self._active[:n]).astype(np.int32)
         if ids.size:
-            self._z_matrix = np.ascontiguousarray(self._Zb[ids], dtype=np.float32)
+            Z = np.ascontiguousarray(self._Zb[ids], dtype=np.float32)
         else:
-            self._z_matrix = np.zeros((0, self.dim), dtype=np.float32)
-        id_to_pos = np.full(self._n, -1, dtype=np.int32)
+            Z = np.zeros((0, self.dim), dtype=np.float32)
+        id_to_pos = np.full(n, -1, dtype=np.int32)
         id_to_pos[ids] = np.arange(ids.size, dtype=np.int32)
-        self._id_to_pos = id_to_pos
-        self._z_matrix_ver = self.data_version
-        self._z_matrix_n = self._n
-        return self._active_row_ids, self._z_matrix
+        c = (self.data_version, n, ids, Z, id_to_pos)
+        self._zcache = c
+        return c
+
+    def _ensure_z_matrix(self) -> tuple[np.ndarray, np.ndarray]:
+        c = self._z_views()
+        return c[2], c[3]
+
+    def active_frozenset(self) -> frozenset[int]:
+        """Frozenset of active unit ids, cached per (data_version, n)."""
+        c = self._active_fs
+        if c is not None and c[0] == self.data_version and c[1] == self._n:
+            return c[2]
+        fs = frozenset(self._z_views()[2].tolist())
+        self._active_fs = (self.data_version, self._n, fs)
+        return fs
 
     # ------------------------------------------------------------------
     # Graph row access (bounded degree <= max_degree, lazy provider)
@@ -613,6 +754,7 @@ class AtlasSnapshot:
         return _LazyRows()
 
     def _write_base_row(self, uid: int, row: Mapping[int, float]) -> None:
+        self._own("_adj_dst", "_adj_w", "_adj_len")
         k = len(row)
         self._adj_dst[uid] = -1
         self._adj_w[uid] = 0.0
@@ -628,7 +770,8 @@ class AtlasSnapshot:
         """Fold the delta overlay into the fixed-width base (get_row is unchanged)."""
         for uid, row in self._delta_adj.items():
             self._write_base_row(uid, row)
-        self._delta_adj.clear()
+        self._shared.discard("_delta_adj")
+        self._delta_adj = {}
 
     def _set_row(self, uid: int, row: dict[int, float], *, to_base: bool = False) -> None:
         uid = int(uid)
@@ -638,13 +781,17 @@ class AtlasSnapshot:
             row = dict(top)
         if to_base:
             self._write_base_row(uid, row)
-            self._delta_adj.pop(uid, None)
+            if uid in self._delta_adj:
+                self._own("_delta_adj")
+                self._delta_adj.pop(uid, None)
         else:
+            self._own("_delta_adj")
             self._delta_adj[uid] = dict(row)
             if len(self._delta_adj) > self._delta_limit():
                 self._compact_delta()
 
     def _clear_row(self, uid: int) -> None:
+        self._own("_delta_adj", "_adj_dst", "_adj_w", "_adj_len")
         self._delta_adj.pop(uid, None)
         self._adj_dst[uid] = -1
         self._adj_w[uid] = 0.0
@@ -677,8 +824,7 @@ class AtlasSnapshot:
                 self._set_row(int(u), {}, to_base=to_base)
             return
 
-        active_ids_arr, Z = self._ensure_z_matrix()
-        id_to_pos = self._id_to_pos
+        _, _, active_ids_arr, Z, id_to_pos = self._z_views()
         n_act = len(active_ids_arr)
         act = self._active
         Zf = self._Zb
@@ -827,15 +973,20 @@ class AtlasSnapshot:
         if n == 0:
             return snap
 
+        timings = snap.build_timings
+        t = time.perf_counter()
         # Normalize raw endpoint-local vectors
         norms = np.maximum(np.linalg.norm(routing_vecs, axis=1, keepdims=True), 1e-12)
         X = (routing_vecs / norms).astype(np.float32)
 
-        # Freeze epoch center mu_e
-        snap.mu_epoch = X.mean(axis=0).astype(np.float32)
+        # Freeze epoch center mu_e (+ optional shrinkage whitener W_e) and center all units
+        snap._fit_epoch_center(X)
         snap._live_x_sum = X.astype(np.float64).sum(axis=0)
+        Z_all = snap.center_matrix(X)
+        timings["center_s"] = time.perf_counter() - t
 
         # Tokenize & freeze epoch IDF table (record common terms as 0.0 so they never act as novel)
+        t = time.perf_counter()
         tok_lists = [tuple(tokenize_generic(u.text)) for u in units]
         df: Counter[str] = Counter()
         for ts in tok_lists:
@@ -856,19 +1007,17 @@ class AtlasSnapshot:
             setattr(snap, name, _grow(getattr(snap, name), n, fill))
         for name in ("_mv_off", "_sig_off", "_tok_off"):
             setattr(snap, name, _grow(getattr(snap, name), n + 1))
+        timings["tokenize_idf_s"] = time.perf_counter() - t
 
         # Populate unit tables
-        Z_all = np.zeros((n, d), dtype=np.float32)
+        t = time.perf_counter()
         for uid, u in enumerate(units):
-            x_i = X[uid]
-            z_i = snap.center_vector(x_i)
-            Z_all[uid] = z_i
             q_mv, s_mv = quantize_multivec(multivecs[uid])
             sig = snap._compute_sparse_sig(tok_lists[uid], allow_novel=False)
             new_uid = snap._append_unit(
                 u,
-                x=x_i,
-                z=z_i,
+                x=X[uid],
+                z=Z_all[uid],
                 mv_q=q_mv,
                 mv_s=s_mv,
                 tok_tids=snap._token_ids(tok_lists[uid]),
@@ -878,8 +1027,10 @@ class AtlasSnapshot:
             snap.source_to_units[u.source_id].append(new_uid)
             # Populate capped postings (per-source fan-out cap prevents boilerplate hijacking)
             snap._post_unit(new_uid, u.source_id, sig)
+        timings["append_post_s"] = time.perf_counter() - t
 
         # Build optional additive MomentForest for whole-corpus summary & algebraic deletion
+        t = time.perf_counter()
         if snap.enable_moments and n > 0:
             n_feat = min(snap.moment_features, n)
             snap.moment_map = FixedPositiveRbfMap.fit(
@@ -891,9 +1042,12 @@ class AtlasSnapshot:
             snap.moments = MomentForest(snap.moment_map, value_dim=d)
             for uid in range(n):
                 snap._moment_add(uid)
+        timings["moments_s"] = time.perf_counter() - t
 
         # Build decoupled sparse co-inspection base graph
+        t = time.perf_counter()
         snap._build_edges_for_units(list(range(n)), to_base=True)
+        timings["edges_s"] = time.perf_counter() - t
         return snap
 
     def _moment_value(self, uid: int) -> np.ndarray:
@@ -918,6 +1072,7 @@ class AtlasSnapshot:
             arr = getattr(self, name)
             if not arr.flags.writeable:
                 setattr(self, name, np.array(arr))
+                self._shared.discard(name)
 
     def maintain(
         self,
@@ -932,9 +1087,19 @@ class AtlasSnapshot:
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
     ) -> MaintenanceReport:
-        """Atomically update, grow, withdraw, enrich, or rotate the Atlas snapshot."""
+        """Atomically update, grow, withdraw, enrich, or rotate the Atlas snapshot.
+
+        A call that changes anything bumps data_version exactly once (rotation adds
+        epoch_id + 1 on top of the same bump), so every published head is a strict
+        successor (epoch in {e, e+1}, version == v + 1).
+        """
+        if self.frozen:
+            raise TypeError("frozen AtlasSnapshot views are read-only")
+        if add_or_edit_sources and encoder is None:
+            raise ValueError("encoder is required when adding or editing sources")
         with self._lock:
             self._ensure_writable()
+            v_start = self.data_version
             if new_edge_scorer is not None:
                 self.edge_scorer = new_edge_scorer
 
@@ -942,11 +1107,14 @@ class AtlasSnapshot:
             for src_id, _ in add_or_edit_sources:
                 if src_id in self.source_to_units:
                     to_withdraw.add(src_id)
+            to_withdraw &= self.source_to_units.keys()
 
             retired_uids: list[int] = []
             affected_neighbors: set[int] = set()
 
             # 1. Withdraw retired sources (exact subtraction from moments & postings)
+            if to_withdraw:
+                self._own("_active", "source_to_units")
             for src_id in sorted(to_withdraw):
                 old_uids = self.source_to_units.pop(src_id, [])
                 for uid in old_uids:
@@ -965,7 +1133,8 @@ class AtlasSnapshot:
                     # Remove from inverted postings
                     for term, _ in self._sig_items(uid):
                         plist = self.postings.get(term)
-                        if plist is not None:
+                        if plist is not None and uid in plist:
+                            plist = self._plist_for_write(term)
                             plist.pop(uid, None)
                             if not plist:
                                 del self.postings[term]
@@ -982,8 +1151,7 @@ class AtlasSnapshot:
             # 2. Ingest added / edited sources
             added_uids: list[int] = []
             if add_or_edit_sources:
-                if encoder is None:
-                    raise ValueError("encoder is required when adding or editing sources")
+                assert encoder is not None
                 new_units: list[RawUnit] = []
                 for src_id, data in add_or_edit_sources:
                     new_units.extend(
@@ -999,10 +1167,12 @@ class AtlasSnapshot:
                         np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
                     )
                     X_new = (routing / norms).astype(np.float32)
+                    Z_new = self.center_matrix(X_new)
                     next_ver = self.data_version + 1
+                    self._own("source_to_units")
                     for idx, u in enumerate(new_units):
                         x_i = X_new[idx]
-                        z_i = self.center_vector(x_i)
+                        z_i = Z_new[idx]
                         q_mv, s_mv = quantize_multivec(multivecs[idx])
                         toks = tuple(tokenize_generic(u.text))
                         sig = self._compute_sparse_sig(toks)
@@ -1022,7 +1192,7 @@ class AtlasSnapshot:
                         for term, w in sig.items():
                             key = (term, u.source_id)
                             if self._term_source_counts[key] < self.posting_source_cap:
-                                plist = self.postings.setdefault(term, {})
+                                plist = self._plist_for_write(term, create=True)
                                 plist[uid] = w
                                 self._term_source_counts[key] += 1
                                 # Existing units sharing rare terms may benefit from refill
@@ -1036,12 +1206,15 @@ class AtlasSnapshot:
 
                         added_uids.append(uid)
 
-            # 3. Publish new data_version before rebuilding affected delta rows
+            # 3. Publish new data_version (once per call) before rebuilding affected rows
             if retired_uids or added_uids or enrich or new_edge_scorer is not None:
                 self.data_version += 1
 
-            # 4. Bounded local adjacency repair (or full enrich / scorer refresh)
-            if enrich or new_edge_scorer is not None:
+            # 4. Bounded local adjacency repair (or full enrich / scorer refresh);
+            #    skipped under rotation, which rebuilds every active row anyway.
+            if rotate_epoch:
+                pass
+            elif enrich or new_edge_scorer is not None:
                 self._build_edges_for_units(sorted(self.active_ids), to_base=True)
             else:
                 repair_targets = list(added_uids) + [
@@ -1052,16 +1225,23 @@ class AtlasSnapshot:
 
             # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
             if rotate_epoch:
-                self._rotate_epoch_locked()
+                self._rotate_epoch_locked(bump_version=self.data_version == v_start)
 
             return self.drift_report(
                 added_units=len(added_uids), retired_units=len(retired_uids)
             )
 
-    def _rotate_epoch_locked(self) -> None:
-        """Rebuild frozen epoch parameters Theta_{e+1} cleanly from surviving active units."""
+    def _rotate_epoch_locked(self, *, bump_version: bool = True) -> None:
+        """Rebuild frozen epoch parameters Theta_{e+1} cleanly from surviving active units.
+
+        Shared containers are rebound (never cleared in place) so frozen views of the
+        previous epoch stay intact.
+        """
         self.epoch_id += 1
-        self.data_version += 1
+        if bump_version:
+            self.data_version += 1
+        self._zcache = None  # Z changes under the same (data_version, n) key
+        self._active_fs = None
         n_all = self._n
         active_arr = np.flatnonzero(self._active[:n_all])
         active = active_arr.tolist()
@@ -1069,25 +1249,33 @@ class AtlasSnapshot:
         self.epoch_unit_count = n
         self._retired_in_epoch = 0
 
-        self.postings.clear()
-        self._term_source_counts.clear()
-        self._delta_adj.clear()
-        self._adj_dst[:n_all] = -1
-        self._adj_w[:n_all] = 0.0
-        self._adj_len[:n_all] = 0
+        self._shared.discard("postings")
+        self._shared.discard("_delta_adj")
+        self.postings = {}
+        self._plist_shared = False
+        self._owned_terms = set()
+        self._term_source_counts = Counter()
+        self._delta_adj = {}
+        self._shared -= {"_adj_dst", "_adj_w", "_adj_len"}
+        self._adj_dst = np.full_like(self._adj_dst, -1)
+        self._adj_w = np.zeros_like(self._adj_w)
+        self._adj_len = np.zeros_like(self._adj_len)
+        self._own("_Zb", "_p_epoch", "_p_dv")
 
         if n == 0:
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
+            self.whiten_w0, self.whiten_alpha = None, None
             self.idf_epoch = {}
             self.moments = None
+            self.moment_map = None
             return
 
-        X_act = self._X[active_arr]
-        self.mu_epoch = X_act.mean(axis=0).astype(np.float32)
+        X_act = np.asarray(self._X[active_arr], dtype=np.float32)
+        self._fit_epoch_center(X_act)
         self._live_x_sum = X_act.astype(np.float64).sum(axis=0)
 
         # Recompute epoch IDF on surviving units only (vectorized df over token CSR)
-        self.idf_epoch.clear()
+        idf: dict[str, float] = {}
         tok_counts = np.diff(self._tok_off[: n_all + 1])
         owner_active = np.repeat(self._active[:n_all], tok_counts)
         tids = self._tok_tid[: int(self._tok_off[n_all])][owner_active]
@@ -1096,9 +1284,10 @@ class AtlasSnapshot:
             c = int(df[tid])
             w = self._vocab[tid]
             if c > self.posting_df_cap:
-                self.idf_epoch[w] = 0.0
+                idf[w] = 0.0
             elif c >= 2:
-                self.idf_epoch[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
+                idf[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
+        self.idf_epoch = idf
 
         # Re-center and re-sign active units; retired units keep their frozen rows
         active_mask = self._active[:n_all]
@@ -1106,14 +1295,10 @@ class AtlasSnapshot:
         tid_parts: list[np.ndarray] = []
         w_parts: list[np.ndarray] = []
         new_sigs: dict[int, dict[str, float]] = {}
-        Z_act = np.zeros((n, self.dim), dtype=np.float32)
-        pos = 0
+        Z_act = self.center_matrix(X_act)
+        self._Zb[active_arr] = Z_act
         for u in range(n_all):
             if active_mask[u]:
-                z_i = self.center_vector(self._X[u])
-                self._Zb[u] = z_i
-                Z_act[pos] = z_i
-                pos += 1
                 sig = self._compute_sparse_sig(self._tokens_at(u), allow_novel=False)
                 new_sigs[u] = sig
                 tid_parts.append(np.array([self._term_id(t) for t in sig], dtype=np.int32))
@@ -1184,14 +1369,30 @@ class AtlasSnapshot:
             "enable_moments": self.enable_moments,
             "moment_features": self.moment_features,
             "moment_leaf_size": self.moment_leaf_size,
+            "whiten": self.whiten,
+            "whiten_shrinkage": self.whiten_shrinkage,
         }
 
     def save(self, directory: str | Path) -> Path:
-        """Persist the snapshot as v2 column .npy files; the manifest swap is the commit."""
+        """Persist the snapshot as v2 column .npy files; the manifest swap is the commit.
+
+        Never mutates the snapshot (name tables are sliced, not interned), so a frozen
+        view can be saved lock-free while the live snapshot keeps maintaining.
+        """
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
         with self._lock:
             n = self._n
+            n_vocab, n_src, n_ver = self._name_table_lens()
+            vocab = self._vocab[:n_vocab]  # private copy; extended locally if needed
+            lookup = self._vocab_lookup
+
+            def save_tid(term: str) -> int:
+                i = lookup.get(term)
+                if i is None or i >= n_vocab:
+                    i = len(vocab)
+                    vocab.append(term)
+                return i
             act = np.array(self._active[:n])
             # Merged adjacency (base + delta) for active units only
             adj_dst = np.array(self._adj_dst[:n])
@@ -1211,21 +1412,34 @@ class AtlasSnapshot:
             # Exact posting membership flag per signature entry (survives cap history)
             n_sig = int(self._sig_off[n])
             sig_posted = np.zeros(n_sig, dtype=np.bool_)
-            voc = self._vocab
+            voc = vocab
+            postings = self.postings
             for uid in np.flatnonzero(act).tolist():
                 a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
                 for j, tid in enumerate(self._sig_tid[a:b].tolist()):
-                    plist = self.postings.get(voc[tid])
+                    plist = postings.get(voc[tid])
                     if plist is not None and uid in plist:
                         sig_posted[a + j] = True
 
-            tc = [
-                (self._vocab_lookup[t], self._src_lookup[s], c)
-                for (t, s), c in self._term_source_counts.items()
-                if c > 0 and t in self._vocab_lookup and s in self._src_lookup
-            ]
-            tc_arr = np.array(tc, dtype=np.int64).reshape(-1, 3)
-            idf_items = [(self._term_id(t), v) for t, v in self.idf_epoch.items()]
+            # Per-(term, source) posting counts. Sources are withdrawn whole, so the live
+            # counter always equals the posted entries of active units; deriving it here
+            # keeps save() valid for frozen views, which do not carry the counter.
+            owners = np.repeat(
+                np.arange(n, dtype=np.int64), np.diff(np.asarray(self._sig_off[: n + 1]))
+            )
+            pairs = np.stack(
+                [
+                    np.asarray(self._sig_tid[:n_sig], dtype=np.int64)[sig_posted],
+                    np.asarray(self._p_src[:n], dtype=np.int64)[owners[sig_posted]],
+                ],
+                axis=1,
+            )
+            if pairs.size:
+                uniq, cnt = np.unique(pairs, axis=0, return_counts=True)
+                tc_arr = np.concatenate([uniq, cnt[:, None].astype(np.int64)], axis=1)
+            else:
+                tc_arr = np.zeros((0, 3), dtype=np.int64)
+            idf_items = [(save_tid(t), v) for t, v in self.idf_epoch.items()]
 
             arrays: dict[str, np.ndarray] = {
                 "mu_epoch": np.asarray(self.mu_epoch, dtype=np.float32),
@@ -1260,6 +1474,8 @@ class AtlasSnapshot:
                 arrays["moment_bandwidth"] = np.array(
                     [self.moment_map.bandwidth, self.moment_map.floor], dtype=np.float64
                 )
+            if self.whiten_w0 is not None:
+                arrays["whiten_w0"] = np.asarray(self.whiten_w0, dtype=np.float32)
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
             adir = out / arrays_dir
@@ -1277,10 +1493,11 @@ class AtlasSnapshot:
                 "retired_in_epoch": self._retired_in_epoch,
                 "n_units": n,
                 "n_active": self._n_active,
-                "has_moments": self.moments is not None,
-                "vocab": self._vocab,
-                "src_names": self._src_names,
-                "ver_names": self._ver_names,
+                "has_moments": self._has_moments(),
+                "whiten_alpha": self.whiten_alpha,
+                "vocab": vocab,
+                "src_names": self._src_names[:n_src],
+                "ver_names": self._ver_names[:n_ver],
             }
             tmp = out / "manifest.json.tmp"
             final = out / "manifest.json"
@@ -1328,6 +1545,8 @@ class AtlasSnapshot:
             moment_features=meta["moment_features"],
             moment_leaf_size=meta["moment_leaf_size"],
             edge_scorer=edge_scorer,
+            whiten=bool(meta.get("whiten", False)),
+            whiten_shrinkage=meta.get("whiten_shrinkage", "oas"),
         )
         snap.epoch_id = int(meta["epoch_id"])
         snap.data_version = int(meta["data_version"])
@@ -1356,6 +1575,10 @@ class AtlasSnapshot:
         n = int(meta["n_units"])
         self._n = n
         self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
+        if (adir / "whiten_w0.npy").exists():
+            self.whiten_w0 = np.array(col("whiten_w0"), dtype=np.float32)
+            alpha = meta.get("whiten_alpha")
+            self.whiten_alpha = None if alpha is None else float(alpha)
         self._active = np.array(col("active"), dtype=np.bool_)
         self._n_active = int(self._active.sum())
         self._X = col("raw_x")
@@ -1490,6 +1713,46 @@ class AtlasSnapshot:
                 n_features=min(self.moment_features, len(active)),
                 seed=20261202 + self.epoch_id,
             )
-        self.moments = MomentForest(self.moment_map, value_dim=self.dim)
+        self.moments = self._rebuild_moments(active)
+
+    def _rebuild_moments(self, active: Sequence[int]) -> MomentForest:
+        assert self.moment_map is not None
+        forest = MomentForest(self.moment_map, value_dim=self.dim)
         for u in active:
-            self._moment_add(u)
+            forest.add(str(u), self._block_path_for(u), self._Zb[u], self._moment_value(u))
+        return forest
+
+
+class _FrozenSnapshot(AtlasSnapshot):
+    """Immutable copy-on-write read view produced by ``AtlasSnapshot.freeze()``.
+
+    Shares append-only columns with the live snapshot; reads are bounded by the
+    frozen unit count and name-table lengths. ``maintain()`` raises. Moments are
+    not shared (the live forest is updated in place); they are rebuilt exactly
+    from the frozen unit columns on first access.
+    """
+
+    frozen = True
+
+    @property
+    def moments(self) -> MomentForest | None:  # type: ignore[override]
+        if not self._frozen_has_moments:
+            return None
+        forest = self._frozen_moments
+        if forest is None:
+            with self._lock:
+                forest = self._frozen_moments
+                if forest is None:
+                    active = np.flatnonzero(self._active[: self._n]).tolist()
+                    forest = self._rebuild_moments(active)
+                    self._frozen_moments = forest
+        return forest
+
+    def _has_moments(self) -> bool:
+        return bool(self._frozen_has_moments)
+
+    def _name_table_lens(self) -> tuple[int, int, int]:
+        return self._frozen_vocab_len, self._frozen_src_len, self._frozen_ver_len
+
+    def _ensure_writable(self) -> None:
+        raise TypeError("frozen AtlasSnapshot views are read-only")

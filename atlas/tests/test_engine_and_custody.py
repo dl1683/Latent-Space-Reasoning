@@ -1,11 +1,14 @@
 """Unit + Gate 2 Custody, Deletion Parity, Linearization, and CLI tests for Atlas M1."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
+import sys
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -20,6 +23,48 @@ from atlas import (
 from atlas.__main__ import main as cli_main
 from atlas.moments import MomentForest
 from atlas.snapshot import dequantize_multivec
+
+
+def _corpus(n: int = 30) -> list[tuple[str, bytes]]:
+    topics = ("ledger", "vault", "routing", "telemetry", "refund", "quota")
+    return [
+        (
+            f"doc_{i:02d}.txt",
+            (
+                f"Record {i} covers {topics[i % 6]} subsystem beta_{i % 7} "
+                f"with token tk_{i % 5}_{i % 3} and shared marker mk_{i % 4}."
+            ).encode(),
+        )
+        for i in range(n)
+    ]
+
+
+def _view_digest(v: AtlasSnapshot) -> str:
+    """Hash every field a frozen view exposes to orient()/save()."""
+    h = hashlib.sha256()
+    n = v._n
+    m, s_, t_ = int(v._mv_off[n]), int(v._sig_off[n]), int(v._tok_off[n])
+    for arr in (
+        v._active[:n], v._X[:n], v._Zb[:n], v._p_src[:n], v._p_ver[:n], v._p_b0[:n],
+        v._p_b1[:n], v._p_sha[:n], v._p_epoch[:n], v._p_dv[:n], v._mv_off[: n + 1],
+        v._mvq[:m], v._mvs[:m], v._sig_off[: n + 1], v._sig_tid[:s_], v._sig_w[:s_],
+        v._tok_off[: n + 1], v._tok_tid[:t_], v._adj_dst[:n], v._adj_w[:n], v._adj_len[:n],
+        v.mu_epoch, v._live_x_sum,
+    ):
+        h.update(np.ascontiguousarray(arr).tobytes())
+    n_vocab, n_src, n_ver = v._name_table_lens()
+    h.update(repr((
+        n, v._n_active, v.epoch_id, v.data_version, v.epoch_unit_count,
+        sorted(v.idf_epoch.items()),
+        sorted((t, sorted(pl.items())) for t, pl in v.postings.items()),
+        sorted((u, sorted(r.items())) for u, r in v._delta_adj.items()),
+        [sorted(v.get_row(u).items()) for u in range(n)],
+        sorted((k, list(x)) for k, x in v.source_to_units.items()),
+        v._vocab[:n_vocab], v._src_names[:n_src], v._ver_names[:n_ver],
+        [p.to_dict() for p in v.pointers],
+        sorted(v.active_ids),
+    )).encode())
+    return h.hexdigest()
 
 
 class TestChunkingAndCustody(unittest.TestCase):
@@ -309,6 +354,229 @@ class TestChunkingAndCustody(unittest.TestCase):
             self.assertEqual(cli_main(["maintain", str(out), "--withdraw", "beta.py"]), 0)
             meta = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["data_version"], 2)
+
+
+class TestPublishedPinCustody(unittest.TestCase):
+    def test_concurrent_readers_and_writer_emit_zero_retired_pointers(self) -> None:
+        enc = HashingEncoder(dim=96, seed=23)
+        corpus = _corpus(40)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(corpus, enc, moment_features=8), enc)
+        init_state = atlas.head().payload
+        history = {(init_state.epoch_id, init_state.data_version): init_state}
+        done = threading.Event()
+        results: list[list] = [[] for _ in range(4)]
+        errors: list[BaseException] = []
+        queries = ("ledger beta_1", "vault tk_2_1", "routing marker mk_3", "refund quota beta_5")
+
+        def writer() -> None:
+            try:
+                for it in range(120):
+                    src, data = corpus[(it // 2) % len(corpus)]
+                    if it % 2 == 0:
+                        atlas.maintain(withdraw_sources=[src])
+                    else:
+                        atlas.maintain(
+                            add_or_edit_sources=[(src, data + f" rev {it}".encode())],
+                            rotate_epoch=(it % 40 == 39),
+                            enrich=(it % 37 == 36),
+                        )
+                    st = atlas.head().payload
+                    history[(st.epoch_id, st.data_version)] = st
+            except BaseException as e:  # pragma: no cover - surfaced below
+                errors.append(e)
+            finally:
+                done.set()
+
+        def reader(slot: int) -> None:
+            try:
+                i = 0
+                while not done.is_set() or i < 5:
+                    r = atlas.orient(queries[(slot + i) % 4], k=8, empty_seed_floor=0.0)
+                    results[slot].append(r)
+                    i += 1
+            except BaseException as e:  # pragma: no cover - surfaced below
+                errors.append(e)
+
+        old_iv = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            threads = [threading.Thread(target=reader, args=(s,)) for s in range(4)]
+            threads.append(threading.Thread(target=writer))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=300)
+        finally:
+            sys.setswitchinterval(old_iv)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(history), 121)
+
+        retired = 0
+        n_results = 0
+        for slot in results:
+            for r in slot:
+                n_results += 1
+                if not r.pointers:
+                    continue
+                st = history[(r.epoch_id, r.data_version)]
+                for p in r.pointers:
+                    retired += p.unit_id not in st.active_set
+                    self.assertEqual(st.pointers[p.unit_id], p)
+        self.assertGreater(n_results, 20)
+        self.assertGreater(len({(r.epoch_id, r.data_version) for slot in results for r in slot}), 5)
+        self.assertTrue(any(r.pointers for slot in results for r in slot))
+        self.assertEqual(retired, 0)
+
+    def test_frozen_pin_bit_identical_across_maintain(self) -> None:
+        enc = HashingEncoder(dim=96, seed=24)
+        snap = AtlasSnapshot.build_from_sources(
+            _corpus(), enc, moment_features=8, moment_leaf_size=4
+        )
+        view = snap.freeze()
+        d0 = _view_digest(view)
+        q = view.center_vector(enc.encode_queries(["ledger vault beta_2"])[0])
+        m0 = view.moments.summary("root", q).value.copy()
+        live_m0 = snap.moments.summary("root", q).value
+        self.assertLessEqual(float(np.max(np.abs(m0 - live_m0))), 1e-10)
+
+        snap.maintain(
+            add_or_edit_sources=[
+                ("doc_01.txt", b"Rewritten ledger record."),
+                ("new.txt", b"Novel zz_term vault."),
+            ],
+            withdraw_sources=["doc_02.txt", "doc_05.txt"],
+            encoder=enc,
+        )
+        self.assertEqual(_view_digest(view), d0)
+        snap._delta_limit = lambda: 0  # type: ignore[method-assign]  # force delta->base folds
+        snap.maintain(add_or_edit_sources=[("new2.txt", b"Another vault ledger mk_1.")], encoder=enc)
+        self.assertEqual(_view_digest(view), d0)
+        snap.maintain(enrich=True)
+        self.assertEqual(_view_digest(view), d0)
+        snap.maintain(rotate_epoch=True)
+        self.assertEqual(_view_digest(view), d0)
+        self.assertNotEqual(_view_digest(snap.freeze()), d0)
+        self.assertTrue(np.array_equal(view.moments.summary("root", q).value, m0))
+        with self.assertRaises(TypeError):
+            view.maintain(withdraw_sources=["doc_03.txt"])
+        self.assertIs(view.freeze(), view)
+
+    def test_rotate_plus_add_publishes_single_successor(self) -> None:
+        enc = HashingEncoder(dim=96, seed=25)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_corpus(), enc), enc)
+        for kwargs in (
+            dict(add_or_edit_sources=[("r1.txt", b"Rotation ledger record.")], rotate_epoch=True),
+            dict(withdraw_sources=["doc_04.txt"], enrich=True, rotate_epoch=True),
+            dict(rotate_epoch=True),
+            dict(add_or_edit_sources=[("r2.txt", b"Plain add.")]),
+        ):
+            before = atlas.head()
+            rep = atlas.maintain(**kwargs)
+            after = atlas.head()
+            exp_epoch = before.epoch + (1 if kwargs.get("rotate_epoch") else 0)
+            self.assertEqual((after.epoch, after.version), (exp_epoch, before.version + 1))
+            self.assertEqual((rep.epoch_id, rep.data_version), (after.payload.epoch_id, after.payload.data_version))
+            self.assertIsNot(after.payload, atlas.snapshot)
+        # A no-op maintain publishes nothing
+        head = atlas.head()
+        atlas.maintain(withdraw_sources=["never_existed.txt"])
+        self.assertIs(atlas.head(), head)
+
+
+class TestSaveReloadParity(unittest.TestCase):
+    def _orient_ids(self, atlas: Atlas, queries) -> list[list[int]]:
+        return [
+            [p.unit_id for p in atlas.orient(q, k=8, empty_seed_floor=0.0).pointers]
+            for q in queries
+        ]
+
+    def test_frozen_save_reload_parity_while_live_mutates(self) -> None:
+        enc = HashingEncoder(dim=96, seed=31)
+        live = Atlas(AtlasSnapshot.build_from_sources(_corpus(), enc), enc)
+        pinned = live.snapshot.freeze()
+        live.maintain(
+            add_or_edit_sources=[("fresh.txt", b"Brand new qq_novel_term content.")],
+            withdraw_sources=["doc_00.txt"],
+        )
+        vocab_len = len(live.snapshot._vocab)
+        self.assertGreater(vocab_len, pinned._frozen_vocab_len)
+        queries = ("ledger beta_1", "vault tk_2_1", "refund quota")
+        expected = self._orient_ids(Atlas(pinned, enc), queries)
+        with tempfile.TemporaryDirectory() as td:
+            pinned.save(td)
+            meta = json.loads((Path(td) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(meta["vocab"]), pinned._frozen_vocab_len)
+            self.assertEqual(meta["data_version"], pinned.data_version)
+            for mm in (False, True):
+                re = AtlasSnapshot.load(td, mmap=mm)
+                self.assertEqual(re.active_ids, pinned.active_ids)
+                self.assertEqual(list(re.pointers), list(pinned.pointers))
+                self.assertEqual(self._orient_ids(Atlas(re, enc), queries), expected)
+                del re
+                gc.collect()
+        self.assertEqual(len(live.snapshot._vocab), vocab_len)
+
+    def test_save_never_mutates_vocab_and_derived_counts_match_live(self) -> None:
+        enc = HashingEncoder(dim=64, seed=32)
+        snap = AtlasSnapshot.build_from_sources(_corpus(), enc, posting_source_cap=1)
+        snap.maintain(
+            add_or_edit_sources=[("doc_03.txt", b"Edited ledger beta_3 tk_0_0 mk_3 again.")],
+            withdraw_sources=["doc_09.txt"],
+            encoder=enc,
+        )
+        snap.idf_epoch = {**snap.idf_epoch, "zz_unseen_term": 1.5}
+        n_vocab = len(snap._vocab)
+        with tempfile.TemporaryDirectory() as td:
+            snap.save(td)
+            self.assertEqual(len(snap._vocab), n_vocab)
+            self.assertNotIn("zz_unseen_term", snap._vocab_lookup)
+            re = AtlasSnapshot.load(td)
+        self.assertEqual(re.idf_epoch["zz_unseen_term"], 1.5)
+        live_counts = {k: c for k, c in snap._term_source_counts.items() if c > 0}
+        self.assertEqual(dict(re._term_source_counts), live_counts)
+        self.assertEqual(
+            {t: dict(pl) for t, pl in re.postings.items()},
+            {t: dict(pl) for t, pl in snap.postings.items()},
+        )
+
+    def test_whitened_snapshot_save_reload_and_default_unchanged(self) -> None:
+        enc = HashingEncoder(dim=64, seed=33)
+        plain = AtlasSnapshot.build_from_sources(_corpus(), enc)
+        white = AtlasSnapshot.build_from_sources(_corpus(), enc, whiten=True)
+        self.assertIsNone(plain.whiten_w0)
+        self.assertIsNotNone(white.whiten_w0)
+        self.assertTrue(0.0 <= white.whiten_alpha <= 1.0)
+        self.assertFalse(np.array_equal(plain._z_epoch, white._z_epoch))
+        x = np.asarray(plain._raw_x[:5])
+        for s in (plain, white):
+            batched = s.center_matrix(x)
+            single = np.stack([s.center_vector(r) for r in x])
+            if s is plain:
+                self.assertTrue(np.array_equal(batched, single))
+            else:
+                self.assertLess(float(np.max(np.abs(batched - single))), 1e-5)
+        queries = ("ledger beta_1", "vault tk_2_1")
+        expected = self._orient_ids(Atlas(white, enc), queries)
+        with tempfile.TemporaryDirectory() as td:
+            pd, wd = Path(td) / "plain", Path(td) / "white"
+            plain.save(pd)
+            white.save(wd)
+            pm = json.loads((pd / "manifest.json").read_text(encoding="utf-8"))
+            wm = json.loads((wd / "manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(pm["whiten"])
+            self.assertFalse((pd / pm["arrays_dir"] / "whiten_w0.npy").exists())
+            self.assertTrue((wd / wm["arrays_dir"] / "whiten_w0.npy").exists())
+            self.assertIsNone(AtlasSnapshot.load(pd).whiten_w0)
+            for mm in (False, True):
+                re = AtlasSnapshot.load(wd, mmap=mm)
+                self.assertTrue(re.whiten)
+                self.assertTrue(np.array_equal(re.whiten_w0, white.whiten_w0))
+                self.assertEqual(self._orient_ids(Atlas(re, enc), queries), expected)
+                rot = re.maintain(rotate_epoch=True)
+                self.assertEqual(rot.epoch_id, white.epoch_id + 1)
+                self.assertIsNotNone(re.whiten_w0)
+                del re
+                gc.collect()
 
 
 if __name__ == "__main__":
