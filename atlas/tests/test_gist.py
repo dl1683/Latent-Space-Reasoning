@@ -534,16 +534,14 @@ class PersistenceTests(unittest.TestCase):
         guard = object()
         with mock.patch("atlas.benchmarks.native_kv_corpus_pilot._burst", fake_burst), \
                 mock.patch.object(T.time, "sleep") as sleep:
-            for active, cooldown, want in ((7.0, 0.0, 3.0), (0.1, 0.0, None), (0.1, 25.0, 25.0), (70.0, 25.0, 30.0)):
+            for active, cooldown, want in ((7.0, 0.0, 3.0), (0.1, 0.0, 0.1 * 3.0 / 7.0),
+                                           (0.1, 25.0, 25.0), (70.0, 25.0, 30.0)):
                 sleep.reset_mock()
                 with mock.patch.object(T.time, "perf_counter", side_effect=[100.0, 100.0 + active]):
                     with T._maybe_burst(guard, "load", cooldown, []):
                         pass
-                if want is None:
-                    sleep.assert_not_called()  # sub-0.25 s utility burst without cooldown: no rest
-                else:
-                    self.assertAlmostEqual(sleep.call_args.args[0], want)
-                    self.assertLessEqual(active / (active + want), T.DUTY_CYCLE + 1e-12)
+                self.assertAlmostEqual(sleep.call_args.args[0], want)
+                self.assertLessEqual(active / (active + want), T.DUTY_CYCLE + 1e-12)
             sleep.reset_mock()
             with self.assertRaises(KeyError), mock.patch.object(T.time, "perf_counter", side_effect=[0.0, 9.0]):
                 with T._maybe_burst(guard, "load", 25.0, []):
@@ -806,7 +804,7 @@ class FrontierPointerTests(unittest.TestCase):
         ph = on.pointer_head
         self.assertEqual([tuple(p.shape) for p in ph.parameters()], [(HIDDEN, HIDDEN), (HIDDEN, HIDDEN), (1, HIDDEN), (1,)])
         self.assertTrue(all(p.dtype == torch.float32 for p in ph.parameters()))
-        self.assertEqual(float(ph.suff_proj.bias), 0.0)
+        self.assertEqual(float(ph.suff_proj.bias.detach()), 0.0)
         with self.assertRaisesRegex(ValueError, "pointer head disabled"):
             off.score_frontier_units(off.encode_units([UNIT]), SUFFIX)
         with self.assertRaisesRegex(ValueError, "at least one gist"):

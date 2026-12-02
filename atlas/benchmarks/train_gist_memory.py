@@ -795,8 +795,7 @@ def _maybe_burst(guard: Any, label: str, cooldown_s: float, log: list[dict[str, 
         t0 = time.perf_counter()
         yield
     active_s = time.perf_counter() - t0
-    if cooldown_s > 0.0 or active_s > 0.25:
-        _duty_rest(guard, active_s, cooldown_s)
+    _duty_rest(guard, active_s, cooldown_s)
 
 
 def _sync_pace(guard: Any, device: Any) -> None:
