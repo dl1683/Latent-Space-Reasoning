@@ -1,0 +1,193 @@
+"""Reproducible, query-blind full-text orientation competence gate on 2Wiki."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+def _chat_prompt(tokenizer: Any, question: str, source_texts: list[tuple[str, str]]) -> str:
+    items = [
+        "Find the source documents most likely to contain evidence needed to answer the question. Return at most five source numbers, ordered from most to least useful, as a single comma-separated line (example: 3, 7). Return no titles, bullets, table, labels, or explanation. Do not answer the question.",
+        f"Question: {question}",
+    ]
+    for i, (title, text) in enumerate(source_texts):
+        items.append(f"Source {i} | {title}\n{text}")
+    messages = [
+        {"role": "system", "content": "You are a precise corpus-orientation assistant."},
+        {"role": "user", "content": "\n\n".join(items)},
+    ]
+    try:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+
+def _episode(row: dict[str, Any]) -> tuple[list[tuple[str, str]], set[str]]:
+    context = row["context"]
+    source_texts = []
+    for title, sentences in zip(context["title"], context["sentences"]):
+        text = str(title) + "\n" + "\n".join(str(sentence) for sentence in sentences)
+        source_texts.append((str(title), text))
+    support = set(str(title) for title in row["supporting_facts"]["title"])
+    return source_texts, support
+
+
+def _read_rows(path: Path, n: int, seed: int, max_prompt_tokens: int):
+    table = pq.read_table(path)
+    rows = table.to_pylist()
+    rng = random.Random(seed)
+    indices = list(range(len(rows)))
+    rng.shuffle(indices)
+    return rows, indices, max_prompt_tokens, n
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--model-id", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--model-path", type=Path)
+    parser.add_argument("--n", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=20261201)
+    parser.add_argument("--max-prompt-tokens", type=int, default=8192)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    model_path = str(args.model_path) if args.model_path else args.model_id
+    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, use_fast=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        dtype=torch.bfloat16,
+        local_files_only=True,
+        device_map="cuda:0",
+    )
+    model.eval()
+    rows, indices, _, _ = _read_rows(args.data, args.n, args.seed, args.max_prompt_tokens)
+
+    selected = []
+    skipped_long = 0
+    for index in indices:
+        row = rows[index]
+        sources, support = _episode(row)
+        if len(sources) == 0 or not support or not support.issubset({title for title, _ in sources}):
+            continue
+        prompt = _chat_prompt(tokenizer, row["question"], sources)
+        input_ids = tokenizer(prompt, return_tensors="pt", add_special_tokens=False)["input_ids"]
+        if input_ids.shape[1] > args.max_prompt_tokens:
+            skipped_long += 1
+            continue
+        selected.append((row, sources, support, input_ids))
+        if len(selected) >= args.n:
+            break
+
+    if not selected:
+        raise RuntimeError("no evaluation rows fit the prompt limit")
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    totals = {
+        "support": 0,
+        "recall_at_k": 0.0,
+        "precision_at_k": 0.0,
+        "reciprocal_rank": 0.0,
+        "exact_set": 0,
+    }
+    with args.output.open("w", encoding="utf-8") as output:
+        for ordinal, (row, sources, support, input_ids) in enumerate(selected):
+            device = model.get_input_embeddings().weight.device
+            input_ids = input_ids.to(device)
+            with torch.inference_mode():
+                generated = model.generate(
+                    input_ids=input_ids,
+                    attention_mask=torch.ones_like(input_ids),
+                    max_new_tokens=args.max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                    eos_token_id=tokenizer.eos_token_id,
+                )
+            continuation = generated[0, input_ids.shape[1] :]
+            answer = tokenizer.decode(continuation, skip_special_tokens=True).strip()
+            ids = []
+            for token in re.findall(r"\d+", answer):
+                index = int(token)
+                if 0 <= index < len(sources) and index not in ids:
+                    ids.append(index)
+            predicted_titles = [sources[index][0] for index in ids]
+            hit_positions = [
+                i + 1
+                for i, title in enumerate(predicted_titles[: args.top_k])
+                if title in support
+            ]
+            top_titles = predicted_titles[: args.top_k]
+            hit_count = len(set(top_titles).intersection(support))
+            recall_at_k = hit_count / len(support)
+            precision_at_k = hit_count / max(1, args.top_k)
+            reciprocal_rank = 1.0 / min(hit_positions) if hit_positions else 0.0
+            exact = set(predicted_titles[: len(support)]) == support
+            totals["support"] += len(support)
+            totals["recall_at_k"] += recall_at_k
+            totals["precision_at_k"] += precision_at_k
+            totals["reciprocal_rank"] += reciprocal_rank
+            totals["exact_set"] += int(exact)
+            output.write(
+                json.dumps(
+                    {
+                        "ordinal": ordinal,
+                        "row_id": row["id"],
+                        "question": row["question"],
+                        "gold_titles": sorted(support),
+                        "predicted_indices": ids,
+                        "predicted_titles": predicted_titles,
+                        "raw_output": answer,
+                        "prompt_tokens": int(input_ids.shape[1]),
+                        "recall_at_k": recall_at_k,
+                        "precision_at_k": precision_at_k,
+                        "reciprocal_rank": reciprocal_rank,
+                        "exact_set": exact,
+                    },
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            if (ordinal + 1) % 8 == 0 or ordinal + 1 == len(selected):
+                print(f"completed={ordinal + 1}/{len(selected)}", flush=True)
+
+    count = len(selected)
+    print(
+        json.dumps(
+            {
+                "model_id": args.model_id,
+                "model_path": model_path,
+                "rows": count,
+                "seed": args.seed,
+                "skipped_long_before_selection": skipped_long,
+                "top_k": args.top_k,
+                "mean_recall_at_k": totals["recall_at_k"] / count,
+                "mean_precision_at_k": totals["precision_at_k"] / count,
+                "mean_reciprocal_rank": totals["reciprocal_rank"] / count,
+                "exact_support_set_rate": totals["exact_set"] / count,
+                "mean_gold_support_count": totals["support"] / count,
+                "output": str(args.output),
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
