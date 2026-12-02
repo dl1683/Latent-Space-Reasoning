@@ -1081,14 +1081,22 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
 
 
 def _write_receipt(res: dict[str, Any], out: Path) -> int:
-    for key in ("bursts", "examples", "bits"):
-        if len(json.dumps(res, separators=(",", ":"))) <= RECEIPT_LIMIT:
-            break
-        res.pop(key, None)
-    blob = json.dumps(res, indent=1, sort_keys=False)
+    def _render(indent: int | None) -> bytes:
+        sep = (",", ":") if indent is None else None
+        return json.dumps(res, indent=indent, separators=sep, sort_keys=False).encode("utf-8")
+
+    raw = _render(1)
+    if len(raw) > RECEIPT_LIMIT:
+        for key in ("bursts", "examples", "bits"):
+            if len(raw) <= RECEIPT_LIMIT:
+                break
+            res.pop(key, None)
+            raw = _render(1)
+    if len(raw) > RECEIPT_LIMIT:
+        raw = _render(None)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
-    return len(blob)
+    out.write_bytes(raw)
+    return len(raw)
 
 
 # preset flags: full (admissible) defaults vs `--smoke`; an explicit flag always wins
