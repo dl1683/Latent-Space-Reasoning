@@ -760,8 +760,12 @@ map reads averaged 1,367 evidence-meter tokens. These costs overlap in the
 final prompts and should not be added as if disjoint. This ten-query family is
 small and previously used, so these are descriptive development results, not
 a confirmatory estimate. Since the Atlas arm also changes generated queries,
-the retrieval difference does not isolate map geometry by itself. The scores
-use answer-string exact match/token F1; no independent blind grader was run.
+the retrieval difference does not isolate map geometry by itself: the
+map-conditioned planner changed its three-query list on 8/10 tasks. Both arms
+produced a parseable plan on only 6/10 tasks, with deterministic fallback
+queries used otherwise. Support-qrel recall fell on 4 tasks, rose on 1 and was
+unchanged on 5. The scores use answer-string exact match/token F1; no
+independent blind grader was run.
 
 A post-hoc split of the five F1 losses helps locate the observed failure modes.
 In three, Atlas opened fewer source IDs matching the frozen support qrels. In
