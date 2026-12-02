@@ -728,7 +728,7 @@ def load_checkpoint(stem: Path, params: dict[str, Any], opt: Any, *,
     for k, v in tensors.items():
         if k.startswith("opt."):
             parts = k.split(".", 2)
-            if len(parts) != 3 or not parts[1].isdigit():
+            if len(parts) != 3 or not parts[1].isdigit() or not parts[2]:
                 raise RuntimeError(f"malformed checkpoint optimizer key {k!r} (fail-closed)")
             state.setdefault(int(parts[1]), {})[parts[2]] = v
     param_ids = {int(pid) for g in pgs for pid in g["params"]}
@@ -782,13 +782,21 @@ def _head_dim(cfg: Any) -> int:
 
 @contextlib.contextmanager
 def _maybe_burst(guard: Any, label: str, cooldown_s: float, log: list[dict[str, Any]]) -> Iterator[None]:
+    """One thermal burst (no-op without a guard). After a normal exit it rests
+    `_duty_rest(guard, active_s, cooldown_s)` whenever the burst was active > 0.25 s or a cooldown was
+    asked for, so EVERY CUDA burst (utility phases included) keeps sustained duty <= DUTY_CYCLE.
+    Active time starts after the guard's admit/pace cooling and includes the end-of-burst sync."""
     if guard is None:
         yield
         return
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
 
-    with _burst(guard, label, cooldown_s, log):
+    with _burst(guard, label, 0.0, log):
+        t0 = time.perf_counter()
         yield
+    active_s = time.perf_counter() - t0
+    if cooldown_s > 0.0 or active_s > 0.25:
+        _duty_rest(guard, active_s, cooldown_s)
 
 
 def _sync_pace(guard: Any, device: Any) -> None:
@@ -812,12 +820,12 @@ def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
 
 def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, guard: Any, device: Any,
              per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8) -> None:
-    """Run fn over items in thermal bursts capped by count and BURST_FILL of the burst deadline,
-    resting `_duty_rest` after every burst that is followed by another."""
+    """Run fn over items in thermal bursts capped by count and BURST_FILL of the burst deadline;
+    `_maybe_burst` rests `_duty_rest` after every burst."""
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
     pos = 0
     while pos < len(items):
-        with _maybe_burst(guard, f"{label}_b{pos}", 0.0, bursts):
+        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts):
             t0 = time.perf_counter()
             done = 0
             while pos < len(items) and done < per_burst:
@@ -830,7 +838,6 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
                     _sync_pace(guard, device)
                     if time.perf_counter() - t0 > budget:
                         break
-        _duty_rest(guard, time.perf_counter() - t0, cooldown_s)
 
 
 def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], opt: Any,
@@ -839,7 +846,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                prep_fn: Callable[[int], Any] | None = None) -> dict[str, Any]:
     """Resumable bursted AdamW loop. `prep_fn(step)` (default: identity) builds each step's CPU
     inputs for the whole upcoming burst BEFORE the burst opens; `step_fn(prepared)` returns the
-    scalar loss (already on graph). Each burst is followed by `_duty_rest` (sustained <= 70%)."""
+    scalar loss (already on graph). `_maybe_burst` rests `_duty_rest` after each burst (sustained <= 70%)."""
     import torch
 
     from atlas.gist import fused_sdpa
@@ -859,7 +866,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
         for s in range(step, min(steps, step + args.steps_per_burst)):  # CPU prep outside the burst
             if s not in prepared:
                 prepared[s] = prep_fn(s) if prep_fn is not None else s
-        with _maybe_burst(guard, f"{name}_s{step}", 0.0, bursts):
+        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts):
             t0 = time.perf_counter()
             for _ in range(args.steps_per_burst):
                 if step >= steps:
@@ -889,7 +896,6 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                     save_checkpoint(stem, params, opt, meta)
                 if time.perf_counter() - t0 > budget:
                     break
-        _duty_rest(guard, time.perf_counter() - t0, args.cooldown_s)
     ls = meta["losses"]
     w = max(1, min(50, len(ls) // 4))
     return {"steps": step, "nonfinite": meta["nonfinite"],
@@ -928,7 +934,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     if device.type == "cuda":
         guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
                                 soft_temp_c=68.0, resume_temp_c=64.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
-    model = gm = opt = sopt = params = soft = banks = emb_cache = None
+    model = gm = opt = sopt = params = soft = banks = emb_cache = untrained_sep = None
     completed_ok = False
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1198,7 +1204,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         return receipt
     finally:
         # drop every VRAM-holding reference before empty_cache (rebinding = del for closure cells)
-        model = gm = opt = sopt = params = soft = banks = emb_cache = None  # noqa: F841
+        model = gm = opt = sopt = params = soft = banks = emb_cache = untrained_sep = None  # noqa: F841
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()

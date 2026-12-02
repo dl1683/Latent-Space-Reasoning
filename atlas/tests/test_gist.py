@@ -7,7 +7,9 @@ replays LoRA state), same-bank paired-unknown loss + fractal recon schedule, nes
 random-slot selection (slice before dequantize, [UNIT_SEP] layout), INT8 parity and byte
 accounting, recursive rollups (gradient flow, deterministic keys, bounded-length and batched
 bit-exact gist trees), fail-closed adapter / bank persistence, single-file atomic checkpoints
-(config mismatch fails closed without mutation), the 70% duty rest, the long-unit episode generator (constant-length
+(config / malformed-key mismatch fails closed without mutation), the 70% duty rest on every burst, the
+opt-in frontier pointer head (single trunk forward, zero lm_head calls, end-to-end gradients, per-fact-group
+coverage loss), the long-unit episode generator (constant-length
 withdrawal), negation/contradiction-safe grading, episode-clustered paired stats, the GPU lock,
 the SDPA probe CPU path, and the CLI (--smoke / --probe-only).
 """
@@ -505,6 +507,52 @@ class PersistenceTests(unittest.TestCase):
             self.assertTrue(torch.equal(live, w))
         self.assertTrue(T.GENERATOR_VERSION.startswith("gist-gen-v3-rel3-paired:"))
 
+    def test_checkpoint_rejects_malformed_optimizer_key_without_mutation(self) -> None:
+        w = torch.nn.Parameter(torch.randn(4, 3))
+        opt = torch.optim.AdamW([w], lr=1e-2)
+        w.pow(2).sum().backward()
+        opt.step()
+        with tempfile.TemporaryDirectory() as d:
+            stem = Path(d) / "m_ckpt"
+            T.save_checkpoint(stem, {"w": w}, opt, {"step": 1, "losses": [1.0]})
+            meta, tensors = G._read_safetensors(stem.with_suffix(".safetensors"))
+            live = torch.nn.Parameter(torch.full((4, 3), 7.0))
+            live_opt = torch.optim.AdamW([live], lr=5e-3)
+            for bad in ("opt.0.", "opt.x.exp_avg", "opt.0"):
+                G._atomic_save({**tensors, bad: torch.zeros(1)}, stem.with_suffix(".safetensors"), meta)
+                with self.assertRaisesRegex(RuntimeError, "malformed checkpoint optimizer key"):
+                    T.load_checkpoint(stem, {"w": live}, live_opt)
+                self.assertTrue(torch.equal(live, torch.full((4, 3), 7.0)), bad)  # live params untouched
+                self.assertEqual((dict(live_opt.state), live_opt.param_groups[0]["lr"]), ({}, 5e-3))
+
+    def test_every_cuda_burst_observes_duty_rest(self) -> None:
+        @contextlib.contextmanager
+        def fake_burst(_guard, _label, cooldown_s, _log):
+            self.assertEqual(cooldown_s, 0.0)  # rest is owned by _maybe_burst, never doubled
+            yield
+
+        guard = object()
+        with mock.patch("atlas.benchmarks.native_kv_corpus_pilot._burst", fake_burst), \
+                mock.patch.object(T.time, "sleep") as sleep:
+            for active, cooldown, want in ((7.0, 0.0, 3.0), (0.1, 0.0, None), (0.1, 25.0, 25.0), (70.0, 25.0, 30.0)):
+                sleep.reset_mock()
+                with mock.patch.object(T.time, "perf_counter", side_effect=[100.0, 100.0 + active]):
+                    with T._maybe_burst(guard, "load", cooldown, []):
+                        pass
+                if want is None:
+                    sleep.assert_not_called()  # sub-0.25 s utility burst without cooldown: no rest
+                else:
+                    self.assertAlmostEqual(sleep.call_args.args[0], want)
+                    self.assertLessEqual(active / (active + want), T.DUTY_CYCLE + 1e-12)
+            sleep.reset_mock()
+            with self.assertRaises(KeyError), mock.patch.object(T.time, "perf_counter", side_effect=[0.0, 9.0]):
+                with T._maybe_burst(guard, "load", 25.0, []):
+                    raise KeyError("boom")  # failed bursts propagate without resting
+            sleep.assert_not_called()
+            with T._maybe_burst(None, "cpu", 25.0, []):  # CPU: no guard, no burst, no rest
+                pass
+            sleep.assert_not_called()
+
     def test_duty_rest_caps_sustained_duty_at_70_percent(self) -> None:
         with mock.patch.object(T.time, "sleep") as sleep:
             self.assertEqual(T._duty_rest(None, 100.0, 25.0), 0.0)  # CPU: no guard, no rest
@@ -735,6 +783,131 @@ class CliTests(unittest.TestCase):
                 transformers.AutoModelForCausalLM, "from_pretrained", side_effect=AssertionError("model loaded")):
             self.assertEqual(T.main(["--probe-only", "--device", "cpu"]), 0)
         self.assertEqual(json.loads(buf.getvalue()), {"device": "cpu", "skipped": True, "ok": True})
+
+
+class FrontierPointerTests(unittest.TestCase):
+    SPRINT_G_GEOMETRY = {"hidden_size", "n_layers", "vocab_size", "n_slots", "r", "alpha", "targets", "proj_rank"}
+
+    def test_disabled_pointer_head_preserves_sprint_g_state(self) -> None:
+        off = _gm(6)
+        on = G.GistMemory(_tiny_model(6), _ByteTokenizer(), fingerprint=FP, seed=6, enable_pointer_head=True)
+        self.assertIsNone(off.pointer_head)
+        self.assertEqual(set(off.geometry()), self.SPRINT_G_GEOMETRY)
+        self.assertEqual(on.geometry(), {**off.geometry(), "pointer_rank": HIDDEN})  # min(256, hidden)
+        lora_keys = {f"lora.{n}.{ab}" for n in off.lora for ab in ("A", "B")}
+        base_keys = lora_keys | {"mem_queries", "unit_sep", "proj.down", "proj.up", "proj.bias", "proj.gain"}
+        self.assertEqual(set(off.adapter_state()), base_keys)
+        self.assertEqual(set(on.adapter_state()), base_keys | {"ptr.q", "ptr.k", "ptr.suff_w", "ptr.suff_b"})
+        # pointer head is drawn LAST from the seeded generator: every Sprint G tensor is bit-identical
+        st_off, st_on = off.adapter_state(), on.adapter_state()
+        for k in base_keys:
+            self.assertTrue(torch.equal(st_off[k], st_on[k]), k)
+        self.assertEqual(len(off.memory_parameters()) + 4, len(on.memory_parameters()))
+        ph = on.pointer_head
+        self.assertEqual([tuple(p.shape) for p in ph.parameters()], [(HIDDEN, HIDDEN), (HIDDEN, HIDDEN), (1, HIDDEN), (1,)])
+        self.assertTrue(all(p.dtype == torch.float32 for p in ph.parameters()))
+        self.assertEqual(float(ph.suff_proj.bias), 0.0)
+        with self.assertRaisesRegex(ValueError, "pointer head disabled"):
+            off.score_frontier_units(off.encode_units([UNIT]), SUFFIX)
+        with self.assertRaisesRegex(ValueError, "at least one gist"):
+            on.score_frontier_units([], SUFFIX)
+        with self.assertRaisesRegex(ValueError, "suffix must be non-empty"):
+            on.score_frontier_units(on.encode_units([UNIT]), [])
+        small = G.GistMemory(_tiny_model(6), _ByteTokenizer(), fingerprint=FP, seed=6, enable_pointer_head=True,
+                             pointer_rank=8)
+        self.assertEqual((small.pointer_head.rank, small.geometry()["pointer_rank"]), (8, 8))
+
+    def test_pointer_adapter_round_trip_and_mismatch_fails_closed(self) -> None:
+        gm = G.GistMemory(_tiny_model(7), _ByteTokenizer(), fingerprint=FP, seed=7, enable_pointer_head=True)
+        with tempfile.TemporaryDirectory() as d:
+            p_on, p_off = Path(d) / "on.safetensors", Path(d) / "off.safetensors"
+            info = gm.save_adapter(p_on)
+            with torch.no_grad():
+                for prm in gm.pointer_head.parameters():
+                    prm.add_(0.5)
+            self.assertNotEqual(gm.adapter_sha256(), info["adapter_sha256"])
+            self.assertEqual(gm.load_adapter(p_on), info["adapter_sha256"])
+            self.assertEqual(gm.adapter_sha256(), info["adapter_sha256"])
+            off = _gm(7)
+            off.save_adapter(p_off)
+            with self.assertRaises(G.GeometryMismatch):
+                off.load_adapter(p_on)
+            before = gm.adapter_sha256()
+            with self.assertRaises(G.GeometryMismatch):
+                gm.load_adapter(p_off)
+            self.assertEqual(gm.adapter_sha256(), before)  # fail-closed: nothing copied
+            with self.assertRaises(G.GeometryMismatch):
+                G.GistMemory(_tiny_model(7), _ByteTokenizer(), fingerprint=FP, seed=7, enable_pointer_head=True,
+                             pointer_rank=8).load_adapter(p_on)
+
+    def test_single_trunk_forward_scores_frontier_and_trains_end_to_end(self) -> None:
+        gm = G.GistMemory(_tiny_model(8), _ByteTokenizer(), fingerprint=FP, seed=8, enable_pointer_head=True)
+        gm.model.train()
+        base = {n: p.detach().clone() for n, p in gm.base_named_parameters()}
+        texts = [f"Unit {i}: {UNIT[: 20 + 3 * i]}" for i in range(12)]
+        slots = gm.encode_slots([gm.token_ids(t) for t in texts])  # differentiable [12, n_slots, H]
+        calls = {"lm_head": 0, "trunk": 0}
+        hooks = [gm.model.lm_head.register_forward_hook(lambda *_a: calls.__setitem__("lm_head", calls["lm_head"] + 1)),
+                 gm.model.model.register_forward_hook(lambda *_a: calls.__setitem__("trunk", calls["trunk"] + 1))]
+        try:
+            unit_logits, suff_logit = gm.score_frontier_units(list(slots), SUFFIX, prefix_k=4)
+        finally:
+            for h in hooks:
+                h.remove()
+        self.assertEqual(calls, {"lm_head": 0, "trunk": 1})
+        self.assertEqual((tuple(unit_logits.shape), tuple(suff_logit.shape)), ((12,), ()))
+        self.assertTrue(torch.isfinite(unit_logits).all() and torch.isfinite(suff_logit))
+        # [UNIT_SEP] anchors sit right after each unit's 4 slots
+        _x, sep_pos, n_suf = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None, use_int8=True,
+                                                unit_sep=None)
+        s0 = len(gm.sink_ids)
+        self.assertEqual(sep_pos, [s0 + 5 * i + 4 for i in range(12)])
+        self.assertEqual(int(_x.shape[1]), s0 + 5 * 12 + n_suf)
+        loss = G.frontier_pointer_loss(unit_logits, suff_logit, [[0], [3, 7]])
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        ph = gm.pointer_head
+        for name, p in (("ptr.q", ph.q_proj.weight), ("ptr.k", ph.k_proj.weight), ("ptr.suff_w", ph.suff_proj.weight),
+                        ("ptr.suff_b", ph.suff_proj.bias), ("unit_sep", gm.unit_sep), ("proj.up", gm.projector.up),
+                        ("proj.bias", gm.projector.bias), ("proj.gain", gm.projector.gain),
+                        ("mem_queries", gm.mem_queries)):  # proj.down: exactly 0 while up is zero-init
+            self.assertIsNotNone(p.grad, name)
+            self.assertTrue(torch.isfinite(p.grad).all(), name)
+            self.assertGreater(float(p.grad.abs().sum()), 0.0, name)
+        self.assertGreater(sum(float(m.lora_B.grad.abs().sum()) for m in gm.lora.values()), 0.0)  # encoder LoRA
+        for _n, p in gm.base_named_parameters():
+            self.assertIsNone(p.grad)
+        opt = torch.optim.AdamW(gm.trainable_parameters(), lr=1e-2, weight_decay=0.0)
+        before = ph.q_proj.weight.detach().clone()
+        opt.step()
+        self.assertFalse(torch.equal(before, ph.q_proj.weight.detach()))
+        for n, p in gm.base_named_parameters():
+            self.assertTrue(torch.equal(p, base[n]), n)  # base weights bit-identical
+
+    def test_frontier_pointer_loss_per_group_coverage_counterexample(self) -> None:
+        s = torch.tensor(0.0)
+        split = G.frontier_pointer_loss(torch.tensor([5.0, 5.0, 0.0, 0.0]), s, [[0], [1]])
+        piled = G.frontier_pointer_loss(torch.tensor([10.0, -10.0, 0.0, 0.0]), s, [[0], [1]])
+        self.assertLess(float(split), float(piled))  # covering both required facts beats piling on one
+        # coverage alone is the mean over groups of lse(all) - lse(group)
+        z = torch.tensor([5.0, 5.0, 0.0, 0.0])
+        cov_only = G.frontier_pointer_loss(z, torch.tensor(50.0), [[0], [1]], bce_weight=0.0, suff_weight=0.0)
+        torch.testing.assert_close(cov_only, torch.logsumexp(z, 0) - 5.0)
+        # unanswerable: zero coverage term, finite loss, gradient pushes suff_logit DOWN
+        sl = torch.tensor(1.5, requires_grad=True)
+        ul = torch.tensor([0.3, -0.2, 0.1, 0.0], requires_grad=True)
+        unans = G.frontier_pointer_loss(ul, sl, [])
+        self.assertTrue(torch.isfinite(unans))
+        unans.backward()
+        self.assertGreater(float(sl.grad), 0.0)  # descent lowers suff_logit
+        self.assertTrue(bool((ul.grad > 0).all()))  # and every unit's logit (no positives)
+        self.assertLess(float(G.frontier_pointer_loss(ul.detach(), torch.tensor(-5.0), [])),
+                        float(G.frontier_pointer_loss(ul.detach(), torch.tensor(5.0), [])))
+        for bad in ([[]], [[4]], [[-1]]):
+            with self.assertRaises(ValueError):
+                G.frontier_pointer_loss(z, s, bad)
+        with self.assertRaises(ValueError):
+            G.frontier_pointer_loss(torch.zeros(0), s, [])
 
 
 class GpuLockTests(unittest.TestCase):

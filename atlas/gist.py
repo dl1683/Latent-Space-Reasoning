@@ -9,6 +9,10 @@ One model in VRAM plays both roles:
     followed by one learned `[UNIT_SEP]` embedding, + query suffix as `inputs_embeds`; all units
     attend jointly across every layer at ~15x fewer positions than raw text (m=16 + 1 separator
     for ~256-token units). No gists -> no separator.
+  - Opt-in pointer head (`enable_pointer_head=True`; default off leaves geometry/adapters
+    unchanged): `score_frontier_units` reranks a frontier of units in ONE non-autoregressive
+    trunk forward by scoring each `[UNIT_SEP]` hidden state against the query's last position,
+    trained with `frontier_pointer_loss` (per-fact-group coverage + BCE + sufficiency).
 Slots are nested ("fractal"/Matryoshka): training samples a random prefix length, so the first k
 slots of a 64-slot gist are themselves a usable k-slot gist.
 Recursive rollups (`encode_rollup`, `build_gist_tree`) feed children's prefix slots back through
@@ -153,6 +157,72 @@ class _GistProjector(nn.Module):
         h = h.float()
         z = h + F.linear(F.linear(h, self.down), self.up, self.bias)
         return z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.gain
+
+
+class _PointerHead(nn.Module):
+    """Opt-in joint-frontier pointer: unit logits = k(h_units) . q(h_query) / sqrt(r) plus one
+    sufficiency logit from h_query. Float32 weights drawn from `generator` (kaiming-uniform bound,
+    like LoRA A); `skip_init` keeps the global RNG untouched; sufficiency bias starts at zero."""
+
+    def __init__(self, hidden: int, rank: int, device: torch.device, *, generator: torch.Generator) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        if not 1 <= self.rank <= hidden:
+            raise ValueError(f"pointer rank must be in [1, {hidden}]")
+        bound = 1.0 / float(hidden) ** 0.5
+        mk = lambda out, bias: nn.utils.skip_init(nn.Linear, hidden, out, bias=bias,  # noqa: E731
+                                                  device=device, dtype=torch.float32)
+        self.q_proj, self.k_proj, self.suff_proj = mk(self.rank, False), mk(self.rank, False), mk(1, True)
+        with torch.no_grad():
+            for lin in (self.q_proj, self.k_proj, self.suff_proj):
+                w = (torch.rand(tuple(lin.weight.shape), generator=generator) * 2.0 - 1.0) * bound
+                lin.weight.copy_(w.to(device))
+            self.suff_proj.bias.zero_()
+
+    def forward(self, h_query: torch.Tensor, h_units: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """h_query [H], h_units [N, H] -> (unit_logits [N], scalar suff_logit), float32."""
+        q = self.q_proj(h_query.float())
+        unit_logits = self.k_proj(h_units.float()) @ q / float(self.rank) ** 0.5
+        return unit_logits, self.suff_proj(h_query.float()).squeeze(-1)
+
+
+def frontier_pointer_loss(
+    unit_logits: torch.Tensor,
+    suff_logit: torch.Tensor,
+    fact_groups: Sequence[Sequence[int]],
+    *,
+    bce_weight: float = 0.5,
+    suff_weight: float = 0.25,
+) -> torch.Tensor:
+    """Per-fact-group coverage + pos-weighted multi-label BCE + sufficiency BCE.
+
+    coverage = mean over required groups g of `logsumexp(all) - logsumexp(unit_logits[g])` (each
+    group must be covered by SOME unit, so mass split across two required facts beats piling it on
+    one); 0 when `fact_groups` is empty (unanswerable). BCE labels y_j = 1 iff j is in any group,
+    pos_weight = max(1, n_neg / n_pos) when 0 < n_pos < N. Sufficiency target = 1 iff any group."""
+    if unit_logits.ndim != 1 or int(unit_logits.shape[0]) == 0:
+        raise ValueError("unit_logits must be a non-empty [N] tensor")
+    n = int(unit_logits.shape[0])
+    z = unit_logits.float()
+    groups = [sorted({int(i) for i in g}) for g in fact_groups]
+    if any(not g or g[0] < 0 or g[-1] >= n for g in groups):
+        raise ValueError(f"every fact group must be non-empty with indices in [0, {n})")
+    if groups:
+        lse_all = torch.logsumexp(z, dim=0)
+        cov = torch.stack([lse_all - torch.logsumexp(z[torch.tensor(g, device=z.device)], dim=0)
+                           for g in groups]).mean()
+    else:
+        cov = z.new_zeros(())
+    pos = sorted({i for g in groups for i in g})
+    y = z.new_zeros(n)
+    if pos:
+        y[torch.tensor(pos, device=z.device)] = 1.0
+    n_pos = len(pos)
+    pw = max(1.0, (n - n_pos) / n_pos) if 0 < n_pos < n else 1.0
+    bce = F.binary_cross_entropy_with_logits(z, y, pos_weight=z.new_tensor(pw))
+    s = suff_logit.float().reshape(())
+    suff = F.binary_cross_entropy_with_logits(s, s.new_tensor(1.0 if groups else 0.0))
+    return cov + float(bce_weight) * bce + float(suff_weight) * suff
 
 
 # --------------------------------------------------------------------------- gist units + bytes
@@ -401,6 +471,8 @@ class GistMemory:
         targets: Sequence[str] = TARGET_MODULES,
         sink_prefix: str = CHAT_SINK_PREFIX,
         seed: int = 0,
+        enable_pointer_head: bool = False,
+        pointer_rank: int = 256,
     ) -> None:
         if getattr(model.config, "model_type", None) != "qwen3":
             raise ValueError("GistMemory supports Qwen3 models only")
@@ -436,6 +508,10 @@ class GistMemory:
         # learned [UNIT_SEP] reader embedding placed after every unit's slots (explicit unit boundaries)
         sep = torch.randn((1, self.hidden_size), generator=g) * self.embed_rms
         self.unit_sep = nn.Parameter(sep.to(self.device, torch.float32))
+        # opt-in frontier pointer head; drawn LAST from `g`, so every other init is unchanged
+        self.pointer_head: _PointerHead | None = (
+            _PointerHead(self.hidden_size, min(int(pointer_rank), self.hidden_size), self.device, generator=g)
+            if enable_pointer_head else None)
         self._lora_on = False
         self.sink_ids = self.token_ids(sink_prefix)
         self.stop_ids = self._stop_ids()
@@ -446,8 +522,10 @@ class GistMemory:
         return [p for m in self.lora.values() for p in (m.lora_A, m.lora_B)]
 
     def memory_parameters(self) -> list[nn.Parameter]:
-        """`<MEM>` queries, `[UNIT_SEP]`, then projector down/up/bias/gain (fixed order)."""
-        return [self.mem_queries, self.unit_sep, *self.projector.parameters()]
+        """`<MEM>` queries, `[UNIT_SEP]`, projector down/up/bias/gain, then (when enabled) pointer
+        q/k/suff weight/suff bias (fixed order)."""
+        ptr = [] if self.pointer_head is None else list(self.pointer_head.parameters())
+        return [self.mem_queries, self.unit_sep, *self.projector.parameters(), *ptr]
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return self.lora_parameters() + self.memory_parameters()
@@ -673,16 +751,62 @@ class GistMemory:
     ) -> torch.Tensor:
         """[sink, u0 slots, UNIT_SEP, u1 slots, UNIT_SEP, ..., query suffix] -> [1, T, H] reader
         inputs. With no gists (memory_off) nothing is inserted: exactly [sink, suffix]."""
+        return self._compose_reader(gists, query_suffix, prefix_k=prefix_k, slot_indices=slot_indices,
+                                    use_int8=use_int8, unit_sep=unit_sep)[0]
+
+    def _compose_reader(
+        self,
+        gists: Sequence[GistUnit | torch.Tensor],
+        query_suffix: str | Sequence[int],
+        *,
+        prefix_k: int,
+        slot_indices: Sequence[int] | None,
+        use_int8: bool,
+        unit_sep: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, list[int], int]:
+        """`compose_inputs` layout plus each unit's `[UNIT_SEP]` token index and the suffix length."""
         sep = self.unit_sep if unit_sep is None else unit_sep
         segs: list[Sequence[int] | torch.Tensor] = [self.sink_ids]
+        sep_pos: list[int] = []
+        pos = len(self.sink_ids)
         for g in gists:
             if isinstance(g, GistUnit):  # slice BEFORE dequantizing / upcasting
                 x = g.slots(use_int8=use_int8, prefix_k=prefix_k, slot_indices=slot_indices)
             else:
                 x = select_slots(g, prefix_k=prefix_k, slot_indices=slot_indices)
+            pos += int(x.shape[0])
+            sep_pos.append(pos)
+            pos += int(sep.shape[0])
             segs += [x, sep]
         suffix = self.token_ids(query_suffix) if isinstance(query_suffix, str) else list(query_suffix)
-        return self.compose_embeds([*segs, suffix])
+        return self.compose_embeds([*segs, suffix]), sep_pos, len(suffix)
+
+    def score_frontier_units(
+        self,
+        gists: Sequence[GistUnit | torch.Tensor],
+        query_suffix: str | Sequence[int],
+        *,
+        prefix_k: int = 8,
+        slot_indices: Sequence[int] | None = None,
+        use_int8: bool = True,
+        unit_sep: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Non-autoregressive joint-frontier rerank: ONE reader-trunk forward (LoRA OFF, no
+        `lm_head`, no decoding) over `compose_inputs`; each unit is scored at its `[UNIT_SEP]`
+        hidden state against the last suffix position. Returns (unit_logits [N], scalar suff_logit)."""
+        if self.pointer_head is None:
+            raise ValueError("pointer head disabled; construct GistMemory(enable_pointer_head=True)")
+        if len(gists) < 1:
+            raise ValueError("score_frontier_units needs at least one gist")
+        x, sep_pos, n_suffix = self._compose_reader(gists, query_suffix, prefix_k=prefix_k,
+                                                    slot_indices=slot_indices, use_int8=use_int8,
+                                                    unit_sep=unit_sep)
+        if n_suffix == 0:
+            raise ValueError("query suffix must be non-empty (h_query is its last position)")
+        with self.lora_enabled(False), fused_sdpa(self.device):
+            hs = self.model.model(inputs_embeds=x, use_cache=False).last_hidden_state[0]
+        h_units = hs[torch.tensor(sep_pos, dtype=torch.long, device=hs.device)]
+        return self.pointer_head(hs[-1], h_units)
 
     def reader_forward(self, inputs_embeds: torch.Tensor, *, logits_to_keep: int = 1) -> torch.Tensor:
         with self.lora_enabled(False), fused_sdpa(self.device):
@@ -723,9 +847,12 @@ class GistMemory:
 
     def geometry(self) -> dict[str, Any]:
         cfg = self.model.config
-        return {"hidden_size": self.hidden_size, "n_layers": int(cfg.num_hidden_layers),
-                "vocab_size": int(cfg.vocab_size), "n_slots": self.n_slots, "r": self.r,
-                "alpha": self.alpha, "targets": list(self.targets), "proj_rank": self.projector.rank}
+        geo = {"hidden_size": self.hidden_size, "n_layers": int(cfg.num_hidden_layers),
+               "vocab_size": int(cfg.vocab_size), "n_slots": self.n_slots, "r": self.r,
+               "alpha": self.alpha, "targets": list(self.targets), "proj_rank": self.projector.rank}
+        if self.pointer_head is not None:
+            geo["pointer_rank"] = self.pointer_head.rank
+        return geo
 
     def adapter_state(self) -> dict[str, torch.Tensor]:
         st: dict[str, torch.Tensor] = {}
@@ -734,6 +861,9 @@ class GistMemory:
         st["mem_queries"], st["unit_sep"] = self.mem_queries, self.unit_sep
         p = self.projector
         st["proj.down"], st["proj.up"], st["proj.bias"], st["proj.gain"] = p.down, p.up, p.bias, p.gain
+        if (ph := self.pointer_head) is not None:
+            st["ptr.q"], st["ptr.k"] = ph.q_proj.weight, ph.k_proj.weight
+            st["ptr.suff_w"], st["ptr.suff_b"] = ph.suff_proj.weight, ph.suff_proj.bias
         return {k: v.detach() for k, v in st.items()}
 
     def adapter_sha256(self) -> str:
