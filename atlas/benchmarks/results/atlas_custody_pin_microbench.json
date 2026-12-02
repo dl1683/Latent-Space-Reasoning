@@ -1,0 +1,65 @@
+{
+  "benchmark": "atlas-immutable-pin-cpu-microbench-v1",
+  "config": {
+    "dim": 128,
+    "max_degree": 8,
+    "max_subspans": 2,
+    "query_repeats": 20,
+    "requested_sources": 2000
+  },
+  "corpus": {
+    "active_after": 2899,
+    "active_before": 2900,
+    "source_count": 2000,
+    "unit_count": 2900
+  },
+  "orientation_ms": {
+    "p50": 1.247550011612475,
+    "p95": 1.547000021673739,
+    "samples": [
+      2.390499983448535,
+      1.547000021673739,
+      1.3849000097252429,
+      1.3327999622561038,
+      1.2692000018432736,
+      1.2319000088609755,
+      1.2632000143639743,
+      1.1551000061444938,
+      1.1689999955706298,
+      1.1264999629929662,
+      1.0740000288933516,
+      1.1221999884583056,
+      1.2221999932080507,
+      1.2653000303544104,
+      1.3207999872975051,
+      1.2707000132650137,
+      1.2727000284940004,
+      1.2254000175744295,
+      1.204799977131188,
+      1.1697000009007752
+    ]
+  },
+  "pin": {
+    "array_bytes_after": 2458204,
+    "array_bytes_before": 2458720,
+    "posting_entries_before": 2000,
+    "sparse_signature_entries_before": 2000,
+    "withdraw_report": {
+      "data_version": 2,
+      "epoch_id": 1,
+      "retired_units": 1
+    }
+  },
+  "runtime": {
+    "encoder": "hash-v1:d=128:s=42",
+    "numpy": "2.5.4",
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.13.14"
+  },
+  "scope": "synthetic data-structure timing; not retrieval quality or scale proof",
+  "seconds": {
+    "initial_pin_capture": 0.008607099996879697,
+    "snapshot_build": 1.2084698000107892,
+    "withdraw_and_republish": 0.011896900017745793
+  }
+}

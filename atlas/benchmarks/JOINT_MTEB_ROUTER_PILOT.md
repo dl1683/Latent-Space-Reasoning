@@ -94,7 +94,7 @@ python -m atlas.benchmarks.joint_mteb_router --repeats 3 --output atlas/benchmar
 The combined unit suite command is:
 
 ```powershell
-python -m unittest -v test_atlas_transport atlas.tests.test_moments atlas.tests.test_joint_mteb_router
+python -m unittest -v atlas.tests.test_transport atlas.tests.test_transport_budget atlas.tests.test_moments atlas.tests.test_joint_mteb_router
 ```
 
 Result: 19 tests passed.

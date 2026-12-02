@@ -102,15 +102,19 @@ def diffuse(
 
 def select_candidates(
     result: Transport, direct: Mapping[int, float], seeds: AbstractSet[int],
-    *, budget: int, transport_quota: int = 0,
+    *, budget: int, transport_quota: int = 0, allow_partial: bool = False,
 ) -> tuple[int, ...]:
     """M1 MaxSim control; optional non-seed transport quota for a matched ablation.
 
     Both policies use only final-frontier IDs and exactly the same candidate
-    budget. Quota is not a learned policy or a claim of better evidence.
+    budget. Partial transport is rejected unless the caller explicitly opts in;
+    an opting-in caller must propagate the partial status. Quota is not a
+    learned policy or a claim of better evidence.
     """
     if budget < 0 or not 0 <= transport_quota <= budget:
         raise ValueError("invalid candidate budget")
+    if result.partial and not allow_partial:
+        raise ValueError("partial transport requires explicit caller opt-in")
     ids = [i for i, _ in result.frontier]
     if any(not isfinite(direct[i]) for i in ids):
         raise ValueError("invalid direct score")

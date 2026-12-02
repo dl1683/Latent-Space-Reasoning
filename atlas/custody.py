@@ -20,12 +20,13 @@ class Pin(Generic[T]):
 
 
 @dataclass(frozen=True)
-class Read(Generic[R]):
+class Read(Generic[T, R]):
     epoch: int
     version: int
     value: R | None
     partial: bool
     attempts: int
+    pin: Pin[T]
 
 
 class Publication(Generic[T]):
@@ -58,7 +59,7 @@ class Publication(Generic[T]):
             self._head = replacement
             return True
 
-    def read(self, orient: Callable[[Pin[T]], R]) -> Read[R]:
+    def read(self, orient: Callable[[Pin[T]], R]) -> Read[T, R]:
         """Pure pinned callback, at most one retry, otherwise fail closed.
 
         Callbacks must buffer all output (no streaming or side effects) until
@@ -70,8 +71,8 @@ class Publication(Generic[T]):
             value = orient(pin)
             with self._lock:
                 if self._head is pin:
-                    return Read(pin.epoch, pin.version, value, False, attempt)
+                    return Read(pin.epoch, pin.version, value, False, attempt, pin)
                 if attempt == 2:
-                    return Read(self._head.epoch, self._head.version,
-                                None, True, attempt)
+                    head = self._head
+                    return Read(head.epoch, head.version, None, True, attempt, head)
         raise AssertionError("unreachable")

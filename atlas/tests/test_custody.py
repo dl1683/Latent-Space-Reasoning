@@ -8,8 +8,11 @@ from atlas.custody import Pin, Publication
 class CustodyTests(unittest.TestCase):
     def test_reuse(self):
         p = Publication(Pin(0, 0, ("a", "b")))
-        self.assertEqual(p.read(lambda s: s.payload[0]).value, "a")
-        self.assertEqual(p.read(lambda s: s.payload[1]).value, "b")
+        first = p.read(lambda s: s.payload[0])
+        second = p.read(lambda s: s.payload[1])
+        self.assertEqual(first.value, "a")
+        self.assertEqual(second.value, "b")
+        self.assertIs(first.pin, second.pin)
         self.assertEqual(p.head().version, 0)
 
     def test_hidden_bridge_withdrawal_retries(self):
@@ -40,6 +43,7 @@ class CustodyTests(unittest.TestCase):
         r = p.read(route)
         self.assertEqual((r.version, r.value, r.partial, r.attempts),
                          (2, None, True, 2))
+        self.assertEqual(r.pin.version, 2)
 
     def test_stale_writer_and_identity(self):
         old = Pin(0, 0, ())

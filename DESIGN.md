@@ -88,7 +88,8 @@ Within a fixed representation epoch $e$, given retired unit set $R$ and added un
 3. **Drift Monitoring & Epoch Publication:** Track live active mean $\mu_{\text{live}}$ (via $O(d)$ additive sum), live `df_v(t)`, and sampled neighbor/recall churn. When drift exceeds threshold, build epoch $e+1$ offline and flip the active manifest `(epoch_id, data_version)` atomically.
 4. **Atomic Linearization & Honest Custody Invariant:**
    - All components (tombstones, moments, adjacency deltas, ANN/posting indexes, pointer table) publish together in one atomic manifest `(epoch_id, data_version)`.
-   - **Linearization rule:** `orient()` executes over one pinned manifest snapshot `(e, v)` and checks the latest committed manifest head immediately before response return; if ANY unit in the candidate set $J_{\text{active}}$ (or contributing root/regional block) was withdrawn since $(e, v)$, `orient()` aborts emission and re-runs once on the latest manifest head (so neither pointers nor prose derived from withdrawn sources can escape). Any caller opening a pointer verifies `sha256` against the raw file and may optionally validate pointer liveness against the latest committed manifest head.
+   - **Whole-pin linearization rule:** `orient()` executes over one immutable publication pin containing every provider it reads (active IDs, centered vectors, sparse signatures/postings, graph rows, multivectors, and pointers). Any publication-head change retries the whole orientation once, even if every returned pointer remains live; a second change returns no pointers and marks the result partial. Session updates and reader refinement run only after the pin is accepted. A caller opening a pointer verifies `sha256` against the raw source and checks current source version/liveness when that is required.
+   - The current Python seam is in-process. Disk/restart and multi-process writer custody remain separate work; a digest authenticates bytes but does not prove that a source version is still active.
    - **Scoped deletion guarantee:** Guarantees active-source exclusion and epoch-fixed moment parity $\operatorname{Incremental}_e(C \to C') \approx \operatorname{Build}_e(C')$. Explicitly discloses that pinned epoch-level summary statistics ($\mu_e, \operatorname{idf}_e$) persist until epoch rotation, frozen LLM pretraining knowledge is external, and caller conversation history lives outside the Atlas.
    - Deleting an amendment never auto-reactivates a withdrawn predecessor.
 
@@ -106,6 +107,16 @@ Assuming $d=256$, $m_i=4$ int8 codes + fp16 scales, fp16 routing vectors $z_i^{(
 | ANN index + inverted postings (est.) | ~45–90 MB | ~2.0–4.5 GB | HNSW/IVF + capped postings |
 | **Steady-state mmap footprint** | **~258–303 MB** | **~12.7–15.2 GB** | Peak RAM depends on active pages; epoch swap requires disk space for old+new manifests |
 
+The M1 Python engine currently materializes a detached immutable orientation pin
+for each published generation. In a small synthetic CPU microbenchmark
+(`atlas/benchmarks/atlas_custody_pin_microbench.py`, 2,900 units, 128d
+HashingEncoder), capture took 8.6 ms, one withdrawal plus republish took 11.9
+ms, and 20 warm orientations had p50 1.25 ms / p95 1.55 ms. Pin arrays used
+2,458,720 bytes; that excludes Python dictionary, mapping, and pointer-object
+overhead. This fixture does not prove 100k or multimillion-unit update cost.
+The per-generation copies are a known memory/update cost to measure at larger
+corpora before making a scale claim.
+
 ---
 
 ## 4. Local Reader, Pointer Head & Harness Contract
@@ -116,7 +127,7 @@ Any external harness (local or cloud) interacts with the Atlas through **two loc
 1. **`atlas.orient(query, session_id=None, mode="fast"|"deep") -> {orientation_text, pointers[], sufficiency_score, partial_flag, atlas_version}`**
    - Accepts **any free-form natural-language query or multi-turn follow-up**.
    - Executes **100% locally** over $\mathcal{A}_{e,v}$ (zero cloud calls, zero raw source reads).
-   - **Fast path (Milestone 1 default — target p95 ≤ 250 ms warm):** Bounded query encode + fast dense/centroid & sparse seeding + truncated sparse diffusion (`atlas_transport.diffuse`) + ranked live host-resolved pointers `(source_id, byte_span, sha256, epoch_id, data_version)` + lightweight structural/coverage summary. If time/expansion cap triggers, sets `partial_flag = True`.
+   - **Fast path (Milestone 1 default — target p95 ≤ 250 ms warm):** Bounded query encode + fast dense/centroid & sparse seeding + truncated sparse diffusion (`atlas.transport.diffuse`) + ranked live host-resolved pointers `(source_id, byte_span, sha256, epoch_id, data_version)` + lightweight structural/coverage summary. If time/expansion cap triggers, sets `partial_flag = True`.
    - **Co-evolved latent-reader path (Milestone 2 — benchmarked end-to-end before claiming `<1s`):** Resident `Qwen3-4B` (CUDA `llama.cpp` Q4_K_M + higher-precision quality control, no-think, 16–24 token default clue budget) reads multiscale global slots + separately addressable unit slots and outputs free-form navigation clues / conflict hypotheses / missing-evidence leads alongside host-resolved pointers.
    - **Per-session working state (optional):** A lightweight session-scoped fast-weight / KV scratchpad $W_{\text{session}}$ tracks queries/pointers already explored in the current conversation and is discarded on session end or `atlas_version` change (never mixed with persistent corpus state).
 2. **`atlas.maintain(ops) -> {epoch_id, data_version, drift_stats}`**
@@ -140,7 +151,7 @@ When the local reader runs over the latent snapshot:
 Use **Weight-Space Programming (WSP)** as our primary fast iteration lever across Milestones 1–3: directly load checkpoints, inspect activations/heads/subspaces, solve closed-form projections/updates, graft or surgically edit targeted weights, and verify every edit against held-out controls (avoiding speculative 5-way joint backprop through hard top-$k$ selection and avoiding long unthrottled GPU training bursts on this laptop).
 
 ### Milestone 1 — Router-First Pilot (CPU-First, Frozen Local Reader)
-- Build the epoch-frozen snapshot ($\mathcal{E}, \mathcal{H}, \mathcal{G}, \mathcal{I}$) using the proven fixed centered-dense + rare-IDF operator and bounded `atlas_transport.diffuse` (logging funnel losses from frontier → final selection so MaxSim reranking does not silently drop low-overlap bridges).
+- Build the epoch-frozen snapshot ($\mathcal{E}, \mathcal{H}, \mathcal{G}, \mathcal{I}$) using the proven fixed centered-dense + rare-IDF operator and bounded `atlas.transport.diffuse` (logging funnel losses from frontier → final selection so MaxSim reranking does not silently drop low-overlap bridges).
 - **Milestone 1b (WSP & CPU-first edge/routing scorer):** Freeze candidates $\mathcal{C}_i$ and fit a compact co-inspection utility scorer $g_\theta(E_i, E_j, \langle s_i, s_j\rangle)$ using closed-form WSP/ridge solutions and lightweight refinement on public/synthetic multi-hop & contradiction pairs grouped and split strictly by source family and revision/duplicate cluster **before** generation.
 - Benchmark the calling harness opening returned pointers directly (with frozen local `Qwen3-4B` when a local planner/reader is tested) to establish the clean navigation baseline.
 

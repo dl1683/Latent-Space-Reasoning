@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -168,18 +169,117 @@ class TestChunkingAndCustody(unittest.TestCase):
         triggered = {"done": False}
 
         def racy_once(*args, **kwargs):
-            res, pinned = orig_once(*args, **kwargs)
+            res = orig_once(*args, **kwargs)
             if not triggered["done"]:
                 triggered["done"] = True
                 # Simulate withdrawal committing while orient() was in flight!
                 atlas.maintain(withdraw_sources=["secret.txt"])
-            return res, pinned
+            return res
 
         atlas._orient_once = racy_once  # type: ignore[method-assign]
         out = atlas.orient("Hyperion launch code omega_delta_991", k=4, empty_seed_floor=0.0)
         # Linearization must have aborted stale emission and retried on new head
         self.assertTrue(triggered["done"])
         self.assertNotIn("secret.txt", [p.source_id for p in out.pointers])
+
+    def test_hidden_bridge_change_retries_even_when_target_pointer_stays_live(self) -> None:
+        enc = HashingEncoder(dim=128, seed=15)
+        atlas = Atlas(
+            AtlasSnapshot.build_from_sources(
+                [
+                    ("bridge.txt", b"An unreturned bridge links the query region to the target."),
+                    ("target.txt", b"The target remains live after its hidden bridge is removed."),
+                    ("other.txt", b"Unrelated material about gardening and recipes."),
+                ],
+                enc,
+            ),
+            enc,
+        )
+        orig_once = atlas._orient_once
+        calls = 0
+        target_uid = next(
+            uid for uid, pointer in atlas._publication.head().payload.pointers.items()
+            if pointer.source_id == "target.txt"
+        )
+
+        def hidden_bridge_once(query, q_raw, state, **kwargs):
+            nonlocal calls
+            res = orig_once(query, q_raw, state, **kwargs)
+            target = state.pointers[target_uid]
+            if calls == 0:
+                calls += 1
+                # The bridge determines this live target, though the bridge itself
+                # is absent from the emitted pointer list.
+                res = replace(
+                    res,
+                    orientation_text="stale route selected this target through bridge.txt",
+                    pointers=(target,),
+                    pointer_roles=("bridge",),
+                    pointer_scores=(0.5,),
+                )
+                atlas.maintain(withdraw_sources=["bridge.txt"])
+            else:
+                calls += 1
+                res = replace(
+                    res,
+                    orientation_text="current route after bridge.txt withdrawal",
+                    pointers=(target,),
+                    pointer_roles=("direct",),
+                    pointer_scores=(0.5,),
+                )
+            return res
+
+        atlas._orient_once = hidden_bridge_once  # type: ignore[method-assign]
+        out = atlas.orient("query about the target", empty_seed_floor=0.0)
+        self.assertEqual(calls, 2)
+        self.assertEqual([p.source_id for p in out.pointers], ["target.txt"])
+        self.assertIn("current route", out.orientation_text)
+        self.assertNotIn("stale route", out.orientation_text)
+        self.assertIn(target_uid, atlas.snapshot.active_ids)
+
+    def test_second_manifest_change_abstains_without_reader_or_session_side_effects(self) -> None:
+        enc = HashingEncoder(dim=96, seed=25)
+        reader_calls: list[str] = []
+
+        def reader(query, result):
+            reader_calls.append(query)
+            return result.orientation_text
+
+        atlas = Atlas(
+            AtlasSnapshot.build_from_sources(
+                [("base.txt", b"Orchid planning records connect alpha and beta." * 12)], enc
+            ),
+            enc,
+            reader_fn=reader,
+        )
+        orig_once = atlas._orient_once
+        calls = 0
+
+        def churn_after_read(*args, **kwargs):
+            nonlocal calls
+            result = orig_once(*args, **kwargs)
+            calls += 1
+            content = (f"Revision {calls} adds a new planning detail. " * 12).encode()
+            atlas.maintain(add_or_edit_sources=[(f"revision_{calls}.txt", content)])
+            return result
+
+        atlas._orient_once = churn_after_read  # type: ignore[method-assign]
+        out = atlas.orient(
+            "Orchid planning alpha beta", session_id="retry-check", empty_seed_floor=0.0
+        )
+        self.assertEqual(calls, 2)
+        self.assertTrue(out.partial)
+        self.assertEqual(out.pointers, ())
+        self.assertIn("ORIENTATION_ABORTED", out.orientation_text)
+        self.assertEqual(reader_calls, [])
+        self.assertNotIn("retry-check", atlas._sessions)
+
+        atlas._orient_once = orig_once  # type: ignore[method-assign]
+        recovered = atlas.orient(
+            "Orchid planning alpha beta", session_id="retry-check", empty_seed_floor=0.0
+        )
+        self.assertIn("new spans", recovered.orientation_text)
+        self.assertEqual(reader_calls, ["Orchid planning alpha beta"])
 
     def test_empty_seed_abstention_and_session_novelty(self) -> None:
         enc = HashingEncoder(dim=64, seed=3)

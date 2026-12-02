@@ -60,12 +60,30 @@ than a matched search system. Those require the shared pinned corpus,
 encoder/row provider, verified `open()`, and matched search controls in the M1
 gate.
 
+## Joint-corpus retrieval and diffusion pilots
+
+Two pinned single-hop retrieval studies use one joint ArguAna/NFCorpus/SciFact
+index and verified source opens:
+
+- [Positive-moment router pilot](JOINT_MTEB_ROUTER_PILOT.md): the 128d positive
+  RBF moment route was slightly below the matched centroid route and about 14×
+  slower. It remains an ablation.
+- [Bounded diffusion and hybrid-control pilot](JOINT_MTEB_DIFFUSION_PILOT.md):
+  sparse kNN diffusion recovered useful candidates beyond the centroid route,
+  but was slower than flat projected search and did not demonstrate a final
+  recall advantage over iterative dense/BM25 hybrid retrieval. The experiment
+  also adds row-degree, total-edge, partial-result, and peak-reach accounting
+  to `atlas.transport.diffuse`.
+
+Both are limited single-hop router controls with precomputed Qwen vectors. They
+do not establish Gate 1, learned joint embeddings, or end-to-end harness gains.
+
 ## Test record
 
 Command:
 
 ```powershell
-python -m unittest -v test_atlas_transport atlas.tests.test_moments
+python -m unittest -v atlas.tests.test_transport atlas.tests.test_transport_budget atlas.tests.test_moments
 ```
 
 Result: 14 tests passed. The moment test initially exposed a mistaken test
@@ -74,7 +92,6 @@ test was corrected to remove both members, and the implementation now removes
 empty block accumulators rather than retaining zero-valued tombstones. Removal
 also checks a compact contribution fingerprint, so a caller that supplies
 vectors from the wrong epoch is rejected before accumulator mutation.
-
 
 ## 2026-12-02: M1 gate readout and native-KV decision
 
@@ -107,9 +124,7 @@ at most 900 characters per unit, so document-support recall and support
 actually visible to the writer are separate metrics. Preserve the historical
 runner/receipt; do not tune on this panel. Add the registered equal-full-search
 comparison and blinded grounded-answer audit, not just matched open counts.
-The custody integration is already assigned: the current engine still permits
-head changes if returned IDs survive and may return its second stale attempt.
-A hidden bridge or enrichment can change the answer without changing those IDs.
+At audited code commit `5426e4a`, the engine still permitted a head change when returned IDs survived and could return its second stale attempt. A hidden bridge or enrichment could change the answer without changing those IDs; the subsequent immutable-pin integration is documented below.
 
 ### Native reader: retain the promising result, qualify its scope
 
@@ -157,3 +172,37 @@ later becomes limiting. Neither demonstrates writable persistent reasoning.
 Audit checks: recomputed the deltas and byte counts directly from the
 three JSON receipts; inspected the matching runners and DESIGN gate.
 No held-out run, training, or new model qualification performed.
+
+## Public multi-hop router pilot
+
+[MuSiQue full-dev pilot](MUSIQUE_GATE1_ROUTER_PILOT.md) evaluates 2,417
+questions against a shared 21,100-paragraph corpus, with complete support
+sets, content-word zero-overlap diagnostics, equal ten-pointer budgets, an
+iterative dense/BM25 control, and eight degree-matched graph shuffles. The true
+graph improves over centroid-only routing, but loses to iterative dense/BM25
+on overall support recall and has no zero-overlap advantage over shuffled
+topology. Its capped frontier contains 62.5% of zero-overlap supports, while
+the final direct-MaxSim top 10 retains 7.6%. This is one prose-domain retrieval
+receipt, not a Gate 1 pass or evidence of persistent `orient()`/`maintain()`.
+
+Full local verification on 2026-12-02:
+
+```powershell
+python -m unittest -v atlas.tests.test_custody atlas.tests.test_engine_and_custody atlas.tests.test_joint_mteb_diffusion atlas.tests.test_joint_mteb_router atlas.tests.test_moments atlas.tests.test_transport atlas.tests.test_transport_budget atlas.tests.test_wsp
+```
+
+Result: 47 tests passed, including transport, diffusion, router, moment, custody,
+engine publication, and WSP. The run used the local CUDA virtual environment's
+Python because the base interpreter does not have the PyTorch dependency
+required by the WSP tests. The shared worktree also has a separate 9-test
+NanoHotpotQA prototype module; those uncommitted files are excluded from this
+tracked-suite record.
+
+## Immutable Atlas pin and custody pilot
+
+[Engine custody microbenchmark](ENGINE_CUSTODY_PIN_MICROBENCH.md) documents the
+whole-pin integration with `Publication.read()`, hidden-bridge invalidation,
+second-churn abstention, and a synthetic 2,900-unit CPU cost measurement. The
+result JSON is
+[`atlas_custody_pin_microbench.json`](results/atlas_custody_pin_microbench.json).
+This is a custody/update microbenchmark, not a retrieval-quality or scale gate.

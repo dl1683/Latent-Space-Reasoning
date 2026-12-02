@@ -1,7 +1,7 @@
 import random
 import unittest
 
-from atlas_transport import diffuse
+from atlas.transport import diffuse
 
 
 class TransportBudgetTest(unittest.TestCase):

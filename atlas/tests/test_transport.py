@@ -1,7 +1,7 @@
 import random
 import unittest
 
-from atlas_transport import diffuse, select_candidates
+from atlas.transport import diffuse, select_candidates
 
 
 class TransportTest(unittest.TestCase):
@@ -61,6 +61,16 @@ class TransportTest(unittest.TestCase):
                 raise AssertionError("full graph scan")
         r = diffuse({0: 1}, LazyRows({0: {1: 1}}), {0, 1}, steps=3, cap=1)
         self.assertLessEqual(r.expanded_rows, 3)
+
+    def test_partial_selection_requires_explicit_opt_in(self):
+        r = diffuse({0: 1}, {0: {1: 1}}, {0, 1}, steps=2, edge_budget=0)
+        self.assertTrue(r.partial)
+        with self.assertRaisesRegex(ValueError, "partial transport"):
+            select_candidates(r, {0: 1.0}, {0}, budget=1)
+        self.assertEqual(
+            select_candidates(r, {0: 1.0}, {0}, budget=1, allow_partial=True),
+            (0,),
+        )
 
     def test_reject_invalid_inputs(self):
         for bad in [-1, float('nan'), float('inf')]:

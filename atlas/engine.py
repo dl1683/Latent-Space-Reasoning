@@ -6,17 +6,21 @@ Calling agent harnesses open returned verified pointers directly with their own 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 import math
 from pathlib import Path
+from threading import Lock
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from atlas_transport import Transport, diffuse, select_candidates
+from .transport import Transport, diffuse, select_candidates
 
 from .chunk import iter_directory_sources, tokenize_generic
+from .custody import Pin, Publication
 from .embed import Encoder, HashingEncoder
 from .snapshot import (
     AtlasSnapshot,
@@ -73,6 +77,169 @@ class OrientationResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _PinnedRows(Mapping[int, Mapping[int, float]]):
+    """Read-only bounded graph rows detached from the mutable snapshot."""
+
+    _active_ids: frozenset[int]
+    _dst: np.ndarray
+    _weights: np.ndarray
+    _lengths: np.ndarray
+    _delta: Mapping[int, Mapping[int, float]]
+
+    def __getitem__(self, uid: int) -> Mapping[int, float]:
+        uid = int(uid)
+        if uid not in self._active_ids:
+            raise KeyError(uid)
+        row = self._delta.get(uid)
+        if row is not None:
+            return row
+        n = int(self._lengths[uid])
+        return MappingProxyType({
+            int(dst): float(weight)
+            for dst, weight in zip(self._dst[uid, :n], self._weights[uid, :n])
+        })
+
+    def __iter__(self):
+        raise RuntimeError("full-graph iteration is forbidden on pinned lazy rows")
+
+    def __len__(self) -> int:
+        return len(self._active_ids)
+
+
+@dataclass(frozen=True)
+class _EnginePinState:
+    """Immutable, version-bound inputs consumed by one orient callback."""
+
+    epoch_id: int
+    data_version: int
+    active_ids: np.ndarray
+    active_set: frozenset[int]
+    id_to_pos: np.ndarray
+    z_matrix: np.ndarray
+    center: np.ndarray
+    idf_epoch: Mapping[str, float]
+    epoch_unit_count: int
+    sparse_top_l: int
+    posting_df_cap: int
+    sparse_signatures: Mapping[int, Mapping[str, float]]
+    postings: Mapping[str, tuple[tuple[int, float], ...]]
+    rows: _PinnedRows
+    max_degree: int
+    mv_off: np.ndarray
+    mv_q: np.ndarray
+    mv_s: np.ndarray
+    pointers: Mapping[int, Pointer]
+
+    @property
+    def n_active(self) -> int:
+        return len(self.active_ids)
+
+    def center_vector(self, x: np.ndarray) -> np.ndarray:
+        diff = np.asarray(x, dtype=np.float32) - self.center
+        norm = float(np.linalg.norm(diff))
+        if norm < 1e-8:
+            return np.asarray(x, dtype=np.float32).copy()
+        return (diff / norm).astype(np.float32, copy=False)
+
+    def compute_sparse_sig(self, tokens: Sequence[str]) -> dict[str, float]:
+        if not tokens:
+            return {}
+        default_idf = math.log(max(self.epoch_unit_count, 2) + 1.0)
+        scored = []
+        for token in set(tokens):
+            idf = self.idf_epoch.get(token, default_idf)
+            if idf > 0.0:
+                scored.append((idf * idf, token))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top = scored[: self.sparse_top_l]
+        norm = math.sqrt(sum(weight * weight for weight, _ in top))
+        if norm <= 1e-12:
+            return {}
+        return {term: float(weight / norm) for weight, term in top}
+
+    def multivec(self, uid: int) -> np.ndarray:
+        start, end = int(self.mv_off[uid]), int(self.mv_off[uid + 1])
+        return dequantize_multivec(self.mv_q[start:end], self.mv_s[start:end])
+
+    def z_for(self, uid: int) -> np.ndarray:
+        pos = int(self.id_to_pos[uid])
+        if pos < 0:
+            raise KeyError(uid)
+        return self.z_matrix[pos]
+
+
+def _readonly(array: np.ndarray) -> np.ndarray:
+    array.setflags(write=False)
+    return array
+
+
+def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
+    """Capture the exact latent providers used by orient as immutable state."""
+    with snapshot._lock:
+        active_view, z_view = snapshot._ensure_z_matrix()
+        active_ids = _readonly(np.array(active_view, dtype=np.int32, copy=True))
+        z_matrix = _readonly(np.array(z_view, copy=True))
+        active_set = frozenset(int(uid) for uid in active_ids)
+        id_to_pos = np.full(snapshot._n, -1, dtype=np.int32)
+        if active_ids.size:
+            id_to_pos[active_ids] = np.arange(active_ids.size, dtype=np.int32)
+        id_to_pos = _readonly(id_to_pos)
+
+        sparse_signatures = MappingProxyType({
+            uid: MappingProxyType(dict(snapshot._sparse_sigs[uid]))
+            for uid in active_set
+        })
+        postings = MappingProxyType({
+            term: tuple(
+                (int(uid), float(weight))
+                for uid, weight in entries.items()
+                if int(uid) in active_set
+            )
+            for term, entries in snapshot.postings.items()
+        })
+        delta = MappingProxyType({
+            int(uid): MappingProxyType(dict(row))
+            for uid, row in snapshot._delta_adj.items()
+            if int(uid) in active_set
+        })
+        rows = _PinnedRows(
+            active_set,
+            _readonly(np.array(snapshot._adj_dst[: snapshot._n], copy=True)),
+            _readonly(np.array(snapshot._adj_w[: snapshot._n], copy=True)),
+            _readonly(np.array(snapshot._adj_len[: snapshot._n], copy=True)),
+            delta,
+        )
+
+        mv_off = _readonly(np.array(snapshot._mv_off[: snapshot._n + 1], copy=True))
+        used_mv = int(mv_off[-1]) if mv_off.size else 0
+        mv_q = _readonly(np.array(snapshot._mvq[:used_mv], copy=True))
+        mv_s = _readonly(np.array(snapshot._mvs[:used_mv], copy=True))
+        pointers = MappingProxyType({uid: snapshot._pointer_at(uid) for uid in active_set})
+
+        return _EnginePinState(
+            epoch_id=int(snapshot.epoch_id),
+            data_version=int(snapshot.data_version),
+            active_ids=active_ids,
+            active_set=active_set,
+            id_to_pos=id_to_pos,
+            z_matrix=z_matrix,
+            center=_readonly(np.array(snapshot.mu_epoch, dtype=np.float32, copy=True)),
+            idf_epoch=MappingProxyType(dict(snapshot.idf_epoch)),
+            epoch_unit_count=int(snapshot.epoch_unit_count),
+            sparse_top_l=int(snapshot.sparse_top_l),
+            posting_df_cap=int(snapshot.posting_df_cap),
+            sparse_signatures=sparse_signatures,
+            postings=postings,
+            rows=rows,
+            max_degree=int(snapshot.max_degree),
+            mv_off=mv_off,
+            mv_q=mv_q,
+            mv_s=mv_s,
+            pointers=pointers,
+        )
+
+
 class Atlas:
     """Free-flowing Latent Atlas: orient(query) + maintain() only."""
 
@@ -89,9 +256,10 @@ class Atlas:
         self.reader_fn = reader_fn
         # Ephemeral session scratchpad keyed by session_id -> (epoch_id, data_version, seen_uids)
         self._sessions: dict[str, tuple[int, int, set[int]]] = {}
-        # Per-manifest-head cache: (snapshot, epoch_id, data_version, n_units) -> views
-        self._pin_key: tuple[Any, ...] | None = None
-        self._pin_views: tuple[frozenset[int], np.ndarray] | None = None
+        self._session_lock = Lock()
+        self._maintenance_lock = Lock()
+        initial_state = _capture_engine_pin(snapshot)
+        self._publication = Publication(Pin(initial_state.epoch_id, 0, initial_state))
 
     @classmethod
     def build_directory(
@@ -117,7 +285,8 @@ class Atlas:
         return cls(snap, encoder)
 
     def save(self, atlas_dir: str | Path) -> Path:
-        return self.snapshot.save(atlas_dir)
+        with self._maintenance_lock:
+            return self.snapshot.save(atlas_dir)
 
     # ------------------------------------------------------------------
     # Job 1: maintain() — grow, update, enrich, withdraw, rotate
@@ -134,55 +303,53 @@ class Atlas:
         max_subspans: int = 4,
     ) -> MaintenanceReport:
         """Continuously grow, edit, withdraw, enrich, or rotate the Atlas."""
-        report = self.snapshot.maintain(
-            add_or_edit_sources=add_or_edit_sources,
-            withdraw_sources=withdraw_sources,
-            encoder=self.encoder if add_or_edit_sources else None,
-            max_subspans=max_subspans,
-            enrich=enrich,
-            rotate_epoch=rotate_epoch,
-            new_edge_scorer=new_edge_scorer,
-        )
-        # Invalidate stale session scratchpads on any manifest mutation
-        stale = [
-            sid
-            for sid, (ep, dv, _) in self._sessions.items()
-            if ep != report.epoch_id or dv != report.data_version
-        ]
-        for sid in stale:
-            self._sessions.pop(sid, None)
+        with self._maintenance_lock:
+            expected = self._publication.head()
+            with self.snapshot._lock:
+                report = self.snapshot.maintain(
+                    add_or_edit_sources=add_or_edit_sources,
+                    withdraw_sources=withdraw_sources,
+                    encoder=self.encoder if add_or_edit_sources else None,
+                    max_subspans=max_subspans,
+                    enrich=enrich,
+                    rotate_epoch=rotate_epoch,
+                    new_edge_scorer=new_edge_scorer,
+                )
+                changed = (
+                    report.epoch_id != expected.payload.epoch_id
+                    or report.data_version != expected.payload.data_version
+                )
+                if changed:
+                    replacement_state = _capture_engine_pin(self.snapshot)
+                    replacement = Pin(
+                        replacement_state.epoch_id,
+                        expected.version + 1,
+                        replacement_state,
+                    )
+                    if not self._publication.publish(expected, replacement):
+                        raise RuntimeError(
+                            "Atlas publication head changed during serialized maintenance"
+                        )
+            with self._session_lock:
+                stale = [
+                    sid
+                    for sid, (ep, dv, _) in self._sessions.items()
+                    if ep != report.epoch_id or dv != report.data_version
+                ]
+                for sid in stale:
+                    self._sessions.pop(sid, None)
         return report
 
     # ------------------------------------------------------------------
     # Job 2: orient(query) — 100% local, latent-only orientation + pointers
     # ------------------------------------------------------------------
 
-    def _pinned_views(
-        self, snap: AtlasSnapshot, epoch_id: int, data_version: int, active_ids_arr: np.ndarray
-    ) -> tuple[frozenset[int], np.ndarray]:
-        """Return (active frozenset, int32 id_to_pos) cached per pinned manifest head.
-
-        Caller must hold snap._lock. id_to_pos[uid] is the row of uid in the active
-        z-matrix, or -1 for retired units.
-        """
-        n_units = len(snap.pointers)
-        key = (snap, epoch_id, data_version, n_units, len(active_ids_arr))
-        if self._pin_key is not None and self._pin_views is not None:
-            k = self._pin_key
-            if k[0] is snap and k[1:] == key[1:]:
-                return self._pin_views
-        id_to_pos = np.full(n_units, -1, dtype=np.int32)
-        id_to_pos[active_ids_arr] = np.arange(len(active_ids_arr), dtype=np.int32)
-        views = (frozenset(active_ids_arr.tolist()), id_to_pos)
-        self._pin_key, self._pin_views = key, views
-        return views
-
     def _orient_once(
         self,
         query: str,
         q_raw: np.ndarray,
+        state: _EnginePinState,
         *,
-        session_id: str | None,
         k: int,
         n_seeds: int,
         steps: int,
@@ -192,20 +359,16 @@ class Atlas:
         transport_quota: int,
         empty_seed_floor: float,
         drop_warn_threshold: float,
-    ) -> tuple[OrientationResult, tuple[int, int]]:
+    ) -> OrientationResult:
         t0 = time.perf_counter()
-        snap = self.snapshot
+        pinned_epoch = state.epoch_id
+        pinned_ver = state.data_version
+        active_ids_arr = state.active_ids
+        Z = state.z_matrix
+        active_set = state.active_set
+        id_to_pos = state.id_to_pos
 
-        # Pin one consistent manifest head (epoch_id, data_version)
-        with snap._lock:
-            pinned_epoch = snap.epoch_id
-            pinned_ver = snap.data_version
-            active_ids_arr, Z = snap._ensure_z_matrix()
-            active_set, id_to_pos = self._pinned_views(
-                snap, pinned_epoch, pinned_ver, active_ids_arr
-            )
-
-        n_act = len(active_ids_arr)
+        n_act = state.n_active
         if n_act == 0:
             dt = (time.perf_counter() - t0) * 1000.0
             res = OrientationResult(
@@ -220,23 +383,23 @@ class Atlas:
                 data_version=pinned_ver,
                 funnel=FunnelTelemetry(0, 0, 0, 0, 0.0, 0, 0, 0, dt),
             )
-            return res, (pinned_epoch, pinned_ver)
+            return res
 
         # 1. Compute hybrid seed scores: epoch-centered dense + capped rare-IDF sparse
-        q_cent = snap.center_vector(q_raw)
+        q_cent = state.center_vector(q_raw)
         dense_scores = Z @ q_cent  # [n_act]
 
         # Sparse posting match (bounded, zero raw source reads)
         q_toks = tokenize_generic(query)
-        q_sig = snap._compute_sparse_sig(q_toks)
+        q_sig = state.compute_sparse_sig(q_toks)
         lex_hits: dict[int, float] = defaultdict(float)
         for term, wq in q_sig.items():
-            plist = snap.postings.get(term)
-            if not plist or len(plist) > snap.posting_df_cap:
+            plist = state.postings.get(term)
+            if not plist or len(plist) > state.posting_df_cap:
                 continue
-            for uid in plist:
+            for uid, posted_weight in plist:
                 if uid in active_set:
-                    wu = snap._sparse_sigs[uid].get(term, 0.0)
+                    wu = float(posted_weight)
                     if wu > 0.0:
                         lex_hits[uid] += wq * wu
 
@@ -281,7 +444,7 @@ class Atlas:
                 data_version=pinned_ver,
                 funnel=FunnelTelemetry(n_act, 0, 0, 0, 0.0, 0, 0, 0, dt),
             )
-            return res, (pinned_epoch, pinned_ver)
+            return res
 
         chosen_seeds = ranked_seeds[: min(n_seeds, frontier_cap)]
         # Sharp softmax temperature on seed weights to preserve top anchors cleanly
@@ -294,12 +457,12 @@ class Atlas:
         # 2. Bounded, latent-only truncated sparse diffusion via peers' atlas_transport.diffuse
         tr: Transport = diffuse(
             seed_weights,
-            snap.row_provider(),
+            state.rows,
             active_set,
             alpha=alpha,
             steps=steps,
             cap=frontier_cap,
-            max_degree=snap.max_degree,
+            max_degree=state.max_degree,
             edge_budget=edge_budget,
         )
 
@@ -322,7 +485,7 @@ class Atlas:
         anchor_bridge: dict[int, float] = {}
         for rank_s, s_uid in enumerate(top3_seeds):
             s_decay = 1.0 / (1.0 + 0.35 * rank_s)
-            row_s = snap.get_row(s_uid)
+            row_s = state.rows.get(s_uid, {})
             if not row_s:
                 continue
             r_max = max(row_s.values())
@@ -336,7 +499,7 @@ class Atlas:
         direct_scores: dict[int, float] = {}
         rank_scores: dict[int, float] = {}
         for uid in frontier_ids:
-            mv = dequantize_multivec(snap._mv_q[uid], snap._mv_s[uid])
+            mv = state.multivec(uid)
             mv_max = float(np.max(mv @ q_raw))
             pos = int(id_to_pos[uid])
             d_cent = float(dense_scores[pos]) if pos >= 0 else 0.0
@@ -369,7 +532,7 @@ class Atlas:
         selected_vecs: list[np.ndarray] = []
 
         def _is_near_dup(uid: int, thresh: float = 0.92) -> bool:
-            zv = snap._z_epoch[uid]
+            zv = state.z_for(uid)
             for sv in selected_vecs:
                 if float(np.dot(zv, sv)) > thresh:
                     return True
@@ -388,7 +551,7 @@ class Atlas:
                 break
             if not _is_near_dup(uid):
                 selected_sorted.append(uid)
-                selected_vecs.append(snap._z_epoch[uid])
+                selected_vecs.append(state.z_for(uid))
         # Rank non-seed bridges by combined anchor-bridge + transport + direct score
         non_seed_ranked = sorted(
             non_seed_pool,
@@ -403,14 +566,14 @@ class Atlas:
                 break
             if uid not in selected_sorted and not _is_near_dup(uid):
                 selected_sorted.append(uid)
-                selected_vecs.append(snap._z_epoch[uid])
+                selected_vecs.append(state.z_for(uid))
                 bridges_added += 1
         for uid in ordered_pool:
             if len(selected_sorted) >= k:
                 break
             if uid not in selected_sorted and not _is_near_dup(uid):
                 selected_sorted.append(uid)
-                selected_vecs.append(snap._z_epoch[uid])
+                selected_vecs.append(state.z_for(uid))
         # Backfill if near-dup filter left < k slots
         for uid in ordered_pool:
             if len(selected_sorted) >= k:
@@ -421,7 +584,7 @@ class Atlas:
         selected_sorted = sorted(selected_sorted, key=lambda uid: (-rank_scores[uid], uid))
 
         # Resolve verified pointers directly from snapshot table (never text-generated)
-        ptrs = tuple(snap.pointers[uid] for uid in selected_sorted)
+        ptrs = tuple(state.pointers[uid] for uid in selected_sorted)
         roles = tuple(
             "direct" if uid in seed_id_set else "bridge" for uid in selected_sorted
         )
@@ -434,21 +597,6 @@ class Atlas:
         )
         dropped_total = float(sum(tr.dropped_mass))
         is_partial = bool(tr.partial or dropped_total > drop_warn_threshold)
-
-        # Optional session tracking (highlights newly surfaced leads across turns)
-        new_in_session = len(selected_sorted)
-        if session_id is not None:
-            prev = self._sessions.get(session_id)
-            if prev is not None and prev[0] == pinned_epoch and prev[1] == pinned_ver:
-                seen = prev[2]
-                new_in_session = sum(1 for uid in selected_sorted if uid not in seen)
-                seen.update(selected_sorted)
-            else:
-                self._sessions[session_id] = (
-                    pinned_epoch,
-                    pinned_ver,
-                    set(selected_sorted),
-                )
 
         # Build concise, free-form planner orientation (ZERO raw file text read!)
         direct_srcs = Counter(
@@ -466,7 +614,7 @@ class Atlas:
         # Surface top shared rare corpus signals from selected latent signatures (latent-only!)
         sig_agg: Counter[str] = Counter()
         for uid in selected_sorted[:8]:
-            for term, w in snap._sparse_sigs[uid].items():
+            for term, w in state.sparse_signatures[uid].items():
                 sig_agg[term] += w
         clue_terms = [t for t, _ in sig_agg.most_common(6)]
 
@@ -485,8 +633,6 @@ class Atlas:
             )
         if clue_terms:
             parts.append(f"Latent corpus terms in neighborhood: {', '.join(clue_terms)}.")
-        if session_id is not None:
-            parts.append(f"Session '{session_id}': {new_in_session}/{len(ptrs)} new spans.")
         if is_partial:
             parts.append(
                 f"PARTIAL_FRONTIER: budget/pruning cap hit (dropped_mass={dropped_total:.2f})."
@@ -520,22 +666,7 @@ class Atlas:
             data_version=pinned_ver,
             funnel=funnel,
         )
-        # Optional Milestone 2 co-evolved local latent reader refinement
-        if self.reader_fn is not None:
-            refined = self.reader_fn(query, result)
-            result = OrientationResult(
-                query=result.query,
-                orientation_text=refined,
-                pointers=result.pointers,
-                pointer_roles=result.pointer_roles,
-                pointer_scores=result.pointer_scores,
-                sufficiency_score=result.sufficiency_score,
-                partial=result.partial,
-                epoch_id=result.epoch_id,
-                data_version=result.data_version,
-                funnel=result.funnel,
-            )
-        return result, (pinned_epoch, pinned_ver)
+        return result
 
     def orient(
         self,
@@ -554,16 +685,17 @@ class Atlas:
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
-        Enforces atomic withdrawal linearization: if any emitted candidate was
-        withdrawn before response return, aborts emission and re-runs once on the
-        latest committed manifest head.
+        Every latent provider is bound to one immutable publication pin. Any
+        head change retries the complete orientation once; a second change
+        returns an empty-pointer churn abstention.
         """
+        started = time.perf_counter()
         q_raw = self.encoder.encode_queries([query])[0]
-        for attempt in range(2):
-            res, (ep, dv) = self._orient_once(
+        read = self._publication.read(
+            lambda pin: self._orient_once(
                 query,
                 q_raw,
-                session_id=session_id,
+                pin.payload,
                 k=k,
                 n_seeds=n_seeds,
                 steps=steps,
@@ -574,15 +706,56 @@ class Atlas:
                 empty_seed_floor=empty_seed_floor,
                 drop_warn_threshold=drop_warn_threshold,
             )
-            # Linearization check against latest committed manifest head
-            with self.snapshot._lock:
-                head_ep = self.snapshot.epoch_id
-                head_dv = self.snapshot.data_version
-                if head_ep == ep and head_dv == dv:
-                    return res
-                # Manifest changed mid-query: verify no returned unit was withdrawn
-                if all(p.unit_id in self.snapshot.active_ids for p in res.pointers):
-                    return res
-            if attempt == 0:
-                continue
-        return res
+        )
+        if read.partial or read.value is None:
+            state = read.pin.payload
+            return OrientationResult(
+                query=query,
+                orientation_text=(
+                    "ORIENTATION_ABORTED: Atlas changed during both pinned attempts; "
+                    "retry the query against the current snapshot."
+                ),
+                pointers=(),
+                pointer_roles=(),
+                pointer_scores=(),
+                sufficiency_score=0.0,
+                partial=True,
+                epoch_id=state.epoch_id,
+                data_version=state.data_version,
+                funnel=FunnelTelemetry(
+                    state.n_active, 0, 0, 0, 0.0, 0, 0, 0,
+                    (time.perf_counter() - started) * 1000.0,
+                ),
+            )
+        return self._finalize_result(read.value, session_id=session_id)
+
+    def _finalize_result(
+        self, result: OrientationResult, *, session_id: str | None
+    ) -> OrientationResult:
+        """Apply per-session and reader effects only after publication accepts the pin."""
+        if session_id is not None and result.pointers:
+            selected = {p.unit_id for p in result.pointers}
+            with self._session_lock:
+                previous = self._sessions.get(session_id)
+                if (previous is not None and previous[0] == result.epoch_id
+                        and previous[1] == result.data_version):
+                    seen = previous[2]
+                    new_count = sum(uid not in seen for uid in selected)
+                    seen.update(selected)
+                else:
+                    new_count = len(selected)
+                    self._sessions[session_id] = (
+                        result.epoch_id, result.data_version, set(selected)
+                    )
+            result = replace(
+                result,
+                orientation_text=(
+                    result.orientation_text
+                    + f" Session '{session_id}': {new_count}/{len(result.pointers)} new spans."
+                ),
+            )
+        if self.reader_fn is not None and result.pointers:
+            result = replace(
+                result, orientation_text=self.reader_fn(result.query, result)
+            )
+        return result
