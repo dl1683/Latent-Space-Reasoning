@@ -176,6 +176,14 @@ def _masked_sdpa_forward(
 
     state = _KV_MASK.get()
     if state is None:
+        if query.is_cuda and int(query.shape[2]) > 1:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+                return sdpa_attention_forward(
+                    module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal,
+                    **kwargs,
+                )
         return sdpa_attention_forward(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
         )
@@ -794,9 +802,17 @@ class NativeKvReader:
             key_pos = torch.arange(int(k_l.shape[1]), device=pos.device)
             mask = (key_pos.unsqueeze(0) <= pos.unsqueeze(1)).view(1, 1, n, -1)
         use_gqa = int(q.shape[1]) != int(k_l.shape[0])
-        o = F.scaled_dot_product_attention(
-            q, k_l.unsqueeze(0), v_l.unsqueeze(0), attn_mask=mask, scale=attn.scaling, enable_gqa=use_gqa
-        )
+        if q.is_cuda:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+                o = F.scaled_dot_product_attention(
+                    q, k_l.unsqueeze(0), v_l.unsqueeze(0), attn_mask=mask, scale=attn.scaling, enable_gqa=use_gqa
+                )
+        else:
+            o = F.scaled_dot_product_attention(
+                q, k_l.unsqueeze(0), v_l.unsqueeze(0), attn_mask=mask, scale=attn.scaling, enable_gqa=use_gqa
+            )
         h = h + attn.o_proj(o.transpose(1, 2).reshape(1, n, -1))
         return h + layer.mlp(layer.post_attention_layernorm(h))
 
@@ -1562,13 +1578,18 @@ class NativeKvReader:
             t_c = time.perf_counter()
             if mode == "checkpoint" and kept:
                 bank = self.compose_bank_from_checkpoint(
-                    kept, block_local=False, max_composed_tokens=int(max_composed_tokens), checkpoint_fn=_pace
+                    kept,
+                    block_local=False,
+                    max_composed_tokens=int(max_composed_tokens),
+                    checkpoint_fn=_pace,
+                    pace_every_layers=3,
                 )[0]
             else:
                 bank = self.compose_bank(kept, use_packed_int8=True)
             _sync()
             compose_s = time.perf_counter() - t_c - paced
             composed = int(bank[2])
+            _pace("after_compose")  # check latched watchdog trip BEFORE submitting query prefill
             paced_compose = paced
             sync_on_pace = False  # decode already syncs once per chunk (token copy to host)
             t_d = time.perf_counter()

@@ -85,12 +85,13 @@ from atlas.kv_reader import (
     NativeKvReader,
     hop_clue_suffix,
 )
+from atlas.native_generate import generate_from_bank
 from atlas.snapshot import AtlasSnapshot, Pointer
 
 MODELS = ("qwen3_4b", "qwen3_1.7b")
-CPU_ARMS = ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "iter_hybrid_reseed_strong",
-            "atlas_sig_2hop")
-GPU_ARMS = ("atlas_qonly_2hop", "atlas_latent_2hop_swapped", "atlas_latent_2hop")
+CPU_ARMS = ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "atlas_real_graph",
+            "iter_hybrid_reseed_strong", "atlas_sig_2hop")
+GPU_ARMS = ("raw_text_2hop", "atlas_qonly_2hop", "atlas_latent_2hop_swapped", "atlas_latent_2hop")
 ARMS = CPU_ARMS + GPU_ARMS
 TARGET = "atlas_latent_2hop"
 CONTROLS = tuple(a for a in ARMS if a != TARGET)
@@ -104,7 +105,7 @@ SNIPPET_CHARS = 350
 SIG_TERMS = 8
 SWAP_SEED = 20261202
 N_EXAMPLES = 8
-EXAMPLE_CHARS = 60
+EXAMPLE_CHARS = 160
 CHUNKING = {"min_bytes": 400, "max_bytes": 1200, "max_subspans": 2}
 
 
@@ -382,41 +383,79 @@ def _tier1_disk_estimate(reader: NativeKvReader, n_units: int, max_length: int, 
 
 
 def _vram_preflight(reader: NativeKvReader, max_composed_tokens: int) -> dict[str, Any]:
-    """Refuse a run whose global composition would fail rectangular bool-masked GQA SDPA or
-    exceed free VRAM (conservatively budgeting full worst-case attention workspace)."""
+    """Refuse a run unless a FUSED SDPA backend (cuDNN/Flash/MemEff, NO math fallback) executes
+    cleanly at the ACTUAL compose geometry (max_composed_tokens, GQA, rectangular bool mask) and
+    fits within 85% of free VRAM."""
     out: dict[str, Any] = {"device": str(reader.device)}
     if not str(reader.device).startswith("cuda"):
         out["checked"] = False
         return out
     import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
     import torch.nn.functional as F
 
+    cudnn = bool(torch.backends.cuda.cudnn_sdp_enabled())
     flash = bool(torch.backends.cuda.flash_sdp_enabled())
     mem_eff = bool(torch.backends.cuda.mem_efficient_sdp_enabled())
     n = int(max_composed_tokens)
     bank = 2 * reader.n_layers * reader.n_kv_heads * reader.head_dim * 2 * n
     n_q_heads = int(getattr(reader.model.config, "num_attention_heads", reader.n_kv_heads))
-    # Always budget worst-case FP32 attention workspace (rectangular bool mask may fall back to math).
-    workspace = 4 * n_q_heads * n * n
-    need = 2 * bank + workspace
     probe_ok = False
+    fused_ms = 0.0
+    fused_peak_mib = 0.0
+    query_peak_mib = 0.0
     try:
+        t_k = max(32, n)
+        t_q = max(16, t_k - int(reader.sink_len))
+        fused_bks = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
         with torch.inference_mode():
-            t_q, t_k = 64, 72
+            # 1. Compose geometry probe (rectangular causal bool mask + GQA, incremental peak)
+            torch.cuda.synchronize()
+            base_alloc = int(torch.cuda.memory_allocated())
+            torch.cuda.reset_peak_memory_stats()
             q = torch.randn((1, n_q_heads, t_q, reader.head_dim), device=reader.device, dtype=reader.dtype)
             k = torch.randn((1, reader.n_kv_heads, t_k, reader.head_dim), device=reader.device, dtype=reader.dtype)
             v = torch.randn((1, reader.n_kv_heads, t_k, reader.head_dim), device=reader.device, dtype=reader.dtype)
             mask = torch.ones((1, 1, t_q, t_k), device=reader.device, dtype=torch.bool).tril(diagonal=t_k - t_q)
-            res = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=(n_q_heads != reader.n_kv_heads))
-            probe_ok = bool(torch.isfinite(res).all().item())
-            del q, k, v, mask, res
+            t0 = time.perf_counter()
+            with sdpa_kernel(fused_bks):
+                res = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, enable_gqa=(n_q_heads != reader.n_kv_heads)
+                )
             torch.cuda.synchronize()
+            fused_ms = (time.perf_counter() - t0) * 1000.0
+            fused_peak_mib = max(0, int(torch.cuda.max_memory_allocated()) - base_alloc) / (1024.0 * 1024.0)
+            ok1 = bool(torch.isfinite(res).all().item())
+            del q, k, v, mask, res
+            # 2. Cached query prefill probe matching Transformers expanded-head masked SDPA
+            torch.cuda.synchronize()
+            base_alloc2 = int(torch.cuda.memory_allocated())
+            torch.cuda.reset_peak_memory_stats()
+            q2 = torch.randn((1, n_q_heads, 64, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            k2 = torch.randn((1, n_q_heads, t_k + 64, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            v2 = torch.randn((1, n_q_heads, t_k + 64, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            m2 = torch.ones((1, 1, 64, t_k + 64), device=reader.device, dtype=torch.bool).tril(diagonal=t_k)
+            with sdpa_kernel(fused_bks):
+                r2 = F.scaled_dot_product_attention(q2, k2, v2, attn_mask=m2, enable_gqa=False)
+            torch.cuda.synchronize()
+            query_peak_mib = max(0, int(torch.cuda.max_memory_allocated()) - base_alloc2) / (1024.0 * 1024.0)
+            ok2 = bool(torch.isfinite(r2).all().item())
+            del q2, k2, v2, m2, r2
+            probe_ok = ok1 and ok2
+            torch.cuda.empty_cache()
     except Exception as exc:
         out["probe_error"] = repr(exc)
         probe_ok = False
+    # Budget 2x full BF16 bank + measured fused SDPA peak headroom (min 256 MiB for MLP/decode scratch).
+    peak_headroom = max(256 << 20, int(max(fused_peak_mib, query_peak_mib) * 2.0) << 20)
+    need = 2 * bank + peak_headroom
     free, total = torch.cuda.mem_get_info()
-    out.update(checked=True, flash_sdp=flash, mem_efficient_sdp=mem_eff, sdpa_gqa_mask_probe_ok=probe_ok,
-               envelope_mib=need >> 20, free_mib=int(free) >> 20, total_mib=int(total) >> 20)
+    out.update(
+        checked=True, cudnn_sdp=cudnn, flash_sdp=flash, mem_efficient_sdp=mem_eff,
+        fused_sdpa_probe_ok=probe_ok, fused_sdpa_ms=round(fused_ms, 2),
+        fused_sdpa_peak_mib=round(fused_peak_mib, 1), query_sdpa_peak_mib=round(query_peak_mib, 1),
+        envelope_mib=need >> 20, free_mib=int(free) >> 20, total_mib=int(total) >> 20,
+    )
     out["passed"] = bool(probe_ok and need < 0.85 * free)
     return out
 
@@ -433,6 +472,7 @@ def run_panel(
     open_budget: int = 10,
     hop1_seeds: int = 6,
     q2: int = 3,
+    max_composed_tokens: int = 1280,
     arms: Sequence[str] | None = None,
     max_tasks: int | None = None,
     smoke_subset: bool = False,
@@ -527,7 +567,7 @@ def run_panel(
     report: dict[str, Any] = {
         "benchmark": "gate4b_latent_2hop_code_panel",
         "split": split, "model": model, "l0": l0, "max_length": max_length, "open_budget_k": K,
-        "hop1_seeds": H, "q2": Q2, "max_new_tokens": max_new_tokens, "encoder_id": snap.encoder_id,
+        "hop1_seeds": H, "q2": Q2, "max_composed_tokens": int(max_composed_tokens), "max_new_tokens": max_new_tokens, "encoder_id": snap.encoder_id,
         "n_corpus_files": len(raw_files), "n_atlas_units": n_units, "n_tasks": len(tasks),
         "max_tasks": max_tasks, "arms": selected,
         "protocol": {
@@ -577,6 +617,9 @@ def run_panel(
                 docs += d2
             elif arm == "atlas_seed_only":
                 docs, _ = open_pointers(ledger, lookup(q).pointers, limit=K, seen=seen)
+            elif arm == "atlas_real_graph":
+                g_res = atlas.orient(q, k=K, n_seeds=K, steps=3, transport_quota=3, empty_seed_floor=0.0)
+                docs, _ = open_pointers(ledger, g_res.pointers, limit=K, seen=seen)
             elif arm == "iter_hybrid_reseed_strong":
                 h1 = lookup(q)
                 docs, snips = open_pointers(ledger, h1.pointers[:n1], limit=n1, seen=seen)
@@ -592,10 +635,52 @@ def run_panel(
                 ptrs, _, _, added = merge_two_hop(h1, h2, k=K, hop2_quota=Q2)
                 docs, _ = open_pointers(ledger, ptrs, limit=K, seen=seen)
                 extra.update(hop2_added=added, clue=clue)
+            elif arm == "raw_text_2hop":
+                # Ceiling control: exact same Qwen3 reader + exact same truncated unit token IDs
+                # via exact_prefix_bank (zero decode-join-retokenize drift!) + HOP_CLUE_INSTRUCTION.
+                assert reader is not None
+                h1 = lookup(q)
+                seeds = h1.pointers[:H]
+                kept_raw: list[str] = []
+                used_tok = int(reader.sink_len)
+                for p in seeds:
+                    t_u = unit_texts[p.unit_id]
+                    n_s = int(reader._unit_ids(t_u, max_length).shape[1]) - int(reader.sink_len)
+                    if used_tok + n_s > int(max_composed_tokens):
+                        break
+                    used_tok += n_s
+                    kept_raw.append(t_u)
+                if pace is not None:
+                    pace("raw_text_2hop_before_prefill")
+                exact_bank = reader.exact_prefix_bank(kept_raw, max_length=max_length)
+                try:
+                    if str(reader.device).startswith("cuda"):
+                        import torch
+
+                        torch.cuda.synchronize()
+                    if pace is not None:
+                        pace("raw_text_2hop_after_prefill")
+                    out_raw = generate_from_bank(
+                        reader, exact_bank, hop_clue_suffix(q), max_new_tokens=max_new_tokens,
+                        stop_at_newline=True, checkpoint_fn=pace,
+                    )
+                finally:
+                    exact_bank = None
+                clue = clean_clue(out_raw["text"])
+                h2 = lookup2(hop2_query(q, clue)) if clue else None
+                ptrs, _, _, added = merge_two_hop(h1, h2, k=K, hop2_quota=Q2)
+                docs, _ = open_pointers(ledger, ptrs, limit=K, seen=seen)
+                extra.update(hop2_added=added, clue=clue, hop1_prefix_match=True,
+                             deep={"status": "ok", "mode": "raw_text_exact_ids", "units_used": len(kept_raw),
+                                   "units_dropped": len(seeds) - len(kept_raw), "composed_tokens": used_tok,
+                                   "prompt_tokens": int(out_raw["prompt_tokens"]),
+                                   "generated_tokens": int(out_raw["generated_tokens"]),
+                                   "stop_reason": out_raw["stop_reason"]})
             elif arm in ("atlas_latent_2hop", "atlas_qonly_2hop"):
                 res = atlas.orient(
                     q, k=K, n_seeds=K, empty_seed_floor=0.0, deep=True, hop1_seeds=H if arm == TARGET else 0,
-                    hop2_quota=Q2, max_new_tokens=max_new_tokens, checkpoint_fn=pace,
+                    hop2_quota=Q2, max_new_tokens=max_new_tokens, max_composed_tokens=int(max_composed_tokens),
+                    checkpoint_fn=pace,
                 )
                 docs, _ = open_pointers(ledger, res.pointers, limit=K, seen=seen)
                 extra.update(
@@ -613,7 +698,7 @@ def run_panel(
                 swapped = swap_pointers(seeds, pool, exclude_sources={p.source_id for p in seeds},
                                         seed=SWAP_SEED + i, slots=swap_slots)
                 meta = latent_hop_clue(store, reader, swapped, q, max_new_tokens=max_new_tokens,
-                                       max_composed_tokens=2048, checkpoint_fn=pace)
+                                       max_composed_tokens=int(max_composed_tokens), checkpoint_fn=pace)
                 clue = clean_clue(meta.get("clue", "")) if meta["status"] in ("ok", "partial_memory") else ""
                 h2 = lookup2(hop2_query(q, clue)) if clue else None
                 ptrs, _, _, added = merge_two_hop(h1, h2, k=K, hop2_quota=Q2)
@@ -642,14 +727,14 @@ def run_panel(
         # ---- GPU arms: one arm per burst, <= TASKS_PER_BURST tasks per burst
         if gpu_arms:
             guard = guard_factory() if guard_factory is not None else GpuThermalGuard(
-                gpu_index=resolve_nvidia_smi_index(0), max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0,
+                gpu_index=resolve_nvidia_smi_index(0), max_temp_c=74.0, soft_temp_c=67.0, resume_temp_c=63.0,
                 max_burst_seconds=max_burst_s, require_ac=True,
             )
             reader: NativeKvReader | None = None
             failed: BaseException | None = None
 
             def pace(label: str) -> None:
-                guard.pace(sleep_s=1.0, duty_sleep_s=0.08)
+                guard.pace(sleep_s=1.2, duty_sleep_s=0.14)
                 guard.checkpoint(label)
 
             try:
@@ -664,7 +749,8 @@ def run_panel(
                         report["checkpoint"] = snap_dir.name
                     guard.checkpoint("after_load")
                     gate = chat_parity_gate(reader, [t[:160] for t in unit_texts[:3]], tasks[0]["question"])
-                    vram = _vram_preflight(reader, 2048)
+                    guard.checkpoint("after_chat_parity")
+                    vram = _vram_preflight(reader, int(max_composed_tokens))
                     report["launch_gates"] = {"chat_token_parity": gate, "vram_sdpa": vram}
                     if not gate["passed"]:
                         raise RuntimeError(f"Launch gate FAILED: {gate}")
@@ -678,8 +764,8 @@ def run_panel(
                 else:
                     kv_dir.mkdir(parents=True, exist_ok=True)
                     store = KvBankStore(kv_dir, fingerprint=reader.fingerprint)
-                # Query-only needs no memory: skip the whole-corpus bank sync for it alone.
-                need_bank = any(a != "atlas_qonly_2hop" for a in gpu_arms)
+                # Query-only and raw_text_2hop need no KV bank: skip sync if only those run.
+                need_bank = any(a not in ("atlas_qonly_2hop", "raw_text_2hop") for a in gpu_arms)
                 only_ids: list[int] | None = None
                 if need_bank and smoke_subset:
                     # Diagnostic smoke-only mode: encode only the unique hop-1 + swapped units needed.
@@ -841,6 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--open-budget", type=int, default=10)
     p.add_argument("--hop1-seeds", type=int, default=6)
     p.add_argument("--q2", type=int, default=3)
+    p.add_argument("--max-composed-tokens", type=int, default=1280)
     p.add_argument("--arms", type=str, default="", help=f"Optional comma-separated subset of {', '.join(ARMS)}")
     p.add_argument("--max-tasks", type=int, default=None, help="First N tasks of the split (smoke test)")
     p.add_argument("--smoke-subset", action="store_true",
@@ -868,7 +955,8 @@ def main(argv: list[str] | None = None) -> int:
     sel = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_panel(
         split=args.split, model=args.model, l0=args.l0, max_length=args.max_length, open_budget=args.open_budget,
-        hop1_seeds=args.hop1_seeds, q2=args.q2, arms=sel, max_tasks=args.max_tasks,
+        hop1_seeds=args.hop1_seeds, q2=args.q2, max_composed_tokens=args.max_composed_tokens,
+        arms=sel, max_tasks=args.max_tasks,
         smoke_subset=args.smoke_subset, kv_dir=args.kv_dir,
         encoder=args.encoder,
     )

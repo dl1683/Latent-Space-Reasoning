@@ -1081,8 +1081,10 @@ class Gate4bPanelTests(unittest.TestCase):
         a = g4b.build_parser().parse_args([])
         self.assertEqual((a.model, a.l0, a.max_length, a.open_budget, a.hop1_seeds, a.q2, a.split),
                          ("qwen3_4b", 2, 320, 10, 6, 3, "dev"))
-        self.assertEqual(len(g4b.ARMS), 9)
+        self.assertEqual(len(g4b.ARMS), 11)
         self.assertIn("iter_hybrid_reseed", g4b.CPU_ARMS)
+        self.assertIn("atlas_real_graph", g4b.CPU_ARMS)
+        self.assertIn("raw_text_2hop", g4b.GPU_ARMS)
         self.assertEqual(set(g4b.CONTROLS) | {g4b.TARGET}, set(g4b.ARMS))
         self.assertNotIn(g4b.TARGET, g4b.CONTROLS)
 

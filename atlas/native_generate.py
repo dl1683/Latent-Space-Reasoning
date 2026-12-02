@@ -67,6 +67,8 @@ def generate_from_bank(
             use_cache=True,
         )
         if checkpoint_fn is not None:
+            if str(reader.device).startswith("cuda"):
+                torch.cuda.synchronize()
             checkpoint_fn("native_query_prefill")
         if latent_steps and update == "pause":
             pause = reader.model.get_input_embeddings()(ids[:, -1:])
