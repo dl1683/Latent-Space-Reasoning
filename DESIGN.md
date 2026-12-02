@@ -1,0 +1,185 @@
+# Latent Atlas Design — End-to-End Architecture
+
+> **Status:** Post-reset clean-slate design (`research-review`).  
+> **Mission:** Build a free-flowing, domain-agnostic **Latent Atlas** — an epoch-frozen, incrementally maintained whole-corpus latent snapshot + sparse structural operator + dumb SHA-256 verified pointers + co-evolved local reader — running **100% locally at serve time** (zero cloud map calls).
+
+---
+
+## 1. Design Principles & Non-Negotiable Constraints
+
+1. **Free-flowing, zero domain schemas:** No hardcoded regex parsers, domain ASTs, fixed edge taxonomies, or rigid output templates. The same snapshot math operates on prose, code, logs, filings, and (once cross-modally aligned) non-text modalities.
+2. **Whole-corpus snapshot + addressable fine memory:** A single global low-rank summary cannot carry arbitrary rare distinctions ($\Omega(N)$ information boundary), and naive pooling collapses passage identity. Every active unit stays individually addressable behind its own fine codes and verified pointer while additive hierarchical moments expose whole-corpus and regional structure at once.
+3. **Strict latent vs. raw-text boundary (`GOAL.md`):**
+   - `atlas.orient()` operates **strictly over the latent snapshot** (zero raw source reads inside `orient()`).
+   - `atlas.open(pointer)` performs deterministic, budgeted raw byte fetches verified by `active_flag`, `atlas_version`, and `sha256`.
+   - Orientation prose is **planner-facing only** (hypotheses, navigation clues, conflict flags); final user-facing claims are grounded exclusively in verified opened spans.
+4. **Pointers strictly outside text generation:** The local reader never generates file IDs, byte offsets, or hashes in prose. A separate multi-label pointer head scores live candidate indices and the host resolves them directly from the active pointer table.
+5. **Prove navigation before training a latent verbalizer:** Freeze the local reader first and prove that Atlas pointers spend an identical end-to-end budget on strictly better evidence than Blind Search, flat dense/BM25, and iterative hybrid reseeding. Only then train and gate the latent-to-reader bridge on top.
+
+---
+
+## 2. Empirical Baseline Grounding (Local Cached Probes)
+
+Four fast probes on cached local corpora (`musique_dev_full`, `code_lsr_experiments`, `dolphin_alex`) and cached local models (`Qwen3-1.7B`, `Qwen3-4B`) directly constrained this architecture:
+
+| Probe | Setup (Zero Domain Parsers) | Headline Result | Design Consequence |
+|---|---|---|---|
+| **1A — Multi-Hop Structure** | 48 2-hop MuSiQue questions, 4,096-doc pool, equal $K=20$ budget | `bm25`: 17/48 complete (0/18 zero-overlap) · `flat_dense_iso`: 15/48 · `flat_dense_late`: 28/48 (4/18) · `flat_dense_cent`: 31/48 (6/18) · `cosine_knn_2hop`: 24/48 (hurts) · `shuffled_graph_2hop`: 21/48 (2/18) · **`ppr_hybrid` (centered dense + rare-IDF sparse)**: **36/48 complete (75.0%), 9/18 (50.0%) zero-overlap** · Oracle hop-1→hop-2 @16: `hybrid` **75.0%** vs. `cosine` 64.6% vs. `shuffled` 2.1% | Contextual encoding + corpus centering + domain-agnostic sparse bridges outperform both flat dense and pure similarity graphs. |
+| **1B — WSP Ridge Readout** | Closed-form ridge from 1,024 disjoint train docs → 2,048 corpus vocab | Hit@5 **80.2%** (vs. 36.5% shuffled), Hit@10 **90.6%** (vs. 50.0% shuffled); decoded terms are coarse thematic words (`album`, `film`, `city`), not exact entities/numbers | Linear latent maps recover coarse domain orientation, not exact literals; exact claims must go through verified `open(pointer)`. |
+| **2 — Oracle-Reader Ladder** | `Qwen3-1.7B` vs. `Qwen3-4B` (bf16, no-think, ≤64 tokens, pointers outside text) on 8 cases (complete 2-hop, missing-hop abstention, revision conflict, interacting factors) | `Qwen3-1.7B`: **2.0/8** (failed interacting conditional logic & hallucinated missing hops) · **`Qwen3-4B`**: **6.5/8 zero-shot** (nailed revision conflict, interacting logic, and missing-hop clue naming; 8.45 GB VRAM; eager decode 8.2s/q; leaked parametric guess on 1 missing hop) | Disqualify ≤1.7B as default reader; `Qwen3-4B` is the viable local floor. Serving needs quantized resident runtime + tight token cap; co-evolution must train missing-hop grounding. |
+| **3A/3B/4 — Cross-Domain & Algebraic Deletion** | Same zero-parser operator on `code_lsr_experiments` (692 files, 120 import bridges) & `dolphin_alex` (5,011 personal logs) + incremental withdrawal of 100/692 docs | Code bridge @16: **`hybrid` 75.0%**, **`rare_lex` 80.0%** vs. `cosine` 56.7%, `shuffled` 6.7% · Personal logs distant thread @16: `rare_lex` 55.6%, `hybrid` 44.4% vs. `cosine` 22.2%, `shuffled` 0.0% · Additive moment $(T_B, u_B)$ deletion: **0.148 ms/doc**, max abs diff vs. full rebuild **`1.4e-9`** (min cosine `0.99999994`) | Same parser-free operator transfers across prose, code, and logs; epoch-pinned additive moments support exact real-arithmetic incremental deletion. |
+
+---
+
+## 3. Persistent Mathematical Object: Epoch-Versioned Latent Atlas
+
+An immutable snapshot $\mathcal{A}_{e,v}$ separates **representation epoch $e$** from **data version $v$**:
+
+$$\mathcal{A}_{e,v} = \big(\Theta_e,\; \mathcal{E}_{e,v},\; \mathcal{H}_{e,v},\; \mathcal{G}_{e,v},\; \mathcal{I}_v\big)$$
+
+- **Epoch parameters $\Theta_e$ (frozen for the lifetime of epoch $e$):** encoder checkpoint, corpus center $\mu_e \in \mathbb{R}^d$, strictly positive kernel maps $\phi_{Q,e}, \phi_{K,e}: \mathbb{R}^d \to \mathbb{R}_{>0}^r$, moment value map $f_{V,e}$, quantization rules, block assignment policy, and pinned term IDF table $\operatorname{idf}_e$.
+- **Data version $v$:** increments atomically on every add, edit, or withdrawal within epoch $e$, publishing tombstones, moments, adjacency deltas, ANN/posting indexes, and pointers together in one atomic manifest `(epoch_id, data_version)`.
+
+### 3.1 Parser-Free Segmentation & Fine Multivector Store $\mathcal{E}_{e,v}$
+- **Content-defined / anchored chunking:** Segment raw bytes using domain-agnostic stable boundaries (rolling-hash / whitespace-paragraph anchors within `[min_bytes, max_bytes]`, ~128–256 tokens/unit) inside bounded overlapping encoding windows (e.g., 2,048 tokens). Edits invalidate only affected local windows (worst-case bounded by the modified source, never the whole corpus).
+- **Stored endpoint-local unit state (never globally diffused state):** For each active unit $i$:
+  - Fine compressed multivector codes $E_i \in \mathbb{R}^{m_i \times d}$ ($m_i \in \{2,4\}$, $d=256$, int8 + per-code fp16 scale) from contextual late-chunked encoding;
+  - Endpoint-local unit routing vector $x_i \in \mathbb{R}^d$ and epoch-centered routing key:
+    $$z_i^{(e)} = \frac{x_i - \mu_e}{\max(\|x_i - \mu_e\|, \eta)}, \qquad k_i^{(e)} = \phi_{K,e}(z_i^{(e)}) \in \mathbb{R}_{>0}^r, \qquad v_i^{(e)} = f_{V,e}(E_i) \in \mathbb{R}^d$$
+  - For lexical modalities (text/code/logs): sparse corpus-native signature $s_i^{(e)}$ (top-$L \le 32$ high-$\operatorname{idf}_e$ subword/token weights, uint32 ID + fp16 weight), plus a corpus-independent term posting list capped per source to prevent boilerplate/ID-flood hijacking.
+
+### 3.2 Additive Multiscale Whole-Corpus Snapshot $\mathcal{H}_{e,v}$
+- Partition active units into a balanced hierarchy of **disjoint blocks** $B$ (leaf size 512, branching factor 16; depth 3–4 at 5M units).
+- Every block $B$ stores exact additive kernel routing moments built from the same deterministically derived contributions $(k_i^{(e)}, v_i^{(e)})$ computed from frozen $\Theta_e$ and stored $(z_i^{(e)}, E_i)$ (so build and deletion use identical bit-for-bit inputs with zero extra per-unit moment storage):
+  $$T_{B,v} = \sum_{i \in B \cap \text{active}(v)} k_i^{(e)} v_i^{(e)\top} \in \mathbb{R}^{r \times d}, \qquad u_{B,v} = \sum_{i \in B \cap \text{active}(v)} k_i^{(e)} \in \mathbb{R}_{\ge 0}^r \qquad (r=64)$$
+- For any query $q$, define $\kappa(q,i) = \phi_{Q,e}(q)^\top k_i^{(e)} > 0$ and block mass $m_B(q) = \phi_{Q,e}(q)^\top u_{B,v}$. When $m_B(q) \ge \varepsilon_{\text{mass}}$, the query-conditioned multiscale summary lies in the convex hull of active (nonzero-mass) prototypes:
+  $$a_B(q) = \frac{\phi_{Q,e}(q)^\top T_{B,v}}{m_B(q)} \in \operatorname{conv}\!\left\{\frac{T_{B,\ell:}}{u_{B,\ell}} \;:\; u_{B,\ell} > 0\right\}$$
+  When $m_B(q) < \varepsilon_{\text{mass}}$ (e.g., empty block), block $B$ explicitly emits a **negligible-mass abstain flag** rather than distorting the normalized average via denominator clamping.
+- **Role:** The root provides an instantaneous query-conditioned whole-corpus orientation (a mixture of up to $r$ active prototypes); descending top-$V$ blocks zooms into regional summaries and candidate leaves. Deliberately lossy — never certifies corpus-wide completeness.
+
+### 3.3 Decoupled Sparse Structural Operator $\mathcal{G}_{e,v}$ (No Low-Rank Washout)
+Under comparable dense/sparse weight scales and $\Theta(N)$ dense row mass (e.g., unit-weight low-rank entries), combining dense low-rank and sparse edges inside one unnormalized matrix $QK^\top + S$ reduces sparse-bridge transition mass to $O(k/N) \approx 3\times 10^{-6}$ at 5M units. Therefore we **decouple** multiscale routing from sparse diffusion:
+
+1. **Candidate Union $\mathcal{C}_i$ (Zero Domain Parsers):** For each unit $i$, form $\mathcal{C}_i$ as the bounded union of: (a) top-$c_1$ epoch-centered dense ANN neighbors of $z_i^{(e)}$, (b) top-$c_2$ rare-subword posting neighbors via $s_i^{(e)}$ (when lexical features exist, with per-source fan-out cap), and (c) adjacent window neighbors in the same source. Log gold bridge reach separately at $\mathcal{C}_i \to S \to \text{query frontier} \to \text{opened spans}$.
+2. **Sparse Directed Co-Inspection Operator $S$ ($k \le 16$ outgoing edges/unit):**
+   $$S_{ij} = \operatorname{TopK}_{j \in \mathcal{C}_i}^{(k)}\!\Big(\operatorname{softplus}\big(g_\theta(E_i, E_j, \langle s_i^{(e)}, s_j^{(e)}\rangle)\big)\Big)$$
+   - In Milestone 1 (fixed baseline), $g_\theta$ is the calibrated centered-dense + rare-IDF score from Probes 1A/3A. In Milestone 1b/2, $g_\theta$ is a lightweight trained co-inspection utility scorer (zero enumerated relation types).
+   - $S_{ij}$ means *"useful to inspect together"*, never truth, agreement, or supersession.
+   - Row-normalize active outgoing edges to $P_S = D_S^{-1} S$ (dangling rows teleport to seed distribution $p_0$).
+3. **Query-Time Hierarchical Routing Followed by Truncated Sparse Diffusion:**
+   - **Step 1 (Seed & Orient):** Score query $q$ through $\mathcal{H}_{e,v}$ (root + top-$V$ blocks), bounded dense ANN on $z_i^{(e)}$, and capped sparse posting match (if lexical), producing multiscale summaries $\{a_B(q)\}$ and normalized seed distribution $p_0$ over top-$M_0$ active seeds. If no active seed clears the empty-seed floor $\tau_{\text{seed}}$, short-circuit and return empty pointers with `sufficiency_score = 0.0` and an explicit abstain signal.
+   - **Step 2 (Truncated Frontier-Bounded Diffusion):** Run $t \in \{2,3,4\}$ steps of:
+     $$\tilde{p}_{t+1} = \alpha p_0 + (1-\alpha) P_S^\top p_t \qquad (\alpha \in [0.35, 0.55])$$
+     At each step, deterministically retain the top-$F_{\max}$ active nodes ($F_{\max}=512$, tie-broken by ascending `unit_id`), record the discarded tail mass $m_{\text{drop},t} = 1 - \sum_{i \in F} \tilde{p}_{t+1,i}$ in telemetry (`partial_flag=True` if cumulative dropped mass exceeds $\tau_{\text{drop}}$), and **renormalize** $p_{t+1} = \tilde{p}_{t+1}|_F / (1 - m_{\text{drop},t})$. Explicitly treat this as *truncated frontier-bounded sparse diffusion* (unpruned truncation bound $\|p_t - p_*\|_1 \le 2(1-\alpha)^t$), NOT exact full-graph PPR.
+   - **Step 3 (Fine Re-Score):** Re-rank top frontier units by multivector MaxSim against $E_i$ to form the active candidate set $J_{\text{active}}$ ($|J_{\text{active}}| \le 24$).
+
+### 3.4 Dumb Verified Pointer Table $\mathcal{I}_v$
+For every unit $i$:
+$$I_i = (\text{unit\_id},\; \text{source\_id},\; \text{source\_version},\; \text{byte\_start},\; \text{byte\_end},\; \text{sha256},\; \text{active\_flag},\; \text{epoch\_id},\; \text{data\_version})$$
+(For future non-text modalities, `byte_span` generalizes to verified `(byte_span | region_box | time_span)` + content `sha256`.)
+
+### 3.5 Exact Epoch Incremental Updates & Custody Semantics
+Within a fixed representation epoch $e$, given retired unit set $R$ and added unit set $A$ ($v \to v+1$):
+1. **Algebraically exact moment update (over real arithmetic):**
+   $$T_{B,v+1} = T_{B,v} - \sum_{i \in R \cap B} k_i^{(e)} v_i^{(e)\top} + \sum_{i \in A \cap B} k_i^{(e)} v_i^{(e)\top}, \qquad u_{B,v+1} = u_{B,v} - \sum_{i \in R \cap B} k_i^{(e)} + \sum_{i \in A \cap B} k_i^{(e)}$$
+   Derive add/delete contributions deterministically from frozen $\Theta_e$ and stored $(z_i^{(e)}, E_i)$; handle block migration as delete-from-old + insert-into-new; periodically recompute touched leaves and their ancestor chain using fp64 accumulation to enforce explicit parity tolerances $\|T^{\text{inc}} - T^{\text{ref}}\|_\infty \le 10^{-5}$ and $\|a^{\text{inc}}(q) - a^{\text{ref}}(q)\|_2 \le 10^{-5}$ against $\operatorname{Build}_e(C')$ under repeated updates.
+2. **Immutable-base + Tombstone + Bounded-Delta Adjacency:** Mark retired units inactive in an atomic tombstone bitmask; store outgoing edges for new units and refilled rows of affected neighbors in a bounded delta CSR overlay. Local repair guarantees **exact exclusion of retired units** and maintains **approximate fresh-top-$k$ topology** (measured against sampled rebuilds; exact fresh top-$k$ cannot be maintained with $O(1)$ local work when a new hub arrives).
+3. **Drift Monitoring & Epoch Publication:** Track live active mean $\mu_{\text{live}}$ (via $O(d)$ additive sum), live `df_v(t)`, and sampled neighbor/recall churn. When drift exceeds threshold, build epoch $e+1$ offline and flip the active manifest `(epoch_id, data_version)` atomically.
+4. **Atomic Linearization & Honest Custody Invariant:**
+   - All components (tombstones, moments, adjacency deltas, ANN/posting indexes, pointer table) publish together in one atomic manifest `(epoch_id, data_version)`.
+   - **Linearization rule:** `orient()` executes over one pinned manifest snapshot `(e, v)` and checks the latest committed manifest head immediately before response return; if ANY unit in the candidate set $J_{\text{active}}$ (or contributing root/regional block) was withdrawn since $(e, v)$, `orient()` aborts emission and re-runs once on the latest manifest head (so neither pointers nor prose derived from withdrawn sources can escape). `open(pointer)` always linearizes against the **latest committed manifest head**, failing closed if the unit is inactive in any version $v' \ge v$.
+   - **Scoped deletion guarantee:** Guarantees active-source exclusion and epoch-fixed moment parity $\operatorname{Incremental}_e(C \to C') \approx \operatorname{Build}_e(C')$. Explicitly discloses that pinned epoch-level summary statistics ($\mu_e, \operatorname{idf}_e$) persist until epoch rotation, frozen LLM pretraining knowledge is external, and caller conversation history lives outside the Atlas.
+   - Deleting an amendment never auto-reactivates a withdrawn predecessor.
+
+### 3.6 Honest Memory Footprint (Decimal Units, Steady-State + Publication Overhead)
+Assuming $d=256$, $m_i=4$ int8 codes + fp16 scales, fp16 routing vectors $z_i^{(e)}$, $L \le 32$ sparse weights, $r=64$ fp32 moments (leaf=512, branching factor 16 → ~209 blocks at 100k, ~10,417 blocks at 5M; contributions deterministically reconstructed from frozen $\Theta_e$ + stored $(z_i^{(e)}, E_i)$), $k=16$ directed edges + reverse/delta, 64B pointer records:
+
+| Component | 100k units | 5M units | Notes |
+|---|---:|---:|---|
+| Fine multivector codes $\mathcal{E}$ | 103 MB | 5.16 GB | 4 × 256 int8 + scales |
+| Routing vectors $z_i^{(e)}$ (fp16) | 51 MB | 2.56 GB | Required for fast ANN, rerank & deterministic moment updates |
+| Sparse signatures $s_i^{(e)}$ ($L \le 32$) | 19 MB | 0.96 GB | uint32 id + fp16 weight (lexical units only) |
+| Additive hierarchical moments $\mathcal{H}$ | 13.8 MB | 0.69 GB | fp32 $(T_B, u_B)$, leaf=512, fan-out=16 |
+| Sparse operator $\mathcal{G}$ (base + rev + delta) | ~20 MB | ~1.00 GB | Immutable CSR + tombstone + bounded delta |
+| Verified pointer table $\mathcal{I}$ | 6.4 MB | 0.32 GB | 64B/unit including `(epoch_id, data_version)` |
+| ANN index + inverted postings (est.) | ~45–90 MB | ~2.0–4.5 GB | HNSW/IVF + capped postings |
+| **Steady-state mmap footprint** | **~258–303 MB** | **~12.7–15.2 GB** | Peak RAM depends on active pages; epoch swap requires disk space for old+new manifests |
+
+---
+
+## 4. Local Reader, Pointer Head & Harness Contract
+
+### 4.1 Two-Primitive Free-Form Harness Interface
+Any external harness (local or cloud) calls only two local primitives:
+
+1. **`atlas.orient(query, session_id=None, mode="fast"|"deep") -> {orientation_text, pointers[], sufficiency_score, partial_flag, atlas_version}`**
+   - Accepts **any free-form natural-language query or multi-turn follow-up**.
+   - Executes **100% locally** over $\mathcal{A}_{e,v}$ (zero cloud calls, zero raw source reads).
+   - **Fast path (Milestone 1 default — target p95 ≤ 250 ms warm):** Bounded query encode + hierarchical routing + truncated sparse diffusion + ranked live host-resolved pointers + lightweight structural/coverage summary. If time/expansion cap triggers, sets `partial_flag = True`.
+   - **Co-evolved latent-reader path (Milestone 2 — benchmarked end-to-end before claiming `<1s`):** Resident `Qwen3-4B` (CUDA `llama.cpp` Q4_K_M + higher-precision quality control, no-think, 16–24 token default clue budget) reads multiscale global slots + separately addressable unit slots and outputs free-form navigation clues / conflict hypotheses / missing-evidence leads alongside host-resolved pointers.
+   - **Per-session working state (optional):** A lightweight session-scoped fast-weight / KV scratchpad $W_{\text{session}}$ tracks queries/pointers already explored in the current conversation and is discarded on session end or `atlas_version` change (never mixed with persistent corpus state).
+2. **`atlas.open(pointer) -> {raw_content, verified_sha256, source_id, byte_span, atlas_version}`**
+   - Deterministic raw fetch + `active_flag` + `atlas_version` + `sha256` verification. Fails closed on mismatch or withdrawal.
+   - **Planner vs. Writer Separation:** `orient()` informs planning/search only. The caller's final writer grounds every factual claim strictly in verified spans returned by `open()` or standard search/read tools.
+
+### 4.2 Latent Bridge & Multi-Label Pointer Head (Milestone 2)
+When the local reader runs over the latent snapshot:
+- **Separately Addressable Unit Slots (no blended soup):**
+  $$M_{\text{global}} = \operatorname{Bridge}_{\text{global}}\big(q, \{a_B(q)\}_{B \in \mathcal{V}}\big) \in \mathbb{R}^{K_g \times h_{\text{LM}}} \quad (K_g=8)$$
+  $$M_{\text{unit}, j} = \operatorname{Bridge}_{\text{unit}}\big(q, E_j, \text{graph\_feat}_j\big) \in \mathbb{R}^{K_u \times h_{\text{LM}}} \quad (K_u=2,\; j \in J_{\text{active}})$$
+  Address identity is preserved by distinct unit slot tags; semantic preservation of exact literals/negations is constrained by data processing $I(Y;\hat{Y}\mid q) \le I(Y;Z\mid q)$ and verified empirically via causal swap interventions (not assumed).
+- **Multi-Label Pointer Head + Separate Sufficiency Head (Strictly Outside Prose):**
+  $$p_{\text{use}}(j \mid h_{\text{read}}, q, \mathcal{A}) = \sigma\big(s_\theta(h_{\text{read}}, E_j)\big), \qquad p_{\text{insuff}}(q, J_{\text{active}}) = \sigma\big(s_\bot(h_{\text{read}}, \{a_B(q)\})\big)$$
+  Independent sigmoids prevent required multi-hop witnesses from competing in a single categorical softmax; $p_{\text{insuff}}$ scores candidate-set insufficiency under the stated budget (never certifying corpus-wide absence). Host resolves selected indices from $\mathcal{I}_v$; LM prose never emits raw IDs, offsets, or hashes.
+
+---
+
+## 5. Stage-Gated Training, WSP & Multimodality Roadmap
+
+No speculative 5-way joint backprop through hard ANN/top-$k$ selection, and no unmeasured GPU bursts on this laptop. Every stage must earn the next:
+
+### Milestone 1 — Router-First Pilot (CPU-First, Frozen Local Reader)
+- Build the epoch-frozen snapshot ($\mathcal{E}, \mathcal{H}, \mathcal{G}, \mathcal{I}$) using the proven fixed centered-dense + rare-IDF operator.
+- **Milestone 1b (CPU-first learned edge scorer):** Freeze candidates $\mathcal{C}_i$ and train a compact CPU-friendly co-inspection utility reranker $g_\theta(E_i, E_j, \langle s_i, s_j\rangle)$ on public/synthetic multi-hop & contradiction pairs grouped strictly by source family and revision/duplicate cluster **before** split/generation.
+- Benchmark frozen local `Qwen3-4B` over explicitly budgeted `open()` spans inside the harness to establish the clean navigation baseline.
+
+### Milestone 2 — Co-Evolved Latent Bridge & Routing Maps (Only After Milestone 1 Wins Gate 4a)
+1. **Query-Sensitive Hierarchical Routing Supervision (Prevents Root & Block Collapse):** Using strictly positive maps $\phi_Q, \phi_K : \mathbb{R}^d \to \mathbb{R}_{>0}^r$ (so every non-empty block denominator and positive-label probability is strictly $>0$; empty blocks excluded), train on distinct queries over the **same corpus** with disjoint required evidence, near-duplicate distractors, and a query-swap sensitivity gate (requiring distinct-query root summaries to satisfy $\cos(a_{\text{root}}(q_1), a_{\text{root}}(q_2)) < 0.85$ and top-block routing accuracy to exceed the constant-query baseline by $\ge +15\text{ pp}$), supervising **both sibling-block routing** (at each internal node $P$ with active children $\mathcal{B}_P$) **and leaf/unit ranking**:
+   $$\mathcal{L}_{\text{block}} = -\sum_{B \in \mathcal{B}_P} y_{q,B} \log \frac{\phi_Q(q)^\top u_B}{\sum_{B' \in \mathcal{B}_P} \phi_Q(q)^\top u_{B'}}, \qquad \mathcal{L}_{\text{leaf}} = -\sum_{i \in B} y_{q,i} \log \frac{\phi_Q(q)^\top \phi_K(z_i)}{\sum_{j \in B} \phi_Q(q)^\top \phi_K(z_j)}$$
+   Freeze trained $(\phi_Q, \phi_K)$ into a serving epoch before bridge training.
+2. **Offline Self-Study Distillation (Cartridges-Style Data Recipe, Zero Serving-Corpus Weight Memorization):** Group corpora by **source family and revision/duplicate cluster and assign train/val/test splits BEFORE teacher generation** so zero split leakage occurs. Using approved public/synthetic multi-domain corpora (prose, code, logs, multi-version revisions), generate free-form orientation targets, contradiction warnings, and **recoverable missing-hop clues** (where the suggested next search clue is actually entailed by the surviving hop, curing parametric guessing).
+3. **Bridge + Multi-Label Pointer Training into Frozen/LoRA `Qwen3-4B`:**
+   $$\mathcal{L} = \mathcal{L}_{\text{distill}} + \lambda_{\text{ptr}} \mathcal{L}_{\text{BCE-ptr}} + \lambda_{\text{insuff}} \mathcal{L}_{\text{BCE-insuff}} + \lambda_{\text{pair}} \mathcal{L}_{\text{minimal-pair}}$$
+   where $\mathcal{L}_{\text{distill}} = \mathbb{E}_{x,q}\, D_{\text{KL}}\!\big(p_{\text{teacher}}(\cdot \mid x,q) \,\|\, p_{\text{reader}}(\cdot \mid B(E(x)), q)\big)$. Run GPU training strictly in checkpointed 60–120s thermal-logged pilots first on AC power before scaling.
+4. **Honest WSP Warm-Start Evaluation:** Test closed-form ridge initialization **matched strictly to the exact injection layer/interface** (never mapping mid-layer states into layer-0 embeddings arbitrarily) against a **size-matched random init** on the same held-out causal intervention ladder. Keep WSP init only if it beats random init cleanly.
+
+### Milestone 3 — Conditional Surgical WSP & Multimodal Expansion
+- **Surgical Weight Editing (MIT-CSAIL WSP):** Explicitly gated off by default. Open ONLY for a reproducible localized defect (e.g., looping or slot-attention collapse) that survives input/routing controls and passes held-out causal intervention.
+- **Multimodal Expansion:** First gate is text/code/logs. Admit images/audio/video only after training explicit cross-modal contrastive alignment $\mathcal{L}_{\text{align}}$ (never assuming shared dimension implies shared geometry), disabling lexical scoring on non-lexical units, calibrating cross-modal dense scores, and validating verified region/time pointers.
+
+---
+
+## 6. Honest, Falsifiable Evaluation Gates
+
+Every milestone passes a strict falsification gate before advancing:
+
+1. **Gate 1 — Multi-Domain Bridge Reach & Routing (Before Bridge Training):**
+   - Domains: MuSiQue multi-hop prose, Python codebase cross-file dependencies, personal logs / filings (document-family disjoint).
+   - Controls at equal evidence budget $K$: Blind BM25, flat contextual dense, dense+BM25 RRF, iterative hybrid reseeding, degree-matched shuffled graph, random-basis projection control, root-moments-only vs. sparse-diffusion-only vs. combined ablations, and oracle hop-1 seed.
+   - Log bridge reach at every funnel stage: $\mathcal{C}_i \to S \to \text{query frontier} \to \text{top-}K$. Must beat flat dense, iterative reseeding, and shuffled controls on **complete supporting-set recall** and **zero-word-overlap bridge recall**.
+2. **Gate 2 — Custody, Deletion & Revision Invariants:**
+   - Compare $\operatorname{Incremental}_e(C \to C')$ vs. $\operatorname{Build}_e(C')$ across repeated adds, edits, withdrawals, near-duplicate contradictions, interacting revisions, process restarts, and query paraphrases.
+   - Bars: **0 retired pointers emitted** (including in-flight linearization checks); $\|T^{\text{inc}} - T^{\text{ref}}\|_\infty \le 10^{-5}$ and $\|a^{\text{inc}}(q) - a^{\text{ref}}(q)\|_2 \le 10^{-5}$ within epoch; sampled graph bridge recall logged against fresh epoch rebuild; zero stale-only claims in incremental state.
+3. **Gate 3 — Causal Content-Swap Latent Ladder (Milestone 2 Gate):**
+   - Pin candidate unit set, slot order, metadata, and query; swap ONLY source content (randomized names, code symbols, number-role swaps `14 vs 30`, negation flips, and withdrawn decisive units) and re-encode.
+   - Compare: query-only, swapped-latent, oracle raw text, oracle latents, and routed latents, plus query-swap sensitivity on root moments over the same corpus. Latent prose must causally follow the swapped content and drop on unit withdrawal (ruling out parametric guessing).
+4. **Gate 4 — Paired Budgeted End-to-End Navigation Test (Headline Metric):**
+   - Same planner, reader, writer, corpus, and tool suite across four arms:
+     1. **Blind Search**
+     2. **Flat Dense/BM25 + Iterative Hybrid Reseeding**
+     3. **Atlas Pointers Only** (`orient()` fast path → budgeted `open()`) — **Gate 4a**
+     4. **Atlas Pointers + Co-Evolved Latent Prose** — **Gate 4b**
+   - **Dual budget reporting (eliminating ambiguity):**
+     - **Primary comparison (per `GOAL.md` & `LESSONS.md`):** Equal **full downstream search budget** across all arms, with Atlas routing and local reader wall time/compute reported transparently alongside.
+     - **Secondary comparison (cost-parity & open-parity):** Equal **total end-to-end budget** (charging routing, local reader, searches, `open()`, and retrieved bytes/tokens to one shared cap) plus a **matched-open-count table** isolating evidence-selection quality from serving latency.
+   - **Pre-registered win criteria:** Report paired 95% uncertainty by task family across blind reference-free expert answer quality, independent citation-support audit, and hidden-evidence recall on complete supporting sets and decisive zero-overlap bridges. **Gate 4a** requires Atlas Pointers to beat both Blind Search and Iterative Hybrid Reseeding by a pre-registered positive paired margin ($\ge +5\text{ pp}$ complete-set / zero-overlap recall with non-inferior or higher blind answer score, 95% CI lower bound $>0$); **Gate 4b** requires Atlas Pointers + Latent Prose to beat Atlas Pointers alone by a pre-registered effect-size margin ($\ge +3\text{ pp}$ complete-set / zero-overlap recall or $\ge +0.3$ points on a 10-point blind expert score with non-inferior recall, 95% CI lower bound $>0$).
