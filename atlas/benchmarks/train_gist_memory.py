@@ -964,8 +964,10 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
 def _validate_args(args: argparse.Namespace) -> None:
     if args.layer_pace_every < 0:
         raise ValueError("--layer-pace-every must be >= 0")
-    if not math.isfinite(args.layer_pace_ms) or args.layer_pace_ms < 0.0 or args.layer_pace_ms > 2000.0:
-        raise ValueError("--layer-pace-ms must be finite and in [0, 2000]")
+    for flag in ("layer_pace_ms", "encode_item_sleep_ms", "eval_item_sleep_ms"):
+        val = float(getattr(args, flag))
+        if not math.isfinite(val) or val < 0.0 or val > 2000.0:
+            raise ValueError(f"--{flag.replace('_', '-')} must be finite and in [0, 2000]")
     if not math.isfinite(args.cooldown_s) or args.cooldown_s < 0.0:
         raise ValueError("--cooldown-s must be finite and >= 0")
     for flag in ("steps_per_burst", "eval_items_per_burst", "pace_every", "save_every"):
@@ -1003,7 +1005,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     guard = None
     if device.type == "cuda":
         guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                soft_temp_c=68.0, resume_temp_c=64.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
     model = gm = opt = sopt = params = soft = banks = emb_cache = untrained_sep = None
     completed_ok = False
     try:
@@ -1121,7 +1123,8 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             _bursted([texts[b:b + 4] for b in range(0, len(texts), 4)],
                      lambda batch: enc.extend(gm.encode_units(batch, keep_bf16=False)),
                      label=f"encode_{tag}", guard=guard, device=device, per_burst=args.eval_items_per_burst,
-                     cooldown_s=args.cooldown_s, bursts=bursts, pace_every=1, item_sleep_s=0.30, active=in_burst)
+                     cooldown_s=args.cooldown_s, bursts=bursts, pace_every=1,
+                     item_sleep_s=args.encode_item_sleep_ms / 1000.0, active=in_burst)
             save_gist_bank(bank_dir / f"{tag}_m64.safetensors", enc, fingerprint=fingerprint, adapter_sha256=adapter_sha)
             loaded = load_gist_bank(bank_dir / f"{tag}_m64.safetensors", fingerprint=fingerprint,
                                     adapter_sha256=adapter_sha)
@@ -1206,7 +1209,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             with torch.inference_mode():
                 _bursted(list(range(len(items))), one, label=f"eval_{arm}", guard=guard, device=device,
                          per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
-                         pace_every=1, item_sleep_s=0.10, active=in_burst)
+                         pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0, active=in_burst)
 
         # ---- supplemental same-bank paired-query abstention diagnostic (zero extra encoding;
         # identical memory bank queried with answerable `e` vs dead-end `e2` -> "unknown")
@@ -1246,7 +1249,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             with torch.inference_mode():
                 _bursted(list(range(len(dead_eps))), one_dead, label=f"diag_paired_{arm}", guard=guard,
                          device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
-                         bursts=bursts, pace_every=1, item_sleep_s=0.10, active=in_burst)
+                         bursts=bursts, pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0, active=in_burst)
             fac_rows = [results[arm][ei * len(VARIANTS)] for ei in range(len(base_eps))]
             n_ep = max(1, len(base_eps))
             paired_diag["arms"][arm] = {
@@ -1353,6 +1356,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="intra-layer CUDA sync/pace every N checkpointed layer calls (0 disables)")
     p.add_argument("--layer-pace-ms", type=float, default=30.0,
                    help="micro-sleep (ms) at each intra-layer pace point to flatten GPU power spikes")
+    p.add_argument("--encode-item-sleep-ms", type=float, default=350.0,
+                   help="per-batch micro-sleep (ms) during eval gist-bank encoding")
+    p.add_argument("--eval-item-sleep-ms", type=float, default=350.0,
+                   help="per-item micro-sleep (ms) during eval and paired diagnostic decode")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-seed", type=int, default=20261202)
     p.add_argument("--max-new-tokens", type=int, default=12)

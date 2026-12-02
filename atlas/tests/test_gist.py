@@ -792,7 +792,8 @@ class CliTests(unittest.TestCase):
         full = T.build_parser().parse_args(["--eval-episodes", "96"])
         self.assertEqual((full.steps, full.eval_episodes, full.save_every, full.run_name), (1000, 96, 100, "sprint_g"))
         for bad in (["--layer-pace-every", "-1"], ["--layer-pace-ms", "-1"], ["--layer-pace-ms", "nan"],
-                    ["--layer-pace-ms", "2500"], ["--cooldown-s", "-1"], ["--steps-per-burst", "0"],
+                    ["--layer-pace-ms", "2500"], ["--encode-item-sleep-ms", "-1"], ["--eval-item-sleep-ms", "2500"],
+                    ["--cooldown-s", "-1"], ["--steps-per-burst", "0"],
                     ["--pace-every", "0"], ["--save-every", "0"]):
             with self.assertRaises(ValueError):
                 T._validate_args(T.build_parser().parse_args(bad))
