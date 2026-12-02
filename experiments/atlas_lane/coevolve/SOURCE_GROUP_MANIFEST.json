@@ -1,0 +1,217 @@
+{
+  "created_date": "2026-12-01",
+  "eligible_task_inventory": {
+    "fresh_loop_planned": {
+      "tier1_families": [
+        "musique_dev_full",
+        "code_lsr_experiments",
+        "rfc_http_cache",
+        "irys_datadog",
+        "irys_servicenow"
+      ],
+      "tier1_public_min_tasks": 60,
+      "tier2_local_only_families": [
+        "icici_full",
+        "code_sutra_tools"
+      ]
+    },
+    "joint_fit_planned": {
+      "dolphin_morgan_reserved_tasks": 130,
+      "family_train_v2_audited_tasks": 51,
+      "note": "dolphin_morgan (atlas_v1/dolphin_morgan@21520b296de1, 3,400 units) requires exact session-evidence audit pack before live SGD launch.",
+      "total_non_smoke_nomic_fit_tasks": 181
+    },
+    "selection_planned": {
+      "dolphin_riley_selection_tasks": 50,
+      "family_dev_candidate_v2_tasks": 96,
+      "note": "family_dev_candidate_v2 awaits independent support adjudication before SGD model selection."
+    },
+    "smoke_screen": {
+      "dolphin_alex": 24,
+      "icici_rehearsal": 24,
+      "musique_eval80": 24,
+      "total": 72
+    },
+    "wsp_fit": {
+      "family_train_v2_audited_tasks": 51,
+      "family_train_v2_kept_units": 5755,
+      "family_train_v2_rejected_tasks": 45,
+      "family_train_v2_verified_negatives": 279,
+      "loong_paper_source_spans": 12120,
+      "pre_ingestion_filter_log": {
+        "by_world": {
+          "train-0": {
+            "dropped_tasks": 0,
+            "dropped_units": 5,
+            "kept_tasks": 16,
+            "kept_units": 937,
+            "task_drop_reasons": {},
+            "unit_drop_reasons": {
+              "snippet_ngram_12": 5
+            }
+          },
+          "train-1": {
+            "dropped_tasks": 0,
+            "dropped_units": 17,
+            "kept_tasks": 19,
+            "kept_units": 1008,
+            "task_drop_reasons": {},
+            "unit_drop_reasons": {
+              "snippet_ngram_12": 17
+            }
+          },
+          "train-2": {
+            "dropped_tasks": 0,
+            "dropped_units": 21,
+            "kept_tasks": 16,
+            "kept_units": 3810,
+            "task_drop_reasons": {},
+            "unit_drop_reasons": {
+              "snippet_ngram_12": 21
+            }
+          }
+        },
+        "dropped_tasks": 0,
+        "dropped_units": 43
+      }
+    }
+  },
+  "encoder": "nomic_isolated",
+  "evaluation_pins": [
+    "ae88860a633d369a524f969e2639a17517c868d2831e629b389018785dd01bb9",
+    "7168859170e279ca485a920b47f7f0401825a391a3e2cc1b872eee2360d93f5f",
+    "b62bc4d213ae72a3e251a77f0c4b7b50be470f1b9f272a4ec30885a66ebef880"
+  ],
+  "leakage_audit_wsp_vs_smoke": {
+    "loong_paper": {
+      "canonical_titles": 0,
+      "exact_origins": 0,
+      "exact_versions": 0,
+      "prompt_overlaps": 0,
+      "snippet_overlaps": 0,
+      "task_families": 0
+    },
+    "train-0": {
+      "canonical_titles": 0,
+      "exact_origins": 0,
+      "exact_versions": 0,
+      "prompt_overlaps": 0,
+      "snippet_overlaps": 0,
+      "task_families": 0
+    },
+    "train-1": {
+      "canonical_titles": 0,
+      "exact_origins": 0,
+      "exact_versions": 0,
+      "prompt_overlaps": 0,
+      "snippet_overlaps": 0,
+      "task_families": 0
+    },
+    "train-2": {
+      "canonical_titles": 0,
+      "exact_origins": 0,
+      "exact_versions": 0,
+      "prompt_overlaps": 0,
+      "snippet_overlaps": 0,
+      "task_families": 0
+    }
+  },
+  "partitions": {
+    "fresh_loop": [
+      "musique_dev_full",
+      "code_lsr_experiments",
+      "rfc_http_cache",
+      "irys_datadog",
+      "irys_servicenow",
+      "icici_full",
+      "code_sutra_tools"
+    ],
+    "joint_fit": [
+      "loong_paper",
+      "family_train_v2",
+      "dolphin_morgan"
+    ],
+    "selection": [
+      "dolphin_riley",
+      "family_dev_candidate_v2"
+    ],
+    "smoke": [
+      "dolphin_alex",
+      "musique_eval80",
+      "icici_rehearsal"
+    ],
+    "wsp_fit": [
+      "loong_paper",
+      "family_train_v2"
+    ]
+  },
+  "pinned_artifacts": [
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/reader/round2/family_train_v2.json",
+      "sha256": "739db142b45b38c113da5a8e6ccaafc2054f6919a399451f7abb68c28b27acd1"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/reader/round2/train-vectors-52d8dbb7dc20b5656ba627b2295a4e92e90d3dee6d5761839e9e4fdf1d1d18b7.npz",
+      "sha256": "43526ac5a0f8b1e6e2fbca032bc5aa70628e82aacb10e8e394341d24ebc91d6c"
+    },
+    {
+      "path": "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/reader/round2_train_positive_0.json",
+      "sha256": "4fe45d6ae704efef5a0d12f111ad8a19537607abb06e45a4bf2efb8b8ef75c54"
+    },
+    {
+      "path": "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/reader/round2_train_positive_1.json",
+      "sha256": "df6c4698ad9598db55ae0eb0bd7667cf813ea64835ce3f2e190439f0eefb1d03"
+    },
+    {
+      "path": "C:/Users/devan/Projects/Latent-Space-Reasoning-rr/experiments/atlas_lane/reader/round2_train_positive_2.json",
+      "sha256": "b1d33b4f2ee23849b55ca0bdf98f7790f8e7b79bd955abc87c2299f56b9ead4c"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/reader/round2/family_audit_v2.json",
+      "sha256": "d9ed7b05f206802506d4a899bc1b5f105fb4b20c4a48f2f840f6dfba97b5a6f5"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/loong_paper.json",
+      "sha256": "37d9829d09dbbc9eb8528bfff50d89fb1e0e11addb91ad1028b47c482ad903fd"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/dolphin_alex.json",
+      "sha256": "63274650bbe53158ca70e3fc212e50150da942c1941f35d406012d831e658383"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/musique_eval80.json",
+      "sha256": "984fa9f8e867a3eb2e8308eda3693a832a1320e602b25f7d762b05750e9fe9ea"
+    },
+    {
+      "path": "C:/Users/devan/lsr_atlas_data/probes/space/d2-v4/icici_rehearsal.json",
+      "sha256": "dd833e4f92ee9e6c60f92281fadf1b2089b6197d449818be13a7e2491b945e94"
+    }
+  ],
+  "privacy_policy": {
+    "default": "deny",
+    "tier1_export_eligible": [
+      "code_lsr_experiments",
+      "dolphin_alex",
+      "dolphin_morgan",
+      "dolphin_riley",
+      "family_dev_candidate_v2",
+      "family_train_v2",
+      "irys_datadog",
+      "irys_servicenow",
+      "loong_paper",
+      "musique_dev_full",
+      "musique_eval80",
+      "rfc_http_cache"
+    ],
+    "tier2_local_only": [
+      "code_sutra_tools",
+      "icici_full",
+      "icici_rehearsal",
+      "irys_animations",
+      "irys_gemini_cli",
+      "irys_latent_space",
+      "irys_mapu"
+    ]
+  },
+  "schema_version": 2
+}

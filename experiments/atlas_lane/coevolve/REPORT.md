@@ -39,3 +39,14 @@ $py = 'C:/Users/devan/Projects/AI Moonshots/moonshot-sutra/astra/tools/venv_trit
 ## Review decision
 
 Send the failed run and implementation for review. The two focused software checks verify NumPy/Torch score parity, a reader-only gradient through the latent projection, and the Atlas pin/open/term path with a deterministic test encoder. They establish no measured advantage from training or serving on a production corpus. Before proposing SGD, qualify a small, family-disjoint slate with exact successor/citation endpoints and matched hard negatives. Use a fixed-focal wrong-endpoint and restoration test, and carry it forward only if the latent reader exposes evidence unreachable with equal-width direct or exact-key routing. This avoids using reviews or GPU budget to rescue an unqualified adjacency objective.
+
+## Amendment 1 (2026-12-01): Root-cause correction from Round 1 adversarial audit (NB2)
+
+This section is appended. Everything above it, including every frozen number and SHA-256 receipt (`0f3d52c7...`), is unchanged.
+
+Independent forensic verification in `reviews/ROUND1_agy.md` (B1, B2, B6, B8) and `reviews/ROUND1_codex.md` (#1, #2) corrected the mechanistic interpretation in lines 15 and 22 above:
+
+1. **Pooled `hits@100` regression:** `local_wsp` fell from `115/182` (`flat_dense`) to `108/182` (`-7`; `plain_adjacency` fell to `105/182`, `wrong_binding` reached `113/182`).
+2. **Inverted-sign hard-negative bug (B1):** In `model.py:124-143`, `argmax_{other doc}(units[anchor] @ units.T)` negatives beat same-document adjacent positives on `76.2%–93.8%` of the 4,096 contrasts, causing `fit_within_task_ridge` to learn strictly negative weights on all three rank features (`weights.rank = [-0.03054, -0.07304, -0.20291]`). Omitting `clip(-5, 5)` on isolated single-unit documents (`related == 0`) gave isolated units a `+1.007` boost (`5.09×` surge in MuSiQue top-100: `148 -> 753`), directly causing both MuSiQue losses and allowing `wrong_binding` to beat `local_wsp`.
+3. **100% dead channel on Dolphin and identity collapse on ICICI (B6, B8):** On `dolphin_alex`, `5,011/5,011` (`100.0%`) of units are single-unit documents (`state.related == 0` identically, `15.39 MB` of zeros), making `wrong_binding` a no-op there. On `icici_rehearsal`, uncentered neighbor averaging collapsed `state.related` toward the corpus mean (`med cos = 0.8610 > self = 0.6846`, `self > wrong = 66.0% < 80%`), failing `A/reader/FIX_ROUND2.md`'s identity bar.
+4. **Successor:** See `DESIGN_V2.md`, `PROTOCOL_V2.md`, `REPORT_V2.md`, and `FIX_ROUND1.md`.
