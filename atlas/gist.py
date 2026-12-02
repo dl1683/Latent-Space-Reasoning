@@ -1,0 +1,660 @@
+"""Fractal nested-slot gist memory on one frozen Qwen3 (encoder = base + LoRA, reader = base).
+
+One model in VRAM plays both roles:
+  - Encoder (LoRA ON): a unit's token embeddings followed by `n_slots` learned `<MEM>` query
+    embeddings run through the model once; the final hidden states at the `<MEM>` positions go
+    through a small residual projector whose output is RMS-matched to `embed_tokens`, so gists
+    live on the reader's input manifold from step 0.
+  - Reader (LoRA OFF): `<|im_start|>user\\n` sink + every unit's first `prefix_k` slots + query
+    suffix as `inputs_embeds`; all units attend jointly across every layer at ~16x fewer
+    positions than raw text (m=16 for ~256-token units).
+Slots are nested ("fractal"/Matryoshka): training samples a random prefix length, so the first k
+slots of a 64-slot gist are themselves a usable k-slot gist.
+
+Invariants: LoRA OFF leaves every base Linear bit-identical (`LoRALinear` returns `base(x)`
+untouched), so `memory_off` (no gists) reproduces raw base logits exactly. Gradient
+checkpointing replays each layer under the LoRA state and SDPA lock captured at forward time.
+On CUDA every prefill/decode runs under fused SDPA backends only (cuDNN/Flash/MemEff; no math
+fallback -> fail-closed); CPU uses stock SDPA.
+
+Persistence (no pickle): adapters and gist banks are safetensors files bound to a
+`model_fingerprint`, with geometry + content sha256 verified on load (fail-closed).
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Iterator, Sequence
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from atlas.kv_reader import CHAT_SINK_PREFIX, BankIntegrityError, ModelFingerprintMismatch
+
+GIST_CODEC = "gist-v1"
+TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+IM_END = "<|im_end|>"
+_SCALE_FLOOR = 2.0**-14  # smallest normal fp16; keeps per-slot INT8 scales finite and nonzero
+
+
+class GeometryMismatch(BankIntegrityError):
+    """Adapter / bank geometry (hidden size, slots, rank, targets, tensor shapes) does not match."""
+
+
+# --------------------------------------------------------------------------- kernels + LoRA
+
+
+@contextlib.contextmanager
+def fused_sdpa(device: torch.device | str) -> Iterator[None]:
+    """CUDA: restrict SDPA to fused cuDNN/Flash/MemEff kernels (raises if none applies). CPU: stock."""
+    if torch.device(device).type != "cuda":
+        yield
+        return
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+        yield
+
+
+def probe_fused_sdpa(device: torch.device | str, *, n_q: int = 32, n_kv: int = 8, head_dim: int = 128,
+                     dtype: torch.dtype = torch.bfloat16) -> dict[str, Any]:
+    """Preflight: run the encoder / reader / raw-prefix backward and T_q=1 decode SDPA shapes under
+    `fused_sdpa` (GQA) and check finiteness. Any check that raises (no fused kernel) or goes
+    non-finite sets ok=False. CPU: skipped."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return {"device": "cpu", "skipped": True, "ok": True}
+    # (name, batch, T_q, T_kv, is_causal, backward)
+    shapes = (("encoder_bwd", 8, 320, 320, True, True), ("reader_bwd", 1, 600, 600, True, True),
+              ("raw_prefix_bwd", 1, 2048, 2048, True, True), ("decode_tq1", 1, 1, 600, False, False))
+    g = torch.Generator(device=dev).manual_seed(0)
+    checks: dict[str, Any] = {}
+    for name, b, tq, tk, causal, bwd in shapes:
+        try:
+            q = torch.randn((b, n_q, tq, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            k = torch.randn((b, n_kv, tk, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            v = torch.randn((b, n_kv, tk, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            with fused_sdpa(dev), torch.set_grad_enabled(bwd):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=True)
+                if bwd:
+                    out.sum().backward()
+            fin = [out] + ([q.grad, k.grad, v.grad] if bwd else [])
+            ok = all(t is not None and bool(torch.isfinite(t).all()) for t in fin)
+            checks[name] = {"ok": ok}
+        except RuntimeError as exc:
+            checks[name] = {"ok": False, "error": str(exc)[:300]}
+        finally:
+            q = k = v = out = None
+    torch.cuda.synchronize(dev)
+    return {"device": str(dev), "skipped": False, "ok": all(c["ok"] for c in checks.values()),
+            "geometry": {"n_q": n_q, "n_kv": n_kv, "head_dim": head_dim, "dtype": str(dtype)}, "checks": checks}
+
+
+class LoRALinear(nn.Module):
+    """`base(x) + scale * B(A(x))` when enabled; exactly `base(x)` when disabled.
+
+    A/B are float32 master params cast to the activation dtype on forward; B starts at zero.
+    """
+
+    def __init__(self, base: nn.Linear, *, r: int, alpha: float, generator: torch.Generator) -> None:
+        super().__init__()
+        if r <= 0:
+            raise ValueError("LoRA rank must be positive")
+        self.base = base
+        self.r = int(r)
+        self.scaling = float(alpha) / float(r)
+        self.enabled = False
+        bound = 1.0 / float(base.in_features) ** 0.5  # kaiming_uniform(a=sqrt(5)) bound
+        a = (torch.rand((r, base.in_features), generator=generator) * 2.0 - 1.0) * bound
+        dev = base.weight.device
+        self.lora_A = nn.Parameter(a.to(dev, torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros((base.out_features, r), device=dev, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.base(x)
+        if not self.enabled:
+            return y
+        delta = F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype))
+        return y + delta * self.scaling
+
+
+class _GistProjector(nn.Module):
+    """z = h + W h + b (W, b zero-init) -> RMS-normalize -> per-channel gain (init = embed RMS)."""
+
+    def __init__(self, hidden: int, embed_rms: float, device: torch.device) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros((hidden, hidden), device=device, dtype=torch.float32))
+        self.bias = nn.Parameter(torch.zeros(hidden, device=device, dtype=torch.float32))
+        self.gain = nn.Parameter(torch.full((hidden,), float(embed_rms), device=device, dtype=torch.float32))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        h = h.float()
+        z = h + F.linear(h, self.weight, self.bias)
+        return z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.gain
+
+
+# --------------------------------------------------------------------------- gist units + bytes
+
+
+def quantize_slots(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-slot INT8: q = round(x / s), s = max|x| / 127 stored as fp16."""
+    xf = x.detach().float()
+    s16 = (xf.abs().amax(dim=-1) / 127.0).clamp_min(_SCALE_FLOOR).to(torch.float16)
+    q = torch.round(xf / s16.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+    return q, s16
+
+
+def dequantize_slots(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    return q.float() * s.float().unsqueeze(-1)
+
+
+def packed_bytes(k: int, hidden: int) -> int:
+    """INT8 payload + one fp16 scale per slot."""
+    return int(k) * (int(hidden) + 2)
+
+
+def bf16_bytes(k: int, hidden: int) -> int:
+    return int(k) * int(hidden) * 2
+
+
+def l0_checkpoint_bytes(n_tokens: int, *, l0: int, n_kv_heads: int, head_dim: int, hidden: int) -> int:
+    """Per-unit bytes of the Tier-1 layer-l0 KV checkpoint (packed INT8 K/V with fp16 per-head
+    scales for layers [0, l0), bf16 hidden[l0], 4-byte position), the `_tier1_disk_estimate`
+    per-slot layout without ZIP overhead."""
+    return int(n_tokens) * (2 * int(l0) * int(n_kv_heads) * (int(head_dim) + 2) + 2 * int(hidden) + 4)
+
+
+@dataclass(frozen=True)
+class GistUnit:
+    unit_key: str
+    n_raw_tokens: int
+    slots_bf16: torch.Tensor | None  # [n_slots, H] bf16 (CPU), optional
+    slots_q: torch.Tensor  # [n_slots, H] int8
+    slots_s: torch.Tensor  # [n_slots] fp16
+
+    @property
+    def n_slots(self) -> int:
+        return int(self.slots_q.shape[0])
+
+    @property
+    def hidden_size(self) -> int:
+        return int(self.slots_q.shape[1])
+
+    def slots(self, *, use_int8: bool = False) -> torch.Tensor:
+        """Float32 slots: dequantized INT8, or BF16 when present and `use_int8` is False."""
+        if use_int8 or self.slots_bf16 is None:
+            return dequantize_slots(self.slots_q, self.slots_s)
+        return self.slots_bf16.float()
+
+    def packed_bytes(self, k: int | None = None) -> int:
+        return packed_bytes(self.n_slots if k is None else k, self.hidden_size)
+
+    def bf16_bytes(self, k: int | None = None) -> int:
+        return bf16_bytes(self.n_slots if k is None else k, self.hidden_size)
+
+    def prefix(self, k: int, *, keep_bf16: bool = True) -> "GistUnit":
+        if not 1 <= k <= self.n_slots:
+            raise ValueError(f"prefix k={k} outside [1, {self.n_slots}]")
+        bf = self.slots_bf16[:k].clone() if (keep_bf16 and self.slots_bf16 is not None) else None
+        return GistUnit(self.unit_key, self.n_raw_tokens, bf, self.slots_q[:k].clone(), self.slots_s[:k].clone())
+
+    def content_sha256(self) -> str:
+        h = hashlib.sha256()
+        for part in (self.unit_key.encode("utf-8"), str(self.n_raw_tokens).encode("ascii"),
+                     self.slots_q.contiguous().numpy().tobytes(), self.slots_s.contiguous().numpy().tobytes()):
+            h.update(len(part).to_bytes(8, "little"))
+            h.update(part)
+        if self.slots_bf16 is not None:
+            b = self.slots_bf16.contiguous().view(torch.int16).numpy().tobytes()
+            h.update(len(b).to_bytes(8, "little"))
+            h.update(b)
+        return h.hexdigest()
+
+
+def unit_key_for(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def select_slots(x: torch.Tensor, *, prefix_k: int, slot_indices: Sequence[int] | None) -> torch.Tensor:
+    n = int(x.shape[0])
+    if slot_indices is None:
+        if not 1 <= prefix_k <= n:
+            raise ValueError(f"prefix_k={prefix_k} outside [1, {n}]")
+        return x[:prefix_k]
+    idx = [int(i) for i in slot_indices]
+    if not idx or len(set(idx)) != len(idx) or min(idx) < 0 or max(idx) >= n:
+        raise ValueError(f"slot_indices must be unique and within [0, {n})")
+    return x[torch.tensor(idx, dtype=torch.long, device=x.device)]
+
+
+# --------------------------------------------------------------------------- safetensors I/O
+
+
+def _atomic_save(tensors: dict[str, torch.Tensor], path: Path, metadata: dict[str, str]) -> int:
+    from safetensors.torch import save_file
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    os.close(fd)
+    try:
+        save_file({k: v.detach().cpu().contiguous() for k, v in tensors.items()}, tmp, metadata=metadata)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return path.stat().st_size
+
+
+def _read_safetensors(path: Path) -> tuple[dict[str, str], dict[str, torch.Tensor]]:
+    from safetensors import safe_open
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+        for k in f.keys():
+            tensors[k] = f.get_tensor(k)
+    return meta, tensors
+
+
+def tensors_sha256(tensors: dict[str, torch.Tensor]) -> str:
+    """Deterministic sha256 over sorted names, dtypes, shapes, and raw bytes."""
+    h = hashlib.sha256()
+    for k in sorted(tensors):
+        t = tensors[k].detach().cpu().contiguous()
+        raw = (t.view(torch.int16) if t.dtype == torch.bfloat16 else t).numpy().tobytes()
+        for part in (k.encode("utf-8"), str(t.dtype).encode("ascii"), str(tuple(t.shape)).encode("ascii"), raw):
+            h.update(len(part).to_bytes(8, "little"))
+            h.update(part)
+    return h.hexdigest()
+
+
+def save_gist_bank(
+    path: str | Path,
+    gists: Sequence[GistUnit],
+    *,
+    fingerprint: str,
+    adapter_sha256: str = "",
+    keep_bf16: bool = False,
+    prefix_k: int | None = None,
+) -> dict[str, Any]:
+    """Write gists (optionally only their first `prefix_k` slots) as one safetensors bank."""
+    units = [g.prefix(prefix_k, keep_bf16=keep_bf16) if prefix_k is not None else g for g in gists]
+    if not units:
+        raise ValueError("empty gist bank")
+    hidden = units[0].hidden_size
+    tensors: dict[str, torch.Tensor] = {}
+    index = []
+    for i, g in enumerate(units):
+        if g.hidden_size != hidden:
+            raise GeometryMismatch("mixed hidden sizes in one bank")
+        if not keep_bf16:
+            g = GistUnit(g.unit_key, g.n_raw_tokens, None, g.slots_q, g.slots_s)
+        tensors[f"u{i}.q"], tensors[f"u{i}.s"] = g.slots_q, g.slots_s
+        if g.slots_bf16 is not None:
+            tensors[f"u{i}.bf16"] = g.slots_bf16
+        index.append({"key": g.unit_key, "n_raw_tokens": g.n_raw_tokens, "n_slots": g.n_slots,
+                      "bf16": g.slots_bf16 is not None, "sha256": g.content_sha256()})
+    bank_sha = hashlib.sha256(
+        json.dumps([fingerprint, adapter_sha256, hidden, [u["sha256"] for u in index]]).encode("utf-8")
+    ).hexdigest()
+    meta = {"codec": GIST_CODEC, "model_fingerprint": fingerprint, "adapter_sha256": adapter_sha256,
+            "hidden_size": str(hidden), "units": json.dumps(index), "bank_sha256": bank_sha}
+    p = Path(path)
+    size = _atomic_save(tensors, p, meta)
+    return {"path": str(p), "bytes_on_disk": size, "bank_sha256": bank_sha, "n_units": len(units),
+            "bytes_per_unit": round(size / len(units), 1)}
+
+
+def load_gist_bank(path: str | Path, *, fingerprint: str, adapter_sha256: str | None = None) -> list[GistUnit]:
+    """Load + verify a bank; raises ModelFingerprintMismatch / BankIntegrityError (fail closed)."""
+    meta, tensors = _read_safetensors(Path(path))
+    if meta.get("codec") != GIST_CODEC:
+        raise BankIntegrityError(f"unexpected bank codec {meta.get('codec')!r}")
+    if meta.get("model_fingerprint") != fingerprint:
+        raise ModelFingerprintMismatch("gist bank was built under a different model fingerprint")
+    if adapter_sha256 is not None and meta.get("adapter_sha256") != adapter_sha256:
+        raise ModelFingerprintMismatch("gist bank was built by a different adapter")
+    hidden = int(meta["hidden_size"])
+    out: list[GistUnit] = []
+    for i, u in enumerate(json.loads(meta["units"])):
+        q, s = tensors.get(f"u{i}.q"), tensors.get(f"u{i}.s")
+        bf = tensors.get(f"u{i}.bf16")
+        if q is None or s is None or (bf is None) == bool(u["bf16"]):
+            raise BankIntegrityError(f"bank unit {i} tensors missing")
+        k = int(u["n_slots"])
+        if q.dtype != torch.int8 or s.dtype != torch.float16 or tuple(q.shape) != (k, hidden) or tuple(s.shape) != (k,):
+            raise GeometryMismatch(f"bank unit {i} has wrong dtype/shape")
+        if bf is not None and (bf.dtype != torch.bfloat16 or tuple(bf.shape) != (k, hidden)):
+            raise GeometryMismatch(f"bank unit {i} bf16 slots have wrong dtype/shape")
+        g = GistUnit(str(u["key"]), int(u["n_raw_tokens"]), bf, q, s)
+        if g.content_sha256() != u["sha256"]:
+            raise BankIntegrityError(f"bank unit {i} content hash mismatch")
+        out.append(g)
+    if len(out) * 2 + sum(g.slots_bf16 is not None for g in out) != len(tensors):
+        raise BankIntegrityError("bank contains unexpected tensors")
+    expect = hashlib.sha256(
+        json.dumps([meta["model_fingerprint"], meta["adapter_sha256"], hidden, [g.content_sha256() for g in out]]).encode("utf-8")
+    ).hexdigest()
+    if expect != meta.get("bank_sha256"):
+        raise BankIntegrityError("bank sha256 mismatch")
+    return out
+
+
+# --------------------------------------------------------------------------- gist memory
+
+
+def _embed_rms(weight: torch.Tensor, rows_per_chunk: int = 8192) -> float:
+    total = torch.zeros((), dtype=torch.float64, device=weight.device)
+    for i in range(0, int(weight.shape[0]), rows_per_chunk):
+        total += weight[i : i + rows_per_chunk].float().pow(2).sum(dtype=torch.float64)
+    return float((total / weight.numel()).sqrt())
+
+
+class GistMemory:
+    """Frozen Qwen3 + in-place LoRA encoder + `<MEM>` queries + projector (see module docstring)."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        tokenizer: Any,
+        *,
+        fingerprint: str,
+        n_slots: int = 64,
+        r: int = 16,
+        alpha: float = 32.0,
+        targets: Sequence[str] = TARGET_MODULES,
+        sink_prefix: str = CHAT_SINK_PREFIX,
+        seed: int = 0,
+    ) -> None:
+        if getattr(model.config, "model_type", None) != "qwen3":
+            raise ValueError("GistMemory supports Qwen3 models only")
+        if any(isinstance(m, LoRALinear) for m in model.modules()):
+            raise ValueError("model already carries LoRA wrappers")
+        if not fingerprint:
+            raise ValueError("fingerprint is required")
+        self.model = model
+        self.tokenizer = tokenizer
+        self.fingerprint = str(fingerprint)
+        self.n_slots, self.r, self.alpha = int(n_slots), int(r), float(alpha)
+        self.targets = tuple(targets)
+        self.sink_prefix = sink_prefix
+        for p in model.parameters():
+            p.requires_grad_(False)
+        emb = model.get_input_embeddings().weight
+        self.device, self.dtype = emb.device, emb.dtype
+        self.hidden_size = int(emb.shape[1])
+        self.embed_rms = _embed_rms(emb.detach())
+        g = torch.Generator().manual_seed(int(seed))
+        self.lora: dict[str, LoRALinear] = {}
+        for name, mod in list(model.named_modules()):
+            for child_name, child in list(mod.named_children()):
+                if child_name in self.targets and isinstance(child, nn.Linear):
+                    wrapped = LoRALinear(child, r=self.r, alpha=self.alpha, generator=g)
+                    setattr(mod, child_name, wrapped)
+                    self.lora[f"{name}.{child_name}" if name else child_name] = wrapped
+        if not self.lora:
+            raise ValueError("no LoRA target modules found")
+        mem = torch.randn((self.n_slots, self.hidden_size), generator=g) * self.embed_rms
+        self.mem_queries = nn.Parameter(mem.to(self.device, torch.float32))
+        self.projector = _GistProjector(self.hidden_size, self.embed_rms, self.device)
+        self._lora_on = False
+        self.sink_ids = self.token_ids(sink_prefix)
+        self.stop_ids = self._stop_ids()
+
+    # ------------------------------------------------------------------ parameters + toggles
+
+    def lora_parameters(self) -> list[nn.Parameter]:
+        return [p for m in self.lora.values() for p in (m.lora_A, m.lora_B)]
+
+    def memory_parameters(self) -> list[nn.Parameter]:
+        return [self.mem_queries, *self.projector.parameters()]
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return self.lora_parameters() + self.memory_parameters()
+
+    def base_named_parameters(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, p in self.model.named_parameters():
+            if not name.endswith(("lora_A", "lora_B")):
+                yield name, p
+
+    @contextlib.contextmanager
+    def lora_enabled(self, flag: bool) -> Iterator[None]:
+        prev = self._lora_on
+        self._set_lora(bool(flag))
+        try:
+            yield
+        finally:
+            self._set_lora(prev)
+
+    def _set_lora(self, flag: bool) -> None:
+        self._lora_on = flag
+        for m in self.lora.values():
+            m.enabled = flag
+
+    def gradient_checkpointing_enable(self) -> None:
+        """Non-reentrant HF checkpointing whose recompute replays the forward-time LoRA state +
+        SDPA lock (a plain checkpoint would recompute encoder layers with LoRA OFF in backward)."""
+        from torch.utils.checkpoint import checkpoint
+
+        self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+        def _replay(fn: Any, state: bool, *args: Any) -> Any:
+            with self.lora_enabled(state), fused_sdpa(self.device):
+                return fn(*args)
+
+        def _gc(fn: Any, *args: Any) -> Any:
+            return checkpoint(_replay, fn, self._lora_on, *args, use_reentrant=False)
+
+        for m in self.model.modules():
+            if hasattr(m, "gradient_checkpointing"):
+                m._gradient_checkpointing_func = _gc
+
+    @contextlib.contextmanager
+    def _eval_mode(self) -> Iterator[None]:
+        was = self.model.training
+        self.model.eval()
+        try:
+            yield
+        finally:
+            self.model.train(was)
+
+    # ------------------------------------------------------------------ tokens + embeddings
+
+    def token_ids(self, text: str, *, max_length: int | None = None) -> list[int]:
+        ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        if torch.is_tensor(ids):
+            ids = ids.reshape(-1).tolist()
+        elif ids and isinstance(ids[0], list):
+            ids = ids[0]
+        ids = [int(i) for i in ids]
+        return ids[:max_length] if max_length is not None else ids
+
+    def _stop_ids(self) -> tuple[int, ...]:
+        out: list[int] = []
+        conv = getattr(self.tokenizer, "convert_tokens_to_ids", None)
+        unk = getattr(self.tokenizer, "unk_token_id", None)
+        if conv is not None:
+            i = conv(IM_END)
+            if isinstance(i, int) and i >= 0 and i != unk:
+                out.append(i)
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(eos, int) and eos not in out:
+            out.append(eos)
+        return tuple(out)
+
+    def embed_ids(self, ids: Sequence[int]) -> torch.Tensor:
+        t = torch.tensor(list(ids), dtype=torch.long, device=self.device)
+        return self.model.get_input_embeddings()(t)
+
+    def compose_embeds(self, segments: Sequence[Sequence[int] | torch.Tensor]) -> torch.Tensor:
+        """[1, T, H] model-dtype inputs: token-id segments are embedded, tensors [n, H] are cast."""
+        id_segs = [s for s in segments if not torch.is_tensor(s)]
+        flat = [i for s in id_segs for i in s]
+        emb = self.embed_ids(flat) if flat else None
+        parts: list[torch.Tensor] = []
+        off = 0
+        for s in segments:
+            if torch.is_tensor(s):
+                if s.ndim != 2 or int(s.shape[1]) != self.hidden_size:
+                    raise ValueError(f"embedding segment must be [n, {self.hidden_size}]")
+                parts.append(s.to(self.device, self.dtype))
+            elif len(s):
+                parts.append(emb[off : off + len(s)])
+                off += len(s)
+        if not parts:
+            raise ValueError("nothing to compose")
+        return torch.cat(parts, dim=0).unsqueeze(0)
+
+    # ------------------------------------------------------------------ encoder (LoRA ON)
+
+    def encode_slots(self, units: Sequence[Sequence[int]]) -> torch.Tensor:
+        """Differentiable [U, n_slots, H] float32 gists. Rows are right-padded AFTER the `<MEM>`
+        block, so no mask is needed (causal attention never sees the pad) and positions are exact."""
+        if not units or any(len(u) == 0 for u in units):
+            raise ValueError("every unit needs at least one token")
+        lens = [len(u) for u in units]
+        total = max(lens) + self.n_slots
+        emb = self.embed_ids([i for u in units for i in u])
+        mem = self.mem_queries.to(self.dtype)
+        rows, off = [], 0
+        for n in lens:
+            pad = emb.new_zeros((total - n - self.n_slots, self.hidden_size))
+            rows.append(torch.cat([emb[off : off + n], mem, pad], dim=0))
+            off += n
+        batch = torch.stack(rows, dim=0)
+        with self.lora_enabled(True), fused_sdpa(self.device):
+            hs = self.model.model(inputs_embeds=batch, use_cache=False).last_hidden_state
+        idx = torch.tensor(lens, device=self.device).unsqueeze(1) + torch.arange(self.n_slots, device=self.device)
+        sel = torch.gather(hs, 1, idx.unsqueeze(-1).expand(-1, -1, self.hidden_size))
+        return self.projector(sel)
+
+    def encode_units(
+        self, texts: Sequence[str], *, max_length: int = 256, keep_bf16: bool = True, batch_size: int = 8,
+        unit_keys: Sequence[str] | None = None,
+    ) -> list[GistUnit]:
+        out: list[GistUnit] = []
+        keys = list(unit_keys) if unit_keys is not None else [unit_key_for(t) for t in texts]
+        with torch.inference_mode(), self._eval_mode():
+            for b in range(0, len(texts), batch_size):
+                ids = [self.token_ids(t, max_length=max_length) for t in texts[b : b + batch_size]]
+                slots = self.encode_slots(ids).cpu()
+                for j, (u_ids, x) in enumerate(zip(ids, slots)):
+                    q, s = quantize_slots(x)
+                    out.append(GistUnit(keys[b + j], len(u_ids), x.to(torch.bfloat16) if keep_bf16 else None, q, s))
+        return out
+
+    def encode_unit(self, text: str, *, max_length: int = 256, unit_key: str | None = None,
+                    keep_bf16: bool = True) -> GistUnit:
+        keys = None if unit_key is None else [unit_key]
+        return self.encode_units([text], max_length=max_length, keep_bf16=keep_bf16, unit_keys=keys)[0]
+
+    # ------------------------------------------------------------------ reader (LoRA OFF)
+
+    def compose_inputs(
+        self,
+        gists: Sequence[GistUnit | torch.Tensor],
+        query_suffix: str | Sequence[int],
+        *,
+        prefix_k: int = 16,
+        slot_indices: Sequence[int] | None = None,
+        use_int8: bool = False,
+    ) -> torch.Tensor:
+        """sink + every unit's selected slots + query suffix -> [1, T, H] reader inputs."""
+        mem: list[torch.Tensor] = []
+        for g in gists:
+            x = g.slots(use_int8=use_int8) if isinstance(g, GistUnit) else g
+            mem.append(select_slots(x, prefix_k=prefix_k, slot_indices=slot_indices))
+        suffix = self.token_ids(query_suffix) if isinstance(query_suffix, str) else list(query_suffix)
+        return self.compose_embeds([self.sink_ids, *mem, suffix])
+
+    def reader_forward(self, inputs_embeds: torch.Tensor, *, logits_to_keep: int = 1) -> torch.Tensor:
+        with self.lora_enabled(False), fused_sdpa(self.device):
+            return self.model(inputs_embeds=inputs_embeds, use_cache=False, logits_to_keep=logits_to_keep).logits
+
+    def read(self, gists: Sequence[GistUnit | torch.Tensor], query_suffix: str, **kw: Any) -> torch.Tensor:
+        """Last-position reader logits for composed gists (empty gists = memory_off)."""
+        return self.reader_forward(self.compose_inputs(gists, query_suffix, **kw))
+
+    def target_loss(self, prefix_embeds: torch.Tensor, target_ids: Sequence[int]) -> torch.Tensor:
+        """Teacher-forced CE of `target_ids` after `prefix_embeds` through the frozen reader."""
+        n = len(target_ids)
+        if n == 0:
+            raise ValueError("empty target")
+        full = torch.cat([prefix_embeds, self.embed_ids(target_ids).unsqueeze(0)], dim=1)
+        logits = self.reader_forward(full, logits_to_keep=n + 1)[:, :-1]
+        tgt = torch.tensor(list(target_ids), dtype=torch.long, device=self.device)
+        return F.cross_entropy(logits[0].float(), tgt)
+
+    def greedy_decode(self, inputs_embeds: torch.Tensor, *, max_new_tokens: int = 12) -> list[int]:
+        """Fixed-length greedy decode with on-device accumulation (one host sync), cut at stop ids."""
+        toks: list[torch.Tensor] = []
+        with torch.inference_mode(), self._eval_mode(), self.lora_enabled(False), fused_sdpa(self.device):
+            out = self.model(inputs_embeds=inputs_embeds, use_cache=True, logits_to_keep=1)
+            nxt = out.logits[:, -1].argmax(dim=-1)
+            toks.append(nxt)
+            for _ in range(max_new_tokens - 1):
+                out = self.model(input_ids=nxt.view(1, 1), past_key_values=out.past_key_values, use_cache=True)
+                nxt = out.logits[:, -1].argmax(dim=-1)
+                toks.append(nxt)
+            ids = torch.cat(toks).tolist()
+        for j, t in enumerate(ids):
+            if t in self.stop_ids:
+                return ids[:j]
+        return ids
+
+    # ------------------------------------------------------------------ adapter persistence
+
+    def geometry(self) -> dict[str, Any]:
+        cfg = self.model.config
+        return {"hidden_size": self.hidden_size, "n_layers": int(cfg.num_hidden_layers),
+                "vocab_size": int(cfg.vocab_size), "n_slots": self.n_slots, "r": self.r,
+                "alpha": self.alpha, "targets": list(self.targets)}
+
+    def adapter_state(self) -> dict[str, torch.Tensor]:
+        st: dict[str, torch.Tensor] = {}
+        for name, m in self.lora.items():
+            st[f"lora.{name}.A"], st[f"lora.{name}.B"] = m.lora_A, m.lora_B
+        st["mem_queries"] = self.mem_queries
+        st["proj.weight"], st["proj.bias"], st["proj.gain"] = (
+            self.projector.weight, self.projector.bias, self.projector.gain)
+        return {k: v.detach() for k, v in st.items()}
+
+    def adapter_sha256(self) -> str:
+        return tensors_sha256(self.adapter_state())
+
+    def save_adapter(self, path: str | Path) -> dict[str, Any]:
+        st = self.adapter_state()
+        sha = tensors_sha256(st)
+        meta = {"codec": GIST_CODEC, "model_fingerprint": self.fingerprint,
+                "geometry": json.dumps(self.geometry(), sort_keys=True), "adapter_sha256": sha}
+        size = _atomic_save(st, Path(path), meta)
+        return {"path": str(path), "bytes_on_disk": size, "adapter_sha256": sha}
+
+    def load_adapter(self, path: str | Path) -> str:
+        """Verify fingerprint, geometry, tensor set/shapes and content hash; then copy in place."""
+        meta, tensors = _read_safetensors(Path(path))
+        if meta.get("codec") != GIST_CODEC:
+            raise BankIntegrityError(f"unexpected adapter codec {meta.get('codec')!r}")
+        if meta.get("model_fingerprint") != self.fingerprint:
+            raise ModelFingerprintMismatch("adapter was trained under a different model fingerprint")
+        if json.loads(meta.get("geometry", "{}")) != json.loads(json.dumps(self.geometry())):
+            raise GeometryMismatch("adapter geometry does not match this model/memory")
+        cur = self.adapter_state()
+        if set(tensors) != set(cur):
+            raise GeometryMismatch("adapter tensor set does not match")
+        for k, v in tensors.items():
+            if tuple(v.shape) != tuple(cur[k].shape) or v.dtype != torch.float32:
+                raise GeometryMismatch(f"adapter tensor {k} has wrong shape/dtype")
+        sha = tensors_sha256(tensors)
+        if sha != meta.get("adapter_sha256"):
+            raise BankIntegrityError("adapter content hash mismatch")
+        with torch.no_grad():
+            for k, v in tensors.items():
+                cur[k].copy_(v.to(cur[k].device))
+        return sha

@@ -178,9 +178,16 @@ def _burst(guard: GpuThermalGuard, label: str, cooldown_s: float, log: list[dict
     try:
         guard.pace(sleep_s=1.5, max_wait_s=60.0)
         yield
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         guard.checkpoint(f"end_{label}", force_poll=True)
         normal_exit = True
     finally:
+        if not normal_exit and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
         guard.stop(raise_on_trip=normal_exit)
         peak_alloc_mib = (
             round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
