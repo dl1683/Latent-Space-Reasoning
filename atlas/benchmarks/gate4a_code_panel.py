@@ -26,11 +26,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
 
 import numpy as np
 
+from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.chunk import tokenize_generic
 from atlas.embed import (
     Encoder,
@@ -282,147 +284,203 @@ def run_code_panel(
         q_texts = [t["question"] for t in tasks]
         Q_raw = enc.encode_queries(q_texts)
 
-        def verify_and_open_uids(uids: list[int], budget: int) -> tuple[list[str], int, int]:
-            """Harness-side verified raw open: checks exact SHA-256 of every opened byte span!"""
-            opened_docs: list[str] = []
-            seen_uids: set[int] = set()
-            sha_failures = 0
-            opened_bytes = 0
-            for uid in uids:
-                if len(seen_uids) >= budget:
-                    break
-                if uid in seen_uids or uid < 0 or uid >= n_units:
-                    continue
-                p = unit_ptrs[uid]
-                raw_span = raw_files[p.source_id][p.byte_start : p.byte_end]
-                if hashlib.sha256(raw_span).hexdigest() != p.sha256:
-                    sha_failures += 1
-                    continue
-                seen_uids.add(uid)
-                opened_bytes += len(raw_span)
-                opened_docs.append(p.source_id)
-            return opened_docs, sha_failures, opened_bytes
+        # Materialize the 177 frozen corpus files onto disk so EVERY arm uses peer's OpenLedger
+        # for real disk seeks + SHA-256 verification BEFORE any byte may enter step-2 reseeding!
+        with tempfile.TemporaryDirectory(prefix="atlas_code_frozen_") as disk_root_str:
+            disk_root = Path(disk_root_str)
+            disk_paths: dict[str, Path] = {}
+            for src_id, raw_bytes in raw_files.items():
+                p_disk = disk_root / src_id
+                p_disk.parent.mkdir(parents=True, exist_ok=True)
+                p_disk.write_bytes(raw_bytes)
+                disk_paths[src_id] = p_disk
 
-        def dense_topk(q_raw: np.ndarray, k: int) -> list[int]:
-            qc = pin_state.center_vector(q_raw)
-            sc = Z @ qc
-            top = np.argpartition(-sc, min(k, len(sc)) - 1)[: min(k, len(sc))]
-            top = top[np.argsort(-sc[top])]
-            return [int(active_ids[i]) for i in top]
+            def dense_topk(q_raw: np.ndarray, k: int) -> list[int]:
+                qc = pin_state.center_vector(q_raw)
+                sc = Z @ qc
+                top = np.argpartition(-sc, min(k, len(sc)) - 1)[: min(k, len(sc))]
+                top = top[np.argsort(-sc[top])]
+                return [int(active_ids[i]) for i in top]
 
-        def hybrid_rrf(q_text: str, q_raw: np.ndarray, k: int) -> list[int]:
-            b_ids = bm25.search(q_text, top_k=max(k * 3, 32))
-            d_ids = dense_topk(q_raw, max(k * 3, 32))
-            rrf: dict[int, float] = defaultdict(float)
-            for r, uid in enumerate(b_ids):
-                rrf[uid] += 1.0 / (20.0 + r)
-            for r, uid in enumerate(d_ids):
-                rrf[uid] += 1.0 / (20.0 + r)
-            return [uid for uid, _ in sorted(rrf.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]
+            def hybrid_rrf(q_text: str, q_raw: np.ndarray, k: int) -> list[int]:
+                b_ids = bm25.search(q_text, top_k=max(k * 3, 32))
+                d_ids = dense_topk(q_raw, max(k * 3, 32))
+                rrf: dict[int, float] = defaultdict(float)
+                for r, uid in enumerate(b_ids):
+                    rrf[uid] += 1.0 / (20.0 + r)
+                for r, uid in enumerate(d_ids):
+                    rrf[uid] += 1.0 / (20.0 + r)
+                return [uid for uid, _ in sorted(rrf.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]
 
-        def eval_arm(arm_name: str) -> dict[str, Any]:
-            complete_arr = np.zeros(len(tasks), dtype=np.float64)
-            recall_arr = np.zeros(len(tasks), dtype=np.float64)
-            lexmiss_mask = np.zeros(len(tasks), dtype=bool)
-            lexmiss_complete = []
-            lexmiss_recall = []
-            total_sha_fail = 0
-            total_bytes = 0
-            lat_ms: list[float] = []
-            half_k = max(1, open_budget // 2)
+            def _open_batch_with_ledger(
+                ledger: OpenLedger,
+                uids: list[int],
+                *,
+                limit: int,
+                seen_uids: set[int],
+            ) -> tuple[list[str], list[str]]:
+                """Perform actual disk opens via OpenLedger; return ONLY verified docs & decoded snippets."""
+                docs: list[str] = []
+                snippets: list[str] = []
+                opened_here = 0
+                for uid in uids:
+                    if opened_here >= limit or ledger.calls >= ledger.max_calls:
+                        break
+                    if uid in seen_uids or uid < 0 or uid >= n_units:
+                        continue
+                    seen_uids.add(uid)
+                    p = unit_ptrs[uid]
+                    data = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
+                    if data is None:
+                        continue
+                    opened_here += 1
+                    docs.append(p.source_id)
+                    snippets.append(data[:350].decode("utf-8", errors="replace"))
+                return docs, snippets
 
-            for i, task in enumerate(tasks):
-                q = task["question"]
-                q_raw = Q_raw[i]
-                t_q = time.perf_counter()
+            def eval_arm(arm_name: str) -> dict[str, Any]:
+                complete_arr = np.zeros(len(tasks), dtype=np.float64)
+                recall_arr = np.zeros(len(tasks), dtype=np.float64)
+                lexmiss_mask = np.zeros(len(tasks), dtype=bool)
+                lexmiss_complete = []
+                lexmiss_recall = []
+                total_calls = 0
+                total_verified = 0
+                total_rejected = 0
+                total_denied = 0
+                total_bytes = 0
+                lat_ms: list[float] = []
+                half_k = max(1, open_budget // 2)
+                max_bytes_budget = open_budget * 2048
 
-                if arm_name == "blind_bm25":
-                    cand_uids = bm25.search(q, top_k=open_budget)
-                elif arm_name == "flat_dense":
-                    cand_uids = dense_topk(q_raw, open_budget)
-                elif arm_name == "iter_hybrid_reseed":
-                    step1 = hybrid_rrf(q, q_raw, half_k)
-                    reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
-                    reseed_q = enc.encode_queries([reseed_txt])[0]
-                    step2 = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1]
-                    cand_uids = (step1 + step2)[:open_budget]
-                elif arm_name == "atlas_seed_only":
-                    res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
-                    cand_uids = [p.unit_id for p in res.pointers]
-                elif arm_name == "atlas_shuffled_graph":
-                    res = atlas_shuf.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                    cand_uids = [p.unit_id for p in res.pointers]
-                elif arm_name == "atlas_real_graph":
-                    res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                    cand_uids = [p.unit_id for p in res.pointers]
-                elif arm_name == "atlas_then_search":
-                    res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
-                    step1 = [p.unit_id for p in res.pointers[:half_k]]
-                    reseed_txt = q + "\n" + "\n".join(unit_texts[u][:350] for u in step1)
-                    reseed_q = enc.encode_queries([reseed_txt])[0]
-                    rem_atlas = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in step1]
-                    step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in step1 and u not in rem_atlas]
-                    merged = list(step1)
-                    for a_u, h_u in zip(rem_atlas + [None] * open_budget, step2_h + [None] * open_budget):
-                        if a_u is not None and a_u not in merged and len(merged) < open_budget:
-                            merged.append(a_u)
-                        if h_u is not None and h_u not in merged and len(merged) < open_budget:
-                            merged.append(h_u)
-                        if len(merged) >= open_budget:
-                            break
-                    cand_uids = merged[:open_budget]
-                else:
-                    raise ValueError(arm_name)
+                for i, task in enumerate(tasks):
+                    q = task["question"]
+                    q_raw = Q_raw[i]
+                    ledger = OpenLedger(disk_paths, max_calls=open_budget, max_bytes=max_bytes_budget)
+                    seen_uids: set[int] = set()
+                    opened_docs: list[str] = []
+                    t_q = time.perf_counter()
 
-                lat_ms.append((time.perf_counter() - t_q) * 1000.0)
-                opened_docs, sha_fail, obytes = verify_and_open_uids(cand_uids, open_budget)
-                total_sha_fail += sha_fail
-                total_bytes += obytes
+                    if arm_name == "blind_bm25":
+                        cands = bm25.search(q, top_k=open_budget)
+                        d1, _ = _open_batch_with_ledger(ledger, cands, limit=open_budget, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                    elif arm_name == "flat_dense":
+                        cands = dense_topk(q_raw, open_budget)
+                        d1, _ = _open_batch_with_ledger(ledger, cands, limit=open_budget, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                    elif arm_name == "iter_hybrid_reseed":
+                        step1 = hybrid_rrf(q, q_raw, half_k)
+                        d1, snips = _open_batch_with_ledger(ledger, step1, limit=half_k, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                        reseed_txt = q + "\n" + "\n".join(snips)
+                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        step2 = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids]
+                        d2, _ = _open_batch_with_ledger(ledger, step2, limit=open_budget - ledger.calls, seen_uids=seen_uids)
+                        opened_docs.extend(d2)
+                    elif arm_name == "atlas_seed_only":
+                        res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
+                        d1, _ = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers], limit=open_budget, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                    elif arm_name == "atlas_seed_then_search":
+                        # Strong non-graph comparator: exact same calibrated seed scorer + verified-byte step-2 reseed
+                        res = atlas.orient(q, k=open_budget, steps=0, transport_quota=0, empty_seed_floor=0.0)
+                        d1, snips = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers[:half_k]], limit=half_k, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                        reseed_txt = q + "\n" + "\n".join(snips)
+                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        rem_seed = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in seen_uids]
+                        step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids and u not in rem_seed]
+                        merged = []
+                        for a_u, h_u in zip(rem_seed + [None] * open_budget, step2_h + [None] * open_budget):
+                            if a_u is not None and a_u not in merged:
+                                merged.append(a_u)
+                            if h_u is not None and h_u not in merged:
+                                merged.append(h_u)
+                        d2, _ = _open_batch_with_ledger(ledger, merged, limit=open_budget - ledger.calls, seen_uids=seen_uids)
+                        opened_docs.extend(d2)
+                    elif arm_name == "atlas_shuffled_graph":
+                        res = atlas_shuf.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                        d1, _ = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers], limit=open_budget, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                    elif arm_name == "atlas_real_graph":
+                        res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                        d1, _ = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers], limit=open_budget, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                    elif arm_name == "atlas_then_search":
+                        res = atlas.orient(q, k=open_budget, steps=3, transport_quota=max(2, open_budget // 3), empty_seed_floor=0.0)
+                        d1, snips = _open_batch_with_ledger(ledger, [p.unit_id for p in res.pointers[:half_k]], limit=half_k, seen_uids=seen_uids)
+                        opened_docs.extend(d1)
+                        reseed_txt = q + "\n" + "\n".join(snips)
+                        reseed_q = enc.encode_queries([reseed_txt])[0]
+                        rem_atlas = [p.unit_id for p in res.pointers[half_k:] if p.unit_id not in seen_uids]
+                        step2_h = [u for u in hybrid_rrf(reseed_txt, reseed_q, open_budget * 2) if u not in seen_uids and u not in rem_atlas]
+                        merged = []
+                        for a_u, h_u in zip(rem_atlas + [None] * open_budget, step2_h + [None] * open_budget):
+                            if a_u is not None and a_u not in merged:
+                                merged.append(a_u)
+                            if h_u is not None and h_u not in merged:
+                                merged.append(h_u)
+                        d2, _ = _open_batch_with_ledger(ledger, merged, limit=open_budget - ledger.calls, seen_uids=seen_uids)
+                        opened_docs.extend(d2)
+                    else:
+                        raise ValueError(arm_name)
 
-                opened_set = set(opened_docs)
-                gold_docs = set(task.get("evidence_docs", []))
-                if gold_docs:
-                    hit_n = len(gold_docs & opened_set)
-                    recall_arr[i] = hit_n / len(gold_docs)
-                    complete_arr[i] = 1.0 if hit_n == len(gold_docs) else 0.0
-                lm_docs = set(task.get("lexical_miss_docs", []))
-                if lm_docs:
-                    lexmiss_mask[i] = True
-                    lm_hit = len(lm_docs & opened_set)
-                    lexmiss_recall.append(lm_hit / len(lm_docs))
-                    lexmiss_complete.append(1.0 if lm_hit == len(lm_docs) else 0.0)
+                    lat_ms.append((time.perf_counter() - t_q) * 1000.0)
+                    total_calls += ledger.calls
+                    total_verified += ledger.verified
+                    total_rejected += ledger.rejected
+                    total_denied += ledger.budget_denied
+                    total_bytes += ledger.bytes_read
 
-            return {
-                "complete_rate": round(float(complete_arr.mean()), 4),
-                "complete_count": int(complete_arr.sum()),
-                "n_tasks": len(tasks),
-                "mean_doc_recall": round(float(recall_arr.mean()), 4),
-                "lexmiss_n": int(lexmiss_mask.sum()),
-                "lexmiss_complete_rate": round(float(np.mean(lexmiss_complete)), 4) if lexmiss_complete else 0.0,
-                "lexmiss_mean_recall": round(float(np.mean(lexmiss_recall)), 4) if lexmiss_recall else 0.0,
-                "sha256_failures": int(total_sha_fail),
-                "mean_opened_bytes": int(round(total_bytes / max(len(tasks), 1))),
-                "latency_p50_ms": round(float(np.percentile(lat_ms, 50)), 2),
-                "latency_p95_ms": round(float(np.percentile(lat_ms, 95)), 2),
-                "_complete_vec": complete_arr,
-                "_recall_vec": recall_arr,
-                "_lm_mask": lexmiss_mask,
-            }
+                    opened_set = set(opened_docs)
+                    gold_docs = set(task.get("evidence_docs", []))
+                    if gold_docs:
+                        hit_n = len(gold_docs & opened_set)
+                        recall_arr[i] = hit_n / len(gold_docs)
+                        complete_arr[i] = 1.0 if hit_n == len(gold_docs) else 0.0
+                    lm_docs = set(task.get("lexical_miss_docs", []))
+                    if lm_docs:
+                        lexmiss_mask[i] = True
+                        lm_hit = len(lm_docs & opened_set)
+                        lexmiss_recall.append(lm_hit / len(lm_docs))
+                        lexmiss_complete.append(1.0 if lm_hit == len(lm_docs) else 0.0)
 
-        arm_order = [
-            "blind_bm25",
-            "flat_dense",
-            "iter_hybrid_reseed",
-            "atlas_seed_only",
-            "atlas_shuffled_graph",
-            "atlas_real_graph",
-            "atlas_then_search",
-        ]
-        raw_arms = {a: eval_arm(a) for a in arm_order}
+                return {
+                    "complete_rate": round(float(complete_arr.mean()), 4),
+                    "complete_count": int(complete_arr.sum()),
+                    "n_tasks": len(tasks),
+                    "mean_doc_recall": round(float(recall_arr.mean()), 4),
+                    "lexmiss_n": int(lexmiss_mask.sum()),
+                    "lexmiss_complete_rate": round(float(np.mean(lexmiss_complete)), 4) if lexmiss_complete else 0.0,
+                    "lexmiss_mean_recall": round(float(np.mean(lexmiss_recall)), 4) if lexmiss_recall else 0.0,
+                    "open_calls_total": int(total_calls),
+                    "open_verified_total": int(total_verified),
+                    "sha256_failures": int(total_rejected),
+                    "budget_denied_total": int(total_denied),
+                    "mean_opened_bytes": int(round(total_bytes / max(len(tasks), 1))),
+                    "latency_p50_ms": round(float(np.percentile(lat_ms, 50)), 2),
+                    "latency_p95_ms": round(float(np.percentile(lat_ms, 95)), 2),
+                    "_complete_vec": complete_arr,
+                    "_recall_vec": recall_arr,
+                    "_lm_mask": lexmiss_mask,
+                }
+
+            arm_order = [
+                "blind_bm25",
+                "flat_dense",
+                "iter_hybrid_reseed",
+                "atlas_seed_only",
+                "atlas_seed_then_search",
+                "atlas_shuffled_graph",
+                "atlas_real_graph",
+                "atlas_then_search",
+            ]
+            raw_arms = {a: eval_arm(a) for a in arm_order}
 
         paired_deltas: dict[str, Any] = {}
         for target in ("atlas_real_graph", "atlas_then_search"):
-            for base_arm in ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "atlas_shuffled_graph"):
+            for base_arm in ("blind_bm25", "flat_dense", "iter_hybrid_reseed", "atlas_seed_only", "atlas_seed_then_search", "atlas_shuffled_graph"):
                 key = f"{target}_vs_{base_arm}"
                 paired_deltas[key] = {
                     "complete": _paired_bootstrap_ci(raw_arms[target]["_complete_vec"], raw_arms[base_arm]["_complete_vec"]),

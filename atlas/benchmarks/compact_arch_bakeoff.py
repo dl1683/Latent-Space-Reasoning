@@ -63,6 +63,8 @@ def run_compact_model(
     guard = GpuThermalGuard(
         gpu_index=smi_index,
         max_temp_c=max_temp_c,
+        soft_temp_c=74.0,
+        resume_temp_c=70.0,
         max_burst_seconds=max_burst_s,
         require_ac=True,
     )
@@ -132,7 +134,7 @@ def run_compact_model(
             packed_bytes_list: list[int] = []
 
             for p in SINGLE_UNIT_SWAPS:
-                guard.pace(soft_temp_c=71.0, sleep_s=1.5, duty_sleep_s=0.18)
+                guard.pace(soft_temp_c=74.0, sleep_s=1.0, duty_sleep_s=0.12)
                 guard.checkpoint(f"single_{mode}_{p['id']}")
                 if mode == "no_memory":
                     ra = reader.score_and_generate(None, p["query"], p["ans_a"], p["ans_b"], generate=generate, max_new_tokens=max_new_tokens, checkpoint_fn=guard.checkpoint)
@@ -171,7 +173,7 @@ def run_compact_model(
             m_order_flips = 0
             m_details: dict[str, Any] = {}
             for p in MULTI_UNIT_COMPOSITION:
-                guard.pace(soft_temp_c=71.0, sleep_s=1.5, duty_sleep_s=0.25)
+                guard.pace(soft_temp_c=74.0, sleep_s=1.0, duty_sleep_s=0.18)
                 guard.checkpoint(f"multi_{mode}_{p['id']}")
                 matched_slots: int | None = None
                 if mode == "no_memory":

@@ -1,0 +1,389 @@
+{
+  "model": "qwen3_1.7b",
+  "checkpoint": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "generate_enabled": true,
+  "bytes_per_slot_bf16": 114688,
+  "bytes_per_slot_packed_int8": 58240,
+  "unique_units_encoded": 19,
+  "load_seconds": 14.091,
+  "encode_seconds": 1.262,
+  "parity_gate": {
+    "exact_token_ids_match": true,
+    "ans_prefix_ok": true,
+    "cache_advance_ok": true,
+    "all_finite": true,
+    "bf16_max_abs_logit_diff": 0.265625,
+    "int8_max_abs_logit_diff": 1.09375,
+    "decode1_max_abs_logit_diff": 0.1875,
+    "bf16_top1_exact_match": true,
+    "int8_top1_exact_match": true,
+    "decode1_top1_exact_match": true
+  },
+  "arms": {
+    "raw_oracle": {
+      "single_flips": "6/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 24.466,
+      "multi_flips": "1/2",
+      "multi_rev_order_flips": "2/2",
+      "arm_seconds": 29.881,
+      "single": {
+        "refund_days": {
+          "m_A": 9.033285140991211,
+          "m_B": -10.791893005371094,
+          "shift": 19.825178146362305,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "14\nLong answer: The standard tier refund window is",
+          "gen_B": "30\nLong answer: The standard tier refund window is"
+        },
+        "deploy_region": {
+          "m_A": 13.875,
+          "m_B": -10.5625,
+          "shift": 24.4375,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Frankfurt\nThe user is asking which city hosts the deployment servers, and",
+          "gen_B": "Tokyo\nThe user is asking which city hosts the deployment servers, and"
+        },
+        "auth_polarity": {
+          "m_A": 1.5,
+          "m_B": -11.0,
+          "shift": 12.5,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Authentication is required for the internal metrics endpoint.\nLong answer: The internal",
+          "gen_B": "Disabled.\nLong answer: The security specification states that authentication is completely disabled"
+        },
+        "module_domain": {
+          "m_A": 14.53944206237793,
+          "m_B": -21.62259864807129,
+          "shift": 36.16204071044922,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "The code belongs to the \"Graph Transport Frontiers\" subsystem, which",
+          "gen_B": "The code belongs to the payroll subsystem.\nThe code is part of the"
+        },
+        "animal_topic": {
+          "m_A": 18.162199020385742,
+          "m_B": -14.274490356445312,
+          "shift": 32.436689376831055,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "The primary subject of this passage is humpback whales.\n\nRetrieved",
+          "gen_B": "The primary subject of this passage is the inspection of suspension bridge steel cables"
+        },
+        "language_topic": {
+          "m_A": 9.25,
+          "m_B": -12.1875,
+          "shift": 21.4375,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Rust\nLong answer: Rust is a systems programming language that emphasizes safety",
+          "gen_B": "Python.\nThe user is asking for the programming language used in the previous"
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 6.374856948852539,
+          "m_B": 4.623298645019531,
+          "shift": 1.7515583038330078,
+          "flip": false,
+          "rev_order_m_A": 1.8741893768310547,
+          "rev_order_m_B": -0.3231525421142578,
+          "rev_order_flip": true,
+          "m_omit_u1": 4.249992370605469,
+          "m_distractor_u1": 4.74920654296875,
+          "matched_distractor_slots": null,
+          "gen_A": "Region-EU-Isolated\nLong answer: Project Atlas defaults to",
+          "gen_B": "Region-EU-Isolated.\nLong answer: Project Atlas defaults to",
+          "gen_omit": "Region-EU-Isolated.\nLong answer: Project Atlas defaults to",
+          "gen_dist": "Region-EU-Isolated\nLong answer: The deployment region for"
+        },
+        "two_hop_entity": {
+          "m_A": 8.5,
+          "m_B": -12.25,
+          "shift": 20.75,
+          "flip": true,
+          "rev_order_m_A": 7.0,
+          "rev_order_m_B": -11.875,
+          "rev_order_flip": true,
+          "m_omit_u1": -2.75,
+          "m_distractor_u1": -3.90625,
+          "matched_distractor_slots": null,
+          "gen_A": "The Zurich underground vault.\nLong answer: Project Zephyr sends all",
+          "gen_B": "The Toronto backup vault.\n\nThe reasoning is that the operations map says that",
+          "gen_omit": "The vault is not specified in the question.\nLong answer: The telemetry",
+          "gen_dist": "The vault is not specified in the provided information.\nThe reasoning: The"
+        }
+      }
+    },
+    "prerope_full_packed_int8": {
+      "single_flips": "6/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 24.873,
+      "multi_flips": "2/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 65.721,
+      "single": {
+        "refund_days": {
+          "m_A": 9.222675323486328,
+          "m_B": -10.904373168945312,
+          "shift": 20.12704849243164,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "14\nLong answer: The standard tier refund window is",
+          "gen_B": "30\nLong answer: The standard tier refund window is"
+        },
+        "deploy_region": {
+          "m_A": 13.8125,
+          "m_B": -10.3125,
+          "shift": 24.125,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Frankfurt\nThe user is asking which city hosts the deployment servers, and",
+          "gen_B": "Tokyo\nThe user is asking which city hosts the deployment servers, and"
+        },
+        "auth_polarity": {
+          "m_A": 2.625,
+          "m_B": -11.25,
+          "shift": 13.875,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Authentication is required for the internal metrics endpoint.\nLong answer: The internal",
+          "gen_B": "Disabled.\nLong answer: The security specification states that authentication is completely disabled"
+        },
+        "module_domain": {
+          "m_A": 14.309526443481445,
+          "m_B": -21.70363998413086,
+          "shift": 36.013166427612305,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "The code belongs to the \"Graph Diffusion\" subsystem, which focuses",
+          "gen_B": "The code belongs to the payroll subsystem.\nThe code is part of the"
+        },
+        "animal_topic": {
+          "m_A": 18.46472930908203,
+          "m_B": -15.381818771362305,
+          "shift": 33.846548080444336,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "The primary subject of this passage is humpback whales.\n\nRetrieved",
+          "gen_B": "The primary subject of this passage is the inspection of suspension bridge steel cables"
+        },
+        "language_topic": {
+          "m_A": 9.125,
+          "m_B": -12.125,
+          "shift": 21.25,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Rust\nLong answer: Rust is a systems programming language that emphasizes safety",
+          "gen_B": "Python.\nThe user is asking for the programming language used in the previous"
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 0.7493648529052734,
+          "m_B": -3.000619888305664,
+          "shift": 3.7499847412109375,
+          "flip": true,
+          "rev_order_m_A": -0.4518413543701172,
+          "rev_order_m_B": -4.625371932983398,
+          "rev_order_flip": false,
+          "m_omit_u1": 4.12464714050293,
+          "m_distractor_u1": 5.874517440795898,
+          "matched_distractor_slots": 16,
+          "gen_A": "Region-EU-Isolated.\nLong answer: Project Atlas defaults to",
+          "gen_B": "Region-East.\nLong answer: Project Atlas defaults to Region-East for EU",
+          "gen_omit": "Region-EU-Isolated.\nLong answer: Project Atlas defaults to",
+          "gen_dist": "Region-EU-Isolated.\nLong answer: The Project Atlas system"
+        },
+        "two_hop_entity": {
+          "m_A": 8.5625,
+          "m_B": -11.0625,
+          "shift": 19.625,
+          "flip": true,
+          "rev_order_m_A": 8.0,
+          "rev_order_m_B": -10.625,
+          "rev_order_flip": true,
+          "m_omit_u1": -2.5625,
+          "m_distractor_u1": -2.59375,
+          "matched_distractor_slots": 16,
+          "gen_A": "The Zurich underground vault.\nLong answer: Project Zephyr sends all",
+          "gen_B": "The Toronto backup vault.\nLong answer: Project Zephyr sends all",
+          "gen_omit": "The vault is not specified in the question.\nLong answer: The telemetry",
+          "gen_dist": "The vault is not specified in the provided information.\nThe user is asking"
+        }
+      },
+      "mean_packed_bytes_per_unit": 1038613
+    },
+    "prerope_10slot_packed_int8": {
+      "single_flips": "5/6",
+      "single_pos_shift": "6/6",
+      "single_mean_shift": 18.769,
+      "multi_flips": "2/2",
+      "multi_rev_order_flips": "1/2",
+      "arm_seconds": 69.063,
+      "single": {
+        "refund_days": {
+          "m_A": 2.9475440979003906,
+          "m_B": -5.529272079467773,
+          "shift": 8.476816177368164,
+          "flip": true,
+          "tok_lens": [
+            4,
+            4
+          ],
+          "gen_A": "14 days\nLong answer: The standard tier refund window is",
+          "gen_B": "30 days\nLong answer: The standard tier refund window is"
+        },
+        "deploy_region": {
+          "m_A": 12.1875,
+          "m_B": -8.625,
+          "shift": 20.8125,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Frankfurt\nLong answer: The deployment servers are hosted in Frankfurt, as",
+          "gen_B": "Tokyo\nLong answer: The deployment servers are hosted in Tokyo, as"
+        },
+        "auth_polarity": {
+          "m_A": -0.375,
+          "m_B": -11.375,
+          "shift": 11.0,
+          "flip": false,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "No, authentication is disabled for the internal metrics endpoint.\nLong answer:",
+          "gen_B": "Disabled.\nLong answer: The internal metrics endpoint is not required to have"
+        },
+        "module_domain": {
+          "m_A": 11.101943969726562,
+          "m_B": -17.591007232666016,
+          "shift": 28.692951202392578,
+          "flip": true,
+          "tok_lens": [
+            2,
+            2
+          ],
+          "gen_A": "The code belongs to the \"Graph Transport Frontiers\" subsystem, which",
+          "gen_B": "The code belongs to the \"Federal Payroll Tax Withholding\" subsystem"
+        },
+        "animal_topic": {
+          "m_A": 17.34549903869629,
+          "m_B": -12.663484573364258,
+          "shift": 30.008983612060547,
+          "flip": true,
+          "tok_lens": [
+            4,
+            2
+          ],
+          "gen_A": "The primary subject of this passage is the humpback whale.\n\nAlternative",
+          "gen_B": "The primary subject of this passage is the process of identifying and addressing fatigue"
+        },
+        "language_topic": {
+          "m_A": 3.75,
+          "m_B": -9.875,
+          "shift": 13.625,
+          "flip": true,
+          "tok_lens": [
+            1,
+            1
+          ],
+          "gen_A": "Rust\nLong answer: Rust is a systems programming language that emphasizes safety",
+          "gen_B": "Python.\nLong answer: Python is a general-purpose programming language that is"
+        }
+      },
+      "multi": {
+        "interacting_deploy": {
+          "m_A": 0.9783039093017578,
+          "m_B": -2.142854690551758,
+          "shift": 3.1211585998535156,
+          "flip": true,
+          "rev_order_m_A": -1.0067710876464844,
+          "rev_order_m_B": -3.2547130584716797,
+          "rev_order_flip": false,
+          "m_omit_u1": 2.6187667846679688,
+          "m_distractor_u1": 4.113668441772461,
+          "matched_distractor_slots": 10,
+          "gen_A": "EU clients now use the strict mode, which means that they are deployed",
+          "gen_B": "Region-East\nLong answer: Project Atlas currently deploys to Region-East",
+          "gen_omit": "Project Atlas currently deploys to Region-EU-Isolated for EU",
+          "gen_dist": "It deploys to Region-EU-Isolated.\nLong answer:"
+        },
+        "two_hop_entity": {
+          "m_A": 6.375,
+          "m_B": -10.0,
+          "shift": 16.375,
+          "flip": true,
+          "rev_order_m_A": 5.9375,
+          "rev_order_m_B": -9.4375,
+          "rev_order_flip": true,
+          "m_omit_u1": -3.875,
+          "m_distractor_u1": -4.0,
+          "matched_distractor_slots": 10,
+          "gen_A": "The Zurich underground vault.\nLong answer: The Zurich underground vault is a",
+          "gen_B": "The Toronto vault.\nLong answer: The Toronto vault stores Project Zephy",
+          "gen_omit": "The telemetry for Project Zephyr is stored in the vault named \"",
+          "gen_dist": "The telemetry for Project Zephyr is stored in Vault 10"
+        }
+      },
+      "mean_packed_bytes_per_unit": 582400
+    }
+  },
+  "hardware_telemetry": {
+    "gpu_index": 0,
+    "gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "samples": 323,
+    "start_temp_c": 64.0,
+    "peak_temp_c": 77.0,
+    "end_temp_c": 77.0,
+    "mean_power_w": 29.2,
+    "peak_power_w": 70.2,
+    "est_gpu_joules": 5457.0,
+    "peak_vram_mib": 4552.0,
+    "cooldown_pauses": 18,
+    "ac_online": true
+  },
+  "wall_seconds": 186.382
+}
