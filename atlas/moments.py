@@ -273,11 +273,29 @@ class MomentForest:
 
         A low-mass/empty block abstains instead of clamping its denominator.
         """
+        query_features = _map_one(self.query_map, query_vector, "query_vector")
+        return self.summary_from_features(block_id, query_features)
 
+    def summary_from_features(
+        self, block_id: Hashable, query_features: FloatArray
+    ) -> MomentSummary:
+        """Summarize using one precomputed positive query feature vector.
+
+        This lets a router encode the query once and reuse its features across
+        the nodes it inspects.
+        """
+
+        query_features = np.asarray(query_features, dtype=np.float64)
+        if query_features.shape != (self.query_map.output_dim,):
+            raise ValueError(
+                "query_features must have shape "
+                f"({self.query_map.output_dim},), got {query_features.shape}"
+            )
+        if not np.isfinite(query_features).all() or np.any(query_features <= 0.0):
+            raise ValueError("query_features must be finite and strictly positive")
         moment = self._blocks.get(block_id)
         if moment is None:
             return MomentSummary(value=None, mass=0.0, count=0, abstain=True)
-        query_features = _map_one(self.query_map, query_vector, "query_vector")
         mass = float(np.dot(query_features, moment.mass))
         if moment.count == 0 or mass < self.mass_epsilon:
             return MomentSummary(value=None, mass=mass, count=moment.count, abstain=True)

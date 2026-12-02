@@ -70,6 +70,12 @@ class MomentForestTests(unittest.TestCase):
         self.assertTrue(np.all(result.value >= values.min(axis=0) - 1e-12))
         self.assertTrue(np.all(result.value <= values.max(axis=0) + 1e-12))
 
+        reused = self.forest.summary_from_features("root", query_features)
+        np.testing.assert_array_equal(reused.value, result.value)
+        self.assertEqual(reused.mass, result.mass)
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            self.forest.summary_from_features("root", np.zeros_like(query_features))
+
     def test_add_then_remove_restores_all_ancestor_moments(self) -> None:
         before = {
             block_id: self.forest.block_state(block_id)

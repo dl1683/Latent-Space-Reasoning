@@ -1,0 +1,469 @@
+{
+  "config": {
+    "parent_fanout": 16,
+    "projection_dim": 128,
+    "rbf_features": 32,
+    "route_leaves": 4,
+    "route_parents": 4,
+    "routing_layout_fit_uses_queries_or_qrels": false,
+    "seed": 481516,
+    "target_leaf_size": 64,
+    "top_k_opened": 10
+  },
+  "environment": {
+    "gpu_used": false,
+    "logical_cpu_count": 24,
+    "numpy": "2.5.4",
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.13.14"
+  },
+  "layout": {
+    "active_moment_blocks": 293,
+    "fp64_moment_accumulator_bytes": 9676032,
+    "leaf_count": 274,
+    "leaf_size_max": 172,
+    "leaf_size_median": 61.0,
+    "leaf_size_min": 6,
+    "leaf_size_p95": 116.34999999999997,
+    "parent_count": 18
+  },
+  "limits": [
+    "The vectors were precomputed by a separately recorded Qwen3-Embedding run; this script does not load or call the encoder.",
+    "No graph diffusion, BM25, iterative reseeding, persistent save/reload, or reader is included.",
+    "Centroid and moment arms return the same number of opened pointers (10) but may scan different numbers of projected unit vectors; both counts and route time are reported.",
+    "The random 128-dimensional projection is a control, not a trained low-rank bridge.",
+    "MTEB retrieval qrels are not multi-hop complete-support annotations or zero-overlap bridge labels."
+  ],
+  "paired_stratified_bootstrap_contrasts": {
+    "flat_joint_dense_1024_minus_per_domain_dense_1024": {
+      "all_relevant_at_10": {
+        "mean_delta": -0.006422924901185771,
+        "replicates": 2000,
+        "seed": 481719,
+        "stratified_bootstrap_95pct_ci": [
+          -0.010375494071146246,
+          -0.0029644268774703555
+        ]
+      },
+      "mrr_at_10": {
+        "mean_delta": -0.013428147939017504,
+        "replicates": 2000,
+        "seed": 481717,
+        "stratified_bootstrap_95pct_ci": [
+          -0.017208409796725017,
+          -0.009883084533220404
+        ]
+      },
+      "ndcg_at_10": {
+        "mean_delta": -0.01249814468811723,
+        "replicates": 2000,
+        "seed": 481718,
+        "stratified_bootstrap_95pct_ci": [
+          -0.015514861230219657,
+          -0.00960110236286068
+        ]
+      },
+      "recall_at_10": {
+        "mean_delta": -0.0081879342354689,
+        "replicates": 2000,
+        "seed": 481716,
+        "stratified_bootstrap_95pct_ci": [
+          -0.011669893906990554,
+          -0.004804166097204164
+        ]
+      }
+    },
+    "hierarchical_positive_moment_128_minus_hierarchical_centroid_128": {
+      "all_relevant_at_10": {
+        "mean_delta": -0.006422924901185771,
+        "replicates": 2000,
+        "seed": 481619,
+        "stratified_bootstrap_95pct_ci": [
+          -0.010869565217391304,
+          -0.001976284584980237
+        ]
+      },
+      "candidate_pool_recall": {
+        "mean_delta": -0.007451501052387681,
+        "replicates": 2000,
+        "seed": 481816,
+        "stratified_bootstrap_95pct_ci": [
+          -0.012218921640892654,
+          -0.0031161107669824295
+        ]
+      },
+      "mrr_at_10": {
+        "mean_delta": -0.005496541501976285,
+        "replicates": 2000,
+        "seed": 481617,
+        "stratified_bootstrap_95pct_ci": [
+          -0.009412467061923583,
+          -0.0019299654150197686
+        ]
+      },
+      "ndcg_at_10": {
+        "mean_delta": -0.006155101167835422,
+        "replicates": 2000,
+        "seed": 481618,
+        "stratified_bootstrap_95pct_ci": [
+          -0.00951534662225852,
+          -0.003107691069032487
+        ]
+      },
+      "recall_at_10": {
+        "mean_delta": -0.006831219768320965,
+        "replicates": 2000,
+        "seed": 481616,
+        "stratified_bootstrap_95pct_ci": [
+          -0.011164519065127028,
+          -0.0030249175074389266
+        ]
+      }
+    }
+  },
+  "pin": {
+    "datasets": {
+      "arguana": {
+        "cached_queries": 1406,
+        "corpus_sha256": "c5cb4da0f464e93f19577bf4cfb18e9833c3725da12631eb53554628013b0aa9",
+        "dataset_revision": "c22ab2a51041ffd869aaddef7af8d8215647e41a",
+        "embedding_cache_sha256": "46929398f29bd99e1055b5328cd06ebb6b7e20005d7dfa8622709b8230d89142",
+        "queries_sha256": "963c899dd307c9d32416ef47d0701f0be778daeac610af71d735df0d789371a4",
+        "source_documents": 8674,
+        "test_qrel_rows": 1406,
+        "test_qrel_rows_missing_source_document": 5,
+        "test_qrels_sha256": "391101246d5b5c404222b6ea408fa3924f0b6c6569c99aac028e29c882174b77"
+      },
+      "nfcorpus": {
+        "cached_queries": 3237,
+        "corpus_sha256": "ee3db77bc2183e66b9c114e6eca4adf44de381705b1f8c94de8efdd232f0c4ff",
+        "dataset_revision": "ec0fa4fe99da2ff19ca1214b7966684033a58814",
+        "embedding_cache_sha256": "1ee6745ef6edcfd0bd863ae1bfcd8eec35fa1c3fa2c1131913e8bf284fbecfdf",
+        "queries_sha256": "1b893f53f3f62e8f2949a6db619a9cb058e8d97901a5010e108e60c4ef5fd924",
+        "source_documents": 3633,
+        "test_qrel_rows": 12334,
+        "test_qrel_rows_missing_source_document": 0,
+        "test_qrels_sha256": "2f8df5be92d8b4c4bfe9e348059f8c4e85a1d952f3f501ce86b95e69d4f8226d"
+      },
+      "scifact": {
+        "cached_queries": 1109,
+        "corpus_sha256": "f0d32db0d156b526d75921ed7a76f2cb912902631c87248c5c97c617bad0b60c",
+        "dataset_revision": "d56462d0e63a25450459c4f213e49ffdb866f7f9",
+        "embedding_cache_sha256": "c13c105fe6cd2107a5086aaa92f71c79ae77d3640b60840cc2ab10c0c568a82c",
+        "queries_sha256": "9db7df096f7414435d52bafcbacf814c30cea50eb565c1e8fa6d11440759bba8",
+        "source_documents": 5183,
+        "test_qrel_rows": 339,
+        "test_qrel_rows_missing_source_document": 0,
+        "test_qrels_sha256": "da33fc0edc7447d43908ea92bf11de010e361ac43228295f09bdcd33ce14730c"
+      }
+    },
+    "embedder": "Qwen/Qwen3-Embedding-0.6B",
+    "embedder_revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "evaluable_test_query_count": 2024,
+    "joint_document_count": 17490,
+    "joint_document_key_sha256": "7f61c5446a213ceee43b50553bc62d9e79e9f5afa08daffdc98e5f3bb6657c68",
+    "missing_positive_qrel_rows": {
+      "arguana": 5,
+      "nfcorpus": 0,
+      "scifact": 0
+    },
+    "pin_id": "c5c518c7bce83f821c899656",
+    "query_instruction": "Instruct: Retrieve the passages that together provide evidence for answering the question.\nQuery:"
+  },
+  "results": {
+    "flat_dense_1024": {
+      "attempted_open_pointers": 20240,
+      "candidate_pool_recall_mean": 1.0,
+      "candidate_rows_mean": 17490.0,
+      "metrics_by_dataset": {
+        "arguana": {
+          "all_relevant_at_10": 0.8986438258386866,
+          "mrr_at_10": 0.32859720381133656,
+          "ndcg_at_10": 0.46870698561881674,
+          "query_count": 1401,
+          "recall_at_10": 0.8986438258386866
+        },
+        "nfcorpus": {
+          "all_relevant_at_10": 0.04024767801857585,
+          "mrr_at_10": 0.5120055039559684,
+          "ndcg_at_10": 0.31097240468850973,
+          "query_count": 323,
+          "recall_at_10": 0.15502190363810184
+        },
+        "scifact": {
+          "all_relevant_at_10": 0.7833333333333333,
+          "mrr_at_10": 0.6296137566137565,
+          "ndcg_at_10": 0.6641759288421486,
+          "query_count": 300,
+          "recall_at_10": 0.7958888888888889
+        }
+      },
+      "metrics_macro_query": {
+        "all_relevant_at_10": 0.7445652173913043,
+        "mrr_at_10": 0.4024834917497961,
+        "ndcg_at_10": 0.4725075850884365,
+        "recall_at_10": 0.7647424612360542
+      },
+      "opened_source_bytes": 25630484,
+      "query_route_ms_per_query": 0.6875382902723252,
+      "query_route_seconds": 1.391577499511186,
+      "verified_open_pointers": 20240
+    },
+    "flat_random_basis_128": {
+      "attempted_open_pointers": 20240,
+      "candidate_pool_recall_mean": 1.0,
+      "candidate_rows_mean": 17490.0,
+      "metrics_by_dataset": {
+        "arguana": {
+          "all_relevant_at_10": 0.8236973590292648,
+          "mrr_at_10": 0.2851276865730827,
+          "ndcg_at_10": 0.4162078958412974,
+          "query_count": 1401,
+          "recall_at_10": 0.8236973590292648
+        },
+        "nfcorpus": {
+          "all_relevant_at_10": 0.030959752321981424,
+          "mrr_at_10": 0.4559228954739791,
+          "ndcg_at_10": 0.2545251947819266,
+          "query_count": 323,
+          "recall_at_10": 0.1288454537662982
+        },
+        "scifact": {
+          "all_relevant_at_10": 0.7066666666666667,
+          "mrr_at_10": 0.5521124338624339,
+          "ndcg_at_10": 0.5873194707799414,
+          "query_count": 300,
+          "recall_at_10": 0.7262222222222222
+        }
+      },
+      "metrics_macro_query": {
+        "all_relevant_at_10": 0.6798418972332015,
+        "mrr_at_10": 0.351956874647092,
+        "ndcg_at_10": 0.415768152777768,
+        "recall_at_10": 0.6983615356883305
+      },
+      "opened_source_bytes": 25482201,
+      "query_route_ms_per_query": 0.23986773776270545,
+      "query_route_seconds": 0.48549230123171583,
+      "verified_open_pointers": 20240
+    },
+    "hierarchical_centroid_128": {
+      "attempted_open_pointers": 20240,
+      "candidate_pool_recall_mean": 0.7582988552502324,
+      "candidate_rows_mean": 301.324604743083,
+      "metrics_by_dataset": {
+        "arguana": {
+          "all_relevant_at_10": 0.7715917201998572,
+          "mrr_at_10": 0.26990471658565873,
+          "ndcg_at_10": 0.39204016287739957,
+          "query_count": 1401,
+          "recall_at_10": 0.7715917201998572
+        },
+        "nfcorpus": {
+          "all_relevant_at_10": 0.01238390092879257,
+          "mrr_at_10": 0.34705636640621157,
+          "ndcg_at_10": 0.18590347730943874,
+          "query_count": 323,
+          "recall_at_10": 0.07966003601392345
+        },
+        "scifact": {
+          "all_relevant_at_10": 0.5133333333333333,
+          "mrr_at_10": 0.4350873015873015,
+          "ndcg_at_10": 0.4515272466759314,
+          "query_count": 300,
+          "recall_at_10": 0.5329999999999999
+        }
+      },
+      "metrics_macro_query": {
+        "all_relevant_at_10": 0.6121541501976284,
+        "mrr_at_10": 0.30670054583098066,
+        "ndcg_at_10": 0.3679610994886191,
+        "recall_at_10": 0.625805430648467
+      },
+      "opened_source_bytes": 25492308,
+      "query_route_ms_per_query": 0.07885084111333673,
+      "query_route_seconds": 0.15959410241339356,
+      "verified_open_pointers": 20240
+    },
+    "hierarchical_positive_moment_128": {
+      "attempted_open_pointers": 20240,
+      "candidate_pool_recall_mean": 0.7508473541978447,
+      "candidate_rows_mean": 302.4609683794466,
+      "metrics_by_dataset": {
+        "arguana": {
+          "all_relevant_at_10": 0.76802284082798,
+          "mrr_at_10": 0.2671388350724539,
+          "ndcg_at_10": 0.38905427429819783,
+          "query_count": 1401,
+          "recall_at_10": 0.76802284082798
+        },
+        "nfcorpus": {
+          "all_relevant_at_10": 0.01238390092879257,
+          "mrr_at_10": 0.34576637672612903,
+          "ndcg_at_10": 0.18236240885536498,
+          "query_count": 323,
+          "recall_at_10": 0.07710155672264904
+        },
+        "scifact": {
+          "all_relevant_at_10": 0.4866666666666667,
+          "mrr_at_10": 0.41230952380952385,
+          "ndcg_at_10": 0.42775748083069326,
+          "query_count": 300,
+          "recall_at_10": 0.5063333333333333
+        }
+      },
+      "metrics_macro_query": {
+        "all_relevant_at_10": 0.6057312252964426,
+        "mrr_at_10": 0.30120400432900435,
+        "ndcg_at_10": 0.3618059983207836,
+        "recall_at_10": 0.6189742108801461
+      },
+      "opened_source_bytes": 25469914,
+      "query_route_ms_per_query": 1.1055885863365245,
+      "query_route_seconds": 2.2377112987451255,
+      "verified_open_pointers": 20240
+    },
+    "per_domain_dense_1024": {
+      "attempted_open_pointers": 20240,
+      "candidate_pool_recall_mean": 1.0,
+      "candidate_rows_mean": 7352.091403162055,
+      "metrics_by_dataset": {
+        "arguana": {
+          "all_relevant_at_10": 0.9000713775874375,
+          "mrr_at_10": 0.32934072034714434,
+          "ndcg_at_10": 0.46960880953051637,
+          "query_count": 1401,
+          "recall_at_10": 0.9000713775874375
+        },
+        "nfcorpus": {
+          "all_relevant_at_10": 0.04953560371517028,
+          "mrr_at_10": 0.5713548577325667,
+          "ndcg_at_10": 0.36179985663569636,
+          "query_count": 323,
+          "recall_at_10": 0.17320264324364068
+        },
+        "scifact": {
+          "all_relevant_at_10": 0.81,
+          "mrr_at_10": 0.6528373015873016,
+          "ndcg_at_10": 0.6895610040738714,
+          "query_count": 300,
+          "recall_at_10": 0.8248888888888889
+        }
+      },
+      "metrics_macro_query": {
+        "all_relevant_at_10": 0.7509881422924901,
+        "mrr_at_10": 0.4159116396888136,
+        "ndcg_at_10": 0.48500572977655376,
+        "recall_at_10": 0.772930395471523
+      },
+      "opened_source_bytes": 25688432,
+      "query_route_ms_per_query": 0.31658334914882935,
+      "query_route_seconds": 0.6407646986772306,
+      "verified_open_pointers": 20240
+    }
+  },
+  "schema": "atlas-m1-joint-mteb-router-pilot-v1",
+  "scope": "One query-blind in-memory index over a joint three-domain corpus. Cached Qwen3 vectors, randomized low-rank values, centroid and positive-moment hierarchy are compared on held-out public test qrels.",
+  "timing_repeats": [
+    {
+      "build_seconds": {
+        "load_local_inputs": 0.7906945999711752,
+        "moment_build": 0.7028752000187524,
+        "positive_map_fit": 0.06818109995219857,
+        "query_blind_random_projection_and_clustering": 0.2234122000518255
+      },
+      "query_route_ms_per_query": {
+        "flat_dense_1024": 0.6699742586098855,
+        "flat_random_basis_128": 0.2302913533122437,
+        "hierarchical_centroid_128": 0.07679461456790176,
+        "hierarchical_positive_moment_128": 1.0765272235737564,
+        "per_domain_dense_1024": 0.3002897727329895
+      }
+    },
+    {
+      "build_seconds": {
+        "load_local_inputs": 0.768793800030835,
+        "moment_build": 0.7479541999637149,
+        "positive_map_fit": 0.06750350003130734,
+        "query_blind_random_projection_and_clustering": 0.22657599998638034
+      },
+      "query_route_ms_per_query": {
+        "flat_dense_1024": 0.6838891796527059,
+        "flat_random_basis_128": 0.2388200106507852,
+        "hierarchical_centroid_128": 0.07838493020028951,
+        "hierarchical_positive_moment_128": 1.093483597510439,
+        "per_domain_dense_1024": 0.3100492588999928
+      }
+    },
+    {
+      "build_seconds": {
+        "load_local_inputs": 0.79125530004967,
+        "moment_build": 0.7702208000118844,
+        "positive_map_fit": 0.06874259997857735,
+        "query_blind_random_projection_and_clustering": 0.2356893999967724
+      },
+      "query_route_ms_per_query": {
+        "flat_dense_1024": 0.6875382902723252,
+        "flat_random_basis_128": 0.23986773776270545,
+        "hierarchical_centroid_128": 0.07885084111333673,
+        "hierarchical_positive_moment_128": 1.1055885863365245,
+        "per_domain_dense_1024": 0.31658334914882935
+      }
+    }
+  ],
+  "timing_seconds": {
+    "load_local_inputs": 0.79125530004967,
+    "moment_build": 0.7702208000118844,
+    "positive_map_fit": 0.06874259997857735,
+    "query_blind_random_projection_and_clustering": 0.2356893999967724
+  },
+  "timing_summary": {
+    "load_local_inputs": {
+      "max": 0.79125530004967,
+      "median": 0.7906945999711752,
+      "min": 0.768793800030835
+    },
+    "moment_build": {
+      "max": 0.7702208000118844,
+      "median": 0.7479541999637149,
+      "min": 0.7028752000187524
+    },
+    "positive_map_fit": {
+      "max": 0.06874259997857735,
+      "median": 0.06818109995219857,
+      "min": 0.06750350003130734
+    },
+    "query_blind_random_projection_and_clustering": {
+      "max": 0.2356893999967724,
+      "median": 0.22657599998638034,
+      "min": 0.2234122000518255
+    },
+    "query_route_ms_per_query": {
+      "flat_dense_1024": {
+        "max": 0.6875382902723252,
+        "median": 0.6838891796527059,
+        "min": 0.6699742586098855
+      },
+      "flat_random_basis_128": {
+        "max": 0.23986773776270545,
+        "median": 0.2388200106507852,
+        "min": 0.2302913533122437
+      },
+      "hierarchical_centroid_128": {
+        "max": 0.07885084111333673,
+        "median": 0.07838493020028951,
+        "min": 0.07679461456790176
+      },
+      "hierarchical_positive_moment_128": {
+        "max": 1.1055885863365245,
+        "median": 1.093483597510439,
+        "min": 1.0765272235737564
+      },
+      "per_domain_dense_1024": {
+        "max": 0.31658334914882935,
+        "median": 0.3100492588999928,
+        "min": 0.3002897727329895
+      }
+    }
+  }
+}
