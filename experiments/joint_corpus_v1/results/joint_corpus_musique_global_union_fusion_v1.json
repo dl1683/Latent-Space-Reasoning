@@ -167425,14 +167425,15 @@
       ]
     }
   },
-  "implementation_sha256": "e9f48d6a0adb9e125fb1b7c1cea05b81649a6f246bf367ff333bd036d5b1ca8a",
+  "implementation_sha256": "9d2b7678c4093f02c3b08ef681f6f83f48bda799c0bfc68a3f28fd18771452f7",
   "retrieval_protocol": {
     "arms": [
       "full-precision normalized Qwen dot-product ranking",
       "frozen rank-128 PCA ranking using fp16 document codes",
-      "unweighted reciprocal-rank fusion of the dense and PCA top-depth lists"
+      "unweighted reciprocal-rank fusion of the dense and PCA lists"
     ],
     "candidate_universe": "one global unique union of paragraphs from all screened task pools",
+    "evaluation_status": "Exploratory follow-up on public MuSiQue development data; support qrels had already been examined in preceding experiments.",
     "labels_to_ranker": false,
     "metric_limit": "Known-support recall only. Cross-task union documents without a task qrel are unjudged, not negatives.",
     "rank_depth_per_arm": 512,
@@ -167444,9 +167445,11 @@
       20,
       100
     ],
-    "rrf_exactness": "Exact through every reported cutoff: documents outside both rank_depth lists score zero; at least rank_depth distinct candidates score positively.",
+    "rrf_exactness": "Exact for the specified truncated-list score through every reported cutoff: documents outside both rank_depth lists are assigned zero; at least rank_depth distinct candidates have positive scores. This differs from ordinary full-list RRF because rank-depth tail items are omitted.",
+    "rrf_full_list": false,
+    "rrf_variant": "zero-tail truncated-list reciprocal-rank fusion; omitted documents receive zero",
     "tie_break": "ascending global document ID after RRF score",
-    "uncertainty": "10,000 paired support-title connected-component bootstrap replicates for RRF minus dense at all reported cutoffs."
+    "uncertainty": "10,000 paired support-title connected-component bootstrap replicates; nominal pointwise 95% intervals with no simultaneous or family-wise adjustment across cutoffs and outcomes."
   },
   "runtime": {
     "device": "cuda",
@@ -167455,10 +167458,10 @@
     "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
     "maximum_gpu_temperature_c": 57,
     "peak_cuda_bytes": 1191568384,
-    "ranking_seconds": 0.9979885999928229,
-    "total_seconds": 14.224207299994305
+    "ranking_seconds": 0.9652626999886706,
+    "total_seconds": 13.337506699957885
   },
   "schema": "lsr-joint-corpus-musique-global-union-fusion-v1",
-  "scope": "fixed-rank global RRF of dense Qwen and the frozen PCA map on the source-disjoint MuSiQue paragraph union",
+  "scope": "zero-tail truncated-list RRF of dense Qwen and the frozen PCA map on the source-disjoint MuSiQue paragraph union",
   "status": "completed"
 }

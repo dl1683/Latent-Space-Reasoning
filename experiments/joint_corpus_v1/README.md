@@ -1072,20 +1072,24 @@ if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $e
 ## Fixed dense-plus-map rank fusion
 
 The global-union run above shows that rank-128 PCA alone is a weaker global
-ranker. This follow-up tests one conventional way it might still help: combine
-the full dense-Qwen and frozen-map rankings with unweighted reciprocal-rank
-fusion (RRF), with the constant fixed at 60 before looking at support labels.
-The map is therefore an additional vote; dense search remains available.
+ranker. This exploratory follow-up tests one conventional way it might still
+help: combine the dense-Qwen and frozen-map rankings with unweighted
+reciprocal-rank fusion (RRF), with the constant fixed at 60 before evaluating
+this fusion run. The MuSiQue qrels had already been examined in the preceding
+experiment, so this is not a blind confirmation or untouched holdout. The map
+is an additional vote; dense search remains available.
 
 For each question, both arms rank the same entire 19,122-passage union and
-return their top 512 IDs. RRF uses 1/(60 + one-based rank). The reported top
-100 is exact: any passage outside both top-512 lists has zero fusion score,
-while at least 512 passages have positive scores. Ties are broken by global
-document ID. Support labels are mapped only after all rankings are frozen.
-There is no learned fusion weight, query-specific candidate restriction, or
-answer generation.
+return their top 512 IDs. Truncated-list RRF uses 1/(60 + one-based rank) for
+items in those lists and assigns zero score outside their union. The reported
+top 100 is exact for this specified truncated-list score: at least 512
+passages have positive scores. This is not ordinary full-list RRF, which
+would retain nonzero contributions from ranks beyond 512. Ties are broken by
+global document ID. Support labels are mapped only after all rankings are
+frozen. There is no learned fusion weight, query-specific candidate
+restriction, or answer generation.
 
-| Cutoff | Dense known-support recall, micro | Dense+map RRF recall, micro | Dense query-macro recall | RRF query-macro recall | Dense complete-support rate | RRF complete-support rate | RRF overlap with dense top-k |
+| Cutoff | Dense known-support recall, micro | Dense+map RRF recall, micro | Dense query-macro recall | RRF query-macro recall | Dense complete-known-support rate | RRF complete-known-support rate | RRF overlap with dense top-k |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4 | 0.4530 | 0.3902 | 0.4832 | 0.4221 | 0.1293 | 0.0921 | 0.7153 |
 | 8 | 0.5415 | 0.4776 | 0.5726 | 0.5107 | 0.2173 | 0.1693 | 0.7272 |
@@ -1093,16 +1097,17 @@ answer generation.
 | 20 | 0.6362 | 0.5882 | 0.6643 | 0.6178 | 0.3305 | 0.2806 | 0.7410 |
 | 100 | 0.7754 | 0.7495 | 0.7928 | 0.7710 | 0.5366 | 0.5007 | 0.7833 |
 
-The paired support-title-cluster bootstrap estimates query-macro support
+The nominal, pointwise paired support-title-cluster bootstrap estimates query-macro support
 recall changes of -0.0611 at k=4 (95% interval -0.0748 to -0.0518), -0.0619
 at k=8 (-0.0743 to -0.0489), -0.0516 at k=16 (-0.0602 to -0.0421),
 -0.0465 at k=20 (-0.0564 to -0.0380), and -0.0218 at k=100 (-0.0269 to
 -0.0118). At k=20, complete-known-support
 changes by -0.0498 (-0.0657 to -0.0368); at k=100 it changes by -0.0359
 (-0.0472 to -0.0162). These conditional intervals use 315 connected support
-title components, the largest containing 673 of the 2,227 tasks.
+title components, the largest containing 673 of the 2,227 tasks. These are
+pointwise intervals, not simultaneous intervals across cutoffs and outcomes.
 
-This fixed equal-vote fusion is a negative result: it harms known-support
+This fixed equal-vote truncated-list fusion is a negative result: it harms known-support
 retrieval at every tested cutoff. The map's lower-quality ranks displace too
 many dense-ranked passages. It does not rule out using a locally rendered
 map to orient search before the harness uses its full search budget; it only
@@ -1111,7 +1116,7 @@ this test. Cross-task passages remain unjudged, so these figures do not
 measure precision or answer quality. The preceding section's development-set,
 pretraining-exposure, and text-only source-screen qualifications apply here.
 
-The run reused the pinned embedding cache and took 14.2 seconds including
+The run reused the pinned embedding cache and took 13.3 seconds including
 setup, with 1.19 GB peak CUDA allocation and 57 C maximum GPU temperature.
 To reproduce the fusion result, use the same pinned data and local model/map
 artifacts as above:
@@ -1122,6 +1127,90 @@ $resultPath = Join-Path $env:TEMP ("joint_corpus_musique_global_fusion_{0}.json"
 $expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
 if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
 .\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_global_union_fusion_eval `
+  --dataset $datasetPath `
+  --output $resultPath `
+  --device cuda
+~~~
+
+### Full-list RRF check
+
+Review correctly distinguished truncated-list fusion from ordinary RRF over
+every item. I reran the evaluator with all 19,122 document ranks per arm; the
+separate receipt is
+`results/joint_corpus_musique_global_union_full_rrf_v1.json`. This is ordinary
+unweighted full-list RRF with constant 60. At k=20 it produces the same
+results as the top-512-truncated variant: 0.5882 micro support recall versus
+0.6362 for dense, and complete-known-support 0.2806 versus 0.3305. At k=100,
+full-list RRF reaches 0.7511 micro recall versus 0.7754 dense; query-macro
+delta is -0.0203 (nominal pointwise 95% interval -0.0254 to -0.0108).
+Complete-known-support is 0.5038 versus 0.5366, a delta of -0.0328
+(-0.0437 to -0.0141). Full-list RRF overlaps 78.4% of dense top-100 items.
+Thus accounting for the rank tails changes little and does not reverse the
+result. The same-qrel exploratory and unjudged-cross-task qualifications
+above apply.
+
+The full-list run took 23.7 seconds total, including 10.4 seconds for ranking,
+reused cached embeddings, peaked at 1.19 GB of CUDA allocation, and reached
+57 C. Reproduce it by setting the rank depth to the pinned union size:
+
+~~~powershell
+$datasetPath = Join-Path $env:TEMP 'lsr_joint_corpus_musique_transfer_v1\musique_ans_v1.0_dev.jsonl'
+$resultPath = Join-Path $env:TEMP ("joint_corpus_musique_global_full_rrf_{0}.json" -f [guid]::NewGuid().ToString('N'))
+$expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
+if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_global_union_fusion_eval `
+  --dataset $datasetPath `
+  --output $resultPath `
+  --rank-depth 19122 `
+  --device cuda
+~~~
+
+## Corpus-fitted rank-128 PCA control
+
+The frozen map was fit on other corpora. To separate transfer mismatch from a
+rank-128 dot-product limitation, this exploratory control refits the same PCA
+map on the 19,122 indexed MuSiQue passage embeddings. Fit input is restricted
+to those document vectors: no MuSiQue question vector, support annotation, or
+qrel enters mean/covariance/eigenvector fitting. The fit uses the same target
+documents the index would store, so this is a transductive index-build
+diagnostic, not an independent held-out test. The support labels were already
+examined in the preceding experiments; the comparison is exploratory.
+
+| Cutoff | Dense known-support recall, micro | Frozen cross-corpus PCA | Target-corpus PCA | Dense query-macro recall | Target-corpus query-macro recall | Dense complete-known-support rate | Target-corpus complete-known-support rate | Target PCA overlap with dense top-k |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 0.6362 | 0.5091 | 0.5508 | 0.6643 | 0.5842 | 0.3305 | 0.2618 | 0.6664 |
+| 100 | 0.7754 | 0.6775 | 0.7293 | 0.7928 | 0.7518 | 0.5366 | 0.4899 | 0.7074 |
+
+Fitting on the indexed corpus improves on the frozen PCA map: target-minus-
+frozen query-macro recall is +0.0413 at k=20 (nominal pointwise 95% interval
++0.0257 to +0.0531) and +0.0480 at k=100 (+0.0328 to +0.0604). Complete-support
+rates improve by +0.0530 at k=20 (+0.0295 to +0.0679) and +0.0804 at k=100
+(+0.0520 to +0.1131). Yet target-fitted PCA still trails dense: target-minus-
+dense query-macro recall is -0.0802 at k=20 (-0.0918 to -0.0618) and -0.0410
+at k=100 (-0.0500 to -0.0265); complete-support changes are -0.0687
+(-0.0842 to -0.0477) and -0.0467 (-0.0629 to -0.0211). Intervals use the
+same 315 connected support-title components (largest: 673 tasks), are
+conditional on this slice, and are pointwise rather than simultaneous.
+
+The target fit explains 65.44% of variance in the indexed document embeddings
+and takes 0.31 seconds. This suggests corpus-specific fitting recovers some
+of the lost retrieval signal, but variance-preserving rank-128 PCA still does
+not preserve enough query-local discrimination to match dense retrieval on
+this diagnostic. It does not show the best possible learned joint embedding,
+test Atlas orientation, or answer quality. The cross-task-unjudged and public
+development-set limitations above still apply.
+
+The run reused the cached embeddings, took 13.6 seconds total, peaked at 1.19
+GB CUDA allocation, and reached 52 C. Its result receipt includes the target
+map's document-ID hash, task-level outcomes, bootstrap contrasts, and
+implementation hash. To reproduce:
+
+~~~powershell
+$datasetPath = Join-Path $env:TEMP 'lsr_joint_corpus_musique_transfer_v1\musique_ans_v1.0_dev.jsonl'
+$resultPath = Join-Path $env:TEMP ("joint_corpus_musique_global_target_pca_{0}.json" -f [guid]::NewGuid().ToString('N'))
+$expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
+if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_global_union_target_pca_eval `
   --dataset $datasetPath `
   --output $resultPath `
   --device cuda

@@ -1,9 +1,9 @@
 """Test whether a frozen low-rank map adds signal to global dense retrieval.
 
 The evaluator uses a fixed RRF constant and no relevance-guided tuning. Each
-arm first returns its top ``rank_depth`` documents. Fusion is exact through the
-requested cutoff because every document outside both truncated lists has zero
-RRF score, while at least ``rank_depth`` documents have a positive score.
+arm returns its top ``rank_depth`` documents. The default depth measures
+zero-tail truncated-list RRF. Setting depth to the global corpus size measures
+ordinary full-list RRF over that complete finite corpus.
 """
 from __future__ import annotations
 
@@ -55,7 +55,11 @@ def _rrf_topk(
     top_k: int,
     constant: int = RRF_CONSTANT,
 ) -> np.ndarray:
-    """Return exact global RRF top-k, with document ID as deterministic tie-break."""
+    """Return exact top-k under supplied-list RRF with deterministic ties.
+
+    IDs and ranks omitted from the supplied lists contribute zero. Supplying
+    complete rankings over the corpus therefore gives ordinary full-list RRF.
+    """
     if first.ndim != 2 or second.shape != first.shape:
         raise ValueError("RRF inputs must be equal-shaped query-by-rank matrices")
     if constant < 0 or top_k <= 0 or top_k > first.shape[1]:
@@ -193,6 +197,7 @@ def run(
     ))
     if len(input_to_union) < rank_depth:
         raise ValueError("global union is smaller than the registered RRF rank depth")
+    full_list_rrf = rank_depth == len(input_to_union)
     query_vectors = np.stack([
         inputs.dataset.query_vectors[query_vector_index[task_id]] for task_id in task_ids
     ]).astype(np.float32, copy=False)
@@ -301,7 +306,9 @@ def run(
     result = {
         "schema": "lsr-joint-corpus-musique-global-union-fusion-v1",
         "status": "completed",
-        "scope": "fixed-rank global RRF of dense Qwen and the frozen PCA map on the source-disjoint MuSiQue paragraph union",
+        "scope": ("full-list RRF of dense Qwen and the frozen PCA map over the complete source-disjoint MuSiQue union"
+                  if full_list_rrf else
+                  "zero-tail truncated-list RRF of dense Qwen and the frozen PCA map on the source-disjoint MuSiQue paragraph union"),
         "data": {
             "dataset": "dgslibisey/MuSiQue/musique_ans_v1.0_dev.jsonl",
             "dataset_revision": DATASET_REVISION,
@@ -336,15 +343,22 @@ def run(
             "candidate_universe": "one global unique union of paragraphs from all screened task pools",
             "arms": ["full-precision normalized Qwen dot-product ranking",
                      "frozen rank-128 PCA ranking using fp16 document codes",
-                     "unweighted reciprocal-rank fusion of the dense and PCA top-depth lists"],
+                     "unweighted reciprocal-rank fusion of the dense and PCA lists"],
             "rrf_constant": RRF_CONSTANT,
             "rank_depth_per_arm": rank_depth,
             "rrf_cutoffs": list(CUTOFFS),
-            "rrf_exactness": "Exact through every reported cutoff: documents outside both rank_depth lists score zero; at least rank_depth distinct candidates score positively.",
+            "rrf_full_list": full_list_rrf,
+            "rrf_variant": ("ordinary full-list reciprocal-rank fusion over every document in the global union"
+                            if full_list_rrf else
+                            "zero-tail truncated-list reciprocal-rank fusion; omitted documents receive zero"),
+            "rrf_exactness": ("Exact full-list RRF over the complete finite global union; every document has a rank in both input lists."
+                              if full_list_rrf else
+                              "Exact for the specified truncated-list score through every reported cutoff: documents outside both rank_depth lists are assigned zero; at least rank_depth distinct candidates have positive scores. This differs from ordinary full-list RRF because rank-depth tail items are omitted."),
             "tie_break": "ascending global document ID after RRF score",
             "labels_to_ranker": False,
             "metric_limit": "Known-support recall only. Cross-task union documents without a task qrel are unjudged, not negatives.",
-            "uncertainty": "10,000 paired support-title connected-component bootstrap replicates for RRF minus dense at all reported cutoffs.",
+            "evaluation_status": "Exploratory follow-up on public MuSiQue development data; support qrels had already been examined in preceding experiments.",
+            "uncertainty": "10,000 paired support-title connected-component bootstrap replicates; nominal pointwise 95% intervals with no simultaneous or family-wise adjustment across cutoffs and outcomes.",
         },
         "group_results": {
             "source_disjoint": {
