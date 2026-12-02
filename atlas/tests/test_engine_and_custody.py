@@ -720,6 +720,25 @@ class TestSaveReloadParity(unittest.TestCase):
         self.assertEqual(_view_digest(snap), before)
         _assert_moment_state(self, snap, moments_before)
 
+    def test_mutable_candidate_shares_columns_until_first_write(self) -> None:
+        enc = HashingEncoder(dim=32, seed=13)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")],
+            enc,
+        )
+        before = snap._Zb.copy()
+        with snap._lock:
+            candidate = snap._fork_mutable()
+
+        self.assertIs(candidate._X, snap._X)
+        self.assertIs(candidate._Zb, snap._Zb)
+        self.assertIs(candidate._adj_dst, snap._adj_dst)
+        self.assertIs(candidate.postings, snap.postings)
+        candidate._own("_Zb")
+        self.assertIsNot(candidate._Zb, snap._Zb)
+        np.testing.assert_array_equal(snap._Zb, before)
+        np.testing.assert_array_equal(candidate._Zb, before)
+
     def test_p0_maintain_edge_failure_preserves_snapshot_head_and_save(self) -> None:
         enc = HashingEncoder(dim=32, seed=9)
         snap = AtlasSnapshot.build_from_sources(
