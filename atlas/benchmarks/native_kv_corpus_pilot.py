@@ -442,6 +442,7 @@ def main() -> int:
     parser.add_argument("--scope", default="both", choices=("corpus", "oracle", "both"))
     parser.add_argument("--max-new-tokens", type=int, default=14)
     parser.add_argument("--max-burst-s", type=float, default=150.0)
+    parser.add_argument("--arms-per-burst", type=int, default=4)
     parser.add_argument("--cooldown-s", type=float, default=20.0, help="Rest between thermal bursts")
     parser.add_argument("--bank-dir", type=Path, default=None, help="Persist the bank here (default: temp dir)")
     parser.add_argument("--output", type=Path, default=None)
@@ -456,6 +457,7 @@ def main() -> int:
         scopes=scopes,
         max_new_tokens=args.max_new_tokens,
         max_burst_s=args.max_burst_s,
+        arms_per_burst=max(1, args.arms_per_burst),
         cooldown_s=args.cooldown_s,
         bank_dir=args.bank_dir,
     )
