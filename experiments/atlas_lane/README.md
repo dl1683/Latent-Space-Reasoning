@@ -1,54 +1,67 @@
-# Atlas lane: canonical index
+# Atlas lane: what we are trying to build, and where it stands (2026-12-01)
 
-The atlas lane designs a whole-corpus latent map that guides a harness. Its headline proof is that the map leads the harness to (nearly) everything relevant. The lane is **design-first**: no system is built until the D5 gate in [DESIGN_PROGRAM.md](DESIGN_PROGRAM.md) passes. Large data, encodings and indexes live outside git in `C:/Users/devan/lsr_atlas_data/`. The shared encodings cache is `enc/CORPUS/ENCODER/`.
+All work in this lane is STOPPED. No agents, GPU jobs or recurring jobs are running. This file is the handoff.
 
-Status as of 2026-12-01, about 07:10 UTC. RUNNING means a delegated task currently owns the folder. Do not edit a RUNNING folder.
+## The goal, stated simply
 
-## Control documents
+**A latent atlas of the whole corpus.**
+1. Ingest the entire corpus once, into a persistent latent representation. Everything persistent lives in the latent state; otherwise it is only a context map.
+2. A harness (an agent) asks the atlas a question, in 3–4 phrasings, and gets back a natural-language map: what knowledge exists, how it is organized (themes, document families, editions, current versus withdrawn), the corpus's own terms, where to look, and what seems absent.
+3. The harness then searches knowing what to look for, instead of searching blind, and answers with exact citations.
 
-| Item | Purpose | Status | Results |
-|---|---|---|---|
-| [PLAN.md](PLAN.md) | Owner framing, lessons from Sutra, benchmark suite, process | Framing is current. Its build-first ordering is superseded by DESIGN_PROGRAM | — |
-| [DESIGN_PROGRAM.md](DESIGN_PROGRAM.md) | **Authoritative process**: non-negotiables, phases D1–D5, roles, fast track and evaluation policy | Live; currently in phase D2 | — |
-| [OWNER_IDEAS.md](OWNER_IDEAS.md) | Owner design inputs that every derivation, probe and review must consider: GLiNER-family extractors, Laya decision models, WSP | Live | — |
-| [PEERS.md](PEERS.md) | Log of what the other agents on this branch have shipped (issue #6) | Live, updated hourly by the coordinator | Pointers to `experiments/joint_*` |
-| [GLINER_NATIVE_INGESTION_REVIEW.md](GLINER_NATIVE_INGESTION_REVIEW.md) | Peer contribution (dl1683): GLiNER span-readout seam and a proposed cache test | Source review only, not executed | In the file |
+**Success:** the harness grounds better and finds the relevant evidence, including evidence that shares no words with the question. The bar is "the shape of a valuable answer". Token savings are a bonus.
 
-## Phase D1: derivations ([derivations/](derivations/))
+## Owner rules (chronological, binding)
+- **Everything is the atlas.** No side components that do not contribute to it. Build it whole, evaluate it all together, iterate.
+- **No cloud model reads the map at serve time.** The map is produced locally from the latent state: deterministic rendering, or a small local model. A cloud model may only be an offline teacher.
+- **Co-evolve** a learned latent corpus state and a small local reader that consumes it directly, trained together offline. Use weight-space programming (closed-form or grafted weights) first, then training.
+- **Map first, then the full search budget.** The comparison is search-only (blind) against atlas-then-search at the same budget. There is no no-corpus arm.
+- **The harness may query the atlas several times.** The map does not need to be perfect in one shot.
+- **Accept weaknesses and work around them.** For example, flag "which rule currently applies" as *verify* instead of forcing a fix.
+- **Grading is blind and reference-free:** grounded, reasonable, expert-quality. Answers need not match a gold answer.
+- **Keep it simple.** Do not over-build.
+- **Training needs clean adversarial review rounds first.** Each run is at most 1 GPU-hour, with 4 GPU-hours in total. **Used: 0.**
 
-| File | Author | Status |
+## What exists (read these)
+
+**Latent atlas library:** `atlas/` (README.md)
+- builds a 3-level latent region hierarchy over pretrained unit embeddings, with document envelopes (title, type, date, status);
+- versioned, hash-pinned snapshots with safe publishing;
+- map_many(phrasings), computed in latent space, plus verified open(pointer);
+- 17/17 tests passing.
+
+**Other components:**
+
+| Component | Where | What it does |
 |---|---|---|
-| DERIVE_opus.md | Opus v1 | DONE |
-| DERIVE_agy.md | Antigravity v1 | DONE |
-| COORDINATOR.md | Coordinator: Latent Corpus Field. §4 lists the empirical questions the D2 probes answer | DONE |
-| DERIVE_codex.md | Codex (senior architect) | DONE |
-| DERIVE_opus_v2.md | Opus v2, fully latent revision | DONE |
-| DERIVE_agy_v2.md | Antigravity v2 | DONE, untracked |
+| Closed-form map scorers | `atlas/learn/` | Region ranker, usefulness scorer and term selector, refit from loop logs. Some do NOT generalize on the leakage-free folds; see `reviews/agy_review_20261201T2248Z.md`. |
+| Map interpreter | `atlas/interpret/` | Cloud backends are now forbidden at serve time (OWNER_RULE.md). The local backend OOMed. |
+| Co-evolution | `coevolve/` | Design, WSP-init (37/72 against flat dense 38/72) and training plan. Review round 1 was BLOCKED: the latent state has a structural ceiling against frozen dense. A redesign was in progress when work stopped. |
+| Harness and evaluation | `e2e0/` | REPORT.md (iteration 1), REPORT_ITER2.md and REPORT_ITER3.md. |
+| Grader | `atlas/grade.py` | |
+| Task sets | `tasks/` | icici (local-only), irys (golden questions), code and dolphin, plus the Stage 0 and RFC revision panels in `e2e0/`. |
+| Precomputed encodings | `precompute/MANIFEST.json` | The data lives outside git. |
 
-## Phase D2: design probes ([probes/](probes/))
+**History:** older plans, reviews, sentinel checks and design rounds were deleted at the owner's request (2026-12-01). They remain in git history. Lessons: INSIGHTS.md.
 
-| Folder | Questions | Status | Results |
-|---|---|---|---|
-| [probes/space/](probes/space/) | P1 dense proposal space; P5 hashed key channel | DONE | [REPORT.md](probes/space/REPORT.md). BGE-small found 28/65 zero-overlap obligations and 486/612 localized obligations at 100 reads; P5 kept 289/289. Per-task data is in `lsr_atlas_data/probes/space/` |
-| [probes/ops/](probes/ops/) | P2, P3, P4, P6 latent operators | RUNNING (lsr_probe_ops) | `results/*.json`; no REPORT.md yet |
-| [probes/extract_decide/](probes/extract_decide/) | P7 extractors, P8 decider, P9 proposal | RUNNING (lsr_probe_extract_decide) | [REPORT.md](probes/extract_decide/REPORT.md), `p7_*.json`, `p8_*.json` |
-| [probes/low_rank_operator_and_stopping/](probes/low_rank_operator_and_stopping/) | Peer probe (dl1683): compressed operators; falsifies the span-residual stopping certificate | DONE (peer) | [REPORT.md](probes/low_rank_operator_and_stopping/REPORT.md), results.json |
+## Results so far
 
-## Fast track: the Atlas Reader ([reader/](reader/))
-
-| Item | Purpose | Status | Results |
-|---|---|---|---|
-| reader.py, smoke.py, PROTOCOL.md, FREEZE.json, S0_FREEZE.json, SMOKE.json | Laya/ModernBERT backbone reading atlas soft tokens, with a per-region decision head; SMOKE panel (72 tasks) | RUNNING (lsr_atlas_reader) | [PROGRESS.md](reader/PROGRESS.md) |
-| WSP_ADDENDUM.md (owner), WSP_PROTOCOL.md and wsp.py (written by lsr_atlas_reader), `wsp/` (lsr_reader_wsp) | Zero-SGD weight-space-programming arm, and the SGD and WSP-initialized arms | RUNNING (both tasks) | `reader/wsp/REPORT.md` when written |
-
-## Support
-
-| Item | Purpose | Status |
+| Iteration | Change | Atlas against blind search (W–T–L) |
 |---|---|---|
-| [bench/](bench/) | Shared corpus loaders (`loaders.py`, `schema.py`) for DolphinBench, Loong, filings, MuSiQue EVAL80 and ICICI. space, ops, extract_decide and reader import them | Kept for the probes. The original build task (lsr_bench) stopped; the running probes have uncommitted edits in it |
-| [training/LEDGER.md](training/LEDGER.md) | Training budget: 4 GPU-h cap, at most 1 GPU-h per run, full adversarial review first | 0.0 GPU-h used |
-| `sentinel/` | Hourly eval sentinel reports, `SENTINEL_<UTC>.md` | RUNNING (lsr_sentinel); the folder is created on the first report |
-| `reviews/` | D4 adversarial design reviews | Empty; reserved |
-| `design/` | D3 synthesis `design/DESIGN.md` | Not started |
+| 1 | First run. Bug: the writer never saw the map. | Invalid |
+| 2 | Writer sees the map; all six panels | 15–40–32 |
+| 3 | Learned scorers and a cleaner map. But the map got only leftover search slots (a placebo, per review). | 11–29–10 (9.28 against 9.36) |
+| 4 | Map first, full budget, locally rendered map | Not run (stopped) |
 
-Hygiene notes and proposed moves: [HYGIENE.md](HYGIENE.md).
+**What the results say:**
+- **The answers are useful.** About 3 in 4 atlas-arm answers score 7/10 or better.
+- **Strongest real signal:** on code, where map-guided search actually had budget, atlas beat search 12–0–5, with +45% cited-evidence recall.
+- **Weak spots:** ICICI current-versus-withdrawn authority, and DolphinBench.
+
+## The honest gap
+The pipeline works end to end, and its answers have the shape of valuable answers. But the latent layer is shallow (clustering of off-the-shelf embeddings), and the atlas does not yet beat blind search. The next step was a **properly map-first evaluation** (iteration 4) and a **co-evolved latent state plus local reader** that carries what frozen embeddings cannot: passage identity, relation and authority links, and scalable memory.
+
+## Related work in the Sutra project (moonshot-sutra repository)
+- **SONAR pretrained codec:** round trip at 0.97 semantic fidelity. Exact facts need exact storage: gist memory recalled 0/18 planted facts. `astra/aof2/experiments/f3_pretrained_codec/REPORT.md` and `f2_hybrid_memory/REPORT.md`.
+- **Weight-space programming method and history:** `astra/lm/wsp/README.md`.
+- **Orchestration tooling:** the delegate runner, GPU queue, thermal guard and clock-cap setup are in `astra/tools/`. The full operating handoff, including the recurring jobs, is in that repository (`astra/LSR_ATLAS_HANDOFF.md`).
