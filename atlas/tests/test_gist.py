@@ -2,10 +2,12 @@
 
 Hermetic: a seeded in-memory 4-layer Qwen3 (real transformers modules, no downloads) + a
 byte-level stub tokenizer; CUDA is hidden. Covers the LoRA-OFF bit-identity / memory_off
-invariant, gradient flow (only LoRA/<MEM>/projector move; checkpointing replays LoRA state),
-nested prefix + random-slot selection, INT8 parity and byte accounting, recursive rollups
-(gradient flow, deterministic keys, bounded-length gist trees), fail-closed adapter /
-bank persistence, single-file atomic checkpoints, the long-unit episode generator (constant-length
+invariant, gradient flow (only LoRA/<MEM>/[UNIT_SEP]/low-rank projector move; checkpointing
+replays LoRA state), same-bank paired-unknown loss + fractal recon schedule, nested prefix +
+random-slot selection (slice before dequantize, [UNIT_SEP] layout), INT8 parity and byte
+accounting, recursive rollups (gradient flow, deterministic keys, bounded-length and batched
+bit-exact gist trees), fail-closed adapter / bank persistence, single-file atomic checkpoints
+(config mismatch fails closed without mutation), the 70% duty rest, the long-unit episode generator (constant-length
 withdrawal), negation/contradiction-safe grading, episode-clustered paired stats, the GPU lock,
 the SDPA probe CPU path, and the CLI (--smoke / --probe-only).
 """
@@ -144,8 +146,46 @@ class GradientFlowTests(unittest.TestCase):
             self.assertTrue(torch.equal(p, base[n]), n)
         moved = [not torch.equal(a, b.detach()) for a, b in zip(before, gm.trainable_parameters())]
         self.assertTrue(any(moved))
-        self.assertFalse(torch.equal(before[-4], gm.mem_queries.detach()))  # mem_queries moved
+        n_lora = len(gm.lora_parameters())
+        self.assertFalse(torch.equal(before[n_lora], gm.mem_queries.detach()))  # mem_queries moved
+        self.assertFalse(torch.equal(before[n_lora + 1], gm.unit_sep.detach()))  # [UNIT_SEP] moved
+        self.assertFalse(torch.equal(before[n_lora + 3], gm.projector.up.detach()))  # low-rank up moved
         self.assertLess(losses[-1], losses[0])
+
+    def test_paired_unknown_and_recon_schedule(self) -> None:
+        self.assertEqual([T.recon_weight_for_m(m, 0.5) for m in T.M_CHOICES], [0.0, 0.05, 0.5, 0.5])
+        gm = _gm()
+        ep = T.make_episode("train", 0)
+        wd = T.withdraw(ep)
+        for e, m, want in ((ep, 8, 2), (wd, 8, 1), (ep, 16, 3), (wd, 32, 2)):
+            calls: list[int] = []
+            real = gm.target_loss
+            with mock.patch.object(gm, "target_loss", side_effect=lambda x, t: calls.append(len(t)) or real(x, t)):
+                loss, ans, rec = T.gist_step_loss(gm, e, m, 0)
+            self.assertEqual(len(calls), want, (e.variant, m))  # m=8 skips the recon reader forward
+            if m == 8:
+                self.assertTrue(torch.equal(loss, ans))
+                self.assertEqual(float(rec), 0.0)
+        # factual: the same-bank dead-end CE is averaged in on the EXACT same slots (one encoder pass)
+        enc_calls: list[int] = []
+        real_enc = gm.encode_slots
+        with torch.no_grad(), mock.patch.object(gm, "encode_slots",
+                                                side_effect=lambda u: enc_calls.append(len(u)) or real_enc(u)):
+            _l, ans, _r = T.gist_step_loss(gm, ep, 8, 0)
+            slots = real_enc([gm.token_ids(u, max_length=256) for u in ep.units])
+            stop = list(gm.stop_ids[:1])
+            mem = [slots[i] for i in range(T.N_UNITS)]
+            dep = T.dead_end_query_episode(ep)
+            want = 0.5 * (gm.target_loss(gm.compose_inputs(mem, T.query_suffix(ep), prefix_k=8),
+                                         gm.token_ids(ep.answer) + stop)
+                          + gm.target_loss(gm.compose_inputs(mem, T.query_suffix(dep), prefix_k=8),
+                                           gm.token_ids(T.UNKNOWN) + stop))
+        self.assertEqual(enc_calls, [T.N_UNITS])
+        torch.testing.assert_close(ans, want)
+        ids = [gm.token_ids(u, max_length=256) for u in ep.units]
+        with torch.no_grad():
+            torch.testing.assert_close(T.gist_step_loss(gm, ep, 16, 1, unit_ids=ids)[0],
+                                       T.gist_step_loss(gm, ep, 16, 1)[0])  # pre-tokenized == inline
 
     def test_gradient_checkpointing_replays_lora_state(self) -> None:
         ep = T.make_episode("train", 1)
@@ -181,22 +221,37 @@ class FractalSlotTests(unittest.TestCase):
         self.assertEqual((u.n_slots, u.hidden_size, u.n_raw_tokens), (64, HIDDEN, len(UNIT.encode())))
         self.assertEqual(u.unit_key, G.unit_key_for(UNIT))
         fixed = len(gm.sink_ids) + len(gm.token_ids(SUFFIX))
+        s = len(gm.sink_ids)
+        sep = gm.unit_sep.detach().to(gm.dtype)[0]
         for k in T.M_CHOICES:
             x = gm.compose_inputs([u, u, u], SUFFIX, prefix_k=k)
-            self.assertEqual(tuple(x.shape), (1, fixed + 3 * k, HIDDEN))
-            s = len(gm.sink_ids)
+            self.assertEqual(tuple(x.shape), (1, fixed + 3 * (k + 1), HIDDEN))  # +1 [UNIT_SEP] per unit
             torch.testing.assert_close(x[0, s : s + k].float(), u.slots()[:k].to(x.dtype).float())
+            for j in range(3):  # [sink, u0, SEP, u1, SEP, u2, SEP, suffix]
+                self.assertTrue(torch.equal(x[0, s + (j + 1) * (k + 1) - 1], sep))
             self.assertTrue(torch.equal(u.prefix(k).slots_q, u.slots_q[:k]))
+            for int8 in (True, False):  # slice-before-dequantize == dequantize-then-slice, bit-exact
+                self.assertTrue(torch.equal(u.slots(use_int8=int8, prefix_k=k), u.slots(use_int8=int8)[:k]))
         idx = sorted(random.Random(T.RAND_SLOT_SEED).sample(range(64), 16))
         x = gm.compose_inputs([u], SUFFIX, slot_indices=idx)
-        s = len(gm.sink_ids)
         torch.testing.assert_close(x[0, s : s + 16].float(), u.slots()[idx].float())
+        self.assertTrue(torch.equal(u.slots(use_int8=True, slot_indices=idx), u.slots(use_int8=True)[idx]))
+        self.assertTrue(torch.equal(gm.compose_inputs([], SUFFIX), gm.compose_embeds([gm.sink_ids, gm.token_ids(SUFFIX)])))
         for bad in ({"prefix_k": 65}, {"prefix_k": 0}, {"slot_indices": [1, 1]}, {"slot_indices": [64]}):
             with self.assertRaises(ValueError):
                 gm.compose_inputs([u], SUFFIX, **bad)
 
     def test_untrained_gists_on_embedding_manifold_and_batch_parity(self) -> None:
         gm = _gm(2)
+        h = torch.randn(5, HIDDEN, generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():  # zero-init up/bias: step-0 projector is exactly RMS-matched h
+            torch.testing.assert_close(gm.projector(h), h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-6)
+                                       * gm.embed_rms, rtol=0.0, atol=0.0)
+        self.assertEqual((gm.projector.rank, gm.geometry()["proj_rank"]), (HIDDEN, HIDDEN))  # min(256, H)
+        big = G._GistProjector(2560, 1.0, torch.device("cpu"), generator=torch.Generator().manual_seed(0))
+        n_big = sum(p.numel() for p in big.parameters())
+        self.assertEqual((big.rank, n_big), (256, 2 * 256 * 2560 + 2 * 2560))
+        self.assertGreater(2560 * 2560 / n_big, 4.9)  # ~5x fewer params than the full [H, H] residual
         u = gm.encode_unit(UNIT)
         rms = u.slots().pow(2).mean(dim=-1).sqrt()
         self.assertTrue(torch.isfinite(u.slots()).all())
@@ -248,8 +303,11 @@ class RollupTests(unittest.TestCase):
         (out * w).sum().backward()  # RMS-normalized output: a plain norm loss has ~zero gradient
         self.assertGreater(sum(float(m.lora_B.grad.abs().sum()) for m in gm.lora.values()), 0.0)
         self.assertGreater(sum(float(m.lora_A.grad.abs().sum()) for m in gm.lora.values()), 0.0)
-        for p in gm.memory_parameters():
+        proj = gm.projector
+        for p in (gm.mem_queries, proj.up, proj.bias, proj.gain):
             self.assertTrue(torch.isfinite(p.grad).all() and float(p.grad.abs().sum()) > 0.0)
+        self.assertEqual(float(proj.down.grad.abs().sum()), 0.0)  # up == 0 at init gates down's gradient
+        self.assertIsNone(gm.unit_sep.grad)  # [UNIT_SEP] is reader-side only, never in the encoder
         self.assertGreater(float(live.grad[:4].abs().sum()), 0.0)  # tensor children keep their graph
         self.assertEqual(float(live.grad[4:].abs().sum()), 0.0)  # unselected slots never enter
         for _n, p in gm.base_named_parameters():
@@ -292,14 +350,17 @@ class RollupTests(unittest.TestCase):
         hook = gm.model.model.register_forward_pre_hook(
             lambda _m, _a, kw: lengths.append(int(kw["inputs_embeds"].shape[1])), with_kwargs=True)
         try:
-            tree = G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4)
+            tree = G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4, batch_size=1)
+            n_unbatched = len(lengths)
+            G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4)  # default batch_size=4
         finally:
             hook.remove()
         self.assertEqual([len(lv) for lv in tree.levels], [10, 4, 2])
         self.assertEqual(len(tree.levels), 3)
         self.assertTrue(lengths)
         self.assertLessEqual(max(lengths), 3 * 4 + gm.n_slots)
-        self.assertEqual(len(lengths), 4 + 2)  # one bounded encoder call per parent
+        self.assertEqual(n_unbatched, 4 + 2)  # batch_size=1: one bounded encoder call per parent
+        self.assertEqual(len(lengths) - n_unbatched, 1 + 1)  # batch_size=4: one call per level
         self.assertEqual(tree.levels[0], tuple(leaves))
         self.assertEqual(tree.children_of(1, 0), (0, 1, 2))
         self.assertEqual(tree.children_of(1, 3), (9,))
@@ -315,11 +376,24 @@ class RollupTests(unittest.TestCase):
         self.assertEqual([len(lv) for lv in G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4, max_levels=2).levels],
                          [10, 4])
         self.assertEqual(len(G.build_gist_tree(gm, leaves[:3], fanout=3, prefix_k=4).levels), 1)
-        for kw in ({"fanout": 1}, {"prefix_k": 0}, {"prefix_k": self.N_SLOTS + 1}, {"max_levels": 0}):
+        for kw in ({"fanout": 1}, {"prefix_k": 0}, {"prefix_k": self.N_SLOTS + 1}, {"max_levels": 0},
+                   {"batch_size": 0}):
             with self.assertRaises(ValueError):
                 G.build_gist_tree(gm, leaves, **kw)
         with self.assertRaises(ValueError):
             G.build_gist_tree(gm, [])
+
+    def test_batched_tree_matches_unbatched_encode_rollup_bit_for_bit(self) -> None:
+        gm, leaves = self.gm, self.leaves
+        for fanout in (2, 3):  # 3 -> ragged last group (right-padded after its <MEM> block)
+            tree = G.build_gist_tree(gm, leaves, fanout=fanout, prefix_k=4, batch_size=2)
+            for lv in range(1, len(tree.levels)):
+                below = tree.levels[lv - 1]
+                for i, got in enumerate(tree.levels[lv]):
+                    ref = gm.encode_rollup(below[i * fanout:(i + 1) * fanout], prefix_k=4)
+                    self.assertEqual((got.unit_key, got.n_raw_tokens), (ref.unit_key, ref.n_raw_tokens))
+                    self.assertTrue(torch.equal(got.slots_q, ref.slots_q), (fanout, lv, i))
+                    self.assertTrue(torch.equal(got.slots_s, ref.slots_s), (fanout, lv, i))
 
 
 class PersistenceTests(unittest.TestCase):
@@ -329,9 +403,14 @@ class PersistenceTests(unittest.TestCase):
             p = Path(d) / "adapter.safetensors"
             info = gm.save_adapter(p)
             self.assertEqual(info["adapter_sha256"], gm.adapter_sha256())
+            self.assertTrue({"mem_queries", "unit_sep", "proj.down", "proj.up", "proj.bias", "proj.gain"}
+                            <= set(gm.adapter_state()))
+            self.assertNotIn("proj.weight", gm.adapter_state())
             with torch.no_grad():
                 gm.mem_queries.add_(1.0)
-                gm.projector.weight.add_(0.5)
+                gm.unit_sep.add_(1.0)
+                gm.projector.up.add_(0.5)
+                gm.projector.down.add_(0.5)
             self.assertNotEqual(gm.adapter_sha256(), info["adapter_sha256"])
             self.assertEqual(gm.load_adapter(p), info["adapter_sha256"])
             self.assertEqual(gm.adapter_sha256(), info["adapter_sha256"])
@@ -402,6 +481,39 @@ class PersistenceTests(unittest.TestCase):
             G._atomic_save({"param.w": w.detach()}, stem.with_suffix(".safetensors"), {"format": "gist-ckpt-v1"})
             with self.assertRaises(RuntimeError):  # old/foreign format fails closed
                 T.load_checkpoint(stem, {"w": w2}, opt2)
+
+    def test_checkpoint_config_mismatch_fails_closed_without_mutation(self) -> None:
+        w = torch.nn.Parameter(torch.randn(4, 3))
+        opt = torch.optim.AdamW([w], lr=1e-2)
+        opt.zero_grad()
+        w.pow(2).sum().backward()
+        opt.step()
+        cfg = {"steps": 3, "generator": T.GENERATOR_VERSION, "lr": 1e-2}
+        with tempfile.TemporaryDirectory() as d:
+            stem = Path(d) / "c_ckpt"
+            T.save_checkpoint(stem, {"w": w}, opt, {"step": 1, "losses": [1.0], "config": cfg})
+            live = torch.nn.Parameter(torch.full((4, 3), 7.0))
+            live_opt = torch.optim.AdamW([live], lr=5e-3)
+            for bad in ({**cfg, "generator": "gist-gen-v2:stale"}, {**cfg, "steps": 4}, {}):
+                with self.assertRaisesRegex(RuntimeError, "config differs"):
+                    T.load_checkpoint(stem, {"w": live}, live_opt, expected_config=bad)
+                self.assertTrue(torch.equal(live, torch.full((4, 3), 7.0)))  # live weights untouched
+                self.assertEqual((dict(live_opt.state), live_opt.param_groups[0]["lr"]), ({}, 5e-3))
+            with self.assertRaisesRegex(RuntimeError, "shape/dtype"):  # shape mismatch: also no mutation
+                T.load_checkpoint(stem, {"w": torch.nn.Parameter(torch.zeros(3, 4))}, live_opt, expected_config=cfg)
+            self.assertEqual(T.load_checkpoint(stem, {"w": live}, live_opt, expected_config=cfg)["step"], 1)
+            self.assertTrue(torch.equal(live, w))
+        self.assertTrue(T.GENERATOR_VERSION.startswith("gist-gen-v3-rel3-paired:"))
+
+    def test_duty_rest_caps_sustained_duty_at_70_percent(self) -> None:
+        with mock.patch.object(T.time, "sleep") as sleep:
+            self.assertEqual(T._duty_rest(None, 100.0, 25.0), 0.0)  # CPU: no guard, no rest
+            sleep.assert_not_called()
+            self.assertEqual(T._duty_rest(object(), 10.0, 25.0), 25.0)  # short burst: cooldown floor
+            rest = T._duty_rest(object(), 175.0, 25.0)
+            self.assertAlmostEqual(rest, 75.0)
+            self.assertLessEqual(175.0 / (175.0 + rest), T.DUTY_CYCLE + 1e-12)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [25.0, rest])
 
 
 class GeneratorTests(unittest.TestCase):
@@ -561,7 +673,13 @@ class CpuDryRunTests(unittest.TestCase):
             self.assertEqual(res["verdict"]["verdict"], "smoke_not_admissible")
             self.assertEqual(set(res["paired_vs_gist_m16"]), set(T.ARMS) - {T.PRIMARY})
             self.assertAlmostEqual(res["arms"]["gist_m16"]["mean_positions"] - res["arms"]["memory_off"]["mean_positions"],
-                                   16 * T.N_UNITS, delta=0.2)  # 8 units in every variant (no length cue)
+                                   17 * T.N_UNITS, delta=0.2)  # 8 x (16 slots + [UNIT_SEP]) in every variant
+            self.assertIn("paired_same_bank_both_correct", res["verdict"])
+            self.assertEqual(res["verdict"]["paired_same_bank_both_correct"],
+                             res["paired_same_bank_diagnostic"]["arms"][T.PRIMARY]["both_correct"])
+            for stem in ("gist_ckpt", "soft_ckpt"):  # generator provenance bound into both configs
+                hdr, _t = G._read_safetensors(Path(d) / "dry" / f"{stem}.safetensors")
+                self.assertEqual(json.loads(hdr["ckpt_meta"])["config"]["generator"], T.GENERATOR_VERSION)
             self.assertEqual(res["sdpa_probe"], {"device": "cpu", "skipped": True, "ok": True})
             self.assertEqual(res["rand16_slot_subsets"], T.rand16_subsets())
             self.assertEqual(set(res["rand16_by_subset"]), {"0", "1"})  # 2 episodes -> subsets 0, 1
@@ -601,8 +719,8 @@ class CliTests(unittest.TestCase):
         args = T.build_parser().parse_args(["--smoke"])
         self.assertEqual({k: getattr(args, k) for k in T.SMOKE_PRESET}, T.SMOKE_PRESET)
         self.assertEqual(args.run_name, "sprint_g_smoke")
-        self.assertEqual(T.SMOKE_PRESET, {"steps": 20, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
-                                          "eval_items_per_burst": 12, "save_every": 10, "pace_every": 5})
+        self.assertEqual(T.SMOKE_PRESET, {"steps": 40, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
+                                          "eval_items_per_burst": 12, "save_every": 20, "pace_every": 5})
         args = T.build_parser().parse_args(["--smoke", "--steps", "7", "--run-name", "custom"])
         self.assertEqual((args.steps, args.soft_prompt_steps, args.run_name), (7, 10, "custom"))  # explicit flag wins
         full = T.build_parser().parse_args(["--eval-episodes", "96"])

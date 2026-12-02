@@ -184,8 +184,8 @@ class _EnginePinState:
         default_idf = math.log(max(self.epoch_unit_count, 2) + 1.0)
         scored = []
         for token in set(tokens):
-            plist = self.postings.get(token)
-            if not plist or len(plist) > self.posting_df_cap:
+            df = _posting_len(self.postings, token)  # O(1): never materializes the posting
+            if df == 0 or df > self.posting_df_cap:
                 continue
             idf = self.idf_epoch.get(token, default_idf)
             if idf > 0.0:
@@ -274,6 +274,20 @@ class _FrozenPostings(Mapping[str, tuple[tuple[int, float], ...]]):
 
     def __contains__(self, term: object) -> bool:
         return term in self._frozen.postings
+
+    def posting_len(self, term: str) -> int:
+        """O(1) posting length without materializing it (withdrawals delete their postings, so
+        the stored list holds active units only)."""
+        return len(self._frozen.postings.get(term, ()))
+
+
+def _posting_len(postings: Mapping[str, Sequence[tuple[int, float]]], term: str) -> int:
+    """O(1) posting length for `_FrozenPostings`; `len(get(term))` for any other mapping."""
+    fn = getattr(postings, "posting_len", None)
+    if fn is not None:
+        return int(fn(term))
+    plist = postings.get(term)
+    return len(plist) if plist else 0
 
 
 def _ro_view(array: np.ndarray) -> np.ndarray:
@@ -1016,8 +1030,12 @@ class Atlas:
         q_sig = state.compute_sparse_sig(q_toks)
         lex_hits: dict[int, float] = defaultdict(float)
         for term, wq in q_sig.items():
+            # Cap check in O(1) BEFORE materializing; each accepted posting is materialized once.
+            df = _posting_len(state.postings, term)
+            if df == 0 or df > state.posting_df_cap:
+                continue
             plist = state.postings.get(term)
-            if not plist or len(plist) > state.posting_df_cap:
+            if not plist:
                 continue
             for uid, posted_weight in plist:
                 if uid in active_set:

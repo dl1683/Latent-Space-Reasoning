@@ -39,6 +39,8 @@ from atlas.engine import (
     sync_tier1,
 )
 from atlas.chunk import tokenize_generic
+from atlas.custody import Pin
+from atlas import engine as engine_mod
 from atlas import snapshot as snapshot_mod
 from atlas.kv_reader import (
     CHAT_QUERY_TAIL,
@@ -452,6 +454,43 @@ class OpenExistingTests(unittest.TestCase):
             with self.assertRaises(BankConflict):
                 s1.withdraw(s1.head(), [victim])
             self.assertNotIn(sha, KvBankStore.open_existing(d).revoked())
+
+    def test_refresh_invalidates_inflight_read_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            s1 = KvBankStore(d, fingerprint=FP)
+            s2 = KvBankStore.open_existing(d)
+            pub = s1._pub
+            seen: list[int] = []
+
+            def fn(bp: BankPin) -> int:
+                seen.append(bp.generation)
+                if len(seen) == 1:  # another process jumps HEAD 2 generations / 2 epochs; we refresh mid-read
+                    for _ in range(2):
+                        s2.publish(s2.head(), epoch_id=s2.head().epoch_id + 1)
+                    self.assertEqual(s1.refresh().generation, 2)
+                return bp.generation
+
+            res = s1.read(fn)
+            self.assertIs(s1._pub, pub)  # ONE publication, advanced in place (never replaced)
+            self.assertEqual(seen, [0, 2])  # the stale-pinned attempt was retried, not returned
+            self.assertEqual((res.partial, res.value, res.version, res.epoch, res.attempts), (False, 2, 2, 2, 2))
+
+            def churn(bp: BankPin) -> int:  # head changes during BOTH attempts -> fail closed
+                s2.publish(s2.head())
+                s1.refresh()
+                return bp.generation
+
+            res = s1.read(churn)
+            self.assertEqual((res.partial, res.value, res.version), (True, None, 4))
+            self.assertEqual(s1.refresh().generation, 4)  # same HEAD: no-op
+            head = pub.head()
+            with self.assertRaises(ValueError):  # adoption is monotone (version up, epoch never down)
+                pub.adopt(head, Pin(head.epoch - 1, head.version + 1, head.payload))
+            with self.assertRaises(ValueError):
+                pub.adopt(head, Pin(head.epoch, head.version, head.payload))
+            self.assertFalse(pub.adopt(Pin(head.epoch, head.version, head.payload),
+                                       Pin(head.epoch, head.version + 1, head.payload)))  # stale expected: no CAS
+            self.assertIs(pub.head(), head)
 
     def test_withdraw_keeps_writer_lock_through_revocation_and_head_publish(self) -> None:
         atlas = _atlas()
@@ -1252,6 +1291,41 @@ class SigTwoHopTests(unittest.TestCase):
             self.assertNotIn("latent_clue", plain["funnel"])
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.main(["orient", str(atl), QUERY, "--sig-2hop", "--deep", "--kv-model", "fake"])
+
+
+class FrozenPostingsCapTests(unittest.TestCase):
+    def test_oversized_posting_rejected_in_o1_without_materializing(self) -> None:
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        state = engine_mod._capture_engine_pin(_atlas().snapshot)
+        hot = {i: 1.0 for i in range(10_000)}
+        fake = SimpleNamespace(postings={"hot": hot, "rare": {1: 0.5}})
+        fp = engine_mod._FrozenPostings(fake, frozenset(range(10_000)))
+        self.assertEqual((fp.posting_len("hot"), fp.posting_len("rare"), fp.posting_len("absent")), (10_000, 1, 0))
+        capped = replace(state, postings=fp, posting_df_cap=64, idf_epoch={"hot": 5.0, "rare": 3.0})
+        with mock.patch.object(engine_mod._FrozenPostings, "__getitem__",
+                               side_effect=AssertionError("posting materialized")) as getitem:
+            sig = capped.compute_sparse_sig(["hot", "rare", "absent", "hot"])
+        getitem.assert_not_called()  # cap check never builds the 10,000-entry tuple
+        self.assertEqual(sig, {"rare": 1.0})
+        plain = replace(capped, postings={"hot": tuple(hot.items()), "rare": ((1, 0.5),)})  # custom-dict fallback
+        self.assertEqual(plain.compute_sparse_sig(["hot", "rare"]), {"rare": 1.0})
+
+    def test_orient_materializes_each_accepted_posting_once(self) -> None:
+        atlas = _atlas()
+        terms: list[str] = []
+        real = engine_mod._FrozenPostings.__getitem__
+
+        def spy(self, term):
+            terms.append(term)
+            return real(self, term)
+
+        with mock.patch.object(engine_mod._FrozenPostings, "__getitem__", spy):
+            res = atlas.orient(QUERY, k=4, n_seeds=4, steps=0, transport_quota=0, empty_seed_floor=0.0)
+        self.assertTrue(res.pointers)
+        self.assertTrue(terms)  # sparse matching ran
+        self.assertEqual(len(terms), len(set(terms)))  # no posting materialized twice
 
 
 # --------------------------------------------------------------------------- 11. reader refresh

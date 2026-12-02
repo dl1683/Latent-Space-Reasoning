@@ -3,11 +3,12 @@
 One model in VRAM plays both roles:
   - Encoder (LoRA ON): a unit's token embeddings followed by `n_slots` learned `<MEM>` query
     embeddings run through the model once; the final hidden states at the `<MEM>` positions go
-    through a small residual projector whose output is RMS-matched to `embed_tokens`, so gists
-    live on the reader's input manifold from step 0.
-  - Reader (LoRA OFF): `<|im_start|>user\\n` sink + every unit's first `prefix_k` slots + query
-    suffix as `inputs_embeds`; all units attend jointly across every layer at ~16x fewer
-    positions than raw text (m=16 for ~256-token units).
+    through a zero-init low-rank residual projector whose output is RMS-matched to
+    `embed_tokens`, so gists live on the reader's input manifold from step 0.
+  - Reader (LoRA OFF): `<|im_start|>user\\n` sink + every unit's first `prefix_k` slots, each
+    followed by one learned `[UNIT_SEP]` embedding, + query suffix as `inputs_embeds`; all units
+    attend jointly across every layer at ~15x fewer positions than raw text (m=16 + 1 separator
+    for ~256-token units). No gists -> no separator.
 Slots are nested ("fractal"/Matryoshka): training samples a random prefix length, so the first k
 slots of a 64-slot gist are themselves a usable k-slot gist.
 Recursive rollups (`encode_rollup`, `build_gist_tree`) feed children's prefix slots back through
@@ -128,17 +129,29 @@ class LoRALinear(nn.Module):
 
 
 class _GistProjector(nn.Module):
-    """z = h + W h + b (W, b zero-init) -> RMS-normalize -> per-channel gain (init = embed RMS)."""
+    """Low-rank residual bottleneck: z = h + up(down(h)) + b -> RMS-normalize -> per-channel gain.
 
-    def __init__(self, hidden: int, embed_rms: float, device: torch.device) -> None:
+    `down` [r, H] is kaiming-uniform, `up` [H, r] and `b` are zero-init and `gain` starts at the
+    embedding RMS, so at step 0 the output is exactly the RMS-matched `h` (same as a zero-init
+    full [H, H] residual) with ~H/(2r)x fewer parameters to overfit.
+    """
+
+    def __init__(self, hidden: int, embed_rms: float, device: torch.device, *, generator: torch.Generator,
+                 rank: int | None = None) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.zeros((hidden, hidden), device=device, dtype=torch.float32))
+        self.rank = int(min(256, hidden) if rank is None else rank)
+        if not 1 <= self.rank <= hidden:
+            raise ValueError(f"projector rank must be in [1, {hidden}]")
+        bound = 1.0 / float(hidden) ** 0.5  # kaiming_uniform(a=sqrt(5)) bound, as LoRA A
+        down = (torch.rand((self.rank, hidden), generator=generator) * 2.0 - 1.0) * bound
+        self.down = nn.Parameter(down.to(device, torch.float32))
+        self.up = nn.Parameter(torch.zeros((hidden, self.rank), device=device, dtype=torch.float32))
         self.bias = nn.Parameter(torch.zeros(hidden, device=device, dtype=torch.float32))
         self.gain = nn.Parameter(torch.full((hidden,), float(embed_rms), device=device, dtype=torch.float32))
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         h = h.float()
-        z = h + F.linear(h, self.weight, self.bias)
+        z = h + F.linear(F.linear(h, self.down), self.up, self.bias)
         return z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.gain
 
 
@@ -189,11 +202,19 @@ class GistUnit:
     def hidden_size(self) -> int:
         return int(self.slots_q.shape[1])
 
-    def slots(self, *, use_int8: bool = False) -> torch.Tensor:
-        """Float32 slots: dequantized INT8, or BF16 when present and `use_int8` is False."""
+    def slots(self, *, use_int8: bool = False, prefix_k: int | None = None,
+              slot_indices: Sequence[int] | None = None) -> torch.Tensor:
+        """Float32 slots: dequantized INT8, or BF16 when present and `use_int8` is False.
+
+        `prefix_k` / `slot_indices` (see `select_slots`) select rows BEFORE dequantizing or
+        upcasting, so only the read slots are materialized in float32."""
+        if prefix_k is None and slot_indices is None:
+            sel: slice | torch.Tensor = slice(None)
+        else:
+            sel = _slot_selector(self.n_slots, prefix_k=prefix_k, slot_indices=slot_indices)
         if use_int8 or self.slots_bf16 is None:
-            return dequantize_slots(self.slots_q, self.slots_s)
-        return self.slots_bf16.float()
+            return dequantize_slots(self.slots_q[sel], self.slots_s[sel])
+        return self.slots_bf16[sel].float()
 
     def packed_bytes(self, k: int | None = None) -> int:
         return packed_bytes(self.n_slots if k is None else k, self.hidden_size)
@@ -224,16 +245,22 @@ def unit_key_for(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def select_slots(x: torch.Tensor, *, prefix_k: int, slot_indices: Sequence[int] | None) -> torch.Tensor:
-    n = int(x.shape[0])
+def _slot_selector(n: int, *, prefix_k: int | None, slot_indices: Sequence[int] | None) -> slice | torch.Tensor:
+    """Validated row selector over `n` slots: the nested prefix `[:prefix_k]`, or (taking
+    precedence) unique explicit `slot_indices` as a CPU long tensor."""
     if slot_indices is None:
-        if not 1 <= prefix_k <= n:
+        if prefix_k is None or not 1 <= int(prefix_k) <= n:
             raise ValueError(f"prefix_k={prefix_k} outside [1, {n}]")
-        return x[:prefix_k]
+        return slice(0, int(prefix_k))
     idx = [int(i) for i in slot_indices]
     if not idx or len(set(idx)) != len(idx) or min(idx) < 0 or max(idx) >= n:
         raise ValueError(f"slot_indices must be unique and within [0, {n})")
-    return x[torch.tensor(idx, dtype=torch.long, device=x.device)]
+    return torch.tensor(idx, dtype=torch.long)
+
+
+def select_slots(x: torch.Tensor, *, prefix_k: int, slot_indices: Sequence[int] | None) -> torch.Tensor:
+    sel = _slot_selector(int(x.shape[0]), prefix_k=prefix_k, slot_indices=slot_indices)
+    return x[sel] if isinstance(sel, slice) else x[sel.to(x.device)]
 
 
 # --------------------------------------------------------------------------- safetensors I/O
@@ -405,7 +432,10 @@ class GistMemory:
             raise ValueError("no LoRA target modules found")
         mem = torch.randn((self.n_slots, self.hidden_size), generator=g) * self.embed_rms
         self.mem_queries = nn.Parameter(mem.to(self.device, torch.float32))
-        self.projector = _GistProjector(self.hidden_size, self.embed_rms, self.device)
+        self.projector = _GistProjector(self.hidden_size, self.embed_rms, self.device, generator=g)
+        # learned [UNIT_SEP] reader embedding placed after every unit's slots (explicit unit boundaries)
+        sep = torch.randn((1, self.hidden_size), generator=g) * self.embed_rms
+        self.unit_sep = nn.Parameter(sep.to(self.device, torch.float32))
         self._lora_on = False
         self.sink_ids = self.token_ids(sink_prefix)
         self.stop_ids = self._stop_ids()
@@ -416,7 +446,8 @@ class GistMemory:
         return [p for m in self.lora.values() for p in (m.lora_A, m.lora_B)]
 
     def memory_parameters(self) -> list[nn.Parameter]:
-        return [self.mem_queries, *self.projector.parameters()]
+        """`<MEM>` queries, `[UNIT_SEP]`, then projector down/up/bias/gain (fixed order)."""
+        return [self.mem_queries, self.unit_sep, *self.projector.parameters()]
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return self.lora_parameters() + self.memory_parameters()
@@ -560,12 +591,42 @@ class GistMemory:
         for group in child_groups:
             parts = []
             for c in group:
-                x = c.slots(use_int8=use_int8) if isinstance(c, GistUnit) else c
-                if x.ndim != 2 or int(x.shape[1]) != self.hidden_size:
-                    raise ValueError(f"child gist must be [n, {self.hidden_size}]")
-                parts.append(select_slots(x, prefix_k=prefix_k, slot_indices=None).to(self.device, self.dtype))
+                if isinstance(c, GistUnit):  # slice the prefix BEFORE dequantizing
+                    if c.hidden_size != self.hidden_size:
+                        raise ValueError(f"child gist must be [n, {self.hidden_size}]")
+                    x = c.slots(use_int8=use_int8, prefix_k=prefix_k)
+                else:
+                    if c.ndim != 2 or int(c.shape[1]) != self.hidden_size:
+                        raise ValueError(f"child gist must be [n, {self.hidden_size}]")
+                    x = select_slots(c, prefix_k=prefix_k, slot_indices=None)
+                parts.append(x.to(self.device, self.dtype))
             rows.append(torch.cat(parts, dim=0))
         return self._encode_rows(rows)
+
+    def encode_rollups(
+        self,
+        groups: Sequence[Sequence[GistUnit]],
+        *,
+        prefix_k: int = 16,
+        use_int8: bool = True,
+        keep_bf16: bool = False,
+    ) -> list[GistUnit]:
+        """One parent GistUnit per child group in ONE batched encoder pass (inference);
+        key = sha256(["gist-rollup-v1", prefix_k, use_int8, child keys])."""
+        kid_groups = [list(g) for g in groups]
+        with torch.inference_mode(), self._eval_mode():
+            xs = self.encode_rollup_slots(kid_groups, prefix_k=prefix_k, use_int8=use_int8).cpu()
+        out: list[GistUnit] = []
+        for kids, x in zip(kid_groups, xs):
+            q, s = quantize_slots(x)
+            payload = json.dumps(
+                ["gist-rollup-v1", int(prefix_k), bool(use_int8), [c.unit_key for c in kids]],
+                separators=(",", ":"),
+            ).encode("utf-8")
+            key = hashlib.sha256(payload).hexdigest()
+            out.append(GistUnit(key, sum(c.n_raw_tokens for c in kids),
+                                x.to(torch.bfloat16) if keep_bf16 else None, q, s))
+        return out
 
     def encode_rollup(
         self,
@@ -575,17 +636,8 @@ class GistMemory:
         use_int8: bool = True,
         keep_bf16: bool = False,
     ) -> GistUnit:
-        """One parent GistUnit over `children` (inference); key = sha256("rollup:" + child keys)."""
-        kids = list(children)
-        with torch.inference_mode(), self._eval_mode():
-            x = self.encode_rollup_slots([kids], prefix_k=prefix_k, use_int8=use_int8)[0].cpu()
-        q, s = quantize_slots(x)
-        payload = json.dumps(
-            ["gist-rollup-v1", int(prefix_k), bool(use_int8), [c.unit_key for c in kids]],
-            separators=(",", ":"),
-        ).encode("utf-8")
-        key = hashlib.sha256(payload).hexdigest()
-        return GistUnit(key, sum(c.n_raw_tokens for c in kids), x.to(torch.bfloat16) if keep_bf16 else None, q, s)
+        """One parent GistUnit over `children` (inference); see `encode_rollups`."""
+        return self.encode_rollups([children], prefix_k=prefix_k, use_int8=use_int8, keep_bf16=keep_bf16)[0]
 
     def encode_units(
         self, texts: Sequence[str], *, max_length: int = 256, keep_bf16: bool = True, batch_size: int = 8,
@@ -617,14 +669,20 @@ class GistMemory:
         prefix_k: int = 16,
         slot_indices: Sequence[int] | None = None,
         use_int8: bool = False,
+        unit_sep: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """sink + every unit's selected slots + query suffix -> [1, T, H] reader inputs."""
-        mem: list[torch.Tensor] = []
+        """[sink, u0 slots, UNIT_SEP, u1 slots, UNIT_SEP, ..., query suffix] -> [1, T, H] reader
+        inputs. With no gists (memory_off) nothing is inserted: exactly [sink, suffix]."""
+        sep = self.unit_sep if unit_sep is None else unit_sep
+        segs: list[Sequence[int] | torch.Tensor] = [self.sink_ids]
         for g in gists:
-            x = g.slots(use_int8=use_int8) if isinstance(g, GistUnit) else g
-            mem.append(select_slots(x, prefix_k=prefix_k, slot_indices=slot_indices))
+            if isinstance(g, GistUnit):  # slice BEFORE dequantizing / upcasting
+                x = g.slots(use_int8=use_int8, prefix_k=prefix_k, slot_indices=slot_indices)
+            else:
+                x = select_slots(g, prefix_k=prefix_k, slot_indices=slot_indices)
+            segs += [x, sep]
         suffix = self.token_ids(query_suffix) if isinstance(query_suffix, str) else list(query_suffix)
-        return self.compose_embeds([self.sink_ids, *mem, suffix])
+        return self.compose_embeds([*segs, suffix])
 
     def reader_forward(self, inputs_embeds: torch.Tensor, *, logits_to_keep: int = 1) -> torch.Tensor:
         with self.lora_enabled(False), fused_sdpa(self.device):
@@ -667,15 +725,15 @@ class GistMemory:
         cfg = self.model.config
         return {"hidden_size": self.hidden_size, "n_layers": int(cfg.num_hidden_layers),
                 "vocab_size": int(cfg.vocab_size), "n_slots": self.n_slots, "r": self.r,
-                "alpha": self.alpha, "targets": list(self.targets)}
+                "alpha": self.alpha, "targets": list(self.targets), "proj_rank": self.projector.rank}
 
     def adapter_state(self) -> dict[str, torch.Tensor]:
         st: dict[str, torch.Tensor] = {}
         for name, m in self.lora.items():
             st[f"lora.{name}.A"], st[f"lora.{name}.B"] = m.lora_A, m.lora_B
-        st["mem_queries"] = self.mem_queries
-        st["proj.weight"], st["proj.bias"], st["proj.gain"] = (
-            self.projector.weight, self.projector.bias, self.projector.gain)
+        st["mem_queries"], st["unit_sep"] = self.mem_queries, self.unit_sep
+        p = self.projector
+        st["proj.down"], st["proj.up"], st["proj.bias"], st["proj.gain"] = p.down, p.up, p.bias, p.gain
         return {k: v.detach() for k, v in st.items()}
 
     def adapter_sha256(self) -> str:
@@ -747,19 +805,23 @@ def build_gist_tree(
     use_int8: bool = True,
     keep_bf16: bool = False,
     max_levels: int = 6,
+    batch_size: int = 4,
 ) -> GistTree:
     """Roll consecutive chunks of `fanout` nodes up level by level until the top level has
-    `<= fanout` nodes (or `max_levels` levels, leaves included). Every encoder call sees at most
-    `fanout * prefix_k + gm.n_slots` positions regardless of corpus size."""
+    `<= fanout` nodes (or `max_levels` levels, leaves included). Each encoder call batches up to
+    `batch_size` parents; every row sees at most `fanout * prefix_k + gm.n_slots` positions
+    regardless of corpus size. Keys and `n_raw_tokens` are identical to per-parent `encode_rollup`."""
     if not leaves:
         raise ValueError("need at least one leaf")
-    if fanout < 2 or max_levels < 1 or not 1 <= prefix_k <= gm.n_slots:
-        raise ValueError(f"need fanout >= 2, max_levels >= 1, 1 <= prefix_k <= {gm.n_slots}")
+    if fanout < 2 or max_levels < 1 or batch_size < 1 or not 1 <= prefix_k <= gm.n_slots:
+        raise ValueError(f"need fanout >= 2, max_levels >= 1, batch_size >= 1, 1 <= prefix_k <= {gm.n_slots}")
     levels: list[tuple[GistUnit, ...]] = [tuple(leaves)]
     while len(levels[-1]) > fanout and len(levels) < max_levels:
         below = levels[-1]
-        levels.append(tuple(
-            gm.encode_rollup(below[i : i + fanout], prefix_k=prefix_k, use_int8=use_int8, keep_bf16=keep_bf16)
-            for i in range(0, len(below), fanout)
-        ))
+        groups = [below[i : i + fanout] for i in range(0, len(below), fanout)]
+        parents: list[GistUnit] = []
+        for b in range(0, len(groups), batch_size):
+            parents += gm.encode_rollups(groups[b : b + batch_size], prefix_k=prefix_k, use_int8=use_int8,
+                                         keep_bf16=keep_bf16)
+        levels.append(tuple(parents))
     return GistTree(tuple(levels), int(fanout), int(prefix_k))

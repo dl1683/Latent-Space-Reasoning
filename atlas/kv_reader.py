@@ -71,6 +71,7 @@ HOP_CLUE_INSTRUCTION = (
 _CHAT_CONTROL_RE = re.compile(r"<\|im_(?:start|end)\|>|</?think>")
 
 R = TypeVar("R")
+T = TypeVar("T")
 
 
 def hop_clue_suffix(query: str) -> str:
@@ -1841,6 +1842,26 @@ class BankEntry:
             raise BankIntegrityError(f"npz_file {self.npz_file!r} is not the content address of {self.npz_sha256}")
 
 
+class _BankPublication(Publication[T]):
+    """`Publication` that can also adopt an externally published head IN PLACE.
+
+    Another writer process may advance HEAD by several generations / epochs, which the strict
+    successor CAS (`publish`: version + 1, epoch + 0/1) cannot express. `adopt` keeps ONE
+    publication object and swaps its head under the same lock with a monotone CAS (version
+    strictly up, epoch never down), so every in-flight `read()` pinned to the old head observes
+    the change and retries / fails closed instead of returning a stale generation as current.
+    """
+
+    def adopt(self, expected: Pin[T], replacement: Pin[T]) -> bool:
+        with self._lock:
+            if self._head is not expected:
+                return False
+            if replacement.version <= expected.version or replacement.epoch < expected.epoch:
+                raise ValueError("adopted pin must strictly advance version and never regress epoch")
+            self._head = replacement
+            return True
+
+
 @dataclass(frozen=True, eq=False)
 class BankManifest:
     """Immutable generation: identity-hashed so live pins can be tracked weakly for GC."""
@@ -1921,7 +1942,7 @@ class KvBankStore:
         with self._writer_lock():
             head = self._open_head(create=_create)
         self._live.add(head)
-        self._pub: Publication[BankManifest] = Publication(Pin(head.epoch_id, head.generation, head))
+        self._pub: _BankPublication[BankManifest] = _BankPublication(Pin(head.epoch_id, head.generation, head))
 
     @classmethod
     def open_existing(cls, bank_dir: str | Path) -> "KvBankStore":
@@ -2076,19 +2097,22 @@ class KvBankStore:
         """Adopt the on-disk HEAD if another writer process advanced it; returns the head pin."""
         with self._write_lock, self._writer_lock():
             _, disk = self._read_disk_head()
-            cur = self._pub.head()
-            if disk.manifest_sha256 != cur.payload.manifest_sha256:
+            while True:  # monotone CAS loop on the ONE publication object
+                cur = self._pub.head()
+                if disk.manifest_sha256 == cur.payload.manifest_sha256:
+                    break
                 if disk.generation <= cur.version:
                     raise BankIntegrityError(
                         f"on-disk HEAD generation {disk.generation} does not advance {cur.version}"
                     )
                 if disk.epoch_id < cur.epoch or disk.data_version < cur.payload.data_version:
                     raise BankIntegrityError("on-disk HEAD regresses epoch or data_version")
-                # Another writer may have advanced several generations: adopt the disk head
-                # as a new publication. Pins from the old one stay readable (revocation is the
-                # fence) and can no longer CAS.
-                self._pub = Publication(Pin(disk.epoch_id, disk.generation, disk))
+                # Another writer may have advanced several generations: adopt the disk head IN
+                # PLACE, so in-flight reads pinned to `cur` see the head change and retry. Pins
+                # of `cur` stay readable (revocation is the fence) and can no longer CAS.
                 self._live.add(disk)
+                if self._pub.adopt(cur, Pin(disk.epoch_id, disk.generation, disk)):
+                    break
             return self.head()
 
     # ---- revocation ledger

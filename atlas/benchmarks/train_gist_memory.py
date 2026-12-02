@@ -11,9 +11,11 @@ disjoint syllable inventories) AND disjoint sentence templates, asserted in code
 are also checked against the Sprint E CASES / FRESH vocabularies.
 
 Training: one Qwen3 in VRAM, frozen base; only LoRA (r=16 on q/k/v/o/gate/up/down) + 64 `<MEM>`
-queries + projector train (float32 AdamW). Every step samples m in (8, 16, 32, 64); loss =
-answer/unknown CE through the LoRA-OFF reader (gradients flow through the composed gists into
-the LoRA encoder) + 0.5 * verbatim reconstruction CE of one unit from its own m-slot gist.
+queries + `[UNIT_SEP]` + low-rank projector train (float32 AdamW; weight decay 0.01 on the memory
+params). Every step samples m in (8, 16, 32, 64); loss = answer/unknown CE through the LoRA-OFF
+reader (gradients flow through the composed gists into the LoRA encoder; factual steps average
+in the same-bank dead-end query -> "unknown" on the exact same slots) + `recon_weight_for_m(m)`
+* verbatim reconstruction CE of one unit from its own m-slot gist (0 at m=8, 0.1x at m=16).
 Soft-prompt control: a 16-token soft prompt trained on the exact same step-indexed episodes over
 raw text, separating reader abstention steering from memory-level abstention.
 
@@ -28,9 +30,11 @@ pass/kill verdict (receipt < 100 KB).
 
 GPU safety: fused-SDPA preflight probe (`--probe-only` runs just that), one cross-process GPU lock
 (data_local/.gpu_job.lock, fail-closed), GpuThermalGuard 74/68/64C, AC required, 240 s bursts (~75%
-planned), steps chunked per burst, explicit CUDA synchronize before every pacing check / checkpoint,
-single-file atomic resumable checkpoints every --save-every steps in data_local/gist_runs/<run_name>/,
-empty_cache between bursts. `--smoke` presets a bounded verification run.
+planned) each followed by a rest >= 3/7 of its active time (sustained duty <= 70%), steps chunked per
+burst with episode generation + tokenization done on CPU BEFORE each burst opens, explicit CUDA
+synchronize before every pacing check / checkpoint, single-file atomic resumable checkpoints (config
+incl. GENERATOR_VERSION verified before any tensor is copied) every --save-every steps in
+data_local/gist_runs/<run_name>/, empty_cache between bursts. `--smoke` presets a bounded run.
 """
 from __future__ import annotations
 
@@ -38,6 +42,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass, replace
 import gc
+import hashlib
 import json
 import math
 import os
@@ -65,6 +70,7 @@ ARMS = ("raw_text", "raw_text_soft_prompt", "memory_off", "gist_m8", "gist_m16",
         "gist_rand16_of_64", "gist_untrained_m16", "mean_pool_m16", "first16_raw_tokens", "gist_swapped_m16")
 BURST_FILL = 0.75
 MAX_BURST_S = 240.0
+DUTY_CYCLE = 0.7  # sustained GPU active fraction cap: rest >= active * 3/7 after every burst
 RECEIPT_LIMIT = 100_000
 RAND_SLOT_SEED = 20261202
 RAND_SLOT_SUBSETS = 4
@@ -148,6 +154,31 @@ _FILLERS = {
 }
 QUESTION_TAIL = "Answer with just the name, or say unknown if the memory does not contain it."
 RECON_INSTRUCTION = "\nRepeat the memory above verbatim."
+# reconstruction weight multiplier by slot budget m: (max_m, multiplier); m above the last -> 1.0.
+# Slots 0..15 specialize for relational bridging, slots 16..63 store fine verbatim detail.
+RECON_SCHEDULE = ((8, 0.0), (16, 0.1))
+MEM_WEIGHT_DECAY = 0.01  # AdamW decay on <MEM> queries / [UNIT_SEP] / projector (LoRA: 0.0)
+
+
+def _generator_hash() -> str:
+    """sha256 over every template / vocabulary / sampling constant that shapes training data."""
+    payload = json.dumps([_SYLLABLES, _POOL_SIZES, _CHAINS, _FILLERS, QUESTION_TAIL, RECON_INSTRUCTION,
+                          M_CHOICES, N_UNITS, UNIT_TOKENS, UNIT_FACTS, VARIANTS, VARIANT_WEIGHTS, UNKNOWN,
+                          N_ALT_CANDIDATES, RECON_SCHEDULE], sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# bump the tag whenever the generator OR the training objective changes (bound into checkpoint configs)
+GENERATOR_VERSION = f"gist-gen-v3-rel3-paired:{_generator_hash()}"
+
+
+def recon_weight_for_m(m: int, recon_weight: float) -> float:
+    """Fractal reconstruction weight: 0 for m <= 8 (recon forward skipped), 0.1x at m = 16,
+    full `recon_weight` for m >= 32."""
+    for max_m, mult in RECON_SCHEDULE:
+        if m <= max_m:
+            return float(recon_weight) * mult
+    return float(recon_weight)
 
 
 def _cap(s: str) -> str:
@@ -537,7 +568,10 @@ def _memory_positions(summ: dict[str, dict[str, Any]], arm: str) -> float:
 
 
 def verdict(summ: dict[str, dict[str, Any]], paired: dict[str, dict[str, Any]], bytes_info: dict[str, Any],
-            train_info: dict[str, Any], admissible: bool) -> dict[str, Any]:
+            train_info: dict[str, Any], admissible: bool, *,
+            paired_same_bank_both_correct: float | None = None) -> dict[str, Any]:
+    """Pre-registered P1-P7 / K1-K4 verdict; the same-bank paired diagnostic is reported alongside
+    (`paired_same_bank_both_correct`) but never gates pass/kill."""
     p, s = paired, summ
     low = lambda arm, subset: p[arm][subset]["ci95_low"]  # noqa: E731
     pass_c = {
@@ -570,23 +604,56 @@ def verdict(summ: dict[str, dict[str, Any]], paired: dict[str, dict[str, Any]], 
         v = "pass"
     else:
         v = "inconclusive"
-    return {"pass_criteria": pass_c, "kill_criteria": kill_c, "verdict": v, "admissible": admissible}
+    return {"pass_criteria": pass_c, "kill_criteria": kill_c, "verdict": v, "admissible": admissible,
+            "paired_same_bank_both_correct": paired_same_bank_both_correct}
 
 
 # --------------------------------------------------------------------------- losses
 
 
+@dataclass(frozen=True)
+class PreparedStep:
+    """CPU-only, pre-tokenized inputs of one gist training step (built outside the GPU burst)."""
+
+    ep: Episode
+    unit_ids: tuple[tuple[int, ...], ...]
+    m: int
+    recon_unit: int
+
+
+def prepare_gist_step(gm: Any, step: int, *, seed: int, count_tokens: Callable[[str], int] = approx_token_count,
+                      max_length: int = 256) -> PreparedStep:
+    ep, m, ru = sample_train(step, seed=seed, count_tokens=count_tokens)
+    return PreparedStep(ep, tuple(tuple(gm.token_ids(u, max_length=max_length)) for u in ep.units), m, ru)
+
+
 def gist_step_loss(gm: Any, ep: Episode, m: int, recon_unit: int, *, recon_weight: float = 0.5,
-                   max_length: int = 256) -> tuple[Any, Any, Any]:
-    """(total, answer CE, reconstruction CE): encoder (LoRA ON) -> m-slot gists -> frozen reader."""
-    unit_ids = [gm.token_ids(u, max_length=max_length) for u in ep.units]
+                   max_length: int = 256, unit_ids: Sequence[Sequence[int]] | None = None) -> tuple[Any, Any, Any]:
+    """(total, answer CE, reconstruction CE): encoder (LoRA ON) -> m-slot gists -> frozen reader.
+
+    Factual steps also score the same-bank dead-end query (`e2` -> "unknown") on the EXACT same
+    slots (no extra encoder pass) and average the two answer CEs, so abstention must condition on
+    the queried entity rather than on any bank-level cue. Reconstruction is weighted by
+    `recon_weight_for_m` and its reader forward is skipped entirely when that weight is 0."""
+    if unit_ids is None:
+        unit_ids = [gm.token_ids(u, max_length=max_length) for u in ep.units]
+    unit_ids = [list(u) for u in unit_ids]
     slots = gm.encode_slots(unit_ids)
     stop = list(gm.stop_ids[:1])
-    x = gm.compose_inputs([slots[i] for i in range(len(unit_ids))], query_suffix(ep), prefix_k=m)
-    ans = gm.target_loss(x, gm.token_ids(ep.answer) + stop)
-    rx = gm.compose_embeds([gm.sink_ids, slots[recon_unit, :m], gm.token_ids(recon_suffix())])
+    mem = [slots[i] for i in range(len(unit_ids))]
+    ans = gm.target_loss(gm.compose_inputs(mem, query_suffix(ep), prefix_k=m), gm.token_ids(ep.answer) + stop)
+    if ep.variant == "factual" and ep.dead_end_subject:
+        dep = dead_end_query_episode(ep)
+        ans_dead = gm.target_loss(gm.compose_inputs(mem, query_suffix(dep), prefix_k=m),
+                                  gm.token_ids(dep.answer) + stop)
+        ans = 0.5 * (ans + ans_dead)
+    w = recon_weight_for_m(m, recon_weight)
+    if w == 0.0:
+        rec = ans.detach().new_zeros(())
+        return ans, ans, rec
+    rx = gm.compose_inputs([slots[recon_unit]], gm.token_ids(recon_suffix()), prefix_k=m)
     rec = gm.target_loss(rx, unit_ids[recon_unit] + stop)
-    return ans + recon_weight * rec, ans, rec
+    return ans + w * rec, ans, rec
 
 
 def raw_segments(gm: Any, ep: Episode, *, max_length: int = 256) -> list[list[int]]:
@@ -594,9 +661,10 @@ def raw_segments(gm: Any, ep: Episode, *, max_length: int = 256) -> list[list[in
     return [gm.token_ids(u, max_length=max_length) + nl for u in ep.units]
 
 
-def soft_prompt_loss(gm: Any, soft: Any, ep: Episode, *, max_length: int = 256) -> Any:
-    x = gm.compose_embeds([gm.sink_ids, soft, *raw_segments(gm, ep, max_length=max_length),
-                           gm.token_ids(query_suffix(ep))])
+def soft_prompt_loss(gm: Any, soft: Any, ep: Episode, *, max_length: int = 256,
+                     segments: Sequence[Sequence[int]] | None = None) -> Any:
+    segs = raw_segments(gm, ep, max_length=max_length) if segments is None else [list(s) for s in segments]
+    x = gm.compose_embeds([gm.sink_ids, soft, *segs, gm.token_ids(query_suffix(ep))])
     return gm.target_loss(x, gm.token_ids(ep.answer) + list(gm.stop_ids[:1]))
 
 
@@ -630,7 +698,10 @@ def save_checkpoint(stem: Path, params: dict[str, Any], opt: Any, meta: dict[str
     _atomic_save(tensors, stem.with_suffix(".safetensors"), header)
 
 
-def load_checkpoint(stem: Path, params: dict[str, Any], opt: Any) -> dict[str, Any]:
+def load_checkpoint(stem: Path, params: dict[str, Any], opt: Any, *,
+                    expected_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate format, `expected_config` (when given), parameter set, shapes and dtypes BEFORE
+    copying any tensor into `params` / `opt`, so a mismatch fails closed with live weights untouched."""
     import torch
 
     from atlas.gist import _read_safetensors
@@ -639,17 +710,34 @@ def load_checkpoint(stem: Path, params: dict[str, Any], opt: Any) -> dict[str, A
     if meta_hdr.get("format") != CKPT_FORMAT or "ckpt_meta" not in meta_hdr:
         raise RuntimeError(f"checkpoint format {meta_hdr.get('format')!r} != {CKPT_FORMAT} (fail-closed)")
     meta = json.loads(meta_hdr["ckpt_meta"])
+    if expected_config is not None and meta.get("config") != json.loads(json.dumps(expected_config)):
+        raise RuntimeError("checkpoint config differs; use a new --run-name (fail-closed)")
     if {k for k in tensors if k.startswith("param.")} != {f"param.{k}" for k in params}:
         raise RuntimeError("checkpoint parameter set mismatch (fail-closed)")
-    with torch.no_grad():
-        for k, p in params.items():
-            p.copy_(tensors[f"param.{k}"].to(p.device))
+    for k, p in params.items():
+        t = tensors[f"param.{k}"]
+        if tuple(t.shape) != tuple(p.shape) or t.dtype != p.dtype:
+            raise RuntimeError(f"checkpoint parameter {k} shape/dtype mismatch (fail-closed)")
+    pgs = meta.get("param_groups")
+    if (not isinstance(pgs, list) or len(pgs) != len(opt.param_groups)
+            or any(not isinstance(g, dict) or not isinstance(g.get("params"), list)
+                   or len(g["params"]) != len(cur["params"])
+                   for g, cur in zip(pgs, opt.param_groups))):
+        raise RuntimeError("checkpoint optimizer param_groups mismatch (fail-closed)")
     state: dict[int, dict[str, Any]] = {}
     for k, v in tensors.items():
         if k.startswith("opt."):
-            _, pid, name = k.split(".", 2)
-            state.setdefault(int(pid), {})[name] = v
+            parts = k.split(".", 2)
+            if len(parts) != 3 or not parts[1].isdigit():
+                raise RuntimeError(f"malformed checkpoint optimizer key {k!r} (fail-closed)")
+            state.setdefault(int(parts[1]), {})[parts[2]] = v
+    param_ids = {int(pid) for g in pgs for pid in g["params"]}
+    if not set(state).issubset(param_ids):
+        raise RuntimeError("checkpoint optimizer state references unknown param id (fail-closed)")
     opt.load_state_dict({"state": state, "param_groups": meta.pop("param_groups")})
+    with torch.no_grad():
+        for k, p in params.items():
+            p.copy_(tensors[f"param.{k}"].to(p.device))
     return meta
 
 
@@ -712,13 +800,24 @@ def _sync_pace(guard: Any, device: Any) -> None:
         guard.pace(sleep_s=1.5, max_wait_s=60.0)
 
 
+def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
+    """Post-burst rest keeping sustained duty <= DUTY_CYCLE: max(cooldown_s, active * 3/7). No-op
+    without a guard (CPU). Returns the seconds slept."""
+    if guard is None:
+        return 0.0
+    rest = max(float(cooldown_s), float(active_s) * (1.0 - DUTY_CYCLE) / DUTY_CYCLE)
+    time.sleep(rest)
+    return rest
+
+
 def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, guard: Any, device: Any,
              per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8) -> None:
-    """Run fn over items in thermal bursts capped by count and BURST_FILL of the burst deadline."""
+    """Run fn over items in thermal bursts capped by count and BURST_FILL of the burst deadline,
+    resting `_duty_rest` after every burst that is followed by another."""
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
     pos = 0
     while pos < len(items):
-        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts):
+        with _maybe_burst(guard, f"{label}_b{pos}", 0.0, bursts):
             t0 = time.perf_counter()
             done = 0
             while pos < len(items) and done < per_burst:
@@ -731,12 +830,16 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
                     _sync_pace(guard, device)
                     if time.perf_counter() - t0 > budget:
                         break
+        _duty_rest(guard, time.perf_counter() - t0, cooldown_s)
 
 
 def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], opt: Any,
-               step_fn: Callable[[int], Any], guard: Any, device: Any, args: argparse.Namespace,
-               config: dict[str, Any], bursts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Resumable bursted AdamW loop; step_fn(step) returns the scalar loss (already on graph)."""
+               step_fn: Callable[[Any], Any], guard: Any, device: Any, args: argparse.Namespace,
+               config: dict[str, Any], bursts: list[dict[str, Any]],
+               prep_fn: Callable[[int], Any] | None = None) -> dict[str, Any]:
+    """Resumable bursted AdamW loop. `prep_fn(step)` (default: identity) builds each step's CPU
+    inputs for the whole upcoming burst BEFORE the burst opens; `step_fn(prepared)` returns the
+    scalar loss (already on graph). Each burst is followed by `_duty_rest` (sustained <= 70%)."""
     import torch
 
     from atlas.gist import fused_sdpa
@@ -745,16 +848,18 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
     meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "config": config}
     if stem.with_suffix(".safetensors").exists():
         with _maybe_burst(guard, f"{name}_resume", 0.0, bursts):
-            meta = load_checkpoint(stem, params, opt)
-        if meta.get("config") != config:
-            raise RuntimeError(f"{name}: checkpoint config differs; use a new --run-name (fail-closed)")
+            meta = load_checkpoint(stem, params, opt, expected_config=config)
     plist = list(params.values())
     for g in opt.param_groups:
         g.setdefault("base_lr", g["lr"])
     step = int(meta["step"])
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
+    prepared: dict[int, Any] = {}
     while step < steps:
-        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts):
+        for s in range(step, min(steps, step + args.steps_per_burst)):  # CPU prep outside the burst
+            if s not in prepared:
+                prepared[s] = prep_fn(s) if prep_fn is not None else s
+        with _maybe_burst(guard, f"{name}_s{step}", 0.0, bursts):
             t0 = time.perf_counter()
             for _ in range(args.steps_per_burst):
                 if step >= steps:
@@ -764,7 +869,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                 for g in opt.param_groups:
                     g["lr"] = g["base_lr"] * lr_factor(step, steps)
                 opt.zero_grad(set_to_none=True)
-                loss = step_fn(step)
+                loss = step_fn(prepared.pop(step))
                 with fused_sdpa(device):  # belt-and-suspenders: backward kernels stay fused too
                     loss.backward()
                 gnorm = torch.nn.utils.clip_grad_norm_(plist, 1.0)
@@ -784,6 +889,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                     save_checkpoint(stem, params, opt, meta)
                 if time.perf_counter() - t0 > budget:
                     break
+        _duty_rest(guard, time.perf_counter() - t0, args.cooldown_s)
     ls = meta["losses"]
     w = max(1, min(50, len(ls) // 4))
     return {"steps": step, "nonfinite": meta["nonfinite"],
@@ -860,21 +966,26 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                     raise RuntimeError("adapter_step0 differs from this seed's init (fail-closed)")
             else:
                 gm.save_adapter(step0)
+            untrained_sep = gm.unit_sep.detach().clone()
 
         # ---- gist training
         params = {f"t{i}": p for i, p in enumerate(gm.trainable_parameters())}
-        opt = torch.optim.AdamW([{"params": gm.lora_parameters(), "lr": args.lr},
-                                 {"params": gm.memory_parameters(), "lr": args.lr_mem}], weight_decay=0.0)
+        opt = torch.optim.AdamW([{"params": gm.lora_parameters(), "lr": args.lr, "weight_decay": 0.0},
+                                 {"params": gm.memory_parameters(), "lr": args.lr_mem,
+                                  "weight_decay": MEM_WEIGHT_DECAY}])
         cfg = {k: getattr(args, k) for k in ("model", "steps", "seed", "lr", "lr_mem", "r", "alpha", "n_slots",
-                                             "recon_weight")} | {"fingerprint": fingerprint}
+                                             "recon_weight", "gradient_checkpointing")} | {
+            "fingerprint": fingerprint, "generator": GENERATOR_VERSION, "mem_weight_decay": MEM_WEIGHT_DECAY,
+            "geometry": gm.geometry()}
 
-        def gist_step(step: int) -> Any:
-            ep, m, ru = sample_train(step, seed=args.seed, count_tokens=count)
-            return gist_step_loss(gm, ep, m, ru, recon_weight=args.recon_weight)[0]
+        def gist_step(ps: PreparedStep) -> Any:
+            return gist_step_loss(gm, ps.ep, ps.m, ps.recon_unit, recon_weight=args.recon_weight,
+                                  unit_ids=ps.unit_ids)[0]
 
         model.train()
         train_info = train_loop(name="gist", run_dir=run_dir, steps=args.steps, params=params, opt=opt,
-                                step_fn=gist_step, guard=guard, device=device, args=args, config=cfg, bursts=bursts)
+                                step_fn=gist_step, guard=guard, device=device, args=args, config=cfg, bursts=bursts,
+                                prep_fn=lambda s: prepare_gist_step(gm, s, seed=args.seed, count_tokens=count))
         with _maybe_burst(guard, "save_adapter_final", 0.0, bursts):
             trained = gm.save_adapter(run_dir / "adapter_final.safetensors")
         opt = None
@@ -886,11 +997,17 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             soft = torch.nn.Parameter(gm.embed_ids(init_ids).detach().float().clone())
         sopt = torch.optim.AdamW([soft], lr=args.lr_soft, weight_decay=0.0)
         scfg = {"model": args.model, "steps": args.soft_prompt_steps, "seed": args.seed, "lr": args.lr_soft,
-                "fingerprint": fingerprint}
+                "gradient_checkpointing": bool(args.gradient_checkpointing),
+                "fingerprint": fingerprint, "generator": GENERATOR_VERSION}
+
+        def soft_prep(s: int) -> tuple[Episode, list[list[int]]]:
+            ep = sample_train(s, seed=args.seed, count_tokens=count)[0]
+            return ep, raw_segments(gm, ep)
+
         soft_info = train_loop(
             name="soft", run_dir=run_dir, steps=args.soft_prompt_steps, params={"soft": soft}, opt=sopt,
-            step_fn=lambda s: soft_prompt_loss(gm, soft, sample_train(s, seed=args.seed, count_tokens=count)[0]),
-            guard=guard, device=device, args=args, config=scfg, bursts=bursts)
+            step_fn=lambda prep: soft_prompt_loss(gm, soft, prep[0], segments=prep[1]),
+            guard=guard, device=device, args=args, config=scfg, bursts=bursts, prep_fn=soft_prep)
         sopt = None
         model.eval()
 
@@ -947,9 +1064,15 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         rand_subsets = rand16_subsets(args.n_slots)
         suffix_cache: dict[str, list[int]] = {}
 
+        def cached_suffix(ep: Episode) -> list[int]:  # tokenize only on a miss (setdefault was eager)
+            key = ep.episode_id + ep.variant
+            if key not in suffix_cache:
+                suffix_cache[key] = gm.token_ids(query_suffix(ep))
+            return suffix_cache[key]
+
         def inputs(arm: str, k: int) -> Any:
             ep = items[k]
-            suf = suffix_cache.setdefault(ep.episode_id + ep.variant, gm.token_ids(query_suffix(ep)))
+            suf = cached_suffix(ep)
             gists = lambda tag: [banks[tag][unit_key_for(u)] for u in ep.units]  # noqa: E731
             if arm == "raw_text":
                 return gm.compose_embeds([gm.sink_ids, *raw_segments(gm, ep), suf])
@@ -963,11 +1086,11 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                 idx = rand_subsets[(k // len(VARIANTS)) % RAND_SLOT_SUBSETS]  # shared by an episode's variants
                 return gm.compose_inputs(gists("trained"), suf, slot_indices=idx, use_int8=True)
             if arm == "gist_untrained_m16":
-                return gm.compose_inputs(gists("untrained"), suf, prefix_k=16, use_int8=True)
+                return gm.compose_inputs(gists("untrained"), suf, prefix_k=16, use_int8=True, unit_sep=untrained_sep)
             if arm == "mean_pool_m16":
-                return gm.compose_inputs([mean_pool(u) for u in ep.units], suf, prefix_k=16)
+                return gm.compose_inputs([mean_pool(u) for u in ep.units], suf, prefix_k=16, unit_sep=untrained_sep)
             if arm == "first16_raw_tokens":
-                return gm.compose_inputs([unit_emb(u)[:16] for u in ep.units], suf, prefix_k=16)
+                return gm.compose_inputs([unit_emb(u)[:16] for u in ep.units], suf, prefix_k=16, unit_sep=untrained_sep)
             if arm == "gist_swapped_m16":  # hop units' gists replaced by another episode's hop units
                 other = items[(k + len(VARIANTS)) % len(items)]
                 gl = gists("trained")
@@ -1000,7 +1123,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
 
             def one_dead(ei: int, arm: str = arm, out_rows: list[dict[str, Any]] = dead_rows) -> None:
                 dep = dead_eps[ei]
-                suf = suffix_cache.setdefault(dep.episode_id + dep.variant, gm.token_ids(query_suffix(dep)))
+                suf = cached_suffix(dep)
                 gists = lambda tag: [banks[tag][unit_key_for(u)] for u in dep.units]  # noqa: E731
                 if arm == "raw_text":
                     x = gm.compose_embeds([gm.sink_ids, *raw_segments(gm, dep), suf])
@@ -1063,11 +1186,14 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             "examples": [{"variant": items[k].variant, "target": items[k].answer,
                           **{a: results[a][k]["text"] for a in ("raw_text", "memory_off", PRIMARY)}} for k in range(min(6, len(items)))],
             "bursts": [{"burst": b.get("burst"), "s": b.get("seconds"), "alloc_mib": b.get("peak_cuda_alloc_mib"),
+                        "reserved_mib": b.get("peak_cuda_reserved_mib"),
+                        "vram_mib": (b.get("telemetry") or {}).get("peak_vram_mib"),
                         "peak_c": (b.get("telemetry") or {}).get("peak_temp_c"),
                         "joules": (b.get("telemetry") or {}).get("est_gpu_joules")} for b in bursts],
             "wall_s": round(time.perf_counter() - t_start, 1),
         }
-        receipt["verdict"] = verdict(summ, paired, bytes_info, train_info, admissible)
+        receipt["verdict"] = verdict(summ, paired, bytes_info, train_info, admissible,
+                                     paired_same_bank_both_correct=paired_diag["arms"][PRIMARY]["both_correct"])
         completed_ok = True
         return receipt
     finally:
@@ -1102,8 +1228,8 @@ def _write_receipt(res: dict[str, Any], out: Path) -> int:
 # preset flags: full (admissible) defaults vs `--smoke`; an explicit flag always wins
 FULL_PRESET = {"steps": 1000, "soft_prompt_steps": 200, "eval_episodes": 64, "steps_per_burst": 25,
                "eval_items_per_burst": 24, "save_every": 100, "pace_every": 5}
-SMOKE_PRESET = {"steps": 20, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
-                "eval_items_per_burst": 12, "save_every": 10, "pace_every": 5}
+SMOKE_PRESET = {"steps": 40, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
+                "eval_items_per_burst": 12, "save_every": 20, "pace_every": 5}
 
 
 class _PresetParser(argparse.ArgumentParser):
