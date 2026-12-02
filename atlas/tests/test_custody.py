@@ -1,0 +1,89 @@
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from atlas.custody import Pin, Publication
+
+
+class CustodyTests(unittest.TestCase):
+    def test_reuse(self):
+        p = Publication(Pin(0, 0, ("a", "b")))
+        self.assertEqual(p.read(lambda s: s.payload[0]).value, "a")
+        self.assertEqual(p.read(lambda s: s.payload[1]).value, "b")
+        self.assertEqual(p.head().version, 0)
+
+    def test_hidden_bridge_withdrawal_retries(self):
+        old = Pin(0, 0, ("bridge", "target"))
+        p = Publication(old)
+        calls = []
+
+        def route(pin):
+            calls.append(pin.version)
+            if pin is old:
+                self.assertTrue(p.publish(pin, Pin(0, 1, ("target",))))
+                return ("target", "via bridge")
+            return ("target", "direct only")
+
+        r = p.read(route)
+        self.assertEqual(calls, [0, 1])
+        self.assertEqual(r.value, ("target", "direct only"))
+        self.assertEqual((r.version, r.attempts, r.partial), (1, 2, False))
+        self.assertEqual(old.payload, ("bridge", "target"))
+
+    def test_churn_abstains(self):
+        p = Publication(Pin(0, 0, ("a",)))
+
+        def route(pin):
+            self.assertTrue(p.publish(pin, Pin(0, pin.version + 1, ())))
+            return "must not escape"
+
+        r = p.read(route)
+        self.assertEqual((r.version, r.value, r.partial, r.attempts),
+                         (2, None, True, 2))
+
+    def test_stale_writer_and_identity(self):
+        old = Pin(0, 0, ())
+        p = Publication(old)
+        self.assertFalse(p.publish(Pin(0, 0, ()), Pin(0, 1, ("x",))))
+        self.assertTrue(p.publish(old, Pin(1, 1, ("a",))))
+        self.assertFalse(p.publish(old, Pin(0, 1, ("b",))))
+        for replacement in (Pin(1, 1, ()), Pin(0, 2, ()), Pin(3, 2, ())):
+            with self.assertRaises(ValueError):
+                p.publish(p.head(), replacement)
+        self.assertEqual(p.head().payload, ("a",))
+
+    def test_two_writers(self):
+        old = Pin(0, 0, ())
+        p = Publication(old)
+        barrier = Barrier(2)
+
+        def write(value):
+            barrier.wait(timeout=5)
+            return p.publish(old, Pin(0, 1, (value,)))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(write, "a"), pool.submit(write, "b")
+            self.assertEqual(sorted([a.result(), b.result()]), [False, True])
+        self.assertEqual(p.head().version, 1)
+
+    def test_threaded_read_withdraw(self):
+        old = Pin(0, 0, ("retired",))
+        p = Publication(old)
+        start, finish = Barrier(2), Barrier(2)
+
+        def route(pin):
+            if pin is old:
+                start.wait(timeout=5)
+                finish.wait(timeout=5)
+            return pin.payload
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(p.read, route)
+            start.wait(timeout=5)
+            self.assertTrue(p.publish(old, Pin(0, 1, ())))
+            finish.wait(timeout=5)
+            self.assertEqual(pending.result().value, ())
+
+
+if __name__ == "__main__":
+    unittest.main()
