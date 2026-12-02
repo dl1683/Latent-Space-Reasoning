@@ -345,6 +345,25 @@ class KvBankCustodyTests(_Bank):
         with self.assertRaises(BankIntegrityError):
             self.store.put(u, source_id="emb_leak", source_sha256=_sha("emb_leak"))
 
+    def test_p1_read_detects_concurrent_revoke_during_inference(self) -> None:
+        e = self.put(90)
+        self.commit({"u": e})
+        calls = [0]
+
+        def fn(bp) -> int:
+            calls[0] += 1
+            if calls[0] == 1:
+                # Concurrent revoke() during in-flight inference without moving HEAD
+                self.store.revoke([e.source_sha256], reason="mid-inference-takedown")
+                return 1
+            # Second retry must see the revocation when loading!
+            bp.load(["u"])
+            return 1
+
+        with self.assertRaises(BankRevokedError):
+            self.store.read(fn)
+        self.assertEqual(calls[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

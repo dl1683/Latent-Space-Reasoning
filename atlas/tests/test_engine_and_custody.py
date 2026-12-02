@@ -631,6 +631,61 @@ class TestSaveReloadParity(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             g.checkpoint("final", force_poll=True)
 
+    def test_p0_thermal_guard_default_hard_ceiling_76c(self) -> None:
+        from atlas.gpu_guard import GpuThermalGuard
+
+        g = GpuThermalGuard()
+        self.assertLessEqual(g.HARD_MAX_TEMP_C, 76.0)
+        self.assertLessEqual(g.max_temp_c, 76.0)
+        with self.assertRaises(ValueError):
+            GpuThermalGuard(max_temp_c=80.0)
+
+    def test_p0_maintain_failure_atomic_on_encoder_error(self) -> None:
+        enc = HashingEncoder(dim=32, seed=7)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"alpha delta epsilon")], enc, enable_moments=False
+        )
+        atlas = Atlas(snap, enc)
+
+        class BrokenEncoder(HashingEncoder):
+            def encode_units(self, *args, **kwargs):
+                raise RuntimeError("injected encode failure")
+
+        atlas.encoder = BrokenEncoder(dim=32, seed=7)
+        with self.assertRaises(RuntimeError):
+            atlas.maintain(add_or_edit_sources=[("a.py", b"edited content")])
+        # Both mutable snapshot and published pin must remain completely intact!
+        self.assertEqual(atlas.snapshot._n_active, 2)
+        self.assertEqual(atlas.head().payload.n_active, 2)
+        self.assertEqual(atlas.snapshot.data_version, 1)
+
+    def test_p1_edge_budget_zero_returns_partial_instead_of_crashing(self) -> None:
+        enc = HashingEncoder(dim=32, seed=11)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.py", b"alpha beta gamma"), ("b.py", b"beta gamma delta")], enc, enable_moments=False
+        )
+        atlas = Atlas(snap, enc)
+        out = atlas.orient("alpha beta", k=4, steps=2, edge_budget=0, empty_seed_floor=0.0)
+        self.assertTrue(out.partial)
+        self.assertGreaterEqual(len(out.pointers), 1)
+
+    def test_p1_cli_manifest_encoder_restore_and_fail_closed(self) -> None:
+        from atlas.__main__ import _infer_encoder_from_manifest
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "manifest.json").write_text(
+                json.dumps({"dim": 64, "encoder_id": "hash-v1:d=64:s=42"}), encoding="utf-8"
+            )
+            enc = _infer_encoder_from_manifest(d, None)
+            self.assertEqual(enc.model_id, "hash-v1:d=64:s=42")
+
+            (d / "manifest.json").write_text(
+                json.dumps({"dim": 256, "encoder_id": "hf:deadbeef1234:d=256:pool=mean"}), encoding="utf-8"
+            )
+            with self.assertRaises(SystemExit):
+                _infer_encoder_from_manifest(d, None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,7 +141,7 @@ class LocalTransformerEncoder:
         self._query_prefix = query_prefix
         self._matryoshka = matryoshka
         if pooling == "auto":
-            self._pooling = "cls" if "bge" in self._path.name.lower() else "mean"
+            self._pooling = "cls" if "bge" in str(self._path).lower() else "mean"
         elif pooling in ("cls", "mean"):
             self._pooling = pooling
         else:
@@ -175,7 +175,12 @@ class LocalTransformerEncoder:
 
     @property
     def model_id(self) -> str:
-        return f"hf:{self._path.name}:d={self._dim}:pool={self._pooling}"
+        # Preserve readable HF repo slug (e.g. BAAI--bge-small-en-v1.5) when path is .../snapshots/<hash>
+        parts = self._path.parts
+        slug = self._path.name
+        if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
+            slug = f"{parts[-3][len('models--'):]}@{self._path.name[:12]}"
+        return f"hf:{slug}:d={self._dim}:pool={self._pooling}"
 
     def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
         if not texts:
@@ -195,12 +200,13 @@ class LocalTransformerEncoder:
                     max_length=self._max_length,
                     return_tensors="pt",
                 ).to(self._device)
-                hs = self._model(**enc).last_hidden_state.float()
+                hs = self._model(**enc).last_hidden_state
                 if self._pooling == "cls":
-                    pooled = hs[:, 0]
+                    pooled = hs[:, 0].float()
                 else:
+                    hs_f = hs.float()
                     mask = enc["attention_mask"].unsqueeze(-1).float()
-                    pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                    pooled = (hs_f * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
                 arr = pooled.detach().cpu().numpy().astype(np.float32)
                 if self._matryoshka and arr.shape[1] >= self._dim:
                     arr = arr[:, : self._dim]

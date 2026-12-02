@@ -1245,6 +1245,7 @@ class KvBankStore:
         self._write_lock = threading.RLock()
         self._ledger_lock = threading.Lock()
         self._revoked: frozenset[str] = frozenset()
+        self._revocation_gen: int = 0
         self._ledger_size = -1
         self._staged: set[str] = set()
         self._live: weakref.WeakSet[BankManifest] = weakref.WeakSet()
@@ -1353,9 +1354,17 @@ class KvBankStore:
                         if not _is_sha256(rec.get("source_sha256")):
                             raise BankIntegrityError("corrupt revocation ledger record")
                         found.add(rec["source_sha256"])
-                self._revoked = self._revoked | found
+                new_rev = self._revoked | found
+                if len(new_rev) != len(self._revoked):
+                    self._revocation_gen += 1
+                self._revoked = new_rev
                 self._ledger_size = size
             return self._revoked
+
+    def revocation_generation(self) -> int:
+        self.revoked()
+        with self._ledger_lock:
+            return self._revocation_gen
 
     def revoke(self, source_sha256s: Iterable[str], *, reason: str) -> None:
         """Durably append revocations (fsync) before returning."""
@@ -1380,7 +1389,10 @@ class KvBankStore:
                 f.write(records)
                 f.flush()
                 os.fsync(f.fileno())
-            self._revoked = self._revoked | frozenset(shas)
+            new_rev = self._revoked | frozenset(shas)
+            if len(new_rev) != len(self._revoked):
+                self._revocation_gen += 1
+            self._revoked = new_rev
             self._ledger_size = -1
 
     def _check_revoked(self, entries: Sequence[tuple[str, BankEntry]]) -> None:
@@ -1435,8 +1447,15 @@ class KvBankStore:
         return BankPin(self._pub.head(), self)
 
     def read(self, fn: Callable[[BankPin], R]) -> Read[BankManifest, R]:
-        """Linearized pinned read (`Publication.read`): retries once on any HEAD change."""
-        return self._pub.read(lambda pin: fn(BankPin(pin, self)))
+        """Linearized pinned read (`Publication.read`): retries once on HEAD or revocation change."""
+        for _ in range(2):
+            rev_before = self.revocation_generation()
+            res = self._pub.read(lambda pin: fn(BankPin(pin, self)))
+            if res.partial:
+                return res
+            if self.revocation_generation() == rev_before:
+                return res
+        return Read(self._pub.head(), None, True)
 
     def publish(
         self,

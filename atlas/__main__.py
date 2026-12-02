@@ -48,18 +48,30 @@ def _make_encoder(name: str, dim: int = 256) -> Encoder:
 
 
 def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None) -> Encoder:
+    import re
+
     meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
     dim = int(meta["dim"])
-    if override:
-        return _make_encoder(override, dim=dim)
     enc_id = str(meta.get("encoder_id", ""))
-    if enc_id.startswith("hash-v1"):
+    if override:
+        enc = _make_encoder(override, dim=dim)
+        if enc_id and enc.model_id != enc_id:
+            raise SystemExit(
+                f"Encoder mismatch: manifest requires {enc_id!r}, override produced {enc.model_id!r}."
+            )
+        return enc
+    m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
+    if m_hash:
+        return HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2)))
+    if enc_id == "hash-v1":
         return HashingEncoder(dim=dim)
     if "nomic" in enc_id.lower():
         return _make_encoder("nomic", dim=dim)
     if "bge" in enc_id.lower():
         return _make_encoder("bge", dim=dim)
-    return HashingEncoder(dim=dim)
+    raise SystemExit(
+        f"Cannot restore encoder for manifest encoder_id={enc_id!r} (fail-closed; refusing silent HashingEncoder fallback)."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

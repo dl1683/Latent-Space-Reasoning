@@ -168,6 +168,22 @@ class TestWspPrimitives(unittest.TestCase):
             m2 = WspContrastiveMetric.load(p)
             self.assertAlmostEqual(s_weight, m2.score_pair(Z[0], Z[40]), places=5)
 
+    def test_p1_weight_patch_apply_is_transactional_on_error(self) -> None:
+        import torch
+        from atlas.wsp import WspWeightPatch
+
+        m1 = torch.nn.Linear(4, 4, bias=False)
+        m2 = torch.nn.Linear(4, 4, bias=False)
+        orig1 = m1.weight.detach().clone()
+        patch = WspWeightPatch()
+        patch.add_sparse_delta(m1, "weight", torch.ones_like(m1.weight))
+        # Second delta has bad shape -> apply() must fail cleanly with m1 completely unmodified!
+        patch.add_sparse_delta(m2, "weight", torch.ones((2, 2)))
+        with self.assertRaises(ValueError):
+            patch.apply()
+        self.assertTrue(torch.equal(m1.weight, orig1))
+        self.assertFalse(patch._applied)
+
 
 if __name__ == "__main__":
     unittest.main()

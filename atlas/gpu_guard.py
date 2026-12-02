@@ -126,17 +126,17 @@ def query_gpu_telemetry(*, gpu_index: int = 0) -> GpuTelemetry:
 
 
 class GpuThermalGuard:
-    """Fail-closed burst supervisor with 1s watchdog: smooth cooldown at >=72C, hard abort at >=80C."""
+    """Fail-closed burst supervisor with 0.5s watchdog: smooth cooldown at >=70C, hard abort at <=76C."""
 
-    HARD_MAX_TEMP_C = 80.0
+    HARD_MAX_TEMP_C = 76.0
 
     def __init__(
         self,
         *,
         gpu_index: int = 0,
-        max_temp_c: float = 80.0,
-        soft_temp_c: float = 72.0,
-        resume_temp_c: float = 66.0,
+        max_temp_c: float = 74.0,
+        soft_temp_c: float = 70.0,
+        resume_temp_c: float = 65.0,
         max_burst_seconds: float = 120.0,
         poll_interval_s: float = 0.5,
         require_ac: bool = True,
@@ -232,8 +232,8 @@ class GpuThermalGuard:
         self.admit()
         return self
 
-    def __exit__(self, *_: Any) -> None:
-        self.stop()
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop(raise_on_trip=(exc_type is None))
 
     def checkpoint(self, label: str = "", *, force_poll: bool = False) -> GpuTelemetry:
         """Fail-closed in-memory watchdog check; only explicit force_poll=True calls nvidia-smi."""

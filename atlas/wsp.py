@@ -449,12 +449,30 @@ class WspWeightPatch:
             return
         import torch
 
-        self._originals = []
-        with torch.no_grad():
-            for mod, pname, delta in self._deltas:
-                p = getattr(mod, pname)
-                self._originals.append((mod, pname, p.detach().clone()))
-                p.add_(delta.to(device=p.device, dtype=p.dtype))
+        # Pre-validate all targets & shapes before mutating any tensor (transactional)
+        targets: list[tuple[Any, str, Any, Any]] = []
+        for mod, pname, delta in self._deltas:
+            if not hasattr(mod, pname):
+                raise AttributeError(f"Module {type(mod).__name__} has no attribute {pname!r}")
+            p = getattr(mod, pname)
+            if tuple(p.shape) != tuple(delta.shape):
+                raise ValueError(f"Shape mismatch for {pname}: param {tuple(p.shape)} vs delta {tuple(delta.shape)}")
+            targets.append((mod, pname, p, delta))
+
+        originals: list[tuple[Any, str, Any]] = []
+        try:
+            with torch.no_grad():
+                for mod, pname, p, delta in targets:
+                    originals.append((mod, pname, p.detach().clone()))
+                    p.add_(delta.to(device=p.device, dtype=p.dtype))
+        except BaseException:
+            with torch.no_grad():
+                for mod, pname, orig in reversed(originals):
+                    getattr(mod, pname).copy_(orig)
+            self._originals = []
+            self._applied = False
+            raise
+        self._originals = originals
         self._applied = True
 
     def revert(self) -> None:

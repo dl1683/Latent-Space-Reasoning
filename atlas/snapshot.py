@@ -635,7 +635,7 @@ class AtlasSnapshot:
         D = X - self.mu_epoch
         if self.whiten_w0 is not None:
             D = D @ self.whiten_w0
-        norms = np.array([float(np.linalg.norm(r)) for r in D], dtype=np.float64)
+        norms = np.linalg.norm(D.astype(np.float64), axis=1)
         out = np.empty_like(D, dtype=np.float32)
         ok = norms >= 1e-8
         out[ok] = D[ok] / norms[ok].astype(np.float32)[:, None]
@@ -1100,6 +1100,36 @@ class AtlasSnapshot:
         with self._lock:
             self._ensure_writable()
             v_start = self.data_version
+
+            # Pre-stage and validate ALL replacement chunks + embeddings BEFORE mutating
+            # any live snapshot state so an encoder/chunking error leaves the snapshot intact.
+            staged_new_units: list[RawUnit] = []
+            staged_X_new: np.ndarray | None = None
+            staged_Z_new: np.ndarray | None = None
+            staged_mv_quant: list[tuple[np.ndarray, np.ndarray]] = []
+            staged_toks: list[tuple[str, ...]] = []
+            if add_or_edit_sources:
+                assert encoder is not None
+                for src_id, data in add_or_edit_sources:
+                    staged_new_units.extend(
+                        chunk_bytes(
+                            src_id, data, min_bytes=min_bytes, max_bytes=max_bytes
+                        )
+                    )
+                if staged_new_units:
+                    routing, multivecs = encoder.encode_units(
+                        [u.text for u in staged_new_units], max_subspans=max_subspans
+                    )
+                    if len(routing) != len(staged_new_units) or len(multivecs) != len(staged_new_units):
+                        raise ValueError("encoder returned mismatched unit vector counts")
+                    norms = np.maximum(
+                        np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
+                    )
+                    staged_X_new = (routing / norms).astype(np.float32)
+                    staged_Z_new = self.center_matrix(staged_X_new)
+                    staged_mv_quant = [quantize_multivec(mv) for mv in multivecs]
+                    staged_toks = [tuple(tokenize_generic(u.text)) for u in staged_new_units]
+
             if new_edge_scorer is not None:
                 self.edge_scorer = new_edge_scorer
 
@@ -1148,63 +1178,47 @@ class AtlasSnapshot:
                 for uid in retired_uids:
                     self._clear_row(uid)
 
-            # 2. Ingest added / edited sources
+            # 2. Ingest pre-encoded added / edited sources
             added_uids: list[int] = []
-            if add_or_edit_sources:
-                assert encoder is not None
-                new_units: list[RawUnit] = []
-                for src_id, data in add_or_edit_sources:
-                    new_units.extend(
-                        chunk_bytes(
-                            src_id, data, min_bytes=min_bytes, max_bytes=max_bytes
-                        )
+            if staged_new_units:
+                assert staged_X_new is not None and staged_Z_new is not None
+                next_ver = self.data_version + 1
+                self._own("source_to_units")
+                for idx, u in enumerate(staged_new_units):
+                    x_i = staged_X_new[idx]
+                    z_i = staged_Z_new[idx]
+                    q_mv, s_mv = staged_mv_quant[idx]
+                    toks = staged_toks[idx]
+                    sig = self._compute_sparse_sig(toks)
+                    uid = self._append_unit(
+                        u,
+                        x=x_i,
+                        z=z_i,
+                        mv_q=q_mv,
+                        mv_s=s_mv,
+                        tok_tids=self._token_ids(toks),
+                        sig=sig,
+                        data_version=next_ver,
                     )
-                if new_units:
-                    routing, multivecs = encoder.encode_units(
-                        [u.text for u in new_units], max_subspans=max_subspans
-                    )
-                    norms = np.maximum(
-                        np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
-                    )
-                    X_new = (routing / norms).astype(np.float32)
-                    Z_new = self.center_matrix(X_new)
-                    next_ver = self.data_version + 1
-                    self._own("source_to_units")
-                    for idx, u in enumerate(new_units):
-                        x_i = X_new[idx]
-                        z_i = Z_new[idx]
-                        q_mv, s_mv = quantize_multivec(multivecs[idx])
-                        toks = tuple(tokenize_generic(u.text))
-                        sig = self._compute_sparse_sig(toks)
-                        uid = self._append_unit(
-                            u,
-                            x=x_i,
-                            z=z_i,
-                            mv_q=q_mv,
-                            mv_s=s_mv,
-                            tok_tids=self._token_ids(toks),
-                            sig=sig,
-                            data_version=next_ver,
-                        )
-                        self.source_to_units[u.source_id].append(uid)
-                        self._live_x_sum += x_i.astype(np.float64)
+                    self.source_to_units[u.source_id].append(uid)
+                    self._live_x_sum += x_i.astype(np.float64)
 
-                        for term, w in sig.items():
-                            key = (term, u.source_id)
-                            if self._term_source_counts[key] < self.posting_source_cap:
-                                plist = self._plist_for_write(term, create=True)
-                                plist[uid] = w
-                                self._term_source_counts[key] += 1
-                                # Existing units sharing rare terms may benefit from refill
-                                for existing in plist:
-                                    if existing != uid and self._is_active(existing):
-                                        if len(affected_neighbors) < 256:
-                                            affected_neighbors.add(existing)
+                    for term, w in sig.items():
+                        key = (term, u.source_id)
+                        if self._term_source_counts[key] < self.posting_source_cap:
+                            plist = self._plist_for_write(term, create=True)
+                            plist[uid] = w
+                            self._term_source_counts[key] += 1
+                            # Existing units sharing rare terms may benefit from refill
+                            for existing in plist:
+                                if existing != uid and self._is_active(existing):
+                                    if len(affected_neighbors) < 256:
+                                        affected_neighbors.add(existing)
 
-                        if self.moments is not None:
-                            self._moment_add(uid)
+                    if self.moments is not None:
+                        self._moment_add(uid)
 
-                        added_uids.append(uid)
+                    added_uids.append(uid)
 
             # 3. Publish new data_version (once per call) before rebuilding affected rows
             if retired_uids or added_uids or enrich or new_edge_scorer is not None:

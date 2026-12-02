@@ -62,9 +62,9 @@ def run_compact_model(
     device_str = f"cuda:{cuda_ordinal}"
     guard = GpuThermalGuard(
         gpu_index=smi_index,
-        max_temp_c=max_temp_c,
-        soft_temp_c=74.0,
-        resume_temp_c=70.0,
+        max_temp_c=min(float(max_temp_c), 76.0),
+        soft_temp_c=70.0,
+        resume_temp_c=65.0,
         max_burst_seconds=max_burst_s,
         require_ac=True,
     )
@@ -308,7 +308,7 @@ def main() -> int:
     parser.add_argument("--model", type=str, required=True, choices=sorted(MODEL_SNAPSHOTS))
     parser.add_argument("--score-only", action="store_true", help="Skip greedy decode for fast score-only burst")
     parser.add_argument("--max-new-tokens", type=int, default=14)
-    parser.add_argument("--max-temp-c", type=float, default=80.0)
+    parser.add_argument("--max-temp-c", type=float, default=74.0)
     parser.add_argument("--max-burst-s", type=float, default=150.0)
     parser.add_argument("--cooldown-s", type=float, default=4.0, help="Thermal duty-cycle pause between arms")
     parser.add_argument("--arms", type=str, default="", help="Optional comma-separated subset of arms")

@@ -552,6 +552,7 @@ class Atlas:
             seed_id_set,
             budget=min(len(frontier_ids), max(k * 2, k + 8)),
             transport_quota=min(eff_quota * 2, min(len(frontier_ids), max(k * 2, k + 8))),
+            allow_partial=True,
         )
         # Ensure we pick top direct anchors AND top non-seed bridges without near-duplicate collapse
         ordered_pool = sorted(base_pool, key=lambda uid: (-rank_scores[uid], uid))
@@ -774,6 +775,10 @@ class Atlas:
                     self._sessions[session_id] = (
                         result.epoch_id, result.data_version, set(selected)
                     )
+                    if len(self._sessions) > 256:
+                        oldest = next(iter(self._sessions))
+                        if oldest != session_id:
+                            del self._sessions[oldest]
             result = replace(
                 result,
                 orientation_text=(
