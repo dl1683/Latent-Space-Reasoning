@@ -1,0 +1,90 @@
+{
+  "benchmark": "gate1_icici_scale_m1",
+  "threads": 12,
+  "runs": [
+    {
+      "scale_requested": 100000,
+      "n_units": 100034,
+      "n_docs": 2259,
+      "dim": 256,
+      "span_bytes_p5_p50_p95": [
+        302,
+        342,
+        516
+      ],
+      "phases_s": {
+        "roster_parse_s": 5.629,
+        "span_pool_s": 11.16,
+        "build_total_s": 153.015,
+        "build_center_s": 0.687,
+        "build_tokenize_idf_s": 3.543,
+        "build_append_post_s": 8.52,
+        "build_moments_s": 10.592,
+        "build_edges_s": 129.616
+      },
+      "memory": {
+        "start": {
+          "rss_gb": 0.035,
+          "peak_gb": 0.037
+        },
+        "after_load": {
+          "rss_gb": 0.702,
+          "peak_gb": 1.662
+        },
+        "after_build": {
+          "rss_gb": 1.493,
+          "peak_gb": 2.259
+        },
+        "after_withdraw": {
+          "rss_gb": 1.281,
+          "peak_gb": 2.259
+        },
+        "after_concurrent": {
+          "rss_gb": 1.644,
+          "peak_gb": 2.259
+        },
+        "end": {
+          "rss_gb": 1.644,
+          "peak_gb": 2.384
+        }
+      },
+      "warm_orient": {
+        "n_queries": 200,
+        "orient_wall_p50_ms": 12.4,
+        "orient_wall_p95_ms": 16.35,
+        "self_hit_at_16": 0.915
+      },
+      "withdraw_1pct": {
+        "sources_withdrawn": 22,
+        "units_withdrawn": 399,
+        "withdraw_ms": 4383.02,
+        "active_after": 99635,
+        "moment_blocks": 832,
+        "moment_block_set_equal": true,
+        "moment_max_abs_total_err": 3.3651303965598345e-11,
+        "moment_max_abs_mass_err": 1.3096723705530167e-10,
+        "moment_count_mismatch": 0,
+        "retired_pointers_emitted": 0
+      },
+      "concurrent_reader_maintain": {
+        "readers": 3,
+        "maintains": 10,
+        "reads": 296,
+        "churn_abstains": 0,
+        "distinct_versions_read": 11,
+        "retired_pointers_emitted": 0,
+        "errors": [],
+        "wall_s": 18.73
+      },
+      "persistence": {
+        "save_ms": 973.59,
+        "disk_mb": 338.16,
+        "mmap_load_ms": 8937.8,
+        "topk_exact_parity": 1.0,
+        "topk_mean_jaccard": 1.0,
+        "mmap_orient_wall_p50_ms": 23.38
+      },
+      "wall_seconds": 225.39
+    }
+  ]
+}
