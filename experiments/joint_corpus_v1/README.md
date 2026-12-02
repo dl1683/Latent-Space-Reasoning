@@ -861,10 +861,10 @@ HotpotQA dev JSON at
 
 The runner refuses an answer file with a different checksum and verifies the
 frozen Atlas generation, source snapshot, model snapshot, and embedding caches
-before use. The task-level test is still weaker than the next requested
-cross-document discriminator: a fresh MuSiQue slice is a better fit for
-challenging disconnected reasoning shortcuts than adding another HotpotQA
-retrieval run. See the [MuSiQue paper](https://aclanthology.org/2022.tacl-1.31/)
+before use. The task-level test is weaker than a cross-document discriminator.
+The frozen-map MuSiQue transfer diagnostic below now tests candidate-pool
+reranking on a larger public dev slice, but it does not test corpus-wide
+retrieval or answer generation. See the [MuSiQue paper](https://aclanthology.org/2022.tacl-1.31/)
 and the independent admission/attribution review in
 `experiments/atlas_lane/derivations/ITER2_ADMISSION_AND_ATTRIBUTION_REVIEW.md`.
 
@@ -902,3 +902,94 @@ held-out evidence labels, and total exact-read budget. The operator earns a
 place only if it recovers additional labeled evidence beyond the direct dense
 and atlas routes, especially on the zero-token-overlap stratum. Coverage stays
 unresolved until the host verifies each need's required sources.
+
+## Frozen-map MuSiQue transfer diagnostic
+
+This experiment applies the already-fitted rank-128 joint map to MuSiQue
+without refitting it. The map was fit by unsupervised reconstruction of
+SciFact, NFCorpus, and NanoHotpotQA passage embeddings. The MuSiQue dev file is
+pinned to Hugging Face dataset revision
+[`763b65f844118a148e92bb88e7de5cb191b4c5dc`](https://huggingface.co/datasets/dgslibisey/MuSiQue/blob/763b65f844118a148e92bb88e7de5cb191b4c5dc/musique_ans_v1.0_dev.jsonl)
+with SHA-256
+`15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b`.
+The first 150 file-order rows are excluded because the earlier repository
+preparation path defaulted to that prefix. The remaining 2,267 public
+development tasks contain 45,316 candidate-paragraph occurrences, about 20
+per task, and 19,544 unique passages.
+
+The encoder and ranker receive only each question and its supplied paragraphs;
+the candidate set is never searched beyond that per-question pool. Gold
+support labels are attached only after dense, frozen-map, and random-projection
+rankings have been computed. We compare normalized dense Qwen3 dot products
+with the frozen rank-128 codes (stored fp16 and promoted to fp32 for scoring),
+plus 100 same-mean, same-rank random orthogonal projections. The live encoder
+configuration is checked against the map's frozen embedding recipe. No answer
+generation or relevance-guided fitting occurs.
+
+We flag a task if any candidate passage matches a map-fit passage by normalized
+text, an exact title-to-fit-text-first-line proxy, or five-word-shingle Jaccard
+at least 0.80. This screen marks 40/2,267 tasks; the primary source-disjoint
+slice contains 2,227 tasks and 6,015 support passages. Four tasks have a
+support passage flagged by the same screen. The title match is only a text
+prefix proxy, not authoritative page identity. This remains a reused public
+dev benchmark, and exposure during Qwen pretraining cannot be ruled out.
+
+| Cutoff | Dense support recall | Rank-128 recall | Dense complete-support rate | Rank-128 complete-support rate | Dense top-k items retained |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.6088 | 0.5807 | 0.2726 | 0.2434 | 0.7803 |
+| 8 | 0.7737 | 0.7689 | 0.5195 | 0.5182 | 0.8329 |
+| 16 | 0.9430 | 0.9441 | 0.8545 | 0.8621 | 0.9330 |
+
+At four passages the projected map loses 2.81 points of support-row recall
+and 2.92 points of complete-support tasks. A paired bootstrap over connected
+components of shared support-page titles gives query-macro recall change
+−0.0286 (95% interval −0.0391 to −0.0109) and complete-support change −0.0292
+(−0.0468 to −0.0034). At eight passages the corresponding query-macro change
+is −0.0053 (−0.0177 to 0.0144) and complete-support change is −0.0013
+(−0.0297 to 0.0428), both intervals including zero. The largest support-title
+component contains 673 of the 2,227 tasks, so these are conditional
+cluster-bootstrap intervals, not independent-task guarantees. The k=16 values
+are point estimates only; they show slight measured gains while retaining
+93.3% of dense top-16 items.
+
+On the source-disjoint slice, the frozen PCA map exceeds all 100 random maps
+for support recall and dense-top-k retention at k=4 and k=8. For example, at
+k=8 PCA support recall is 0.7689 versus random-map mean 0.7322 (2.5th–97.5th
+percentiles 0.7194–0.7477), and PCA retains 0.8329 of dense top-8 items versus
+random mean 0.7499 (0.7429–0.7569). These percentiles describe this finite
+projection-control set; they are not task-level significance tests.
+
+The result supports a narrow conclusion: this frozen learned subspace carries
+more useful signal than these same-rank random subspaces on this supplied-pool
+reranking test, but it does not beat dense Qwen when only four or eight items
+can be kept. At sixteen it is close to dense and still discards about 6.7% of
+dense top-16 items. It has not demonstrated efficient corpus-wide search,
+additional evidence discovery, Atlas routing, improved answers, or clean
+held-out generalization. Treat it as a representation-layer diagnostic, not
+an end-to-end retrieval result.
+
+The original embedding pass processed 2.446 million token positions in 565
+seconds on an RTX 5070 Laptop GPU; total experiment time was 581 seconds.
+After fixing a filtered-group bootstrap point-estimate bug, cached-embedding
+replay reproduced every dense/PCA metric and random-map receipt, while the
+corrected k=4 bootstrap point estimates now agree with their filtered groups.
+The saved JSON includes task-level metrics, overlap counts, random-map hashes,
+embedding/runtime receipts, and the current implementation hash.
+
+To reproduce, download the pinned data and verify its checksum before running.
+The local pinned Qwen3 model, fit corpora, map manifest, and Python environment
+must also be available to the runner:
+
+~~~powershell
+$datasetPath = Join-Path $env:TEMP 'musique_ans_v1.0_dev.jsonl'
+$resultPath = Join-Path $env:TEMP ("joint_corpus_musique_transfer_reproduced_{0}.json" -f [guid]::NewGuid().ToString('N'))
+$expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
+Invoke-WebRequest `
+  -Uri 'https://huggingface.co/datasets/dgslibisey/MuSiQue/resolve/763b65f844118a148e92bb88e7de5cb191b4c5dc/musique_ans_v1.0_dev.jsonl' `
+  -OutFile $datasetPath
+if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_transfer_eval `
+  --dataset $datasetPath `
+  --output $resultPath `
+  --random-maps 100 --device cuda
+~~~
