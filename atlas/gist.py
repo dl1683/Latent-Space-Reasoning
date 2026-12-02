@@ -10,6 +10,9 @@ One model in VRAM plays both roles:
     positions than raw text (m=16 for ~256-token units).
 Slots are nested ("fractal"/Matryoshka): training samples a random prefix length, so the first k
 slots of a 64-slot gist are themselves a usable k-slot gist.
+Recursive rollups (`encode_rollup`, `build_gist_tree`) feed children's prefix slots back through
+the same encoder in place of token embeddings (zero new parameters), so each tree level costs a
+bounded `fanout * prefix_k + n_slots` positions per call.
 
 Invariants: LoRA OFF leaves every base Linear bit-identical (`LoRALinear` returns `base(x)`
 untouched), so `memory_off` (no gists) reproduces raw base logits exactly. Gradient
@@ -519,20 +522,70 @@ class GistMemory:
         if not units or any(len(u) == 0 for u in units):
             raise ValueError("every unit needs at least one token")
         lens = [len(u) for u in units]
-        total = max(lens) + self.n_slots
         emb = self.embed_ids([i for u in units for i in u])
+        return self._encode_rows(list(torch.split(emb, lens, dim=0)))
+
+    def _encode_rows(self, rows: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Shared encoder pass: each [n_i, H] model-dtype row + `<MEM>` queries, right-padded after
+        the `<MEM>` block -> LoRA-ON trunk -> hidden states at `<MEM>` -> projector ([B, n_slots, H])."""
+        lens = [int(r.shape[0]) for r in rows]
+        total = max(lens) + self.n_slots
         mem = self.mem_queries.to(self.dtype)
-        rows, off = [], 0
-        for n in lens:
-            pad = emb.new_zeros((total - n - self.n_slots, self.hidden_size))
-            rows.append(torch.cat([emb[off : off + n], mem, pad], dim=0))
-            off += n
-        batch = torch.stack(rows, dim=0)
+        batch = torch.stack([
+            torch.cat([r, mem, r.new_zeros((total - n - self.n_slots, self.hidden_size))], dim=0)
+            for r, n in zip(rows, lens)
+        ], dim=0)
         with self.lora_enabled(True), fused_sdpa(self.device):
             hs = self.model.model(inputs_embeds=batch, use_cache=False).last_hidden_state
         idx = torch.tensor(lens, device=self.device).unsqueeze(1) + torch.arange(self.n_slots, device=self.device)
         sel = torch.gather(hs, 1, idx.unsqueeze(-1).expand(-1, -1, self.hidden_size))
         return self.projector(sel)
+
+    # ------------------------------------------------------------------ recursive rollups (Sprint H)
+
+    def encode_rollup_slots(
+        self,
+        child_groups: Sequence[Sequence[GistUnit | torch.Tensor]],
+        *,
+        prefix_k: int = 16,
+        use_int8: bool = True,
+    ) -> torch.Tensor:
+        """Differentiable [G, n_slots, H] float32 parent gists with zero new parameters: each
+        group's children's first `prefix_k` slots (already on the embedding manifold) replace
+        token embeddings in the same LoRA encoder + `<MEM>` + projector pass as `encode_slots`.
+        Tensor children ([n, H], e.g. from `encode_slots`) keep their autograd graph."""
+        if not child_groups or any(len(g) == 0 for g in child_groups):
+            raise ValueError("every rollup group needs at least one child")
+        rows = []
+        for group in child_groups:
+            parts = []
+            for c in group:
+                x = c.slots(use_int8=use_int8) if isinstance(c, GistUnit) else c
+                if x.ndim != 2 or int(x.shape[1]) != self.hidden_size:
+                    raise ValueError(f"child gist must be [n, {self.hidden_size}]")
+                parts.append(select_slots(x, prefix_k=prefix_k, slot_indices=None).to(self.device, self.dtype))
+            rows.append(torch.cat(parts, dim=0))
+        return self._encode_rows(rows)
+
+    def encode_rollup(
+        self,
+        children: Sequence[GistUnit],
+        *,
+        prefix_k: int = 16,
+        use_int8: bool = True,
+        keep_bf16: bool = False,
+    ) -> GistUnit:
+        """One parent GistUnit over `children` (inference); key = sha256("rollup:" + child keys)."""
+        kids = list(children)
+        with torch.inference_mode(), self._eval_mode():
+            x = self.encode_rollup_slots([kids], prefix_k=prefix_k, use_int8=use_int8)[0].cpu()
+        q, s = quantize_slots(x)
+        payload = json.dumps(
+            ["gist-rollup-v1", int(prefix_k), bool(use_int8), [c.unit_key for c in kids]],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        key = hashlib.sha256(payload).hexdigest()
+        return GistUnit(key, sum(c.n_raw_tokens for c in kids), x.to(torch.bfloat16) if keep_bf16 else None, q, s)
 
     def encode_units(
         self, texts: Sequence[str], *, max_length: int = 256, keep_bf16: bool = True, batch_size: int = 8,
@@ -658,3 +711,55 @@ class GistMemory:
             for k, v in tensors.items():
                 cur[k].copy_(v.to(cur[k].device))
         return sha
+
+
+# --------------------------------------------------------------------------- gist trees (Sprint H)
+
+
+@dataclass(frozen=True)
+class GistTree:
+    """Bottom-up rollup levels: `levels[0]` = leaves; node `i` of level `l` summarizes nodes
+    `[i * fanout, (i + 1) * fanout)` of level `l - 1`."""
+
+    levels: tuple[tuple[GistUnit, ...], ...]
+    fanout: int
+    prefix_k: int
+
+    def children_of(self, level: int, index: int) -> tuple[int, ...]:
+        if not 0 <= level < len(self.levels) or not 0 <= index < len(self.levels[level]):
+            raise IndexError(f"no node ({level}, {index})")
+        if level == 0:
+            return ()
+        start = index * self.fanout
+        return tuple(range(start, min(start + self.fanout, len(self.levels[level - 1]))))
+
+    def top_compression_ratio(self) -> float:
+        """Raw leaf tokens per top-level reader position (`len(top) * prefix_k`)."""
+        return sum(u.n_raw_tokens for u in self.levels[0]) / (len(self.levels[-1]) * self.prefix_k)
+
+
+def build_gist_tree(
+    gm: GistMemory,
+    leaves: Sequence[GistUnit],
+    *,
+    fanout: int = 16,
+    prefix_k: int = 16,
+    use_int8: bool = True,
+    keep_bf16: bool = False,
+    max_levels: int = 6,
+) -> GistTree:
+    """Roll consecutive chunks of `fanout` nodes up level by level until the top level has
+    `<= fanout` nodes (or `max_levels` levels, leaves included). Every encoder call sees at most
+    `fanout * prefix_k + gm.n_slots` positions regardless of corpus size."""
+    if not leaves:
+        raise ValueError("need at least one leaf")
+    if fanout < 2 or max_levels < 1 or not 1 <= prefix_k <= gm.n_slots:
+        raise ValueError(f"need fanout >= 2, max_levels >= 1, 1 <= prefix_k <= {gm.n_slots}")
+    levels: list[tuple[GistUnit, ...]] = [tuple(leaves)]
+    while len(levels[-1]) > fanout and len(levels) < max_levels:
+        below = levels[-1]
+        levels.append(tuple(
+            gm.encode_rollup(below[i : i + fanout], prefix_k=prefix_k, use_int8=use_int8, keep_bf16=keep_bf16)
+            for i in range(0, len(below), fanout)
+        ))
+    return GistTree(tuple(levels), int(fanout), int(prefix_k))

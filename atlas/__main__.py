@@ -2,7 +2,7 @@
 
 Commands:
   python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge] [--deep --kv-model <snap>]
-  python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap>]
+  python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
   python -m atlas info     <atlas_dir>  [--deep]
 
@@ -230,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge"), default=None)
     p_orient.add_argument("--json", action="store_true", dest="as_json")
     _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
+    p_orient.add_argument("--sig-2hop", action="store_true", dest="sig_2hop",
+                          help="Zero-LLM Tier-0 two-hop via sparse-signature clue (exclusive with --deep)")
 
     p_maint = sub.add_parser("maintain", help="Incrementally add, edit, withdraw, sync, enrich, or rotate an Atlas")
     p_maint.add_argument("atlas_dir", type=Path)
@@ -249,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd in ("build", "orient") and args.deep and args.kv_model is None:
         parser.error("--deep requires --kv-model")
+    if args.cmd == "orient" and args.deep and args.sig_2hop:
+        parser.error("--sig-2hop and --deep are mutually exclusive")
     tier1_flags = args.deep or args.kv_dir is not None or args.kv_model is not None
     kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
@@ -280,7 +284,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 store = _open_or_create_store(kv_dir, reader)
                 _link_kv_dir(args.out, kv_dir)
-                out["tier1"] = sync_tier1(atlas.snapshot, store, reader, sources_text=dict(sources))
+                out["tier1"] = sync_tier1(
+                    atlas.snapshot, store, reader, sources_text=dict(sources), tier0_dir=args.out
+                )
                 out["tier1"]["kv_dir"] = str(kv_dir)
             finally:
                 _close_kv_reader(reader)
@@ -301,7 +307,10 @@ def main(argv: list[str] | None = None) -> int:
                 if store.fingerprint != reader.fingerprint:
                     raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
                 atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
-                res = atlas.orient(args.query, k=args.k, deep=True)
+                res = atlas.orient(args.query, k=args.k, deep=True, hop2_quota=min(3, args.k))
+            elif args.sig_2hop:
+                atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                res = atlas.orient(args.query, k=args.k, sig_2hop=True, hop2_quota=min(3, args.k))
             else:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc)
                 res = atlas.orient(args.query, k=args.k, steps=args.steps, transport_quota=args.quota)
@@ -378,7 +387,8 @@ def main(argv: list[str] | None = None) -> int:
                 tier1: dict[str, Any] = {"kv_dir": str(kv_dir), "revocation": revocation}
                 if reader is not None:
                     tier1["sync"] = sync_tier1(
-                        atlas.snapshot, store, reader, sources_text={**live_sources, **dict(adds)}
+                        atlas.snapshot, store, reader, sources_text={**live_sources, **dict(adds)},
+                        tier0_dir=args.atlas_dir,
                     )
                 out["tier1"] = tier1
         finally:

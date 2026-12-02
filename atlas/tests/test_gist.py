@@ -3,7 +3,8 @@
 Hermetic: a seeded in-memory 4-layer Qwen3 (real transformers modules, no downloads) + a
 byte-level stub tokenizer; CUDA is hidden. Covers the LoRA-OFF bit-identity / memory_off
 invariant, gradient flow (only LoRA/<MEM>/projector move; checkpointing replays LoRA state),
-nested prefix + random-slot selection, INT8 parity and byte accounting, fail-closed adapter /
+nested prefix + random-slot selection, INT8 parity and byte accounting, recursive rollups
+(gradient flow, deterministic keys, bounded-length gist trees), fail-closed adapter /
 bank persistence, single-file atomic checkpoints, the long-unit episode generator (constant-length
 withdrawal), negation/contradiction-safe grading, episode-clustered paired stats, the GPU lock,
 the SDPA probe CPU path, and the CLI (--smoke / --probe-only).
@@ -13,6 +14,7 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -220,6 +222,104 @@ class FractalSlotTests(unittest.TestCase):
             info = G.save_gist_bank(Path(d) / "b.safetensors", [u] * 4, fingerprint=FP, prefix_k=16)
             self.assertEqual(info["bytes_on_disk"], (Path(d) / "b.safetensors").stat().st_size)
             self.assertLess(info["bytes_on_disk"], 4 * u.packed_bytes(16) + 4096)  # payload + header only
+
+
+class RollupTests(unittest.TestCase):
+    N_SLOTS = 8
+    TEXTS = [f"Unit {i}: {name} keeps ledger {i * 7} in {city}." for i, (name, city) in enumerate(
+        zip(["Oren", "Mira", "Tal", "Ines", "Bo", "Kai", "Lu", "Ana", "Rui", "Eli"],
+            ["Lisbon", "Oslo", "Lima", "Pune", "Kyiv", "Riga", "Bern", "Doha", "Baku", "Nice"]))]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gm = _gm(6, n_slots=cls.N_SLOTS, randomize_b=True)
+        cls.leaves = cls.gm.encode_units(cls.TEXTS, keep_bf16=False)
+
+    def test_rollup_slots_gradient_flow_and_validation(self) -> None:
+        gm = _gm(7, n_slots=self.N_SLOTS, randomize_b=True)
+        gm.model.train()
+        kids = gm.encode_units(self.TEXTS[:5], keep_bf16=False)
+        live = torch.nn.Parameter(torch.randn(self.N_SLOTS, HIDDEN) * gm.embed_rms)  # differentiable child
+        out = gm.encode_rollup_slots([kids[:3], [kids[3], live], kids[4:]], prefix_k=4)
+        self.assertEqual((tuple(out.shape), out.dtype), ((3, self.N_SLOTS, HIDDEN), torch.float32))
+        rms = out.detach().pow(2).mean(dim=-1).sqrt()  # on the reader's embedding manifold
+        torch.testing.assert_close(rms, torch.full_like(rms, gm.embed_rms), rtol=2e-2, atol=0.0)
+        w = torch.randn(out.shape, generator=torch.Generator().manual_seed(1))
+        (out * w).sum().backward()  # RMS-normalized output: a plain norm loss has ~zero gradient
+        self.assertGreater(sum(float(m.lora_B.grad.abs().sum()) for m in gm.lora.values()), 0.0)
+        self.assertGreater(sum(float(m.lora_A.grad.abs().sum()) for m in gm.lora.values()), 0.0)
+        for p in gm.memory_parameters():
+            self.assertTrue(torch.isfinite(p.grad).all() and float(p.grad.abs().sum()) > 0.0)
+        self.assertGreater(float(live.grad[:4].abs().sum()), 0.0)  # tensor children keep their graph
+        self.assertEqual(float(live.grad[4:].abs().sum()), 0.0)  # unselected slots never enter
+        for _n, p in gm.base_named_parameters():
+            self.assertIsNone(p.grad)
+        for groups, k in (([], 4), ([[]], 4), ([kids[:1]], self.N_SLOTS + 1), ([[torch.zeros(4, HIDDEN + 1)]], 2)):
+            with self.assertRaises(ValueError):
+                gm.encode_rollup_slots(groups, prefix_k=k)
+
+    def test_encode_rollup_key_tokens_and_int8(self) -> None:
+        gm, kids = self.gm, self.leaves[:3]
+        parent = gm.encode_rollup(kids, prefix_k=4)
+        want = hashlib.sha256(
+            json.dumps(["gist-rollup-v1", 4, True, [c.unit_key for c in kids]], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(parent.unit_key, want)
+        self.assertNotEqual(gm.encode_rollup(kids, prefix_k=8).unit_key, parent.unit_key)
+        a1 = G.GistUnit("x,y", 10, None, kids[0].slots_q, kids[0].slots_s)
+        a2 = G.GistUnit("z", 10, None, kids[1].slots_q, kids[1].slots_s)
+        b1 = G.GistUnit("x", 10, None, kids[0].slots_q, kids[0].slots_s)
+        b2 = G.GistUnit("y,z", 10, None, kids[1].slots_q, kids[1].slots_s)
+        self.assertNotEqual(gm.encode_rollup([a1, a2], prefix_k=4).unit_key,
+                            gm.encode_rollup([b1, b2], prefix_k=4).unit_key)
+        self.assertEqual(parent.n_raw_tokens, sum(c.n_raw_tokens for c in kids))
+        self.assertEqual((parent.slots_q.dtype, tuple(parent.slots_q.shape)), (torch.int8, (self.N_SLOTS, HIDDEN)))
+        self.assertEqual((parent.slots_s.dtype, tuple(parent.slots_s.shape)), (torch.float16, (self.N_SLOTS,)))
+        self.assertIsNone(parent.slots_bf16)
+        self.assertTrue(torch.isfinite(parent.slots(use_int8=True)).all())
+        again = gm.encode_rollup(kids, prefix_k=4, keep_bf16=True)
+        self.assertEqual(again.unit_key, parent.unit_key)
+        self.assertTrue(torch.equal(again.slots_q, parent.slots_q))  # deterministic
+        err = (again.slots(use_int8=True) - again.slots_bf16.float()).abs()
+        bound = again.slots_s.float().unsqueeze(-1) * 0.5 + again.slots_bf16.float().abs() * 2.0**-8 + 1e-6
+        self.assertTrue(bool((err <= bound).all()))
+        self.assertNotEqual(gm.encode_rollup(kids[::-1], prefix_k=4).unit_key, parent.unit_key)  # order-bound
+        self.assertFalse(gm.model.training or gm._lora_on)  # eval + LoRA state restored
+
+    def test_build_gist_tree_levels_children_and_bounded_length(self) -> None:
+        gm, leaves = self.gm, self.leaves
+        lengths: list[int] = []
+        hook = gm.model.model.register_forward_pre_hook(
+            lambda _m, _a, kw: lengths.append(int(kw["inputs_embeds"].shape[1])), with_kwargs=True)
+        try:
+            tree = G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4)
+        finally:
+            hook.remove()
+        self.assertEqual([len(lv) for lv in tree.levels], [10, 4, 2])
+        self.assertEqual(len(tree.levels), 3)
+        self.assertTrue(lengths)
+        self.assertLessEqual(max(lengths), 3 * 4 + gm.n_slots)
+        self.assertEqual(len(lengths), 4 + 2)  # one bounded encoder call per parent
+        self.assertEqual(tree.levels[0], tuple(leaves))
+        self.assertEqual(tree.children_of(1, 0), (0, 1, 2))
+        self.assertEqual(tree.children_of(1, 3), (9,))
+        self.assertEqual(tree.children_of(2, 1), (3,))
+        self.assertEqual(tree.children_of(0, 5), ())
+        for bad in ((3, 0), (1, 4), (-1, 0)):
+            with self.assertRaises(IndexError):
+                tree.children_of(*bad)
+        top = tree.levels[2][1]
+        self.assertEqual(top.unit_key, gm.encode_rollup([tree.levels[1][3]], prefix_k=4).unit_key)
+        self.assertEqual(top.n_raw_tokens, sum(u.n_raw_tokens for u in leaves[9:]))
+        self.assertAlmostEqual(tree.top_compression_ratio(), sum(u.n_raw_tokens for u in leaves) / (2 * 4))
+        self.assertEqual([len(lv) for lv in G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4, max_levels=2).levels],
+                         [10, 4])
+        self.assertEqual(len(G.build_gist_tree(gm, leaves[:3], fanout=3, prefix_k=4).levels), 1)
+        for kw in ({"fanout": 1}, {"prefix_k": 0}, {"prefix_k": self.N_SLOTS + 1}, {"max_levels": 0}):
+            with self.assertRaises(ValueError):
+                G.build_gist_tree(gm, leaves, **kw)
+        with self.assertRaises(ValueError):
+            G.build_gist_tree(gm, [])
 
 
 class PersistenceTests(unittest.TestCase):

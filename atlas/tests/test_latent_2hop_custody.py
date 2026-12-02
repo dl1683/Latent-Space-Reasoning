@@ -24,7 +24,6 @@ import time
 import unittest
 from unittest import mock
 
-import numpy as np
 import torch
 
 from atlas import __main__ as cli
@@ -33,13 +32,13 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.embed import HashingEncoder
 from atlas.engine import (
     Atlas,
-    FunnelTelemetry,
-    OrientationResult,
     hop2_query,
     latent_hop_clue,
     merge_two_hop,
+    signature_clue,
     sync_tier1,
 )
+from atlas.chunk import tokenize_generic
 from atlas import snapshot as snapshot_mod
 from atlas.kv_reader import (
     CHAT_QUERY_TAIL,
@@ -1178,6 +1177,232 @@ class Gate4bPanelTests(unittest.TestCase):
             qonly = g4b.run_panel(**{**kw, "arms": ["atlas_qonly_2hop"], "max_tasks": 1, "kv_dir": Path(d) / "kv2"})
             self.assertEqual((qonly["tier1"]["synced"], qonly["tier1"]["units"]), (False, 0))
             self.assertEqual(qonly["results"]["atlas_qonly_2hop"]["latent"]["mode_counts"], {"qonly": 1})
+
+
+# --------------------------------------------------------------------------- 10. signature two-hop
+
+
+class SigTwoHopTests(unittest.TestCase):
+    K, Q2 = 4, 2
+
+    def _sig(self, atlas: Atlas, **kw):
+        args = dict(k=self.K, n_seeds=self.K, empty_seed_floor=0.0, sig_2hop=True, hop1_seeds=2, hop2_quota=self.Q2)
+        args.update(kw)
+        return atlas.orient(QUERY, **args)
+
+    def test_discovers_zero_overlap_bridge_in_one_pinned_read(self) -> None:
+        atlas = _atlas()  # Tier-0 only: no kv_store / kv_reader, no LLM anywhere
+        bridge_ids = set(_uids(atlas, BRIDGE))
+        self.assertTrue(set(tokenize_generic(CORPUS[BRIDGE])).isdisjoint(tokenize_generic(QUERY)))
+        h1 = atlas.orient(QUERY, k=self.K, n_seeds=self.K, steps=0, transport_quota=0, empty_seed_floor=0.0)
+        self.assertTrue(bridge_ids.isdisjoint(p.unit_id for p in h1.pointers))  # precondition: hop-1 misses it
+        real_read = atlas._publication.read
+        with mock.patch.object(atlas._publication, "read", side_effect=real_read) as read, _track_opens() as opened:
+            res = self._sig(atlas)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(opened, [])
+        clue = signature_clue(atlas.head().payload, h1.pointers[:2], QUERY, n_terms=12)
+        self.assertIn("zebrafish_reconciler", clue.split())
+        self.assertTrue(set(clue.split()).isdisjoint(tokenize_generic(QUERY)))
+        self.assertEqual(res.funnel.latent_clue, clue)
+        self.assertIsNone(res.funnel.deep_meta)
+        hop2 = {p.unit_id for p, r in zip(res.pointers, res.pointer_roles) if r == "hop2"}
+        self.assertTrue(bridge_ids & hop2)
+        self.assertEqual(res.funnel.hop2_added, len(hop2))
+        self.assertEqual([p.unit_id for p in res.pointers[: self.K - self.Q2]],
+                         [p.unit_id for p in h1.pointers[: self.K - self.Q2]])
+        self.assertIn("Signature 2-hop", res.orientation_text)
+        self.assertFalse(res.partial)
+        h2 = atlas.orient(hop2_query(QUERY, clue), k=self.K + self.Q2, n_seeds=self.K + self.Q2, steps=0,
+                          transport_quota=0, empty_seed_floor=0.0)
+        ptrs, _, _, added = merge_two_hop(h1, h2, k=self.K, hop2_quota=self.Q2)
+        self.assertEqual([p.unit_id for p in ptrs], [p.unit_id for p in res.pointers])
+        self.assertEqual(added, res.funnel.hop2_added)
+        d = res.to_dict()
+        self.assertEqual((d["funnel"]["latent_clue"], "deep_meta" in d["funnel"]), (clue, False))
+        self.assertEqual(self._sig(atlas).to_dict()["pointers"], d["pointers"])  # deterministic
+
+    def test_no_clue_is_hop1_only_and_validation_fails_closed(self) -> None:
+        atlas = _atlas()
+        h1 = atlas.orient(QUERY, k=self.K, n_seeds=self.K, steps=0, transport_quota=0, empty_seed_floor=0.0)
+        for kw in ({"sig_terms": 0}, {"hop1_seeds": 0}):
+            res = self._sig(atlas, **kw)
+            self.assertEqual((res.funnel.latent_clue, res.funnel.hop2_added), ("", 0))
+            self.assertEqual([p.unit_id for p in res.pointers], [p.unit_id for p in h1.pointers])
+            self.assertIn("SIG_2HOP_NO_CLUE", res.orientation_text)
+        for kw in ({"deep": True}, {"sig_terms": -1}, {"hop1_seeds": -1}, {"hop2_quota": self.K + 1},
+                   {"hop2_quota": -1}):
+            with self.assertRaises(ValueError, msg=kw):
+                self._sig(atlas, **kw)
+
+    def test_cli_sig_2hop_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            corpus, atl = Path(d) / "corpus", Path(d) / "atl"
+            for sid, text in CORPUS.items():
+                (corpus / sid).parent.mkdir(parents=True, exist_ok=True)
+                (corpus / sid).write_text(text, encoding="utf-8")
+            CliTests._run(self, ["build", str(corpus), "--out", str(atl)])
+            res = CliTests._run(self, ["orient", str(atl), QUERY, "--sig-2hop", "--json", "--k", "6"])
+            self.assertIn("latent_clue", res["funnel"])
+            self.assertIn("hop2_added", res["funnel"])
+            self.assertNotIn("deep_meta", res["funnel"])
+            small = CliTests._run(self, ["orient", str(atl), QUERY, "--sig-2hop", "--json", "--k", "1"])
+            self.assertLessEqual(len(small["pointers"]), 1)
+            plain = CliTests._run(self, ["orient", str(atl), QUERY, "--json"])
+            self.assertNotIn("latent_clue", plain["funnel"])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(["orient", str(atl), QUERY, "--sig-2hop", "--deep", "--kv-model", "fake"])
+
+
+# --------------------------------------------------------------------------- 11. reader refresh
+
+
+class RefreshTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / "atl"
+        self.writer = _atlas()
+        self.writer.save(self.dir)
+        self.enc = self.writer.encoder
+
+    def tearDown(self) -> None:
+        gc.collect()
+        self.tmp.cleanup()
+
+    def test_adopts_newer_generation_then_noops(self) -> None:
+        reader = Atlas.load(self.dir, self.enc)
+        self.assertFalse(reader.refresh(self.dir))  # same version: no-op
+        reader.orient(QUERY, session_id="s")
+        self.writer.maintain(withdraw_sources=["misc/weather.txt"])
+        self.writer.save(self.dir)
+        self.assertTrue(reader.refresh(self.dir))
+        head = reader.head()
+        self.assertEqual((head.version, head.payload.data_version), (1, self.writer.snapshot.data_version))
+        self.assertNotIn("misc/weather.txt", {p.source_id for p in head.payload.pointers.values()})
+        self.assertEqual(reader._sessions, {})
+        self.assertEqual(reader.orient(QUERY).to_dict()["pointers"], self.writer.orient(QUERY).to_dict()["pointers"])
+        with mock.patch.object(AtlasSnapshot, "load", side_effect=AssertionError("reloaded arrays")):
+            self.assertFalse(reader.refresh(self.dir))
+        reader.maintain(withdraw_sources=["misc/astronomy.txt"])  # adopted lineage keeps saving
+        reader.save(self.dir)
+
+    def test_rejects_encoder_mismatch_and_regression(self) -> None:
+        other = Atlas.load(self.dir, HashingEncoder(dim=64, seed=8))
+        with self.assertRaisesRegex(ValueError, "encoder_id"):
+            other.refresh(self.dir)
+        old_dir = Path(self.tmp.name) / "old"
+        _atlas().save(old_dir)  # e1.v1
+        reader = Atlas.load(self.dir, self.enc)
+        self.writer.maintain(withdraw_sources=["misc/weather.txt"])
+        self.writer.save(self.dir)
+        self.assertTrue(reader.refresh(self.dir))
+        head, state = reader.head(), reader.snapshot.__dict__
+        with self.assertRaisesRegex(ValueError, "older"):
+            reader.refresh(old_dir)
+        self.assertIs(reader.head(), head)
+        self.assertIs(reader.snapshot.__dict__, state)
+
+    def test_multi_epoch_jump_fails_closed_and_rolls_back(self) -> None:
+        reader = Atlas.load(self.dir, self.enc)
+        for _ in range(2):
+            self.writer.maintain(rotate_epoch=True)
+        self.writer.save(self.dir)
+        head, state = reader.head(), reader.snapshot.__dict__
+        with self.assertRaisesRegex(ValueError, "non-successor"):
+            reader.refresh(self.dir)  # Publication admits only epoch +0/+1 successors
+        self.assertIs(reader.head(), head)
+        self.assertIs(reader.snapshot.__dict__, state)  # rolled back to the exact prior state
+        self.assertEqual(reader.snapshot.epoch_id, head.payload.epoch_id)
+
+    def test_inplace_rebuild_reusing_version_refreshes_and_blocks_stale_sync(self) -> None:
+        reader = Atlas.load(self.dir, self.enc)
+        old_res = reader.orient(QUERY, session_id="s")
+        old_pv = reader.head().version
+        rebuilt = _atlas()  # fresh build: same (e1, v1, encoder_id), brand-new arrays_dir lineage
+        rebuilt.save(self.dir)
+        self.assertTrue(reader.refresh(self.dir))
+        self.assertEqual(reader._sessions, {})
+        # A late finalization from the superseded pin must not pollute the refreshed session state.
+        reader._finalize_result(old_res, session_id="s", pin_version=old_pv)
+        self.assertEqual(reader._sessions, {})
+        with tempfile.TemporaryDirectory() as kd:
+            store = KvBankStore(Path(kd) / "kv", fingerprint=FP)
+            stale_rep = sync_tier1(self.writer.snapshot, store, READER, sources_text=dict(_sources()),
+                                   checkpoint_l0=L0, max_length=64, tier0_dir=self.dir)
+            self.assertEqual((stale_rep["tier0_changed"], stale_rep["published"], stale_rep["encoded"]),
+                             (True, False, 0))
+            self.assertFalse((Path(kd) / "kv" / "policy.json").exists())  # aborted before policy bind
+            # An in-flight same-version refresh on the SAME Atlas mid-sync must also abort commit.
+            live_reader = Atlas.load(self.dir, self.enc)
+            fired: list[str] = []
+
+            def mid_rebuild_refresh(label: str) -> None:
+                if not fired:
+                    fired.append(label)
+                    _atlas().save(self.dir)
+                    self.assertTrue(live_reader.refresh(self.dir))
+
+            gen0 = store.head().generation
+            inflight = sync_tier1(live_reader.snapshot, store, READER, sources_text=dict(_sources()),
+                                  checkpoint_l0=L0, max_length=64, max_units=1, pace_fn=mid_rebuild_refresh,
+                                  tier0_dir=self.dir)
+            self.assertTrue(fired)
+            self.assertEqual((inflight["tier0_changed"], inflight["published"]), (True, False))
+            self.assertEqual(store.head().generation, gen0)
+
+
+# --------------------------------------------------------------------------- 12. disk Tier-0 fence
+
+
+class SyncTier1DiskFenceTests(unittest.TestCase):
+    def test_newer_disk_manifest_aborts_revoke_and_publish(self) -> None:
+        atlas = _atlas()
+        with tempfile.TemporaryDirectory() as d:
+            atl = Path(d) / "atl"
+            atlas.save(atl)
+            store = KvBankStore(Path(d) / "kv", fingerprint=FP)
+            kw = dict(sources_text=dict(_sources()), checkpoint_l0=L0, max_length=64, max_units=2, tier0_dir=atl)
+            fired: list[str] = []
+
+            def pace(label: str) -> None:
+                if not fired:  # another process publishes a newer Tier-0 generation mid-sync
+                    fired.append(label)
+                    other = Atlas.load(atl, atlas.encoder)
+                    other.maintain(withdraw_sources=["misc/weather.txt"])
+                    other.save(atl)
+
+            gen0 = store.head().generation
+            rep = sync_tier1(atlas.snapshot, store, READER, pace_fn=pace, **kw)
+            self.assertTrue(fired)
+            self.assertEqual((rep["tier0_changed"], rep["published"]), (True, False))
+            self.assertEqual(store.head().generation, gen0)
+            self.assertEqual(store.revoked(), frozenset())
+            missing = sync_tier1(atlas.snapshot, store, READER, **{**kw, "tier0_dir": Path(d) / "absent"})
+            self.assertEqual((missing["tier0_changed"], missing["published"]), (True, False))
+            fresh = Atlas.load(atl, atlas.encoder)
+            ok = sync_tier1(fresh.snapshot, store, READER, **kw)  # matching disk view publishes
+            self.assertEqual((ok["tier0_changed"], ok["published"], ok["encoded"]), (False, True, 2))
+
+    def test_cli_passes_tier0_dir(self) -> None:
+        seen: list[Path] = []
+        real = cli.sync_tier1
+
+        def spy(*a, **kw):
+            seen.append(kw["tier0_dir"])
+            return real(*a, **kw)
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli, "_make_kv_reader", return_value=READER), \
+                mock.patch.object(cli, "_close_kv_reader"), mock.patch.object(cli, "sync_tier1", spy):
+            corpus, atl = Path(d) / "corpus", Path(d) / "atl"
+            for sid, text in CORPUS.items():
+                (corpus / sid).parent.mkdir(parents=True, exist_ok=True)
+                (corpus / sid).write_text(text, encoding="utf-8")
+            built = CliTests._run(self, ["build", str(corpus), "--out", str(atl), "--kv-model", "fake"])
+            self.assertTrue(built["tier1"]["published"])
+            synced = CliTests._run(self, ["maintain", str(atl), "--kv-model", "fake"])
+            self.assertFalse(synced["tier1"]["sync"]["tier0_changed"])
+        self.assertEqual(seen, [atl, atl])
 
     def test_bursts_split_by_time(self) -> None:
         with tempfile.TemporaryDirectory() as d:

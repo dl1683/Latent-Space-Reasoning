@@ -7,13 +7,19 @@ Optional Tier 1 (`kv_store` + `kv_reader`): `orient(deep=True)` composes the hop
 persisted KV checkpoints, emits a one-line latent clue, and runs a second whole-corpus Tier-0
 lookup, all inside one pinned Tier-0 read. Tier-1 units are bound to Tier-0 pointers by
 `Pointer.binding_sha256`; `maintain()` durably revokes retired bindings before publishing.
+
+`orient(sig_2hop=True)` is the zero-LLM Tier-0 two-hop: the hop-1 units' rare-IDF sparse
+signature terms (query terms excluded) form the clue for the same pinned hop-2 lookup.
+`refresh(atlas_dir)` lets a reader process adopt a newer on-disk generation.
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+import contextlib
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import json
 import math
 from pathlib import Path
 from threading import Lock
@@ -41,6 +47,8 @@ from .snapshot import (
     EdgeScorerFn,
     MaintenanceReport,
     Pointer,
+    _disk_key,
+    _save_lock,
     dequantize_multivec,
 )
 
@@ -292,6 +300,48 @@ def hop2_query(query: str, clue: str) -> str:
     return f"{query}\n{clue.strip()}"
 
 
+def signature_clue(
+    state: _EnginePinState, pointers: Sequence[Pointer], query: str, *, n_terms: int = 12
+) -> str:
+    """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
+    `pointers` (query tokens excluded), tie-broken by `(-weight, term)`."""
+    q_toks = set(tokenize_generic(query))
+    agg: Counter[str] = Counter()
+    for p in pointers:
+        for term, w in state.sparse_signatures[p.unit_id].items():
+            if term not in q_toks:
+                agg[term] += float(w)
+    top = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))[: max(int(n_terms), 0)]
+    return " ".join(t for t, _ in top)
+
+
+def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str]:
+    """(epoch_id, data_version, encoder_id, arrays_dir) of the Tier-0 manifest in `atlas_dir`."""
+    meta = json.loads((Path(atlas_dir) / "manifest.json").read_text(encoding="utf-8"))
+    return (
+        int(meta["epoch_id"]),
+        int(meta["data_version"]),
+        str(meta.get("encoder_id", "")),
+        str(meta.get("arrays_dir", "")),
+    )
+
+
+def _tier0_disk_matches(
+    tier0_dir: str | Path, tier0: tuple[int, int], expected_base: str | None
+) -> bool:
+    """True iff `tier0_dir/manifest.json` matches BOTH `(epoch_id, data_version)` AND the exact
+    committed `arrays_dir` lineage captured at sync start (catches in-place rebuilds & refreshes)."""
+    try:
+        ep, dv, _enc, adir = _manifest_identity(tier0_dir)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if (ep, dv) != tier0:
+        return False
+    if adir and expected_base != adir:
+        return False
+    return True
+
+
 def merge_two_hop(
     hop1: OrientationResult,
     hop2: OrientationResult | None,
@@ -461,6 +511,7 @@ def sync_tier1(
     pace_fn: Callable[[str], None] | None = None,
     max_units: int | None = None,
     only_unit_ids: Sequence[int] | None = None,
+    tier0_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Reconcile the Tier-1 KV bank with the snapshot's active units (one published generation).
 
@@ -470,12 +521,51 @@ def sync_tier1(
     span bytes must hash to the pointer's sha256 or the unit is skipped. `max_units` caps the
     encodes per call (thermal bursts); `remaining` reports the rest. With `kv_reader=None` only
     reconciliation runs. Truncation at `max_length` tokens is counted exactly.
+
+    `tier0_dir` makes the on-disk Tier-0 manifest authoritative at the commit fence: if its
+    `(epoch_id, data_version)` differs from this snapshot's view (or it is unreadable), nothing
+    is revoked or published, so a stale in-memory snapshot never overwrites a newer generation.
     """
     t0 = time.perf_counter()
     if max_length < 2:
         raise ValueError("max_length must be >= 2")
     if kv_reader is not None and kv_reader.fingerprint != kv_store.fingerprint:
         raise ModelFingerprintMismatch("kv_reader fingerprint does not match the Tier-1 store")
+    with snapshot._lock:
+        start_state_ref = snapshot.__dict__
+        active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
+        ptrs = {str(uid): snapshot._pointer_at(uid) for uid in active}
+        tier0 = (int(snapshot.epoch_id), int(snapshot.data_version))
+        start_base = (
+            start_state_ref.get("_disk_bases", {}).get(_disk_key(Path(tier0_dir)))
+            if tier0_dir is not None
+            else None
+        )
+        early_stale = tier0_dir is not None and not _tier0_disk_matches(tier0_dir, tier0, start_base)
+    if early_stale:
+        head = kv_store.refresh()
+        return {
+            "tier0_epoch_id": tier0[0],
+            "tier0_data_version": tier0[1],
+            "n_active": len(ptrs),
+            "already_synced": 0,
+            "encoded": 0,
+            "remaining": len(ptrs) if only_unit_ids is None else sum(1 for u in only_unit_ids if str(int(u)) in ptrs),
+            "removed_stale": 0,
+            "revoked_active": 0,
+            "missing_text": 0,
+            "sha_mismatch": 0,
+            "truncated_units": 0,
+            "truncation_rate": 0.0,
+            "tokens_dropped": 0,
+            "total_slots": 0,
+            "max_length": int(max_length),
+            "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
+            "tier1_generation": head.generation,
+            "published": False,
+            "tier0_changed": True,
+            "seconds": round(time.perf_counter() - t0, 3),
+        }
     if kv_reader is not None:
         # Every unit in one bank shares one encoding policy (a reused bank must match the run).
         kv_store.bind_policy({
@@ -483,10 +573,6 @@ def sync_tier1(
             "max_length": int(max_length),
             "sink_prefix": kv_reader.sink_prefix,
         })
-    with snapshot._lock:
-        active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
-        ptrs = {str(uid): snapshot._pointer_at(uid) for uid in active}
-        tier0 = (int(snapshot.epoch_id), int(snapshot.data_version))
     live_bindings = {p.binding_sha256 for p in ptrs.values()}
     head = kv_store.refresh()
     units_map = head.manifest.units
@@ -546,12 +632,21 @@ def sync_tier1(
         del unit
         counts["encoded"] += 1
 
-    # Check-to-commit under the snapshot lock (same order as Atlas.maintain: snapshot lock,
-    # then bank locks), so Tier 0 cannot change between the view check and the bank commit.
-    # A miskeyed entry whose binding is still live elsewhere is removed, never revoked; and
-    # nothing is revoked or published from a Tier-0 view that changed during the encodes.
-    with snapshot._lock:
-        tier0_changed = (int(snapshot.epoch_id), int(snapshot.data_version)) != tier0
+    # Check-to-commit under snapshot lock -> shared Tier-0 save lock -> bank locks (same order as
+    # AtlasSnapshot.save + Atlas.maintain), so no concurrent saver or in-place rebuild can slip in
+    # between the manifest identity check and Tier-1 revocation/publication.
+    lock_ctx = (
+        _save_lock(tier0_dir)
+        if tier0_dir is not None and Path(tier0_dir).is_dir()
+        else contextlib.nullcontext()
+    )
+    with snapshot._lock, lock_ctx:
+        tier0_changed = (
+            snapshot.__dict__ is not start_state_ref
+            or (int(snapshot.epoch_id), int(snapshot.data_version)) != tier0
+        )
+        if tier0_dir is not None and not tier0_changed:
+            tier0_changed = not _tier0_disk_matches(tier0_dir, tier0, start_base)
         fresh_revocations = {units_map[key].source_sha256 for key in stale} - revoked - live_bindings
         if fresh_revocations and not tier0_changed:
             kv_store.revoke(fresh_revocations, reason="sync_tier1: stale or foreign binding")
@@ -613,8 +708,8 @@ class Atlas:
         self.kv_reader = kv_reader
         self.kv_dir = Path(kv_dir) if kv_dir is not None else None
         self.last_tier1_revocation: dict[str, Any] | None = None
-        # Ephemeral session scratchpad keyed by session_id -> (epoch_id, data_version, seen_uids)
-        self._sessions: dict[str, tuple[int, int, set[int]]] = {}
+        # Ephemeral session scratchpad keyed by session_id -> (pin_version, epoch_id, data_version, seen_uids)
+        self._sessions: dict[str, tuple[int, int, int, set[int]]] = {}
         self._session_lock = Lock()
         self._maintenance_lock = Lock()
         initial_state = _capture_engine_pin(snapshot)
@@ -720,27 +815,83 @@ class Atlas:
                                     f"e{report.epoch_id}.v{report.data_version}"
                                 ),
                             )
-                    previous_state = self.snapshot.__dict__
-                    self.snapshot._adopt_mutable(candidate)
-                    try:
-                        published = self._publication.publish(expected, replacement)
-                    except BaseException:
-                        self.snapshot.__dict__ = previous_state
-                        raise
-                    if not published:
-                        self.snapshot.__dict__ = previous_state
-                        raise RuntimeError(
-                            "Atlas publication head changed during serialized maintenance"
-                        )
-            with self._session_lock:
-                stale = [
-                    sid
-                    for sid, (ep, dv, _) in self._sessions.items()
-                    if ep != report.epoch_id or dv != report.data_version
-                ]
-                for sid in stale:
-                    self._sessions.pop(sid, None)
+                    self._adopt_and_publish(candidate, expected, replacement)
+            self._prune_sessions(self._publication.head().version)
         return report
+
+    def _adopt_and_publish(
+        self,
+        candidate: AtlasSnapshot,
+        expected: Pin[_EnginePinState],
+        replacement: Pin[_EnginePinState],
+    ) -> None:
+        """Adopt `candidate` into the live snapshot and CAS-publish `replacement`; roll the
+        snapshot back on any failure. Caller holds `_maintenance_lock` and the snapshot lock."""
+        previous_state = self.snapshot.__dict__
+        self.snapshot._adopt_mutable(candidate)
+        try:
+            published = self._publication.publish(expected, replacement)
+        except BaseException:
+            self.snapshot.__dict__ = previous_state
+            raise
+        if not published:
+            self.snapshot.__dict__ = previous_state
+            raise RuntimeError("Atlas publication head changed during serialized maintenance")
+
+    def _prune_sessions(self, pin_version: int) -> None:
+        with self._session_lock:
+            stale = [
+                sid
+                for sid, (pv, _ep, _dv, _) in self._sessions.items()
+                if pv != pin_version
+            ]
+            for sid in stale:
+                self._sessions.pop(sid, None)
+
+    def refresh(self, atlas_dir: str | Path, *, edge_scorer: EdgeScorerFn | None = None) -> bool:
+        """Reader freshness: adopt a newer Tier-0 generation another process saved to `atlas_dir`.
+
+        Returns False (no array reload) when the on-disk `(epoch_id, data_version)` equals the
+        published pin, True after adopting a newer one. Fails closed (`ValueError`) on an
+        encoder mismatch or any version regression. A jump of more than one epoch is refused
+        by `Publication.publish` (non-successor pin) and leaves the reader untouched.
+        """
+        with self._maintenance_lock:
+            expected = self._publication.head()
+            current = (expected.payload.epoch_id, expected.payload.data_version)
+            enc_id = str(self.encoder.model_id)
+            dkey = _disk_key(Path(atlas_dir))
+            cur_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dkey)
+
+            def _check(epoch_id: int, data_version: int, disk_encoder: str, disk_arrays: str) -> bool:
+                if disk_encoder and disk_encoder != enc_id:
+                    raise ValueError(
+                        f"refresh: {atlas_dir} encoder_id {disk_encoder!r} != attached encoder {enc_id!r}"
+                    )
+                if epoch_id < current[0] or data_version < current[1]:
+                    raise ValueError(
+                        f"refresh: on-disk Tier 0 e{epoch_id}.v{data_version} is older than "
+                        f"the published e{current[0]}.v{current[1]}"
+                    )
+                if (epoch_id, data_version) != current:
+                    return True
+                # Same (epoch, data_version): only skip reload if committed snapshot identity matches.
+                return bool(disk_arrays) and disk_arrays != cur_base
+
+            if not _check(*_manifest_identity(atlas_dir)):
+                return False
+            fresh = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer)
+            fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
+            # A save may land between the manifest read and the load: re-check what was loaded.
+            if not _check(int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base):
+                return False
+            replacement_state = _capture_engine_pin(fresh)
+            replacement = Pin(replacement_state.epoch_id, expected.version + 1, replacement_state)
+            with self.snapshot._lock:
+                fresh._lock = self.snapshot._lock  # adopt as a mutable fork of the live snapshot
+                self._adopt_and_publish(fresh, expected, replacement)
+            self._prune_sessions(replacement.version)
+            return True
 
     # ------------------------------------------------------------------
     # Job 2: orient(query) — 100% local, latent-only orientation + pointers
@@ -1082,6 +1233,86 @@ class Atlas:
         )
         return result
 
+    @staticmethod
+    def _two_hop_lookups(
+        *, k: int, n_seeds: int, hop2_quota: int, **common: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Graph-free (`steps=0`) hop-1 / hop-2 lookup kwargs shared by every two-hop path.
+        Hop 2 ranks k + q2 candidates so q2 NEW pointers exist even if all k hop-1 units recur."""
+        lookup = dict(common, k=k, n_seeds=max(int(n_seeds), int(k)), steps=0, transport_quota=0)
+        lookup2 = dict(lookup, k=k + hop2_quota, n_seeds=max(int(n_seeds), int(k) + int(hop2_quota)))
+        return lookup, lookup2
+
+    def _orient_sig_2hop_once(
+        self,
+        query: str,
+        q_raw: np.ndarray,
+        state: _EnginePinState,
+        *,
+        k: int,
+        n_seeds: int,
+        alpha: float,
+        frontier_cap: int,
+        edge_budget: int | None,
+        empty_seed_floor: float,
+        drop_warn_threshold: float,
+        hop1_seeds: int,
+        hop2_quota: int,
+        sig_terms: int,
+    ) -> OrientationResult:
+        """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
+        t0 = time.perf_counter()
+        lookup, lookup2 = self._two_hop_lookups(
+            k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
+            edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
+            drop_warn_threshold=drop_warn_threshold,
+        )
+        hop1 = self._orient_once(query, q_raw, state, **lookup)
+        seeds = hop1.pointers[: int(hop1_seeds)]
+        clue = clean_clue(signature_clue(state, seeds, query, n_terms=sig_terms))
+        hop2: OrientationResult | None = None
+        if clue:
+            q2 = hop2_query(query, clue)
+            hop2 = self._orient_once(q2, self.encoder.encode_queries([q2])[0], state, **lookup2)
+        ptrs, roles, scores, added = merge_two_hop(hop1, hop2, k=k, hop2_quota=hop2_quota)
+        direct_n = sum(r == "direct" for r in roles)
+        hop2_n = sum(r == "hop2" for r in roles)
+        direct_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "direct")
+        direct_summary = ", ".join(f"{src} ({cnt})" for src, cnt in direct_srcs.most_common(4))
+        parts = [
+            f"Atlas e{state.epoch_id}.v{state.data_version} ({state.n_active} active units): "
+            f"surfaced {len(ptrs)} candidate spans "
+            f"({direct_n} direct, {hop2_n} hop-2; sufficiency={hop1.sufficiency_score:.2f})."
+        ]
+        if direct_summary:
+            parts.append(f"Primary regions: {direct_summary}.")
+        if clue:
+            hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
+            summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
+            parts.append(
+                f"Signature 2-hop ({len(seeds)} hop-1 units): clue \"{clue}\"; added {added} new "
+                f"hop-2 span(s)" + (f": {summary}." if summary else ".")
+            )
+        else:
+            parts.append("SIG_2HOP_NO_CLUE: no hop-2 lookup ran; pointers are hop-1 only.")
+        funnel = replace(
+            hop1.funnel,
+            selected_total=len(ptrs),
+            selected_direct_seeds=direct_n,
+            selected_diffused_bridges=sum(r == "bridge" for r in roles),
+            route_ms=(time.perf_counter() - t0) * 1000.0,
+            latent_clue=clue,
+            hop2_added=added,
+        )
+        return replace(
+            hop1,
+            orientation_text=" ".join(parts),
+            pointers=ptrs,
+            pointer_roles=roles,
+            pointer_scores=scores,
+            funnel=funnel,
+        )
+
     def _orient_deep_once(
         self,
         query: str,
@@ -1103,14 +1334,12 @@ class Atlas:
     ) -> OrientationResult:
         """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
         t0 = time.perf_counter()
-        lookup = dict(
-            k=k, n_seeds=max(int(n_seeds), int(k)), steps=0, alpha=alpha, frontier_cap=frontier_cap,
-            edge_budget=edge_budget, transport_quota=0, empty_seed_floor=empty_seed_floor,
+        lookup, lookup2 = self._two_hop_lookups(
+            k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
+            edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
             drop_warn_threshold=drop_warn_threshold,
         )
-        # Hop 2 ranks k + q2 candidates so q2 NEW pointers exist even if all k hop-1 units recur.
-        lookup2 = dict(lookup, k=k + hop2_quota, n_seeds=max(int(n_seeds), int(k) + int(hop2_quota)))
-        hop1 = self._orient_once(query, q_raw, state, **lookup)
+        hop1 =self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
         if hop1_seeds > 0 and not seeds:
             meta: dict[str, Any] = {"status": "hop1_empty", "seed_units": 0, "units_loaded": 0, "clue": ""}
@@ -1203,6 +1432,8 @@ class Atlas:
         max_new_tokens: int = 32,
         max_composed_tokens: int = 2048,
         checkpoint_fn: Callable[[str], None] | None = None,
+        sig_2hop: bool = False,
+        sig_terms: int = 12,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -1219,8 +1450,18 @@ class Atlas:
         `steps`, `transport_quota` are ignored in deep mode. `hop1_seeds=0` is the query-only
         baseline. Zero raw file opens; custody failures return hop-1 pointers with
         `partial=True` and the reason in `funnel.deep_meta["status"]`.
+
+        `sig_2hop=True` (mutually exclusive with `deep`) runs the same pinned two-hop with a
+        zero-LLM clue: the top `sig_terms` sparse-signature terms of the top `hop1_seeds` hop-1
+        units (`signature_clue`). Tier-0 only; `funnel.deep_meta` stays None.
         """
         started = time.perf_counter()
+        if deep and sig_2hop:
+            raise ValueError("orient: deep=True and sig_2hop=True are mutually exclusive")
+        if (deep or sig_2hop) and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
+            raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
+        if sig_2hop and sig_terms < 0:
+            raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
         q_raw = self.encoder.encode_queries([query])[0]
         if deep:
             store = self._tier1_store()
@@ -1228,8 +1469,6 @@ class Atlas:
                 raise ValueError("orient(deep=True) requires an attached kv_store (or kv_dir bank) and kv_reader")
             if store.fingerprint != self.kv_reader.fingerprint:
                 raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
-            if hop1_seeds < 0 or not 0 <= hop2_quota <= k:
-                raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
             callback: Callable[[Pin[_EnginePinState]], OrientationResult] = (
                 lambda pin: self._orient_deep_once(
                     query,
@@ -1248,6 +1487,22 @@ class Atlas:
                     max_composed_tokens=max_composed_tokens,
                     checkpoint_fn=checkpoint_fn,
                 )
+            )
+        elif sig_2hop:
+            callback = lambda pin: self._orient_sig_2hop_once(  # noqa: E731
+                query,
+                q_raw,
+                pin.payload,
+                k=k,
+                n_seeds=n_seeds,
+                alpha=alpha,
+                frontier_cap=frontier_cap,
+                edge_budget=edge_budget,
+                empty_seed_floor=empty_seed_floor,
+                drop_warn_threshold=drop_warn_threshold,
+                hop1_seeds=hop1_seeds,
+                hop2_quota=hop2_quota,
+                sig_terms=sig_terms,
             )
         else:
             callback = lambda pin: self._orient_once(  # noqa: E731
@@ -1285,25 +1540,35 @@ class Atlas:
                     (time.perf_counter() - started) * 1000.0,
                 ),
             )
-        return self._finalize_result(read.value, session_id=session_id)
+        return self._finalize_result(read.value, session_id=session_id, pin_version=read.pin.version)
 
     def _finalize_result(
-        self, result: OrientationResult, *, session_id: str | None
+        self, result: OrientationResult, *, session_id: str | None, pin_version: int | None = None
     ) -> OrientationResult:
         """Apply per-session and reader effects only after publication accepts the pin."""
         if session_id is not None and result.pointers:
             selected = {p.unit_id for p in result.pointers}
             with self._session_lock:
+                head = self._publication.head()
+                is_current = (
+                    head.payload.epoch_id == result.epoch_id
+                    and head.payload.data_version == result.data_version
+                    and (pin_version is None or head.version == pin_version)
+                )
+                eff_pv = head.version if pin_version is None else pin_version
                 previous = self._sessions.get(session_id)
-                if (previous is not None and previous[0] == result.epoch_id
-                        and previous[1] == result.data_version):
-                    seen = previous[2]
+                if not is_current:
+                    new_count = len(selected)
+                elif (previous is not None and previous[0] == eff_pv
+                        and previous[1] == result.epoch_id
+                        and previous[2] == result.data_version):
+                    seen = previous[3]
                     new_count = sum(uid not in seen for uid in selected)
                     seen.update(selected)
                 else:
                     new_count = len(selected)
                     self._sessions[session_id] = (
-                        result.epoch_id, result.data_version, set(selected)
+                        eff_pv, result.epoch_id, result.data_version, set(selected)
                     )
                     if len(self._sessions) > 256:
                         oldest = next(iter(self._sessions))
