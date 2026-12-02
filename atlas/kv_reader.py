@@ -2106,8 +2106,8 @@ class KvBankStore:
         with self._ledger_lock:
             return self._revocation_gen
 
-    def revoke(self, source_sha256s: Iterable[str], *, reason: str) -> None:
-        """Durably append revocations (fsync) before returning."""
+    def _revoke_locked(self, source_sha256s: Iterable[str], *, reason: str) -> None:
+        """Append revocations while the caller holds this bank's cross-process writer lock."""
         shas = sorted(set(source_sha256s))
         for s in shas:
             if not _is_sha256(s):
@@ -2118,7 +2118,7 @@ class KvBankStore:
         records = b"".join(
             _canonical_json({"source_sha256": s, "reason": str(reason), "ts": ts}) + b"\n" for s in shas
         )
-        with self._writer_lock(), self._ledger_lock:
+        with self._ledger_lock:
             self.ledger_path.touch(exist_ok=True)
             with open(self.ledger_path, "r+b") as f:
                 existing = f.read()
@@ -2134,6 +2134,14 @@ class KvBankStore:
                 self._revocation_gen += 1
             self._revoked = new_rev
             self._ledger_size = -1
+
+    def revoke(self, source_sha256s: Iterable[str], *, reason: str) -> None:
+        """Durably append revocations (fsync) before returning."""
+        shas = list(source_sha256s)
+        if not shas:
+            return
+        with self._writer_lock():
+            self._revoke_locked(shas, reason=reason)
 
     def _check_revoked(self, entries: Sequence[tuple[str, BankEntry]]) -> None:
         revoked = self.revoked()
@@ -2211,45 +2219,60 @@ class KvBankStore:
         upserts = dict(upserts or {})
         removals = list(removals)
         with self._write_lock, self._writer_lock():
-            cur = self._pub.head()
-            if cur is not expected.pin:
-                raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
-            _, disk = self._read_disk_head()
-            if disk.manifest_sha256 != cur.payload.manifest_sha256:
-                raise BankConflict(
-                    f"on-disk HEAD is generation {disk.generation} (another writer); refresh() and retry"
-                )
-            ep =cur.epoch if epoch_id is None else int(epoch_id)
-            dv = cur.payload.data_version + 1 if data_version is None else int(data_version)
-            if ep not in (cur.epoch, cur.epoch + 1):
-                raise ValueError(f"epoch_id {ep} is not a successor of {cur.epoch}")
-            if dv < cur.payload.data_version:
-                raise ValueError(f"data_version {dv} regresses from {cur.payload.data_version}")
-            units = dict(cur.payload.units)
-            for uid in removals:
-                if uid not in units:
-                    raise KeyError(f"unit {uid!r} not in generation {cur.version}")
-                del units[uid]
-            for uid, entry in upserts.items():
-                if not isinstance(uid, str) or not uid:
-                    raise ValueError("unit_id must be a non-empty string")
-                self._load_object_cpu(entry)  # object present, untampered, bound, well-formed
-                units[uid] = entry
-            self._check_revoked(sorted(units.items()))
-            manifest = self._new_manifest(
-                generation=cur.version + 1,
-                epoch_id=ep,
-                data_version=dv,
-                parent=cur.payload.manifest_sha256,
-                units=units,
+            return self._publish_locked(
+                expected, upserts=upserts, removals=removals,
+                epoch_id=epoch_id, data_version=data_version,
             )
-            pin = Pin(ep, manifest.generation, manifest)
-            self._write_head(manifest.generation, manifest.manifest_sha256)
-            if not self._pub.publish(cur, pin):  # impossible under the writer lock
-                raise AssertionError("publication CAS failed under writer lock")
-            self._staged.difference_update(e.npz_sha256 for e in upserts.values())
-            self._live.add(manifest)
-            return BankPin(pin, self)
+
+    def _publish_locked(
+        self,
+        expected: BankPin,
+        *,
+        upserts: Mapping[str, BankEntry],
+        removals: Sequence[str],
+        epoch_id: int | None,
+        data_version: int | None,
+    ) -> BankPin:
+        """Publish one CAS successor while the caller holds the writer lock."""
+        cur = self._pub.head()
+        if cur is not expected.pin:
+            raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
+        _, disk = self._read_disk_head()
+        if disk.manifest_sha256 != cur.payload.manifest_sha256:
+            raise BankConflict(
+                f"on-disk HEAD is generation {disk.generation} (another writer); refresh() and retry"
+            )
+        ep = cur.epoch if epoch_id is None else int(epoch_id)
+        dv = cur.payload.data_version + 1 if data_version is None else int(data_version)
+        if ep not in (cur.epoch, cur.epoch + 1):
+            raise ValueError(f"epoch_id {ep} is not a successor of {cur.epoch}")
+        if dv < cur.payload.data_version:
+            raise ValueError(f"data_version {dv} regresses from {cur.payload.data_version}")
+        units = dict(cur.payload.units)
+        for uid in removals:
+            if uid not in units:
+                raise KeyError(f"unit {uid!r} not in generation {cur.version}")
+            del units[uid]
+        for uid, entry in upserts.items():
+            if not isinstance(uid, str) or not uid:
+                raise ValueError("unit_id must be a non-empty string")
+            self._load_object_cpu(entry)  # object present, untampered, bound, well-formed
+            units[uid] = entry
+        self._check_revoked(sorted(units.items()))
+        manifest = self._new_manifest(
+            generation=cur.version + 1,
+            epoch_id=ep,
+            data_version=dv,
+            parent=cur.payload.manifest_sha256,
+            units=units,
+        )
+        pin = Pin(ep, manifest.generation, manifest)
+        self._write_head(manifest.generation, manifest.manifest_sha256)
+        if not self._pub.publish(cur, pin):  # impossible under the writer lock
+            raise AssertionError("publication CAS failed under writer lock")
+        self._staged.difference_update(e.npz_sha256 for e in upserts.values())
+        self._live.add(manifest)
+        return BankPin(pin, self)
 
     def withdraw(
         self, expected: BankPin, unit_ids: Iterable[str], *, reason: str = "withdrawn", data_version: int | None = None
@@ -2260,23 +2283,25 @@ class KvBankStore:
         held pin, restart, or HEAD rollback that still names these sources is blocked.
         """
         unit_ids = list(unit_ids)
-        with self._write_lock:
+        with self._write_lock, self._writer_lock():
             cur = self._pub.head()
             if cur is not expected.pin:
                 raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
-            with self._writer_lock():
-                _, disk = self._read_disk_head()
+            _, disk = self._read_disk_head()
             if disk.manifest_sha256 != cur.payload.manifest_sha256:
                 # Check BEFORE revoking: a stale withdraw must not revoke a binding that
-                # another writer may have re-bound live.
+                # another writer may have re-bound live. Keep this writer lock through the
+                # revocation append and HEAD publication so no writer can advance HEAD in the gap.
                 raise BankConflict(f"on-disk HEAD is generation {disk.generation} (another writer); refresh()")
             missing = [u for u in unit_ids if u not in cur.payload.units]
             if missing:
                 raise KeyError(f"units not in generation {cur.version}: {missing}")
             revoked_shas = {cur.payload.units[u].source_sha256 for u in unit_ids}
             all_removed = [u for u, e in cur.payload.units.items() if e.source_sha256 in revoked_shas]
-            self.revoke(revoked_shas, reason=reason)
-            return self.publish(expected, removals=all_removed, data_version=data_version)
+            self._revoke_locked(revoked_shas, reason=reason)
+            return self._publish_locked(
+                expected, upserts={}, removals=all_removed, epoch_id=None, data_version=data_version,
+            )
 
     # ---- reads
 

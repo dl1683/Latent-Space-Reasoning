@@ -454,6 +454,79 @@ class OpenExistingTests(unittest.TestCase):
                 s1.withdraw(s1.head(), [victim])
             self.assertNotIn(sha, KvBankStore.open_existing(d).revoked())
 
+    def test_withdraw_keeps_writer_lock_through_revocation_and_head_publish(self) -> None:
+        atlas = _atlas()
+        with tempfile.TemporaryDirectory() as d:
+            withdrawing, _ = _tier1(atlas, Path(d), max_length=64)
+            competitor = KvBankStore.open_existing(d)
+            withdraw_pin = withdrawing.head()
+            competitor_pin = competitor.head()
+            victim = withdraw_pin.unit_ids[0]
+            victim_sha = withdraw_pin.manifest.units[victim].source_sha256
+            self.assertGreater(len(withdraw_pin.unit_ids), 1)
+
+            competitor_attempting = threading.Event()
+            competitor_done = threading.Event()
+            thread_result: list[BaseException | None] = []
+            competitor_threads: list[threading.Thread] = []
+            real_withdraw_lock = withdrawing._writer_lock
+            real_competitor_lock = competitor._writer_lock
+            real_read_disk_head = withdrawing._read_disk_head
+            started = False
+
+            def competitor_writer_lock():
+                competitor_attempting.set()
+                return real_competitor_lock()
+
+            @contextlib.contextmanager
+            def withdrawing_writer_lock():
+                with real_withdraw_lock():
+                    yield
+                # On the old implementation, withdraw released this lock after its
+                # stale check and reacquired it separately for revoke/publish. Let the
+                # queued competing publication win exactly that gap. On the fixed
+                # implementation, this exit follows the completed withdrawal instead.
+                if competitor_attempting.is_set():
+                    self.assertTrue(competitor_done.wait(5), "competing publisher stayed blocked")
+
+            def publish_competing_generation() -> None:
+                try:
+                    competitor.publish(competitor_pin)
+                except BaseException as exc:  # propagate worker failures to the test thread
+                    thread_result.append(exc)
+                else:
+                    thread_result.append(None)
+                finally:
+                    competitor_done.set()
+
+            def read_disk_head():
+                nonlocal started
+                result = real_read_disk_head()
+                if not started:
+                    started = True
+                    thread = threading.Thread(target=publish_competing_generation)
+                    competitor_threads.append(thread)
+                    thread.start()
+                    self.assertTrue(competitor_attempting.wait(5), "competitor did not reach writer lock")
+                return result
+
+            with mock.patch.object(withdrawing, "_writer_lock", side_effect=withdrawing_writer_lock), \
+                    mock.patch.object(competitor, "_writer_lock", side_effect=competitor_writer_lock), \
+                    mock.patch.object(withdrawing, "_read_disk_head", side_effect=read_disk_head):
+                try:
+                    withdrawing.withdraw(withdraw_pin, [victim], reason="cross-process race regression")
+                finally:
+                    for thread in competitor_threads:
+                        thread.join(timeout=5)
+                        self.assertFalse(thread.is_alive(), "competing publisher did not finish")
+
+            self.assertEqual(len(thread_result), 1)
+            self.assertIsInstance(thread_result[0], BankConflict)
+            disk = KvBankStore.open_existing(d)
+            self.assertNotIn(victim, disk.head().unit_ids)
+            self.assertIn(victim_sha, disk.revoked())
+            self.assertGreater(len(disk.head().unit_ids), 0)
+
     def test_encoding_policy_is_bound_per_bank(self) -> None:
         atlas = _atlas()
         with tempfile.TemporaryDirectory() as d:
