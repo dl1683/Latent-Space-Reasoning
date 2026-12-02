@@ -212,14 +212,21 @@ class GpuThermalGuard:
         self._watchdog.start()
         return t
 
-    def stop(self) -> None:
-        """Stop background watchdog cleanly without issuing an extra synchronous poll."""
+    def stop(self, *, raise_on_trip: bool = False) -> None:
+        """Stop background watchdog cleanly; optionally raise if an in-flight trip occurred."""
         self._stop_evt.set()
         wd = self._watchdog
         if wd is not None:
-            wd.join(timeout=3.0)
+            wd.join(timeout=5.0)
             if not wd.is_alive():
                 self._watchdog = None
+            elif raise_on_trip:
+                raise RuntimeError("GPU watchdog thread still alive after 5.0s shutdown join (fail-closed).")
+        if raise_on_trip:
+            with self._lock:
+                trip = self._trip_reason
+            if trip is not None:
+                raise RuntimeError(f"Watchdog tripped during burst shutdown: {trip}")
 
     def __enter__(self) -> "GpuThermalGuard":
         self.admit()

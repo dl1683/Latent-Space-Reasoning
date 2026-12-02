@@ -40,7 +40,7 @@ from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS, ROOT
 from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
 from atlas.kv_reader import KvBankStore, NativeKvReader, PackedUnitKV
 
-UNKNOWN = " unknown"
+UNKNOWN = " Not specified"
 L0S = (2, 4)
 RS = (0.05, 0.15)
 
@@ -99,10 +99,11 @@ def _corpus_texts() -> dict[str, str]:
 
 
 def _corpus_order(variant: int) -> list[str]:
+    """Fixed slot order across counterfactual variants (only the active y{i}a/b content changes)."""
     ids = [f"x{i}" for i in range(len(CASES))]
     ids += [f"y{i}{_variant_y(i, variant)}" for i in range(len(CASES))]
     ids += [f"d{j}" for j in range(len(DISTRACTORS))]
-    random.Random(1009 + variant).shuffle(ids)
+    random.Random(1009).shuffle(ids)
     return ids  # 24 units
 
 
@@ -112,7 +113,7 @@ def _questions(variant: int) -> list[dict[str, Any]]:
         y = _variant_y(i, variant)
         out.append({
             "case": i,
-            "query": f"{q} If the memory does not say, answer unknown.",
+            "query": q,
             "options": (aa, ab, UNKNOWN),
             "truth": 0 if y == "a" else 1,
             "oracle_ids": (f"x{i}", f"y{i}{y}"),
@@ -124,17 +125,21 @@ def _judge(res: dict[str, Any], q: dict[str, Any], *, generated: bool) -> dict[s
     lps = res["logprobs"]
     pick = max(range(len(lps)), key=lambda k: lps[k])
     truth = q["truth"]
+    other = 1 - truth
     best_other = max(lp for k, lp in enumerate(lps) if k != truth)
     gen = res["gen"].lower()
     return {
         "case": q["case"],
         "pick": pick,
         "correct": pick == truth,
+        "ab_correct": lps[truth] > lps[other],
+        "ab_margin": round(lps[truth] - lps[other], 4),
         "chose_unknown": pick == len(lps) - 1,
         "true_margin": round(lps[truth] - best_other, 4),
+        "logprobs": [round(float(x), 4) for x in lps],
         "gen": res["gen"],
         "gen_correct": q["options"][truth].strip().lower() in gen if generated else None,
-        "gen_unknown": "unknown" in gen if generated else None,
+        "gen_unknown": ("unknown" in gen or "not specified" in gen) if generated else None,
     }
 
 
@@ -142,12 +147,17 @@ def _summarize(per_variant: dict[int, list[dict[str, Any]]]) -> dict[str, Any]:
     rows = [r for v in per_variant.values() for r in v]
     n = len(rows)
     by_case: dict[int, list[bool]] = {}
+    ab_by_case: dict[int, list[bool]] = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r["correct"])
+        ab_by_case.setdefault(r["case"], []).append(r["ab_correct"])
     gens = [r["gen_correct"] for r in rows if r["gen_correct"] is not None]
     return {
         "acc": round(sum(r["correct"] for r in rows) / n, 4),
         "both_variants_correct": f"{sum(all(v) and len(v) == 2 for v in by_case.values())}/{len(by_case)}",
+        "ab_acc": round(sum(r["ab_correct"] for r in rows) / n, 4),
+        "ab_both_variants_correct": f"{sum(all(v) and len(v) == 2 for v in ab_by_case.values())}/{len(ab_by_case)}",
+        "mean_ab_margin": round(sum(r["ab_margin"] for r in rows) / n, 4),
         "unknown_rate": round(sum(r["chose_unknown"] for r in rows) / n, 4),
         "mean_true_margin": round(sum(r["true_margin"] for r in rows) / n, 4),
         "gen_acc": round(sum(gens) / len(gens), 4) if gens else None,
@@ -164,12 +174,14 @@ def _burst(guard: GpuThermalGuard, label: str, cooldown_s: float, log: list[dict
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     guard.admit()
+    normal_exit = False
     try:
         guard.pace(sleep_s=1.5, max_wait_s=60.0)
         yield
         guard.checkpoint(f"end_{label}", force_poll=True)
+        normal_exit = True
     finally:
-        guard.stop()
+        guard.stop(raise_on_trip=normal_exit)
         peak_alloc_mib = (
             round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
             if torch.cuda.is_available()
@@ -248,7 +260,9 @@ def run_pilot(
             guard.checkpoint("after_load")
             x0, ya0 = CASES[0][0], CASES[0][1]
             probe_unit = reader.encode_unit(ya0, keep_bf16=True)
-            cache_gate = reader.verify_cache_parity(ya0, CASES[0][3], sample_unit=probe_unit, sample_answer=CASES[0][4])
+            cache_gate = reader.verify_cache_parity(
+                ya0, CASES[0][3], sample_unit=probe_unit, sample_answer=f"{CASES[0][4]} office"
+            )
             del probe_unit
             refresh_gate = reader.verify_refresh_parity([x0, ya0, DISTRACTORS[0]], CASES[0][3])
             gates_ok = (
@@ -301,17 +315,20 @@ def run_pilot(
                         )
                         rows_e, rows_r = [], []
                         for q in qs:
-                            pace(f"raw_{mode}_{scope}_v{v}_c{q['case']}")
+                            pace(f"raw_ep_{mode}_{scope}_v{v}_c{q['case']}")
                             ids = _corpus_order(v) if scope == "corpus" else list(q["oracle_ids"])
                             bank = corpus_bank or reader.exact_prefix_bank([raw_texts[u] for u in ids])
                             rows_e.append(score(bank, q, generate=generate))
                             del bank
+                        del corpus_bank
+                        for q in qs:
+                            pace(f"raw_txt_{mode}_{scope}_v{v}_c{q['case']}")
+                            ids = _corpus_order(v) if scope == "corpus" else list(q["oracle_ids"])
                             ctx = "\n".join(f"- {raw_texts[u]}" for u in ids)
                             rows_r.append(score(None, q, generate=generate, raw_context=ctx))
                             del ctx
                         res["exact_prefix"].setdefault(scope, {})[v] = rows_e
                         res["raw_text"].setdefault(scope, {})[v] = rows_r
-                        del corpus_bank
                 for arm, by_scope in res.items():
                     for scope, per_v in by_scope.items():
                         arms[f"{mode}/{scope}/{arm}"] = _summarize(per_v)
@@ -446,8 +463,11 @@ def main() -> int:
     out.write_text(json.dumps(res, indent=2), encoding="utf-8")
     print(f"\n=== NATIVE KV CORPUS PILOT: {args.model} ({res['wall_seconds']}s) -> {out}")
     for name, a in res["arms"].items():
-        print(f"  {name:44s} acc={a['acc']:.3f} both={a['both_variants_correct']:>5s} "
-              f"unk={a['unknown_rate']:.2f} margin={a['mean_true_margin']:+.3f} gen={a['gen_acc']}")
+        print(
+            f"  {name:44s} ab={a['ab_acc']:.3f}({a['ab_both_variants_correct']:>5s}) "
+            f"3way={a['acc']:.3f}({a['both_variants_correct']:>5s}) "
+            f"unk={a['unknown_rate']:.2f} ab_m={a['mean_ab_margin']:+.2f} gen={a['gen_acc']}"
+        )
     return 0
 
 
