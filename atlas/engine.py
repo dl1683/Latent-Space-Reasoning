@@ -460,6 +460,7 @@ def sync_tier1(
     max_length: int = 320,
     pace_fn: Callable[[str], None] | None = None,
     max_units: int | None = None,
+    only_unit_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Reconcile the Tier-1 KV bank with the snapshot's active units (one published generation).
 
@@ -495,16 +496,20 @@ def sync_tier1(
         if key not in ptrs or e.source_sha256 != ptrs[key].binding_sha256 or e.source_sha256 in revoked
     )
     stale_set = set(stale)
+    allowed_keys = None if only_unit_ids is None else {str(int(u)) for u in only_unit_ids}
     todo: list[str] = []
     revoked_active = 0
     for key, p in ptrs.items():
+        if allowed_keys is not None and key not in allowed_keys:
+            continue
         if key in units_map and key not in stale_set:
             continue
         if p.binding_sha256 in revoked:
             revoked_active += 1  # retired binding still active in Tier 0: never re-admitted
             continue
         todo.append(key)
-    already = len(ptrs) - len(todo) - revoked_active
+    scope_n = len(ptrs) if allowed_keys is None else sum(1 for k in ptrs if k in allowed_keys)
+    already = scope_n - len(todo) - revoked_active
     batch = todo if max_units is None else todo[: max(int(max_units), 0)]
     if kv_reader is None:
         batch = []

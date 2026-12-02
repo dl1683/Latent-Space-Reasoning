@@ -283,10 +283,11 @@ def chat_parity_gate(reader: NativeKvReader, texts: Sequence[str], question: str
             "passed": bool(string_ok and ids_ok), "units": len(texts)}
 
 
-def summarize_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_arm(rows: list[dict[str, Any]], *, open_budget: int | None = None) -> dict[str, Any]:
     n = len(rows)
     lm_rows = [r for r in rows if r["lm"]]
     lat = [r["latency_ms"] for r in rows]
+    target_k = int(open_budget) if open_budget is not None else max((r["calls"] for r in rows), default=0)
     out: dict[str, Any] = {
         "n_tasks": n,
         "complete_rate": round(sum(r["complete"] for r in rows) / max(n, 1), 4),
@@ -297,9 +298,12 @@ def summarize_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "lexmiss_mean_recall": round(float(np.mean([r["lm_recall"] for r in lm_rows])), 4) if lm_rows else 0.0,
         "open_calls_total": int(sum(r["calls"] for r in rows)),
         "open_verified_total": int(sum(r["verified"] for r in rows)),
+        "mean_verified_opens": round(sum(r["verified"] for r in rows) / max(n, 1), 3),
+        "exact_budget_tasks": int(sum(r["verified"] == target_k for r in rows)),
         "open_rejections": int(sum(r["rejected"] for r in rows)),
         "budget_denied_total": int(sum(r["denied"] for r in rows)),
         "max_opens_per_task": int(max((r["calls"] for r in rows), default=0)),
+        "min_opens_per_task": int(min((r["verified"] for r in rows), default=0)),
         "mean_opened_bytes": int(round(sum(r["bytes"] for r in rows) / max(n, 1))),
         "latency_p50_ms": round(float(np.percentile(lat, 50)), 2) if lat else 0.0,
         "latency_p95_ms": round(float(np.percentile(lat, 95)), 2) if lat else 0.0,
@@ -378,27 +382,42 @@ def _tier1_disk_estimate(reader: NativeKvReader, n_units: int, max_length: int, 
 
 
 def _vram_preflight(reader: NativeKvReader, max_composed_tokens: int) -> dict[str, Any]:
-    """Refuse a run whose global composition would fall back to math SDPA or exceed free VRAM.
-
-    Envelope: the composed bf16 bank (all layers) plus its cache clone, plus one layer's fp32
-    attention workspace if only math SDPA were available."""
+    """Refuse a run whose global composition would fail rectangular bool-masked GQA SDPA or
+    exceed free VRAM (conservatively budgeting full worst-case attention workspace)."""
     out: dict[str, Any] = {"device": str(reader.device)}
     if not str(reader.device).startswith("cuda"):
         out["checked"] = False
         return out
     import torch
+    import torch.nn.functional as F
 
     flash = bool(torch.backends.cuda.flash_sdp_enabled())
     mem_eff = bool(torch.backends.cuda.mem_efficient_sdp_enabled())
     n = int(max_composed_tokens)
     bank = 2 * reader.n_layers * reader.n_kv_heads * reader.head_dim * 2 * n
     n_q_heads = int(getattr(reader.model.config, "num_attention_heads", reader.n_kv_heads))
-    workspace = 0 if (flash or mem_eff) else 4 * n_q_heads * n * n
+    # Always budget worst-case FP32 attention workspace (rectangular bool mask may fall back to math).
+    workspace = 4 * n_q_heads * n * n
     need = 2 * bank + workspace
+    probe_ok = False
+    try:
+        with torch.inference_mode():
+            t_q, t_k = 64, 72
+            q = torch.randn((1, n_q_heads, t_q, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            k = torch.randn((1, reader.n_kv_heads, t_k, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            v = torch.randn((1, reader.n_kv_heads, t_k, reader.head_dim), device=reader.device, dtype=reader.dtype)
+            mask = torch.ones((1, 1, t_q, t_k), device=reader.device, dtype=torch.bool).tril(diagonal=t_k - t_q)
+            res = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=(n_q_heads != reader.n_kv_heads))
+            probe_ok = bool(torch.isfinite(res).all().item())
+            del q, k, v, mask, res
+            torch.cuda.synchronize()
+    except Exception as exc:
+        out["probe_error"] = repr(exc)
+        probe_ok = False
     free, total = torch.cuda.mem_get_info()
-    out.update(checked=True, flash_sdp=flash, mem_efficient_sdp=mem_eff, envelope_mib=need >> 20,
-               free_mib=int(free) >> 20, total_mib=int(total) >> 20)
-    out["passed"] = bool((flash or mem_eff) and need < 0.9 * free)
+    out.update(checked=True, flash_sdp=flash, mem_efficient_sdp=mem_eff, sdpa_gqa_mask_probe_ok=probe_ok,
+               envelope_mib=need >> 20, free_mib=int(free) >> 20, total_mib=int(total) >> 20)
+    out["passed"] = bool(probe_ok and need < 0.85 * free)
     return out
 
 
@@ -416,6 +435,7 @@ def run_panel(
     q2: int = 3,
     arms: Sequence[str] | None = None,
     max_tasks: int | None = None,
+    smoke_subset: bool = False,
     kv_dir: Path | None = None,
     encoder: str = "bge",
     dim: int = 256,
@@ -439,6 +459,8 @@ def run_panel(
         )
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be >= 1")
+    if smoke_subset and max_tasks is None:
+        raise ValueError("smoke_subset is only allowed when max_tasks is set")
     selected = list(ARMS) if not arms else [a for a in ARMS if a in set(arms)]
     unknown = sorted(set(arms or ()) - set(ARMS))
     if unknown or not selected:
@@ -658,11 +680,30 @@ def run_panel(
                     store = KvBankStore(kv_dir, fingerprint=reader.fingerprint)
                 # Query-only needs no memory: skip the whole-corpus bank sync for it alone.
                 need_bank = any(a != "atlas_qonly_2hop" for a in gpu_arms)
+                only_ids: list[int] | None = None
+                if need_bank and smoke_subset:
+                    # Diagnostic smoke-only mode: encode only the unique hop-1 + swapped units needed.
+                    needed_set: set[int] = set()
+                    if "atlas_latent_2hop_swapped" in gpu_arms:
+                        for p, text in zip(unit_ptrs, unit_texts):
+                            swap_slots[p.unit_id] = unit_slot_count(reader, text, max_length)
+                    for i, task in enumerate(tasks):
+                        h1_ptrs = lookup(task["question"]).pointers[:H]
+                        for p in h1_ptrs:
+                            needed_set.add(int(p.unit_id))
+                        if "atlas_latent_2hop_swapped" in gpu_arms:
+                            for sp in swap_pointers(
+                                h1_ptrs, pool, exclude_sources={p.source_id for p in h1_ptrs},
+                                seed=SWAP_SEED + i, slots=swap_slots,
+                            ):
+                                needed_set.add(int(sp.unit_id))
+                    only_ids = sorted(needed_set)
                 sync_reports: list[dict[str, Any]] = []
                 if need_bank:
                     bound_now = store.head().manifest.units
+                    target_pool = pool if only_ids is None else [p for p in pool if p.unit_id in set(only_ids)]
                     need_encode = sum(
-                        1 for p in pool
+                        1 for p in target_pool
                         if (e := bound_now.get(str(p.unit_id))) is None or e.source_sha256 != p.binding_sha256
                     )
                     need = _tier1_disk_estimate(reader, need_encode, max_length, l0)
@@ -674,7 +715,8 @@ def run_panel(
                     while True:
                         with _burst(guard, f"tier1_sync_{len(sync_reports)}", cooldown_s, bursts):
                             rep = sync_tier1(snap, store, reader, sources_text=raw_files, checkpoint_l0=l0,
-                                             max_length=max_length, pace_fn=pace, max_units=per_burst)
+                                             max_length=max_length, pace_fn=pace, max_units=per_burst,
+                                             only_unit_ids=only_ids)
                         sync_reports.append(rep)
                         if rep["remaining"] == 0:
                             break
@@ -683,14 +725,16 @@ def run_panel(
                         per_unit = float(rep["seconds"]) / rep["encoded"]
                         per_burst = int(min(SYNC_UNITS_PER_BURST, max(1, budget / (1.5 * per_unit))))
                 head = store.head()
-                bound = sum(1 for p in pool if (e := head.manifest.units.get(str(p.unit_id))) is not None
+                target_pool = pool if only_ids is None else [p for p in pool if p.unit_id in set(only_ids)]
+                bound = sum(1 for p in target_pool if (e := head.manifest.units.get(str(p.unit_id))) is not None
                             and e.source_sha256 == p.binding_sha256)
                 encoded = sum(r["encoded"] for r in sync_reports)
                 truncated = sum(r["truncated_units"] for r in sync_reports)
                 report["tier1"] = {
                     "kv_dir": str(kv_dir.relative_to(ROOT)) if kv_dir.is_relative_to(ROOT) else str(kv_dir),
-                    "policy": store.policy(), "synced": need_bank,
+                    "policy": store.policy(), "synced": need_bank, "smoke_subset_only": bool(smoke_subset),
                     "generation": head.generation, "units": len(head.unit_ids), "active_units_bound": bound,
+                    "target_units": len(target_pool),
                     "sync_calls": len(sync_reports), "encoded_this_run": encoded,
                     "already_synced": sync_reports[0]["already_synced"] if sync_reports else None,
                     "truncated_units_this_run": truncated,
@@ -701,9 +745,9 @@ def run_panel(
                     "encode_put_seconds": round(sum(r["seconds"] for r in sync_reports), 2),
                     "npz_bytes": int(sum((kv_dir / e.npz_file).stat().st_size for e in head.manifest.units.values())),
                 }
-                if need_bank and bound != len(pool):
-                    raise RuntimeError(f"Tier-1 binds {bound}/{len(pool)} active units (fail closed)")
-                if "atlas_latent_2hop_swapped" in gpu_arms:
+                if need_bank and bound != len(target_pool):
+                    raise RuntimeError(f"Tier-1 binds {bound}/{len(target_pool)} target units (fail closed)")
+                if "atlas_latent_2hop_swapped" in gpu_arms and not swap_slots:
                     for p, text in zip(unit_ptrs, unit_texts):
                         swap_slots[p.unit_id] = unit_slot_count(reader, text, max_length)
 
@@ -743,15 +787,16 @@ def run_panel(
                         import torch
 
                         if torch.cuda.is_available():
+                            torch.cuda.synchronize()
                             torch.cuda.empty_cache()
                 finally:
-                    guard.stop()
+                    guard.stop(raise_on_trip=(failed is None))
 
     enc.close()
     compact = [_compact_burst(b) for b in bursts]
     results = {}
     for arm in selected:
-        results[arm] = summarize_arm(rows[arm])
+        results[arm] = summarize_arm(rows[arm], open_budget=K)
         if arm in GPU_ARMS:
             results[arm].update(_arm_cost(compact, arm))
         clues = [r.get("clue", "") for r in rows[arm] if "clue" in r]
@@ -762,6 +807,19 @@ def run_panel(
         if clues and arm != "iter_hybrid_reseed_strong":
             examples[arm] = [c[:EXAMPLE_CHARS] for c in clues[:N_EXAMPLES]]
     report["results"] = results
+    report["cost_parity_table"] = [
+        {
+            "arm": a,
+            "complete_rate": results[a]["complete_rate"],
+            "mean_doc_recall": results[a]["mean_doc_recall"],
+            "lexmiss_mean_recall": results[a]["lexmiss_mean_recall"],
+            "mean_verified_opens": results[a]["mean_verified_opens"],
+            "latency_p50_ms": results[a]["latency_p50_ms"],
+            "arm_seconds": results[a]["arm_seconds"],
+            "gpu_joules": results[a].get("gpu_joules", 0.0),
+        }
+        for a in selected
+    ]
     report["paired_vs_atlas_latent_2hop"] = {
         c: paired_stats(rows[TARGET], rows[c]) for c in CONTROLS if TARGET in rows and c in rows
     }
@@ -785,6 +843,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--q2", type=int, default=3)
     p.add_argument("--arms", type=str, default="", help=f"Optional comma-separated subset of {', '.join(ARMS)}")
     p.add_argument("--max-tasks", type=int, default=None, help="First N tasks of the split (smoke test)")
+    p.add_argument("--smoke-subset", action="store_true",
+                   help="With --max-tasks only: encode only the hop-1 + swapped units needed for the smoke subset")
     p.add_argument("--kv-dir", type=Path, default=None,
                    help="Tier-1 bank (default data_local/kv_banks/tasks_code_{model}_l{l0}); built once, reused")
     p.add_argument("--encoder", choices=("hash", "bge", "nomic"), default="bge", help="Tier-0 encoder (CPU)")
@@ -808,7 +868,8 @@ def main(argv: list[str] | None = None) -> int:
     sel = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_panel(
         split=args.split, model=args.model, l0=args.l0, max_length=args.max_length, open_budget=args.open_budget,
-        hop1_seeds=args.hop1_seeds, q2=args.q2, arms=sel, max_tasks=args.max_tasks, kv_dir=args.kv_dir,
+        hop1_seeds=args.hop1_seeds, q2=args.q2, arms=sel, max_tasks=args.max_tasks,
+        smoke_subset=args.smoke_subset, kv_dir=args.kv_dir,
         encoder=args.encoder,
     )
     tag = f"_smoke{args.max_tasks}" if args.max_tasks else ""
