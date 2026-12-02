@@ -154,6 +154,172 @@ class WspBridgeOperator:
 
 
 @dataclass(frozen=True)
+class WspContrastiveMetric:
+    """Whitened, preservation-constrained closed-form directed routing metric (Astra WSP #2).
+
+    Given raw vectors z_i, z_j:
+      1. Shrinkage whitening: W0 = ((1-a)*Cov + a*(tr/d)*I)^{-1/2} (eigenvalue-floored)
+      2. Contrastive low-rank basis P, Q in R^{d x r} from hard-negative triple matrix
+         D = (1/N) sum u_i (u_p - u_n)^T = U S V^T
+      3. Closed-form preservation-constrained solve for r x r core Theta:
+         theta* = (F^T Omega F + lam I + beta F_c^T F_c)^{-1} F^T Omega y
+      4. Exact low-rank post-encoder weight update:
+         Delta_W_src = Q @ Theta^T @ P^T @ W0,  W_src = W0 + Delta_W_src,  W_dst = W0
+         s(i, j) = (W_src (z_i - mu))^T (W_dst (z_j - mu)) = u_i^T (I + P Theta Q^T) u_j
+    """
+
+    mu: np.ndarray  # [d] fp32
+    W0: np.ndarray  # [d, d] fp32 (whitening matrix)
+    P: np.ndarray  # [d, r] fp32
+    Q: np.ndarray  # [d, r] fp32
+    Theta: np.ndarray  # [r, r] fp32
+    W_src: np.ndarray  # [d, d] fp32 = W0 + Q @ Theta^T @ P^T @ W0
+    W_dst: np.ndarray  # [d, d] fp32 = W0
+
+    @classmethod
+    def fit_closed_form(
+        cls,
+        train_vecs: np.ndarray,
+        src_idx: np.ndarray,
+        pos_idx: np.ndarray,
+        neg_idx: np.ndarray,
+        *,
+        preserve_pairs: tuple[np.ndarray, np.ndarray] | None = None,
+        rank: int = 16,
+        shrinkage: float = 0.15,
+        eig_floor: float = 1e-3,
+        margin: float = 1.5,
+        lam: float = 10.0,
+        beta_preserve: float = 25.0,
+        symmetric: bool = False,
+    ) -> "WspContrastiveMetric":
+        """Fit shrinkage whitening + rank-r contrastive metric entirely in closed form on CPU."""
+        Z = np.asarray(train_vecs, dtype=np.float64)
+        n, d = Z.shape
+        mu = Z.mean(axis=0)
+        Zc = Z - mu
+
+        # 1. Shrinkage-regularized whitening W0 = C^{-1/2} with eigenvalue floor
+        cov = (Zc.T @ Zc) / max(n - 1, 1)
+        tr_avg = float(np.trace(cov)) / d
+        C_shrunk = (1.0 - shrinkage) * cov + shrinkage * tr_avg * np.eye(d, dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(C_shrunk)
+        eigvals = np.maximum(eigvals, eig_floor * max(tr_avg, 1e-6))
+        W0 = (eigvecs * (1.0 / np.sqrt(eigvals))[None, :]) @ eigvecs.T  # symmetric [d, d]
+
+        # Transform training vectors into whitened space u = (z - mu) @ W0^T (= W0 (z - mu))
+        U_all = Zc @ W0.T  # [n, d]
+        # Scale whitened space to unit RMS norm so margin & regularization are dimension-invariant
+        rms = math.sqrt(float(np.mean(np.sum(U_all * U_all, axis=1))))
+        if rms > 1e-12:
+            W0 = W0 / rms
+            U_all = U_all / rms
+
+        u_i = U_all[src_idx]  # [T, d]
+        u_p = U_all[pos_idx]
+        u_n = U_all[neg_idx]
+        diff_pn = u_p - u_n  # [T, d]
+
+        # 2. Contrast matrix D = (1/T) sum u_i (u_p - u_n)^T -> top-r left/right subspaces
+        T = len(src_idx)
+        D = (u_i.T @ diff_pn) / max(T, 1)
+        if symmetric:
+            D = 0.5 * (D + D.T)
+        u_svd, _, vt_svd = np.linalg.svd(D, full_matrices=False)
+        r = min(int(rank), d, len(u_svd))
+        P = u_svd[:, :r]  # [d, r]
+        Q = P if symmetric else vt_svd[:r, :].T  # [d, r]
+
+        # 3. Linear margin regression in theta = vec(Theta) (only r^2 = 256 params!)
+        a = u_i @ P  # [T, r]
+        b = diff_pn @ Q  # [T, r]
+        # F_t = vec(a_t b_t^T) -> [T, r*r]
+        F = (a[:, :, None] * b[:, None, :]).reshape(T, r * r)
+        base_margin = np.sum(u_i * diff_pn, axis=1)
+        y = margin - base_margin
+
+        H = F.T @ F + lam * np.eye(r * r, dtype=np.float64)
+        rhs = F.T @ y
+
+        # Preservation penalty: F_c theta ~ 0 on ordinary retrieval control pairs
+        if preserve_pairs is not None and len(preserve_pairs[0]) > 0:
+            ca_idx, cb_idx = preserve_pairs
+            ac = U_all[ca_idx] @ P
+            bc = U_all[cb_idx] @ Q
+            Fc = (ac[:, :, None] * bc[:, None, :]).reshape(len(ca_idx), r * r)
+            H = H + beta_preserve * (Fc.T @ Fc)
+
+        theta = np.linalg.solve(H, rhs)
+        Theta = theta.reshape(r, r)
+        if symmetric:
+            Theta = 0.5 * (Theta + Theta.T)
+
+        # Exact low-rank post-encoder weight update: Delta_W_src = Q @ Theta^T @ P^T @ W0
+        # Wait: verify row/col convention!
+        # We want (src_row) . (dst_row) = (u_i^T M u_j) where u_i = (z_i - mu) @ W0^T
+        # u_i^T (I + P Theta Q^T) u_j = ((z_i - mu) @ W0^T @ (I + P Theta Q^T)) . ((z_j - mu) @ W0^T)
+        # In PyTorch F.linear(x, W) = x @ W^T, so:
+        #   W_dst = W0  =>  F.linear(z_j - mu, W_dst) = (z_j - mu) @ W0^T = u_j
+        #   W_src = (I + Q @ Theta^T @ P^T) @ W0  =>  W_src^T = W0^T @ (I + P @ Theta @ Q^T)
+        #   => F.linear(z_i - mu, W_src) = (z_i - mu) @ W0^T @ (I + P @ Theta @ Q^T) = u_i^T M !
+        delta_W_src = Q @ Theta.T @ P.T @ W0
+        W_src = W0 + delta_W_src
+        W_dst = W0
+
+        return cls(
+            mu=mu.astype(np.float32),
+            W0=W0.astype(np.float32),
+            P=P.astype(np.float32),
+            Q=Q.astype(np.float32),
+            Theta=Theta.astype(np.float32),
+            W_src=W_src.astype(np.float32),
+            W_dst=W_dst.astype(np.float32),
+        )
+
+    def transform_src(self, Z: np.ndarray) -> np.ndarray:
+        """Compute W_src (z - mu) in row-major [N, d] for MIPS candidate generation & scoring."""
+        return ((np.asarray(Z, dtype=np.float32) - self.mu) @ self.W_src.T).astype(
+            np.float32, copy=False
+        )
+
+    def transform_dst(self, Z: np.ndarray) -> np.ndarray:
+        """Compute W_dst (z - mu) in row-major [N, d] for MIPS candidate generation & scoring."""
+        return ((np.asarray(Z, dtype=np.float32) - self.mu) @ self.W_dst.T).astype(
+            np.float32, copy=False
+        )
+
+    def score_pair(self, z_i: np.ndarray, z_j: np.ndarray) -> float:
+        s_i = (np.asarray(z_i, dtype=np.float32) - self.mu) @ self.W_src.T
+        d_j = (np.asarray(z_j, dtype=np.float32) - self.mu) @ self.W_dst.T
+        return float(np.dot(s_i, d_j))
+
+    def save(self, path: str | Path) -> None:
+        np.savez(
+            Path(path),
+            mu=self.mu,
+            W0=self.W0,
+            P=self.P,
+            Q=self.Q,
+            Theta=self.Theta,
+            W_src=self.W_src,
+            W_dst=self.W_dst,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "WspContrastiveMetric":
+        d = np.load(Path(path))
+        return cls(
+            mu=d["mu"].astype(np.float32),
+            W0=d["W0"].astype(np.float32),
+            P=d["P"].astype(np.float32),
+            Q=d["Q"].astype(np.float32),
+            Theta=d["Theta"].astype(np.float32),
+            W_src=d["W_src"].astype(np.float32),
+            W_dst=d["W_dst"].astype(np.float32),
+        )
+
+
+@dataclass(frozen=True)
 class WspLinearProjector:
     """Closed-form Ridge or Orthogonal Procrustes projector between matched latent spaces."""
 
@@ -207,12 +373,13 @@ class WspLinearProjector:
 class WspWeightPatch:
     """Reversible low-rank / sparse surgical weight edit on live PyTorch modules.
 
-    Enforces clean apply/revert so every weight-space experiment can be gated
-    strictly against held-out controls without corrupting the base checkpoint.
+    Saves exact original parameter tensors before mutation so rollback is bit-exact
+    even under bf16/fp16 precision (never relying on lossy add/subtract inversion).
     """
 
     def __init__(self) -> None:
         self._deltas: list[tuple[Any, str, Any]] = []
+        self._originals: list[tuple[Any, str, Any]] = []
         self._applied: bool = False
 
     def add_low_rank_delta(
@@ -234,9 +401,11 @@ class WspWeightPatch:
             return
         import torch
 
+        self._originals = []
         with torch.no_grad():
             for mod, pname, delta in self._deltas:
                 p = getattr(mod, pname)
+                self._originals.append((mod, pname, p.detach().clone()))
                 p.add_(delta.to(device=p.device, dtype=p.dtype))
         self._applied = True
 
@@ -246,7 +415,7 @@ class WspWeightPatch:
         import torch
 
         with torch.no_grad():
-            for mod, pname, delta in reversed(self._deltas):
-                p = getattr(mod, pname)
-                p.sub_(delta.to(device=p.device, dtype=p.dtype))
+            for mod, pname, orig in reversed(self._originals):
+                getattr(mod, pname).copy_(orig)
+        self._originals = []
         self._applied = False
