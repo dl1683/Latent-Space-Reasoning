@@ -19,6 +19,7 @@ def generate_from_bank(
     update: str = "feedback",
     decode_chunk: int = 4,
     checkpoint_fn: Any | None = None,
+    stop_at_newline: bool = False,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -27,6 +28,8 @@ def generate_from_bank(
     separately. Feedback feeds the latest final hidden row as the next input
     embedding. Pause repeats the final prompt-token embedding at the same
     positions and compute budget. Neither writes into the shared world.
+    `stop_at_newline` ends decoding on the first newline-bearing token and keeps
+    only the text before the newline (short-answer mode).
     """
     import torch
 
@@ -43,6 +46,11 @@ def generate_from_bank(
     mem_len = 0 if bank is None else int(bank[2])
     if mem_len < 0:
         raise ValueError("negative memory length")
+    from atlas.kv_reader import active_kv_mask_len
+
+    mask_len = active_kv_mask_len()
+    if mask_len is not None and mask_len != mem_len:
+        raise ValueError(f"active kv_mask covers {mask_len} memory slots, bank has {mem_len}")
     ids = reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")["input_ids"].to(reader.device)
     q_len = int(ids.shape[1])
     if q_len == 0:
@@ -76,16 +84,20 @@ def generate_from_bank(
             if checkpoint_fn is not None:
                 checkpoint_fn("native_latent_step")
         first = reader.model.lm_head(out.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-        emitted = reader._greedy_decode(
-            out.past_key_values, first, base_len, max_new_tokens, decode_chunk,
-            checkpoint_fn, "native_free_decode",
-        )
-        text = reader.tokenizer.decode(emitted, skip_special_tokens=True).strip()
+        decode_args = (out.past_key_values, first, base_len, max_new_tokens, decode_chunk,
+                       checkpoint_fn, "native_free_decode")
+        if stop_at_newline:
+            emitted = reader._greedy_decode(*decode_args, stop_after_ids=reader.newline_token_ids)
+        else:
+            emitted = reader._greedy_decode(*decode_args)
+        text = reader.tokenizer.decode(emitted, skip_special_tokens=True)
+    newline = stop_at_newline and "\n" in text
+    text = text.split("\n", 1)[0].strip() if newline else text.strip()
 
     return {
         "text": text,
         "generated_tokens": len(emitted),
-        "stop_reason": "token_limit" if len(emitted) == max_new_tokens else "stop_id",
+        "stop_reason": "newline" if newline else "token_limit" if len(emitted) == max_new_tokens else "stop_id",
         "memory_tokens": mem_len,
         "prompt_tokens": q_len,
         "latent_steps": latent_steps,

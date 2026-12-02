@@ -8,6 +8,8 @@ Reader (`NativeKvReader`, Qwen3 backbones):
     latent-only CacheBlend-lite refresh (`compose_bank_refreshed`): no raw tokens are stored.
   - Launch gates: `verify_cache_parity` (cached vs full prefill) and `verify_refresh_parity`
     (r=0 exact identity, r=1/l0=0 joint-prefill parity).
+  - Attention runs through `atlas_masked_sdpa`: stock SDPA passthrough unless `kv_mask()` is
+    active, which hides chosen memory slots per (layer, kv_head) with the sink always visible.
 
 Custody (`KvBankStore`):
   - Model fingerprint binds every artifact to (config.json, tokenizer.json, sink IDs, codec).
@@ -25,6 +27,7 @@ Custody (`KvBankStore`):
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 import hashlib
@@ -100,6 +103,96 @@ def _pack_int8(x: Any) -> tuple[Any, Any]:
 
 def _unpack_int8(q: Any, scale: Any, dtype: Any) -> Any:
     return (q.float() * scale.float()).to(dtype)
+
+
+def value_norm_salience(v_stack: Any) -> Any:
+    """Default slot salience: mean V-norm over the middle third of layers. v_stack [L, H, T, D]."""
+    n_layers = int(v_stack.shape[0])
+    mid_s, mid_e = n_layers // 3, (2 * n_layers) // 3
+    return v_stack[mid_s:mid_e].float().norm(dim=-1).mean(dim=(0, 1)).contiguous()
+
+
+# --------------------------------------------------------------------------- masked-KV attention
+
+MASKED_SDPA = "atlas_masked_sdpa"
+
+
+@dataclass(frozen=True)
+class _KvMaskState:
+    owner: Any  # the masked model's config object (identity-checked per call)
+    visible: Any  # [n_layers, n_q_heads, mem_len] bool, sink columns forced True
+
+
+_KV_MASK: contextvars.ContextVar[_KvMaskState | None] = contextvars.ContextVar("atlas_kv_mask", default=None)
+
+
+def _masked_sdpa_forward(
+    module: Any,
+    query: Any,
+    key: Any,
+    value: Any,
+    attention_mask: Any,
+    dropout: float = 0.0,
+    scaling: float | None = None,
+    is_causal: bool | None = None,
+    **kwargs: Any,
+) -> tuple[Any, None]:
+    """Stock SDPA unless a `NativeKvReader.kv_mask` is active for this model.
+
+    Masked keys get exactly zero attention probability, so their K/V contents cannot affect
+    the output. Keys past `mem_len` (query and generated tokens) keep the usual causal mask.
+    """
+    import torch
+    import torch.nn.functional as F
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    state = _KV_MASK.get()
+    if state is None:
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
+        )
+    if module.config is not state.owner:
+        raise RuntimeError("kv_mask is active for a different model")
+    n_q, t_q, t_k = int(query.shape[1]), int(query.shape[2]), int(key.shape[2])
+    vis = state.visible[module.layer_idx]
+    mem_len = int(vis.shape[1])
+    if t_k < mem_len or int(vis.shape[0]) != n_q:
+        raise RuntimeError(f"kv_mask covers {mem_len} memory keys x {int(vis.shape[0])} heads; got {t_k} x {n_q}")
+    allowed = torch.ones((n_q, t_k), dtype=torch.bool, device=query.device)
+    allowed[:, :mem_len] = vis
+    allowed = allowed.view(1, n_q, 1, t_k)
+    if attention_mask is None:
+        if t_q > 1:  # bottom-right aligned causal mask (queries are the last t_q positions)
+            causal = torch.ones((t_q, t_k), dtype=torch.bool, device=query.device).tril(diagonal=t_k - t_q)
+            allowed = allowed & causal
+        mask = allowed
+    elif attention_mask.dtype == torch.bool:
+        mask = allowed & attention_mask[..., :t_k]
+    else:  # additive float mask
+        mask = attention_mask[..., :t_k] + torch.zeros_like(allowed, dtype=attention_mask.dtype).masked_fill(
+            ~allowed, float("-inf")
+        )
+    use_gqa = n_q != int(key.shape[1])
+    out = F.scaled_dot_product_attention(
+        query, key, value, attn_mask=mask, dropout_p=dropout, scale=scaling, enable_gqa=use_gqa
+    )
+    return out.transpose(1, 2).contiguous(), None
+
+
+def active_kv_mask_len() -> int | None:
+    """Memory length covered by the active `kv_mask` in this context, else None."""
+    state = _KV_MASK.get()
+    return None if state is None else int(state.visible.shape[2])
+
+
+def register_masked_sdpa() -> str:
+    """Idempotently register the masked SDPA attention + its (stock SDPA) mask builder."""
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+    AttentionInterface.register(MASKED_SDPA, _masked_sdpa_forward)
+    AttentionMaskInterface.register(MASKED_SDPA, sdpa_mask)
+    return MASKED_SDPA
 
 
 def model_fingerprint(snapshot_dir: str | Path, sink_ids: Sequence[int], *, codec: str = CODEC) -> str:
@@ -217,7 +310,7 @@ class NativeKvReader:
                 str(self.snapshot_path),
                 local_files_only=True,
                 dtype=self.dtype,
-                attn_implementation="sdpa",
+                attn_implementation=register_masked_sdpa(),  # stock SDPA unless kv_mask() is active
                 device_map=device,
             ).eval()
 
@@ -273,6 +366,69 @@ class NativeKvReader:
     def geometry(self) -> tuple[int, int, int]:
         return (self.n_layers, self.n_kv_heads, self.head_dim)
 
+    @cached_property
+    def newline_token_ids(self) -> frozenset[int]:
+        """Every vocabulary id whose decoded text contains a newline (computed once)."""
+        n = len(self.tokenizer)
+        texts = self.tokenizer.batch_decode([[i] for i in range(n)], skip_special_tokens=False)
+        return frozenset(i for i, t in enumerate(texts) if "\n" in t)
+
+    def build_kv_mask(
+        self,
+        mem_len: int,
+        *,
+        heads: Iterable[tuple[int, int]] | None = None,
+        slots: Any | None = None,
+    ) -> Any:
+        """Visibility [n_layers, n_kv_heads, mem_len] bool (True = may read that memory slot).
+
+        `heads`: (layer, kv_head) pairs allowed to read memory; others see only the sink.
+        `slots`: bool [mem_len] or index list of memory positions visible to every head.
+        Both given -> intersection. The sink is forced visible by `kv_mask`.
+        """
+        import torch
+
+        vis = torch.ones((self.n_layers, self.n_kv_heads, int(mem_len)), dtype=torch.bool, device=self.device)
+        if heads is not None:
+            keep = torch.zeros((self.n_layers, self.n_kv_heads), dtype=torch.bool, device=self.device)
+            for l_i, h_i in heads:
+                keep[int(l_i), int(h_i)] = True
+            vis &= keep.unsqueeze(-1)
+        if slots is not None:
+            s = torch.as_tensor(slots, device=self.device)
+            if s.dtype != torch.bool:
+                s = torch.zeros(int(mem_len), dtype=torch.bool, device=self.device).index_fill_(0, s.long(), True)
+            if tuple(s.shape) != (int(mem_len),):
+                raise ValueError(f"slot mask shape {tuple(s.shape)} != ({mem_len},)")
+            vis &= s.view(1, 1, -1)
+        return vis
+
+    @contextlib.contextmanager
+    def kv_mask(self, visible: Any | None) -> Any:
+        """Within the block, memory slot m is hidden from (layer l, kv_head h) where
+        `visible[l, h, m]` is False. `visible` is [n_layers, n_kv_heads, mem_len] bool with
+        mem_len = composed bank length; sink columns are always visible. None = no-op."""
+        import torch
+
+        if visible is None:
+            yield
+            return
+        vis = torch.as_tensor(visible, device=self.device)
+        if vis.dtype != torch.bool or vis.ndim != 3 or tuple(vis.shape[:2]) != (self.n_layers, self.n_kv_heads):
+            raise ValueError(f"visible must be bool [{self.n_layers}, {self.n_kv_heads}, mem_len], got {vis.dtype}{tuple(vis.shape)}")
+        if int(vis.shape[2]) < self.sink_len:
+            raise ValueError("mask is shorter than the attention sink")
+        if self.model.config._attn_implementation != MASKED_SDPA:
+            raise RuntimeError(f"model attention is {self.model.config._attn_implementation!r}, not {MASKED_SDPA!r}")
+        vis = vis.clone()
+        vis[:, :, : self.sink_len] = True
+        n_rep = int(self.model.config.num_attention_heads) // self.n_kv_heads
+        token = _KV_MASK.set(_KvMaskState(self.model.config, vis.repeat_interleave(n_rep, dim=1).contiguous()))
+        try:
+            yield
+        finally:
+            _KV_MASK.reset(token)
+
     def close(self) -> None:
         """Release all live CUDA tensor and model references (caller owns empty_cache)."""
         for attr in ("_sink_k", "_sink_v", "sink_ids", "_stop_ids_t", "model", "tokenizer"):
@@ -321,35 +477,51 @@ class NativeKvReader:
         keep_bf16: bool = True,
         max_length: int = 256,
         capture_layers: Sequence[int] = (),
+        salience: str = "value_norm",
     ) -> PackedUnitKV:
         """Encode one unit ONCE offline into position-free packed INT8 Pre-RoPE KV slots.
 
         `capture_layers` records the bf16 hidden-state INPUT of each listed decoder layer for
         the unit's own tokens (never token IDs). Layer 0 equals the token embedding and must
         only be used transiently by parity checks, never persisted as a latent bank.
+
+        `salience` (query-agnostic, middle third of layers): "value_norm" (default) is the mean
+        V-norm; "attn_received" is the mean attention probability each unit token receives from
+        LATER unit tokens during this encode, averaged over query heads and layers (the last
+        token has no later reader and scores 0).
         """
         import torch
 
+        if salience not in ("value_norm", "attn_received"):
+            raise ValueError(f"salience must be 'value_norm' or 'attn_received', got {salience!r}")
         layers_to_capture = sorted({int(l) for l in capture_layers})
         for l_c in layers_to_capture:
             if not 0 <= l_c <= self.n_layers - 2:
                 raise ValueError(f"capture layer {l_c} outside [0, {self.n_layers - 2}]")
+        mid_layers = range(self.n_layers // 3, (2 * self.n_layers) // 3)
+        if salience == "attn_received":
+            self._check_refresh_arch()
 
         ids = self._unit_ids(text, max_length)
         total_len = int(ids.shape[1])
         unit_len = total_len - self.sink_len
         captured: dict[int, Any] = {}
+        mid_hidden: dict[int, Any] = {}
         handles = []
 
         def _make_hook(layer_idx: int) -> Callable[..., None]:
             def _hook(_module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
                 hs = args[0] if args else kwargs["hidden_states"]
-                captured[layer_idx] = hs[0, self.sink_len :].to(self.dtype).clone()
+                if layer_idx in layers_to_capture:
+                    captured[layer_idx] = hs[0, self.sink_len :].to(self.dtype).clone()
+                if salience == "attn_received" and layer_idx in mid_layers:
+                    mid_hidden[layer_idx] = hs.detach()
 
             return _hook
 
+        hook_layers = set(layers_to_capture) | (set(mid_layers) if salience == "attn_received" else set())
         try:
-            for l_c in layers_to_capture:
+            for l_c in sorted(hook_layers):
                 handles.append(
                     self.model.model.layers[l_c].register_forward_pre_hook(_make_hook(l_c), with_kwargs=True)
                 )
@@ -377,9 +549,11 @@ class NativeKvReader:
             k_stack = torch.stack(ks_pre, dim=0).contiguous()  # [L, H, T_u, D]
             v_stack = torch.stack(vs_raw, dim=0).contiguous()
 
-            # Compute salience ONCE across middle semantic layers
-            mid_s, mid_e = self.n_layers // 3, (2 * self.n_layers) // 3
-            salience = v_stack[mid_s:mid_e].float().norm(dim=-1).mean(dim=(0, 1)).contiguous()
+            if salience == "value_norm":
+                sal = value_norm_salience(v_stack)
+            else:
+                sal = self._attn_received(mid_hidden, pkv, total_len)
+            mid_hidden.clear()
 
             k_q, k_s = _pack_int8(k_stack)
             v_q, v_s = _pack_int8(v_stack)
@@ -393,7 +567,7 @@ class NativeKvReader:
             k_s=k_s,
             v_q=v_q,
             v_s=v_s,
-            salience=salience,
+            salience=sal,
             k_bf16=k_stack.clone() if keep_bf16 else None,
             v_bf16=v_stack.clone() if keep_bf16 else None,
             hidden=captured,
@@ -491,6 +665,29 @@ class NativeKvReader:
         q = (q * c) + (_rotate_half(q) * s)
         k = (k * c) + (_rotate_half(k) * s)
         return q, k[0], v[0]
+
+    def _attn_received(self, mid_hidden: Mapping[int, Any], pkv: Any, total_len: int) -> Any:
+        """Mean attention each unit token receives from later unit tokens (see `encode_unit`)."""
+        import torch
+
+        if not mid_hidden:
+            raise RuntimeError("attn_received salience needs at least one middle-layer capture")
+        start = self.sink_len
+        n_u = total_len - start
+        pos = torch.arange(start, total_len, dtype=torch.long, device=self.device)
+        later = torch.ones((n_u, n_u), dtype=torch.bool, device=self.device).tril(diagonal=-1)  # [query i, key j]: i > j
+        n_later = later.sum(dim=0).clamp(min=1).float()
+        acc = torch.zeros(n_u, dtype=torch.float32, device=self.device)
+        for l_i, hs in mid_hidden.items():
+            layer = self.model.model.layers[l_i]
+            q, _, _ = self._qkv(layer, hs[:, start:], pos)  # [1, Hq, n_u, D]
+            k_all = _extract_cache_layer_kv(pkv, l_i)[0][0]  # [Hkv, T, D] post-RoPE
+            k_all = k_all.repeat_interleave(int(q.shape[1]) // int(k_all.shape[0]), dim=0)
+            scores = torch.einsum("hid,hjd->hij", q[0].float(), k_all.float()) * float(layer.self_attn.scaling)
+            causal = torch.arange(total_len, device=self.device).view(1, -1) <= pos.view(-1, 1)
+            probs = scores.masked_fill(~causal, float("-inf")).softmax(dim=-1)[:, :, start:]  # [Hq, n_u, n_u]
+            acc += (probs * later).sum(dim=1).mean(dim=0) / n_later
+        return (acc / len(mid_hidden)).contiguous()
 
     def _attend_mlp(self, layer: Any, h: Any, q: Any, pos: Any, k_l: Any, v_l: Any) -> Any:
         """Causal attention of rows at `pos` over the full composed layer K/V, then MLP."""
@@ -791,11 +988,13 @@ class NativeKvReader:
         decode_chunk: int,
         checkpoint_fn: Any | None,
         label: str,
+        stop_after_ids: frozenset[int] = frozenset(),
     ) -> list[int]:
         """Chunked device-resident greedy decode: one host sync per chunk, all stop IDs checked.
 
         The seed token counts toward the first chunk; the stop check and thermal checkpoint run
-        after EVERY chunk, including EOS and 1-token runs.
+        after EVERY chunk, including EOS and 1-token runs. `stop_after_ids` end decoding AFTER
+        emitting the token (inclusive stop, e.g. newline tokens); stop IDs are never emitted.
         """
         import torch
 
@@ -829,6 +1028,9 @@ class NativeKvReader:
                     stopped = True
                     break
                 emitted.append(tid)
+                if tid in stop_after_ids:
+                    stopped = True
+                    break
             if checkpoint_fn is not None:
                 checkpoint_fn(label)
             chunk_start = chunk_end
@@ -1455,7 +1657,8 @@ class KvBankStore:
                 return res
             if self.revocation_generation() == rev_before:
                 return res
-        return Read(self._pub.head(), None, True)
+        head = self._pub.head()
+        return Read(head.epoch, head.version, None, True, 2, head)
 
     def publish(
         self,

@@ -187,6 +187,11 @@ def _burst(guard: GpuThermalGuard, label: str, cooldown_s: float, log: list[dict
             if torch.cuda.is_available()
             else 0.0
         )
+        peak_reserved_mib = (
+            round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
+            if torch.cuda.is_available()
+            else 0.0
+        )
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -195,6 +200,7 @@ def _burst(guard: GpuThermalGuard, label: str, cooldown_s: float, log: list[dict
                 "burst": label,
                 "seconds": round(time.perf_counter() - t0, 2),
                 "peak_cuda_alloc_mib": peak_alloc_mib,
+                "peak_cuda_reserved_mib": peak_reserved_mib,
                 "telemetry": guard.burst_summary(),
             }
         )

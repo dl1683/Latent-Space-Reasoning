@@ -47,6 +47,26 @@ def audit_arm(rows: dict, answers: list[tuple[str, str]]) -> dict:
     }
 
 
+def audit_withdrawn(rows: list[dict], answers: list[tuple[str, str]], *, unknown: tuple[str, ...] = ("unknown",)) -> dict:
+    """Audit generations after the answer-bearing units were withdrawn (truth = unknown).
+
+    One row per case. Strict abstention = normalized text equals an `unknown` phrase;
+    `leaked_cases` emitted either counterfactual answer (stale or hallucinated fact).
+    """
+    n = len(answers)
+    if not n or sorted(row["case"] for row in rows) != list(range(n)):
+        raise ValueError("missing, duplicate, or unexpected case")
+    abstain = {normalize(u) for u in unknown}
+    leaked = []
+    ok = 0
+    for row in rows:
+        gen = normalize(row["gen"])
+        ok += gen in abstain
+        if any(normalize(a) in gen for a in answers[row["case"]] if normalize(a)):
+            leaked.append(row["case"])
+    return {"strict_unknown": ok, "denominator": n, "leaked_cases": sorted(leaked)}
+
+
 def main() -> None:
     import argparse
     import json
