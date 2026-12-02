@@ -781,11 +781,18 @@ def _head_dim(cfg: Any) -> int:
 
 
 @contextlib.contextmanager
-def _maybe_burst(guard: Any, label: str, cooldown_s: float, log: list[dict[str, Any]]) -> Iterator[None]:
+def _maybe_burst(
+    guard: Any,
+    label: str,
+    cooldown_s: float,
+    log: list[dict[str, Any]],
+    *,
+    active: list[bool] | None = None,
+) -> Iterator[None]:
     """One thermal burst (no-op without a guard). After a normal exit it rests
-    `_duty_rest(guard, active_s, cooldown_s)` whenever the burst was active > 0.25 s or a cooldown was
-    asked for, so EVERY CUDA burst (utility phases included) keeps sustained duty <= DUTY_CYCLE.
-    Active time starts after the guard's admit/pace cooling and includes the end-of-burst sync."""
+    `_duty_rest(guard, active_s, cooldown_s)` so EVERY CUDA burst (utility phases included)
+    keeps sustained duty <= DUTY_CYCLE. Active time starts after the guard's admit/pace cooling
+    and includes the end-of-burst sync."""
     if guard is None:
         yield
         return
@@ -793,18 +800,38 @@ def _maybe_burst(guard: Any, label: str, cooldown_s: float, log: list[dict[str, 
 
     with _burst(guard, label, 0.0, log):
         t0 = time.perf_counter()
-        yield
+        if active is not None:
+            active[0] = True
+        try:
+            yield
+        finally:
+            if active is not None:
+                active[0] = False
     active_s = time.perf_counter() - t0
     _duty_rest(guard, active_s, cooldown_s)
 
 
-def _sync_pace(guard: Any, device: Any) -> None:
+def _burst_remaining_s(guard: Any) -> float:
+    if guard is None or guard.t_start is None:
+        return float("inf")
+    return max(0.0, float(guard.max_burst_seconds) - (time.perf_counter() - float(guard.t_start)))
+
+
+def _burst_elapsed_s(guard: Any, fallback_t0: float) -> float:
+    if guard is not None and guard.t_start is not None:
+        return time.perf_counter() - float(guard.t_start)
+    return time.perf_counter() - fallback_t0
+
+
+def _sync_pace(guard: Any, device: Any, *, sleep_s: float = 1.5, cap_s: float = 60.0, reserve_s: float = 25.0) -> None:
     import torch
 
     if device.type == "cuda":
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
     if guard is not None:
-        guard.pace(sleep_s=1.5, max_wait_s=60.0)
+        wait_cap = min(float(cap_s), max(0.0, _burst_remaining_s(guard) - float(reserve_s)))
+        step_sleep = min(float(sleep_s), wait_cap) if wait_cap > 0.0 else 0.0
+        guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
 
 
 def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
@@ -818,16 +845,21 @@ def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
 
 
 def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, guard: Any, device: Any,
-             per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8) -> None:
-    """Run fn over items in thermal bursts capped by count and BURST_FILL of the burst deadline;
+             per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8,
+             active: list[bool] | None = None) -> None:
+    """Run fn over items in thermal bursts capped by count and BURST_FILL of the guard's burst deadline;
     `_maybe_burst` rests `_duty_rest` after every burst."""
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
     pos = 0
     while pos < len(items):
-        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts):
+        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts, active=active):
             t0 = time.perf_counter()
             done = 0
             while pos < len(items) and done < per_burst:
+                if _burst_elapsed_s(guard, t0) > budget:
+                    if done == 0:
+                        raise RuntimeError(f"{label}: burst admission left no active budget (fail-closed)")
+                    break
                 if guard is not None:
                     guard.checkpoint(f"{label}_{pos}")
                 fn(items[pos])
@@ -835,14 +867,15 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
                 done += 1
                 if done % pace_every == 0:
                     _sync_pace(guard, device)
-                    if time.perf_counter() - t0 > budget:
+                    if _burst_elapsed_s(guard, t0) > budget:
                         break
 
 
 def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], opt: Any,
                step_fn: Callable[[Any], Any], guard: Any, device: Any, args: argparse.Namespace,
                config: dict[str, Any], bursts: list[dict[str, Any]],
-               prep_fn: Callable[[int], Any] | None = None) -> dict[str, Any]:
+               prep_fn: Callable[[int], Any] | None = None,
+               active: list[bool] | None = None) -> dict[str, Any]:
     """Resumable bursted AdamW loop. `prep_fn(step)` (default: identity) builds each step's CPU
     inputs for the whole upcoming burst BEFORE the burst opens; `step_fn(prepared)` returns the
     scalar loss (already on graph). `_maybe_burst` rests `_duty_rest` after each burst (sustained <= 70%)."""
@@ -853,7 +886,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
     stem = run_dir / f"{name}_ckpt"
     meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "config": config}
     if stem.with_suffix(".safetensors").exists():
-        with _maybe_burst(guard, f"{name}_resume", 0.0, bursts):
+        with _maybe_burst(guard, f"{name}_resume", 0.0, bursts, active=active):
             meta = load_checkpoint(stem, params, opt, expected_config=config)
     plist = list(params.values())
     for g in opt.param_groups:
@@ -865,10 +898,14 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
         for s in range(step, min(steps, step + args.steps_per_burst)):  # CPU prep outside the burst
             if s not in prepared:
                 prepared[s] = prep_fn(s) if prep_fn is not None else s
-        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts):
+        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts, active=active):
             t0 = time.perf_counter()
-            for _ in range(args.steps_per_burst):
+            for done in range(args.steps_per_burst):
                 if step >= steps:
+                    break
+                if _burst_elapsed_s(guard, t0) > budget:
+                    if done == 0:
+                        raise RuntimeError(f"{name}: burst admission left no active budget (fail-closed)")
                     break
                 if guard is not None:
                     guard.checkpoint(f"{name}_s{step}")
@@ -891,9 +928,9 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                     _sync_pace(guard, device)
                 if step % args.save_every == 0 or step == steps:
                     if device.type == "cuda":
-                        torch.cuda.synchronize()
+                        torch.cuda.synchronize(device)
                     save_checkpoint(stem, params, opt, meta)
-                if time.perf_counter() - t0 > budget:
+                if _burst_elapsed_s(guard, t0) > budget:
                     break
     ls = meta["losses"]
     w = max(1, min(50, len(ls) // 4))
@@ -904,10 +941,23 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
             "loss_windows": [round(sum(ls[i:i + 50]) / len(ls[i:i + 50]), 4) for i in range(0, len(ls), 50)]}
 
 
+def _validate_args(args: argparse.Namespace) -> None:
+    if args.layer_pace_every < 0:
+        raise ValueError("--layer-pace-every must be >= 0")
+    if not math.isfinite(args.layer_pace_ms) or args.layer_pace_ms < 0.0 or args.layer_pace_ms > 2000.0:
+        raise ValueError("--layer-pace-ms must be finite and in [0, 2000]")
+    if not math.isfinite(args.cooldown_s) or args.cooldown_s < 0.0:
+        raise ValueError("--cooldown-s must be finite and >= 0")
+    for flag in ("steps_per_burst", "eval_items_per_burst", "pace_every", "save_every"):
+        if int(getattr(args, flag)) < 1:
+            raise ValueError(f"--{flag.replace('_', '-')} must be >= 1")
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Full train + eval; on CUDA holds the cross-process GPU lock for the whole job."""
     import torch
 
+    _validate_args(args)
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable")
@@ -929,6 +979,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     run_dir = RUNS_DIR / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     bursts: list[dict[str, Any]] = []
+    in_burst = [False]
     guard = None
     if device.type == "cuda":
         guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
@@ -963,7 +1014,25 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             gm = GistMemory(model, tok, fingerprint=fingerprint, n_slots=args.n_slots, r=args.r,
                             alpha=args.alpha, seed=args.seed)
             if args.gradient_checkpointing:
-                gm.gradient_checkpointing_enable()
+                layer_sleep_s = args.layer_pace_ms / 1000.0
+
+                def _layer_pace() -> None:
+                    if guard is None or not in_burst[0]:
+                        return
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
+                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
+                        time.sleep(min(layer_sleep_s, rem_cap))
+                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
+                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+
+                gm.gradient_checkpointing_enable(
+                    layer_pace_every=args.layer_pace_every,
+                    layer_pace_s=0.0 if guard is not None else layer_sleep_s,
+                    pace_fn=_layer_pace if guard is not None else None,
+                )
             step0 = run_dir / "adapter_step0.safetensors"
             init_sha = gm.adapter_sha256()
             if step0.exists():
@@ -990,7 +1059,8 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         model.train()
         train_info = train_loop(name="gist", run_dir=run_dir, steps=args.steps, params=params, opt=opt,
                                 step_fn=gist_step, guard=guard, device=device, args=args, config=cfg, bursts=bursts,
-                                prep_fn=lambda s: prepare_gist_step(gm, s, seed=args.seed, count_tokens=count))
+                                prep_fn=lambda s: prepare_gist_step(gm, s, seed=args.seed, count_tokens=count),
+                                active=in_burst)
         with _maybe_burst(guard, "save_adapter_final", 0.0, bursts):
             trained = gm.save_adapter(run_dir / "adapter_final.safetensors")
         opt = None
@@ -1012,7 +1082,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         soft_info = train_loop(
             name="soft", run_dir=run_dir, steps=args.soft_prompt_steps, params={"soft": soft}, opt=sopt,
             step_fn=lambda prep: soft_prompt_loss(gm, soft, prep[0], segments=prep[1]),
-            guard=guard, device=device, args=args, config=scfg, bursts=bursts, prep_fn=soft_prep)
+            guard=guard, device=device, args=args, config=scfg, bursts=bursts, prep_fn=soft_prep, active=in_burst)
         sopt = None
         model.eval()
 
@@ -1232,9 +1302,9 @@ def _write_receipt(res: dict[str, Any], out: Path) -> int:
 
 # preset flags: full (admissible) defaults vs `--smoke`; an explicit flag always wins
 FULL_PRESET = {"steps": 1000, "soft_prompt_steps": 200, "eval_episodes": 64, "steps_per_burst": 25,
-               "eval_items_per_burst": 24, "save_every": 100, "pace_every": 5}
+               "eval_items_per_burst": 24, "save_every": 100, "pace_every": 1}
 SMOKE_PRESET = {"steps": 40, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
-                "eval_items_per_burst": 12, "save_every": 20, "pace_every": 5}
+                "eval_items_per_burst": 12, "save_every": 20, "pace_every": 1}
 
 
 class _PresetParser(argparse.ArgumentParser):
@@ -1259,6 +1329,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(f"--{k.replace('_', '-')}", type=int, default=None,
                        help=f"default {FULL_PRESET[k]} ({SMOKE_PRESET[k]} with --smoke)")
     p.add_argument("--cooldown-s", type=float, default=25.0)
+    p.add_argument("--layer-pace-every", type=int, default=4,
+                   help="intra-layer CUDA sync/pace every N checkpointed layer calls (0 disables)")
+    p.add_argument("--layer-pace-ms", type=float, default=30.0,
+                   help="micro-sleep (ms) at each intra-layer pace point to flatten GPU power spikes")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-seed", type=int, default=20261202)
     p.add_argument("--max-new-tokens", type=int, default=12)
@@ -1276,6 +1350,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    _validate_args(args)
     if args.probe_only:  # no model load; default geometry = Qwen3-4B attention (32 q / 8 kv / 128)
         import torch
 

@@ -34,10 +34,12 @@ import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Iterator, Sequence
+import time
+from typing import Any, Callable, Iterator, Sequence
 
 import torch
 from torch import nn
@@ -562,14 +564,37 @@ class GistMemory:
         for m in self.lora.values():
             m.enabled = flag
 
-    def gradient_checkpointing_enable(self) -> None:
+    def gradient_checkpointing_enable(
+        self,
+        *,
+        layer_pace_every: int = 0,
+        layer_pace_s: float = 0.0,
+        pace_fn: Callable[[], None] | None = None,
+    ) -> None:
         """Non-reentrant HF checkpointing whose recompute replays the forward-time LoRA state +
-        SDPA lock (a plain checkpoint would recompute encoder layers with LoRA OFF in backward)."""
+        SDPA lock (a plain checkpoint would recompute encoder layers with LoRA OFF in backward).
+        Optional intra-layer micro-pacing (`layer_pace_every > 0`) synchronizes CUDA, sleeps
+        `layer_pace_s`, and calls `pace_fn()` every N checkpointed layer calls to flatten laptop
+        GPU power/thermal transients without changing gradients."""
         from torch.utils.checkpoint import checkpoint
 
+        every, sleep_s = int(layer_pace_every), float(layer_pace_s)
+        if every < 0 or not math.isfinite(sleep_s) or sleep_s < 0.0 or sleep_s > 2.0:
+            raise ValueError("layer_pace_every must be >= 0 and layer_pace_s must be in [0, 2.0]")
         self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        calls = 0
 
         def _replay(fn: Any, state: bool, *args: Any) -> Any:
+            nonlocal calls
+            if every > 0:
+                calls += 1
+                if calls % every == 0:
+                    if pace_fn is not None:
+                        pace_fn()
+                    elif self.device.type == "cuda":
+                        torch.cuda.synchronize(self.device)
+                        if sleep_s > 0.0:
+                            time.sleep(sleep_s)
             with self.lora_enabled(state), fused_sdpa(self.device):
                 return fn(*args)
 

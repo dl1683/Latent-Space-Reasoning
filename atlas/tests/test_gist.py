@@ -192,16 +192,35 @@ class GradientFlowTests(unittest.TestCase):
     def test_gradient_checkpointing_replays_lora_state(self) -> None:
         ep = T.make_episode("train", 1)
         grads = []
-        for ckpt in (False, True):
+        fwd_hits = bwd_hits = 0
+        for mode in ("off", "ckpt", "paced"):
             gm = _gm(3, randomize_b=True)
             gm.model.train()
-            if ckpt:
+            hits: list[int] = []
+            if mode == "ckpt":
                 gm.gradient_checkpointing_enable()
+            elif mode == "paced":
+                gm.gradient_checkpointing_enable(
+                    layer_pace_every=2, layer_pace_s=0.0,
+                    pace_fn=lambda h=hits: h.append(1),
+                )
             loss = T.gist_step_loss(gm, ep, 8, 2)[0]
+            if mode == "paced":
+                fwd_hits = len(hits)
             loss.backward()
+            if mode == "paced":
+                bwd_hits = len(hits) - fwd_hits
             grads.append([p.grad.detach().clone() for p in gm.trainable_parameters()])
-        for a, b in zip(*grads):
+        for a, b in zip(grads[0], grads[1]):
             torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)
+        for a, b in zip(grads[1], grads[2]):
+            self.assertTrue(torch.equal(a, b))
+        self.assertGreater(fwd_hits, 0)
+        self.assertGreater(bwd_hits, 0)  # pacing MUST fire in backward recomputation too
+        for kw in ({"layer_pace_every": -1}, {"layer_pace_s": -0.1}, {"layer_pace_s": 2.5},
+                   {"layer_pace_s": float("nan")}, {"layer_pace_s": float("inf")}):
+            with self.assertRaises(ValueError):
+                _gm(3).gradient_checkpointing_enable(**kw)
 
     def test_soft_prompt_loss_trains_only_the_prompt(self) -> None:
         gm = _gm()
@@ -759,18 +778,26 @@ class CliTests(unittest.TestCase):
         args = T.build_parser().parse_args([])
         self.assertEqual((args.model, args.steps, args.soft_prompt_steps, args.n_slots), ("qwen3_4b", 1000, 200, 64))
         self.assertEqual((args.steps_per_burst, args.pace_every, args.cooldown_s, args.eval_items_per_burst),
-                         (25, 5, 25.0, 24))
+                         (25, 1, 25.0, 24))
+        self.assertEqual((args.layer_pace_every, args.layer_pace_ms), (4, 30.0))
 
     def test_smoke_preset(self) -> None:
         args = T.build_parser().parse_args(["--smoke"])
         self.assertEqual({k: getattr(args, k) for k in T.SMOKE_PRESET}, T.SMOKE_PRESET)
         self.assertEqual(args.run_name, "sprint_g_smoke")
         self.assertEqual(T.SMOKE_PRESET, {"steps": 40, "soft_prompt_steps": 10, "eval_episodes": 8, "steps_per_burst": 10,
-                                          "eval_items_per_burst": 12, "save_every": 20, "pace_every": 5})
+                                          "eval_items_per_burst": 12, "save_every": 20, "pace_every": 1})
         args = T.build_parser().parse_args(["--smoke", "--steps", "7", "--run-name", "custom"])
         self.assertEqual((args.steps, args.soft_prompt_steps, args.run_name), (7, 10, "custom"))  # explicit flag wins
         full = T.build_parser().parse_args(["--eval-episodes", "96"])
         self.assertEqual((full.steps, full.eval_episodes, full.save_every, full.run_name), (1000, 96, 100, "sprint_g"))
+        for bad in (["--layer-pace-every", "-1"], ["--layer-pace-ms", "-1"], ["--layer-pace-ms", "nan"],
+                    ["--layer-pace-ms", "2500"], ["--cooldown-s", "-1"], ["--steps-per-burst", "0"],
+                    ["--pace-every", "0"], ["--save-every", "0"]):
+            with self.assertRaises(ValueError):
+                T._validate_args(T.build_parser().parse_args(bad))
+        with self.assertRaises(ValueError):
+            T.main(["--probe-only", "--device", "cpu", "--layer-pace-ms", "nan"])
 
     def test_probe_only_cpu_skips_without_loading_a_model(self) -> None:
         import transformers
