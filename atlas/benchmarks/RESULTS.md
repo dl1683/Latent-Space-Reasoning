@@ -74,3 +74,86 @@ test was corrected to remove both members, and the implementation now removes
 empty block accumulators rather than retaining zero-valued tombstones. Removal
 also checks a compact contribution fingerprint, so a caller that supplies
 vectors from the wrong epoch is rejected before accumulator mutation.
+
+
+## 2026-12-02: M1 gate readout and native-KV decision
+
+Independent receipt/code audit at `5426e4a` (no new model run).
+The executable M1 engine is a useful deliverable. Its navigation pilot does
+**not** yet pass the registered Gate 4a in DESIGN.md.
+
+| Matched six-open MuSiQue pilot (48 questions) | Atlas one-shot | Iterative hybrid |
+|---|---:|---:|
+| Complete evidence sets | 20/48 | 18/48 |
+| Zero-overlap evidence | 5/10 | 6/10 |
+| Short-answer F1 | .2620 | .2743 |
+
+Complete-set delta = +4.17 pp, paired 95% CI [-6.25, +16.67] pp;
+zero-overlap delta = -10 pp. The +5 pp margin and positive lower bound
+are not met. F1 delta = -.0123 (CI [-.1022, .0761]); this is not a
+noninferiority demonstration. Gate 1 q6 similarly beats hybrid by +4 pp
+(CI [-6, +14] pp), while the real graph beats shuffled by +30 pp
+(CI [+21, +39] pp). This is evidence of useful topology, not superiority
+over the strongest search control. Sources: [M1 receipt](results/gate1_gate2_receipt.json),
+[paired harness receipt](results/gate4a_harness_receipt.json).
+
+For the next authorized M1 run, fix the corpus independently of the
+question panel (the present runner unions all offered paragraphs for the
+selected questions before adding distractors). Report actual unique opens
+and bytes for every arm; hash failures must reject a span, not merely increment
+a counter. The current runner verifies one-shot Atlas pointers but then scores
+all selected IDs, and the two-step arm lacks that same check. The writer sees
+at most 900 characters per unit, so document-support recall and support
+actually visible to the writer are separate metrics. Preserve the historical
+runner/receipt; do not tune on this panel. Add the registered equal-full-search
+comparison and blinded grounded-answer audit, not just matched open counts.
+The custody integration is already assigned: the current engine still permits
+head changes if returned IDs survive and may return its second stale attempt.
+A hidden bridge or enrichment can change the answer without changing those IDs.
+
+### Native reader: retain the promising result, qualify its scope
+
+The [native pre-RoPE KV receipt](results/wsp1_kv_graft_ladder_receipt.json)
+is a meaningful directional result: 10-slot simulated-int8 grafting yields
+6/6 single-unit and 2/2 two-unit strict answer-choice flips, versus 0/6
+without memory, 6/6 and 1/2 with the raw-text comparator. Six slots retain
+6/6 single-unit but only 1/2 multi-unit. It is stronger evidence of a
+model-compatible pathway than the learned cross-model layer-0 bridge
+(1/6 after WSP+adapters in [that pilot](results/gate3_wsp_reader_receipt.json)).
+It does not establish free-form correctness: e.g. the 10-slot second
+two-hop generation does not name the required city even though the
+forced-choice margin flips. Withdrawal needs an explicit UNKNOWN/unsupported
+test with no forced choice. The current raw comparator also uses a different
+prefix from the graft; match the exact token sequence, separator, and
+position policy for the next equivalence test.
+
+Storage: 2 x 36 layers x 8 KV heads x 128 coordinates = 73,728 int8
+bytes per slot before scales. Ten slots/unit = 737,280 bytes/unit,
+6.040 GB for 8,192 units, 3.686 TB for 5M units (decimal; payload only).
+With fp16 per-head-token scales add 1,152 bytes/slot. The current
+quantizer returns dequantized BF16 tensors, so this is projected packed
+storage, not measured RAM/disk savings. No need to optimize compression
+before a small working corpus.
+
+Decision: prioritize native same-model memory over more cross-model ridge
+fits, contingent on the existing stage authorization. For the first small
+reader panel, compare (i) ordinary full-text/prefix-cache, (ii) exactly
+matched independent native KV bank, (iii) jointly encoded native corpus
+state with writable slots. All reuse one query-blind saved pin across
+distinct late questions, same reader, byte/compute accounting, no source
+replay in the latent arms; add two continuous-state updates versus equal
+compute fixed/pause control. Track order-swap, content-swap, memory-off,
+withdrawal/UNKNOWN, and a query-blind proposed revision with rollback.
+Keep the raw pointers separate. First obtain a competent raw oracle.
+Do not infer joint encoding from independent KV concatenation: inverse
+RoPE removes the explicit key rotation but not contextual dependence of
+the underlying hidden states, and dropping/reindexing slots changes
+relative positions. [CacheBlend](https://arxiv.org/abs/2405.16444) identifies
+missing cross-chunk attention as the central cache-fusion defect;
+[KVzip](https://arxiv.org/abs/2505.23416) supplies a strong prior-art
+query-agnostic pruning comparator to value-energy selection if storage
+later becomes limiting. Neither demonstrates writable persistent reasoning.
+
+Audit checks: recomputed the deltas and byte counts directly from the
+three JSON receipts; inspected the matching runners and DESIGN gate.
+No held-out run, training, or new model qualification performed.
