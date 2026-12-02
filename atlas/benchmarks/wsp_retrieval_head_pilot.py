@@ -177,7 +177,8 @@ def arm_specs() -> list[tuple[str, dict[str, Any]]]:
     arms += [(f"slots_{s}", {"slots": s}) for s in ("attn_received", "value_norm", "random")]
     arms.append((f"heads_top_{_tag(COMBINED_HEAD_FRAC)}_x_slots_attn",
                  {"heads": ("top", COMBINED_HEAD_FRAC), "slots": "attn_received"}))
-    arms.append((f"ckpt_l{CKPT_L0}_r1", {"refresh": True}))
+    arms.append((f"blend_kv_l{CKPT_L0}_r0.15", {"refresh_r": 0.15}))
+    arms.append((f"ckpt_l{CKPT_L0}_r1", {"refresh_r": 1.0}))
     arms += [(f"latent2_{u}", {"latent": u}) for u in ("feedback", "pause")]
     return arms
 
@@ -326,6 +327,7 @@ def run_pilot(
     max_burst_s: float = 150.0,
     cooldown_s: float = 20.0,
     arms_per_burst: int = 2,
+    selected_arms: Sequence[str] | None = None,
     bank_dir: Path | None = None,
 ) -> dict[str, Any]:
     snap = MODEL_SNAPSHOTS[model_name]
@@ -459,6 +461,11 @@ def run_pilot(
         store = KvBankStore(root, fingerprint=reader.fingerprint)
         pin1 = store.head()
         specs = arm_specs()
+        if selected_arms:
+            want = set(selected_arms)
+            specs = [(n, s) for n, s in specs if n in want]
+            if not specs:
+                raise ValueError(f"No latent arms matched selected_arms={sorted(want)}")
 
         def run_group(bp: Any, group: Sequence[tuple[str, dict]], scope: str, variants: Sequence[int | None]) -> Any:
             import torch
@@ -482,8 +489,10 @@ def run_pilot(
                         if ids != built_for:  # corpus scope: one bank + mask per variant, not per case
                             del bank, mask
                             us = [units[u] for u in ids]
-                            if spec.get("refresh"):
-                                bank, _info = reader.compose_bank_refreshed(us, l0=CKPT_L0, r=1.0, use_packed_int8=True)
+                            if "refresh_r" in spec:
+                                bank, _info = reader.compose_bank_refreshed(
+                                    us, l0=CKPT_L0, r=float(spec["refresh_r"]), use_packed_int8=True
+                                )
                             else:
                                 bank = reader.compose_bank(us, use_packed_int8=True)
                             mask = None
@@ -601,6 +610,7 @@ def main() -> int:
     parser.add_argument("--scope", default="both", choices=("oracle", "corpus", "both"))
     parser.add_argument("--extra-cases", type=int, default=0, help="Extra procedural two-hop eval cases")
     parser.add_argument("--arms-per-burst", type=int, default=2)
+    parser.add_argument("--arms", type=str, default="", help="Optional comma-separated subset of latent arms")
     parser.add_argument("--max-burst-s", type=float, default=150.0)
     parser.add_argument("--cooldown-s", type=float, default=20.0, help="Rest between thermal bursts")
     parser.add_argument("--bank-dir", type=Path, default=None, help="Persist the bank here (default: temp dir)")
@@ -609,8 +619,10 @@ def main() -> int:
     if args.extra_cases < 0:
         parser.error("--extra-cases must be >= 0")
     scopes = ("oracle", "corpus") if args.scope == "both" else (args.scope,)
+    sel_arms = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_pilot(args.model, scopes=scopes, extra_cases=args.extra_cases, max_burst_s=args.max_burst_s,
-                    cooldown_s=args.cooldown_s, arms_per_burst=max(1, args.arms_per_burst), bank_dir=args.bank_dir)
+                    cooldown_s=args.cooldown_s, arms_per_burst=max(1, args.arms_per_burst),
+                    selected_arms=sel_arms, bank_dir=args.bank_dir)
     blob = json.dumps(res, separators=(",", ":"))
     out = args.output or ROOT / f"atlas/benchmarks/results/wsp_retrieval_head_pilot_{args.model}_{args.scope}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
