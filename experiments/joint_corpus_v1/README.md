@@ -963,10 +963,10 @@ The result supports a narrow conclusion: this frozen learned subspace carries
 more useful signal than these same-rank random subspaces on this supplied-pool
 reranking test, but it does not beat dense Qwen when only four or eight items
 can be kept. At sixteen it is close to dense and still discards about 6.7% of
-dense top-16 items. It has not demonstrated efficient corpus-wide search,
-additional evidence discovery, Atlas routing, improved answers, or clean
-held-out generalization. Treat it as a representation-layer diagnostic, not
-an end-to-end retrieval result.
+dense top-16 items. This diagnostic does not establish Atlas routing, improved
+answers, or clean held-out generalization. The separate global-union test
+below measures candidate discovery directly and finds a substantial gap to
+dense Qwen.
 
 The original embedding pass processed 2.446 million token positions in 565
 seconds on an RTX 5070 Laptop GPU; total experiment time was 581 seconds.
@@ -992,4 +992,79 @@ if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $e
   --dataset $datasetPath `
   --output $resultPath `
   --random-maps 100 --device cuda
+~~~
+
+## Global MuSiQue candidate-union search
+
+To test candidate discovery beyond the reranking result above, I froze the same
+map and scored each clean MuSiQue question against one shared union of all
+paragraphs contributed by the source-disjoint tasks. The screen uses the same
+exact-text, title-prefix proxy, and five-word-shingle rules as the reranking
+assay. It leaves 2,227 queries, 44,516 paragraph occurrences, and 19,122
+unique global documents. The 6,015 labeled support passages are included in
+that union. Here, "source-disjoint" means passing this text-overlap screen; it
+does not verify authoritative source lineage or rule out unobserved
+duplicates. This is a joint index over MuSiQue's supplied development
+paragraphs, not the full Wikipedia corpus.
+
+The dense baseline and rank-128 arm search the same entire union with each
+query. Dense uses full-precision normalized Qwen inner products; the frozen
+map uses the same centered rank-128 projection, fp16 document codes, and raw
+inner-product score as the joint-corpus retrieval path. There is no map refit,
+query-specific candidate restriction, answer generation, or label input to
+ranking. Cutoff 20 is primary because it matches the original pool size;
+cutoff 100 is secondary.
+
+| Global cutoff | Dense known-support recall | Rank-128 known-support recall | Dense complete-known-support rate | Rank-128 complete-known-support rate | Rank-128 overlap with dense top-k |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 0.6362 | 0.5091 | 0.3305 | 0.2088 | 0.5403 |
+| 100 | 0.7754 | 0.6775 | 0.5366 | 0.4095 | 0.5783 |
+
+At k=20 the map loses 12.72 percentage points of support-row recall and
+12.17 points of query-macro recall. The paired support-title-cluster bootstrap
+for query-macro change is −0.1215 (95% interval −0.1350 to −0.0965); the
+complete-support change is −0.1217 (−0.1455 to −0.0873). At k=100 the
+query-macro change is −0.0890 (−0.1014 to −0.0663), and complete-support
+change is −0.1271 (−0.1526 to −0.0887). Both intervals exclude zero. The
+bootstrap has 315 connected components; the largest contains 673 of 2,227
+queries, so the uncertainty is conditional on this support-title clustering.
+
+The map's top-20 contains only 54.0% of dense Qwen's top-20 items; at top-100
+the overlap is 57.8%. Thus this frozen projection does not qualify as a
+stand-alone global source-ranking or candidate-pruning operator at either
+cutoff, even though the previous per-question reranking test was near dense at
+k=8. This is consistent with the map preserving broad corpus variance better
+than random projections while losing query-local discrimination needed to
+find the right documents.
+
+This is not the owner's full product loop. The direction on `research-review`
+is to render a local map first and then give map-first and blind arms the same
+full search budget; cloud models may not read the map at serving time. This
+retrieval-only diagnostic does not measure whether locally rendered map
+context helps the harness formulate better searches or ground its final
+answer. It says the frozen PCA score alone should not be the candidate gate.
+
+Interpret the metric as **known-support recall**. MuSiQue labels mark supports
+inside each task's original pool; passages contributed by other tasks are
+unjudged, not confirmed negatives. The result therefore cannot support
+precision, absence, or answer-quality claims. It is also a reused public dev
+benchmark with unknown Qwen pretraining exposure. It establishes only that,
+on this bounded union, the frozen map trails full dense Qwen in finding the
+annotated supports. The result JSON retains per-task support hits at the
+bootstrapped cutoffs, all aggregate cutoffs, paired intervals, ID hashes, and
+runtime/cache receipts.
+
+The cached embeddings were reused, so this global ranking pass took 1.25
+seconds after audit/model setup and stayed at 57 C peak GPU temperature. To
+reproduce the global-union run with the same pinned inputs:
+
+~~~powershell
+$datasetPath = Join-Path $env:TEMP 'musique_ans_v1.0_dev.jsonl'
+$resultPath = Join-Path $env:TEMP ("joint_corpus_musique_global_{0}.json" -f [guid]::NewGuid().ToString('N'))
+$expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
+if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_global_union_eval `
+  --dataset $datasetPath `
+  --output $resultPath `
+  --device cuda
 ~~~
