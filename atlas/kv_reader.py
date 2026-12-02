@@ -1,28 +1,59 @@
-"""Production-grade Packed-INT8 Pre-RoPE Native KV Reader for Latent Atlas.
+"""Packed-INT8 Pre-RoPE native KV reader and content-addressed bank custody.
 
-Follows every SOL performance & correctness discipline:
-  - Backbone-only (`model.model`) extraction: zero lm_head vocab projection on unit encodes.
-  - Strictly `torch.inference_mode()` throughout.
-  - Encode each distinct unit ONCE into actual packed INT8 K/V (`int8` payload + `fp16` scales)
-    plus optional BF16 reference, with deterministic salience ordering for on-the-fly slot slicing.
-  - Exact FP32 inverse RoPE (`c*k - s*rotate_half(k)`) before quantization and FP32 forward RoPE
-    at contiguous target positions on composition.
-  - Single shared `bank + question` prefill per condition (`lm_head` applied ONLY to the final
-    hidden row for scoring), isolated suffix teacher-forcing for multi-token candidates, and
-    device-resident greedy decoding checking ALL stop IDs with zero per-token `.item()` syncs.
-  - Built-in launch-gate parity check (`verify_cache_parity`) verifying cached vs full-prefill
-    exact logit match before any evaluation runs.
+Reader (`NativeKvReader`, Qwen3 backbones):
+  - Backbone-only (`model.model`) encodes under `torch.inference_mode()`; `lm_head` only on
+    scored rows. Each unit is encoded ONCE into packed INT8 K/V (+ fp16 scales), with exact
+    FP32 inverse RoPE before quantization and FP32 forward RoPE at composed positions.
+  - Optional bf16 hidden-state capture at early layers (`PackedUnitKV.hidden`) enables
+    latent-only CacheBlend-lite refresh (`compose_bank_refreshed`): no raw tokens are stored.
+  - Launch gates: `verify_cache_parity` (cached vs full prefill) and `verify_refresh_parity`
+    (r=0 exact identity, r=1/l0=0 joint-prefill parity).
+
+Custody (`KvBankStore`):
+  - Model fingerprint binds every artifact to (config.json, tokenizer.json, sink IDs, codec).
+  - Objects are deterministic NPZ blobs named by their sha256, verified BEFORE parsing; shapes
+    and dtypes are validated on CPU before any device transfer.
+  - Content-addressed immutable manifests (one per generation) bind
+    (epoch_id, data_version, unit_id -> source_id, source_sha256, npz_file, npz_sha256);
+    `HEAD` is the only mutable pointer and is replaced atomically.
+  - In-process reads linearize through `atlas.custody.Publication`.
+  - An append-only `source_sha256` revocation ledger is checked before and after every
+    multi-unit load, so held pins, HEAD rollbacks, and restarts cannot resurrect revoked data.
+  - Single writer process; GC keeps HEAD, every manifest still held by a live pin, and
+    staged-but-unpublished objects.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-import gc
+import contextlib
+from dataclasses import asdict, dataclass, field
+from functools import cached_property
+import hashlib
+import io
+import json
+import os
 from pathlib import Path
-from typing import Any, Sequence
+import re
+import tempfile
+import threading
+import time
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
+import weakref
+import zipfile
 
 import numpy as np
 
+from atlas.custody import Pin, Publication, Read
+
 SINK_PREFIX = "Retrieved latent memory:\n"
+CODEC = "packed-int8-prerope-kv-v2"
+MANIFEST_FORMAT = "atlas-kv-bank-manifest-v1"
+HEAD_FORMAT = "atlas-kv-bank-head-v1"
+
+R = TypeVar("R")
+
+
+# --------------------------------------------------------------------------- tensor helpers
 
 
 def _rotate_half(x: Any) -> Any:
@@ -71,14 +102,48 @@ def _unpack_int8(q: Any, scale: Any, dtype: Any) -> Any:
     return (q.float() * scale.float()).to(dtype)
 
 
+def model_fingerprint(snapshot_dir: str | Path, sink_ids: Sequence[int], *, codec: str = CODEC) -> str:
+    """sha256 over config.json, tokenizer.json, model weight files, sink token IDs, and codec."""
+    h = hashlib.sha256()
+
+    def _field(tag: str, data: bytes) -> None:
+        h.update(tag.encode("ascii"))
+        h.update(len(data).to_bytes(8, "little"))
+        h.update(data)
+
+    snap = Path(snapshot_dir)
+    for name in ("config.json", "tokenizer.json"):
+        _field(name, (snap / name).read_bytes())
+    weight_files = sorted(
+        p
+        for p in snap.iterdir()
+        if p.is_file()
+        and (
+            p.suffix in (".safetensors", ".bin", ".pt")
+            or p.name.endswith(".safetensors.index.json")
+            or p.name.endswith(".bin.index.json")
+        )
+    )
+    _field("weight_file_count", str(len(weight_files)).encode("ascii"))
+    for wf in weight_files:
+        with wf.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        _field(f"weight:{wf.name}", f"{wf.stat().st_size}:{digest}".encode("ascii"))
+    _field("sink_ids", json.dumps([int(t) for t in sink_ids]).encode("ascii"))
+    _field("codec", codec.encode("utf-8"))
+    return h.hexdigest()
+
+
 @dataclass
 class PackedUnitKV:
-    """Immutable offline-encoded unit latent memory (real packed INT8 + optional BF16 ref).
+    """Offline-encoded unit latent memory (real packed INT8 + optional BF16 reference).
 
     Shapes (stacked across layers for single-tensor storage & fast slicing):
-      - k_q, v_q: [n_layers, n_kv_heads, n_slots, head_dim] int8 (CPU or CUDA)
+      - k_q, v_q: [n_layers, n_kv_heads, n_slots, head_dim] int8
       - k_s, v_s: [n_layers, n_kv_heads, n_slots, 1] float16
       - salience: [n_slots] float32 (higher = more informative token position)
+      - hidden: {layer l: [n_slots, hidden_size] bf16 INPUT to decoder layer l} (optional,
+        for latent-only refresh; layer 0 is the token embedding and is parity-only)
     """
 
     unit_key: str
@@ -90,6 +155,7 @@ class PackedUnitKV:
     salience: Any
     k_bf16: Any | None = None
     v_bf16: Any | None = None
+    hidden: dict[int, Any] = field(default_factory=dict)
 
     @property
     def packed_bytes(self) -> int:
@@ -99,6 +165,10 @@ class PackedUnitKV:
             + self.v_q.numel() * self.v_q.element_size()
             + self.v_s.numel() * self.v_s.element_size()
         )
+
+    @property
+    def hidden_bytes(self) -> int:
+        return int(sum(h.numel() * h.element_size() for h in self.hidden.values()))
 
     def packed_bytes_for_slots(self, max_slots: int | None) -> int:
         m = self.n_slots if max_slots is None else min(self.n_slots, int(max_slots))
@@ -112,6 +182,9 @@ class PackedUnitKV:
         if max_slots is None or self.n_slots <= max_slots:
             return None
         return torch.topk(self.salience, k=int(max_slots), largest=True).indices.sort().values
+
+
+# --------------------------------------------------------------------------- reader
 
 
 class NativeKvReader:
@@ -168,6 +241,7 @@ class NativeKvReader:
                     self.model.config.hidden_size // self.model.config.num_attention_heads,
                 )
             )
+            self.hidden_size = int(self.model.config.hidden_size)
             self.bytes_per_slot_bf16 = self.n_layers * self.n_kv_heads * self.head_dim * 2 * 2
             self.bytes_per_slot_int8_packed = (
                 self.n_layers * self.n_kv_heads * (self.head_dim * 1 + 2) * 2
@@ -191,6 +265,14 @@ class NativeKvReader:
             self.close()
             raise
 
+    @cached_property
+    def fingerprint(self) -> str:
+        return model_fingerprint(self.snapshot_path, self.sink_ids[0].tolist())
+
+    @property
+    def geometry(self) -> tuple[int, int, int]:
+        return (self.n_layers, self.n_kv_heads, self.head_dim)
+
     def close(self) -> None:
         """Release all live CUDA tensor and model references (caller owns empty_cache)."""
         for attr in ("_sink_k", "_sink_v", "sink_ids", "_stop_ids_t", "model", "tokenizer"):
@@ -209,6 +291,28 @@ class NativeKvReader:
             )
         return cache
 
+    def _stack_cache(self, pkv: Any) -> tuple[Any, Any]:
+        import torch
+
+        k = torch.stack([_extract_cache_layer_kv(pkv, i)[0][0] for i in range(self.n_layers)], dim=0)
+        v = torch.stack([_extract_cache_layer_kv(pkv, i)[1][0] for i in range(self.n_layers)], dim=0)
+        return k, v
+
+    def _unit_ids(self, text: str, max_length: int) -> Any:
+        """Tokenize `sink + '- text\\n'` exactly as encode_unit does; verify the sink prefix."""
+        import torch
+
+        ids = self.tokenizer(
+            f"{self.sink_prefix}- {text}\n",
+            add_special_tokens=True,
+            truncation=True,
+            max_length=max_length,
+            return_tensors="pt",
+        )["input_ids"].to(self.device)
+        if int(ids.shape[1]) <= self.sink_len or not torch.equal(ids[0, : self.sink_len], self.sink_ids[0]):
+            raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of unit prompt.")
+        return ids
+
     def encode_unit(
         self,
         text: str,
@@ -216,27 +320,46 @@ class NativeKvReader:
         unit_key: str = "",
         keep_bf16: bool = True,
         max_length: int = 256,
+        capture_layers: Sequence[int] = (),
     ) -> PackedUnitKV:
-        """Encode one unit ONCE offline into position-free packed INT8 Pre-RoPE KV slots."""
+        """Encode one unit ONCE offline into position-free packed INT8 Pre-RoPE KV slots.
+
+        `capture_layers` records the bf16 hidden-state INPUT of each listed decoder layer for
+        the unit's own tokens (never token IDs). Layer 0 equals the token embedding and must
+        only be used transiently by parity checks, never persisted as a latent bank.
+        """
         import torch
 
-        full_prompt = f"{self.sink_prefix}- {text}\n"
-        ids = self.tokenizer(
-            full_prompt,
-            add_special_tokens=True,
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
-        )["input_ids"].to(self.device)
-        # Strict prefix integrity check (SOL finding #6)
-        if int(ids.shape[1]) <= self.sink_len or not torch.equal(ids[0, : self.sink_len], self.sink_ids[0]):
-            raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of unit prompt.")
+        layers_to_capture = sorted({int(l) for l in capture_layers})
+        for l_c in layers_to_capture:
+            if not 0 <= l_c <= self.n_layers - 2:
+                raise ValueError(f"capture layer {l_c} outside [0, {self.n_layers - 2}]")
 
+        ids = self._unit_ids(text, max_length)
         total_len = int(ids.shape[1])
         unit_len = total_len - self.sink_len
+        captured: dict[int, Any] = {}
+        handles = []
+
+        def _make_hook(layer_idx: int) -> Callable[..., None]:
+            def _hook(_module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                hs = args[0] if args else kwargs["hidden_states"]
+                captured[layer_idx] = hs[0, self.sink_len :].to(self.dtype).clone()
+
+            return _hook
+
+        try:
+            for l_c in layers_to_capture:
+                handles.append(
+                    self.model.model.layers[l_c].register_forward_pre_hook(_make_hook(l_c), with_kwargs=True)
+                )
+            with torch.inference_mode():
+                out = self.model.model(input_ids=ids, use_cache=True)
+        finally:
+            for h in handles:
+                h.remove()
 
         with torch.inference_mode():
-            out = self.model.model(input_ids=ids, use_cache=True)
             pkv = out.past_key_values
             orig_pos = torch.arange(self.sink_len, total_len, dtype=torch.long, device=self.device).unsqueeze(0)
             k0, _ = _extract_cache_layer_kv(pkv, 0)
@@ -261,6 +384,8 @@ class NativeKvReader:
             k_q, k_s = _pack_int8(k_stack)
             v_q, v_s = _pack_int8(v_stack)
 
+        if set(captured) != set(layers_to_capture):
+            raise RuntimeError(f"hidden capture incomplete: wanted {layers_to_capture}, got {sorted(captured)}")
         return PackedUnitKV(
             unit_key=unit_key or text[:40],
             n_slots=unit_len,
@@ -271,6 +396,7 @@ class NativeKvReader:
             salience=salience,
             k_bf16=k_stack.clone() if keep_bf16 else None,
             v_bf16=v_stack.clone() if keep_bf16 else None,
+            hidden=captured,
         )
 
     def compose_bank(
@@ -306,7 +432,8 @@ class NativeKvReader:
                     k_parts.append(_unpack_int8(kq, ks, self.dtype))
                     v_parts.append(_unpack_int8(vq, vs, self.dtype))
                 else:
-                    assert u.k_bf16 is not None and u.v_bf16 is not None
+                    if u.k_bf16 is None or u.v_bf16 is None:
+                        raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
                     k_parts.append(u.k_bf16[:, :, idx, :] if idx is not None else u.k_bf16)
                     v_parts.append(u.v_bf16[:, :, idx, :] if idx is not None else u.v_bf16)
 
@@ -315,7 +442,7 @@ class NativeKvReader:
             m_u = int(k_pre.shape[2])
             new_pos = torch.arange(self.sink_len, self.sink_len + m_u, dtype=torch.long, device=self.device).unsqueeze(0)
             cos_n, sin_n = self.model.model.rotary_emb(k_pre[0:1], new_pos)
-            # Vectorized forward RoPE over all layers in one shot!
+            # Vectorized forward RoPE over all layers in one shot.
             kf = k_pre.float()
             c = cos_n.float()  # [1, M_u, D] -> broadcast over [L, H, M_u, D]
             s = sin_n.float()
@@ -324,6 +451,220 @@ class NativeKvReader:
             out_k = torch.cat([self._sink_k, k_rot], dim=2).contiguous()
             out_v = torch.cat([self._sink_v, v_u], dim=2).contiguous()
         return out_k, out_v, int(out_k.shape[2])
+
+    def exact_prefix_bank(self, texts: Sequence[str], *, max_length: int = 256) -> tuple[Any, Any, int]:
+        """Upper bound: one joint prefill over sink + the exact per-unit token IDs (raw text needed)."""
+        import torch
+
+        parts = [self.sink_ids[0]] + [self._unit_ids(t, max_length)[0, self.sink_len :] for t in texts]
+        joint = torch.cat(parts).unsqueeze(0)
+        with torch.inference_mode():
+            out = self.model.model(input_ids=joint, use_cache=True)
+            k, v = self._stack_cache(out.past_key_values)
+        return k.contiguous(), v.contiguous(), int(joint.shape[1])
+
+    # ----------------------------------------------------------------------- CacheBlend-lite
+
+    def _check_refresh_arch(self) -> None:
+        cfg = self.model.config
+        if getattr(cfg, "model_type", None) != "qwen3":
+            raise NotImplementedError(f"latent refresh implements Qwen3 layers only, got {cfg.model_type!r}")
+        if getattr(cfg, "use_sliding_window", False) or any(
+            t != "full_attention" for t in (getattr(cfg, "layer_types", None) or ())
+        ):
+            raise NotImplementedError("latent refresh requires full attention in every layer")
+
+    def _qkv(self, layer: Any, h: Any, pos: Any) -> tuple[Any, Any, Any]:
+        """Qwen3 q/k/v for hidden rows `h` [1, n, hidden] at absolute positions `pos` [n].
+
+        Mirrors Qwen3Attention: per-head RMS q/k norm, bf16 RoPE. Returns q [1, Hq, n, D]
+        and k, v [Hkv, n, D].
+        """
+        attn = layer.self_attn
+        n = int(h.shape[1])
+        x = layer.input_layernorm(h)
+        q = attn.q_norm(attn.q_proj(x).view(1, n, -1, self.head_dim)).transpose(1, 2)
+        k = attn.k_norm(attn.k_proj(x).view(1, n, -1, self.head_dim)).transpose(1, 2)
+        v = attn.v_proj(x).view(1, n, -1, self.head_dim).transpose(1, 2)
+        cos, sin = self.model.model.rotary_emb(v, pos.unsqueeze(0))
+        c, s = cos.unsqueeze(1), sin.unsqueeze(1)
+        q = (q * c) + (_rotate_half(q) * s)
+        k = (k * c) + (_rotate_half(k) * s)
+        return q, k[0], v[0]
+
+    def _attend_mlp(self, layer: Any, h: Any, q: Any, pos: Any, k_l: Any, v_l: Any) -> Any:
+        """Causal attention of rows at `pos` over the full composed layer K/V, then MLP."""
+        import torch
+        import torch.nn.functional as F
+
+        attn = layer.self_attn
+        n = int(h.shape[1])
+        key_pos = torch.arange(int(k_l.shape[1]), device=pos.device)
+        mask = (key_pos.unsqueeze(0) <= pos.unsqueeze(1)).view(1, 1, n, -1)
+        use_gqa = int(q.shape[1]) != int(k_l.shape[0])
+        o = F.scaled_dot_product_attention(
+            q, k_l.unsqueeze(0), v_l.unsqueeze(0), attn_mask=mask, scale=attn.scaling, enable_gqa=use_gqa
+        )
+        h = h + attn.o_proj(o.transpose(1, 2).reshape(1, n, -1))
+        return h + layer.mlp(layer.post_attention_layernorm(h))
+
+    def compose_bank_refreshed(
+        self,
+        units: Sequence[PackedUnitKV],
+        *,
+        l0: int,
+        r: float,
+        selection: str = "kv_delta",
+        seed: int = 0,
+        use_packed_int8: bool = True,
+    ) -> tuple[tuple[Any, Any, int], dict[str, Any]]:
+        """Latent-only CacheBlend-lite over an independently composed bank (query-independent).
+
+        1. Compose the independent bank (packed INT8 by default).
+        2. Re-run decoder layer `l0` for every token of chunks 2..k from its stored bf16 input
+           hidden state, attending causally across ALL chunks via the bank's own layer-`l0` K/V.
+        3. Score each token by ||K_new - K_bank|| at layer `l0 + 1` (the first layer whose K/V
+           can see cross-chunk context) and keep the top `r` fraction (`selection="random"`
+           is the matched control with the same count).
+        4. Recompute layers `l0+1 .. L-1` for the selected tokens only, writing their fresh
+           K/V into the bank; every other slot stays as composed.
+
+        Invariants: r=0 returns the independent bank bit-for-bit; chunk 1 is never touched
+        (its encode context is the sink, identical to the bank); with l0=0 and r=1 the result
+        reproduces a joint prefill up to bf16/RoPE rounding (`verify_refresh_parity`).
+        """
+        import torch
+
+        if not 0.0 <= float(r) <= 1.0:
+            raise ValueError(f"r must be in [0, 1], got {r}")
+        if selection not in ("kv_delta", "random"):
+            raise ValueError(f"selection must be 'kv_delta' or 'random', got {selection!r}")
+        if not 0 <= int(l0) <= self.n_layers - 2:
+            raise ValueError(f"l0 must be in [0, {self.n_layers - 2}], got {l0}")
+        l0 = int(l0)
+        t0 = time.perf_counter()
+        base_k, base_v, mem_len = self.compose_bank(units, use_packed_int8=use_packed_int8)
+        start = self.sink_len + (units[0].n_slots if units else 0)
+        n_cand = mem_len - start
+        info: dict[str, Any] = {
+            "l0": l0,
+            "r": float(r),
+            "selection": selection,
+            "n_candidates": n_cand,
+            "n_selected": 0,
+        }
+        if n_cand <= 0 or float(r) == 0.0:
+            info["seconds"] = round(time.perf_counter() - t0, 4)
+            return (base_k, base_v, mem_len), info
+
+        self._check_refresh_arch()
+        missing = [u.unit_key for u in units[1:] if l0 not in u.hidden]
+        if missing:
+            raise ValueError(f"units lack layer-{l0} hidden capture: {missing[:5]}")
+        n_sel = n_cand if float(r) >= 1.0 else min(n_cand, max(1, int(round(float(r) * n_cand))))
+        layers = self.model.model.layers
+
+        with torch.inference_mode():
+            k_out = base_k.clone()
+            v_out = base_v.clone()
+            pos = torch.arange(start, mem_len, dtype=torch.long, device=self.device)
+            h = torch.cat([u.hidden[l0] for u in units[1:]], dim=0).to(self.device, self.dtype).unsqueeze(0)
+            if int(h.shape[1]) != n_cand:
+                raise ValueError(f"hidden rows {int(h.shape[1])} != composed slots {n_cand}")
+
+            q, _, _ = self._qkv(layers[l0], h, pos)
+            h = self._attend_mlp(layers[l0], h, q, pos, k_out[l0], v_out[l0])
+
+            _, k_next, _ = self._qkv(layers[l0 + 1], h, pos)
+            delta = (k_next.float() - base_k[l0 + 1][:, start:].float()).norm(dim=(0, 2))  # [N]
+            if selection == "kv_delta":
+                sel = torch.topk(delta, k=n_sel).indices.sort().values
+            else:
+                gen = torch.Generator(device="cpu").manual_seed(int(seed))
+                sel = torch.randperm(n_cand, generator=gen)[:n_sel].sort().values.to(self.device)
+
+            h = h[:, sel]
+            pos_sel = pos[sel]
+            for j in range(l0 + 1, self.n_layers):
+                q, k_new, v_new = self._qkv(layers[j], h, pos_sel)
+                k_out[j][:, pos_sel] = k_new
+                v_out[j][:, pos_sel] = v_new
+                if j < self.n_layers - 1:
+                    h = self._attend_mlp(layers[j], h, q, pos_sel, k_out[j], v_out[j])
+
+            stats = torch.stack([delta.mean(), delta[sel].mean()]).tolist()
+        info.update(
+            n_selected=n_sel,
+            delta_k_mean=round(stats[0], 5),
+            delta_k_selected_mean=round(stats[1], 5),
+            seconds=round(time.perf_counter() - t0, 4),
+        )
+        return (k_out.contiguous(), v_out.contiguous(), mem_len), info
+
+    def _last_logits(self, bank: tuple[Any, Any, int], query: str) -> Any:
+        import torch
+
+        q_ids = self.tokenizer(f"Question: {query}\nShort answer:", add_special_tokens=False, return_tensors="pt")[
+            "input_ids"
+        ].to(self.device)
+        mem_len, q_len = int(bank[2]), int(q_ids.shape[1])
+        with torch.inference_mode():
+            out = self.model.model(
+                input_ids=q_ids,
+                attention_mask=torch.ones((1, mem_len + q_len), dtype=torch.long, device=self.device),
+                position_ids=torch.arange(mem_len, mem_len + q_len, device=self.device).unsqueeze(0),
+                past_key_values=self._build_dynamic_cache(bank[0], bank[1]),
+                use_cache=False,
+            )
+            return self.model.lm_head(out.last_hidden_state[0, -1:])[0].float()
+
+    def verify_refresh_parity(
+        self, texts: Sequence[str], query: str, *, max_length: int = 256
+    ) -> dict[str, Any]:
+        """Launch gate for `compose_bank_refreshed` (transient layer-0 capture, BF16 references).
+
+        - r=0 must return the independent bank bit-for-bit (no aliasing/mutation).
+        - l0=0, r=1 must reproduce the joint prefill over the same token IDs; the
+          independent bank's deviation from joint is reported for contrast.
+        """
+        import torch
+
+        if len(texts) < 2:
+            raise ValueError("refresh parity needs >= 2 units")
+        units = [self.encode_unit(t, keep_bf16=True, max_length=max_length, capture_layers=(0,)) for t in texts]
+        base = self.compose_bank(units, use_packed_int8=False)
+        r0, _ = self.compose_bank_refreshed(units, l0=0, r=0.0, use_packed_int8=False)
+        r1, info = self.compose_bank_refreshed(units, l0=0, r=1.0, use_packed_int8=False)
+        joint = self.exact_prefix_bank(texts, max_length=max_length)
+        if not (base[2] == r1[2] == joint[2]):
+            raise RuntimeError(f"bank length mismatch: base={base[2]} r1={r1[2]} joint={joint[2]}")
+        start = self.sink_len + units[0].n_slots
+        with torch.inference_mode():
+            def _kv_diff(bank: tuple[Any, Any, int]) -> float:
+                dk = (bank[0][:, :, start:].float() - joint[0][:, :, start:].float()).abs().max()
+                dv = (bank[1][:, :, start:].float() - joint[1][:, :, start:].float()).abs().max()
+                return float(torch.maximum(dk, dv).item())
+
+            lg_joint = self._last_logits(joint, query)
+            lg_r1 = self._last_logits(r1, query)
+            lg_base = self._last_logits(base, query)
+            res = {
+                "r0_exact": bool(torch.equal(r0[0], base[0]) and torch.equal(r0[1], base[1])),
+                "r1_kv_max_abs_diff": _kv_diff(r1),
+                "independent_kv_max_abs_diff": _kv_diff(base),
+                "r1_logit_max_abs_diff": float((lg_r1 - lg_joint).abs().max().item()),
+                "independent_logit_max_abs_diff": float((lg_base - lg_joint).abs().max().item()),
+                "r1_top1_match": int(lg_r1.argmax().item()) == int(lg_joint.argmax().item()),
+                "independent_top1_match": int(lg_base.argmax().item()) == int(lg_joint.argmax().item()),
+                "n_refreshed": info["n_selected"],
+            }
+        res["all_finite"] = all(
+            np.isfinite(res[k])
+            for k in ("r1_kv_max_abs_diff", "independent_kv_max_abs_diff", "r1_logit_max_abs_diff")
+        )
+        return res
+
+    # ----------------------------------------------------------------------- parity / scoring
 
     def verify_cache_parity(
         self,
@@ -436,18 +777,68 @@ class NativeKvReader:
         full_ids = self.tokenizer.encode(q_prompt + ans, add_special_tokens=add_spec)
         q_len = len(q_ids_list)
         if len(full_ids) <= q_len or full_ids[:q_len] != q_ids_list:
-            # Fall back cleanly only if strict BPE boundary didn't merge; otherwise raise
             raise ValueError(
                 f"Continuation boundary mismatch for answer {ans!r} after prompt tail {q_prompt[-24:]!r}"
             )
         return full_ids[q_len:]
 
-    def score_and_generate(
+    def _greedy_decode(
+        self,
+        cache: Any,
+        first_tok: Any,
+        base_len: int,
+        max_new_tokens: int,
+        decode_chunk: int,
+        checkpoint_fn: Any | None,
+        label: str,
+    ) -> list[int]:
+        """Chunked device-resident greedy decode: one host sync per chunk, all stop IDs checked.
+
+        The seed token counts toward the first chunk; the stop check and thermal checkpoint run
+        after EVERY chunk, including EOS and 1-token runs.
+        """
+        import torch
+
+        gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
+        gen_buf[0] = first_tok[0, 0]
+        pos_grid = torch.arange(base_len, base_len + max_new_tokens, dtype=torch.long, device=self.device)
+        stop_set = set(self.stop_ids)
+        emitted: list[int] = []
+        stopped = False
+        chunk_sz = max(1, int(decode_chunk))
+        chunk_start = 0
+        next_tok = first_tok
+        written = 1
+        while chunk_start < max_new_tokens and not stopped:
+            chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
+            for s_i in range(max(1, chunk_start), chunk_end):
+                pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
+                out_t = self.model.model(
+                    input_ids=next_tok,
+                    attention_mask=None,
+                    position_ids=pos_t,
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = out_t.past_key_values
+                next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
+                gen_buf[s_i] = next_tok[0, 0]
+                written = s_i + 1
+            for tid in gen_buf[chunk_start:written].cpu().tolist():
+                if tid in stop_set:
+                    stopped = True
+                    break
+                emitted.append(tid)
+            if checkpoint_fn is not None:
+                checkpoint_fn(label)
+            chunk_start = chunk_end
+        return emitted
+
+    def score_options(
         self,
         bank: tuple[Any, Any, int] | None,
         query: str,
-        ans_a: str,
-        ans_b: str,
+        options: Sequence[str],
         *,
         raw_context: str | None = None,
         generate: bool = True,
@@ -455,22 +846,20 @@ class NativeKvReader:
         decode_chunk: int = 4,
         checkpoint_fn: Any | None = None,
     ) -> dict[str, Any]:
-        """Single-prefill exact sequence scoring + optional chunked device-resident greedy decode."""
+        """Single shared prefill; exact full-sequence log-prob of every option + optional greedy decode."""
         import torch
 
+        if not options:
+            raise ValueError("score_options needs at least one option")
         if raw_context is not None:
             q_prompt = f"{self.sink_prefix}{raw_context}\nQuestion: {query}\nShort answer:"
             add_spec = True
-        elif bank is not None:
-            q_prompt = f"Question: {query}\nShort answer:"
-            add_spec = False
         else:
             q_prompt = f"Question: {query}\nShort answer:"
-            add_spec = True
+            add_spec = bank is None
 
         q_ids_list = self.tokenizer.encode(q_prompt, add_special_tokens=add_spec)
-        ids_a = self._continuation_ids(q_prompt, q_ids_list, ans_a, add_spec)
-        ids_b = self._continuation_ids(q_prompt, q_ids_list, ans_b, add_spec)
+        opt_ids = [self._continuation_ids(q_prompt, q_ids_list, o, add_spec) for o in options]
         q_ids = torch.tensor([q_ids_list], dtype=torch.long, device=self.device)
         q_len = len(q_ids_list)
         mem_len = int(bank[2]) if bank is not None else 0
@@ -486,89 +875,87 @@ class NativeKvReader:
                 past_key_values=cache_base,
                 use_cache=True,
             )
-            pkv_after_q = out_q.past_key_values
-            base_k = torch.stack([_extract_cache_layer_kv(pkv_after_q, i)[0][0] for i in range(self.n_layers)], dim=0)
-            base_v = torch.stack([_extract_cache_layer_kv(pkv_after_q, i)[1][0] for i in range(self.n_layers)], dim=0)
+            base_k, base_v = self._stack_cache(out_q.past_key_values)
             base_len = mem_len + q_len
 
             first_logits = self.model.lm_head(out_q.last_hidden_state[0, -1:])[0].float()
             first_lse = torch.logsumexp(first_logits, dim=-1)
 
-            def _score_candidate(cand_ids: list[int]) -> float:
+            def _score(cand_ids: list[int]) -> Any:
                 lp0 = first_logits[cand_ids[0]] - first_lse
                 if len(cand_ids) == 1:
-                    return float(lp0.item())
+                    return lp0
                 prefix_ids = torch.tensor([cand_ids[:-1]], dtype=torch.long, device=self.device)
                 tgt_ids = torch.tensor(cand_ids[1:], dtype=torch.long, device=self.device)
                 n_rest = int(prefix_ids.shape[1])
-                pos_s = torch.arange(base_len, base_len + n_rest, dtype=torch.long, device=self.device).unsqueeze(0)
-                attn_s = torch.ones((1, base_len + n_rest), dtype=torch.long, device=self.device)
                 out_s = self.model.model(
                     input_ids=prefix_ids,
-                    attention_mask=attn_s,
-                    position_ids=pos_s,
+                    attention_mask=torch.ones((1, base_len + n_rest), dtype=torch.long, device=self.device),
+                    position_ids=torch.arange(base_len, base_len + n_rest, dtype=torch.long, device=self.device).unsqueeze(0),
                     past_key_values=self._build_dynamic_cache(base_k, base_v),
                     use_cache=False,
                 )
                 logits_s = self.model.lm_head(out_s.last_hidden_state[0]).float()
                 lse_s = torch.logsumexp(logits_s, dim=-1)
                 gathered = logits_s.gather(1, tgt_ids.unsqueeze(1)).squeeze(1) - lse_s
-                return float((lp0 + gathered.sum()).item())
+                return lp0 + gathered.sum()
 
-            lp_a = _score_candidate(ids_a)
-            lp_b = _score_candidate(ids_b)
+            logprobs = torch.stack([_score(c) for c in opt_ids]).tolist()  # one host sync
 
-            gen_txt = ""
-            n_gen = 0
+            gen_txt, n_gen = "", 0
             if generate and max_new_tokens > 0:
-                # Chunked device-resident decode: seed token counts toward first chunk;
-                # stop check + thermal checkpoint execute after EVERY chunk including EOS / 1-token runs.
-                next_tok = first_logits.argmax().view(1, 1)
-                gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
-                gen_buf[0] = next_tok[0, 0]
-                cache_g = self._build_dynamic_cache(base_k, base_v)
-                pos_grid = torch.arange(base_len, base_len + max_new_tokens, dtype=torch.long, device=self.device)
-                stop_set = set(self.stop_ids)
-                emitted: list[int] = []
-                stopped = False
-                chunk_sz = max(1, int(decode_chunk))
-                chunk_start = 0
-                written = 1
-                while chunk_start < max_new_tokens and not stopped:
-                    chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
-                    for s_i in range(max(1, chunk_start), chunk_end):
-                        pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
-                        out_t = self.model.model(
-                            input_ids=next_tok,
-                            attention_mask=None,
-                            position_ids=pos_t,
-                            past_key_values=cache_g,
-                            use_cache=True,
-                        )
-                        cache_g = out_t.past_key_values
-                        next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-                        gen_buf[s_i] = next_tok[0, 0]
-                        written = s_i + 1
-                    chunk_toks = gen_buf[chunk_start:written].cpu().tolist()
-                    for tid in chunk_toks:
-                        if tid in stop_set:
-                            stopped = True
-                            break
-                        emitted.append(tid)
-                    if checkpoint_fn is not None:
-                        checkpoint_fn("decode_chunk")
-                    chunk_start = chunk_end
+                emitted = self._greedy_decode(
+                    self._build_dynamic_cache(base_k, base_v),
+                    first_logits.argmax().view(1, 1),
+                    base_len,
+                    max_new_tokens,
+                    decode_chunk,
+                    checkpoint_fn,
+                    "decode_chunk",
+                )
                 n_gen = len(emitted)
                 gen_txt = self.tokenizer.decode(emitted, skip_special_tokens=True).strip()
 
         return {
+            "logprobs": [float(x) for x in logprobs],
+            "tok_lens": [len(c) for c in opt_ids],
+            "gen": gen_txt,
+            "gen_tokens": n_gen,
+        }
+
+    def score_and_generate(
+        self,
+        bank: tuple[Any, Any, int] | None,
+        query: str,
+        ans_a: str,
+        ans_b: str,
+        *,
+        raw_context: str | None = None,
+        generate: bool = True,
+        max_new_tokens: int = 14,
+        decode_chunk: int = 4,
+        checkpoint_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Two-option wrapper over `score_options` (backward-compatible result keys)."""
+        res = self.score_options(
+            bank,
+            query,
+            (ans_a, ans_b),
+            raw_context=raw_context,
+            generate=generate,
+            max_new_tokens=max_new_tokens,
+            decode_chunk=decode_chunk,
+            checkpoint_fn=checkpoint_fn,
+        )
+        lp_a, lp_b = res["logprobs"]
+        return {
             "lp_a": lp_a,
             "lp_b": lp_b,
             "margin": lp_a - lp_b,
-            "tok_len_a": len(ids_a),
-            "tok_len_b": len(ids_b),
-            "gen": gen_txt,
-            "gen_tokens": n_gen,
+            "tok_len_a": res["tok_lens"][0],
+            "tok_len_b": res["tok_lens"][1],
+            "gen": res["gen"],
+            "gen_tokens": res["gen_tokens"],
         }
 
     def orient_from_bank(
@@ -593,9 +980,7 @@ class NativeKvReader:
             return "INSUFFICIENT_LATENT_MEMORY: No active KV units available for deep orientation."
         if max_new_tokens == 0:
             return ""
-        bank = self.compose_bank(
-            units, max_slots_per_unit=max_slots_per_unit, use_packed_int8=True
-        )
+        bank = self.compose_bank(units, max_slots_per_unit=max_slots_per_unit, use_packed_int8=True)
         q_prompt = (
             f"Question: {query}\n"
             "Briefly orient the planner (key entities, relations, or caveats from memory):"
@@ -605,236 +990,580 @@ class NativeKvReader:
         mem_len = int(bank[2])
 
         with torch.inference_mode():
-            pos_q = torch.arange(mem_len, mem_len + q_len, dtype=torch.long, device=self.device).unsqueeze(0)
-            attn_q = torch.ones((1, mem_len + q_len), dtype=torch.long, device=self.device)
             out_q = self.model.model(
                 input_ids=q_ids,
-                attention_mask=attn_q,
-                position_ids=pos_q,
+                attention_mask=torch.ones((1, mem_len + q_len), dtype=torch.long, device=self.device),
+                position_ids=torch.arange(mem_len, mem_len + q_len, dtype=torch.long, device=self.device).unsqueeze(0),
                 past_key_values=self._build_dynamic_cache(bank[0], bank[1]),
                 use_cache=True,
             )
-            cache_g = out_q.past_key_values
-            base_len = mem_len + q_len
             first_tok = self.model.lm_head(out_q.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-
-            gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
-            gen_buf[0] = first_tok[0, 0]
-            pos_grid = torch.arange(base_len, base_len + max_new_tokens, dtype=torch.long, device=self.device)
-            stop_set = set(self.stop_ids)
-            emitted: list[int] = []
-            stopped = False
-            chunk_sz = max(1, int(decode_chunk))
-            chunk_start = 0
-            next_tok = first_tok
-            written = 1
-            while chunk_start < max_new_tokens and not stopped:
-                chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
-                for s_i in range(max(1, chunk_start), chunk_end):
-                    pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
-                    out_t = self.model.model(
-                        input_ids=next_tok,
-                        attention_mask=None,
-                        position_ids=pos_t,
-                        past_key_values=cache_g,
-                        use_cache=True,
-                    )
-                    cache_g = out_t.past_key_values
-                    next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-                    gen_buf[s_i] = next_tok[0, 0]
-                    written = s_i + 1
-                for tid in gen_buf[chunk_start:written].cpu().tolist():
-                    if tid in stop_set:
-                        stopped = True
-                        break
-                    emitted.append(tid)
-                if checkpoint_fn is not None:
-                    checkpoint_fn("orient_decode_chunk")
-                chunk_start = chunk_end
+            emitted = self._greedy_decode(
+                out_q.past_key_values,
+                first_tok,
+                mem_len + q_len,
+                max_new_tokens,
+                decode_chunk,
+                checkpoint_fn,
+                "orient_decode_chunk",
+            )
             return self.tokenizer.decode(emitted, skip_special_tokens=True).strip()
 
 
-class PackedKvStore:
-    """Disk-backed store for per-unit real Packed-INT8 Pre-RoPE KV slots inside an Atlas dir.
+# --------------------------------------------------------------------------- bank custody
 
-    Zero raw corpus text is stored or read here; each file embeds its `(checkpoint, epoch_id)`
-    binding alongside compressed int8 K/V payloads + fp16 scales + salience scores keyed by
-    `unit_id`. A shared lock serializes reads, atomic publication, and retirement pruning.
+
+class BankIntegrityError(ValueError):
+    """Stored bytes, layout, or bindings fail verification (fail closed)."""
+
+
+class ModelFingerprintMismatch(BankIntegrityError):
+    """Artifact was produced under a different model/tokenizer/sink/codec."""
+
+
+class BankRevokedError(RuntimeError):
+    """A requested unit's source_sha256 is in the persistent revocation ledger."""
+
+
+class BankConflict(RuntimeError):
+    """Stale writer: `expected` is no longer HEAD; rebuild or rebase."""
+
+
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+_HIDDEN_KEY_RE = re.compile(r"h(\d+)")
+_REQUIRED_KEYS = frozenset({"format", "fingerprint", "source_sha256", "k_q", "k_s", "v_q", "v_s", "salience"})
+
+
+def _is_sha256(s: Any) -> bool:
+    return isinstance(s, str) and _SHA_RE.fullmatch(s) is not None
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write tmp in the same directory, fsync, then atomically replace `path`."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=path.suffix)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _canonical_json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _serialize_npz(arrays: Mapping[str, np.ndarray]) -> bytes:
+    """Deterministic NPZ (fixed member order, timestamps, and host attributes) so equal
+    content always yields equal bytes and therefore the same content address."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name in sorted(arrays):
+            info = zipfile.ZipInfo(f"{name}.npy", date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 0
+            info.external_attr = 0
+            with zf.open(info, "w", force_zip64=True) as f:
+                a = np.asarray(arrays[name])
+                np.lib.format.write_array(f, a if a.flags.c_contiguous else np.ascontiguousarray(a), allow_pickle=False)
+    return buf.getvalue()
+
+
+def _unit_to_arrays(
+    unit: PackedUnitKV, *, max_slots: int | None, fingerprint: str, source_sha256: str
+) -> dict[str, np.ndarray]:
+    import torch
+
+    idx = unit.select_indices(max_slots)
+
+    def _np(t: Any) -> np.ndarray:
+        t = t[:, :, idx, :] if idx is not None else t
+        return t.detach().contiguous().cpu().numpy()
+
+    arrays: dict[str, np.ndarray] = {
+        "format": np.array(CODEC),
+        "fingerprint": np.array(fingerprint),
+        "source_sha256": np.array(source_sha256),
+        "k_q": _np(unit.k_q),
+        "k_s": _np(unit.k_s),
+        "v_q": _np(unit.v_q),
+        "v_s": _np(unit.v_s),
+        "salience": (unit.salience[idx] if idx is not None else unit.salience).detach().cpu().numpy(),
+    }
+    for layer, h in unit.hidden.items():
+        h = h[idx] if idx is not None else h
+        arrays[f"h{int(layer)}"] = h.detach().to(torch.bfloat16).contiguous().view(torch.int16).cpu().numpy()
+    return arrays
+
+
+def _validate_arrays(arrays: Mapping[str, np.ndarray], *, fingerprint: str, source_sha256: str) -> None:
+    """CPU-only layout/binding validation; raises before anything reaches a device."""
+    keys = set(arrays)
+    extra = {k for k in keys - _REQUIRED_KEYS if not _HIDDEN_KEY_RE.fullmatch(k)}
+    if not _REQUIRED_KEYS <= keys or extra:
+        raise BankIntegrityError(f"bad object keys: missing={sorted(_REQUIRED_KEYS - keys)} extra={sorted(extra)}")
+    for name in ("format", "fingerprint", "source_sha256"):
+        if arrays[name].shape != () or arrays[name].dtype.kind != "U":
+            raise BankIntegrityError(f"{name} must be a 0-d unicode scalar")
+    if str(arrays["format"]) != CODEC:
+        raise BankIntegrityError(f"codec {str(arrays['format'])!r} != {CODEC!r}")
+    if str(arrays["fingerprint"]) != fingerprint:
+        raise ModelFingerprintMismatch("object fingerprint does not match store fingerprint")
+    if str(arrays["source_sha256"]) != source_sha256:
+        raise BankIntegrityError("object is bound to a different source_sha256 than its manifest entry")
+    k_q, v_q, k_s, v_s, sal = (arrays[k] for k in ("k_q", "v_q", "k_s", "v_s", "salience"))
+    if k_q.dtype != np.int8 or v_q.dtype != np.int8 or k_q.ndim != 4 or v_q.shape != k_q.shape:
+        raise BankIntegrityError(f"bad k_q/v_q layout {k_q.dtype}{k_q.shape} / {v_q.dtype}{v_q.shape}")
+    n_layers, n_heads, n_slots, head_dim = k_q.shape
+    if min(n_layers, n_heads, n_slots, head_dim) <= 0:
+        raise BankIntegrityError(f"empty k_q shape {k_q.shape}")
+    for name, s in (("k_s", k_s), ("v_s", v_s)):
+        if s.dtype != np.float16 or s.shape != (n_layers, n_heads, n_slots, 1):
+            raise BankIntegrityError(f"bad {name} layout {s.dtype}{s.shape}")
+        if not (np.isfinite(s).all() and (s > 0).all()):
+            raise BankIntegrityError(f"{name} has non-finite or non-positive scales")
+    if sal.dtype != np.float32 or sal.shape != (n_slots,) or not np.isfinite(sal).all():
+        raise BankIntegrityError(f"bad salience layout {sal.dtype}{sal.shape}")
+    for key in keys - _REQUIRED_KEYS:
+        layer = int(_HIDDEN_KEY_RE.fullmatch(key).group(1))
+        h = arrays[key]
+        if not 1 <= layer < n_layers - 1 or h.dtype != np.int16 or h.ndim != 2 or h.shape[0] != n_slots or h.shape[1] <= 0:
+            raise BankIntegrityError(f"bad hidden capture {key}: {h.dtype}{h.shape} (layer must be in [1, {n_layers - 2}])")
+
+
+def _arrays_to_unit(unit_id: str, arrays: Mapping[str, np.ndarray], device: str) -> PackedUnitKV:
+    import torch
+
+    def _t(name: str, dtype: Any) -> Any:
+        return torch.from_numpy(np.ascontiguousarray(arrays[name])).to(device=device, dtype=dtype)
+
+    hidden = {
+        int(m.group(1)): torch.from_numpy(np.ascontiguousarray(arrays[k])).view(torch.bfloat16).to(device)
+        for k in arrays
+        if (m := _HIDDEN_KEY_RE.fullmatch(k))
+    }
+    return PackedUnitKV(
+        unit_key=unit_id,
+        n_slots=int(arrays["k_q"].shape[2]),
+        k_q=_t("k_q", torch.int8),
+        k_s=_t("k_s", torch.float16),
+        v_q=_t("v_q", torch.int8),
+        v_s=_t("v_s", torch.float16),
+        salience=_t("salience", torch.float32),
+        hidden=hidden,
+    )
+
+
+@dataclass(frozen=True)
+class BankEntry:
+    source_id: str
+    source_sha256: str
+    npz_file: str
+    npz_sha256: str
+
+    def validate(self) -> None:
+        if not isinstance(self.source_id, str) or not self.source_id:
+            raise BankIntegrityError("empty source_id")
+        if not _is_sha256(self.source_sha256) or not _is_sha256(self.npz_sha256):
+            raise BankIntegrityError("source_sha256/npz_sha256 must be lowercase sha256 hex")
+        if self.npz_file != f"objects/{self.npz_sha256}.npz":
+            raise BankIntegrityError(f"npz_file {self.npz_file!r} is not the content address of {self.npz_sha256}")
+
+
+@dataclass(frozen=True, eq=False)
+class BankManifest:
+    """Immutable generation: identity-hashed so live pins can be tracked weakly for GC."""
+
+    generation: int
+    epoch_id: int
+    data_version: int
+    fingerprint: str
+    parent: str | None
+    manifest_sha256: str
+    units: Mapping[str, BankEntry]
+
+
+@dataclass(frozen=True, eq=False)
+class BankPin:
+    """Read handle on one immutable generation."""
+
+    pin: Pin[BankManifest]
+    store: "KvBankStore"
+
+    @property
+    def manifest(self) -> BankManifest:
+        return self.pin.payload
+
+    @property
+    def generation(self) -> int:
+        return self.pin.version
+
+    @property
+    def epoch_id(self) -> int:
+        return self.pin.epoch
+
+    @property
+    def data_version(self) -> int:
+        return self.pin.payload.data_version
+
+    @property
+    def unit_ids(self) -> tuple[str, ...]:
+        return tuple(self.pin.payload.units)
+
+    def load(
+        self, unit_ids: Sequence[str], *, device: str = "cpu", geometry: tuple[int, int, int] | None = None
+    ) -> list[PackedUnitKV]:
+        return self.store.load(self, unit_ids, device=device, geometry=geometry)
+
+
+class KvBankStore:
+    """Content-addressed immutable KV bank (single writer process, any number of reader threads).
+
+    Layout under `bank_dir`: `objects/<sha256>.npz`, `manifests/<sha256>.json`, `HEAD`,
+    `revoked.jsonl`. Write order is objects -> manifest -> HEAD, so a crash at any point leaves
+    the previous HEAD fully valid; orphans are reclaimed by `gc()`.
     """
 
-    def __init__(self, bank_dir: str | Path) -> None:
-        import threading
+    def __init__(self, bank_dir: str | Path, *, fingerprint: str) -> None:
+        if not _is_sha256(fingerprint):
+            raise ValueError("fingerprint must be a sha256 hex digest")
+        self.root = Path(bank_dir)
+        self.objects_dir = self.root / "objects"
+        self.manifests_dir = self.root / "manifests"
+        self.head_path = self.root / "HEAD"
+        self.ledger_path = self.root / "revoked.jsonl"
+        self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self.manifests_dir.mkdir(parents=True, exist_ok=True)
+        self.fingerprint = fingerprint
+        self._write_lock = threading.RLock()
+        self._ledger_lock = threading.Lock()
+        self._revoked: frozenset[str] = frozenset()
+        self._ledger_size = -1
+        self._staged: set[str] = set()
+        self._live: weakref.WeakSet[BankManifest] = weakref.WeakSet()
+        head = self._open_head()
+        self._live.add(head)
+        self._pub: Publication[BankManifest] = Publication(Pin(head.epoch_id, head.generation, head))
 
-        self.bank_dir = Path(bank_dir)
-        self.bank_dir.mkdir(parents=True, exist_ok=True)
-        self.manifest_path = self.bank_dir / "kv_manifest.json"
-        self._lock = threading.Lock()
-        self._retired: set[int] = set()
+    # ---- manifests / HEAD
 
-    def write_manifest(
-        self,
-        *,
-        model_name: str,
-        checkpoint: str,
-        max_slots: int | None,
-        epoch_id: int = 1,
-        sink_prefix: str = SINK_PREFIX,
-    ) -> None:
-        import json
-        import os
-        import tempfile
+    def _write_manifest(self, body: Mapping[str, Any]) -> str:
+        data = _canonical_json(body)
+        sha = _sha256(data)
+        path = self.manifests_dir / f"{sha}.json"
+        if not (path.exists() and _sha256(path.read_bytes()) == sha):
+            _atomic_write(path, data)
+        return sha
 
-        meta = {
-            "format": "packed-int8-prerope-kv-v1",
-            "model_name": model_name,
-            "checkpoint": checkpoint,
-            "epoch_id": int(epoch_id),
-            "max_slots": max_slots,
-            "sink_prefix": sink_prefix,
-        }
-        payload = json.dumps(meta, indent=2).encode("utf-8")
-        with self._lock:
-            fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=".kv_manifest_", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(payload)
-                    f.flush()
-                os.replace(tmp_name, self.manifest_path)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-
-    def read_manifest(self) -> dict[str, Any] | None:
-        import json
-
-        try:
-            return json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-
-    def _unit_path(self, unit_id: int) -> Path:
-        return self.bank_dir / f"u{int(unit_id):07d}.npz"
-
-    def put(
-        self,
-        unit_id: int,
-        unit_kv: PackedUnitKV,
-        *,
-        checkpoint: str = "",
-        epoch_id: int = 1,
-        max_slots: int | None = None,
-    ) -> int:
-        """Atomically persist real Packed-INT8 K/V arrays bound to (checkpoint, epoch_id)."""
-        import os
-        import tempfile
-
-        uid = int(unit_id)
-        idx = unit_kv.select_indices(max_slots)
-        k_q = (unit_kv.k_q[:, :, idx, :] if idx is not None else unit_kv.k_q).detach().cpu().numpy()
-        k_s = (unit_kv.k_s[:, :, idx, :] if idx is not None else unit_kv.k_s).detach().cpu().numpy()
-        v_q = (unit_kv.v_q[:, :, idx, :] if idx is not None else unit_kv.v_q).detach().cpu().numpy()
-        v_s = (unit_kv.v_s[:, :, idx, :] if idx is not None else unit_kv.v_s).detach().cpu().numpy()
-        sal = (unit_kv.salience[idx] if idx is not None else unit_kv.salience).detach().cpu().numpy()
-        with self._lock:
-            if uid in self._retired:
-                raise ValueError(f"Refusing to write retired KV unit_id={uid}")
-            path = self._unit_path(uid)
-            fd, tmp_name = tempfile.mkstemp(dir=str(self.bank_dir), prefix=f".u{uid:07d}_", suffix=".npz")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    np.savez(
-                        f,
-                        k_q=k_q,
-                        k_s=k_s,
-                        v_q=v_q,
-                        v_s=v_s,
-                        salience=sal,
-                        checkpoint=np.array(str(checkpoint)),
-                        epoch_id=np.array(int(epoch_id), dtype=np.int64),
-                    )
-                    f.flush()
-                size_bytes = int(os.stat(tmp_name).st_size)
-                os.replace(tmp_name, path)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-            return size_bytes
-
-    def get(
-        self,
-        unit_id: int,
-        *,
-        device: str = "cuda",
-        expected_checkpoint: str | None = None,
-        expected_epoch_id: int | None = None,
-    ) -> PackedUnitKV | None:
-        """Load persisted Packed-INT8 KV block, validating embedded metadata & shapes BEFORE CUDA transfer."""
-        import torch
-
-        uid = int(unit_id)
-        with self._lock:
-            if uid in self._retired:
-                return None
-            path = self._unit_path(uid)
-            try:
-                with np.load(path, allow_pickle=False) as data:
-                    k_q_np = np.asarray(data["k_q"])
-                    k_s_np = np.asarray(data["k_s"])
-                    v_q_np = np.asarray(data["v_q"])
-                    v_s_np = np.asarray(data["v_s"])
-                    sal_np = np.asarray(data["salience"])
-                    unit_ckpt = str(data["checkpoint"].item()) if "checkpoint" in data else None
-                    unit_epoch = int(data["epoch_id"].item()) if "epoch_id" in data else None
-            except FileNotFoundError:
-                return None
-
-        # Validate per-unit binding & tensor shapes strictly on CPU BEFORE transferring to CUDA!
-        if expected_checkpoint is not None and unit_ckpt != expected_checkpoint:
-            raise ValueError(
-                f"Unit {uid} checkpoint mismatch: {unit_ckpt!r} != {expected_checkpoint!r}"
-            )
-        if expected_epoch_id is not None and unit_epoch != int(expected_epoch_id):
-            raise ValueError(
-                f"Unit {uid} epoch mismatch: {unit_epoch!r} != {expected_epoch_id!r}"
-            )
-        if (
-            k_q_np.ndim != 4
-            or v_q_np.shape != k_q_np.shape
-            or k_s_np.shape != (*k_q_np.shape[:3], 1)
-            or v_s_np.shape != (*k_q_np.shape[:3], 1)
-            or sal_np.shape != (k_q_np.shape[2],)
-        ):
-            raise ValueError(
-                f"Corrupt PackedUnitKV layout in {path}: k_q={k_q_np.shape}, sal={sal_np.shape}"
-            )
-        return PackedUnitKV(
-            unit_key=f"u{uid}",
-            n_slots=int(k_q_np.shape[2]),
-            k_q=torch.from_numpy(k_q_np).to(device=device, dtype=torch.int8),
-            k_s=torch.from_numpy(k_s_np).to(device=device, dtype=torch.float16),
-            v_q=torch.from_numpy(v_q_np).to(device=device, dtype=torch.int8),
-            v_s=torch.from_numpy(v_s_np).to(device=device, dtype=torch.float16),
-            salience=torch.from_numpy(sal_np).to(device=device, dtype=torch.float32),
-            k_bf16=None,
-            v_bf16=None,
+    def _write_head(self, generation: int, manifest_sha: str) -> None:
+        _atomic_write(
+            self.head_path,
+            _canonical_json(
+                {"format": HEAD_FORMAT, "fingerprint": self.fingerprint, "generation": generation, "manifest": manifest_sha}
+            ),
         )
 
-    def prune(self, retired_unit_ids: Sequence[int]) -> int:
-        """Record retirement and physically delete KV files under bank lock."""
-        removed = 0
-        with self._lock:
-            for uid in retired_unit_ids:
-                u = int(uid)
-                self._retired.add(u)
-                try:
-                    self._unit_path(u).unlink()
-                    removed += 1
-                except FileNotFoundError:
-                    pass
+    def _read_manifest(self, sha: str) -> BankManifest:
+        if not _is_sha256(sha):
+            raise BankIntegrityError(f"bad manifest address {sha!r}")
+        try:
+            data = (self.manifests_dir / f"{sha}.json").read_bytes()
+        except FileNotFoundError as exc:
+            raise BankIntegrityError(f"manifest {sha} missing") from exc
+        if _sha256(data) != sha:
+            raise BankIntegrityError(f"manifest {sha} hash mismatch (tampered)")
+        body = json.loads(data)
+        if body.get("format") != MANIFEST_FORMAT:
+            raise BankIntegrityError(f"manifest format {body.get('format')!r}")
+        if body.get("fingerprint") != self.fingerprint:
+            raise ModelFingerprintMismatch("manifest fingerprint does not match store fingerprint")
+        units = {}
+        for uid, e in body["units"].items():
+            entry = BankEntry(e["source_id"], e["source_sha256"], e["npz_file"], e["npz_sha256"])
+            entry.validate()
+            units[str(uid)] = entry
+        return BankManifest(
+            generation=int(body["generation"]),
+            epoch_id=int(body["epoch_id"]),
+            data_version=int(body["data_version"]),
+            fingerprint=body["fingerprint"],
+            parent=body["parent"],
+            manifest_sha256=sha,
+            units=MappingProxyType(units),
+        )
+
+    def _new_manifest(
+        self, *, generation: int, epoch_id: int, data_version: int, parent: str | None, units: Mapping[str, BankEntry]
+    ) -> BankManifest:
+        body = {
+            "format": MANIFEST_FORMAT,
+            "fingerprint": self.fingerprint,
+            "generation": generation,
+            "epoch_id": epoch_id,
+            "data_version": data_version,
+            "parent": parent,
+            "units": {uid: asdict(e) for uid, e in sorted(units.items())},
+        }
+        sha = self._write_manifest(body)
+        return BankManifest(generation, epoch_id, data_version, self.fingerprint, parent, sha, MappingProxyType(dict(units)))
+
+    def _open_head(self) -> BankManifest:
+        if not self.head_path.exists():
+            genesis = self._new_manifest(generation=0, epoch_id=0, data_version=0, parent=None, units={})
+            self._write_head(0, genesis.manifest_sha256)
+            return genesis
+        try:
+            head = json.loads(self.head_path.read_bytes())
+        except ValueError as exc:
+            raise BankIntegrityError("HEAD is not valid JSON") from exc
+        if head.get("format") != HEAD_FORMAT:
+            raise BankIntegrityError(f"HEAD format {head.get('format')!r}")
+        if head.get("fingerprint") != self.fingerprint:
+            raise ModelFingerprintMismatch("bank was built under a different model fingerprint")
+        if not isinstance(head.get("generation"), int) or not _is_sha256(head.get("manifest")):
+            raise BankIntegrityError("HEAD lacks generation/manifest address")
+        manifest = self._read_manifest(head["manifest"])
+        if manifest.generation != head["generation"]:
+            raise BankIntegrityError("HEAD generation does not match its manifest")
+        return manifest
+
+    # ---- revocation ledger
+
+    def revoked(self) -> frozenset[str]:
+        """Union of every revocation ever observed (monotone in-process; re-read on growth)."""
+        with self._ledger_lock:
+            try:
+                size = self.ledger_path.stat().st_size
+            except FileNotFoundError:
+                return self._revoked
+            if size != self._ledger_size:
+                data = self.ledger_path.read_bytes()
+                lines = data.split(b"\n")
+                found = set()
+                for line in lines[:-1]:  # trailing fragment = torn append, never acknowledged
+                    if line.strip():
+                        rec = json.loads(line)
+                        if not _is_sha256(rec.get("source_sha256")):
+                            raise BankIntegrityError("corrupt revocation ledger record")
+                        found.add(rec["source_sha256"])
+                self._revoked = self._revoked | found
+                self._ledger_size = size
+            return self._revoked
+
+    def revoke(self, source_sha256s: Iterable[str], *, reason: str) -> None:
+        """Durably append revocations (fsync) before returning."""
+        shas = sorted(set(source_sha256s))
+        for s in shas:
+            if not _is_sha256(s):
+                raise ValueError(f"bad source_sha256 {s!r}")
+        if not shas:
+            return
+        ts = time.time()
+        records = b"".join(
+            _canonical_json({"source_sha256": s, "reason": str(reason), "ts": ts}) + b"\n" for s in shas
+        )
+        with self._ledger_lock:
+            self.ledger_path.touch(exist_ok=True)
+            with open(self.ledger_path, "r+b") as f:
+                existing = f.read()
+                cut = existing.rfind(b"\n") + 1
+                if cut != len(existing):
+                    f.truncate(cut)  # drop a torn, never-acknowledged tail before appending
+                f.seek(cut)
+                f.write(records)
+                f.flush()
+                os.fsync(f.fileno())
+            self._revoked = self._revoked | frozenset(shas)
+            self._ledger_size = -1
+
+    def _check_revoked(self, entries: Sequence[tuple[str, BankEntry]]) -> None:
+        revoked = self.revoked()
+        bad = [uid for uid, e in entries if e.source_sha256 in revoked]
+        if bad:
+            raise BankRevokedError(f"revoked source(s) for unit(s) {bad[:8]}")
+
+    # ---- objects
+
+    def _load_object_cpu(self, entry: BankEntry) -> dict[str, np.ndarray]:
+        """Hash the raw bytes FIRST; only verified bytes are ever parsed and validated."""
+        entry.validate()
+        try:
+            data = (self.root / entry.npz_file).read_bytes()
+        except FileNotFoundError as exc:
+            raise BankIntegrityError(f"object {entry.npz_sha256} missing") from exc
+        if _sha256(data) != entry.npz_sha256:
+            raise BankIntegrityError(f"object {entry.npz_sha256} hash mismatch (tampered)")
+        try:
+            with np.load(io.BytesIO(data), allow_pickle=False) as z:
+                arrays = {k: z[k] for k in z.files}
+        except (ValueError, OSError, zipfile.BadZipFile) as exc:
+            raise BankIntegrityError(f"object {entry.npz_sha256} unparseable") from exc
+        _validate_arrays(arrays, fingerprint=self.fingerprint, source_sha256=entry.source_sha256)
+        return arrays
+
+    def put(
+        self, unit: PackedUnitKV, *, source_id: str, source_sha256: str, max_slots: int | None = None
+    ) -> BankEntry:
+        """Persist one unit as a content-addressed object and stage it for the next publish."""
+        if not _is_sha256(source_sha256):
+            raise ValueError("source_sha256 must be sha256 hex")
+        if source_sha256 in self.revoked():
+            raise BankRevokedError(f"source {source_sha256[:12]} is revoked")
+        arrays = _unit_to_arrays(unit, max_slots=max_slots, fingerprint=self.fingerprint, source_sha256=source_sha256)
+        _validate_arrays(arrays, fingerprint=self.fingerprint, source_sha256=source_sha256)
+        data = _serialize_npz(arrays)
+        sha = _sha256(data)
+        path = self.objects_dir / f"{sha}.npz"
+        with self._write_lock:
+            if not (path.exists() and _sha256(path.read_bytes()) == sha):
+                _atomic_write(path, data)
+            self._staged.add(sha)
+        entry = BankEntry(source_id, source_sha256, f"objects/{sha}.npz", sha)
+        entry.validate()
+        return entry
+
+    # ---- publication
+
+    def head(self) -> BankPin:
+        return BankPin(self._pub.head(), self)
+
+    def read(self, fn: Callable[[BankPin], R]) -> Read[BankManifest, R]:
+        """Linearized pinned read (`Publication.read`): retries once on any HEAD change."""
+        return self._pub.read(lambda pin: fn(BankPin(pin, self)))
+
+    def publish(
+        self,
+        expected: BankPin,
+        *,
+        upserts: Mapping[str, BankEntry] | None = None,
+        removals: Iterable[str] = (),
+        epoch_id: int | None = None,
+        data_version: int | None = None,
+    ) -> BankPin:
+        """CAS a successor generation. Upserts are REVISIONS (old pins keep their old objects)."""
+        upserts = dict(upserts or {})
+        removals = list(removals)
+        with self._write_lock:
+            cur = self._pub.head()
+            if cur is not expected.pin:
+                raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
+            ep = cur.epoch if epoch_id is None else int(epoch_id)
+            dv = cur.payload.data_version + 1 if data_version is None else int(data_version)
+            if ep not in (cur.epoch, cur.epoch + 1):
+                raise ValueError(f"epoch_id {ep} is not a successor of {cur.epoch}")
+            if dv < cur.payload.data_version:
+                raise ValueError(f"data_version {dv} regresses from {cur.payload.data_version}")
+            units = dict(cur.payload.units)
+            for uid in removals:
+                if uid not in units:
+                    raise KeyError(f"unit {uid!r} not in generation {cur.version}")
+                del units[uid]
+            for uid, entry in upserts.items():
+                if not isinstance(uid, str) or not uid:
+                    raise ValueError("unit_id must be a non-empty string")
+                self._load_object_cpu(entry)  # object present, untampered, bound, well-formed
+                units[uid] = entry
+            self._check_revoked(sorted(units.items()))
+            manifest = self._new_manifest(
+                generation=cur.version + 1,
+                epoch_id=ep,
+                data_version=dv,
+                parent=cur.payload.manifest_sha256,
+                units=units,
+            )
+            pin = Pin(ep, manifest.generation, manifest)
+            self._write_head(manifest.generation, manifest.manifest_sha256)
+            if not self._pub.publish(cur, pin):  # impossible under the writer lock
+                raise AssertionError("publication CAS failed under writer lock")
+            self._staged.difference_update(e.npz_sha256 for e in upserts.values())
+            self._live.add(manifest)
+            return BankPin(pin, self)
+
+    def withdraw(
+        self, expected: BankPin, unit_ids: Iterable[str], *, reason: str = "withdrawn", data_version: int | None = None
+    ) -> BankPin:
+        """WITHDRAWAL: durably revoke the units' sources first, then publish their removal.
+
+        Revocation precedes publication so a crash in between still fails closed, and every
+        held pin, restart, or HEAD rollback that still names these sources is blocked.
+        """
+        unit_ids = list(unit_ids)
+        with self._write_lock:
+            cur = self._pub.head()
+            if cur is not expected.pin:
+                raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
+            missing = [u for u in unit_ids if u not in cur.payload.units]
+            if missing:
+                raise KeyError(f"units not in generation {cur.version}: {missing}")
+            revoked_shas = {cur.payload.units[u].source_sha256 for u in unit_ids}
+            all_removed = [u for u, e in cur.payload.units.items() if e.source_sha256 in revoked_shas]
+            self.revoke(revoked_shas, reason=reason)
+            return self.publish(expected, removals=all_removed, data_version=data_version)
+
+    # ---- reads
+
+    def load(
+        self,
+        pin: BankPin,
+        unit_ids: Sequence[str],
+        *,
+        device: str = "cpu",
+        geometry: tuple[int, int, int] | None = None,
+    ) -> list[PackedUnitKV]:
+        """All-or-nothing multi-unit load from one pinned generation.
+
+        Revocation is checked before reading and again after every object is verified on CPU;
+        the second check is the linearization point. Nothing reaches `device` unless the
+        entire batch passes.
+        """
+        if pin.store is not self:
+            raise ValueError("BankPin belongs to a different KvBankStore instance")
+        units_map = pin.manifest.units
+        missing = [u for u in unit_ids if u not in units_map]
+        if missing:
+            raise KeyError(f"units not in generation {pin.generation}: {missing[:8]}")
+        entries = [(u, units_map[u]) for u in unit_ids]
+        self._check_revoked(entries)
+        loaded = [self._load_object_cpu(e) for _, e in entries]
+        geoms = {(a["k_q"].shape[0], a["k_q"].shape[1], a["k_q"].shape[3]) for a in loaded}
+        if len(geoms) > 1 or (geometry is not None and geoms and geoms != {tuple(geometry)}):
+            raise BankIntegrityError(f"geometry mismatch in batch: {sorted(geoms)} vs expected {geometry}")
+        self._check_revoked(entries)
+        return [_arrays_to_unit(u, a, device) for (u, _), a in zip(entries, loaded)]
+
+    # ---- garbage collection
+
+    def gc(self) -> dict[str, int]:
+        """Delete unreferenced objects/manifests and stray tmp files (writer lock held).
+
+        Roots: HEAD, every manifest still referenced by a live pin, and staged objects.
+        """
+        removed = {"objects": 0, "manifests": 0, "tmp": 0}
+        with self._write_lock:
+            roots = [self._pub.head().payload, *list(self._live)]
+            keep_manifests = {m.manifest_sha256 for m in roots}
+            keep_objects = {e.npz_sha256 for m in roots for e in m.units.values()} | self._staged
+            for directory, keep, kind in (
+                (self.objects_dir, keep_objects, "objects"),
+                (self.manifests_dir, keep_manifests, "manifests"),
+            ):
+                for p in directory.iterdir():
+                    if p.name.startswith(".tmp-"):
+                        bucket = "tmp"
+                    elif p.stem not in keep:
+                        bucket = kind
+                    else:
+                        continue
+                    try:
+                        p.unlink()
+                        removed[bucket] += 1
+                    except (FileNotFoundError, PermissionError):
+                        pass  # gone already / held open on Windows: retry next gc
         return removed

@@ -157,6 +157,8 @@ class GpuThermalGuard:
         self.samples: list[GpuTelemetry] = []
         self.t_start: float | None = None
         self.cooldown_pauses: int = 0
+        self._burst_start_idx: int = 0
+        self._burst_cooldown_start: int = 0
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._trip_reason: str | None = None
@@ -200,6 +202,8 @@ class GpuThermalGuard:
         t = query_gpu_telemetry(gpu_index=self.gpu_index)
         self._validate(t, "admission")
         with self._lock:
+            self._burst_start_idx = len(self.samples)
+            self._burst_cooldown_start = self.cooldown_pauses
             self.samples.append(t)
             self._trip_reason = None
         self.t_start = time.perf_counter()
@@ -291,9 +295,7 @@ class GpuThermalGuard:
                 f"GPU failed to cool to <= {self.resume_temp_c:.1f}C after {waited:.1f}s (still {t.temp_c:.1f}C; fail-closed)."
             )
 
-    def summary(self) -> dict[str, Any]:
-        with self._lock:
-            samples = list(self.samples)
+    def _summarize_samples(self, samples: list[GpuTelemetry], cooldown_pauses: int) -> dict[str, Any]:
         if not samples:
             return {"samples": 0}
         temps = [s.temp_c for s in samples]
@@ -314,6 +316,19 @@ class GpuThermalGuard:
             "peak_power_w": round(max(watts), 1),
             "est_gpu_joules": round(joules, 1),
             "peak_vram_mib": round(max(vram), 1),
-            "cooldown_pauses": self.cooldown_pauses,
+            "cooldown_pauses": cooldown_pauses,
             "ac_online": all(s.ac_online is True for s in samples),
         }
+
+    def burst_summary(self) -> dict[str, Any]:
+        """Telemetry summary strictly for the most recent admit()..stop() burst."""
+        with self._lock:
+            samples = list(self.samples[self._burst_start_idx :])
+            pauses = self.cooldown_pauses - self._burst_cooldown_start
+        return self._summarize_samples(samples, pauses)
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            samples = list(self.samples)
+            pauses = self.cooldown_pauses
+        return self._summarize_samples(samples, pauses)
