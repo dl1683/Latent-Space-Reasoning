@@ -22,13 +22,12 @@ from typing import Any
 
 import numpy as np
 
-from atlas.benchmarks.embed_nano_hotpotqa import (
-    MODEL_ID,
-    MODEL_REVISION,
-    QUERY_INSTRUCTION,
-    _embed,
-    _sha256_file,
-)
+from atlas.benchmarks.qwen_embedding import embed_texts as _embed, sha256_file as _sha256_file
+
+
+MODEL_ID = "Qwen/Qwen3-Embedding-0.6B"
+MODEL_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+QUERY_INSTRUCTION = "Given a multi-hop question, retrieve all passages needed to answer it."
 
 
 DATASET_ID = "StonyBrookNLP/MuSiQue-Ans"
@@ -139,6 +138,7 @@ def build_cache(
         batch_size=batch_size,
         max_length=max_length,
         query_side=False,
+        query_instruction=QUERY_INSTRUCTION,
         progress_label="unique MuSiQue passages",
     )
     query_vectors, query_stats = _embed(
@@ -150,6 +150,7 @@ def build_cache(
         batch_size=batch_size,
         max_length=max_length,
         query_side=True,
+        query_instruction=QUERY_INSTRUCTION,
         progress_label="MuSiQue questions",
     )
     if document_vectors.shape != (len(document_ids), 1024):

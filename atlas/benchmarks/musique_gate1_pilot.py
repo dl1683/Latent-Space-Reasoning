@@ -36,7 +36,7 @@ from atlas.benchmarks.embed_musique import (
     QUERY_INSTRUCTION,
     _sha256_file,
 )
-from atlas.benchmarks.nano_hotpotqa_multihop import _normalize_rows, run_on_inputs
+from atlas.benchmarks.joint_multihop_router_core import _normalize_rows, run_on_inputs
 
 
 EXPECTED_QUESTIONS = 2417

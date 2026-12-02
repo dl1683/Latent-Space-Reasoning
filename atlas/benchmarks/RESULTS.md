@@ -247,9 +247,13 @@ refresh with task-conditioned iterative latent reasoning.
 The 173-task untouched BGE code split has 110/173 complete sets for graph-free
 Atlas vs 90/173 iterative hybrid, while forced graph quota loses seven
 complete sets relative to the seed-only arm. Preserve this result and do
-not tune the split. The independently frozen train-only MuSiQue panel has
-a pre-outcome support-occurrence ceiling of 2,062/6,404 (32.20%) and a
-complete-set ceiling of 164/2,417 (6.79%); report both unconditional and
-present-support conditional results, with index-token feedback distinguished
-from disk-byte reseeding. Neither panel establishes the blinded full-search
-Gate 4a. No new model execution, training or held-out evaluation here.
+not tune the split. The final independently frozen train-only MuSiQue panel
+([receipt and analysis](MUSIQUE_TRAIN_CORPUS_PANEL.md)) has a verified
+support-occurrence ceiling of 2,061/6,404 (32.18%), correcting the preliminary
+2,062 estimate, and a complete-set ceiling of 164/2,417 (6.79%). True graph
+transport beats seed-only and degree-matched topology, but loses to dense+BM25
+RRF on full support recall. The report includes unconditional and
+support-present metrics; BM25 ranking is in-memory index work, while iterative
+feedback passages are reopened and verified through OpenLedger. Neither panel
+establishes the blinded full-search Gate 4a. No reader training or answer-
+quality evaluation here.
