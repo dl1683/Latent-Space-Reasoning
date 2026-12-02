@@ -1068,3 +1068,61 @@ if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $e
   --output $resultPath `
   --device cuda
 ~~~
+
+## Fixed dense-plus-map rank fusion
+
+The global-union run above shows that rank-128 PCA alone is a weaker global
+ranker. This follow-up tests one conventional way it might still help: combine
+the full dense-Qwen and frozen-map rankings with unweighted reciprocal-rank
+fusion (RRF), with the constant fixed at 60 before looking at support labels.
+The map is therefore an additional vote; dense search remains available.
+
+For each question, both arms rank the same entire 19,122-passage union and
+return their top 512 IDs. RRF uses 1/(60 + one-based rank). The reported top
+100 is exact: any passage outside both top-512 lists has zero fusion score,
+while at least 512 passages have positive scores. Ties are broken by global
+document ID. Support labels are mapped only after all rankings are frozen.
+There is no learned fusion weight, query-specific candidate restriction, or
+answer generation.
+
+| Cutoff | Dense known-support recall, micro | Dense+map RRF recall, micro | Dense query-macro recall | RRF query-macro recall | Dense complete-support rate | RRF complete-support rate | RRF overlap with dense top-k |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.4530 | 0.3902 | 0.4832 | 0.4221 | 0.1293 | 0.0921 | 0.7153 |
+| 8 | 0.5415 | 0.4776 | 0.5726 | 0.5107 | 0.2173 | 0.1693 | 0.7272 |
+| 16 | 0.6158 | 0.5616 | 0.6446 | 0.5930 | 0.3044 | 0.2524 | 0.7373 |
+| 20 | 0.6362 | 0.5882 | 0.6643 | 0.6178 | 0.3305 | 0.2806 | 0.7410 |
+| 100 | 0.7754 | 0.7495 | 0.7928 | 0.7710 | 0.5366 | 0.5007 | 0.7833 |
+
+The paired support-title-cluster bootstrap estimates query-macro support
+recall changes of -0.0611 at k=4 (95% interval -0.0748 to -0.0518), -0.0619
+at k=8 (-0.0743 to -0.0489), -0.0516 at k=16 (-0.0602 to -0.0421),
+-0.0465 at k=20 (-0.0564 to -0.0380), and -0.0218 at k=100 (-0.0269 to
+-0.0118). At k=20, complete-known-support
+changes by -0.0498 (-0.0657 to -0.0368); at k=100 it changes by -0.0359
+(-0.0472 to -0.0162). These conditional intervals use 315 connected support
+title components, the largest containing 673 of the 2,227 tasks.
+
+This fixed equal-vote fusion is a negative result: it harms known-support
+retrieval at every tested cutoff. The map's lower-quality ranks displace too
+many dense-ranked passages. It does not rule out using a locally rendered
+map to orient search before the harness uses its full search budget; it only
+shows that this rank-level fusion does not add useful retrieval signal in
+this test. Cross-task passages remain unjudged, so these figures do not
+measure precision or answer quality. The preceding section's development-set,
+pretraining-exposure, and text-only source-screen qualifications apply here.
+
+The run reused the pinned embedding cache and took 14.2 seconds including
+setup, with 1.19 GB peak CUDA allocation and 57 C maximum GPU temperature.
+To reproduce the fusion result, use the same pinned data and local model/map
+artifacts as above:
+
+~~~powershell
+$datasetPath = Join-Path $env:TEMP 'lsr_joint_corpus_musique_transfer_v1\musique_ans_v1.0_dev.jsonl'
+$resultPath = Join-Path $env:TEMP ("joint_corpus_musique_global_fusion_{0}.json" -f [guid]::NewGuid().ToString('N'))
+$expectedDatasetSha = '15fa63794d18a94ce12411aca6e2327e65b6e83b0b1490efab3f1962e48abf3b'
+if ((Get-FileHash $datasetPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDatasetSha) { throw 'MuSiQue checksum mismatch' }
+.\.venv\Scripts\python.exe -m experiments.joint_corpus_v1.musique_global_union_fusion_eval `
+  --dataset $datasetPath `
+  --output $resultPath `
+  --device cuda
+~~~
