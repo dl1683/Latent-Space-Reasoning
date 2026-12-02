@@ -775,7 +775,8 @@ class AtlasSnapshot:
             return {}
         row = self._delta_adj.get(uid)
         if row is not None:
-            return row
+            # Match base-row semantics: no writable alias to a retained snapshot.
+            return dict(row)
         k = int(self._adj_len[uid])
         if k == 0:
             return {}
@@ -953,7 +954,12 @@ class AtlasSnapshot:
                 scored_edges: list[tuple[float, int]] = []
                 zu = Zf[u]
                 for v, (dsim, lsim, adj) in cands.items():
-                    sc = self.edge_scorer(u, v, zu, Zf[v], dsim, lsim, adj)
+                    if self.edge_scorer is default_edge_scorer:
+                        sc = self.edge_scorer(u, v, zu, Zf[v], dsim, lsim, adj)
+                    else:
+                        # A custom scorer may normalize in place or retain its inputs.
+                        # Do not expose shared candidate/live/frozen vector columns.
+                        sc = self.edge_scorer(u, v, zu.copy(), Zf[v].copy(), dsim, lsim, adj)
                     if sc > 0.0 and math.isfinite(sc):
                         scored_edges.append((sc, v))
                 scored_edges.sort(key=lambda p: (-p[0], p[1]))
