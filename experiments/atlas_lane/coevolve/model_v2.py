@@ -223,19 +223,26 @@ def projected_icici_bytes(n_units: int = 4_732_633, dim: int = 768, rel_dim: int
 
 @dataclass(frozen=True)
 class DirectedGraph:
-    """Sparse CSR directed multi-relation graph + explicit witness/mask arrays."""
+    """Sparse CSR directed multi-relation graph + explicit witness/mask arrays.
+
+    Supports both full bidirectional CSR (construction/encoding) and compact 1-CSR serving mode
+    (where in_* arrays are omitted and document-lineage authority witnesses are indexed in
+    auth_doc_witness, keeping 4.73M ICICI deployment <= 3.69 GB).
+    """
     num_units: int
-    out_indptr: np.ndarray   # int64[N+1]
+    out_indptr: np.ndarray   # int32 or int64[N+1]
     out_dst: np.ndarray      # int32[E]
     out_rel: np.ndarray      # uint8[E]
     out_weight: np.ndarray   # float16[E]
-    in_indptr: np.ndarray    # int64[N+1]
-    in_src: np.ndarray       # int32[E]
-    in_rel: np.ndarray       # uint8[E]
-    in_weight: np.ndarray    # float16[E]
+    in_indptr: np.ndarray | None    # optional int32/int64[N+1]
+    in_src: np.ndarray | None       # optional int32[E]
+    in_rel: np.ndarray | None       # optional uint8[E]
+    in_weight: np.ndarray | None    # optional float16[E]
     edge_mask: np.ndarray    # uint8[N] bit r (0..3)=has_out_r, bit r+4 (4..7)=has_in_r
     auth_feat: np.ndarray    # float16[N, AUTH_FEAT_DIM]
     doc_indices: np.ndarray  # int32[N]
+    auth_doc_witness: np.ndarray | None = None  # sorted int32[M, 2]: (old_doc_idx, witness_unit_pos)
+    auth_doc_weight: np.ndarray | None = None   # float16[M]
 
     def has_out(self) -> np.ndarray:
         return (self.edge_mask & 0x0F) != 0
@@ -246,38 +253,107 @@ class DirectedGraph:
     def has_any(self) -> np.ndarray:
         return self.edge_mask != 0
 
+    def authority_witnesses_for_doc(self, doc_idx: int) -> list[tuple[int, float]]:
+        """O(log M) lookup of active superseding witness units for ANY unit (header or body) of doc_idx."""
+        if self.auth_doc_witness is None or len(self.auth_doc_witness) == 0:
+            return []
+        col0 = self.auth_doc_witness[:, 0]
+        lo = int(np.searchsorted(col0, doc_idx, side="left"))
+        hi = int(np.searchsorted(col0, doc_idx, side="right"))
+        if lo >= hi:
+            return []
+        wts = self.auth_doc_weight
+        return [
+            (int(self.auth_doc_witness[p, 1]), float(wts[p]) if wts is not None else 1.0)
+            for p in range(lo, hi)
+        ]
+
     def validate(self) -> None:
         n = self.num_units
         if n <= 0:
             raise ValueError("DirectedGraph requires num_units > 0")
-        if self.out_indptr.shape != (n + 1,) or self.in_indptr.shape != (n + 1,):
-            raise ValueError("CSR indptr shape mismatch")
-        if self.out_indptr[0] != 0 or self.in_indptr[0] != 0:
-            raise ValueError("CSR indptr must start at 0")
-        if (np.diff(self.out_indptr) < 0).any() or (np.diff(self.in_indptr) < 0).any():
-            raise ValueError("CSR indptr must be non-decreasing")
+        if self.out_indptr.shape != (n + 1,):
+            raise ValueError("CSR out_indptr shape mismatch")
+        if self.out_indptr[0] != 0:
+            raise ValueError("CSR out_indptr must start at 0")
+        if (np.diff(self.out_indptr) < 0).any():
+            raise ValueError("CSR out_indptr must be non-decreasing")
         e = int(self.out_indptr[-1])
-        if int(self.in_indptr[-1]) != e:
-            raise ValueError("CSR outgoing and incoming edge counts disagree")
         if self.out_dst.shape != (e,) or self.out_rel.shape != (e,) or self.out_weight.shape != (e,):
             raise ValueError("Outgoing edge array length mismatch")
-        if self.in_src.shape != (e,) or self.in_rel.shape != (e,) or self.in_weight.shape != (e,):
-            raise ValueError("Incoming edge array length mismatch")
         if e > 0:
             if (self.out_dst < 0).any() or (self.out_dst >= n).any():
                 raise ValueError("Outgoing edge target index out of range")
-            if (self.in_src < 0).any() or (self.in_src >= n).any():
-                raise ValueError("Incoming edge source index out of range")
-            if (self.out_rel >= NUM_RELS).any() or (self.in_rel >= NUM_RELS).any():
-                raise ValueError("Invalid relation type ID")
+            if (self.out_rel >= NUM_RELS).any():
+                raise ValueError("Invalid outgoing relation type ID")
             if not np.isfinite(self.out_weight).all() or (self.out_weight < 0).any():
                 raise ValueError("Nonfinite or negative outgoing edge weight")
-            if not np.isfinite(self.in_weight).all() or (self.in_weight < 0).any():
-                raise ValueError("Nonfinite or negative incoming edge weight")
+        has_in_arrays = (
+            self.in_indptr is not None or self.in_src is not None
+            or self.in_rel is not None or self.in_weight is not None
+        )
+        if has_in_arrays:
+            if (self.in_indptr is None or self.in_src is None
+                    or self.in_rel is None or self.in_weight is None):
+                raise ValueError("Partial incoming CSR arrays provided")
+            if self.in_indptr.shape != (n + 1,) or self.in_indptr[0] != 0 or (np.diff(self.in_indptr) < 0).any():
+                raise ValueError("Invalid incoming CSR indptr")
+            if int(self.in_indptr[-1]) != e:
+                raise ValueError("CSR outgoing and incoming edge counts disagree")
+            if self.in_src.shape != (e,) or self.in_rel.shape != (e,) or self.in_weight.shape != (e,):
+                raise ValueError("Incoming edge array length mismatch")
+            if e > 0:
+                if (self.in_src < 0).any() or (self.in_src >= n).any():
+                    raise ValueError("Incoming edge source index out of range")
+                if (self.in_rel >= NUM_RELS).any():
+                    raise ValueError("Invalid incoming relation type ID")
+                if not np.isfinite(self.in_weight).all() or (self.in_weight < 0).any():
+                    raise ValueError("Nonfinite or negative incoming edge weight")
         if self.edge_mask.shape != (n,) or self.doc_indices.shape != (n,):
             raise ValueError("Per-unit graph metadata shape mismatch")
         if self.auth_feat.shape != (n, AUTH_FEAT_DIM) or not np.isfinite(self.auth_feat).all():
             raise ValueError("Invalid authority feature array")
+        if self.auth_doc_witness is not None:
+            if self.auth_doc_witness.ndim != 2 or self.auth_doc_witness.shape[1] != 2:
+                raise ValueError("auth_doc_witness must have shape (M, 2)")
+            m = self.auth_doc_witness.shape[0]
+            if self.auth_doc_weight is not None and self.auth_doc_weight.shape != (m,):
+                raise ValueError("auth_doc_weight length mismatch")
+            if m > 0:
+                if (self.auth_doc_witness[:, 1] < 0).any() or (self.auth_doc_witness[:, 1] >= n).any():
+                    raise ValueError("auth_doc_witness unit index out of range")
+
+
+def build_auth_doc_witness_index(
+    out_indptr: np.ndarray,
+    out_dst: np.ndarray,
+    out_rel: np.ndarray,
+    out_weight: np.ndarray,
+    doc_indices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build sorted compact (old_doc_idx -> witness_unit_pos, weight) table from REL_AUTHORITY edges."""
+    n = len(doc_indices)
+    if len(out_dst) == 0:
+        return np.zeros((0, 2), dtype=np.int32), np.zeros((0,), dtype=np.float16)
+    sel = out_rel == REL_AUTHORITY
+    if not sel.any():
+        return np.zeros((0, 2), dtype=np.int32), np.zeros((0,), dtype=np.float16)
+    counts = np.diff(out_indptr)
+    src_rows = np.repeat(np.arange(n, dtype=np.int32), counts)
+    auth_srcs = src_rows[sel]
+    auth_dsts = out_dst[sel]
+    auth_wts = out_weight[sel]
+    pairs: dict[tuple[int, int], float] = {}
+    for s_u, d_u, wt in zip(auth_srcs, auth_dsts, auth_wts, strict=True):
+        old_doc = int(doc_indices[int(d_u)])
+        key = (old_doc, int(s_u))
+        w = float(wt)
+        if w > pairs.get(key, 0.0):
+            pairs[key] = w
+    items = sorted(pairs.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    table = np.asarray([k for k, _ in items], dtype=np.int32).reshape(-1, 2)
+    weights = np.asarray([v for _, v in items], dtype=np.float16)
+    return table, weights
 
 
 @dataclass(frozen=True)
@@ -412,24 +488,85 @@ class StateV2:
             return dot_q4(query, self.u_q4, self.u_min, self.u_scale)
         raise ValueError("StateV2 has neither float32 units nor packed int4 donor keys")
 
-    def role_dots(self, q_proj: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Compute (z_in@q, z_out@q, f_id@q, ctx_in@q, ctx_out@q) blockwise without full float32 blowup."""
+    def role_dots(self, q_proj: np.ndarray, block_size: int = 32768) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute (z_in@q, z_out@q, f_id@q, ctx_in@q, ctx_out@q) blockwise without full float32 blowup.
+
+        In packed int8 mode, recovers ctx_out@q and ctx_in@q algebraically from the exact spherical
+        mix norm r = alpha*d + sqrt(max(beta^2 - alpha^2*(1 - d^2), 0)) where d = f_id · z,
+        so zero extra ctx_out_q8/ctx_in_q8 buffers need to be stored on disk or in RAM.
+        """
+        a = float(self.alpha_self)
+        b = max(1.0 - a, 1e-4)
         if self.f_id is not None and self.z_out is not None and self.z_in is not None:
             df = (self.f_id @ q_proj).astype(np.float32)
             do = (self.z_out @ q_proj).astype(np.float32)
             di = (self.z_in @ q_proj).astype(np.float32)
-            co = (self.ctx_out @ q_proj).astype(np.float32) if self.ctx_out is not None else np.clip((do - self.alpha_self * df) / max(1.0 - self.alpha_self, 1e-4), -1.0, 1.0)
-            ci = (self.ctx_in @ q_proj).astype(np.float32) if self.ctx_in is not None else np.clip((di - self.alpha_self * df) / max(1.0 - self.alpha_self, 1e-4), -1.0, 1.0)
+            if self.ctx_out is not None and self.ctx_in is not None:
+                co = (self.ctx_out @ q_proj).astype(np.float32)
+                ci = (self.ctx_in @ q_proj).astype(np.float32)
+                return di, do, df, ci, co
+            d_o = np.clip((self.f_id * self.z_out).sum(axis=1), -1.0, 1.0)
+            d_i = np.clip((self.f_id * self.z_in).sum(axis=1), -1.0, 1.0)
+            r_o = a * d_o + np.sqrt(np.maximum(b * b - a * a * (1.0 - d_o * d_o), 0.0))
+            r_i = a * d_i + np.sqrt(np.maximum(b * b - a * a * (1.0 - d_i * d_i), 0.0))
+            co = np.clip((r_o * do - a * df) / b, -1.0, 1.0).astype(np.float32)
+            ci = np.clip((r_i * di - a * df) / b, -1.0, 1.0).astype(np.float32)
             return di, do, df, ci, co
         if self.f_id_q8 is not None and self.z_out_q8 is not None and self.z_in_q8 is not None:
-            df = dot_i8(q_proj, self.f_id_q8, self.f_id_sc)
-            do = dot_i8(q_proj, self.z_out_q8, self.z_out_sc)
-            di = dot_i8(q_proj, self.z_in_q8, self.z_in_sc)
-            denom = max(1.0 - self.alpha_self, 1e-4)
-            co = np.clip((do - self.alpha_self * df) / denom, -1.0, 1.0).astype(np.float32)
-            ci = np.clip((di - self.alpha_self * df) / denom, -1.0, 1.0).astype(np.float32)
+            n = self.f_id_q8.shape[0]
+            q = np.asarray(q_proj, dtype=np.float32)
+            df = np.empty(n, dtype=np.float32)
+            do = np.empty(n, dtype=np.float32)
+            di = np.empty(n, dtype=np.float32)
+            co = np.empty(n, dtype=np.float32)
+            ci = np.empty(n, dtype=np.float32)
+            for start in range(0, n, block_size):
+                end = min(start + block_size, n)
+                fc = unit_norm_nz(self.f_id_q8[start:end].astype(np.float32) * self.f_id_sc[start:end].astype(np.float32)[:, None])
+                zo = unit_norm_nz(self.z_out_q8[start:end].astype(np.float32) * self.z_out_sc[start:end].astype(np.float32)[:, None])
+                zi = unit_norm_nz(self.z_in_q8[start:end].astype(np.float32) * self.z_in_sc[start:end].astype(np.float32)[:, None])
+                df_c = fc @ q
+                do_c = zo @ q
+                di_c = zi @ q
+                d_o = np.clip((fc * zo).sum(axis=1), -1.0, 1.0)
+                d_i = np.clip((fc * zi).sum(axis=1), -1.0, 1.0)
+                r_o = a * d_o + np.sqrt(np.maximum(b * b - a * a * (1.0 - d_o * d_o), 0.0))
+                r_i = a * d_i + np.sqrt(np.maximum(b * b - a * a * (1.0 - d_i * d_i), 0.0))
+                df[start:end] = df_c
+                do[start:end] = do_c
+                di[start:end] = di_c
+                co[start:end] = np.clip((r_o * do_c - a * df_c) / b, -1.0, 1.0)
+                ci[start:end] = np.clip((r_i * di_c - a * df_c) / b, -1.0, 1.0)
             return di, do, df, ci, co
         raise ValueError("StateV2 missing role code arrays")
+
+    def take_ctx_out(self, indices: np.ndarray | Sequence[int]) -> np.ndarray:
+        if self.ctx_out is not None:
+            return self.ctx_out[indices]
+        f = self.take_f(indices)
+        zo = self.take_z_out(indices)
+        a = float(self.alpha_self)
+        b = max(1.0 - a, 1e-4)
+        d = np.clip((f * zo).sum(axis=1), -1.0, 1.0)
+        r = a * d + np.sqrt(np.maximum(b * b - a * a * (1.0 - d * d), 0.0))
+        has_o = self.graph.has_out()[indices]
+        rec = unit_norm_nz((r[:, None] * zo - a * f) / b)
+        rec[~has_o] = 0.0
+        return rec
+
+    def take_ctx_in(self, indices: np.ndarray | Sequence[int]) -> np.ndarray:
+        if self.ctx_in is not None:
+            return self.ctx_in[indices]
+        f = self.take_f(indices)
+        zi = self.take_z_in(indices)
+        a = float(self.alpha_self)
+        b = max(1.0 - a, 1e-4)
+        d = np.clip((f * zi).sum(axis=1), -1.0, 1.0)
+        r = a * d + np.sqrt(np.maximum(b * b - a * a * (1.0 - d * d), 0.0))
+        has_i = self.graph.has_in()[indices]
+        rec = unit_norm_nz((r[:, None] * zi - a * f) / b)
+        rec[~has_i] = 0.0
+        return rec
 
     def take_f(self, indices: np.ndarray | Sequence[int]) -> np.ndarray:
         if self.f_id is not None:
@@ -906,7 +1043,14 @@ def build_directed_graph(
         edge_lists.append(kept)
 
     csr = _parse_csr(n, edge_lists)
-    graph = DirectedGraph(n, *csr, auth_feat=auth_feat, doc_indices=doc_indices)
+    out_indptr, out_dst, out_rel, out_weight = csr[:4]
+    auth_doc_w, auth_doc_wt = build_auth_doc_witness_index(
+        out_indptr, out_dst, out_rel, out_weight, doc_indices
+    )
+    graph = DirectedGraph(
+        n, *csr, auth_feat=auth_feat, doc_indices=doc_indices,
+        auth_doc_witness=auth_doc_w, auth_doc_weight=auth_doc_wt,
+    )
     graph.validate()
     return graph
 
@@ -1042,10 +1186,13 @@ def encode_state_v2(
     weights: WeightsV2,
     *,
     quantize_direct: bool = False,
+    pack_i8: bool = False,
 ) -> StateV2:
     """Materialize identity-preserving directed role states z_out / z_in from donor vectors + graph."""
     weights.validate()
     graph.validate()
+    if graph.in_indptr is None or graph.in_src is None or graph.in_rel is None or graph.in_weight is None:
+        raise ValueError("encode_state_v2 requires bidirectional CSR graph (in_* arrays present)")
     vecs = unit_norm(vectors)
     mu_bg = vecs.mean(axis=0).astype(np.float32)
     vc = unit_norm_nz(vecs - mu_bg[None, :])
@@ -1072,27 +1219,48 @@ def encode_state_v2(
     z_out = unit_norm_nz(alpha * f_id + (1.0 - alpha) * ctx_out)
     z_in = unit_norm_nz(alpha * f_id + (1.0 - alpha) * ctx_in)
 
+    direct_kwargs: dict[str, Any]
     if quantize_direct:
         u_q4, u_min, u_scale = quantize_q4(vecs)
+        direct_kwargs = dict(units=None, u_q4=u_q4, u_min=u_min, u_scale=u_scale)
+    else:
+        direct_kwargs = dict(units=vecs)
+
+    if pack_i8:
+        f_q8, f_sc = quantize_i8(f_id)
+        zo_q8, zo_sc = quantize_i8(z_out)
+        zi_q8, zi_sc = quantize_i8(z_in)
         return StateV2(
-            keys=np.asarray(keys), mu_bg=mu_bg, f_id=f_id, z_out=z_out, z_in=z_in,
-            ctx_out=ctx_out, ctx_in=ctx_in, graph=graph,
-            units=None, u_q4=u_q4, u_min=u_min, u_scale=u_scale,
+            keys=np.asarray(keys), mu_bg=mu_bg, graph=graph, alpha_self=alpha,
+            f_id_q8=f_q8, f_id_sc=f_sc, z_out_q8=zo_q8, z_out_sc=zo_sc,
+            z_in_q8=zi_q8, z_in_sc=zi_sc, **direct_kwargs,
         )
     return StateV2(
-        keys=np.asarray(keys), mu_bg=mu_bg, f_id=f_id, z_out=z_out, z_in=z_in,
-        ctx_out=ctx_out, ctx_in=ctx_in, graph=graph, units=vecs,
+        keys=np.asarray(keys), mu_bg=mu_bg, graph=graph, alpha_self=alpha,
+        f_id=f_id, z_out=z_out, z_in=z_in, ctx_out=ctx_out, ctx_in=ctx_in,
+        **direct_kwargs,
     )
 
 
-def identity_audit(state: StateV2, *, bar: float = 0.80) -> dict[str, Any]:
+def identity_audit(
+    state: StateV2,
+    *,
+    bar: float = 0.80,
+    ctx_wrong_bar: float = 0.65,
+    ctx_mean_bar: float = 0.60,
+    require_contextual: bool = True,
+    max_sample: int = 16384,
+) -> dict[str, Any]:
     """Run the A/reader/FIX_ROUND2.md Amendment 1 §3-4 identity test on learned states z_out & z_in.
 
-    Tests BOTH the full identity-preserving learned states (z_out, z_in) AND the pure contextual
-    residuals (ctx_out, ctx_in) without relying on the frozen donor units @ query skip connection.
+    Works on BOTH float32 and packed int8 StateV2 (without expanding full float32 buffers) and
+    requires BOTH:
+      1. Full identity-preserving role states z_out & z_in pass self > wrong >= bar & self > mean >= bar.
+      2. Non-trivial directional contextual relation signal (linked_fraction >= 0.50,
+         mean_direction_asymmetry_l2 > 1e-4, and pure contextual ctx_out / ctx_in passing
+         self > wrong >= ctx_wrong_bar and self > mean >= ctx_mean_bar on active linked rows).
     """
     n = state.num_units
-    f = state.f_id
     docs = state.graph.doc_indices
     # Deterministic cross-document derangement for wrong-witness comparison.
     stable = np.lexsort((state.keys, docs))
@@ -1101,14 +1269,33 @@ def identity_audit(state: StateV2, *, bar: float = 0.80) -> dict[str, Any]:
     wrong_idx = np.empty(n, dtype=np.int64)
     wrong_idx[stable] = np.roll(stable, shift)
 
-    def _measure(z: np.ndarray, active_mask: np.ndarray) -> dict[str, float | int | bool]:
+    if n > max_sample:
+        step = max(1, n // max_sample)
+        eval_rows = np.arange(0, n, step, dtype=np.int64)[:max_sample]
+    else:
+        eval_rows = np.arange(n, dtype=np.int64)
+
+    f_eval = state.take_f(eval_rows)
+    zo_eval = state.take_z_out(eval_rows)
+    zi_eval = state.take_z_in(eval_rows)
+    co_eval = state.take_ctx_out(eval_rows)
+    ci_eval = state.take_ctx_in(eval_rows)
+
+    w_rows = wrong_idx[eval_rows]
+    zo_wrong = state.take_z_out(w_rows)
+    zi_wrong = state.take_z_in(w_rows)
+    co_wrong = state.take_ctx_out(w_rows)
+    ci_wrong = state.take_ctx_in(w_rows)
+
+    def _measure(z_self: np.ndarray, z_w: np.ndarray, active_mask: np.ndarray,
+                 w_bar: float, m_bar: float) -> dict[str, float | int | bool]:
         idx = np.flatnonzero(active_mask)
         if len(idx) == 0:
-            return dict(active=0, total=n, self_gt_wrong=0.0, self_gt_mean=0.0,
+            return dict(active=0, total=int(len(eval_rows)), self_gt_wrong=0.0, self_gt_mean=0.0,
                         med_self=0.0, med_wrong=0.0, med_mean=0.0, passed=False)
-        za = z[idx]
-        fa = f[idx]
-        zw = z[wrong_idx[idx]]
+        za = z_self[idx]
+        fa = f_eval[idx]
+        zw = z_w[idx]
         z_mean = unit_norm_nz(za.mean(axis=0, keepdims=True))[0]
         c_self = (za * fa).sum(axis=1)
         c_wrong = (zw * fa).sum(axis=1)
@@ -1117,35 +1304,46 @@ def identity_audit(state: StateV2, *, bar: float = 0.80) -> dict[str, Any]:
         sgm = float((c_self > c_mean).mean())
         return dict(
             active=int(len(idx)),
-            total=int(n),
+            total=int(len(eval_rows)),
             self_gt_wrong=round(sgw, 5),
             self_gt_mean=round(sgm, 5),
             med_self=round(float(np.median(c_self)), 5),
             med_wrong=round(float(np.median(c_wrong)), 5),
             med_mean=round(float(np.median(c_mean)), 5),
-            passed=bool(sgw >= bar and sgm >= bar),
+            passed=bool(sgw >= w_bar and sgm >= m_bar),
         )
 
-    all_mask = np.ones(n, dtype=bool)
-    out_full = _measure(state.z_out, all_mask)
-    in_full = _measure(state.z_in, all_mask)
-    ctx_out_mask = np.linalg.norm(state.ctx_out, axis=1) > 1e-6
-    ctx_in_mask = np.linalg.norm(state.ctx_in, axis=1) > 1e-6
-    ctx_out_stats = _measure(state.ctx_out, ctx_out_mask)
-    ctx_in_stats = _measure(state.ctx_in, ctx_in_mask)
+    all_mask = np.ones(len(eval_rows), dtype=bool)
+    out_full = _measure(zo_eval, zo_wrong, all_mask, bar, bar)
+    in_full = _measure(zi_eval, zi_wrong, all_mask, bar, bar)
+    ctx_out_mask = np.linalg.norm(co_eval, axis=1) > 1e-6
+    ctx_in_mask = np.linalg.norm(ci_eval, axis=1) > 1e-6
+    ctx_out_stats = _measure(co_eval, co_wrong, ctx_out_mask, ctx_wrong_bar, ctx_mean_bar)
+    ctx_in_stats = _measure(ci_eval, ci_wrong, ctx_in_mask, ctx_wrong_bar, ctx_mean_bar)
 
-    # Direction sensitivity check: measure nonzero asymmetry between z_out and z_in on linked units.
-    linked = state.graph.has_any()
-    dir_diff = float(np.linalg.norm(state.z_out[linked] - state.z_in[linked], axis=1).mean()) if linked.any() else 0.0
+    linked = state.graph.has_any()[eval_rows]
+    linked_frac = float(linked.mean())
+    dir_diff = float(np.linalg.norm(zo_eval[linked] - zi_eval[linked], axis=1).mean()) if linked.any() else 0.0
+    ctx_signal_ok = (
+        linked_frac >= 0.50
+        and dir_diff > 1e-4
+        and (ctx_out_stats["active"] > 0 or ctx_in_stats["active"] > 0)
+        and (ctx_out_stats["active"] == 0 or bool(ctx_out_stats["passed"]))
+        and (ctx_in_stats["active"] == 0 or bool(ctx_in_stats["passed"]))
+    )
+    overall_pass = bool(out_full["passed"] and in_full["passed"] and (ctx_signal_ok if require_contextual else True))
     return dict(
         bar=bar,
+        ctx_wrong_bar=ctx_wrong_bar,
+        ctx_mean_bar=ctx_mean_bar,
         z_out=out_full,
         z_in=in_full,
         ctx_out=ctx_out_stats,
         ctx_in=ctx_in_stats,
-        linked_fraction=round(float(linked.mean()), 5),
+        linked_fraction=round(linked_frac, 5),
         mean_direction_asymmetry_l2=round(dir_diff, 5),
-        passed=bool(out_full["passed"] and in_full["passed"]),
+        contextual_signal_passed=bool(ctx_signal_ok),
+        passed=overall_pass,
     )
 
 
@@ -1156,11 +1354,12 @@ def rank_features_v2(
     """Compute 5 masked directional relevance features + explicit binary presence mask."""
     has_in = state.graph.has_in().astype(np.float32)
     has_out = state.graph.has_out().astype(np.float32)
-    f0 = (state.z_in @ q_proj) * has_in
-    f1 = (state.z_out @ q_proj) * has_out
-    f2 = state.f_id @ q_proj
-    f3 = (state.ctx_in @ q_proj) * has_in
-    f4 = (state.ctx_out @ q_proj) * has_out
+    di, do, df, ci, co = state.role_dots(q_proj)
+    f0 = di * has_in
+    f1 = do * has_out
+    f2 = df
+    f3 = ci * has_in
+    f4 = co * has_out
     feats = np.stack((f0, f1, f2, f3, f4), axis=-1).astype(np.float32)
     mask = np.stack((has_in, has_out, np.ones_like(has_in), has_in, has_out), axis=-1).astype(np.float32)
     return feats, mask
@@ -1189,14 +1388,18 @@ def transport_score_v2(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Directed focal-conditioned latent transport with residual-need composition.
 
-    Returns:
-        transport: float32[N] unbounded-reach transport activation per target occurrence.
-        auth_triggered: bool[N] occurrences surfaced as explicit directed authority witnesses.
+    Works identically on float32 and packed int8 StateV2 AND in compact 1-CSR serving mode
+    (resolving document-lineage superseding witnesses for both header and body spans).
     """
     n = state.num_units
     transport = np.zeros(n, dtype=np.float32)
     auth_triggered = np.zeros(n, dtype=bool)
-    if n == 0 or len(state.graph.out_dst) == 0:
+    if n == 0:
+        return transport, auth_triggered
+    g = state.graph
+    has_out_edges = len(g.out_dst) > 0
+    has_auth_idx = g.auth_doc_witness is not None and len(g.auth_doc_witness) > 0
+    if not has_out_edges and not has_auth_idx:
         return transport, auth_triggered
 
     q = unit_norm(query)
@@ -1212,44 +1415,100 @@ def transport_score_v2(
     eta_bind = float(weights.eta_bind[0])
     eta_dir = float(weights.eta_dir[0])
     lam = weights.lambda_rel.astype(np.float32)
-    g = state.graph
 
-    # Precompute dense scores on touched targets cleanly via direct_scores.
-    for s_idx, sw in zip(seeds, seed_w, strict=True):
+    seed_f = state.take_f(seeds)
+    seed_zo = state.take_z_out(seeds)
+
+    for si, (s_idx, sw) in enumerate(zip(seeds, seed_w, strict=True)):
         s = int(s_idx)
-        r_need = unit_norm_nz(q_hop2 - state.f_id[s] @ weights.w_sub)
+        r_need = unit_norm_nz(q_hop2 - seed_f[si] @ weights.w_sub)
         # 1. Propagate along directed outgoing edges (s --r--> t).
         e0, e1 = int(g.out_indptr[s]), int(g.out_indptr[s + 1])
         if e1 > e0:
             dsts = g.out_dst[e0:e1]
             rels = g.out_rel[e0:e1]
             wts = g.out_weight[e0:e1].astype(np.float32)
-            res_align = np.maximum(0.0, state.z_in[dsts] @ r_need)
+            dst_zi = state.take_z_in(dsts)
+            res_align = np.maximum(0.0, dst_zi @ r_need)
             dir_align = np.maximum(0.0, direct_scores[dsts])
             for k_e in range(len(dsts)):
                 t = int(dsts[k_e])
                 r_type = int(rels[k_e])
-                bind = max(0.0, float((state.z_out[s] @ weights.m_bind[r_type]) @ state.z_in[t]))
+                bind = max(0.0, float((seed_zo[si] @ weights.m_bind[r_type]) @ dst_zi[k_e]))
                 compat = float(res_align[k_e]) + eta_bind * bind + eta_dir * float(dir_align[k_e])
                 if r_type == REL_AUTHORITY:
                     compat += 0.50
                     auth_triggered[t] = True
                 transport[t] += float(sw) * float(lam[r_type]) * float(wts[k_e]) * compat
 
-        # 2. Incoming AUTHORITY witnesses: if s is superseded by t_new (t_new --AUTHORITY--> s),
-        #    immediately surface t_new as a mandatory authority witness!
-        ie0, ie1 = int(g.in_indptr[s]), int(g.in_indptr[s + 1])
-        if ie1 > ie0:
-            in_rels = g.in_rel[ie0:ie1]
-            if (in_rels == REL_AUTHORITY).any():
-                in_srcs = g.in_src[ie0:ie1]
-                in_wts = g.in_weight[ie0:ie1].astype(np.float32)
-                for k_e in range(len(in_srcs)):
-                    if int(in_rels[k_e]) == REL_AUTHORITY:
-                        t_new = int(in_srcs[k_e])
-                        auth_triggered[t_new] = True
-                        transport[t_new] += float(sw) * float(lam[REL_AUTHORITY]) * float(in_wts[k_e]) * 1.5
+        # 2. Document-lineage incoming AUTHORITY witnesses: if ANY span (header OR body!) of an
+        #    obsolete document is a seed, surface its active superseding witness t_new immediately!
+        surfaced_for_seed: set[int] = set()
+        for t_new, wt_a in g.authority_witnesses_for_doc(int(g.doc_indices[s])):
+            if t_new != s:
+                auth_triggered[t_new] = True
+                transport[t_new] += float(sw) * float(lam[REL_AUTHORITY]) * float(wt_a) * 1.5
+                surfaced_for_seed.add(t_new)
+        if g.in_indptr is not None and g.in_rel is not None and g.in_src is not None and g.in_weight is not None:
+            ie0, ie1 = int(g.in_indptr[s]), int(g.in_indptr[s + 1])
+            if ie1 > ie0:
+                in_rels = g.in_rel[ie0:ie1]
+                if (in_rels == REL_AUTHORITY).any():
+                    in_srcs = g.in_src[ie0:ie1]
+                    in_wts = g.in_weight[ie0:ie1].astype(np.float32)
+                    for k_e in range(len(in_srcs)):
+                        if int(in_rels[k_e]) == REL_AUTHORITY:
+                            t_new = int(in_srcs[k_e])
+                            if t_new not in surfaced_for_seed:
+                                auth_triggered[t_new] = True
+                                transport[t_new] += float(sw) * float(lam[REL_AUTHORITY]) * float(in_wts[k_e]) * 1.5
     return transport, auth_triggered
+
+
+def metered_slate_base(
+    slate_indices: np.ndarray,
+    direct_scores: np.ndarray,
+    transport_scores: np.ndarray,
+    channels: dict[int, str],
+) -> np.ndarray:
+    """Compute monotone-calibrated cosine-scale base scores preserving metered-union reachability.
+
+    Direct candidates receive direct_scores + 0.25*transport_scores. Metered authority_witness and
+    transport candidates receive max(raw, interpolated surrounding direct envelope) so:
+      - At w_set_rank == 0 (WSP init), set_relation_readout_np preserves metered union & unbounded reach.
+      - When w_set_rank != 0 (trained), h_set @ w_set_rank directly reorders the served top-K slate.
+    """
+    k = len(slate_indices)
+    if k == 0:
+        return np.empty(0, dtype=np.float32)
+    raw = (direct_scores[slate_indices] + 0.25 * transport_scores[slate_indices]).astype(np.float32)
+    is_direct = np.array([channels.get(int(row), "direct") == "direct" for row in slate_indices], dtype=bool)
+    if is_direct.all() or not is_direct.any():
+        return raw
+
+    out = raw.copy()
+    dir_pos = np.flatnonzero(is_direct)
+    for j in range(k):
+        if is_direct[j]:
+            continue
+        # Find nearest surrounding direct slots in the metered slate.
+        prev_candidates = dir_pos[dir_pos < j]
+        next_candidates = dir_pos[dir_pos > j]
+        if len(prev_candidates) and len(next_candidates):
+            p = int(prev_candidates[-1])
+            q = int(next_candidates[0])
+            frac = float(j - p) / float(q - p)
+            hi = float(direct_scores[slate_indices[p]])
+            lo = float(direct_scores[slate_indices[q]])
+            anchor = hi - frac * max(hi - lo, 1e-4)
+        elif len(prev_candidates):
+            p = int(prev_candidates[-1])
+            anchor = float(direct_scores[slate_indices[p]]) - 1e-3 * float(j - p)
+        else:
+            q = int(next_candidates[0])
+            anchor = float(direct_scores[slate_indices[q]]) + 1e-3 * float(q - j)
+        out[j] = np.float32(max(float(raw[j]), anchor))
+    return out
 
 
 def merge_direct_and_transport(
@@ -1336,14 +1595,14 @@ def set_relation_readout_np(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Cross-candidate 1-layer Set-Relation Attention over top-K admitted candidates (NumPy).
 
-    Mirrors JointReaderV2.set_readout() bit-for-bit in float32.
+    Mirrors JointReaderV2.set_readout() bit-for-bit in float32 and works on packed int8 StateV2.
     Returns (calibrated_logits[K], auth_logits[K, 3], set_hidden[K, R]).
     """
     k = len(slate_indices)
     if k == 0:
         return np.empty(0, dtype=np.float32), np.empty((0, 3), dtype=np.float32), np.empty((0, weights.w_id.shape[1]), dtype=np.float32)
 
-    h0 = unit_norm_nz(state.f_id[slate_indices] + 0.5 * state.z_out[slate_indices] + 0.5 * state.z_in[slate_indices])
+    h0 = unit_norm_nz(state.take_f(slate_indices) + 0.5 * state.take_z_out(slate_indices) + 0.5 * state.take_z_in(slate_indices))
     q_s = h0 @ weights.w_set_q  # (K, H)
     k_s = h0 @ weights.w_set_k  # (K, H)
     v_s = h0 @ weights.w_set_v  # (K, H)
@@ -1387,14 +1646,17 @@ def score_terms_v2(
     """Zero-collision semantic term scoring over exact terms attached to selected occurrences."""
     if not lexicon.vocab or len(order) == 0:
         return []
+    rows_arr = np.asarray([int(r) for r in order], dtype=np.int64)
+    zo_rows = state.take_z_out(rows_arr)
+    zi_rows = state.take_z_in(rows_arr)
+    vocab_n = len(lexicon.vocab)
     scored: dict[str, tuple[float, int]] = {}
-    for rank_pos, row in enumerate(order):
-        r_idx = int(row)
-        tids = lexicon.unit_terms[r_idx]
-        valid = tids[tids >= 0]
+    for rank_pos, r_idx in enumerate(rows_arr):
+        tids = lexicon.unit_terms[int(r_idx)].astype(np.int64)
+        valid = tids[(tids >= 0) & (tids < vocab_n)]
         if len(valid) == 0:
             continue
-        ctx = unit_norm_nz(q_proj + state.z_out[r_idx] + state.z_in[r_idx])
+        ctx = unit_norm_nz(q_proj + zo_rows[rank_pos] + zi_rows[rank_pos])
         proj_ctx = ctx @ weights.w_term  # (R,)
         dots = lexicon.term_proto[valid] @ proj_ctx
         for tid, dot_v in zip(valid, dots, strict=True):
@@ -1414,14 +1676,23 @@ def rank_v2(
     *,
     num_seeds: int = 16,
     direct_per_transport: int = 3,
+    slate_k: int = 32,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[int, str], np.ndarray]:
-    """Full V2 ranking: Direct + Masked Context -> Directed Transport -> Metered Union."""
+    """Full V2 ranking: Direct + Masked Context -> Directed Transport -> Metered Union -> Set Rerank."""
     dir_scores, q_proj = direct_score_v2(query, state, weights)
     tr_scores, auth_trig = transport_score_v2(query, dir_scores, state, weights, num_seeds=num_seeds)
     order, channels = merge_direct_and_transport(
         dir_scores, tr_scores, auth_trig, state.keys,
         direct_per_transport=direct_per_transport,
     )
+    if slate_k > 1 and len(order) > 1 and np.any(weights.w_set_rank != 0.0):
+        k_eff = min(slate_k, len(order))
+        slate = order[:k_eff]
+        base = metered_slate_base(slate, dir_scores, tr_scores, channels)
+        cal_logits, _, _ = set_relation_readout_np(slate, base, state, weights)
+        rerank = np.lexsort((state.keys[slate], -cal_logits))
+        order = order.copy()
+        order[:k_eff] = slate[rerank]
     return order, dir_scores, tr_scores, channels, q_proj
 
 
