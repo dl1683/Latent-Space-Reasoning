@@ -27,15 +27,11 @@ def _canonical(pin: AtlasSnapshot) -> AtlasSnapshot:
 
 
 @torch.no_grad()
-def propose_global_refresh(
+def _propose_global_refresh(
     atlas: ICAEAtlas, pin: AtlasSnapshot, *, steps: int = 2, blend: float = 0.25,
+    query: str | None = None,
 ) -> AtlasSnapshot:
-    """Re-encode global + detail states, updating ONLY the global slots.
-
-    No source text, query, generated IDs, or new weights enter this operation.
-    The source manifest and local detail bank remain fixed. Each step consumes
-    the previous step's global state; blending limits but does not bound drift.
-    """
+    """Refresh slots from retained state, optionally conditioned on a query."""
     if steps < 2 or not 0 < blend <= 1:
         raise ValueError("need at least two steps and 0 < blend <= 1")
     if atlas.training or pin.encoder_mode != "joint" or not pin.reader_revision:
@@ -48,11 +44,17 @@ def propose_global_refresh(
         raise ValueError("global slot geometry mismatch")
     if not torch.isfinite(parent.global_slots).all() or not torch.isfinite(parent.detail_vectors).all():
         raise ValueError("non-finite parent pin")
-    total = 2 * n + len(parent.detail_vectors)
+    query_ids = [] if query is None else atlas._prompt_ids(query)
+    if query is not None and not query_ids:
+        raise ValueError("empty query token sequence")
+    total = 2 * n + len(parent.detail_vectors) + len(query_ids)
     maximum = getattr(atlas.backbone.config, "max_position_embeddings", None)
     if maximum is not None and total > maximum:
         raise ValueError("refresh exceeds backbone context")
-    dtype = atlas.backbone.get_input_embeddings().weight.dtype
+    embedding = atlas.backbone.get_input_embeddings()
+    dtype = embedding.weight.dtype
+    query_embed = (embedding(torch.tensor(query_ids, device=atlas.device, dtype=torch.long))
+                   if query_ids else embedding.weight[:0])
     g = parent.global_slots.to(atlas.device, torch.float32)
     d = parent.detail_vectors.to(atlas.device, torch.float32)
     types = torch.cat([torch.zeros(n, device=atlas.device, dtype=torch.long),
@@ -62,7 +64,7 @@ def propose_global_refresh(
     mask = torch.ones((1, total), device=atlas.device, dtype=torch.long)
     for _ in range(steps):
         mem = atlas.memory_adapter(torch.cat([g, d], dim=0) + typed).to(dtype=dtype)
-        states = atlas._encoder_hidden(torch.cat([mem, queries], dim=0).unsqueeze(0), mask)
+        states = atlas._encoder_hidden(torch.cat([mem, query_embed, queries], dim=0).unsqueeze(0), mask)
         proposal = states[0, -n:].float()
         if proposal.shape != g.shape or not torch.isfinite(proposal).all():
             raise ValueError("invalid refresh state")
@@ -72,6 +74,38 @@ def propose_global_refresh(
         raise ValueError("refresh overflows persisted dtype")
     candidate.validate()
     return candidate
+
+
+def propose_global_refresh(
+    atlas: ICAEAtlas, pin: AtlasSnapshot, *, steps: int = 2, blend: float = 0.25,
+) -> AtlasSnapshot:
+    """Query-blind maintenance candidate; no corpus replay or generated tokens."""
+    return _propose_global_refresh(atlas, pin, steps=steps, blend=blend)
+
+
+def orient_iterated(
+    atlas: ICAEAtlas, query: str, pin: AtlasSnapshot, *, steps: int = 2,
+    blend: float = 0.25, query_conditioned: bool = True, **orient_kwargs,
+) -> dict:
+    """Opt-in development reader: transient query-conditioned slot updates.
+
+    A matched query-blind control uses the same number of encoder passes.
+    The final ordinary orient() is the only decoding step. Neither path writes
+    to the persistent pin. This is untrained latent recurrence, not a quality
+    claim or a replacement for fixed-pin orient().
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be nonempty")
+    working = _propose_global_refresh(
+        atlas, pin, steps=steps, blend=blend,
+        query=query if query_conditioned else None,
+    )
+    # The caller verifies sources against the original persistent pin; the
+    # ephemeral working state preserves its exact source/locator mapping.
+    return {**atlas.orient(query, working, **orient_kwargs),
+            "parent_snapshot_id": pin.snapshot_id,
+            "working_snapshot_id": working.snapshot_id,
+            "latent_steps": steps, "query_conditioned": query_conditioned}
 
 
 @dataclass(frozen=True)
