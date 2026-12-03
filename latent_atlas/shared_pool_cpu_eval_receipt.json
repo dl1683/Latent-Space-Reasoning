@@ -1,0 +1,682 @@
+{
+  "arms": {
+    "bge_fulltext_roundrobin": {
+      "macro_gold_byte_coverage": 0.10514835777041925,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    "bge_iterative_context": {
+      "macro_gold_byte_coverage": 0.3101069725256292,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    "bge_window_instructed": {
+      "macro_gold_byte_coverage": 0.28651064549790795,
+      "macro_gold_span_recall": 0.041666666666666664,
+      "micro_gold_span_recall": 0.07142857142857142,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    "bge_window_plain": {
+      "macro_gold_byte_coverage": 0.21891157789884033,
+      "macro_gold_span_recall": 0.041666666666666664,
+      "micro_gold_span_recall": 0.07142857142857142,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    "bm25_sparse_signature_2hop": {
+      "macro_gold_byte_coverage": 0.20736279019130135,
+      "macro_gold_span_recall": 0.08333333333333333,
+      "micro_gold_span_recall": 0.07142857142857142,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    "bm25_window": {
+      "macro_gold_byte_coverage": 0.0910503490355018,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    }
+  },
+  "bge_fulltext_chunk_count": 60,
+  "bge_fulltext_max_source_tokens": 486,
+  "bge_model_snapshot": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+  "bm25_budget_curve": [
+    {
+      "budget": 1,
+      "macro_gold_byte_coverage": 0.04505334930289723,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 2,
+      "macro_gold_byte_coverage": 0.07526087535129126,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 4,
+      "macro_gold_byte_coverage": 0.07526087535129126,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 8,
+      "macro_gold_byte_coverage": 0.0910503490355018,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 16,
+      "macro_gold_byte_coverage": 0.1527034655666671,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 32,
+      "macro_gold_byte_coverage": 0.3129340516847568,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 64,
+      "macro_gold_byte_coverage": 0.41399271524342035,
+      "macro_gold_span_recall": 0.0,
+      "micro_gold_span_recall": 0.0,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    },
+    {
+      "budget": 128,
+      "macro_gold_byte_coverage": 0.5815412014378093,
+      "macro_gold_span_recall": 0.20833333333333334,
+      "micro_gold_span_recall": 0.21428571428571427,
+      "queries": 6,
+      "queries_all_spans_covered": 0,
+      "total_gold_spans": 14
+    }
+  ],
+  "bm25_rank_depth": [
+    {
+      "bm25_prefix_for_full_query": 159,
+      "bm25_prefix_per_span": [
+        156,
+        159
+      ],
+      "joint_minimum_from_oracle": 5,
+      "query_index": 1,
+      "row_hash": "400d7fa8d79eda45f02fc12d"
+    },
+    {
+      "bm25_prefix_for_full_query": 315,
+      "bm25_prefix_per_span": [
+        315,
+        268
+      ],
+      "joint_minimum_from_oracle": 6,
+      "query_index": 2,
+      "row_hash": "97485a66a243dae7cf9aca2d"
+    },
+    {
+      "bm25_prefix_for_full_query": 316,
+      "bm25_prefix_per_span": [
+        289,
+        263,
+        316,
+        84
+      ],
+      "joint_minimum_from_oracle": 13,
+      "query_index": 3,
+      "row_hash": "e88d008dbcdc1fa13b569d35"
+    },
+    {
+      "bm25_prefix_for_full_query": 137,
+      "bm25_prefix_per_span": [
+        137,
+        128
+      ],
+      "joint_minimum_from_oracle": 6,
+      "query_index": 4,
+      "row_hash": "f42f846e2545b36978b3be22"
+    },
+    {
+      "bm25_prefix_for_full_query": 141,
+      "bm25_prefix_per_span": [
+        122,
+        141
+      ],
+      "joint_minimum_from_oracle": 4,
+      "query_index": 5,
+      "row_hash": "ccbcf46da41f93eae536936d"
+    },
+    {
+      "bm25_prefix_for_full_query": 345,
+      "bm25_prefix_per_span": [
+        345,
+        189
+      ],
+      "joint_minimum_from_oracle": 6,
+      "query_index": 6,
+      "row_hash": "ee10e572c0919b678db753a3"
+    }
+  ],
+  "dataset_revision": "73ef86d097d97c56bf2fc96db34d5abfc6156cef",
+  "detail_token_width": 16,
+  "detail_window_count": 382,
+  "device": "cpu",
+  "geometry": {
+    "individual_spans_feasible": 14,
+    "interpretation": "gold-label evaluation upper bound under unit-cost valid pointers; not a ranker",
+    "per_query": [
+      {
+        "joint_feasible_at_budget": true,
+        "joint_min_opens": 5,
+        "per_span_min_opens": [
+          3,
+          2
+        ],
+        "query_index": 1,
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      },
+      {
+        "joint_feasible_at_budget": true,
+        "joint_min_opens": 6,
+        "per_span_min_opens": [
+          3,
+          3
+        ],
+        "query_index": 2,
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      },
+      {
+        "joint_feasible_at_budget": false,
+        "joint_min_opens": 13,
+        "per_span_min_opens": [
+          3,
+          4,
+          4,
+          2
+        ],
+        "query_index": 3,
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      },
+      {
+        "joint_feasible_at_budget": true,
+        "joint_min_opens": 6,
+        "per_span_min_opens": [
+          3,
+          3
+        ],
+        "query_index": 4,
+        "row_hash": "f42f846e2545b36978b3be22",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      },
+      {
+        "joint_feasible_at_budget": true,
+        "joint_min_opens": 4,
+        "per_span_min_opens": [
+          2,
+          2
+        ],
+        "query_index": 5,
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      },
+      {
+        "joint_feasible_at_budget": true,
+        "joint_min_opens": 6,
+        "per_span_min_opens": [
+          3,
+          3
+        ],
+        "query_index": 6,
+        "row_hash": "ee10e572c0919b678db753a3",
+        "unreachable_span_count": 0,
+        "unreachable_span_indices": []
+      }
+    ],
+    "query_count_joint_feasible": 5,
+    "unreachable_span_count": 0
+  },
+  "input_sha256": {
+    "baseline_jsonl": "0a83598d1c17163471de4315159827dde33c557cdba8253044375de17cc05202",
+    "runner": "16f8faec61e5c903d24efdcdd65ee2d1032556a906159d19f2166d3cd154cef4",
+    "validation_parquet": "408e2dbb28edc6c8b9ca3ba0c94d4fc7bf17ffb923766593a3a7f546ab4cba59"
+  },
+  "label": "Exploratory CPU-only shared-pool controls; not an Atlas result or holdout",
+  "open_budget": 8,
+  "per_query": {
+    "bge_fulltext_roundrobin": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09090909090909091,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2869198312236287,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.0,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2530612244897959,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "verified_open_count": 8
+      }
+    ],
+    "bge_iterative_context": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.3699186991869919,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.27972027972027974,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2869198312236287,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.0,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2824074074074074,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09473684210526316,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.5469387755102041,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "verified_open_count": 8
+      }
+    ],
+    "bge_window_instructed": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.5804195804195804,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.5084388185654009,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.25,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2824074074074074,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09473684210526316,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2530612244897959,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "verified_open_count": 8
+      }
+    ],
+    "bge_window_plain": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.17482517482517482,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.5084388185654009,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.25,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2824074074074074,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09473684210526316,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2530612244897959,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "verified_open_count": 8
+      }
+    ],
+    "bm25_sparse_signature_2hop": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "hop1_open_count": 4,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "signature_term_count": 7,
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09090909090909091,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "hop1_open_count": 4,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "signature_term_count": 6,
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.10759493670886076,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.0,
+        "hop1_open_count": 4,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "signature_term_count": 1,
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2824074074074074,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "hop1_open_count": 4,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "signature_term_count": 6,
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "hop1_open_count": 4,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "signature_term_count": 7,
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.763265306122449,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.5,
+        "hop1_open_count": 4,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "signature_term_count": 8,
+        "verified_open_count": 8
+      }
+    ],
+    "bm25_window": [
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 1,
+        "question_hash": "345d4a03df4d6bdae6320772",
+        "row_hash": "400d7fa8d79eda45f02fc12d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09090909090909091,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 2,
+        "question_hash": "b5e32648374100caa9fa60ff",
+        "row_hash": "97485a66a243dae7cf9aca2d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.10759493670886076,
+        "gold_span_count": 4,
+        "gold_span_recall": 0.0,
+        "query_index": 3,
+        "question_hash": "6a43487202412217d5f75a33",
+        "row_hash": "e88d008dbcdc1fa13b569d35",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.0,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 4,
+        "question_hash": "dd41133c9a8d2c7b6a338ffa",
+        "row_hash": "f42f846e2545b36978b3be22",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.09473684210526316,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 5,
+        "question_hash": "6252a653a15138c5e664a1a1",
+        "row_hash": "ccbcf46da41f93eae536936d",
+        "verified_open_count": 8
+      },
+      {
+        "all_gold_spans_covered": false,
+        "gold_byte_coverage": 0.2530612244897959,
+        "gold_span_count": 2,
+        "gold_span_recall": 0.0,
+        "query_index": 6,
+        "question_hash": "e51e9c8220839fe3c8d4a72e",
+        "row_hash": "ee10e572c0919b678db753a3",
+        "verified_open_count": 8
+      }
+    ]
+  },
+  "pool_token_count": 5769,
+  "privacy": "Metrics and opaque hashes only; source and question text are not written.",
+  "python_version": "3.13.14",
+  "query_count": 6,
+  "qwen_tokenizer_snapshot": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "selection_protocol": "first N rows listed in the stored baseline JSONL; this is a baseline-selected validation subset, not a fresh holdout",
+  "source_count": 60,
+  "torch_threads": 2,
+  "torch_version": "2.12.0+cu130",
+  "transformers_version": "5.12.1"
+}
