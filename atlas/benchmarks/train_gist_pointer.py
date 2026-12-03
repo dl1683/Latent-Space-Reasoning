@@ -417,8 +417,8 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
         bursts: list[dict[str, Any]] = []
         in_burst = [False]
         idle_acc = [0.0]
-        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
+                                 soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
         model = gm = opt = params = plist = slots = slot_chunks = mem = ul = sl = loss = q_losses = banks = None
         cpu_emb = g = p = gnorm = None
@@ -472,9 +472,20 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             # Closed-form WSP manifold warm-start on train-only units before step 0
             warm_world = make_multi_query_world("train", 9999, seed=args.seed, n_units=args.frontier_k,
                                                 count_tokens=count)
-            wsp_chk = (lambda: guard.checkpoint("ptr_wsp_batch")) if guard is not None else None
+
+            def wsp_chk() -> None:
+                if guard is None:
+                    return
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    if dt > 0.0:
+                        time.sleep(dt)
+                        idle_acc[0] += dt
+                _sync_pace(guard, device, sync=False, idle=idle_acc)
+
             with _maybe_burst(guard, "ptr_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
-                wsp_warm = gm.warm_start_manifold(warm_world.units, batch_size=4, checkpoint_fn=wsp_chk)
+                wsp_warm = gm.warm_start_manifold(warm_world.units, batch_size=2, checkpoint_fn=wsp_chk)
             step0_path = run_dir / "adapter_step0.safetensors"
             with _maybe_burst(guard, "ptr_step0_io", 0.0, bursts, active=in_burst, idle=idle_acc):
                 init_sha = gm.adapter_sha256()
@@ -823,8 +834,8 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
         bursts: list[dict[str, Any]] = []
         in_burst = [False]
         idle_acc = [0.0]
-        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
+                                 soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
 
         # ---- CPU-only corpus load + Tier-0 frontiers (zero GPU)
@@ -943,9 +954,20 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
 
             # WSP warm-start on train-only frontier units (no dev leakage)
             tr_only_uids = sorted({uid for f in tr_frontiers for uid in f["unit_ids"]})[:32]
-            wsp_chk = (lambda: guard.checkpoint("code_wsp_batch")) if guard is not None else None
+
+            def wsp_chk() -> None:
+                if guard is None:
+                    return
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    if dt > 0.0:
+                        time.sleep(dt)
+                        idle_acc[0] += dt
+                _sync_pace(guard, device, sync=False, idle=idle_acc)
+
             with _maybe_burst(guard, "code_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
-                wsp_warm = gm.warm_start_manifold([uid_texts[u] for u in tr_only_uids], batch_size=4,
+                wsp_warm = gm.warm_start_manifold([uid_texts[u] for u in tr_only_uids], batch_size=2,
                                                   checkpoint_fn=wsp_chk)
             step0_path = run_dir / "adapter_step0.safetensors"
             with _maybe_burst(guard, "code_step0_io", 0.0, bursts, active=in_burst, idle=idle_acc):

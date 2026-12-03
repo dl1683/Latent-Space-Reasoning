@@ -866,7 +866,9 @@ class GistMemory:
             non_empty = [ids for ids in all_ids if ids]
             if not non_empty:
                 raise ValueError("warm_start_manifold texts tokenized to empty")
-            flat_embs = torch.cat([self.embed_ids(ids).float().cpu() for ids in non_empty], dim=0)
+            flat_ids = [i for ids in non_empty for i in ids]
+            flat_embs = self.embed_ids(flat_ids).cpu().float()
+            cpu_rows = list(torch.split(flat_embs, [len(ids) for ids in non_empty], dim=0))
             if int(flat_embs.shape[0]) >= self.n_slots:
                 pick = torch.linspace(0, int(flat_embs.shape[0]) - 1, self.n_slots).long()
                 mq = flat_embs[pick]
@@ -881,21 +883,20 @@ class GistMemory:
             for b in range(0, len(non_empty), bsz):
                 if checkpoint_fn is not None:
                     checkpoint_fn()
-                chunk_ids = non_empty[b : b + bsz]
-                rows = [self.embed_ids(ids) for ids in chunk_ids]
-                lens = [int(r.shape[0]) for r in rows]
+                chunk_cpu = cpu_rows[b : b + bsz]
+                lens = [int(r.shape[0]) for r in chunk_cpu]
                 total = max(lens) + self.n_slots
                 batch = torch.stack([
-                    torch.cat([r, mem_t, r.new_zeros((total - n - self.n_slots, self.hidden_size))], dim=0)
-                    for r, n in zip(rows, lens)
+                    torch.cat([r.to(self.device, self.dtype), mem_t,
+                               mem_t.new_zeros((total - n - self.n_slots, self.hidden_size))], dim=0)
+                    for r, n in zip(chunk_cpu, lens)
                 ], dim=0)
                 with fused_sdpa(self.device):
                     hs = self.model.model(inputs_embeds=batch, use_cache=False).last_hidden_state
                 idx = torch.tensor(lens, device=self.device).unsqueeze(1) + torch.arange(self.n_slots, device=self.device)
                 sel = torch.gather(hs, 1, idx.unsqueeze(-1).expand(-1, -1, self.hidden_size)).float().cpu()
                 raw_h.append(sel.reshape(-1, self.hidden_size))
-                for r in rows:
-                    rf = r.float().cpu()
+                for rf in chunk_cpu:
                     chunks = torch.tensor_split(rf, min(self.n_slots, int(rf.shape[0])))
                     pooled = torch.stack([c.mean(dim=0) for c in chunks], dim=0)
                     if int(pooled.shape[0]) < self.n_slots:

@@ -291,8 +291,11 @@ class GpuThermalGuard:
         self.cooldown_pauses += 1
         waited = 0.0
         while waited < max_wait_s:
-            time.sleep(float(sleep_s))
-            waited += float(sleep_s)
+            step = min(float(sleep_s), max_wait_s - waited)
+            if step <= 0.0:
+                break
+            time.sleep(step)
+            waited += step
             t = self.checkpoint("pace_cool_wait")
             if t.temp_c <= self.resume_temp_c:
                 return

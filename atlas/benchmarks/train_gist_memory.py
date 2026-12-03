@@ -1031,8 +1031,8 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     idle_acc = [0.0]
     guard = None
     if device.type == "cuda":
-        guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+        guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
+                                soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
     model = gm = opt = sopt = params = soft = banks = emb_cache = untrained_sep = None
     completed_ok = False
     try:
@@ -1441,8 +1441,8 @@ def run_raw_oracle_check(args: argparse.Namespace) -> dict[str, Any]:
         bursts: list[dict[str, Any]] = []
         in_burst = [False]
         idle_acc = [0.0]
-        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
+                                 soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
         model = gm = None
         completed_ok = False
@@ -1483,9 +1483,20 @@ def run_raw_oracle_check(args: argparse.Namespace) -> dict[str, Any]:
 
             # Also verify WSP manifold warm-start cosine gain on 16 train units (no heldout leakage)
             train_texts = [u for i in range(2) for u in make_episode("train", i, seed=args.seed, count_tokens=count).units]
-            wsp_chk = (lambda: guard.checkpoint("oracle_wsp_batch")) if guard is not None else None
+
+            def wsp_chk() -> None:
+                if guard is None:
+                    return
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    if dt > 0.0:
+                        time.sleep(dt)
+                        idle_acc[0] += dt
+                _sync_pace(guard, device, sync=False, idle=idle_acc)
+
             with _maybe_burst(guard, "oracle_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
-                wsp_info = gm.warm_start_manifold(train_texts, batch_size=4, checkpoint_fn=wsp_chk)
+                wsp_info = gm.warm_start_manifold(train_texts, batch_size=2, checkpoint_fn=wsp_chk)
 
             decode_chk = (lambda: guard.checkpoint("decode_chunk")) if guard is not None else None
             arm_specs = (
