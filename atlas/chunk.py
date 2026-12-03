@@ -35,6 +35,8 @@ class RawUnit:
     byte_end: int
     sha256: str
     text: str
+    line_start: int = 0  # 1-indexed inclusive line span (0 = unknown)
+    line_end: int = 0
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -83,6 +85,12 @@ def _find_split_point(data: bytes, start: int, target_end: int, min_end: int) ->
     return end
 
 
+def _line_end(line_start: int, span: bytes) -> int:
+    """Inclusive 1-indexed last line of span; a trailing newline ends its own line."""
+    nl = span.count(b"\n")
+    return line_start + nl - (1 if nl > 0 and span.endswith(b"\n") else 0)
+
+
 def chunk_bytes(
     source_id: str,
     data: bytes,
@@ -111,11 +119,14 @@ def chunk_bytes(
                 byte_end=n,
                 sha256=sha256_bytes(data),
                 text=data.decode("utf-8", errors="replace"),
+                line_start=1,
+                line_end=_line_end(1, data),
             )
         ]
 
     units: list[RawUnit] = []
     start = 0
+    line_base, line_pos = 1, 0  # running newline count avoids O(n^2) rescans
     while start < n:
         if n - start <= max_bytes:
             end = n
@@ -126,6 +137,8 @@ def chunk_bytes(
             if end <= start:
                 end = target_end
         span = data[start:end]
+        line_base += data.count(b"\n", line_pos, start)
+        line_pos = start
         units.append(
             RawUnit(
                 source_id=source_id,
@@ -134,6 +147,8 @@ def chunk_bytes(
                 byte_end=end,
                 sha256=sha256_bytes(span),
                 text=span.decode("utf-8", errors="replace"),
+                line_start=line_base,
+                line_end=_line_end(line_base, span),
             )
         )
         if end >= n:

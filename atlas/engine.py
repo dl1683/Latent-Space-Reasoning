@@ -383,13 +383,30 @@ def signature_clue(
     state: _EnginePinState, pointers: Sequence[Pointer], query: str, *, n_terms: int = 12
 ) -> str:
     """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
-    `pointers` (query tokens excluded), tie-broken by `(-weight, term)`."""
+    `pointers` (query tokens excluded), tie-broken by `(-weight, term)`.
+
+    On corpora of >= 20 active units, corpus-frequent boilerplate terms (posting count above
+    `max(12, 15% of active units)`) are skipped; if every candidate is skipped, the unfiltered
+    terms are used instead."""
     q_toks = set(tokenize_generic(query))
     agg: Counter[str] = Counter()
     for p in pointers:
         for term, w in state.sparse_signatures[p.unit_id].items():
             if term not in q_toks:
                 agg[term] += float(w)
+    n_act = state.n_active
+    if n_act >= 20:
+        df_cap = max(12, int(0.15 * n_act))
+        # Check both posting length AND uncapped epoch IDF (catches high-DF boilerplate whose
+        # postings were capped at per-source limits).
+        idf_floor = math.log((max(state.epoch_unit_count, n_act) + 1.0) / (df_cap + 1.0)) + 1.0
+        kept = Counter({
+            t: w for t, w in agg.items()
+            if _posting_len(state.postings, t) <= df_cap
+            and state.idf_epoch.get(t, idf_floor + 1.0) >= idf_floor
+        })
+        if kept:
+            agg = kept
     top = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))[: max(int(n_terms), 0)]
     return " ".join(t for t, _ in top)
 
@@ -767,14 +784,20 @@ class Atlas:
 
     def __init__(
         self,
-        snapshot: AtlasSnapshot,
-        encoder: Encoder,
+        snapshot: AtlasSnapshot | None = None,
+        encoder: Encoder | None = None,
         *,
         reader_fn: Callable[[str, OrientationResult], str] | None = None,
         kv_store: KvBankStore | None = None,
         kv_reader: NativeKvReader | None = None,
         kv_dir: str | Path | None = None,
     ) -> None:
+        if snapshot is None:
+            # Fresh empty atlas; grow it with maintain(add_or_edit_sources=...).
+            encoder = encoder or HashingEncoder(dim=256)
+            snapshot = AtlasSnapshot(dim=encoder.dim, encoder_id=encoder.model_id)
+        elif encoder is None:
+            raise TypeError("Atlas(snapshot, encoder): an existing snapshot needs its encoder")
         self.snapshot = snapshot
         self.encoder = encoder
         # Optional co-evolved local latent reader hook (Milestone 2)
@@ -809,6 +832,50 @@ class Atlas:
         sources = iter_directory_sources(str(root_dir))
         snap = AtlasSnapshot.build_from_sources(sources, enc, **snapshot_kwargs)
         return cls(snap, enc)
+
+    @classmethod
+    def from_directory(
+        cls,
+        root: str | Path,
+        *,
+        encoder: Encoder | None = None,
+        atlas_dir: str | Path | None = None,
+        extensions: Sequence[str] | None = None,
+    ) -> "Atlas":
+        """Fresh atlas over every readable file under `root` via maintain(); optionally saved.
+
+        `extensions` (e.g. `[".py", ".md"]`, case-insensitive) restricts which files are ingested.
+        Fails closed if `atlas_dir` already holds a snapshot (use `Atlas.load` + `maintain` to
+        update an existing index with custody/KV revocation intact) or contains `root`.
+        """
+        root_p = Path(root).resolve()
+        if not root_p.is_dir():
+            raise ValueError(f"root {root_p} is not a directory")
+        exclude_prefix: str | None = None
+        if atlas_dir is not None:
+            adir_p = Path(atlas_dir).resolve()
+            if adir_p == root_p or root_p.is_relative_to(adir_p):
+                raise ValueError(f"atlas_dir {adir_p} must not equal or contain corpus root {root_p}")
+            if (adir_p / "manifest.json").exists():
+                raise FileExistsError(
+                    f"atlas_dir {adir_p} already contains a snapshot; load and call maintain() to update it"
+                )
+            if adir_p.is_relative_to(root_p):
+                exclude_prefix = adir_p.relative_to(root_p).as_posix() + "/"
+        sources = iter_directory_sources(str(root_p))
+        if exclude_prefix is not None:
+            sources = [(sid, data) for sid, data in sources if not sid.startswith(exclude_prefix)]
+        if extensions is not None:
+            exts = tuple(e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
+            sources = [(sid, data) for sid, data in sources if sid.lower().endswith(exts)]
+        atlas = cls(encoder=encoder)
+        if sources:
+            # rotate_epoch freezes IDF, centering, and moments over the first ingest
+            # (an empty snapshot has none to inherit).
+            atlas.maintain(add_or_edit_sources=sources, rotate_epoch=True)
+        if atlas_dir is not None:
+            atlas.save(atlas_dir)
+        return atlas
 
     @classmethod
     def load(

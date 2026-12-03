@@ -63,6 +63,8 @@ class Pointer:
     sha256: str
     epoch_id: int
     data_version: int
+    line_start: int = 0  # 1-indexed inclusive line span (0 = unknown); not part of the binding
+    line_end: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -475,6 +477,8 @@ class AtlasSnapshot:
         self._p_ver = np.zeros(0, dtype=np.int32)
         self._p_b0 = np.zeros(0, dtype=np.int64)
         self._p_b1 = np.zeros(0, dtype=np.int64)
+        self._p_lstart = np.zeros(0, dtype=np.int32)
+        self._p_lend = np.zeros(0, dtype=np.int32)
         self._p_sha = np.zeros(0, dtype="S64")
         self._p_epoch = np.zeros(0, dtype=np.int32)
         self._p_dv = np.zeros(0, dtype=np.int64)
@@ -564,6 +568,8 @@ class AtlasSnapshot:
             sha256=self._p_sha[i].decode("ascii"),
             epoch_id=int(self._p_epoch[i]),
             data_version=int(self._p_dv[i]),
+            line_start=int(self._p_lstart[i]),
+            line_end=int(self._p_lend[i]),
         )
 
     def _tokens_at(self, i: int) -> tuple[str, ...]:
@@ -612,6 +618,8 @@ class AtlasSnapshot:
         self._p_ver = _grow(self._p_ver, need)
         self._p_b0 = _grow(self._p_b0, need)
         self._p_b1 = _grow(self._p_b1, need)
+        self._p_lstart = _grow(self._p_lstart, need)
+        self._p_lend = _grow(self._p_lend, need)
         self._p_sha = _grow(self._p_sha, need, b"")
         self._p_epoch = _grow(self._p_epoch, need)
         self._p_dv = _grow(self._p_dv, need)
@@ -628,6 +636,8 @@ class AtlasSnapshot:
         self._p_ver[uid] = _intern(self._ver_names, self._ver_lookup, unit.source_version)
         self._p_b0[uid] = unit.byte_start
         self._p_b1[uid] = unit.byte_end
+        self._p_lstart[uid] = unit.line_start
+        self._p_lend[uid] = unit.line_end
         self._p_sha[uid] = sha
         self._p_epoch[uid] = self.epoch_id
         self._p_dv[uid] = data_version
@@ -1194,7 +1204,8 @@ class AtlasSnapshot:
         # Pre-size unit-level columns (amortized growth handles CSR payloads)
         for name, fill in (
             ("_active", False), ("_X", 0), ("_Zb", 0), ("_p_src", 0), ("_p_ver", 0),
-            ("_p_b0", 0), ("_p_b1", 0), ("_p_sha", b""), ("_p_epoch", 0), ("_p_dv", 0),
+            ("_p_b0", 0), ("_p_b1", 0), ("_p_lstart", 0), ("_p_lend", 0), ("_p_sha", b""),
+            ("_p_epoch", 0), ("_p_dv", 0),
             ("_adj_dst", -1), ("_adj_w", 0), ("_adj_len", 0),
         ):
             setattr(snap, name, _grow(getattr(snap, name), n, fill))
@@ -1258,9 +1269,9 @@ class AtlasSnapshot:
     def _ensure_writable(self) -> None:
         """Detach read-only memory maps before the first in-place mutation."""
         for name in (
-            "_active", "_X", "_Zb", "_p_src", "_p_ver", "_p_b0", "_p_b1", "_p_sha",
-            "_p_epoch", "_p_dv", "_mv_off", "_mvq", "_mvs", "_sig_off", "_sig_tid",
-            "_sig_w", "_tok_off", "_tok_tid", "_adj_dst", "_adj_w", "_adj_len",
+            "_active", "_X", "_Zb", "_p_src", "_p_ver", "_p_b0", "_p_b1", "_p_lstart",
+            "_p_lend", "_p_sha", "_p_epoch", "_p_dv", "_mv_off", "_mvq", "_mvs", "_sig_off",
+            "_sig_tid", "_sig_w", "_tok_off", "_tok_tid", "_adj_dst", "_adj_w", "_adj_len",
         ):
             arr = getattr(self, name)
             if not arr.flags.writeable:
@@ -1695,6 +1706,8 @@ class AtlasSnapshot:
                 "p_ver": self._p_ver[:n],
                 "p_b0": self._p_b0[:n],
                 "p_b1": self._p_b1[:n],
+                "p_lstart": self._p_lstart[:n],
+                "p_lend": self._p_lend[:n],
                 "p_sha": self._p_sha[:n],
                 "p_epoch": self._p_epoch[:n],
                 "p_dv": self._p_dv[:n],
@@ -1904,6 +1917,10 @@ class AtlasSnapshot:
         self._p_ver = col("p_ver")
         self._p_b0 = col("p_b0")
         self._p_b1 = col("p_b1")
+        # Older snapshots predate line spans: default to 0 ("unknown").
+        for name in ("p_lstart", "p_lend"):
+            setattr(self, f"_{name}", col(name) if (adir / f"{name}.npy").exists()
+                    else np.zeros(n, dtype=np.int32))
         self._p_sha = col("p_sha")
         self._p_epoch = col("p_epoch")
         self._p_dv = col("p_dv")
@@ -1976,6 +1993,8 @@ class AtlasSnapshot:
                 byte_end=int(pd["byte_end"]),
                 sha256=pd["sha256"],
                 text="",
+                line_start=int(pd.get("line_start", 0)),
+                line_end=int(pd.get("line_end", 0)),
             )
             a, b = int(mv_offsets[i]), int(mv_offsets[i + 1])
             uid = self._append_unit(
