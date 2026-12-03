@@ -39,6 +39,7 @@ from functools import cached_property
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -232,6 +233,117 @@ def compact_kv_bank_ragged_int8(
             "head_dim": int(k.shape[3]), "orig_len": mem_len, "sink_len": sink_len, "dtype": k.dtype}
 
 
+def _check_ragged_payload(packed: Mapping[str, Any], *, n_l: int, n_h: int, d: int, max_len: int,
+                          min_len: int = 0) -> Any:
+    """CPU schema gate for a flat ragged K/V payload (before any device transfer); returns lengths (long).
+
+    INT8 codec: k_q/v_q int8 [total, d] + finite, strictly positive FP16 k_s/v_s [total, 1]. Raw codec
+    (k_s = v_s = None): k_q/v_q finite floating [total, d] of `packed["dtype"]`. Every tensor must be on
+    CPU, the geometry positive and `dtype` one of fp16 / bf16 / fp32.
+    """
+    import torch
+
+    if min(int(n_l), int(n_h), int(d)) < 1:
+        raise ValueError(f"ragged geometry must be positive, got {(n_l, n_h, d)}")
+    if packed["dtype"] not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"ragged dtype must be float16/bfloat16/float32, got {packed['dtype']}")
+    tensors = [packed[n] for n in ("lengths", "k_q", "v_q", "k_s", "v_s") if torch.is_tensor(packed.get(n))]
+    if any(t.device.type != "cpu" for t in tensors):
+        raise ValueError("ragged payload tensors must be on CPU before transfer")
+    lengths = packed["lengths"]
+    if not torch.is_tensor(lengths) or lengths.dtype not in (torch.int32, torch.int64) or tuple(lengths.shape) != (n_l, n_h):
+        raise ValueError(f"ragged lengths must be an integer [{n_l}, {n_h}] tensor")
+    lengths = lengths.to(device="cpu", dtype=torch.long)
+    if lengths.numel() > 0 and int(lengths.min()) < int(min_len):
+        raise ValueError(f"ragged head length below sink_len={int(min_len)}")
+    if lengths.numel() > 0 and int(lengths.max()) > int(max_len):
+        raise ValueError(f"ragged head length {int(lengths.max())} exceeds orig_len={int(max_len)}")
+    total = int(lengths.sum())
+    k_q, v_q, k_s, v_s = (packed[n] for n in ("k_q", "v_q", "k_s", "v_s"))
+    if not (torch.is_tensor(k_q) and torch.is_tensor(v_q)):
+        raise ValueError("ragged payload k_q/v_q must be tensors")
+    if tuple(k_q.shape) != (total, d) or tuple(v_q.shape) != (total, d):
+        raise ValueError("ragged lengths do not match the packed payload")
+    if k_s is None and v_s is None:
+        if k_q.dtype != packed["dtype"] or v_q.dtype != packed["dtype"] or not k_q.is_floating_point():
+            raise ValueError(f"raw ragged payload must be {packed['dtype']}, got {k_q.dtype}/{v_q.dtype}")
+        if not bool(torch.isfinite(k_q).all() and torch.isfinite(v_q).all()):
+            raise ValueError("raw ragged payload contains non-finite values")
+        return lengths
+    if not (torch.is_tensor(k_s) and torch.is_tensor(v_s)):
+        raise ValueError("ragged payload needs both INT8 scales or neither")
+    if k_q.dtype != torch.int8 or v_q.dtype != torch.int8:
+        raise ValueError(f"ragged payload must be int8, got {k_q.dtype}/{v_q.dtype}")
+    if tuple(k_s.shape) != (total, 1) or tuple(v_s.shape) != (total, 1):
+        raise ValueError("ragged INT8 scales do not match the packed payload")
+    if k_s.dtype != torch.float16 or v_s.dtype != torch.float16:
+        raise ValueError(f"ragged INT8 scales must be float16, got {k_s.dtype}/{v_s.dtype}")
+    for s in (k_s, v_s):
+        if not bool(torch.isfinite(s).all() and (s > 0).all()):
+            raise ValueError("ragged INT8 scales must be finite and > 0")
+    return lengths
+
+
+def _dequant_rows(q: Any, scale: Any | None, dtype: Any, device: Any) -> Any:
+    """Raw rows (scale None) or INT8 rows moved to `device`, then decoded there to `dtype`."""
+    q = q.to(device)
+    return q.to(dtype) if scale is None else _unpack_int8(q, scale.to(device), dtype)
+
+
+def _am_merge_layer(
+    k_pre: Any,
+    v_body: Any,
+    keep: Any,
+    sim_thresh: float,
+    unit_ids: Any,
+    *,
+    m_max: int | None = None,
+    all_kept: bool | None = None,
+) -> tuple[Any, Any]:
+    """Closed-form attention matching for one layer, vectorized over heads on k_pre.device.
+
+    k_pre [H, B, D] fp32 Pre-RoPE keys, v_body [H, B, D] fp32 values, keep [H, B] bool (pass on-device
+    `keep` and `unit_ids` plus precomputed CPU `m_max`/`all_kept` from callers to avoid any per-layer
+    H2D copy or device sync). Each evicted slot e joins the kept slot j* = argmax cos(k_e, k_j) of its
+    own head with weight w_e = max(sim, 0) * (sim >= sim_thresh); then mass_j = 1 + sum w_e,
+    v_j <- (v_j + sum w_e v_e) / mass_j. `unit_ids` [B] restricts j* to kept slots of the SAME unit
+    (an evicted slot whose unit kept nothing on that head is dropped), so values never cross units.
+    Returns (v_merged [H, B, D] fp32, beta = log(mass) [H, B] fp32; 0 on evicted slots).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    n_h, n_b, d = (int(x) for x in k_pre.shape)
+    dev = k_pre.device
+    if m_max is None or all_kept is None:
+        keep_cpu = keep.cpu()
+        m_max = int(keep_cpu.sum(dim=-1).max()) if n_h else 0
+        all_kept = bool(keep_cpu.all())
+    if m_max == 0 or all_kept:
+        return v_body, torch.zeros((n_h, n_b), dtype=torch.float32, device=v_body.device)
+    keep_dev = keep if keep.device == dev else keep.to(dev)
+    uid = (
+        unit_ids
+        if (torch.is_tensor(unit_ids) and unit_ids.device == dev and unit_ids.dtype == torch.long)
+        else torch.as_tensor(unit_ids, dtype=torch.long, device=dev)
+    )
+    if tuple(uid.shape) != (n_b,):
+        raise ValueError(f"unit_ids must be [{n_b}]")
+    kept_idx = torch.sort((~keep_dev).to(torch.int8), dim=-1, stable=True).indices[:, :m_max]  # kept first, ascending
+    col_ok = (torch.arange(m_max, device=dev).view(1, -1) < keep_dev.sum(dim=-1, keepdim=True)).unsqueeze(1)  # [H, 1, M]
+    uid = uid.view(1, -1).expand(n_h, -1)
+    col_ok = col_ok & (uid.unsqueeze(-1) == torch.gather(uid, 1, kept_idx).unsqueeze(1))  # [H, B, M] same unit only
+    kn = F.normalize(k_pre, dim=-1)
+    sim = kn @ torch.gather(kn, 1, kept_idx.unsqueeze(-1).expand(-1, -1, d)).transpose(-1, -2)  # [H, B, M]
+    best, j = sim.masked_fill(~col_ok, float("-inf")).max(dim=-1)  # [H, B]
+    w = torch.where(~keep_dev & (best >= float(sim_thresh)), best.clamp(min=0.0), torch.zeros_like(best))
+    dest = torch.gather(kept_idx, 1, j)  # [H, B] body slot of each row's best kept match
+    mass = torch.ones_like(w).scatter_add_(1, dest, w)
+    v_acc = v_body.clone().scatter_add_(1, dest.unsqueeze(-1).expand(-1, -1, d), w.unsqueeze(-1) * v_body)
+    beta = torch.where(keep_dev, mass.log(), torch.zeros_like(mass))
+    return v_acc / mass.unsqueeze(-1), beta
+
+
 def unpack_ragged_kv_bank(packed: dict[str, Any], device: Any) -> tuple[tuple[Any, Any, int], Any, int]:
     """Move only the unpadded INT8 payload to `device`, dequantize there, right-pad every head to
     `pad_len = max(lengths)`. Returns ((k_pad, v_pad, pad_len), vis_mask [L, H_kv, pad_len], orig_len);
@@ -241,11 +353,12 @@ def unpack_ragged_kv_bank(packed: dict[str, Any], device: Any) -> tuple[tuple[An
 
     n_l, n_h, d = int(packed["n_layers"]), int(packed["n_kv_heads"]), int(packed["head_dim"])
     sink_len = int(packed.get("sink_len", 0))
-    lengths_cpu = packed["lengths"].to(dtype=torch.long)
-    if tuple(lengths_cpu.shape) != (n_l, n_h) or int(lengths_cpu.sum()) != int(packed["k_q"].shape[0]):
-        raise ValueError("ragged lengths do not match the packed payload")
-    if sink_len < 0 or (lengths_cpu.numel() > 0 and int(lengths_cpu.min()) < sink_len):
-        raise ValueError(f"ragged head length below sink_len={sink_len}")
+    if sink_len < 0:
+        raise ValueError(f"negative sink_len={sink_len}")
+    if packed.get("k_s") is None or packed.get("v_s") is None:
+        raise ValueError("ragged KV bank must carry INT8 scales")
+    lengths_cpu = _check_ragged_payload(packed, n_l=n_l, n_h=n_h, d=d, min_len=sink_len,
+                                        max_len=int(packed["orig_len"]))
     lengths = lengths_cpu.to(device=device)
     pad_len = int(lengths_cpu.max()) if lengths_cpu.numel() > 0 else 0
     vis = torch.arange(pad_len, device=device).view(1, 1, -1) < lengths.unsqueeze(-1)
@@ -265,6 +378,7 @@ MASKED_SDPA = "atlas_masked_sdpa"
 class _KvMaskState:
     owner: Any  # the masked model's config object (identity-checked per call)
     visible: Any  # [n_layers, n_q_heads, mem_len] bool, sink columns forced True
+    bias: Any = None  # optional [n_layers, n_q_heads, mem_len] fp32 additive log-mass (0 on sink / hidden slots)
 
 
 _KV_MASK: contextvars.ContextVar[_KvMaskState | None] = contextvars.ContextVar("atlas_kv_mask", default=None)
@@ -278,6 +392,7 @@ class _KvAttnScoreState:
     q_block: int = 64
     q_weights: Any = None  # [cur_chunk_len] fp32 per-query weights, set by the caller before each forward
     max_wattn: list[Any] | None = None  # per layer: [H_kv, mem_len] running max of q_weights * attention
+    respect_kv_mask: bool = False  # True: record under an active kv_mask/kv_bias (else that is an error)
 
 
 _KV_ATTN_SCORE: contextvars.ContextVar[_KvAttnScoreState | None] = contextvars.ContextVar(
@@ -286,16 +401,22 @@ _KV_ATTN_SCORE: contextvars.ContextVar[_KvAttnScoreState | None] = contextvars.C
 
 
 def _record_kv_attention(
-    state: _KvAttnScoreState, module: Any, query: Any, key: Any, attention_mask: Any, scaling: float | None
+    state: _KvAttnScoreState, module: Any, query: Any, key: Any, attention_mask: Any, scaling: float | None,
+    *, kv_applied: bool = False,
 ) -> None:
     """Exact fp32 softmax (bounded query blocks, grouped bmm: K is never copied across the GQA group);
     running max over queries and the group. Honors `attention_mask` (bool or additive float, broadcast
-    over heads or per query head); with no mask, the bottom-right causal mask is applied."""
+    over heads or per query head); with no mask, the bottom-right causal mask is applied.
+
+    With `state.respect_kv_mask`, an active `kv_mask`/`kv_bias` is applied exactly as the attention sees
+    it; otherwise it is an error. `kv_applied=True`: `attention_mask` is the masked SDPA's own effective
+    mask (kv_bias + hidden -inf already folded in, in the query dtype), shared verbatim with SDPA."""
     import torch
 
     if module.config is not state.owner:
         raise RuntimeError("record_kv_attention is active for a different model")
-    if _KV_MASK.get() is not None:
+    mask_state = _KV_MASK.get()
+    if mask_state is not None and not state.respect_kv_mask:
         raise RuntimeError("record_kv_attention cannot run while kv_mask is active")
     if int(key.shape[2]) < state.mem_len:
         return
@@ -309,6 +430,18 @@ def _record_kv_attention(
         scale = float(scaling) if scaling is not None else head_d ** -0.5
         if attention_mask is not None and (attention_mask.dim() != 4 or int(attention_mask.shape[1]) not in (1, h_q)):
             raise RuntimeError(f"record_kv_attention: unsupported attention_mask shape {tuple(attention_mask.shape)}")
+        mem_add, m_len = None, 0
+        if mask_state is not None and not kv_applied:
+            if mask_state.owner is not module.config:
+                raise RuntimeError("kv_mask is active for a different model")
+            if mask_state.bias is not None:
+                raise RuntimeError("a biased kv_mask must be recorded with the masked SDPA's effective mask")
+            vis_l = mask_state.visible[module.layer_idx]  # [H_q, m_len], GQA-repeated
+            m_len = int(vis_l.shape[1])
+            if m_len > t_k or int(vis_l.shape[0]) != h_q:
+                raise RuntimeError(f"kv_mask covers {m_len} memory keys x {int(vis_l.shape[0])} heads; got {t_k} x {h_q}")
+            mem_add = torch.zeros((h_q, m_len), dtype=torch.float32, device=query.device).masked_fill(~vis_l, float("-inf"))
+            mem_add = mem_add.view(h_kv, n_rep, 1, m_len)
         k_t = key[0].float().transpose(-1, -2)  # [H_kv, D, T_k]
         cols = torch.arange(t_k, device=query.device)
         for s in range(0, t_q, state.q_block):
@@ -329,6 +462,8 @@ def _record_kv_attention(
                 else:  # additive float mask
                     logits = logits + m_tile.float()
                 del m_tile
+            if mem_add is not None:
+                logits[..., :m_len] += mem_add
             probs = torch.nan_to_num(torch.softmax(logits, dim=-1)[..., : state.mem_len], nan=0.0)
             chunk_max = probs.amax(dim=(1, 2))  # [H_kv, mem_len]
             prev = state.max_attn[module.layer_idx]
@@ -364,9 +499,9 @@ def _masked_sdpa_forward(
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     score_state = _KV_ATTN_SCORE.get()
-    if score_state is not None:
-        _record_kv_attention(score_state, module, query, key, attention_mask, scaling)
     state = _KV_MASK.get()
+    if score_state is not None and (state is None or state.bias is None):
+        _record_kv_attention(score_state, module, query, key, attention_mask, scaling)
     if state is None:
         if query.is_cuda:
             from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -386,20 +521,26 @@ def _masked_sdpa_forward(
     mem_len = int(vis.shape[1])
     if t_k < mem_len or int(vis.shape[0]) != n_q:
         raise RuntimeError(f"kv_mask covers {mem_len} memory keys x {int(vis.shape[0])} heads; got {t_k} x {n_q}")
-    allowed = torch.ones((n_q, t_k), dtype=torch.bool, device=query.device)
-    allowed[:, :mem_len] = vis
-    allowed = allowed.view(1, n_q, 1, t_k)
-    if attention_mask is None:
-        if t_q > 1:  # bottom-right aligned causal mask (queries are the last t_q positions)
-            causal = torch.ones((t_q, t_k), dtype=torch.bool, device=query.device).tril(diagonal=t_k - t_q)
-            allowed = allowed & causal
-        mask = allowed
-    elif attention_mask.dtype == torch.bool:
-        mask = allowed & attention_mask[..., :t_k]
-    else:  # additive float mask
-        mask = attention_mask[..., :t_k] + torch.zeros_like(allowed, dtype=attention_mask.dtype).masked_fill(
-            ~allowed, float("-inf")
-        )
+    if state.bias is not None:  # ONE effective additive mask (query dtype), shared by SDPA and the recorder
+        add = torch.zeros((n_q, t_k), dtype=query.dtype, device=query.device)
+        add[:, :mem_len] = state.bias[module.layer_idx].to(query.dtype)
+        add = add.view(1, n_q, 1, t_k)
+        allowed = torch.ones((n_q, t_k), dtype=torch.bool, device=query.device)
+        allowed[:, :mem_len] = vis
+        allowed = allowed.view(1, n_q, 1, t_k)
+        if attention_mask is None:
+            if t_q > 1:
+                allowed = allowed & torch.ones((t_q, t_k), dtype=torch.bool, device=query.device).tril(diagonal=t_k - t_q)
+        elif attention_mask.dtype == torch.bool:
+            allowed = allowed & attention_mask[..., :t_k]
+        else:
+            add = add + attention_mask[..., :t_k].to(query.dtype)
+        eff_mask = torch.where(allowed, add, float("-inf"))  # -inf enforced AFTER every additive term
+        if score_state is not None:
+            _record_kv_attention(score_state, module, query, key, eff_mask, scaling, kv_applied=True)
+        mask = eff_mask.expand(int(eff_mask.shape[0]), n_q, t_q, t_k)
+    else:
+        mask = _bool_kv_mask(vis, n_q, t_q, t_k, mem_len, attention_mask, query.device)
     use_gqa = n_q != int(key.shape[1])
     if query.is_cuda:
         from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -413,6 +554,25 @@ def _masked_sdpa_forward(
             query, key, value, attn_mask=mask, dropout_p=dropout, scale=scaling, enable_gqa=use_gqa
         )
     return out.transpose(1, 2).contiguous(), None
+
+
+def _bool_kv_mask(vis: Any, n_q: int, t_q: int, t_k: int, mem_len: int, attention_mask: Any, device: Any) -> Any:
+    """The unbiased `kv_mask` path: hidden memory slots off, usual causal / caller mask elsewhere."""
+    import torch
+
+    allowed = torch.ones((n_q, t_k), dtype=torch.bool, device=device)
+    allowed[:, :mem_len] = vis
+    allowed = allowed.view(1, n_q, 1, t_k)
+    if attention_mask is None:
+        if t_q > 1:  # bottom-right aligned causal mask (queries are the last t_q positions)
+            causal = torch.ones((t_q, t_k), dtype=torch.bool, device=device).tril(diagonal=t_k - t_q)
+            allowed = allowed & causal
+        return allowed
+    if attention_mask.dtype == torch.bool:
+        return allowed & attention_mask[..., :t_k]
+    return attention_mask[..., :t_k] + torch.zeros_like(allowed, dtype=attention_mask.dtype).masked_fill(
+        ~allowed, float("-inf")
+    )  # additive float mask
 
 
 def active_kv_mask_len() -> int | None:
@@ -659,11 +819,21 @@ class NativeKvReader:
         """Within the block, memory slot m is hidden from (layer l, kv_head h) where
         `visible[l, h, m]` is False. `visible` is [n_layers, n_kv_heads, mem_len] bool with
         mem_len = composed bank length; sink columns are always visible. None = no-op."""
-        import torch
-
         if visible is None:
             yield
             return
+        with self.kv_bias(visible):
+            yield
+
+    @contextlib.contextmanager
+    def kv_bias(self, visible: Any, bias: Any | None = None) -> Any:
+        """`kv_mask(visible)` plus an optional additive attention-logit bias on memory slots.
+
+        `bias` [n_layers, n_kv_heads, mem_len] float (e.g. log merged mass from attention matching) must be
+        finite on visible slots after casting to the model dtype; it is forced to 0.0 on sink columns and ignored on hidden slots. Applied in
+        the query dtype inside the masked SDPA; `bias=None` is exactly `kv_mask(visible)`."""
+        import torch
+
         vis = torch.as_tensor(visible, device=self.device)
         if vis.dtype != torch.bool or vis.ndim != 3 or tuple(vis.shape[:2]) != (self.n_layers, self.n_kv_heads):
             raise ValueError(f"visible must be bool [{self.n_layers}, {self.n_kv_heads}, mem_len], got {vis.dtype}{tuple(vis.shape)}")
@@ -673,29 +843,45 @@ class NativeKvReader:
             raise RuntimeError(f"model attention is {self.model.config._attn_implementation!r}, not {MASKED_SDPA!r}")
         vis = vis.clone()
         vis[:, :, : self.sink_len] = True
+        b = None
+        if bias is not None:
+            b = torch.as_tensor(bias, device=self.device)
+            if not b.is_floating_point() or tuple(b.shape) != tuple(vis.shape):
+                raise ValueError(f"bias must be float {tuple(vis.shape)}, got {b.dtype}{tuple(b.shape)}")
+            b = b.float().masked_fill(~vis, 0.0)
+            b[:, :, : self.sink_len] = 0.0
+            if not bool(torch.isfinite(b.to(self.model.dtype)).all()):  # fp32-finite 3.4e38 is inf in bf16, 7e4 in fp16
+                raise ValueError(f"bias must be finite on visible slots in {self.model.dtype}")
         n_rep = int(self.model.config.num_attention_heads) // self.n_kv_heads
-        token = _KV_MASK.set(_KvMaskState(self.model.config, vis.repeat_interleave(n_rep, dim=1).contiguous()))
+        state = _KvMaskState(self.model.config, vis.repeat_interleave(n_rep, dim=1).contiguous(),
+                             None if b is None else b.repeat_interleave(n_rep, dim=1).contiguous())
+        token = _KV_MASK.set(state)
         try:
             yield
         finally:
             _KV_MASK.reset(token)
 
     @contextlib.contextmanager
-    def record_kv_attention(self, mem_len: int, *, q_block: int = 64, track_weighted: bool = False) -> Any:
+    def record_kv_attention(self, mem_len: int, *, q_block: int = 64, track_weighted: bool = False,
+                            respect_kv_mask: bool = False) -> Any:
         """Within the block, every attention call records the exact fp32 max attention probability
         (over queries and each kv_head's query group) onto memory slots [0, mem_len). Yields the
         per-layer list of [n_kv_heads, mem_len] tensors (None for layers never run).
 
         With `track_weighted=True`, yields `(acc, max_wattn, state)`: the caller sets
         `state.q_weights` ([chunk_len] per-query weights) before each forward, and `max_wattn`
-        records the per-layer running max of `q_weights[query] * attention` alongside `acc`."""
+        records the per-layer running max of `q_weights[query] * attention` alongside `acc`.
+
+        `respect_kv_mask=True` records under an active `kv_mask`/`kv_bias` exactly as attention sees it
+        (zero-extra-pass pointer attribution on a composed bank); by default an active mask is an error."""
         if self.model.config._attn_implementation != MASKED_SDPA:
             raise RuntimeError(f"model attention is {self.model.config._attn_implementation!r}, not {MASKED_SDPA!r}")
         if int(mem_len) < 1 or int(q_block) < 1:
             raise ValueError("mem_len and q_block must be positive")
         acc: list[Any] = [None] * self.n_layers
         max_wattn: list[Any] | None = [None] * self.n_layers if track_weighted else None
-        state = _KvAttnScoreState(self.model.config, int(mem_len), acc, int(q_block), max_wattn=max_wattn)
+        state = _KvAttnScoreState(self.model.config, int(mem_len), acc, int(q_block), max_wattn=max_wattn,
+                                  respect_kv_mask=bool(respect_kv_mask))
         token = _KV_ATTN_SCORE.set(state)
         try:
             yield (acc, max_wattn, state) if track_weighted else acc
@@ -1010,9 +1196,11 @@ class NativeKvReader:
 
     def exact_corpus_bank(self, texts: Sequence[str], *, max_total_tokens: int = 4096) -> tuple[Any, Any, int]:
         """One bounded prefill over the canonical sink + bullet-unit serialization; never truncates."""
+        return self._prefill_cpu_ids(self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens))
+
+    def _prefill_cpu_ids(self, cpu_ids: Any) -> tuple[Any, Any, int]:
         import torch
 
-        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
         n_tokens = int(cpu_ids.shape[1])
         joint = cpu_ids.to(device=self.device)
         positions = torch.arange(n_tokens, dtype=torch.long, device=self.device).unsqueeze(0)
@@ -1026,6 +1214,285 @@ class NativeKvReader:
             )
             k, v = self._stack_cache(out.past_key_values)
         return k.contiguous(), v.contiguous(), n_tokens
+
+    # ------------------------------------------------- regional Pre-RoPE block composition
+
+    def _rotary_cos_sin(self, positions: Any) -> tuple[Any, Any]:
+        """FP32 RoPE tables ([1, T, D] cos, sin) at absolute `positions` [T] (no bf16 table rounding)."""
+        import torch
+
+        pos = torch.as_tensor(positions, dtype=torch.long, device=self.device).view(1, -1)
+        return self.model.model.rotary_emb(torch.empty((1,), dtype=torch.float32, device=self.device), pos)
+
+    def exact_block_bank(
+        self, unit_items: Sequence[tuple[int, str]], *, max_total_tokens: int = 2048
+    ) -> tuple[tuple[Any, Any, int], Any, Any]:
+        """One bounded exact prefill of a block of `(unit_id, text)` bullets, with per-slot unit ids.
+
+        Returns (bank, cpu_ids, slot_unit_ids [mem_len] int32 CPU: -1 on the sink, the unit's id on
+        every token of its `- {text}\\n` span). Spans come from cumulative-prefix tokenization; a prefix
+        that is not an exact prefix of the joint token stream fails closed (no boundary guessing)."""
+        import torch
+
+        items = list(unit_items)
+        uids = [u for u, _ in items]
+        if not items or any(isinstance(u, bool) or not isinstance(u, int) or u < 0 for u in uids):
+            raise ValueError("unit_items must be a non-empty sequence of (non-negative int unit_id, text)")
+        if len(set(uids)) != len(uids):
+            raise ValueError("unit ids within a block must be unique")
+        texts = [t for _, t in items]
+        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
+        n_tokens = int(cpu_ids.shape[1])
+        slots = torch.full((n_tokens,), -1, dtype=torch.int32)
+        start = self.sink_len
+        for i, uid in enumerate(uids):
+            if i == len(uids) - 1:
+                end = n_tokens
+            else:
+                pre = self.strict_exact_prefix_ids(texts[: i + 1], max_total_tokens=max_total_tokens)
+                end = int(pre.shape[1])
+                if not torch.equal(pre[0], cpu_ids[0, :end]):
+                    raise ValueError(f"Tokenizer boundary mismatch: unit {uid} span is not an exact token prefix")
+            if end <= start:
+                raise ValueError(f"unit {uid} owns no tokens")
+            slots[start:end] = uid
+            start = end
+        if int((slots >= 0).sum()) != n_tokens - self.sink_len:
+            raise RuntimeError("slot unit ids do not cover the block body")
+        return self._prefill_cpu_ids(cpu_ids), cpu_ids, slots
+
+    def compress_block_prerope_int8(
+        self,
+        bank: tuple[Any, Any, int],
+        scores: Any | None,
+        slot_unit_ids: Any,
+        *,
+        mean_keep_slots: int,
+        max_per_head: int | None = None,
+        am_merge: bool = False,
+        am_sim_thresh: float = 0.3,
+        int8: bool = True,
+    ) -> dict[str, Any]:
+        """Sink-stripped, position-free (Pre-RoPE) ragged block for `compose_prerope_blocks`.
+
+        Selection: global budget `L * H_kv * mean_keep_slots` body slots over all (layer, kv_head, slot),
+        after a hard per-head cap of `max_per_head` (so every `lengths[l, h] <= max_per_head`); kept slots
+        stay in ascending causal order. `mean_keep_slots >= body_len` with no binding cap keeps every slot
+        (`scores` may then be None). `am_merge`: closed-form attention matching (`_am_merge_layer`) folds
+        evicted values into their best kept match and stores `beta = log(mass)` (fp16) for `kv_bias`.
+        Keys get exact FP32 inverse RoPE. `int8=False` stores raw `dtype` rows (k_s = v_s = None).
+        AM merges only within a unit (values never cross unit boundaries). Returns {codec, k_q, k_s, v_q, v_s,
+        beta, unit_ids, source_unit_ids (sorted unit ids of the block BEFORE pruning), lengths, n_layers,
+        n_kv_heads, head_dim, orig_body_len, dtype} with flat rows in (layer, head, ascending slot) order, on CPU.
+        """
+        import torch
+
+        k, v, mem_len = bank
+        n_l, n_h, mem_len, d = (int(x) for x in k.shape)
+        if int(bank[2]) != mem_len or tuple(v.shape) != tuple(k.shape) or (n_l, n_h, d) != self.geometry:
+            raise ValueError("bank length/shape mismatch with the reader geometry")
+        sink = self.sink_len
+        body = mem_len - sink
+        if body < 1:
+            raise ValueError("block has no body slots past the sink")
+        uid = torch.as_tensor(slot_unit_ids)
+        if uid.dtype.is_floating_point or uid.dtype == torch.bool or tuple(uid.shape) != (mem_len,):
+            raise ValueError(f"slot_unit_ids must be integer [{mem_len}]")
+        uid = uid.to(device="cpu", dtype=torch.int64)
+        if bool((uid[:sink] != -1).any()) or bool((uid[sink:] < 0).any()) or bool((uid[sink:] > 2**31 - 1).any()):
+            raise ValueError("slot_unit_ids must be -1 on the sink and in [0, 2**31 - 1] on the body")
+        uid = uid.to(torch.int32)
+        source_unit_ids = tuple(int(u) for u in torch.unique(uid[sink:]).tolist())  # sorted, BEFORE pruning
+        for name, val in (("mean_keep_slots", mean_keep_slots), ("max_per_head", max_per_head)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                raise ValueError(f"{name} must be a non-negative integer")
+        if not math.isfinite(float(am_sim_thresh)):
+            raise ValueError("am_sim_thresh must be finite")
+        cap = body if max_per_head is None else min(int(max_per_head), body)
+        budget = min(n_l * n_h * int(mean_keep_slots), n_l * n_h * cap)  # never more than the finite (capped) slots
+        if budget == n_l * n_h * body:
+            keep = torch.ones((n_l, n_h, body), dtype=torch.bool)
+        else:
+            if scores is None:
+                raise ValueError("scores are required when the block is compressed")
+            sc = torch.as_tensor(scores)
+            if sc.ndim == 1:
+                sc = sc.view(1, 1, -1).expand(n_l, n_h, -1)
+            if tuple(sc.shape) != (n_l, n_h, mem_len):
+                raise ValueError(f"scores shape {tuple(sc.shape)} != {(n_l, n_h, mem_len)}")
+            body_sc = sc[..., sink:].cpu()
+            body_sc = body_sc if body_sc.dtype == torch.float64 else body_sc.float()
+            if not bool(torch.isfinite(body_sc).all()):
+                raise ValueError("non-finite body slot scores")
+            if cap < body:  # hard per-head cap BEFORE the global top-k
+                top = torch.topk(body_sc, k=cap, dim=-1).indices
+                body_sc = torch.full_like(body_sc, float("-inf")).scatter_(-1, top, body_sc.gather(-1, top))
+            flat = torch.zeros(n_l * n_h * body, dtype=torch.bool)
+            if budget > 0:
+                flat[torch.topk(body_sc.reshape(-1), k=budget).indices] = True
+            keep = flat.view(n_l, n_h, body)
+        with torch.inference_mode():
+            cos, sin = self._rotary_cos_sin(torch.arange(sink, mem_len))
+            k_pre = _apply_rope_k_fp32(k[:, :, sink:].float(), cos.to(k.device), sin.to(k.device), inverse=True)
+            v_body = v[:, :, sink:]
+            keep_dev = keep.to(k.device)
+            beta_rows = None
+            if am_merge:
+                merged, betas = [], []
+                body_uid_dev = uid[sink:].to(device=k.device, dtype=torch.long)
+                m_per_layer = keep.sum(dim=-1).amax(dim=-1).tolist() if n_h else [0] * n_l
+                all_kept_per_layer = keep.all(dim=-1).all(dim=-1).tolist()
+                for l_i in range(n_l):  # bounded [H, B, M] on device; zero per-layer H2D copies, same-unit merges only
+                    v_l, b_l = _am_merge_layer(
+                        k_pre[l_i], v_body[l_i].float(), keep_dev[l_i], am_sim_thresh, body_uid_dev,
+                        m_max=int(m_per_layer[l_i]), all_kept=bool(all_kept_per_layer[l_i]),
+                    )
+                    merged.append(v_l)
+                    betas.append(b_l)
+                v_body = torch.stack(merged)
+                beta_rows = torch.stack(betas)[keep_dev].to(torch.float16).cpu()
+                del merged, betas, body_uid_dev
+                if not bool(torch.isfinite(beta_rows).all()):
+                    raise RuntimeError("attention-matching produced non-finite beta")
+            k_rows = k_pre[keep_dev].cpu()
+            v_rows = v_body[keep_dev].cpu()
+            del k_pre, v_body, keep_dev
+        if int8:
+            k_q, k_s = (x[0, 0] for x in _pack_int8(k_rows.view(1, 1, *k_rows.shape)))
+            v_q, v_s = (x[0, 0] for x in _pack_int8(v_rows.view(1, 1, *v_rows.shape)))
+        else:
+            k_q, v_q, k_s, v_s = k_rows.to(k.dtype).contiguous(), v_rows.to(k.dtype).contiguous(), None, None
+        return {"codec": "int8" if int8 else "raw", "k_q": k_q, "k_s": k_s, "v_q": v_q, "v_s": v_s,
+                "beta": beta_rows, "unit_ids": uid[sink:].view(1, 1, -1).expand(n_l, n_h, -1)[keep].contiguous(),
+                "source_unit_ids": source_unit_ids, "lengths": keep.sum(dim=-1).to(torch.int32), "n_layers": n_l, "n_kv_heads": n_h, "head_dim": d,
+                "orig_body_len": body, "dtype": k.dtype}
+
+    def compose_prerope_blocks(
+        self, blocks: Sequence[Mapping[str, Any]], *, device: Any | None = None
+    ) -> tuple[tuple[Any, Any, int], Any, Any | None, Any]:
+        """Compose independently encoded Pre-RoPE blocks behind ONE shared sink, ragged per head.
+
+        Head (l, h) holds sink + block_0 rows + block_1 rows + ... at compact contiguous RoPE positions
+        (exact FP32 forward RoPE); every head is right-padded to `pad_len = max_lh total_len`, so live
+        K/V is `pad_len` slots, not the sum of the original block lengths. Payloads are schema-checked on
+        CPU before transfer and source unit ids (before pruning) must be disjoint across blocks. Returns
+        ((k_pad, v_pad, pad_len), vis_mask [L, H_kv, pad_len] bool, bias_pad [L, H_kv, pad_len] fp32 or
+        None (log-mass of AM blocks, 0 elsewhere), unit_id_pad [L, H_kv, pad_len] int32 CPU (-1 sink/pad)).
+        Answer under `kv_bias(vis_mask, bias_pad)` with the default position offset (= pad_len).
+        """
+        import torch
+
+        if not blocks:
+            raise ValueError("compose_prerope_blocks needs at least one block")
+        dev = self.device if device is None else device
+        n_l, n_h, d = self.geometry
+        lens, seen = [], set()
+        for b in blocks:
+            if (int(b["n_layers"]), int(b["n_kv_heads"]), int(b["head_dim"])) != (n_l, n_h, d) or b["dtype"] != self.dtype:
+                raise ValueError("block geometry/dtype does not match the reader")
+            lengths = _check_ragged_payload(b, n_l=n_l, n_h=n_h, d=d, max_len=int(b["orig_body_len"]))
+            total = int(lengths.sum())
+            uids, beta = b["unit_ids"], b.get("beta")
+            if (not torch.is_tensor(uids) or uids.dtype not in (torch.int32, torch.int64) or tuple(uids.shape) != (total,)
+                    or uids.device.type != "cpu"):
+                raise ValueError("block unit_ids must be integer [total_rows] on CPU")
+            if total and int(uids.min()) < 0:
+                raise ValueError("block unit_ids must be >= 0")
+            if beta is not None and (not torch.is_tensor(beta) or not beta.is_floating_point() or tuple(beta.shape) != (total,)
+                                     or beta.device.type != "cpu" or not bool(torch.isfinite(beta).all() and (beta >= 0).all())):
+                raise ValueError("block beta must be finite, >= 0, float [total_rows] on CPU")
+            src = b.get("source_unit_ids")
+            if (not isinstance(src, tuple) or any(isinstance(u, bool) or not isinstance(u, int) or u < 0 for u in src)
+                    or list(src) != sorted(set(src))):
+                raise ValueError("block source_unit_ids must be a sorted tuple of unique non-negative ints")
+            ids = set(src)
+            if not set(torch.unique(uids).tolist()) <= ids:
+                raise ValueError("block unit_ids must be a subset of its source_unit_ids")
+            if ids & seen:  # source units (incl. fully pruned ones) must be disjoint across blocks
+                raise ValueError(f"unit ids {sorted(ids & seen)[:5]} appear in more than one block")
+            seen |= ids
+            lens.append(lengths)
+        sink, n_lh = self.sink_len, n_l * n_h
+        total_len = sink + torch.stack(lens).sum(dim=0)  # [L, H] long CPU
+        pad_len = int(total_len.max())
+        self._check_seq_limit(pad_len)
+        use_bias = any(b.get("beta") is not None for b in blocks)
+        with torch.inference_mode():
+            k_pre = torch.zeros((n_lh, pad_len, d), dtype=torch.float32, device=dev)
+            v_pad = torch.zeros((n_lh, pad_len, d), dtype=self.dtype, device=dev)
+            bias = torch.zeros((n_lh, pad_len), dtype=torch.float32, device=dev) if use_bias else None
+            uid_pad = torch.full((n_lh, pad_len), -1, dtype=torch.int32)
+            off = torch.full((n_lh,), sink, dtype=torch.long)
+            for b, lengths in zip(blocks, lens):  # loop over blocks only; rows scatter in one shot
+                lf = lengths.reshape(-1)
+                n_rows = int(lf.sum())
+                head = torch.repeat_interleave(torch.arange(n_lh), lf)
+                slot = torch.arange(n_rows) - (torch.cumsum(lf, 0) - lf)[head] + off[head]
+                head_d, slot_d = head.to(dev), slot.to(dev)
+                k_pre[head_d, slot_d] = _dequant_rows(b["k_q"], b["k_s"], torch.float32, dev)
+                v_pad[head_d, slot_d] = _dequant_rows(b["v_q"], b["v_s"], self.dtype, dev)
+                uid_pad[head, slot] = b["unit_ids"].to(torch.int32)
+                if bias is not None and b.get("beta") is not None:
+                    bias[head_d, slot_d] = b["beta"].to(device=dev, dtype=torch.float32)
+                off += lf
+                del head_d, slot_d
+            k_pre = k_pre.view(n_l, n_h, pad_len, d)
+            v_pad = v_pad.view(n_l, n_h, pad_len, d)
+            k_pad = torch.empty((n_l, n_h, pad_len, d), dtype=self.dtype, device=dev)
+            k_pad[:, :, :sink] = self._sink_k.to(device=dev, dtype=self.dtype)
+            v_pad[:, :, :sink] = self._sink_v.to(device=dev, dtype=self.dtype)
+            if pad_len > sink:
+                cos, sin = self._rotary_cos_sin(torch.arange(sink, pad_len))
+                k_pad[:, :, sink:] = _apply_rope_k_fp32(k_pre[:, :, sink:], cos.to(dev), sin.to(dev)).to(self.dtype)
+            del k_pre
+            vis = torch.arange(pad_len, device=dev).view(1, 1, -1) < total_len.to(dev).unsqueeze(-1)
+        return ((k_pad.contiguous(), v_pad.contiguous(), pad_len), vis,
+                None if bias is None else bias.view(n_l, n_h, pad_len), uid_pad.view(n_l, n_h, pad_len))
+
+    def attribute_units_from_attention(
+        self, attn_scores: Any, unit_id_pad: Any, head_weights: Any | None = None, *, reduce: str = "sum"
+    ) -> dict[int, float]:
+        """Zero-training pointer attribution from recorded attention (`record_kv_attention(respect_kv_mask=True)`).
+
+        `attn_scores` [L, H_kv, pad_len] (or the recorder's per-layer list), `unit_id_pad` [L, H_kv, pad_len]
+        (-1 = no unit), `head_weights` [L, H_kv] >= 0 (default 1; e.g. kept slots per head, which up-weights
+        the retrieval heads a global KVzip budget favours). score(u) = sum_{l,h} w[l,h] * agg_{slots of u}
+        attn[l, h, slot] with agg = sum (`reduce="sum"`) or max (`reduce="max"`, length-robust). Returns
+        {unit_id: score} sorted by descending score (ties: ascending unit id); units with no slot are absent.
+        """
+        import torch
+
+        if reduce not in ("sum", "max"):
+            raise ValueError("reduce must be 'sum' or 'max'")
+        if isinstance(attn_scores, (list, tuple)):
+            if any(a is None for a in attn_scores):
+                raise ValueError("attention was not recorded for every layer")
+            attn_scores = torch.stack(list(attn_scores))
+        att = torch.as_tensor(attn_scores).detach().to(device="cpu", dtype=torch.float32)
+        uid = torch.as_tensor(unit_id_pad).to(device="cpu", dtype=torch.long)
+        if att.ndim != 3 or tuple(att.shape) != tuple(uid.shape):
+            raise ValueError(f"attn_scores {tuple(att.shape)} and unit_id_pad {tuple(uid.shape)} must match [L, H, T]")
+        if not bool(torch.isfinite(att).all()) or bool((att < 0).any()):
+            raise ValueError("attn_scores must be finite and >= 0")
+        n_l, n_h, _ = att.shape
+        hw = torch.ones((n_l, n_h)) if head_weights is None else torch.as_tensor(head_weights).to("cpu", torch.float32)
+        if tuple(hw.shape) != (n_l, n_h) or not bool(torch.isfinite(hw).all()) or bool((hw < 0).any()):
+            raise ValueError(f"head_weights must be finite, >= 0, [{n_l}, {n_h}]")
+        valid = uid >= 0
+        if not bool(valid.any()):
+            return {}
+        ids, inv = torch.unique(uid[valid], return_inverse=True)
+        n_u = int(ids.numel())
+        if reduce == "sum":
+            score = torch.zeros(n_u, dtype=torch.float64).index_add_(
+                0, inv, (att * hw.unsqueeze(-1))[valid].double())
+        else:
+            head = torch.arange(n_l * n_h).view(n_l, n_h, 1).expand_as(uid)[valid]
+            per_head = torch.zeros(n_l * n_h * n_u, dtype=torch.float64).scatter_reduce_(
+                0, head * n_u + inv, att[valid].double(), reduce="amax", include_self=True)
+            score = (per_head.view(n_l * n_h, n_u) * hw.reshape(-1, 1).double()).sum(dim=0)
+        order = torch.argsort(-score, stable=True)
+        return {int(ids[i]): float(score[i]) for i in order.tolist()}
 
     def exact_corpus_bank_with_surprisal(
         self, texts: Sequence[str], *, max_total_tokens: int = 4096, lm_head_chunk: int = 128,
