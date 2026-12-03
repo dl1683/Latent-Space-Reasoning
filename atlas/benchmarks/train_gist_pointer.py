@@ -18,7 +18,7 @@ Baselines & causal controls on identical frontiers:
   - `gist_ptr_reversed` (identical frontier fed in reversed candidate order — tests order symmetry)
   - `gist_ptr_shuffled` (unit gists randomly permuted vs pointers — causal content-to-pointer binding)
 
-Hardware safety: cross-process GPU lock, fused SDPA preflight, GpuThermalGuard (74/66/63C, AC required),
+Hardware safety: cross-process GPU lock, fused SDPA preflight, GpuThermalGuard (75/71/68C, AC required),
 intra-layer micro-pacing, credited-idle <= 70% sustained duty rest, atomic safetensors checkpoints.
 """
 from __future__ import annotations
@@ -418,7 +418,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
         in_burst = [False]
         idle_acc = [0.0]
         guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
-                                 soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                 soft_temp_c=71.0, resume_temp_c=68.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
         model = gm = opt = params = plist = slots = slot_chunks = mem = ul = sl = loss = q_losses = banks = None
         cpu_emb = g = p = gnorm = None
@@ -518,6 +518,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 g.setdefault("base_lr", g["lr"])
             step = int(meta["step"])
             budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
+            max_step_s = 0.0
             model.train()
             m_train_choices = tuple(sorted({args.prefix_k, min(16, args.n_slots)}))
 
@@ -538,10 +539,16 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     for done in range(args.steps_per_burst):
                         if step >= args.steps:
                             break
-                        if _burst_elapsed_s(guard, t0) > budget:
-                            if done == 0:
-                                raise RuntimeError("ptr_train: burst admission left no active budget")
+                        if done == 0:
+                            if _burst_elapsed_s(guard, t0) > budget or (
+                                guard is not None and _burst_remaining_s(guard) < 80.0
+                            ):
+                                raise RuntimeError("ptr_train: burst admission left insufficient headroom for one step")
+                        elif _burst_elapsed_s(guard, t0) > budget or (
+                            guard is not None and _burst_remaining_s(guard) < max(80.0, max_step_s + 50.0)
+                        ):
                             break
+                        t_step = time.perf_counter()
                         if guard is not None:
                             guard.checkpoint(f"ptr_s{step}")
                         for g in opt.param_groups:
@@ -581,6 +588,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                             if device.type == "cuda":
                                 torch.cuda.synchronize(device)
                             save_checkpoint(stem, params, opt, meta)
+                        max_step_s = max(max_step_s, time.perf_counter() - t_step)
                         if _burst_elapsed_s(guard, t0) > budget:
                             break
             with _maybe_burst(guard, "ptr_save_final", 0.0, bursts, active=in_burst, idle=idle_acc):
@@ -835,7 +843,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
         in_burst = [False]
         idle_acc = [0.0]
         guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=75.0,
-                                 soft_temp_c=68.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                 soft_temp_c=71.0, resume_temp_c=68.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
 
         # ---- CPU-only corpus load + Tier-0 frontiers (zero GPU)
@@ -1001,6 +1009,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 g.setdefault("base_lr", g["lr"])
             step = int(meta["step"])
             budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
+            max_step_s = 0.0
             # Tokenize train units once on CPU
             tok_cache = {uid: gm.token_ids(txt, max_length=256) for uid, txt in uid_texts.items()}
             tr_order = list(range(len(tr_frontiers)))
@@ -1012,10 +1021,16 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     for done in range(args.steps_per_burst):
                         if step >= args.steps:
                             break
-                        if _burst_elapsed_s(guard, t0) > budget:
-                            if done == 0:
-                                raise RuntimeError("code_train: burst admission left no active budget")
+                        if done == 0:
+                            if _burst_elapsed_s(guard, t0) > budget or (
+                                guard is not None and _burst_remaining_s(guard) < 80.0
+                            ):
+                                raise RuntimeError("code_train: burst admission left insufficient headroom for one step")
+                        elif _burst_elapsed_s(guard, t0) > budget or (
+                            guard is not None and _burst_remaining_s(guard) < max(80.0, max_step_s + 50.0)
+                        ):
                             break
+                        t_step = time.perf_counter()
                         if guard is not None:
                             guard.checkpoint(f"code_s{step}")
                         for g in opt.param_groups:
@@ -1060,6 +1075,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                             if device.type == "cuda":
                                 torch.cuda.synchronize(device)
                             save_checkpoint(stem, params, opt, meta)
+                        max_step_s = max(max_step_s, time.perf_counter() - t_step)
                         if _burst_elapsed_s(guard, t0) > budget:
                             break
             with _maybe_burst(guard, "code_save_final", 0.0, bursts, active=in_burst, idle=idle_acc):
