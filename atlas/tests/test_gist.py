@@ -1015,6 +1015,40 @@ class FrontierPointerTests(unittest.TestCase):
         self.assertAlmostEqual(r2, 1.0, places=4)
         self.assertEqual(r3, 0.0)  # idle credit already satisfies <= 70% active fraction
 
+    def test_rollup_insert_sep_tree_route_beam_and_frontier_reranker(self) -> None:
+        from types import SimpleNamespace
+
+        gm = G.GistMemory(_tiny_model(12), _ByteTokenizer(), fingerprint=FP, n_slots=16, seed=12,
+                          enable_pointer_head=True)
+        leaves = gm.encode_units([f"Leaf {i}: {UNIT[: 20 + i]}" for i in range(10)], keep_bf16=False)
+        # insert_sep=True differentiates key & gives gradient to unit_sep
+        p_raw = gm.encode_rollup(leaves[:3], prefix_k=4, insert_sep=False)
+        p_sep = gm.encode_rollup(leaves[:3], prefix_k=4, insert_sep=True)
+        self.assertNotEqual(p_raw.unit_key, p_sep.unit_key)
+        gm.model.train()
+        gm.unit_sep.grad = None
+        gm.encode_rollup_slots([leaves[:3]], prefix_k=4, insert_sep=True).sum().backward()
+        self.assertIsNotNone(gm.unit_sep.grad)
+        self.assertGreater(float(gm.unit_sep.grad.abs().sum()), 0.0)
+        # Top-down O(log N) beam routing over 3-level tree keeps frontier bounded <= beam_width * fanout
+        tree = G.build_gist_tree(gm, leaves, fanout=3, prefix_k=4, insert_sep=True)
+        routed = tree.route_beam(gm, SUFFIX, beam_width=2, prefix_k=4)
+        self.assertEqual(routed["levels_traversed"], 3)
+        self.assertLessEqual(routed["max_frontier_nodes"], 2 * 3)
+        self.assertEqual(len(routed["leaf_indices"]), len(routed["leaf_scores"]))
+        self.assertTrue(all(0 <= i < len(leaves) for i in routed["leaf_indices"]))
+        self.assertEqual(routed["leaf_scores"], sorted(routed["leaf_scores"], reverse=True))
+        # GistFrontierReranker preserves exact pointer objects and handles missing keys gracefully
+        bank = {i: leaves[i] for i in range(len(leaves))}
+        ptrs = [SimpleNamespace(unit_id=i, sha256=f"h{i}") for i in range(8)] + [SimpleNamespace(unit_id=999, sha256="x")]
+        reranker = G.GistFrontierReranker(gm, bank, prefix_k=4)
+        top_ptrs, top_scores, suff_p = reranker.rerank(ptrs, SUFFIX, top_k=5)
+        self.assertEqual(len(top_ptrs), 5)
+        self.assertEqual(len(top_scores), 5)
+        self.assertTrue(0.0 <= suff_p <= 1.0)
+        self.assertEqual(top_scores, sorted(top_scores, reverse=True))
+        self.assertTrue(all(p.unit_id != 999 for p in top_ptrs))
+
 
 class GpuLockTests(unittest.TestCase):
     def test_second_acquisition_fails_closed(self) -> None:

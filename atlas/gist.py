@@ -768,13 +768,17 @@ class GistMemory:
         *,
         prefix_k: int = 16,
         use_int8: bool = True,
+        insert_sep: bool = False,
     ) -> torch.Tensor:
         """Differentiable [G, n_slots, H] float32 parent gists with zero new parameters: each
         group's children's first `prefix_k` slots (already on the embedding manifold) replace
         token embeddings in the same LoRA encoder + `<MEM>` + projector pass as `encode_slots`.
-        Tensor children ([n, H], e.g. from `encode_slots`) keep their autograd graph."""
+        Tensor children ([n, H], e.g. from `encode_slots`) keep their autograd graph.
+        When `insert_sep=True`, appends learned `[UNIT_SEP]` after each child for boundary-aware
+        hierarchical rollup training."""
         if not child_groups or any(len(g) == 0 for g in child_groups):
             raise ValueError("every rollup group needs at least one child")
+        sep = self.unit_sep.to(self.device, self.dtype) if insert_sep else None
         rows = []
         for group in child_groups:
             parts = []
@@ -788,6 +792,8 @@ class GistMemory:
                         raise ValueError(f"child gist must be [n, {self.hidden_size}]")
                     x = select_slots(c, prefix_k=prefix_k, slot_indices=None)
                 parts.append(x.to(self.device, self.dtype))
+                if sep is not None:
+                    parts.append(sep)
             rows.append(torch.cat(parts, dim=0))
         return self._encode_rows(rows)
 
@@ -798,17 +804,20 @@ class GistMemory:
         prefix_k: int = 16,
         use_int8: bool = True,
         keep_bf16: bool = False,
+        insert_sep: bool = False,
     ) -> list[GistUnit]:
         """One parent GistUnit per child group in ONE batched encoder pass (inference);
-        key = sha256(["gist-rollup-v1", prefix_k, use_int8, child keys])."""
+        key = sha256(["gist-rollup-v1", prefix_k, use_int8, child keys]) (or v1-sep when insert_sep)."""
         kid_groups = [list(g) for g in groups]
         with torch.inference_mode(), self._eval_mode():
-            xs = self.encode_rollup_slots(kid_groups, prefix_k=prefix_k, use_int8=use_int8).cpu()
+            xs = self.encode_rollup_slots(kid_groups, prefix_k=prefix_k, use_int8=use_int8,
+                                          insert_sep=insert_sep).cpu()
         out: list[GistUnit] = []
+        tag = "gist-rollup-v1-sep" if insert_sep else "gist-rollup-v1"
         for kids, x in zip(kid_groups, xs):
             q, s = quantize_slots(x)
             payload = json.dumps(
-                ["gist-rollup-v1", int(prefix_k), bool(use_int8), [c.unit_key for c in kids]],
+                [tag, int(prefix_k), bool(use_int8), [c.unit_key for c in kids]],
                 separators=(",", ":"),
             ).encode("utf-8")
             key = hashlib.sha256(payload).hexdigest()
@@ -823,9 +832,11 @@ class GistMemory:
         prefix_k: int = 16,
         use_int8: bool = True,
         keep_bf16: bool = False,
+        insert_sep: bool = False,
     ) -> GistUnit:
         """One parent GistUnit over `children` (inference); see `encode_rollups`."""
-        return self.encode_rollups([children], prefix_k=prefix_k, use_int8=use_int8, keep_bf16=keep_bf16)[0]
+        return self.encode_rollups([children], prefix_k=prefix_k, use_int8=use_int8,
+                                   keep_bf16=keep_bf16, insert_sep=insert_sep)[0]
 
     def warm_start_manifold(
         self,
@@ -1180,6 +1191,109 @@ class GistTree:
         """Raw leaf tokens per top-level reader position (`len(top) * prefix_k`)."""
         return sum(u.n_raw_tokens for u in self.levels[0]) / (len(self.levels[-1]) * self.prefix_k)
 
+    def route_beam(
+        self,
+        gm: GistMemory,
+        query_suffix: str | Sequence[int],
+        *,
+        beam_width: int = 2,
+        prefix_k: int | None = None,
+        use_int8: bool = True,
+    ) -> dict[str, Any]:
+        """Top-down O(log N) infinite-context latent beam routing over the rollup tree.
+
+        At each level from root down to leaves, scores ONLY the active frontier nodes via ONE
+        non-autoregressive `gm.score_frontier_units` pass (bounded by `<= max(fanout, beam_width *
+        fanout)` nodes regardless of total corpus size) and expands the top `beam_width` parents."""
+        if beam_width < 1:
+            raise ValueError("beam_width must be >= 1")
+        pk = self.prefix_k if prefix_k is None else int(prefix_k)
+        active = list(range(len(self.levels[-1])))
+        max_nodes = 0
+        trace: list[dict[str, Any]] = []
+        leaf_scores: list[float] = []
+        suff_logit = 0.0
+        with torch.inference_mode(), gm._eval_mode():
+            for lv in range(len(self.levels) - 1, -1, -1):
+                nodes = [self.levels[lv][i] for i in active]
+                max_nodes = max(max_nodes, len(nodes))
+                ul, sl = gm.score_frontier_units(nodes, query_suffix, prefix_k=pk, use_int8=use_int8)
+                scores = ul.detach().float().cpu().tolist()
+                suff_logit = float(sl.detach().float())
+                order = sorted(range(len(active)), key=lambda j: (-scores[j], active[j]))
+                trace.append({"level": lv, "n_scored": len(active),
+                              "top_nodes": [active[j] for j in order[:beam_width]]})
+                if lv == 0:
+                    active = [active[j] for j in order]
+                    leaf_scores = [scores[j] for j in order]
+                else:
+                    chosen = [active[j] for j in order[:beam_width]]
+                    nxt: list[int] = []
+                    for parent_idx in chosen:
+                        nxt.extend(self.children_of(lv, parent_idx))
+                    active = nxt
+        return {
+            "leaf_indices": active,
+            "leaf_scores": leaf_scores,
+            "suff_logit": suff_logit,
+            "levels_traversed": len(self.levels),
+            "max_frontier_nodes": max_nodes,
+            "trace": trace,
+        }
+
+
+class GistFrontierReranker:
+    """Thin non-autoregressive frontier reranker plugging `GistMemory(enable_pointer_head=True)`
+    into any verified-pointer orientation pipeline (`Atlas.orient` -> rerank -> harness opens
+    raw files directly; never reads raw files)."""
+
+    def __init__(self, gm: GistMemory, bank: dict[Any, GistUnit], *, prefix_k: int = 8, use_int8: bool = True) -> None:
+        if gm.pointer_head is None:
+            raise ValueError("GistFrontierReranker requires GistMemory(enable_pointer_head=True)")
+        self.gm = gm
+        self.bank = bank
+        self.prefix_k = int(prefix_k)
+        self.use_int8 = bool(use_int8)
+
+    def rerank(
+        self,
+        pointers: Sequence[Any],
+        query_suffix: str | Sequence[int],
+        *,
+        top_k: int | None = None,
+        key_fn: Callable[[Any], Any] | None = None,
+    ) -> tuple[list[Any], list[float], float]:
+        """Score candidate pointers whose keys exist in `self.bank` in ONE trunk forward.
+        Returns `(reranked_pointers, scores, suff_prob)` preserving exact verified pointer objects."""
+        if not pointers:
+            return [], [], 0.0
+        kfn = (lambda p: p.unit_id) if key_fn is None else key_fn
+        present_idx: list[int] = []
+        gists: list[GistUnit] = []
+        missing_idx: list[int] = []
+        for i, ptr in enumerate(pointers):
+            g = self.bank.get(kfn(ptr))
+            if g is not None:
+                present_idx.append(i)
+                gists.append(g)
+            else:
+                missing_idx.append(i)
+        if not gists:
+            cap = len(pointers) if top_k is None else min(len(pointers), int(top_k))
+            return list(pointers[:cap]), [0.0] * cap, 0.0
+        with torch.inference_mode(), self.gm._eval_mode():
+            ul, sl = self.gm.score_frontier_units(gists, query_suffix, prefix_k=self.prefix_k,
+                                                  use_int8=self.use_int8)
+        scores = ul.detach().float().cpu().tolist()
+        suff_prob = float(torch.sigmoid(sl.detach().float()))
+        order = sorted(range(len(present_idx)), key=lambda j: (-scores[j], present_idx[j]))
+        out_ptrs = [pointers[present_idx[j]] for j in order] + [pointers[i] for i in missing_idx]
+        out_scores = [float(scores[j]) for j in order] + [float("-inf")] * len(missing_idx)
+        if top_k is not None:
+            cap = max(0, int(top_k))
+            return out_ptrs[:cap], out_scores[:cap], suff_prob
+        return out_ptrs, out_scores, suff_prob
+
 
 def build_gist_tree(
     gm: GistMemory,
@@ -1191,11 +1305,12 @@ def build_gist_tree(
     keep_bf16: bool = False,
     max_levels: int = 6,
     batch_size: int = 4,
+    insert_sep: bool = False,
 ) -> GistTree:
     """Roll consecutive chunks of `fanout` nodes up level by level until the top level has
     `<= fanout` nodes (or `max_levels` levels, leaves included). Each encoder call batches up to
-    `batch_size` parents; every row sees at most `fanout * prefix_k + gm.n_slots` positions
-    regardless of corpus size. Keys and `n_raw_tokens` are identical to per-parent `encode_rollup`."""
+    `batch_size` parents; every row sees at most `fanout * (prefix_k + int(insert_sep)) + gm.n_slots`
+    positions regardless of corpus size."""
     if not leaves:
         raise ValueError("need at least one leaf")
     if fanout < 2 or max_levels < 1 or batch_size < 1 or not 1 <= prefix_k <= gm.n_slots:
@@ -1207,6 +1322,6 @@ def build_gist_tree(
         parents: list[GistUnit] = []
         for b in range(0, len(groups), batch_size):
             parents += gm.encode_rollups(groups[b : b + batch_size], prefix_k=prefix_k, use_int8=use_int8,
-                                         keep_bf16=keep_bf16)
+                                         keep_bf16=keep_bf16, insert_sep=insert_sep)
         levels.append(tuple(parents))
     return GistTree(tuple(levels), int(fanout), int(prefix_k))
