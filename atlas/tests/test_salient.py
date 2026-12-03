@@ -285,6 +285,26 @@ class SalientTests(unittest.TestCase):
         self.assertEqual(added, 1)
         self.assertEqual(len({p.source_id for p in ptrs}), 4)
 
+        # An over-cap hop-2 candidate backfills only because the remaining hop-2 quota cannot
+        # otherwise fill k with under-cap candidates.
+        only_a = SimpleNamespace(
+            pointers=(pmap[0],),
+            pointer_roles=("direct",),
+            pointer_scores=(1.0,),
+        )
+        short_sal = {
+            "unit_ids": [1, 2],
+            "hop2_scores": np.array([0.95, 0.9], np.float32),
+            "bindings": [pmap[1].binding_sha256, pmap[2].binding_sha256],
+            "ranked_hop2": [1, 2],
+        }
+        ptrs, roles, _, added = merge_salient_hop2(
+            only_a, short_sal, pmap, k=3, hop2_quota=2, max_per_source=1
+        )
+        self.assertEqual([p.unit_id for p in ptrs], [0, 2, 1])
+        self.assertEqual(roles, ("direct", "hop2", "hop2"))
+        self.assertEqual(added, 2)
+
         # A fenced G must still source-cap the hop-1 prefix and pull a later diverse pointer.
         ptrs, roles, _, added = merge_salient_hop2(
             h1, dict(sal, g_fenced=True), pmap, k=3, hop2_quota=1, max_per_source=1

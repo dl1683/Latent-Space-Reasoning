@@ -644,8 +644,8 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
     hop-2 pointers (absent from every hop-1 pointer; uids without a live pointer, or whose live binding
     differs from the scored `bindings`, are skipped fail-closed), then the hop-1 tail as backfill.
     A fenced G (`g_fenced`) returns pure hop-1; hop-2 candidates with score <= 0 never displace hop-1.
-    Optional `max_per_source` caps per-source pointers across the merged result (backfilling overflow
-    only if fewer than `k` capped pointers exist). Zero fitted weights."""
+    Optional `max_per_source` is a soft cap across the merged result: over-cap pointers backfill only
+    when fewer than `k` under-cap candidates exist. Zero fitted weights."""
     k = max(int(k), 0)
     cap = None if (max_per_source is None or int(max_per_source) < 1) else int(max_per_source)
     h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))

@@ -1,7 +1,7 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|hashing] [--salient]
-  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2] [--sig-2hop | --salient] [--json]
+  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
 deleted ones. `orient` reads only the persisted snapshot (zero raw file reads, zero cloud
@@ -353,7 +353,12 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("query")
     p_o.add_argument("--index", required=True, help="Atlas snapshot directory")
     p_o.add_argument("--k", type=int, default=10)
-    p_o.add_argument("--max-per-source", type=int, default=2, help="Max pointers per source (0 = uncapped)")
+    p_o.add_argument(
+        "--max-per-source",
+        type=int,
+        default=2,
+        help="Soft per-source cap; may exceed to fill k when fewer distinct sources exist (0 = uncapped)",
+    )
     p_o.add_argument("--sig-2hop", action=argparse.BooleanOptionalAction, default=False)
     p_o.add_argument("--encoder", **enc_kw)
     p_o.add_argument("--json", action="store_true")

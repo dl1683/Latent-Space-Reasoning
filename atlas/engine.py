@@ -479,7 +479,8 @@ def merge_two_hop(
 ) -> tuple[tuple[Pointer, ...], tuple[str, ...], tuple[float, ...], int]:
     """K-slot allocation shared by every two-hop arm: the first `k - q2` hop-1 pointers, then up
     to `q2` NEW hop-2 pointers (absent from every hop-1 pointer), then the hop-1 tail as backfill.
-    `max_per_source` re-caps the merged list (unused hop-1 pointers refill freed slots).
+    `max_per_source` is a soft source-diversity cap: under-cap candidates are preferred, and
+    over-cap candidates fill remaining slots only when fewer than `k` under-cap candidates exist.
 
     Returns (pointers, roles, scores, hop2_added); hop-2 pointers carry role "hop2".
     """
@@ -1676,8 +1677,9 @@ class Atlas:
         zero-LLM clue: the top `sig_terms` sparse-signature terms of the top `hop1_seeds` hop-1
         units (`signature_clue`). Tier-0 only; `funnel.deep_meta` stays None.
 
-        `max_per_source` (>= 1; None / 0 = uncapped) diversifies seeds and returned pointers: at most
-        that many per source_id, backfilled from over-cap candidates only if fewer than k remain.
+        `max_per_source` (>= 1; None / 0 = uncapped) is a soft source-diversity cap for seeds and
+        returned pointers. Under-cap candidates are preferred; if fewer than `k` exist, over-cap
+        candidates can fill the remaining slots, so the result may exceed the cap.
         """
         started = time.perf_counter()
         if max_per_source is not None and max_per_source < 1:
