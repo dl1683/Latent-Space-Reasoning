@@ -395,7 +395,8 @@ class TestBlockCompose(unittest.TestCase):
         self.assertEqual(set(ranked[:2]), {0, 2})
         self.assertEqual(BC.support_metrics(ranked, [2, 0]), {"recall@2": 1.0, "recall@4": 1.0, "complete@4": 1.0})
         self.assertEqual(BC.support_metrics([4, 1, 3, 0], [2, 0])["complete@4"], 0.0)
-        self.assertEqual(BC._ranked_units({7: 1.0, 2: 0.5}, range(9))[:3], [7, 2, 0])
+        self.assertEqual(BC._ranked_units({7: 1.0, 2: 0.5, 4: 0.0}, range(9)), [7, 2])
+        self.assertEqual(BC.support_metrics(BC._ranked_units({7: 1.0}, range(9)), [7, 0])["complete@4"], 0.0)
         # Deterministic cross-block selection + one mini end-to-end example through every arm.
         recs = []
         for i in range(12):

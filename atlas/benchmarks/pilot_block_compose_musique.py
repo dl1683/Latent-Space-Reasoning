@@ -122,8 +122,9 @@ def support_metrics(ranked: Sequence[int], supports: Sequence[int]) -> dict[str,
 
 
 def _ranked_units(attr: dict[int, float], unit_ids: Sequence[int]) -> list[int]:
-    """Attribution order, then every unit with no surviving slot (score 0) in ascending id order."""
-    return list(attr) + sorted(set(unit_ids) - set(attr))
+    """Strict attribution order only: unattributed units (absent or score <= 0) count as misses."""
+    allowed = set(unit_ids)
+    return [int(u) for u, sc in attr.items() if int(u) in allowed and float(sc) > 0.0]
 
 
 # --------------------------------------------------------------------------- data
@@ -436,7 +437,10 @@ def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]]) ->
                            for r, s in zip(recs, sups)])}
     for a in ATTR_ARMS:
         for v in ATTR_VARIANTS:
-            retr[f"{a}:{v}"] = _mean([support_metrics(_ranked_units(rows[i]["attrs"][a][v], ids), sups[i]) for i in range(n)])
+            ranked_list = [_ranked_units(rows[i]["attrs"][a][v], ids) for i in range(n)]
+            m_ret = _mean([support_metrics(ranked_list[i], sups[i]) for i in range(n)])
+            m_ret["mean_attributed"] = round(sum(len(rk) for rk in ranked_list) / n, 2)
+            retr[f"{a}:{v}"] = m_ret
     out["support_retrieval"] = retr
     tel = [r["telemetry"] for r in rows]
     out["withdrawn_zero_leak"] = sum(t["withdrawn_absent_from_bank"] and t["withdrawn_attr_max"] == 0.0 for t in tel)
