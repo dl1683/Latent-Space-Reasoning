@@ -12,12 +12,18 @@ prune_surprisal_span | prune_kvzip_prompt | prune_kvzip_repeat | prune_info_kvzi
 same single repeat pass, each probe query weighted by the self-surprisal of the corpus token it
 predicts) | prune_kvzip_repeat_int8 / prune_info_kvzip_int8 (that bank packed to INT8 + FP16
 per-row scales, dequantized on the device to answer) | swapped_kvzip_repeat (world i+1's compact
-kvzip_repeat bank + offset answering world i's questions; zero recipient C). Every prune arm also keeps the last `min(recent_slots, keep_slots // 4)` corpus
-tokens as part of its `keep_slots` budget.
+kvzip_repeat bank + offset answering world i's questions; zero recipient C) |
+prune_kvzip_global_int8 / prune_kvzip_fused_global_int8 (one GLOBAL budget of L * H_kv * keep_slots corpus
+slots over all (layer, kv_head, slot), ragged per head, unpadded INT8 -- the same payload bytes as the
+rectangular INT8 arms; fused = kvzip_repeat + 0.15 * per-head max-normalized value_norm) |
+swapped_kvzip_global_int8 (world i+1's ragged global bank). Every rectangular prune arm also keeps the
+last `min(recent_slots, keep_slots // 4)` corpus tokens as part of its `keep_slots` budget; the global
+arms keep no recent tail.
 
 Gate (world 0): prune_kvzip_repeat (k, v, seq_len, pos_offset) and its INT8 pack (k_q, k_s, v_q,
 v_s, seq_len, pos_offset, dtype) are saved with torch.save, reloaded, and must be bit-exact and
 reproduce the in-memory answers exactly; the receipt records real .pt bytes vs the exact-C .pt bytes.
+The ragged global INT8 pack gets the same save/reload gate (global_int8_*) plus its per-head length spread.
 """
 from __future__ import annotations
 
@@ -48,7 +54,14 @@ from atlas.benchmarks.pilot_native_cg import (
     grade,
     make_worlds,
 )
-from atlas.kv_reader import CHAT_SINK_PREFIX, _pack_int8, _unpack_int8, compact_kv_bank
+from atlas.kv_reader import (
+    CHAT_SINK_PREFIX,
+    _pack_int8,
+    _unpack_int8,
+    compact_kv_bank,
+    compact_kv_bank_ragged_int8,
+    unpack_ragged_kv_bank,
+)
 from atlas.native_generate import generate_from_bank
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,8 +70,13 @@ PRUNE_ARMS = ("prune_random", "prune_value_norm", "prune_surprisal", "prune_surp
               "prune_kvzip_prompt", "prune_kvzip_repeat", "prune_info_kvzip")
 INT8_ARM = "prune_kvzip_repeat_int8"  # the save/reload-gated INT8 arm
 INT8_ARMS = {INT8_ARM: "prune_kvzip_repeat", "prune_info_kvzip_int8": "prune_info_kvzip"}  # int8 arm -> source
-ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + tuple(INT8_ARMS) + ("swapped_kvzip_repeat",)
+GLOBAL_ARM = "prune_kvzip_global_int8"  # the save/reload-gated ragged global-budget arm
+GLOBAL_ARMS = (GLOBAL_ARM, "prune_kvzip_fused_global_int8")
+SWAPPED_ARMS = ("swapped_kvzip_repeat", "swapped_kvzip_global_int8")
+ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + tuple(INT8_ARMS) + GLOBAL_ARMS + SWAPPED_ARMS
 INFO_VS = ("prune_kvzip_repeat", "prune_value_norm", "prune_random", "swapped_kvzip_repeat", "exact_C")
+GLOBAL_VS = (INT8_ARM, "prune_kvzip_repeat", "prune_value_norm", "prune_random", "swapped_kvzip_global_int8", "exact_C")
+FUSE_V_WEIGHT = 0.15  # fused global score = kvzip_repeat + FUSE_V_WEIGHT * per-head max-normalized value_norm
 REPEAT_CHUNK = 128
 # Local override (pilot_native_cg keeps 24): full-sentence answers must not truncate before the gold value.
 GEN = {"max_new_tokens": 48, "latent_steps": 0, "stop_at_newline": True}
@@ -163,6 +181,29 @@ def _unpack_to_device(packed: dict[str, Any], device: Any) -> tuple[Any, Any, in
     return k, v, int(packed["seq_len"])
 
 
+def _answers_ragged(reader: Any, packed: dict[str, Any], world: dict[str, Any], pace: Any) -> list[str]:
+    """Unpack one ragged INT8 bank onto the device, answer under its padding mask, free it."""
+    if int(packed.get("sink_len", -1)) != int(reader.sink_len):
+        raise ValueError(f"ragged bank sink_len={packed.get('sink_len')} != reader.sink_len={reader.sink_len}")
+    bank_dev = vis_mask = None
+    try:
+        bank_dev, vis_mask, orig_len = unpack_ragged_kv_bank(packed, reader.device)
+        with reader.kv_mask(vis_mask):
+            return _answers(reader, bank_dev, world, pace, position_offset=orig_len)
+    finally:
+        del bank_dev, vis_mask
+
+
+def _global_packs(reader: Any, c: Any, scores: dict[str, Any], keep_slots: int) -> dict[str, dict[str, Any]]:
+    """Ragged global-budget INT8 packs (CPU) for both global arms; zero extra model passes."""
+    rep = scores["prune_kvzip_repeat"]
+    v_norm = scores["prune_value_norm"]  # [L, H_kv, mem_len]
+    v_rel = v_norm / v_norm[..., reader.sink_len :].amax(dim=-1, keepdim=True).clamp(min=1e-6)
+    fused = rep + FUSE_V_WEIGHT * v_rel
+    return {arm: compact_kv_bank_ragged_int8(c, sc, sink_len=reader.sink_len, mean_keep_slots=keep_slots)
+            for arm, sc in zip(GLOBAL_ARMS, (rep, fused))}
+
+
 def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_tokens: int, pace: Any,
                burst: Any, *, save_dir: Path | None = None, recent_slots: int = 16) -> dict[str, Any]:
     """All non-swapped arms on one world; returns preds, the CPU donor bank and (world 0) the save gate.
@@ -174,7 +215,7 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
 
     cuda = str(reader.device).startswith("cuda")
     preds: dict[str, list[str]] = {}
-    c = surp = ids = scores = c_cpu = packed = None
+    c = surp = ids = scores = c_cpu = packed = gpacks = None
     cpu_banks: dict[str, tuple[Any, Any, int]] = {}
     try:
         with burst(f"world{world['world']}_exact"):
@@ -193,6 +234,7 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
                                                 recent_len=min(recent_slots, keep_slots // 4))[0]
                 cpu_banks[arm] = (k_c.cpu(), v_c.cpu(), int(n_c))
                 del k_c, v_c
+            gpacks = _global_packs(reader, c, scores, keep_slots)  # CPU staging inside the burst
             if save_dir is not None:
                 if cuda:
                     torch.cuda.synchronize()
@@ -204,7 +246,9 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
         out["compact_mib"] = _mib(repeat)
         packed = {arm: _pack_bank_int8(cpu_banks[src]) for arm, src in INT8_ARMS.items()}
         out["int8_mib"] = _int8_mib(packed[INT8_ARM])
+        out["global_int8_mib"] = _int8_mib(gpacks[GLOBAL_ARM])
         int8_path = None if save_dir is None else save_dir / "kvzip_repeat_int8.pt"
+        global_path = None if save_dir is None else save_dir / "kvzip_global_int8.pt"
         if save_dir is not None:
             out["save_gate"] = {"exact_C_pt_bytes": _save_bank(save_dir / "exact_c.pt", c_cpu, c_len),
                                 "compact_pt_bytes": _save_bank(save_dir / "kvzip_repeat.pt", repeat, c_len)}
@@ -212,6 +256,8 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
             c_cpu = None
             torch.save({**packed[INT8_ARM], "pos_offset": c_len}, int8_path)
             out["save_gate"]["int8_pt_bytes"] = int8_path.stat().st_size
+            torch.save(gpacks[GLOBAL_ARM], global_path)
+            out["save_gate"]["global_int8_pt_bytes"] = global_path.stat().st_size
         arms = list(PRUNE_ARMS) + list(INT8_ARMS)
         for g_i in range(0, len(arms), 3):
             with burst(f"world{world['world']}_compact{g_i // 3}"):
@@ -223,6 +269,9 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
                         preds[arm] = _answers(reader, bank_dev, world, pace, position_offset=c_len)
                     finally:
                         del bank_dev
+        for g_i, arm in enumerate(GLOBAL_ARMS):  # one ragged bank on the device per guarded burst
+            with burst(f"world{world['world']}_global{g_i}"):
+                preds[arm] = _answers_ragged(reader, gpacks[arm], world, pace)
         if save_dir is not None:
             loaded, off = _load_bank(save_dir / "kvzip_repeat.pt", "cpu")
             g = out["save_gate"]
@@ -256,11 +305,32 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
             g["int8_disk_ratio"] = round(g["exact_C_pt_bytes"] / max(g["int8_pt_bytes"], 1), 2)
             g["int8_passed"] = bool(g["int8_bit_exact_reload"] and g["int8_answers_identical"])
             del blob
+            blob = torch.load(global_path, map_location="cpu", weights_only=True)
+            gp = gpacks[GLOBAL_ARM]
+            g["global_int8_bit_exact_reload"] = bool(
+                set(blob) == set(gp) and blob["dtype"] == gp["dtype"]
+                and all(int(blob[n]) == int(gp[n]) for n in ("n_layers", "n_kv_heads", "head_dim", "orig_len", "sink_len"))
+                and all(blob[n].dtype == gp[n].dtype and blob[n].equal(gp[n])
+                        for n in ("k_q", "k_s", "v_q", "v_s", "lengths")))
+            if g["global_int8_bit_exact_reload"]:
+                with burst(f"world{world['world']}_reload_global"):
+                    reloaded = _answers_ragged(reader, blob, world, pace)
+                g["global_int8_answers_identical"] = reloaded == preds[GLOBAL_ARM]
+            else:
+                g["global_int8_answers_identical"] = False
+            g["global_int8_disk_ratio"] = round(g["exact_C_pt_bytes"] / max(g["global_int8_pt_bytes"], 1), 2)
+            g["global_int8_passed"] = bool(g["global_int8_bit_exact_reload"] and g["global_int8_answers_identical"])
+            lens = gp["lengths"].flatten().sort().values
+            g["global_head_len_min"] = int(lens[0])
+            g["global_head_len_median"] = int(lens[(len(lens) - 1) // 2])
+            g["global_head_len_max"] = int(lens[-1])
+            del blob
         out["donor"] = (repeat, c_len)
+        out["donor_global"] = gpacks[GLOBAL_ARM]  # CPU ragged INT8 pack (carries its own orig_len)
         out["preds"] = preds
         return out
     finally:  # an exception traceback must not pin device tensors past teardown
-        c = surp = ids = scores = c_cpu = packed = None
+        c = surp = ids = scores = c_cpu = packed = gpacks = None
         cpu_banks = {}
 
 
@@ -272,6 +342,11 @@ def eval_swapped(reader: Any, world: dict[str, Any], donor: Any, pace: Any) -> l
         return _answers(reader, bank, world, pace, position_offset=offset)
     finally:
         del bank
+
+
+def eval_swapped_global(reader: Any, world: dict[str, Any], donor: dict[str, Any], pace: Any) -> list[str]:
+    """World i's questions on world (i+1)'s ragged global INT8 bank at the donor's own offset."""
+    return _answers_ragged(reader, donor, world, pace)
 
 
 def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]]) -> dict[str, Any]:
@@ -286,11 +361,14 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
             row[kind] = round(sum(grade(preds[arm][i][k_i], worlds[i]["questions"][k_i]) for i in range(n)) / n, 4)
         arms[arm] = row
 
-    def _pull(i: int, k: int) -> bool:  # donor gold present AND recipient gold absent
-        p = _norm(preds["swapped_kvzip_repeat"][i][k])
+    def _pull(arm: str, i: int, k: int) -> bool:  # donor gold present AND recipient gold absent
+        p = _norm(preds[arm][i][k])
         return _norm(worlds[(i + 1) % n]["questions"][k]["gold"]) in p and _norm(worlds[i]["questions"][k]["gold"]) not in p
 
-    pulls = [_pull(i, k) for i in range(n) for k in range(len(ALL_KINDS))]
+    def _pull_rate(arm: str) -> float:
+        pulls = [_pull(arm, i, k) for i in range(n) for k in range(len(ALL_KINDS))]
+        return round(sum(pulls) / len(pulls), 4)
+
     hops = range(len(KINDS), len(ALL_KINDS))  # exact_C must answer both constituent facts (reported, not gated)
     return {
         "arms": arms,
@@ -305,7 +383,10 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
                 for o in (INT8_ARM, "prune_info_kvzip") + INFO_VS
             },
         },
-        "donor_pull_rate": round(sum(pulls) / len(pulls), 4),
+        "paired_bootstrap_global_kvzip_vs": {a: {o: _bootstrap(per_world[a], per_world[o]) for o in GLOBAL_VS}
+                                             for a in GLOBAL_ARMS},
+        "donor_pull_rate": _pull_rate("swapped_kvzip_repeat"),
+        "donor_pull_rate_global": _pull_rate("swapped_kvzip_global_int8"),
     }
 
 
@@ -371,6 +452,7 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
     preds: dict[str, list[list[str]]] = {arm: [] for arm in ARMS}
     sizes: list[dict[str, Any]] = []
     donors: list[Any] = []
+    donors_global: list[Any] = []
     # Same heavy-job lock for cuda and cpu runs (one heavy job at a time); held through VRAM teardown.
     with _exclusive_gpu_lock(GPU_LOCK), tempfile.TemporaryDirectory(prefix="kv_prune_") as tmp:
         exc_ref: BaseException | None = None
@@ -387,9 +469,11 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                 for arm, p in res["preds"].items():
                     preds[arm].append(p)
                 donors.append(res["donor"])
+                donors_global.append(res["donor_global"])
                 if "save_gate" in res:
                     report["save_gate"] = res["save_gate"]
-                sizes.append({k: res[k] for k in ("c_tokens", "c_mib", "compact_tokens", "compact_mib", "int8_mib")})
+                sizes.append({k: res[k] for k in ("c_tokens", "c_mib", "compact_tokens", "compact_mib", "int8_mib",
+                                                  "global_int8_mib")})
                 res = None
                 gc.collect()
                 if use_cuda:
@@ -398,6 +482,14 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                 with burst(f"swapped{i // 4}"):
                     for j in range(i, min(i + 4, n_worlds)):
                         preds["swapped_kvzip_repeat"].append(eval_swapped(reader, worlds[j], donors[(j + 1) % n_worlds], pace_cb))
+                gc.collect()
+                if use_cuda:
+                    torch.cuda.empty_cache()
+            for i in range(0, n_worlds, 4):
+                with burst(f"swapped_global{i // 4}"):
+                    for j in range(i, min(i + 4, n_worlds)):
+                        preds["swapped_kvzip_global_int8"].append(
+                            eval_swapped_global(reader, worlds[j], donors_global[(j + 1) % n_worlds], pace_cb))
                 gc.collect()
                 if use_cuda:
                     torch.cuda.empty_cache()
@@ -429,6 +521,7 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                     reader.close()
             reader = res = None
             donors = []
+            donors_global = []
             gc.collect()
             if use_cuda:
                 with contextlib.suppress(Exception):
@@ -437,7 +530,8 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                 with contextlib.suppress(Exception):
                     guard.stop()
     gate = report.get("save_gate", {})
-    report["status"] = "ok" if gate.get("passed") and gate.get("int8_passed") else "save_gate_failed"
+    report["status"] = ("ok" if gate.get("passed") and gate.get("int8_passed") and gate.get("global_int8_passed")
+                        else "save_gate_failed")
     report.update(summarize(worlds, preds))
     report["bank_sizes"] = sizes
     report["mean_physical_compression"] = round(sum(s["c_mib"] / max(s["compact_mib"], 1e-9) for s in sizes) / len(sizes), 2)
@@ -489,12 +583,13 @@ def main() -> int:
         print(f"  {arm:22s} " + " ".join(f"{k}={v:.3f}" for k, v in row.items()))
     for o, b in res["paired_bootstrap_kvzip_repeat_vs"].items():
         print(f"  kvzip_repeat - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
-    for a, row in res["paired_bootstrap_info_kvzip_vs"].items():
-        for o, b in row.items():
-            print(f"  {a} - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
+    for key in ("paired_bootstrap_info_kvzip_vs", "paired_bootstrap_global_kvzip_vs"):
+        for a, row in res[key].items():
+            for o, b in row.items():
+                print(f"  {a} - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
     print(f"  save_gate={res.get('save_gate')} compression={res['mean_physical_compression']}x "
           f"int8_compression={res['mean_int8_physical_compression']}x "
-          f"donor_pull={res['donor_pull_rate']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
+          f"donor_pull={res['donor_pull_rate']} donor_pull_global={res['donor_pull_rate_global']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
     return 0 if res["status"] == "ok" else 2
 
 

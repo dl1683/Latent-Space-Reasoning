@@ -310,8 +310,10 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
         finally:
             _close(tok_enc)
         ptrs, roles, scores, added = merge_salient_hop2(h1, sal, ptr_map, k=args.k, hop2_quota=min(3, max(args.k, 0)))
+        text = h1.orientation_text + (f" [+{added} salient G hop-2]" if added > 0 else "")
         if args.json:
             d = h1.to_dict()
+            d["orientation_text"] = text
             d["pointers"] = [p.to_dict() for p in ptrs]
             d["pointer_roles"] = list(roles)
             d["pointer_scores"] = [round(float(s), 6) for s in scores]
@@ -319,7 +321,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
                             "n_admitted": int(sal["n_admitted"]), "n_excluded": int(sal["n_excluded"]),
                             "elapsed_ms": sal["elapsed_ms"]}
             return d
-        text, rows = h1.orientation_text, zip(ptrs, roles, scores)
+        rows = zip(ptrs, roles, scores)
     lines = [text]
     for p, role, score in rows:
         lines.append(

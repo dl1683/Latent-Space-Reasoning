@@ -183,6 +183,79 @@ def compact_kv_bank(
     return (k_c, v_c, sink_len + m), mem_len
 
 
+def compact_kv_bank_ragged_int8(
+    bank: tuple[Any, Any, int], scores: Any, *, sink_len: int, mean_keep_slots: int
+) -> dict[str, Any]:
+    """Global per-(layer, head) budget: the sink of every head + the top `L * H_kv * mean_keep_slots`
+    corpus slots over ALL (layer, kv_head, slot), packed unpadded to INT8 on CPU.
+
+    Same slot count (hence same INT8 payload bytes) as `compact_kv_bank(keep_corpus_slots=
+    mean_keep_slots)`, but heads whose scores dominate keep more slots and the rest keep fewer.
+    Rows are flat `[total_slots, D]` in (layer, head, ascending slot) order; `lengths[l, h]` is the
+    kept count of that head including the sink. Read back with `unpack_ragged_kv_bank`.
+    """
+    import torch
+
+    k, v, mem_len = bank
+    n_l, n_h, mem_len = (int(x) for x in k.shape[:3])
+    if int(bank[2]) != mem_len or tuple(v.shape) != tuple(k.shape):
+        raise ValueError("bank length/shape mismatch")
+    sink_len = int(sink_len)
+    if not 0 <= sink_len <= mem_len:
+        raise ValueError("sink_len must be in [0, mem_len]")
+    sc = torch.as_tensor(scores)
+    if sc.ndim == 1:
+        sc = sc.view(1, 1, -1).expand(n_l, n_h, -1)
+    if tuple(sc.shape) != (n_l, n_h, mem_len):
+        raise ValueError(f"scores shape {tuple(sc.shape)} != {(n_l, n_h, mem_len)}")
+    if not bool(torch.isfinite(sc[..., sink_len:]).all()):
+        raise ValueError("non-finite corpus slot scores")
+    body_len = max(mem_len - sink_len, 0)
+    total_budget = min(n_l * n_h * max(int(mean_keep_slots), 0), n_l * n_h * body_len)
+    keep = torch.zeros((n_l, n_h, mem_len), dtype=torch.bool)
+    keep[:, :, :sink_len] = True
+    if total_budget > 0:
+        body_sc = sc[..., sink_len:].cpu()
+        if body_sc.dtype != torch.float64:
+            body_sc = body_sc.float()
+        top = torch.topk(body_sc.reshape(-1), k=total_budget).indices
+        body = torch.zeros(n_l * n_h * body_len, dtype=torch.bool)
+        body[top] = True
+        keep[:, :, sink_len:] = body.view(n_l, n_h, body_len)
+    keep_dev = keep.to(k.device)
+    k_flat, v_flat = k[keep_dev].cpu(), v[keep_dev].cpu()  # [total_slots, D], (l, h, slot) row-major
+    del keep_dev
+    k_q, k_s = _pack_int8(k_flat.view(1, 1, *k_flat.shape))
+    v_q, v_s = _pack_int8(v_flat.view(1, 1, *v_flat.shape))
+    return {"k_q": k_q[0, 0], "k_s": k_s[0, 0], "v_q": v_q[0, 0], "v_s": v_s[0, 0],
+            "lengths": keep.sum(dim=-1).to(torch.int32), "n_layers": n_l, "n_kv_heads": n_h,
+            "head_dim": int(k.shape[3]), "orig_len": mem_len, "sink_len": sink_len, "dtype": k.dtype}
+
+
+def unpack_ragged_kv_bank(packed: dict[str, Any], device: Any) -> tuple[tuple[Any, Any, int], Any, int]:
+    """Move only the unpadded INT8 payload to `device`, dequantize there, right-pad every head to
+    `pad_len = max(lengths)`. Returns ((k_pad, v_pad, pad_len), vis_mask [L, H_kv, pad_len], orig_len);
+    answer under `reader.kv_mask(vis_mask)` with `position_offset=orig_len`. Padded slots are zeros
+    and masked; correctness relies on a non-empty sink (kv_mask forces sink columns visible)."""
+    import torch
+
+    n_l, n_h, d = int(packed["n_layers"]), int(packed["n_kv_heads"]), int(packed["head_dim"])
+    sink_len = int(packed.get("sink_len", 0))
+    lengths_cpu = packed["lengths"].to(dtype=torch.long)
+    if tuple(lengths_cpu.shape) != (n_l, n_h) or int(lengths_cpu.sum()) != int(packed["k_q"].shape[0]):
+        raise ValueError("ragged lengths do not match the packed payload")
+    if sink_len < 0 or (lengths_cpu.numel() > 0 and int(lengths_cpu.min()) < sink_len):
+        raise ValueError(f"ragged head length below sink_len={sink_len}")
+    lengths = lengths_cpu.to(device=device)
+    pad_len = int(lengths_cpu.max()) if lengths_cpu.numel() > 0 else 0
+    vis = torch.arange(pad_len, device=device).view(1, 1, -1) < lengths.unsqueeze(-1)
+    k_pad = torch.zeros((n_l, n_h, pad_len, d), dtype=packed["dtype"], device=device)
+    v_pad = torch.zeros_like(k_pad)
+    k_pad[vis] = _unpack_int8(packed["k_q"].to(device), packed["k_s"].to(device), packed["dtype"])
+    v_pad[vis] = _unpack_int8(packed["v_q"].to(device), packed["v_s"].to(device), packed["dtype"])
+    return (k_pad.contiguous(), v_pad.contiguous(), pad_len), vis, int(packed["orig_len"])
+
+
 # --------------------------------------------------------------------------- masked-KV attention
 
 MASKED_SDPA = "atlas_masked_sdpa"

@@ -21,8 +21,12 @@ from atlas.kv_reader import (
     _KvAttnScoreState,
     _record_kv_attention,
     _masked_sdpa_forward,
+    _pack_int8,
+    _unpack_int8,
     compact_kv_bank,
+    compact_kv_bank_ragged_int8,
     register_masked_sdpa,
+    unpack_ragged_kv_bank,
 )
 from atlas.native_generate import generate_from_bank
 from atlas.tests.test_native_cg import MODEL_VOCAB, CharTok
@@ -118,6 +122,91 @@ class TestKvPrune(unittest.TestCase):
         self.assertTrue(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]))
         with self.assertRaises(ValueError):
             compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=7, recent_len=-1)
+
+    def test_compact_kv_bank_ragged_int8_and_mask_parity(self):
+        r, c = self.r, self.c
+        L, H, T, D, sink, m = 2, 2, int(c[2]), int(c[0].shape[3]), r.sink_len, 6
+        g = torch.Generator().manual_seed(5)
+        scores = torch.rand(L, H, T, generator=g)  # tie-free (continuous) scores
+        scores[1, 0, sink:] += 10.0  # head (1, 0) dominates the global budget
+        packed = compact_kv_bank_ragged_int8(c, scores, sink_len=sink, mean_keep_slots=m)
+        # Independent expected keep mask: sink + global top-(L*H*m) body slots.
+        flat = scores[..., sink:].reshape(-1)
+        want = torch.zeros(L, H, T, dtype=torch.bool)
+        want[..., :sink] = True
+        body = torch.zeros(flat.numel(), dtype=torch.bool)
+        body[torch.topk(flat, L * H * m).indices] = True
+        want[..., sink:] = body.view(L, H, T - sink)
+        lengths = packed["lengths"]
+        self.assertEqual((lengths.dtype, tuple(lengths.shape)), (torch.int32, (L, H)))
+        self.assertTrue(torch.equal(lengths, want.sum(-1).to(torch.int32)))
+        self.assertEqual(int(lengths.sum()), L * H * (sink + m))  # exact global slot budget
+        self.assertEqual(int(lengths[1, 0]), sink + min(L * H * m, T - sink))
+        self.assertLess(int(lengths.min()), int(lengths.max()))  # unequal per-head lengths
+        n_tot = L * H * (sink + m)
+        for n in ("k_q", "v_q"):  # strictly zero padding: exactly the kept rows, true int8
+            self.assertEqual((tuple(packed[n].shape), packed[n].dtype), ((n_tot, D), torch.int8))
+        for n in ("k_s", "v_s"):
+            self.assertEqual((tuple(packed[n].shape), packed[n].dtype), ((n_tot, 1), torch.float16))
+        self.assertEqual((packed["orig_len"], packed["sink_len"], packed["dtype"]), (T, sink, c[0].dtype))
+        kq_ref, ks_ref = _pack_int8(c[0])
+        self.assertTrue(torch.equal(packed["k_q"], kq_ref[want]) and torch.equal(packed["k_s"], ks_ref[want]))
+        vq_ref, vs_ref = _pack_int8(c[1])
+        self.assertTrue(torch.equal(packed["v_q"], vq_ref[want]) and torch.equal(packed["v_s"], vs_ref[want]))
+        # Same INT8 payload bytes as the rectangular bank at the same keep.
+        (kc, vc, _), _ = compact_kv_bank(c, scores, sink_len=sink, keep_corpus_slots=m)
+        rect = KP._pack_bank_int8((kc, vc, sink + m))
+        self.assertEqual(sum(packed[n].numel() * packed[n].element_size() for n in ("k_q", "k_s", "v_q", "v_s")),
+                         sum(rect[n].numel() * rect[n].element_size() for n in ("k_q", "k_s", "v_q", "v_s")))
+        # torch.save / weights_only reload is bit-exact.
+        buf = io.BytesIO()
+        torch.save(packed, buf)
+        buf.seek(0)
+        back = torch.load(buf, weights_only=True)
+        self.assertEqual(set(back), set(packed))
+        for n, x in packed.items():
+            self.assertTrue(x.dtype == back[n].dtype and torch.equal(x, back[n]) if torch.is_tensor(x) else x == back[n], n)
+        # Unpack: right-padded zeros, mask True exactly for the first lengths[l, h] slots.
+        (kp, vp, pad), vis, orig = unpack_ragged_kv_bank(back, "cpu")
+        self.assertEqual((pad, orig, tuple(kp.shape), tuple(vis.shape)), (int(lengths.max()), T, (L, H, pad, D), (L, H, pad)))
+        self.assertTrue(torch.equal(vis.sum(-1), lengths.long()))
+        self.assertEqual(float(kp[~vis].abs().max()), 0.0)
+        self.assertEqual(float(vp[~vis].abs().max()), 0.0)
+        # Exact reference: full C with kept rows replaced by the same dequantized values, dropped slots masked.
+        k_ref, v_ref = c[0].clone(), c[1].clone()
+        k_ref[want], v_ref[want] = kp[vis], vp[vis]
+        self.assertTrue(torch.equal(k_ref[want], _unpack_int8(kq_ref, ks_ref, c[0].dtype)[want]))
+        q = "Q: code?"
+        ids = r.tokenizer(q, add_special_tokens=False, return_tensors="pt")["input_ids"]
+        n_q = int(ids.shape[1])
+        with torch.inference_mode():
+            with r.kv_mask(vis):
+                a = r.model.model(input_ids=ids, attention_mask=torch.ones((1, pad + n_q), dtype=torch.long),
+                                  position_ids=torch.arange(T, T + n_q).unsqueeze(0),
+                                  cache_position=torch.arange(pad, pad + n_q), past_key_values=r._build_dynamic_cache(kp, vp))
+            with r.kv_mask(want):
+                b = r.model.model(input_ids=ids, attention_mask=torch.ones((1, T + n_q), dtype=torch.long),
+                                  position_ids=torch.arange(T, T + n_q).unsqueeze(0),
+                                  past_key_values=r._build_dynamic_cache(k_ref, v_ref))
+                b_fp = r.model.model(input_ids=ids, attention_mask=torch.ones((1, T + n_q), dtype=torch.long),
+                                     position_ids=torch.arange(T, T + n_q).unsqueeze(0),
+                                     past_key_values=r._build_dynamic_cache(c[0], c[1]))
+        self.assertLess(float((a.last_hidden_state - b.last_hidden_state).abs().max()), 1e-4)
+        self.assertLess(float((a.last_hidden_state - b_fp.last_hidden_state).abs().max()), 0.05)  # INT8 (~5e-3); sink-only ~0.5
+        with r.kv_mask(vis):
+            ragged_out = generate_from_bank(r, (kp, vp, pad), q, max_new_tokens=5, decode_chunk=8, position_offset=orig)
+        with r.kv_mask(want):
+            masked_out = generate_from_bank(r, (k_ref, v_ref, T), q, max_new_tokens=5, decode_chunk=8)
+        self.assertEqual(ragged_out["text"], masked_out["text"])
+        # Budget clamps; non-finite corpus scores are rejected.
+        full = compact_kv_bank_ragged_int8(c, scores, sink_len=sink, mean_keep_slots=10**6)
+        self.assertTrue(bool((full["lengths"] == T).all()))
+        none = compact_kv_bank_ragged_int8(c, torch.rand(T), sink_len=sink, mean_keep_slots=0)
+        self.assertTrue(bool((none["lengths"] == sink).all()) and int(none["k_q"].shape[0]) == L * H * sink)
+        bad = scores.clone()
+        bad[0, 1, sink] = float("nan")
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            compact_kv_bank_ragged_int8(c, bad, sink_len=sink, mean_keep_slots=m)
 
     def test_generate_from_bank_position_offset(self):
         r, c = self.r, self.c
@@ -360,10 +449,22 @@ class TestKvPrune(unittest.TestCase):
         self.assertGreater(gate["disk_ratio"], 1.5)
         self.assertTrue(gate["int8_passed"], gate)
         self.assertGreater(gate["int8_disk_ratio"], gate["disk_ratio"])
-        for arm in (KP.INT8_ARM, "prune_info_kvzip", "prune_info_kvzip_int8"):
+        self.assertTrue(gate["global_int8_passed"], gate)
+        self.assertGreater(gate["global_int8_disk_ratio"], 1.5)
+        self.assertLessEqual(gate["global_head_len_min"], gate["global_head_len_median"])
+        self.assertLessEqual(gate["global_head_len_median"], gate["global_head_len_max"])
+        self.assertGreaterEqual(gate["global_head_len_min"], r.sink_len)
+        for x in res:  # global budget == rectangular budget, in slots and INT8 payload bytes
+            dg = x["donor_global"]
+            self.assertEqual(int(dg["lengths"].sum()), r.n_layers * r.n_kv_heads * (r.sink_len + 8))
+            self.assertEqual(x["global_int8_mib"], x["int8_mib"])
+        for arm in (KP.INT8_ARM, "prune_info_kvzip", "prune_info_kvzip_int8") + KP.GLOBAL_ARMS:
             self.assertTrue(all(len(x["preds"][arm]) == len(mini[0]["questions"]) for x in res), arm)
-        self.assertEqual(set(res[0]["preds"]), set(KP.ARMS) - {"swapped_kvzip_repeat"})
-        preds = {a: [x["preds"][a] for x in res] for a in res[0]["preds"]} | {"swapped_kvzip_repeat": swapped}
+        swapped_g = [KP.eval_swapped_global(r, w, res[(i + 1) % 2]["donor_global"], None) for i, w in enumerate(mini)]
+        self.assertTrue(all(len(p) == len(mini[0]["questions"]) for p in swapped_g))
+        self.assertEqual(set(res[0]["preds"]), set(KP.ARMS) - set(KP.SWAPPED_ARMS))
+        preds = {a: [x["preds"][a] for x in res] for a in res[0]["preds"]} | {
+            "swapped_kvzip_repeat": swapped, "swapped_kvzip_global_int8": swapped_g}
         s = KP.summarize(mini, preds)
         self.assertEqual(set(s["arms"]), set(KP.ARMS))
         self.assertTrue({"prune_info_kvzip", "prune_info_kvzip_int8"} <= set(s["arms"]))
@@ -372,7 +473,32 @@ class TestKvPrune(unittest.TestCase):
             {"prune_info_kvzip": set(KP.INFO_VS),
              "prune_info_kvzip_int8": set(KP.INFO_VS) | {KP.INT8_ARM, "prune_info_kvzip"}},
         )
-        self.assertTrue(0.0 <= s["donor_pull_rate"] <= 1.0)
+        self.assertEqual({a: set(v) for a, v in s["paired_bootstrap_global_kvzip_vs"].items()},
+                         {a: set(KP.GLOBAL_VS) for a in KP.GLOBAL_ARMS})
+        self.assertTrue(0.0 <= s["donor_pull_rate"] <= 1.0 and 0.0 <= s["donor_pull_rate_global"] <= 1.0)
+
+    def test_ragged_edge_cases_fp64_and_sink_validation(self):
+        r, c = self.r, self.c
+        mem = c[2]
+        # FP64 precision preserved in topk (1.0 + 1e-12 vs 1.0 would collapse in fp32)
+        sc64 = torch.ones((2, 2, mem), dtype=torch.float64)
+        sc64[0, 0, r.sink_len + 3] = 1.0 + 1e-12
+        pk64 = KR.compact_kv_bank_ragged_int8(c, sc64, sink_len=r.sink_len, mean_keep_slots=1)
+        self.assertGreaterEqual(int(pk64["lengths"][0, 0]), r.sink_len + 1)
+        # Zero-sink mixed and all-zero lengths unpack cleanly
+        for keep in (0, 2):
+            sc0 = torch.zeros((2, 2, mem), dtype=torch.float32)
+            sc0[0, 0, :4] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            pk0 = KR.compact_kv_bank_ragged_int8(c, sc0, sink_len=0, mean_keep_slots=keep)
+            (kp, vp, pl), vis, orig = KR.unpack_ragged_kv_bank(pk0, "cpu")
+            self.assertEqual((pl, orig, int(vis.sum())), (int(pk0["lengths"].max()), mem, int(pk0["lengths"].sum())))
+        # Head length below sink_len rejected fail-closed before device transfer
+        bad = dict(pk64, lengths=torch.zeros((2, 2), dtype=torch.int32),
+                   k_q=pk64["k_q"][:0], k_s=pk64["k_s"][:0], v_q=pk64["v_q"][:0], v_s=pk64["v_s"][:0])
+        with self.assertRaises(ValueError):
+            KR.unpack_ragged_kv_bank(bad, "cpu")
+        with self.assertRaises(ValueError):
+            KP._answers_ragged(r, dict(pk64, sink_len=0), KP.make_prune_worlds(2)[0], None)
 
 
 if __name__ == "__main__":
