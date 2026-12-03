@@ -224,7 +224,7 @@ def _bank_sha256(bank: Any, *, chunk_bytes: int = 32 << 20) -> str:
         h.update(struct.pack("<Q", int(raw.numel())))
         for start in range(0, int(raw.numel()), chunk_bytes):
             block = raw[start : start + chunk_bytes].to(device="cpu").contiguous()
-            h.update(block.numpy().tobytes())
+            h.update(memoryview(block.numpy()))
     return h.hexdigest()
 
 

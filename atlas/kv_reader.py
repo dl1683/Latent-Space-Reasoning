@@ -763,7 +763,10 @@ class NativeKvReader:
             )
         if n_tokens < self.sink_len:
             raise ValueError("Tokenizer boundary mismatch: serialized prefix is shorter than the configured sink")
-        sink_cpu = self.sink_ids.detach().to(device="cpu")
+        sink_cpu = getattr(self, "_sink_ids_cpu", None)
+        if sink_cpu is None or tuple(sink_cpu.shape) != tuple(self.sink_ids.shape):
+            sink_cpu = self.sink_ids.detach().to(device="cpu").contiguous()
+            self._sink_ids_cpu = sink_cpu
         if not torch.equal(ids[0, : self.sink_len], sink_cpu[0]):
             raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of corpus serialization")
         model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
@@ -803,7 +806,7 @@ class NativeKvReader:
         with torch.inference_mode():
             out = self.model.model(
                 input_ids=joint,
-                attention_mask=torch.ones_like(joint),
+                attention_mask=None,
                 position_ids=positions,
                 cache_position=positions[0],
                 use_cache=True,
