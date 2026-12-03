@@ -1032,7 +1032,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     guard = None
     if device.type == "cuda":
         guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
     model = gm = opt = sopt = params = soft = banks = emb_cache = untrained_sep = None
     completed_ok = False
     try:
@@ -1442,7 +1442,7 @@ def run_raw_oracle_check(args: argparse.Namespace) -> dict[str, Any]:
         in_burst = [False]
         idle_acc = [0.0]
         guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
         model = gm = None
         completed_ok = False

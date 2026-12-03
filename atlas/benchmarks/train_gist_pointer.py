@@ -418,7 +418,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
         in_burst = [False]
         idle_acc = [0.0]
         guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
         model = gm = opt = params = plist = slots = slot_chunks = mem = ul = sl = loss = q_losses = banks = None
         cpu_emb = g = p = gnorm = None
@@ -824,7 +824,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
         in_burst = [False]
         idle_acc = [0.0]
         guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
-                                 soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                                 soft_temp_c=69.0, resume_temp_c=66.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
                  if device.type == "cuda" else None)
 
         # ---- CPU-only corpus load + Tier-0 frontiers (zero GPU)
