@@ -74,6 +74,13 @@ def build(texts, enc=None, **kw) -> tuple[SalientBank, dict[int, str], FakeToken
     return SalientBank.build(uids, binds, texts, enc, **kw), dict(zip(uids, binds)), enc
 
 
+def permute_rows(bank: SalientBank, perm: np.ndarray) -> SalientBank:
+    """Directly reorder U's (and G's) per-unit rows, bypassing `_assemble`'s unit_id sort."""
+    names = SalientBank._ARRAYS + SalientBank._G_ARRAYS
+    arrays = {k: getattr(bank, k) if k.startswith("idf_") else getattr(bank, k)[perm] for k in names}
+    return SalientBank({k: v for k, v in bank.metadata().items() if k != "format"}, arrays)
+
+
 class SalientTests(unittest.TestCase):
     def test_int8_persistence_and_atomic_roundtrip(self) -> None:
         x = np.random.default_rng(0).standard_normal((5, DIM)).astype(np.float32)
@@ -244,6 +251,78 @@ class SalientTests(unittest.TestCase):
         stale = dict(sal, bindings=["f" * 64 if u == 12 else b for u, b in zip(uids, sal["bindings"])])
         ptrs, _, _, added = merge_salient_hop2(h1, stale, pmap, k=10, hop2_quota=3)
         self.assertEqual((added, [p.unit_id for p in ptrs]), (3, list(range(7)) + [15, 20, 10]))
+
+    def test_compile_world_state_persistence_and_v1_compat(self) -> None:
+        bank, act, enc = build(corpus())
+        self.assertEqual((bank.r_slots, bank.metadata()["r_slots"], bank.g_slots_q.shape), (0, 0, (16, 0, DIM)))
+        g = bank.compile_world_state(r_slots=4)
+        self.assertEqual((g.r_slots, g.metadata()["r_slots"], g.g_slots_q.shape), (4, 4, (16, 4, DIM)))
+        with tempfile.TemporaryDirectory() as td:
+            back = SalientBank.load(g.save(Path(td) / "g.npz"))
+            with np.load(Path(td) / "g.npz") as z:  # strip every g_* array, keep the (stale r_slots=4) metadata
+                v1_arrays = {k: z[k] for k in z.files if not k.startswith("g_")}
+            np.savez(Path(td) / "v1.npz", **v1_arrays)
+            v1 = SalientBank.load(Path(td) / "v1.npz")
+        self.assertEqual(back.metadata(), g.metadata())
+        for k in SalientBank._ARRAYS + SalientBank._G_ARRAYS:
+            np.testing.assert_array_equal(getattr(back, k), getattr(g, k))
+        a, b = g.score_one_pass("qent", enc, act), back.score_one_pass("qent", enc, act)
+        for k in ("u_scores", "g_scores", "total_scores"):
+            np.testing.assert_allclose(a[k], b[k], atol=1e-5)
+        self.assertEqual((a["ranked_total"], a["ranked_g"]), (b["ranked_total"], b["ranked_g"]))
+        self.assertEqual((v1.r_slots, v1.metadata()["r_slots"], v1.g_slots_q.shape), (0, 0, (16, 0, DIM)))
+        u_only = g.score_one_pass("qent", enc, act, use_world_state=False)
+        np.testing.assert_allclose(v1.score_one_pass("qent", enc, act)["total_scores"], u_only["total_scores"], atol=1e-6)
+        self.assertFalse(u_only["g_scores"].any())
+        np.testing.assert_allclose(v1.score_two_hop("qent", enc, act)["total_scores"],
+                                   bank.score_two_hop("qent", enc, act)["total_scores"], atol=1e-6)
+
+    def test_world_state_direct_row_permutation_invariance(self) -> None:
+        texts = corpus()
+        for i in range(3, 16):  # df=3 shared links among distractors + one exact duplicate pair (tie-breaking)
+            texts[i] = f"filler{i} link{i // 3} junk{i} noise{i} word{i}"
+        texts[15] = texts[14]
+        bank, act, enc = build(texts)
+        perm = np.random.default_rng(7).permutation(len(texts))
+        pbank = permute_rows(bank, perm)
+        self.assertNotEqual(pbank.unit_ids.tolist(), sorted(pbank.unit_ids.tolist()))
+        kw = dict(r_slots=4, local_window=3, dense_cands=4)  # N=16 > 5 -> dense + inverted-map candidate path
+        g, pg = bank.compile_world_state(**kw), pbank.compile_world_state(**kw)
+        self.assertGreaterEqual(int(g.g_slot_mask.any(axis=1).sum()), 6)
+        back = np.argsort(pg.unit_ids)
+        for k in SalientBank._G_ARRAYS:
+            np.testing.assert_array_equal(getattr(pg, k)[back], getattr(g, k))
+        for q in ("qent", "ansa delta1", "link2 filler7", "junk14"):
+            a, b = g.score_one_pass(q, enc, act), pg.score_one_pass(q, enc, act)
+            sb = dict(zip(b["unit_ids"], b["g_scores"].tolist()))
+            self.assertLess(max(abs(v - sb[u]) for u, v in zip(a["unit_ids"], a["g_scores"].tolist())), 1e-5)
+            self.assertEqual(a["ranked_g"], b["ranked_g"])
+            self.assertEqual(a["ranked_total"], b["ranked_total"])
+
+    def test_world_state_one_pass_bridge_swap_and_custody(self) -> None:
+        bank, act, enc = build(corpus())
+        g = bank.compile_world_state(r_slots=4)  # query-blind: compiled before any query is seen
+        self.assertGreaterEqual(int(g.g_slot_mask.any(axis=1).sum()), 2)
+        o = g.score_one_pass("qent", enc, act)
+        gs = dict(zip(o["unit_ids"], o["g_scores"].tolist()))
+        self.assertGreater(gs[1], gs[2])  # u1 reached in ONE pass via G (u0's "qent" context near "ba")
+        self.assertEqual((o["ranked_g"][0], o["ranked_hop2"]), (1, o["ranked_g"]))
+        self.assertIs(o["hop2_scores"], o["g_scores"])
+        self.assertIs(o["bindings"], g.bindings)  # all admitted -> zero-copy view
+        sbank, sact, _ = build(corpus(swap=True), enc)
+        s = sbank.compile_world_state(r_slots=4).score_one_pass("qent", enc, sact)
+        sgs = dict(zip(s["unit_ids"], s["g_scores"].tolist()))
+        self.assertGreater(sgs[2], sgs[1])  # bridge swapped in u0 -> G now points at u2
+        no1 = {u: b for u, b in act.items() if u != 1}
+        out = g.score_one_pass("qent", enc, no1)
+        self.assertEqual((out["n_admitted"], out["n_excluded"], out["g_fenced"]), (15, 1, True))
+        self.assertTrue(np.all(out["g_scores"] == 0.0))  # G fenced fail-closed until recompiled
+        for key in ("unit_ids", "ranked_u", "ranked_g", "ranked_total"):
+            self.assertNotIn(1, out[key])
+        bad = {**act, 1: "0" * 64}
+        bad_out = g.score_one_pass("qent", enc, bad)
+        self.assertTrue(bad_out["g_fenced"] and np.all(bad_out["g_scores"] == 0.0))
+        self.assertNotIn(1, bad_out["ranked_total"])
 
 
 if __name__ == "__main__":

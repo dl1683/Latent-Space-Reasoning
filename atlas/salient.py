@@ -4,7 +4,9 @@ Each live unit stores one L2-normalized global summary and its K highest-IDF con
 whole-word states (frozen per-epoch IDF over stable word ids), all symmetric INT8; up to K//2 slots are
 reserved for df>=2 cross-unit connectors. Query scoring is pure NumPy float32: hop 1 = IDF^2-weighted
 masked MaxSim + summary cosine; hop 2 = non-query connector slots near the best query-matching slot
-of the top hop-1 anchors, scored by whole-corpus masked MaxSim (median excess).
+of the top hop-1 anchors, scored by whole-corpus masked MaxSim (median excess). Optional persistent world
+state G = J(U) (`compile_world_state`, query-blind, at maintain() time) lets `score_one_pass` read 2-hop
+structure in ONE query pass; it lives in the same .npz and is dropped (r_slots=0) whenever U is rebuilt.
 Custody: only rows whose (unit_id, binding_sha256) match the caller's live bindings are scored.
 """
 from __future__ import annotations
@@ -271,22 +273,30 @@ class SalientBank:
 
     _ARRAYS = ("unit_ids", "bindings", "summary_q", "summary_s", "slots_q", "slots_s", "slot_mask",
                "slot_pos", "slot_w", "slot_tid", "slot_is_bridge", "idf_token_ids", "idf_weights", "idf_df")
+    _G_ARRAYS = ("g_summary_q", "g_summary_s", "g_slots_q", "g_slots_s", "g_slot_mask")  # optional G = J(U)
 
     def __init__(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
         self.model_id, self.dim = str(meta["model_id"]), int(meta["dim"])
         self.k_slots, self.epoch_id = int(meta["k_slots"]), int(meta["epoch_id"])
         self.n_idf_docs, self.idf_default = int(meta["n_idf_docs"]), float(meta["idf_default"])
         self.df_max_frac = float(meta["df_max_frac"])
-        for name in self._ARRAYS:
+        n = int(np.asarray(arrays["unit_ids"]).shape[0])
+        if "g_slots_q" not in arrays:  # legacy v1 / uncompiled bank: empty world state (r_slots = 0)
+            arrays = dict(arrays, g_summary_q=np.zeros((n, self.dim), np.int8), g_summary_s=np.ones(n, np.float16),
+                          g_slots_q=np.zeros((n, 0, self.dim), np.int8), g_slots_s=np.zeros((n, 0), np.float16),
+                          g_slot_mask=np.zeros((n, 0), bool))
+        for name in self._ARRAYS + self._G_ARRAYS:
             arr = np.array(arrays[name])
             arr.setflags(write=False)
             setattr(self, name, arr)
+        self.r_slots = int(self.g_slots_q.shape[1])  # from the arrays, never from (possibly stale) metadata
         self._cache: tuple[np.ndarray, np.ndarray] | None = None
+        self._g_cache: tuple[np.ndarray, np.ndarray] | None = None
 
     def metadata(self) -> dict[str, Any]:
         return {"format": FORMAT, "model_id": self.model_id, "dim": self.dim, "k_slots": self.k_slots,
                 "epoch_id": self.epoch_id, "n_idf_docs": self.n_idf_docs, "idf_default": self.idf_default,
-                "df_max_frac": self.df_max_frac}
+                "df_max_frac": self.df_max_frac, "r_slots": self.r_slots}
 
     def __len__(self) -> int:
         return int(self.unit_ids.shape[0])
@@ -429,8 +439,9 @@ class SalientBank:
         tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
         try:
             with open(tmp, "wb") as f:
+                names = self._ARRAYS + (self._G_ARRAYS if self.r_slots > 0 else ())
                 np.savez(f, metadata_json=np.array(json.dumps(self.metadata(), sort_keys=True)),
-                         **{k: getattr(self, k) for k in self._ARRAYS})
+                         **{k: getattr(self, k) for k in names})
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -445,13 +456,129 @@ class SalientBank:
             meta = json.loads(str(z["metadata_json"]))
             if meta.get("format") != FORMAT:
                 raise ValueError(f"not an {FORMAT} bank: {meta.get('format')!r}")
-            return cls(meta, {k: z[k] for k in cls._ARRAYS})
+            names = cls._ARRAYS + (cls._G_ARRAYS if "g_slots_q" in z.files else ())
+            return cls(meta, {k: z[k] for k in names})
 
     # ---- query
     def _mats(self) -> tuple[np.ndarray, np.ndarray]:
         if self._cache is None:
             self._cache = (_dequantize_l2(self.summary_q, self.summary_s), _dequantize_l2(self.slots_q, self.slots_s))
         return self._cache
+
+    def _g_mats(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._g_cache is None:
+            self._g_cache = (_dequantize_l2(self.g_summary_q, self.g_summary_s),
+                             _dequantize_l2(self.g_slots_q, self.g_slots_s))
+        return self._g_cache
+
+    def compile_world_state(self, *, r_slots: int = 8, local_window: int = 16, min_excess: float = 0.06,
+                            dense_cands: int = 48, top_per_connector: int = 2) -> "SalientBank":
+        """Query-independent, row-permutation-invariant world state G = J(U), compiled once at maintain() time.
+
+        For unit i and each df>=2 connector slot c, the top `top_per_connector` candidate units j (by best valid
+        slot cosine, ties by unit_id) whose score beats the candidate median by >= `min_excess` propagate their
+        valid slots within `local_window` word positions of the match (tids already in i excluded), priority
+        ex * sw[i, c] * sw[j, k]. G[i] = top `r_slots` distinct tids by (-priority, tid) (U's INT8 codes copied
+        verbatim); g_summary[i] = L2(sum of ex * sw[i, c] * summary[j]) over donor picks. Orderings use
+        unit_id / tid / slot index only, never row index. Reads only U: zero raw bytes, zero queries."""
+        summ, slots = self._mats()
+        uids, mask, spos = self.unit_ids, self.slot_mask, self.slot_pos.astype(np.int64)
+        sw, stids, conn_m = self.slot_w.astype(np.float32), self.slot_tid, self.slot_mask & self.slot_is_bridge
+        n, k, h, r, dc = len(self), self.k_slots, self.dim, max(int(r_slots), 0), int(dense_cands)
+        gq, gs, gm = np.zeros((n, r, h), np.int8), np.zeros((n, r), np.float16), np.zeros((n, r), bool)
+        g_summ, live = np.zeros((n, h), np.float32), mask.any(axis=1)
+        canon = np.argsort(uids, kind="stable")  # rows in unit_id order
+        dense = n > dc + 1
+        if dense:
+            c_mean = _l2(np.einsum("nk,nkh->nh", sw**2 * conn_m, slots))
+            inv: dict[int, list[int]] = {}
+            for row in canon.tolist():  # tid -> rows in unit_id order
+                for t in np.unique(stids[row, conn_m[row]]).tolist():
+                    inv.setdefault(t, []).append(row)
+            cap = max(32.0, 0.05 * n)  # boilerplate connectors never blow up the candidate pool
+            inv = {t: v for t, v in inv.items() if len(v) <= cap}
+        for i in range(n if r else 0):
+            conn = np.flatnonzero(conn_m[i])
+            if not conn.size:
+                continue
+            if dense:
+                sc = (0.5 * (summ @ summ[i]) + 0.5 * (c_mean @ c_mean[i])).astype(np.float64)
+                sc[i] = -np.inf
+                shared = [row for t in stids[i, conn].tolist() for row in inv.get(t, ())]
+                js = np.unique(np.concatenate([np.lexsort((uids, -sc))[:dc], np.asarray(shared, np.int64)]))
+                js = js[(js != i) & live[js]]
+                js = js[np.argsort(uids[js], kind="stable")]
+            else:
+                js = canon[(canon != i) & live[canon]]
+            if not js.size:
+                continue
+            m_n, ujs = js.size, uids[js]
+            sim = (np.ascontiguousarray(slots[js]).reshape(m_n * k, h) @ slots[i, conn].T).reshape(m_n, k, conn.size)
+            sim = np.where(mask[js][:, :, None], sim, _MASK_FILL)
+            best_k = sim.argmax(axis=1)  # [M, C]; ties -> lowest slot index (slot order is per-unit canonical)
+            best_s = np.take_along_axis(sim, best_k[:, None, :], axis=1)[:, 0, :].astype(np.float64)
+            own, ent = stids[i, mask[i]], {}
+            for c in range(conn.size):
+                col = best_s[:, c]
+                med, cw = float(np.median(col)), float(sw[i, conn[c]])
+                for m in np.lexsort((ujs, -col))[:int(top_per_connector)].tolist():
+                    ex = float(col[m]) - med
+                    if ex < float(min_excess):
+                        break  # sorted by score: every later candidate has a smaller excess
+                    j, couple = int(js[m]), ex * cw
+                    g_summ[i] += np.float32(couple) * summ[j]
+                    near = mask[j] & (np.abs(spos[j] - spos[j, best_k[m, c]]) <= int(local_window))
+                    for kk in np.flatnonzero(near & ~np.isin(stids[j], own)).tolist():
+                        t = int(stids[j, kk])
+                        key = (-couple * float(sw[j, kk]), t, int(uids[j]), kk)
+                        if t not in ent or key < ent[t][0]:
+                            ent[t] = (key, j)  # dedupe by tid, keep max priority
+            for s, (key, j) in enumerate(sorted(ent.values())[:r]):
+                gq[i, s], gs[i, s], gm[i, s] = self.slots_q[j, key[3]], self.slots_s[j, key[3]], True
+        sq, ss = _quantize_int8(_l2(g_summ))
+        arrays = {name: getattr(self, name) for name in self._ARRAYS}
+        arrays.update(g_summary_q=sq, g_summary_s=ss, g_slots_q=gq, g_slots_s=gs, g_slot_mask=gm)
+        return type(self)({k_: v for k_, v in self.metadata().items() if k_ != "format"}, arrays)
+
+    def score_one_pass(self, query_text: str, encoder: TokenStateEncoder, active_bindings: Mapping[int, str], *,
+                       use_world_state: bool = True, g_weight: float = 0.85, block_units: int = 512
+                       ) -> dict[str, Any]:
+        """ONE query pass, zero query-time hops: total = hop1(U) + g_weight * median-excess hop1(G).
+        Same fail-closed custody gate and all-admitted zero-copy fast path as `score_two_hop`."""
+        t0 = time.perf_counter()
+        if encoder.model_id != self.model_id:
+            raise ValueError(f"encoder {encoder.model_id!r} does not match bank {self.model_id!r}")
+        admit = np.array([int(u) in active_bindings and active_bindings[int(u)] == b
+                          for u, b in zip(self.unit_ids.tolist(), self.bindings.tolist())], dtype=bool)
+        rows = np.flatnonzero(admit)  # custody gate BEFORE any scoring
+        sel = (lambda a: a) if rows.size == admit.size else (lambda a: a[rows])  # noqa: E731
+        qs = encoder.encode_tokens([query_text], is_query=True)[0]
+        summ_all, slots_all = self._mats()
+        uids, binds, summ, slots, mask = (sel(a) for a in (self.unit_ids, self.bindings, summ_all, slots_all,
+                                                           self.slot_mask))
+        q_sum, q_tok = np.asarray(qs.summary, np.float32), np.asarray(qs.token_vecs, np.float32).reshape(-1, self.dim)
+        q_idf = self.query_idf(qs.token_ids)
+        _, _, u_sc = hop1_arrays(summ, slots, mask, q_sum, q_tok, q_idf, block_units=block_units)
+        g_ex = np.zeros(uids.shape[0], np.float32)
+        all_admitted = rows.size == admit.size
+        # Fail-closed G custody: G carries cross-unit slots from compiled donors; if any bank row
+        # was withdrawn/mismatched, fence G off until recompiled so revoked content can never leak.
+        g_fenced = bool(use_world_state and self.r_slots > 0 and not all_admitted)
+        if use_world_state and self.r_slots > 0 and all_admitted:
+            g_summ, g_slots = self._g_mats()
+            g_mask = self.g_slot_mask
+            _, _, g_sc = hop1_arrays(g_summ, g_slots, g_mask, q_sum, q_tok, q_idf, block_units=block_units)
+            has = g_mask.any(axis=1)
+            if has.any():
+                med = np.float32(np.median(g_sc[has]))
+                g_ex = np.where(has, np.maximum(0.0, g_sc - med), 0.0).astype(np.float32)
+        total = (u_sc + np.float32(g_weight) * g_ex).astype(np.float32)
+        ranked_g = _ranked(uids, g_ex)
+        return {"unit_ids": [int(u) for u in uids], "bindings": binds, "u_scores": u_sc, "g_scores": g_ex,
+                "hop2_scores": g_ex, "total_scores": total, "ranked_u": _ranked(uids, u_sc), "ranked_g": ranked_g,
+                "ranked_hop2": ranked_g, "ranked_total": _ranked(uids, total), "n_admitted": int(rows.size),
+                "n_excluded": int(admit.size - rows.size), "g_fenced": g_fenced,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
 
     def query_idf(self, token_ids: np.ndarray) -> np.ndarray:
         return self._idf_of(np.asarray(token_ids, np.int64), self.idf_token_ids, self.idf_weights, self.idf_default)
