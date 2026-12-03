@@ -676,13 +676,18 @@ class ICAEAtlas(nn.Module):
         support_source_ids: Sequence[str] | None = None,
         support_ref_indices: Sequence[int] | None = None,
         memory_enabled: bool = True,
+        pointer_only: bool = False,
     ) -> dict[str, torch.Tensor | None]:
         """Run the shared reader with a pin or with memory=None.
 
         ``memory_enabled=False`` is a strict no-corpus-content control: it preserves
         candidate refs for scoring/reporting, but sends no pin vectors or learned slot
         type embeddings through the causal reader and replaces pointer keys with zeros.
+        ``pointer_only=True`` skips the vocabulary head on supported backbones and
+        returns no language logits or language loss. It cannot consume target_text.
         """
+        if pointer_only and target_text is not None:
+            raise ValueError("pointer_only cannot consume target_text")
         prompt_ids = self._prompt_ids(query)
         query_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
         query_embed = self.backbone.get_input_embeddings()(query_ids)
@@ -745,15 +750,20 @@ class ICAEAtlas(nn.Module):
             labels[:, memory_embed.shape[1] + len(prompt_ids) :] = torch.tensor(
                 [target_ids], device=self.device, dtype=torch.long
             )
-        output = self.backbone(
-            inputs_embeds=inputs_embeds,
-            attention_mask=mask,
-            labels=labels,
-            output_hidden_states=True,
-            use_cache=False,
-        )
+        if pointer_only:
+            hidden = self._encoder_hidden(inputs_embeds, mask)
+            output = None
+        else:
+            output = self.backbone(
+                inputs_embeds=inputs_embeds,
+                attention_mask=mask,
+                labels=labels,
+                output_hidden_states=True,
+                use_cache=False,
+            )
+            hidden = output.hidden_states[-1]
         query_position = memory_embed.shape[1] + len(prompt_ids) - 1
-        query_state = output.hidden_states[-1][:, query_position, :]
+        query_state = hidden[:, query_position, :]
         pointer_scores = None
         pointer_loss = None
         source_logits: dict[str, torch.Tensor] = {}
@@ -820,13 +830,13 @@ class ICAEAtlas(nn.Module):
         elif support_source_ids or support_ref_indices:
             raise ValueError("cannot supervise pointers without a non-empty Atlas snapshot")
         output_dict: dict[str, Any] = {
-            "loss": output.loss,
+            "loss": None if output is None else output.loss,
             "pointer_loss": pointer_loss,
             "pointer_scores": pointer_scores,
             "source_logits": source_logits,
             "source_scores": source_scores,
             "detail_refs": refs,
-            "logits": output.logits,
+            "logits": None if output is None else output.logits,
         }
         return output_dict
 
@@ -839,8 +849,19 @@ class ICAEAtlas(nn.Module):
         max_new_tokens: int = 96,
         top_sources: int = 5,
         top_handles: int | None = None,
+        decode_guidance: bool = True,
     ) -> dict[str, Any]:
-        """Return guidance and handles; top_handles overrides the source budget."""
+        """Return guidance and handles; top_handles overrides the source budget.
+
+        Set decode_guidance=False for numerical pointer readout only.
+        """
+        if not decode_guidance:
+            result = self.reader_forward(query, snapshot, pointer_only=True)
+            citations = rank_detail_candidates(
+                result["detail_refs"], result["pointer_scores"],
+                top_sources=top_sources, top_handles=top_handles,
+            )
+            return {"guidance": "", "candidates": citations, "guidance_decoded": False}
         result = self.reader_forward(query, snapshot)
         prompt_ids = self._prompt_ids(query)
         query_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
