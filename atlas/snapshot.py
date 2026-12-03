@@ -1469,10 +1469,12 @@ class AtlasSnapshot:
                             plist[uid] = w
                             self._term_source_counts[key] += 1
                             # Existing units sharing rare terms may benefit from refill
-                            for existing in plist:
-                                if existing != uid and self._is_active(existing):
-                                    if len(affected_neighbors) < 256:
+                            if self.max_degree > 0 and len(affected_neighbors) < 256:
+                                for existing in plist:
+                                    if existing != uid and self._is_active(existing):
                                         affected_neighbors.add(existing)
+                                        if len(affected_neighbors) >= 256:
+                                            break
 
                     if self.moments is not None:
                         self._moment_add(uid)
