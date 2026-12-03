@@ -18,7 +18,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
 import pyarrow.parquet as pq
 import torch
@@ -374,7 +374,16 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
     canonical_sources = list(sources)
     permuted_sources = list(sources)
     random.Random(args.seed).shuffle(permuted_sources)
-    orders = [("canonical", canonical_sources), ("permuted", permuted_sources)]
+    available_orders = {
+        "canonical": canonical_sources,
+        "permuted": permuted_sources,
+    }
+    order_names = [name.strip() for name in args.orders.split(",") if name.strip()]
+    if not order_names or len(order_names) != len(set(order_names)):
+        raise ValueError("orders must name each requested order once")
+    if set(order_names).difference(available_orders):
+        raise ValueError("orders may contain only canonical and permuted")
+    orders = [(name, available_orders[name]) for name in order_names]
 
     per_query: list[dict[str, Any]] = []
     order_summaries: list[dict[str, Any]] = []
@@ -382,12 +391,13 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         pacer(f"before_build_{order_name}")
         order_started = time.perf_counter()
         joint_build_started = time.perf_counter()
-        joint_unpersisted = atlas.encode_corpus(
-            ordered_sources,
-            mode="joint",
-            source_batch_size=args.source_batch_size,
-            pace_fn=pacer,
-        )
+        with torch.inference_mode():
+            joint_unpersisted = atlas.encode_corpus(
+                ordered_sources,
+                mode="joint",
+                source_batch_size=args.source_batch_size,
+                pace_fn=pacer,
+            )
         joint_build_seconds = time.perf_counter() - joint_build_started
         joint_path = pin_dir / order_name / "joint"
         joint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,12 +407,13 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("joint pin changed during save/load round trip")
 
         independent_started = time.perf_counter()
-        independent_unpersisted = atlas.encode_corpus(
-            ordered_sources,
-            mode="independent_position_matched",
-            source_batch_size=args.source_batch_size,
-            pace_fn=pacer,
-        )
+        with torch.inference_mode():
+            independent_unpersisted = atlas.encode_corpus(
+                ordered_sources,
+                mode="independent_position_matched",
+                source_batch_size=args.source_batch_size,
+                pace_fn=pacer,
+            )
         independent_build_seconds = time.perf_counter() - independent_started
         independent_path = pin_dir / order_name / "independent_position_matched"
         independent_unpersisted.save(independent_path)
@@ -431,21 +442,21 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
             controls: dict[str, dict[str, Any]] = {}
 
             for arm, snapshot, reader_kwargs in (
-                ("joint", joint_snapshot, {}),
+                ("joint", joint_snapshot, {"pointer_only": True}),
                 (
                     "independent_position_matched",
                     independent_snapshot,
-                    {},
+                    {"pointer_only": True},
                 ),
                 (
                     "no_global_content",
                     joint_snapshot,
-                    {"global_slots_enabled": False},
+                    {"global_slots_enabled": False, "pointer_only": True},
                 ),
                 (
                     "no_corpus_content",
                     no_corpus_snapshot,
-                    {"memory_enabled": False},
+                    {"memory_enabled": False, "pointer_only": True},
                 ),
             ):
                 pacer(f"before_reader_{order_name}_{arm}")
@@ -609,9 +620,12 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         "memory_slot_count": args.memory_tokens,
         "source_count": len(sources),
         "pool_corpus_token_count": len(token_ids),
-        "detail_window_count": len(AtlasSnapshot.load(pin_dir / "canonical" / "joint").detail_refs),
+        "detail_window_count": len(
+            AtlasSnapshot.load(pin_dir / order_names[0] / "joint").detail_refs
+        ),
         "source_batch_size": args.source_batch_size,
         "order_seed": args.seed,
+        "orders_requested": order_names,
         "arms": [
             "joint",
             "independent_position_matched",
@@ -623,7 +637,7 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
             "one_query_blind_pin_per_arm_and_order_reused_across_all_queries": True,
             "query_text_or_membership_not_passed_to_encoder": True,
             "canonical_order_sorted_by_opaque_source_id": True,
-            "permuted_order_is_seeded_sensitivity_replicate": True,
+            "permuted_order_is_seeded_sensitivity_replicate": "permuted" in order_names,
             "pool_deduplicated_by_exact_title_and_content": True,
             "gold_annotations_remapped_to_exact_sentence_byte_ranges": True,
             "all_arms_rank_the_same_non_overlapping_detail_windows": True,
@@ -637,7 +651,7 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
             "The six selected validation queries and candidate sources appeared in the earlier 64-query pilot; this is exploratory and model-selected.",
             "The pool is a small union of validation contexts, not a representative large repository.",
             "Support-span coverage measures evidence opening, not answer correctness or general reasoning.",
-            "Two source orders and one fixed adapter do not estimate training-seed or corpus-sample variation.",
+            "One fixed adapter and a small model-selected query pool do not estimate training-seed or corpus-sample variation.",
         ],
         "thermal": {
             "max_temperature_c": args.max_temperature_c,
@@ -672,8 +686,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--open-budget", type=int, default=8)
     parser.add_argument("--memory-tokens", type=int, default=128)
     parser.add_argument("--detail-tokens", type=int, default=16)
-    parser.add_argument("--source-batch-size", type=int, default=8)
+    parser.add_argument("--source-batch-size", type=int, default=2)
     parser.add_argument("--seed", type=int, default=20261202)
+    parser.add_argument("--orders", default="canonical,permuted")
     parser.add_argument("--max-temperature-c", type=int, default=74)
     parser.add_argument("--resume-temperature-c", type=int, default=63)
     parser.add_argument("--max-run-seconds", type=float, default=1800.0)
