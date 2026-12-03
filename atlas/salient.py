@@ -541,10 +541,11 @@ class SalientBank:
         return type(self)({k_: v for k_, v in self.metadata().items() if k_ != "format"}, arrays)
 
     def score_one_pass(self, query_text: str, encoder: TokenStateEncoder, active_bindings: Mapping[int, str], *,
-                       use_world_state: bool = True, g_weight: float = 0.85, block_units: int = 512
-                       ) -> dict[str, Any]:
+                       use_world_state: bool = True, g_weight: float = 0.85, block_units: int = 512,
+                       expected_epoch_id: int | None = None) -> dict[str, Any]:
         """ONE query pass, zero query-time hops: total = hop1(U) + g_weight * median-excess hop1(G).
-        Same fail-closed custody gate and all-admitted zero-copy fast path as `score_two_hop`."""
+        Same fail-closed custody gate and all-admitted zero-copy fast path as `score_two_hop`.
+        `expected_epoch_id` (the live snapshot epoch) fences G when the bank was built for another epoch."""
         t0 = time.perf_counter()
         if encoder.model_id != self.model_id:
             raise ValueError(f"encoder {encoder.model_id!r} does not match bank {self.model_id!r}")
@@ -563,9 +564,10 @@ class SalientBank:
         bank_ids, active_ids = set(self.unit_ids.tolist()), set(active_bindings)
         # The compiled G is a function of the complete active U, not only of the rows that
         # happen to remain in this bank. Fence it when the active map contains additions too.
-        all_admitted = rows.size == admit.size and active_ids == bank_ids
+        epoch_ok = expected_epoch_id is None or int(expected_epoch_id) == self.epoch_id
+        all_admitted = rows.size == admit.size and active_ids == bank_ids and epoch_ok
         # Fail-closed G custody: G carries cross-unit slots from compiled donors; if any bank row
-        # changed or the active set differs, fence G off until recompiled.
+        # changed, the active set differs, or the snapshot epoch rotated, fence G off until recompiled.
         g_fenced = bool(use_world_state and self.r_slots > 0 and not all_admitted)
         if use_world_state and self.r_slots > 0 and all_admitted:
             g_summ, g_slots = self._g_mats()
@@ -641,11 +643,15 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
     """`engine.merge_two_hop` contract with salient hop-2: first k-q2 hop-1 pointers, up to q2 NEW
     hop-2 pointers (absent from every hop-1 pointer; uids without a live pointer, or whose live binding
     differs from the scored `bindings`, are skipped fail-closed), then the hop-1 tail as backfill.
+    A fenced G (`g_fenced`) returns pure hop-1; hop-2 candidates with score <= 0 never displace hop-1.
     Zero fitted weights."""
     k = max(int(k), 0)
+    h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))
+    if salient_out.get("g_fenced"):
+        return (tuple(p for p, _, _ in h1[:k]), tuple(r for _, r, _ in h1[:k]),
+                tuple(float(s) for _, _, s in h1[:k]), 0)
     q2 = min(max(int(hop2_quota), 0), k)
     n1 = k - q2
-    h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))
     out = h1[:n1]
     hop1_ids = {p.unit_id for p in hop1_res.pointers}
     score = dict(zip(salient_out["unit_ids"], np.asarray(salient_out["hop2_scores"]).tolist()))
@@ -654,6 +660,8 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
     for uid in salient_out["ranked_hop2"]:
         if added >= q2:
             break
+        if float(score[uid]) <= 0.0:
+            continue  # never inject a 0-score hop-2 pointer; the hop-1 tail backfills instead
         p = snapshot_pointers_map.get(int(uid))
         if p is None or p.binding_sha256 != scored_bind.get(int(uid)):
             continue  # no live pointer, or binding changed since scoring -> fail closed

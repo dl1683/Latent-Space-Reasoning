@@ -157,6 +157,26 @@ class TestNativeCG(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r.consolidate_bank(c, P.WRITER_PROMPT, **bad)
 
+    def test_continue_and_consolidate_refuse_overflow_before_cloning_cache(self):
+        r, c = mock_reader(), self.c
+        ids = r.tokenizer("Q: x", return_tensors="pt")["input_ids"]
+        n_w, steps = len(P.WRITER_PROMPT), 4
+        with mock.patch.object(NativeKvReader, "_build_dynamic_cache", side_effect=AssertionError("cloned")):
+            with self.assertRaises(ValueError):
+                r.continue_from_bank(c, input_ids=ids, max_total_tokens=c[2] + 3)
+            with self.assertRaises(ValueError):
+                r.consolidate_bank(c, P.WRITER_PROMPT, mode="neutral", n_steps=steps,
+                                   max_total_tokens=c[2] + n_w + steps - 1)
+            r.model.config.max_position_embeddings = c[2] + 3
+            try:
+                with self.assertRaises(ValueError):
+                    r.continue_from_bank(c, input_ids=ids)
+                with self.assertRaises(ValueError):
+                    r.consolidate_bank(c, P.WRITER_PROMPT, mode="neutral", n_steps=steps)
+            finally:
+                r.model.config.max_position_embeddings = 8192
+        self.assertEqual(r.continue_from_bank(c, input_ids=ids, max_total_tokens=c[2] + 4)[2], c[2] + 4)
+
     def test_world_generator_and_grading_sanity(self):
         ws, again = P.make_worlds(), P.make_worlds()
         self.assertEqual(ws, again)

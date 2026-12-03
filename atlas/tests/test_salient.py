@@ -247,10 +247,15 @@ class SalientTests(unittest.TestCase):
         self.assertEqual(added, 1)
         self.assertEqual([p.unit_id for p in ptrs], list(range(7)) + [12, 7, 8])
         self.assertEqual(roles, ("direct",) * 7 + ("hop2", "direct", "direct"))
-        # a hop-2 unit whose live binding differs from the scored binding is skipped fail-closed
+        # a hop-2 unit whose live binding differs from the scored binding is skipped fail-closed; the
+        # 0-score u=10 is never injected, so only the 2 positive candidates land and hop-1 backfills 7
         stale = dict(sal, bindings=["f" * 64 if u == 12 else b for u, b in zip(uids, sal["bindings"])])
-        ptrs, _, _, added = merge_salient_hop2(h1, stale, pmap, k=10, hop2_quota=3)
-        self.assertEqual((added, [p.unit_id for p in ptrs]), (3, list(range(7)) + [15, 20, 10]))
+        ptrs, roles, _, added = merge_salient_hop2(h1, stale, pmap, k=10, hop2_quota=3)
+        self.assertEqual((added, [p.unit_id for p in ptrs]), (2, list(range(7)) + [15, 20, 7]))
+        self.assertEqual(roles, ("direct",) * 7 + ("hop2", "hop2", "direct"))
+        # fenced G -> pure hop-1, nothing added
+        ptrs, roles, scores, added = merge_salient_hop2(h1, dict(sal, g_fenced=True), pmap, k=10, hop2_quota=3)
+        self.assertEqual((added, ptrs, roles, scores), (0, h1.pointers, h1.pointer_roles, h1.pointer_scores))
 
     def test_compile_world_state_persistence_and_v1_compat(self) -> None:
         bank, act, enc = build(corpus())
@@ -331,6 +336,12 @@ class SalientTests(unittest.TestCase):
         np.testing.assert_allclose(added_out["u_scores"], o["u_scores"], atol=1e-6)
         u_only_added = g.score_one_pass("qent", enc, added, use_world_state=False)
         self.assertFalse(u_only_added["g_fenced"])
+        same = g.score_one_pass("qent", enc, act, expected_epoch_id=g.epoch_id)
+        self.assertFalse(same["g_fenced"])
+        np.testing.assert_array_equal(same["g_scores"], o["g_scores"])
+        rot = g.score_one_pass("qent", enc, act, expected_epoch_id=g.epoch_id + 1)  # epoch rotated -> fence G
+        self.assertTrue(rot["g_fenced"] and np.all(rot["g_scores"] == 0.0))
+        np.testing.assert_allclose(rot["u_scores"], o["u_scores"], atol=1e-6)
 
 
 if __name__ == "__main__":

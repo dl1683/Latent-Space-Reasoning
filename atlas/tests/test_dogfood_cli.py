@@ -17,9 +17,12 @@ from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
 from atlas import cli as cli_mod
 from atlas.cli import main as cli_main
 from atlas.engine import signature_clue
+from atlas.salient import SalientBank
+from atlas.tests.test_salient import FakeTokenEncoder, corpus as salient_corpus
 
 BOILER = ("def", "else", "json")
 BRIDGE = ("zephyrlink", "quasarbridge")
+_REAL_TOKEN_ENCODER_FOR = cli_mod._token_encoder_for  # captured before any test patches it
 
 
 def _lines_text(n: int) -> bytes:
@@ -44,10 +47,33 @@ def _write(root: Path, sources: list[tuple[str, bytes]]) -> None:
 
 
 def _cli(*argv: str) -> dict:
+    return json.loads(_cli_text(*argv))
+
+
+def _cli_text(*argv: str) -> str:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         assert cli_main(list(argv)) == 0
-    return json.loads(buf.getvalue())
+    return buf.getvalue()
+
+
+def _salient_cli(fn):
+    """Fake token encoder (zero downloads) behind the real CLI; hashing stays the Tier-0 encoder."""
+    return mock.patch("atlas.cli._token_encoder_for", lambda enc: FakeTokenEncoder())(fn)
+
+
+def _salient_setup(tmp: str) -> tuple[Path, Path]:
+    """24 one-unit files: s00 = qent + bridge word "ba", s01 = the "ba" bridge target (missed by plain orient at k=2)."""
+    corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+    _write(corpus, [(f"s{i:02d}.txt", (t + "\n").encode()) for i, t in enumerate(salient_corpus(24))])
+    rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing", "--salient")
+    assert rep["salient"]["saved"] and rep["salient"]["r_slots"] > 0, rep["salient"]
+    return corpus, idx
+
+
+def _live_bindings(idx: Path) -> dict[str, str]:
+    st = Atlas.load(idx, cli_mod._encoder(idx, "auto")).head().payload
+    return {st.pointers[int(u)].source_id: st.pointers[int(u)].binding_sha256 for u in st.active_ids}
 
 
 class LineSpanTests(unittest.TestCase):
@@ -276,6 +302,90 @@ class CliTests(unittest.TestCase):
             self.assertEqual((rep["sources_withdrawn"], rep["sources_added_or_edited"]), (1, 0))
             out = _cli("orient", "vendoredquokka helper", "--index", str(idx), "--k", "20", "--json")
             self.assertFalse({p["source_id"] for p in out["pointers"]} & {"vendor/lib.txt"})
+
+    @_salient_cli
+    def test_salient_maintain_orient_and_incremental_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = _salient_setup(tmp)
+            bank = SalientBank.load(idx / cli_mod.SALIENT_FILE)
+            self.assertEqual((len(bank), bank.r_slots), (24, 8))
+            calls: list[object] = []
+            spy = lambda enc: calls.append(enc) or FakeTokenEncoder()  # noqa: E731
+            with mock.patch("atlas.cli._token_encoder_for", spy):
+                rep = _cli("maintain", str(corpus), "--index", str(idx))  # no-op: salient kept in sync, not rewritten
+            self.assertFalse(rep["saved"])
+            self.assertEqual((rep["salient"]["saved"], rep["salient"]["sync"]), (False, None))
+            self.assertEqual(len(calls), 0)  # a no-op maintain never loads the token-state transformer
+
+            (corpus / "s05.txt").write_bytes(b"filler5 edited words here\n")
+            (corpus / "s06.txt").unlink()
+            rep = _cli("maintain", str(corpus), "--index", str(idx))  # WITHOUT --salient: auto-sync
+            sync = rep["salient"]["sync"]
+            self.assertTrue(rep["salient"]["saved"])
+            self.assertEqual((sync["reused"], sync["encoded"], sync["dropped"], sync["rebuilt_epoch"]), (22, 1, 2, 0))
+            bank = SalientBank.load(idx / cli_mod.SALIENT_FILE)
+            live = _live_bindings(idx)
+            self.assertNotIn("s06.txt", live)
+            self.assertEqual(sorted(bank.bindings.tolist()), sorted(live.values()))  # edited s05 re-bound
+            self.assertEqual(bank.r_slots, 8)  # G recompiled over the synced U
+            self.assertFalse(_cli("orient", "x", "--index", str(idx), "--json").get("salient"))  # default untouched
+
+            shutil.rmtree(corpus)  # orient --salient reads only the snapshot + salient.npz
+            plain = _cli("orient", "qent", "--index", str(idx), "--k", "2", "--json")
+            self.assertNotIn("s01.txt", {p["source_id"] for p in plain["pointers"]})  # non-vacuous
+            out = _cli("orient", "qent", "--index", str(idx), "--k", "2", "--salient", "--json")
+            got = list(zip((p["source_id"] for p in out["pointers"]), out["pointer_roles"]))
+            self.assertEqual(got, [("s01.txt", "hop2"), ("s00.txt", "direct")])  # bridge reached in ONE pass via G
+            self.assertTrue(all(s > 0 for s, r in zip(out["pointer_scores"], out["pointer_roles"]) if r == "hop2"))
+            self.assertEqual({k: out["salient"][k] for k in ("r_slots", "g_fenced", "hop2_added", "n_excluded")},
+                             {"r_slots": 8, "g_fenced": False, "hop2_added": 1, "n_excluded": 0})
+            lines = _cli_text("orient", "qent", "--index", str(idx), "--k", "2", "--salient").splitlines()
+            self.assertRegex(lines[1], r"^\[hop2\] \d\.\d{3} s01\.txt:L\d+-L\d+ bytes=\[\d+:\d+\] sha=[0-9a-f]{12}$")
+
+    @_salient_cli
+    def test_salient_fail_closed_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = _salient_setup(tmp)
+            orient = ["orient", "qent", "--index", str(idx), "--k", "2", "--json"]
+            with self.assertRaises(SystemExit):
+                cli_main(orient + ["--salient", "--sig-2hop"])
+            with self.assertRaises(SystemExit):  # hashing has no token-state model
+                _REAL_TOKEN_ENCODER_FOR(HashingEncoder(64))
+            good = (idx / cli_mod.SALIENT_FILE).read_bytes()
+            (idx / cli_mod.SALIENT_FILE).unlink()
+            with self.assertRaises(SystemExit):
+                cli_main(orient + ["--salient"])
+            (idx / cli_mod.SALIENT_FILE).write_bytes(b"corrupted bank bytes")
+            for argv in (orient + ["--salient"], ["maintain", str(corpus), "--index", str(idx)]):
+                with self.assertRaises(SystemExit):
+                    cli_main(argv)
+            (idx / cli_mod.SALIENT_FILE).write_bytes(good)
+            self.assertEqual(_cli(*orient, "--salient")["salient"]["hop2_added"], 1)  # non-vacuous baseline
+
+            # Stale bank: a unit added to the snapshot behind salient.npz's back fences G entirely.
+            atlas = Atlas.load(idx, cli_mod._encoder(idx, "auto"))
+            atlas.maintain(add_or_edit_sources=[("new.txt", b"qent ba fresh unit\n")])
+            atlas.save(idx)
+            out = _cli(*orient, "--salient")
+            self.assertEqual((out["salient"]["g_fenced"], out["salient"]["hop2_added"]), (True, 0))
+            self.assertNotIn("hop2", out["pointer_roles"])
+            self.assertTrue(out["pointers"])  # hop-1 still answers
+
+    @_salient_cli
+    def test_salient_epoch_rotation_fences_g(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, idx = _salient_setup(tmp)
+            orient = ["orient", "qent", "--index", str(idx), "--k", "2", "--salient", "--json"]
+            self.assertEqual(_cli(*orient)["salient"]["hop2_added"], 1)  # non-vacuous baseline
+            atlas = Atlas.load(idx, cli_mod._encoder(idx, "auto"))
+            before = _live_bindings(idx)
+            atlas.maintain(rotate_epoch=True)  # epoch rotated behind salient.npz's back
+            atlas.save(idx)
+            self.assertEqual(_live_bindings(idx), before)  # bindings unchanged: only the epoch fence can fire
+            out = _cli(*orient)
+            self.assertEqual((out["salient"]["g_fenced"], out["salient"]["hop2_added"]), (True, 0))
+            self.assertNotIn("hop2", out["pointer_roles"])
+            self.assertTrue(out["pointers"])
 
     def test_cli_and_from_directory_fail_closed_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

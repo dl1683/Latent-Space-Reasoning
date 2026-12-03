@@ -814,8 +814,19 @@ class NativeKvReader:
             k, v = self._stack_cache(out.past_key_values)
         return k.contiguous(), v.contiguous(), n_tokens
 
+    def _check_seq_limit(self, total_len: int, max_total_tokens: int | None = None) -> None:
+        """Refuse (before any cache clone) a continuation past the caller budget or the model position limit."""
+        if max_total_tokens is not None and total_len > int(max_total_tokens):
+            raise ValueError(f"Sequence overflow: {total_len} tokens exceed max_total_tokens={int(max_total_tokens)}")
+        model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
+        if model_limit is not None and total_len > int(model_limit):
+            raise ValueError(
+                f"Sequence overflow: {total_len} tokens exceed model max_position_embeddings={int(model_limit)}"
+            )
+
     def continue_from_bank(
-        self, bank: tuple[Any, Any, int], *, input_ids: Any = None, inputs_embeds: Any = None
+        self, bank: tuple[Any, Any, int], *, input_ids: Any = None, inputs_embeds: Any = None,
+        max_total_tokens: int | None = None,
     ) -> tuple[Any, Any, int, Any]:
         """Append ids OR embeds to a clone of `bank`; returns (k, v, new_len, last-row fp32 logits)."""
         import torch
@@ -825,6 +836,7 @@ class NativeKvReader:
         n_new = int(input_ids.shape[1] if input_ids is not None else inputs_embeds.shape[1])
         mem_len = int(bank[2])
         new_len = mem_len + n_new
+        self._check_seq_limit(new_len, max_total_tokens)
         cache_positions = torch.arange(mem_len, new_len, dtype=torch.long, device=self.device)
         with torch.inference_mode():
             cache = self._build_dynamic_cache(bank[0], bank[1])
@@ -888,6 +900,7 @@ class NativeKvReader:
         top_k: int = 64,
         replay_embeds: Any = None,
         checkpoint_fn: Any = None,
+        max_total_tokens: int | None = None,
     ) -> tuple[tuple[Any, Any, int], dict[str, Any]]:
         """Append writer prompt + exactly n_steps consolidation positions to a clone of bank.
 
@@ -916,6 +929,7 @@ class NativeKvReader:
                 got = None if replay_embeds is None else tuple(replay_embeds.shape)
                 raise ValueError(f"replay_embeds must be [1, {n_steps}, {self.hidden_size}], got {got}")
         mem_in = int(bank[2])
+        self._check_seq_limit(mem_in + n_w + n_steps, max_total_tokens)
         meta: dict[str, Any] = {"mode": mode, "n_steps": n_steps, "writer_tokens": n_w, "mem_len_in": mem_in}
 
         def _step(cache: Any, cur: int, n: int, **inp: Any) -> Any:

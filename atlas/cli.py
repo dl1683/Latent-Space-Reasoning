@@ -1,11 +1,13 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
-  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|hashing]
-  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--sig-2hop] [--json]
+  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|hashing] [--salient]
+  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--sig-2hop | --salient] [--json]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
 deleted ones. `orient` reads only the persisted snapshot (zero raw file reads, zero cloud
 calls) and prints orientation text plus verified pointers the caller opens with its own tools.
+`--salient` keeps a custody-bound token-state bank with compiled world state G (`salient.npz`)
+in sync on every later maintain, and lets orient add one-pass G hop-2 pointers.
 """
 from __future__ import annotations
 
@@ -19,15 +21,18 @@ from typing import Any
 
 from .__main__ import _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder
 from .chunk import sha256_bytes
-from .embed import Encoder, discover_default_bge_snapshot
+from .embed import Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
 from .engine import Atlas
 from .kv_reader import KvBankStore
+from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import _os_unlock, _try_os_lock
 import contextlib
 import threading
 import time
 
-_ENCODERS = {"bge": "bge", "hashing": "hash"}
+_ENCODERS = {"bge": "bge", "nomic": "nomic", "hashing": "hash"}
+SALIENT_FILE = "salient.npz"
+_BANK_ERRORS = (OSError, ValueError, KeyError, TypeError)
 _SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "data_local"})
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _CLI_LOCKS: dict[str, threading.Lock] = {}
@@ -61,14 +66,14 @@ def _cli_maintain_lock(index: Path, timeout_s: float = 120.0):
 
 
 def _encoder(index: Path, name: str) -> Encoder:
-    """Existing index: restore and strictly verify its exact encoder_id. New index: bge or hashing."""
+    """Existing index: restore and strictly verify its exact encoder_id. New index: bge, nomic or hashing."""
     manifest = index / "manifest.json"
     if manifest.exists():
         try:
             meta = json.loads(manifest.read_text(encoding="utf-8"))
             if not isinstance(meta, dict) or "dim" not in meta:
                 raise ValueError("manifest missing required 'dim'")
-            enc = _infer_encoder_from_manifest(index, None if name == "auto" else _ENCODERS[name])
+            enc = _infer_encoder_from_manifest(index, None if name == "auto" else _ENCODERS[name], device="cpu")
             want_id = str(meta.get("encoder_id", ""))
             if want_id and enc.model_id != want_id:
                 raise SystemExit(
@@ -80,8 +85,43 @@ def _encoder(index: Path, name: str) -> Encoder:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
     if name == "auto":
-        name = "bge" if discover_default_bge_snapshot() is not None else "hashing"
-    return _make_encoder(_ENCODERS[name])
+        if discover_default_bge_snapshot() is not None:
+            name = "bge"
+        elif discover_default_nomic_snapshot() is not None:
+            name = "nomic"
+        else:
+            name = "hashing"
+    return _make_encoder(_ENCODERS[name], device="cpu")
+
+
+def _token_encoder_for(enc: Encoder) -> LocalTokenStateEncoder:
+    """Offline token-state encoder from the same local model family as the Tier-0 encoder."""
+    mid = enc.model_id.lower()
+    common = {"max_length": 512, "batch_size": 16, "device": "cpu", "l0_alpha": 0.25}
+    if "bge" in mid:
+        snap, kw = discover_default_bge_snapshot(), {"pooling": "cls", "doc_prefix": "",
+                                                     "query_prefix": BGE_QUERY_PREFIX}
+    elif "nomic" in mid:
+        snap, kw = discover_default_nomic_snapshot(), {"pooling": "mean", "doc_prefix": "search_document: ",
+                                                       "query_prefix": "search_query: ", "trust_remote_code": True}
+    else:
+        raise SystemExit("--salient requires a transformer encoder (bge or nomic), not hashing")
+    if snap is None:
+        raise SystemExit(f"--salient: local snapshot for {enc.model_id!r} not found in HF cache")
+    return LocalTokenStateEncoder(snap, **kw, **common)
+
+
+def _close(tok_enc: Any) -> None:
+    close = getattr(tok_enc, "close", None)
+    if callable(close):
+        close()
+
+
+def _load_bank(path: Path) -> SalientBank:
+    try:
+        return SalientBank.load(path)
+    except _BANK_ERRORS as exc:
+        raise SystemExit(f"Failed to load salient bank at {path}: {exc} (fail-closed)") from exc
 
 
 def _scan_corpus(
@@ -131,6 +171,8 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
     index.mkdir(parents=True, exist_ok=True)
     with _cli_maintain_lock(index):
         enc = _encoder(index, args.encoder)
+        salient_path = index / SALIENT_FILE
+        existing_bank = _load_bank(salient_path) if salient_path.exists() else None
         manifest_exists = (index / "manifest.json").exists()
         linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
@@ -176,7 +218,11 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         elif not manifest_exists:
             atlas.save(index)
             saved = True
-        return {
+        salient_info = None
+        if args.salient or existing_bank is not None:
+            salient_info = _sync_salient(atlas, dict(sources), enc, existing_bank, salient_path,
+                                         force=bool(changed or gone))
+        out = {
             "index": str(index),
             "corpus": str(corpus),
             "encoder_id": enc.model_id,
@@ -188,25 +234,94 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             "report": asdict(report) if report is not None else None,
             "tier1_revocation": atlas.last_tier1_revocation,
         }
+        if salient_info is not None:
+            out["salient"] = salient_info
+        return out
+
+
+def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existing: SalientBank | None,
+                  path: Path, *, force: bool) -> dict[str, Any]:
+    """Incrementally sync U to the live snapshot and recompile G whenever anything may be stale.
+    A no-op sync never loads the token-state transformer."""
+    snap = atlas.snapshot
+    live_binds = {int(u): snap._pointer_at(int(u)).binding_sha256 for u in snap.active_ids}
+    needs = (existing is None or force or existing.epoch_id != snap.epoch_id
+             or (snap._n_active > 0 and existing.r_slots == 0)
+             or dict(zip(existing.unit_ids.tolist(), existing.bindings.tolist())) != live_binds)
+    if not needs:
+        assert existing is not None
+        mid, bid = enc.model_id.lower(), existing.model_id.lower()
+        if any(f in mid and f not in bid for f in ("bge", "nomic")):
+            raise SystemExit(f"Salient bank model {existing.model_id!r} is not from the {enc.model_id!r} family "
+                             "(fail-closed)")
+        return {"path": str(path), "saved": False, "r_slots": existing.r_slots, "sync": None}
+    tok_enc = _token_encoder_for(enc)
+    try:
+        if existing is not None and existing.model_id != tok_enc.model_id:
+            raise SystemExit(f"Salient bank model {existing.model_id!r} != token encoder {tok_enc.model_id!r} "
+                             "(fail-closed)")
+        bank, rep = SalientBank.sync_from_snapshot(snap, sources, tok_enc, existing=existing,
+                                                   k_slots=16, df_max_frac=0.15)
+        if len(bank) > 0:
+            bank = bank.compile_world_state(r_slots=8, local_window=24)
+        bank.save(path)
+        return {"path": str(path), "saved": True, "r_slots": bank.r_slots, "sync": rep}
+    finally:
+        _close(tok_enc)
 
 
 def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     if int(args.k) < 1:
         raise SystemExit("--k must be >= 1")
+    if args.sig_2hop and args.salient:
+        raise SystemExit("Cannot combine --sig-2hop and --salient")
     index = Path(args.index)
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
+    salient_path = index / SALIENT_FILE
+    if args.salient and not salient_path.exists():
+        raise SystemExit(f"No {SALIENT_FILE} at {index}; run `maintain <corpus_dir> --index {index} --salient` first")
+    bank = _load_bank(salient_path) if args.salient else None
+    enc = _encoder(index, args.encoder)
     try:
-        atlas = Atlas.load(index, _encoder(index, args.encoder))
+        atlas = Atlas.load(index, enc)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
-    res = atlas.orient(
-        args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0))
-    )
-    if args.json:
-        return res.to_dict()
-    lines = [res.orientation_text]
-    for p, role, score in zip(res.pointers, res.pointer_roles, res.pointer_scores):
+    if bank is None:
+        res = atlas.orient(
+            args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0))
+        )
+        if args.json:
+            return res.to_dict()
+        text, rows = res.orientation_text, zip(res.pointers, res.pointer_roles, res.pointer_scores)
+    else:
+        tok_enc = _token_encoder_for(enc)
+        try:
+            if tok_enc.model_id != bank.model_id:
+                raise SystemExit(f"Salient bank model {bank.model_id!r} != token encoder {tok_enc.model_id!r} "
+                                 "(fail-closed)")
+            state = atlas.head().payload
+            ptr_map = {int(u): state.pointers[int(u)] for u in state.active_ids}
+            active = {u: p.binding_sha256 for u, p in ptr_map.items()}
+            h1 = atlas.orient(args.query, k=args.k, n_seeds=args.k, steps=0, transport_quota=0,
+                              empty_seed_floor=0.0)
+            sal = bank.score_one_pass(args.query, tok_enc, active, use_world_state=True, g_weight=0.35,
+                                      expected_epoch_id=int(state.epoch_id))
+        finally:
+            _close(tok_enc)
+        ptrs, roles, scores, added = merge_salient_hop2(h1, sal, ptr_map, k=args.k, hop2_quota=min(3, max(args.k, 0)))
+        if args.json:
+            d = h1.to_dict()
+            d["pointers"] = [p.to_dict() for p in ptrs]
+            d["pointer_roles"] = list(roles)
+            d["pointer_scores"] = [round(float(s), 6) for s in scores]
+            d["salient"] = {"r_slots": bank.r_slots, "g_fenced": bool(sal["g_fenced"]), "hop2_added": int(added),
+                            "n_admitted": int(sal["n_admitted"]), "n_excluded": int(sal["n_excluded"]),
+                            "elapsed_ms": sal["elapsed_ms"]}
+            return d
+        text, rows = h1.orientation_text, zip(ptrs, roles, scores)
+    lines = [text]
+    for p, role, score in rows:
         lines.append(
             f"[{role}] {score:.3f} {p.source_id}:L{p.line_start}-L{p.line_end} "
             f"bytes=[{p.byte_start}:{p.byte_end}] sha={p.sha256[:12]}"
@@ -217,12 +332,14 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m atlas.cli", description="Latent Atlas: maintain + orient")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    enc_kw = {"choices": ("auto", "bge", "hashing"), "default": "auto"}
+    enc_kw = {"choices": ("auto", "bge", "nomic", "hashing"), "default": "auto"}
+    sal_help = f"Keep/use the persistent salient world-state bank ({SALIENT_FILE})"
 
     p_m = sub.add_parser("maintain", help="Build or incrementally update the persistent snapshot")
     p_m.add_argument("corpus_dir")
     p_m.add_argument("--index", required=True, help="Atlas snapshot directory")
     p_m.add_argument("--encoder", **enc_kw)
+    p_m.add_argument("--salient", action="store_true", default=False, help=sal_help)
 
     p_o = sub.add_parser("orient", help="Orient a question over the snapshot (no raw reads)")
     p_o.add_argument("query")
@@ -231,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("--sig-2hop", action=argparse.BooleanOptionalAction, default=False)
     p_o.add_argument("--encoder", **enc_kw)
     p_o.add_argument("--json", action="store_true")
+    p_o.add_argument("--salient", action="store_true", default=False, help=sal_help)
 
     args = parser.parse_args(argv)
     out = _maintain(args) if args.cmd == "maintain" else _orient(args)

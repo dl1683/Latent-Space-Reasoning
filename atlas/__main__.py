@@ -34,14 +34,15 @@ from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fing
 from .snapshot import AtlasSnapshot
 
 
-def _make_encoder(name: str, dim: int = 256) -> Encoder:
+def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> Encoder:
+    dev = {} if device is None else {"device": device}
     if name == "hash":
         return HashingEncoder(dim=dim)
     if name == "nomic":
         snap = discover_default_nomic_snapshot()
         if snap is None:
             raise SystemExit("Local nomic-embed-text-v1.5 snapshot not found in HF cache.")
-        return LocalTransformerEncoder(snap, dim=dim, matryoshka=True)
+        return LocalTransformerEncoder(snap, dim=dim, matryoshka=True, **dev)
     if name == "bge":
         snap = discover_default_bge_snapshot()
         if snap is None:
@@ -53,18 +54,19 @@ def _make_encoder(name: str, dim: int = 256) -> Encoder:
             query_prefix="Represent this sentence for searching relevant passages: ",
             trust_remote_code=False,
             matryoshka=False,
+            **dev,
         )
     raise SystemExit(f"Unknown encoder '{name}' (use: hash, nomic, bge)")
 
 
-def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None) -> Encoder:
+def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, device: str | None = None) -> Encoder:
     import re
 
     meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
     dim = int(meta["dim"])
     enc_id = str(meta.get("encoder_id", ""))
     if override:
-        enc = _make_encoder(override, dim=dim)
+        enc = _make_encoder(override, dim=dim, device=device)
         if enc_id and enc.model_id != enc_id:
             raise SystemExit(
                 f"Encoder mismatch: manifest requires {enc_id!r}, override produced {enc.model_id!r}."
@@ -76,9 +78,9 @@ def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None) -> Encod
     if enc_id == "hash-v1":
         return HashingEncoder(dim=dim)
     if "nomic" in enc_id.lower():
-        return _make_encoder("nomic", dim=dim)
+        return _make_encoder("nomic", dim=dim, device=device)
     if "bge" in enc_id.lower():
-        return _make_encoder("bge", dim=dim)
+        return _make_encoder("bge", dim=dim, device=device)
     raise SystemExit(
         f"Cannot restore encoder for manifest encoder_id={enc_id!r} (fail-closed; refusing silent HashingEncoder fallback)."
     )
