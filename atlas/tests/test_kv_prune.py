@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from atlas import kv_reader as KR
 from atlas.benchmarks import pilot_kv_prune as KP
 from atlas.benchmarks.pilot_native_cg import _norm, grade, make_worlds
 from atlas.kv_reader import (
@@ -239,6 +240,70 @@ class TestKvPrune(unittest.TestCase):
         self.assertEqual(tuple(small.shape), (2, 2, self.c[2]))
         self.assertLess(float((small - big).abs().max()), 1e-5)
 
+    def test_info_kvzip_surprisal_weighting_exact(self):
+        r, c, surp, ids = self.r, self.c, self.surp, self.ids
+        mem, sink = c[2], r.sink_len
+        prompt = "Repeat all records above verbatim:\n"
+        p_ids = r.tokenizer(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"][0]
+        p_len, body = len(p_ids), mem - sink
+        probe = torch.cat([p_ids, ids[0, sink:]])
+        w = torch.zeros(len(probe))
+        for k in range(body):  # query p_len - 1 + k predicts probe token p_len + k == corpus token sink + k
+            self.assertEqual(int(probe[p_len + k]), int(ids[0, sink + k]))
+            w[p_len - 1 + k] = max(float(surp[sink + k]), 0.0)
+        seen = {}
+        orig = KR._record_kv_attention
+
+        def spy(state, module, query, key, mask, scaling):
+            seen[module.layer_idx] = (query.detach().clone(), key.detach().clone(), mask, scaling)
+            return orig(state, module, query, key, mask, scaling)
+
+        with mock.patch.object(KR, "_record_kv_attention", spy):
+            un1, wt1 = r.score_kvzip_attention(c, corpus_ids=ids, surprisal=surp, repeat_chunk=4096)
+        self.assertEqual(sorted(seen), [0, 1])
+        for layer, (q, k, mask, scaling) in seen.items():  # independent dense fp32 reference, one chunk
+            h_q, t_q, d = q.shape[1:]
+            h_kv, t_k = k.shape[1], k.shape[2]
+            n_rep = h_q // h_kv
+            self.assertEqual((t_q, t_k), (len(probe), mem + len(probe)))
+            logits = (q[0].float() @ k[0].float().repeat_interleave(n_rep, 0).transpose(-1, -2))
+            logits = logits * (scaling if scaling is not None else d ** -0.5)
+            causal = torch.ones(t_q, t_k, dtype=torch.bool).tril(diagonal=t_k - t_q)
+            if mask is not None:  # HF may pass its own causal mask: it must be exactly bottom-right causal
+                self.assertTrue(mask.dtype == torch.bool and torch.equal(mask[0, 0, :, :t_k], causal))
+            probs = torch.softmax(logits.masked_fill(~causal, float("-inf")), -1)[..., :mem]  # [H_q, T_q, mem]
+            ref_w = (probs * w.view(1, -1, 1)).amax(dim=1).view(h_kv, n_rep, mem).amax(dim=1)
+            ref_u = probs.amax(dim=1).view(h_kv, n_rep, mem).amax(dim=1)
+            self.assertLess(float((wt1[layer] - ref_w).abs().max()), 1e-5, layer)
+            self.assertLess(float((un1[layer] - ref_u).abs().max()), 1e-5, layer)
+        self.assertGreater(float((wt1 - un1).abs().max()), 1e-3)
+        # Verify non-uniform surprisal changes actual top-k slot selection (not just uniform rescaling).
+        top_u = torch.topk(un1[..., r.sink_len :], k=4, dim=-1).indices.sort(dim=-1).values
+        top_w = torch.topk(wt1[..., r.sink_len :], k=4, dim=-1).indices.sort(dim=-1).values
+        self.assertFalse(torch.equal(top_u, top_w))
+        for chunk in (4, 64):
+            un, wt = r.score_kvzip_attention(c, corpus_ids=ids, surprisal=surp, repeat_chunk=chunk)
+            plain = r.score_kvzip_attention(c, corpus_ids=ids, repeat_chunk=chunk)
+            self.assertEqual((tuple(un.shape), tuple(wt.shape), wt.dtype, wt.device.type),
+                             ((2, 2, mem), (2, 2, mem), torch.float32, "cpu"))
+            self.assertTrue(torch.equal(un, plain), chunk)  # unweighted output bit-identical to surprisal=None
+            self.assertLess(float((wt - wt1).abs().max()), 1e-5, chunk)
+            self.assertIsNone(_KV_ATTN_SCORE.get())
+        with self.assertRaisesRegex(ValueError, "corpus_ids"):
+            r.score_kvzip_attention(c, surprisal=surp)
+        with self.assertRaises(ValueError):
+            r.score_kvzip_attention(c, corpus_ids=ids, surprisal=surp[:-1])
+        with self.assertRaises(ValueError):
+            r.score_kvzip_attention(c, corpus_ids=ids[0], surprisal=surp)  # rank-1 corpus_ids rejected
+        bad_surp = surp.clone()
+        bad_surp[r.sink_len] = float("nan")
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            r.score_kvzip_attention(c, corpus_ids=ids, surprisal=bad_surp)
+        with r.record_kv_attention(mem, track_weighted=True) as (acc, wacc, state):
+            self.assertIs(state.max_wattn, wacc)
+            self.assertIs(state.max_attn, acc)
+            self.assertIsNone(state.q_weights)
+
     def test_chunked_surprisal_matches_full_cross_entropy(self):
         r = self.r
         ref_bank = r.exact_corpus_bank(DOCS, max_total_tokens=256)
@@ -295,11 +360,18 @@ class TestKvPrune(unittest.TestCase):
         self.assertGreater(gate["disk_ratio"], 1.5)
         self.assertTrue(gate["int8_passed"], gate)
         self.assertGreater(gate["int8_disk_ratio"], gate["disk_ratio"])
-        self.assertTrue(all(len(p) == len(mini[0]["questions"]) for p in (x["preds"][KP.INT8_ARM] for x in res)))
+        for arm in (KP.INT8_ARM, "prune_info_kvzip", "prune_info_kvzip_int8"):
+            self.assertTrue(all(len(x["preds"][arm]) == len(mini[0]["questions"]) for x in res), arm)
         self.assertEqual(set(res[0]["preds"]), set(KP.ARMS) - {"swapped_kvzip_repeat"})
         preds = {a: [x["preds"][a] for x in res] for a in res[0]["preds"]} | {"swapped_kvzip_repeat": swapped}
         s = KP.summarize(mini, preds)
         self.assertEqual(set(s["arms"]), set(KP.ARMS))
+        self.assertTrue({"prune_info_kvzip", "prune_info_kvzip_int8"} <= set(s["arms"]))
+        self.assertEqual(
+            {a: set(v) for a, v in s["paired_bootstrap_info_kvzip_vs"].items()},
+            {"prune_info_kvzip": set(KP.INFO_VS),
+             "prune_info_kvzip_int8": set(KP.INFO_VS) | {KP.INT8_ARM, "prune_info_kvzip"}},
+        )
         self.assertTrue(0.0 <= s["donor_pull_rate"] <= 1.0)
 
 

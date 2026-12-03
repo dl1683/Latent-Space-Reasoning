@@ -8,10 +8,11 @@ answered at its original RoPE positions (`position_offset = c_len`); exact C is 
 memory before any compact arm answers.
 
 Arms: exact_C | empty_no_C (sink only) | prune_random | prune_value_norm | prune_surprisal |
-prune_surprisal_span | prune_kvzip_prompt | prune_kvzip_repeat | prune_kvzip_repeat_int8 (the
-kvzip_repeat bank packed to INT8 + FP16 per-row scales, dequantized on the device to answer) |
-swapped_kvzip_repeat (world i+1's compact kvzip_repeat bank + offset answering world i's questions;
-zero recipient C). Every prune arm also keeps the last `min(recent_slots, keep_slots // 4)` corpus
+prune_surprisal_span | prune_kvzip_prompt | prune_kvzip_repeat | prune_info_kvzip (kvzip_repeat's
+same single repeat pass, each probe query weighted by the self-surprisal of the corpus token it
+predicts) | prune_kvzip_repeat_int8 / prune_info_kvzip_int8 (that bank packed to INT8 + FP16
+per-row scales, dequantized on the device to answer) | swapped_kvzip_repeat (world i+1's compact
+kvzip_repeat bank + offset answering world i's questions; zero recipient C). Every prune arm also keeps the last `min(recent_slots, keep_slots // 4)` corpus
 tokens as part of its `keep_slots` budget.
 
 Gate (world 0): prune_kvzip_repeat (k, v, seq_len, pos_offset) and its INT8 pack (k_q, k_s, v_q,
@@ -52,9 +53,11 @@ from atlas.native_generate import generate_from_bank
 ROOT = Path(__file__).resolve().parents[2]
 ALL_KINDS = KINDS + ("hop1_fact", "hop2_fact")
 PRUNE_ARMS = ("prune_random", "prune_value_norm", "prune_surprisal", "prune_surprisal_span",
-              "prune_kvzip_prompt", "prune_kvzip_repeat")
-INT8_ARM = "prune_kvzip_repeat_int8"
-ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + (INT8_ARM, "swapped_kvzip_repeat")
+              "prune_kvzip_prompt", "prune_kvzip_repeat", "prune_info_kvzip")
+INT8_ARM = "prune_kvzip_repeat_int8"  # the save/reload-gated INT8 arm
+INT8_ARMS = {INT8_ARM: "prune_kvzip_repeat", "prune_info_kvzip_int8": "prune_info_kvzip"}  # int8 arm -> source
+ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + tuple(INT8_ARMS) + ("swapped_kvzip_repeat",)
+INFO_VS = ("prune_kvzip_repeat", "prune_value_norm", "prune_random", "swapped_kvzip_repeat", "exact_C")
 REPEAT_CHUNK = 128
 # Local override (pilot_native_cg keeps 24): full-sentence answers must not truncate before the gold value.
 GEN = {"max_new_tokens": 48, "latent_steps": 0, "stop_at_newline": True}
@@ -108,6 +111,8 @@ def _prune_scores(reader: Any, c: Any, surp: Any, ids: Any, world_idx: int, pace
 
     mem_len = int(c[2])
     gen = torch.Generator().manual_seed(SEED + world_idx)
+    kvzip_rep, info_kvzip = reader.score_kvzip_attention(c, corpus_ids=ids, surprisal=surp, repeat_chunk=REPEAT_CHUNK,
+                                                         checkpoint_fn=pace, max_total_tokens=2 * max_total_tokens)
     return {
         "prune_random": torch.rand(mem_len, generator=gen),
         "prune_value_norm": c[1].float().norm(dim=-1).cpu(),
@@ -115,8 +120,8 @@ def _prune_scores(reader: Any, c: Any, surp: Any, ids: Any, world_idx: int, pace
         "prune_surprisal_span": F.max_pool1d(surp.view(1, 1, -1), kernel_size=5, stride=1, padding=2).view(-1),
         "prune_kvzip_prompt": reader.score_kvzip_attention(c, corpus_ids=None, checkpoint_fn=pace,
                                                            max_total_tokens=max_total_tokens),
-        "prune_kvzip_repeat": reader.score_kvzip_attention(c, corpus_ids=ids, repeat_chunk=REPEAT_CHUNK,
-                                                           checkpoint_fn=pace, max_total_tokens=2 * max_total_tokens),
+        "prune_kvzip_repeat": kvzip_rep,  # one repeat pass scores both kvzip_repeat and info_kvzip
+        "prune_info_kvzip": info_kvzip,
     }
 
 
@@ -196,23 +201,23 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
         repeat = cpu_banks["prune_kvzip_repeat"]
         out["compact_tokens"] = int(repeat[2])
         out["compact_mib"] = _mib(repeat)
-        packed = _pack_bank_int8(repeat)
-        out["int8_mib"] = _int8_mib(packed)
+        packed = {arm: _pack_bank_int8(cpu_banks[src]) for arm, src in INT8_ARMS.items()}
+        out["int8_mib"] = _int8_mib(packed[INT8_ARM])
         int8_path = None if save_dir is None else save_dir / "kvzip_repeat_int8.pt"
         if save_dir is not None:
             out["save_gate"] = {"exact_C_pt_bytes": _save_bank(save_dir / "exact_c.pt", c_cpu, c_len),
                                 "compact_pt_bytes": _save_bank(save_dir / "kvzip_repeat.pt", repeat, c_len)}
             (save_dir / "exact_c.pt").unlink()
             c_cpu = None
-            torch.save({**packed, "pos_offset": c_len}, int8_path)
+            torch.save({**packed[INT8_ARM], "pos_offset": c_len}, int8_path)
             out["save_gate"]["int8_pt_bytes"] = int8_path.stat().st_size
-        arms = list(PRUNE_ARMS) + [INT8_ARM]
+        arms = list(PRUNE_ARMS) + list(INT8_ARMS)
         for g_i in range(0, len(arms), 3):
             with burst(f"world{world['world']}_compact{g_i // 3}"):
                 for arm in arms[g_i : g_i + 3]:
                     bank_dev = None
                     try:
-                        bank_dev = (_unpack_to_device(packed, reader.device) if arm == INT8_ARM
+                        bank_dev = (_unpack_to_device(packed[arm], reader.device) if arm in INT8_ARMS
                                     else _to_device(cpu_banks[arm], reader.device))
                         preds[arm] = _answers(reader, bank_dev, world, pace, position_offset=c_len)
                     finally:
@@ -234,10 +239,11 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
             g["passed"] = bool(g["bit_exact_reload"] and g["answers_identical"])
             del loaded
             blob = torch.load(int8_path, map_location="cpu", weights_only=True)
+            p8 = packed[INT8_ARM]
             g["int8_bit_exact_reload"] = bool(
-                int(blob["pos_offset"]) == c_len and int(blob["seq_len"]) == packed["seq_len"]
-                and blob["dtype"] == packed["dtype"]
-                and all(blob[n].dtype == packed[n].dtype and blob[n].equal(packed[n]) for n in ("k_q", "k_s", "v_q", "v_s")))
+                int(blob["pos_offset"]) == c_len and int(blob["seq_len"]) == p8["seq_len"]
+                and blob["dtype"] == p8["dtype"]
+                and all(blob[n].dtype == p8[n].dtype and blob[n].equal(p8[n]) for n in ("k_q", "k_s", "v_q", "v_s")))
             with burst(f"world{world['world']}_reload_int8"):
                 loaded_dev = None
                 try:
@@ -291,6 +297,13 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
                                         for i in range(n)),
         "paired_bootstrap_kvzip_repeat_vs": {o: _bootstrap(per_world["prune_kvzip_repeat"], per_world[o])
                                              for o in ARMS if o != "prune_kvzip_repeat"},
+        "paired_bootstrap_info_kvzip_vs": {
+            "prune_info_kvzip": {o: _bootstrap(per_world["prune_info_kvzip"], per_world[o]) for o in INFO_VS},
+            "prune_info_kvzip_int8": {
+                o: _bootstrap(per_world["prune_info_kvzip_int8"], per_world[o])
+                for o in (INT8_ARM, "prune_info_kvzip") + INFO_VS
+            },
+        },
         "donor_pull_rate": round(sum(pulls) / len(pulls), 4),
     }
 
@@ -465,6 +478,9 @@ def main() -> int:
         print(f"  {arm:22s} " + " ".join(f"{k}={v:.3f}" for k, v in row.items()))
     for o, b in res["paired_bootstrap_kvzip_repeat_vs"].items():
         print(f"  kvzip_repeat - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
+    for a, row in res["paired_bootstrap_info_kvzip_vs"].items():
+        for o, b in row.items():
+            print(f"  {a} - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
     print(f"  save_gate={res.get('save_gate')} compression={res['mean_physical_compression']}x "
           f"int8_compression={res['mean_int8_physical_compression']}x "
           f"donor_pull={res['donor_pull_rate']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")

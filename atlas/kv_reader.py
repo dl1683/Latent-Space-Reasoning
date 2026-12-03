@@ -203,6 +203,8 @@ class _KvAttnScoreState:
     mem_len: int  # record max attention onto memory slots [0, mem_len)
     max_attn: list[Any]  # per layer: [H_kv, mem_len] fp32 running max (None until touched)
     q_block: int = 64
+    q_weights: Any = None  # [cur_chunk_len] fp32 per-query weights, set by the caller before each forward
+    max_wattn: list[Any] | None = None  # per layer: [H_kv, mem_len] running max of q_weights * attention
 
 
 _KV_ATTN_SCORE: contextvars.ContextVar[_KvAttnScoreState | None] = contextvars.ContextVar(
@@ -224,6 +226,9 @@ def _record_kv_attention(
         raise RuntimeError("record_kv_attention cannot run while kv_mask is active")
     if int(key.shape[2]) < state.mem_len:
         return
+    weighted = state.q_weights is not None and state.max_wattn is not None
+    if weighted and tuple(state.q_weights.shape) != (int(query.shape[2]),):
+        raise RuntimeError(f"record_kv_attention: q_weights shape {tuple(state.q_weights.shape)} != ({int(query.shape[2])},)")
     with torch.no_grad():
         h_q, t_q, head_d = int(query.shape[1]), int(query.shape[2]), int(query.shape[3])
         h_kv, t_k = int(key.shape[1]), int(key.shape[2])
@@ -255,6 +260,12 @@ def _record_kv_attention(
             chunk_max = probs.amax(dim=(1, 2))  # [H_kv, mem_len]
             prev = state.max_attn[module.layer_idx]
             state.max_attn[module.layer_idx] = chunk_max if prev is None else torch.maximum(prev, chunk_max)
+            if weighted:
+                w_chunk = state.q_weights[s:e].to(device=probs.device, dtype=probs.dtype).view(1, 1, -1, 1)
+                w_max = probs.mul_(w_chunk).amax(dim=(1, 2))  # [H_kv, mem_len], in-place (no 2nd fp32 tile)
+                prev_w = state.max_wattn[module.layer_idx]
+                state.max_wattn[module.layer_idx] = w_max if prev_w is None else torch.maximum(prev_w, w_max)
+                del w_chunk, w_max, prev_w
             del q_flat, logits, probs, chunk_max
         del k_t
 
@@ -597,18 +608,24 @@ class NativeKvReader:
             _KV_MASK.reset(token)
 
     @contextlib.contextmanager
-    def record_kv_attention(self, mem_len: int, *, q_block: int = 64) -> Any:
+    def record_kv_attention(self, mem_len: int, *, q_block: int = 64, track_weighted: bool = False) -> Any:
         """Within the block, every attention call records the exact fp32 max attention probability
         (over queries and each kv_head's query group) onto memory slots [0, mem_len). Yields the
-        per-layer list of [n_kv_heads, mem_len] tensors (None for layers never run)."""
+        per-layer list of [n_kv_heads, mem_len] tensors (None for layers never run).
+
+        With `track_weighted=True`, yields `(acc, max_wattn, state)`: the caller sets
+        `state.q_weights` ([chunk_len] per-query weights) before each forward, and `max_wattn`
+        records the per-layer running max of `q_weights[query] * attention` alongside `acc`."""
         if self.model.config._attn_implementation != MASKED_SDPA:
             raise RuntimeError(f"model attention is {self.model.config._attn_implementation!r}, not {MASKED_SDPA!r}")
         if int(mem_len) < 1 or int(q_block) < 1:
             raise ValueError("mem_len and q_block must be positive")
         acc: list[Any] = [None] * self.n_layers
-        token = _KV_ATTN_SCORE.set(_KvAttnScoreState(self.model.config, int(mem_len), acc, int(q_block)))
+        max_wattn: list[Any] | None = [None] * self.n_layers if track_weighted else None
+        state = _KvAttnScoreState(self.model.config, int(mem_len), acc, int(q_block), max_wattn=max_wattn)
+        token = _KV_ATTN_SCORE.set(state)
         try:
-            yield acc
+            yield (acc, max_wattn, state) if track_weighted else acc
         finally:
             _KV_ATTN_SCORE.reset(token)
 
@@ -990,33 +1007,62 @@ class NativeKvReader:
         repeat_chunk: int = 128,
         checkpoint_fn: Any = None,
         max_total_tokens: int | None = None,
+        surprisal: Any | None = None,
     ) -> Any:
         """Query-blind KVzip-style slot importance: [n_layers, n_kv_heads, mem_len] fp32 CPU.
 
         Feeds `prompt` (+ the corpus body `corpus_ids[:, sink_len:]` teacher-forced, when given) onto
         a clone of `bank` in `repeat_chunk` chunks, recording the max attention every memory slot
         receives from any probe query. The bank itself is never modified.
+
+        With `surprisal` ([mem_len] fp32, from `exact_corpus_bank_with_surprisal`; needs `corpus_ids`),
+        the SAME pass also records info-weighted scores: the probe query at index p_len - 1 + k (which
+        predicts corpus token sink_len + k) is weighted by surprisal[sink_len + k].clamp(min=0); every
+        other probe query has weight 0. Returns (unweighted, weighted), both [L, H_kv, mem_len] fp32 CPU.
         """
         import torch
 
         if isinstance(repeat_chunk, bool) or not isinstance(repeat_chunk, int) or repeat_chunk < 1:
             raise ValueError("repeat_chunk must be a positive integer")
+        mem_in = int(bank[2])
         probe = self.tokenizer(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"]
+        p_len = int(probe.shape[1])
+        probe_w = None
+        if corpus_ids is not None and tuple(corpus_ids.shape) != (1, mem_in):
+            raise ValueError(f"corpus_ids must have shape (1, {mem_in}), got {tuple(corpus_ids.shape)}")
+        if surprisal is not None:
+            if corpus_ids is None:
+                raise ValueError("surprisal weighting requires corpus_ids")
+            if tuple(surprisal.shape) != (mem_in,):
+                raise ValueError(f"surprisal {tuple(surprisal.shape)} must cover the bank's {mem_in} tokens")
+            if p_len < 1 or mem_in <= self.sink_len:
+                raise ValueError("surprisal weighting needs a non-empty prompt and corpus body")
+            body_surp = surprisal[self.sink_len : mem_in].float()
+            if not bool(torch.isfinite(body_surp).all()):
+                raise ValueError("surprisal contains non-finite values")
         if corpus_ids is not None:
             probe = torch.cat([probe, corpus_ids[:, self.sink_len :].to(device=probe.device, dtype=probe.dtype)], dim=1)
         probe_len = int(probe.shape[1])
         if probe_len == 0:
             raise ValueError("empty KVzip probe")
-        mem_in = int(bank[2])
         self._check_seq_limit(mem_in + probe_len, max_total_tokens)
+        if surprisal is not None:  # causal shift: query p_len - 1 + k predicts corpus token sink_len + k
+            body_len = mem_in - self.sink_len
+            probe_w = torch.zeros(probe_len, dtype=torch.float32)
+            probe_w[p_len - 1 : p_len - 1 + body_len] = body_surp.clamp(min=0.0)
+            probe_w = probe_w.to(self.device)
         probe = probe.to(self.device)
+        wacc = state = None
         with torch.inference_mode():
             cache = self._build_dynamic_cache(bank[0], bank[1])
             cur = mem_in
-            with self.record_kv_attention(mem_in) as acc:
+            with self.record_kv_attention(mem_in, track_weighted=probe_w is not None) as rec:
+                acc, wacc, state = rec if probe_w is not None else (rec, None, None)
                 for s in range(0, probe_len, repeat_chunk):
                     chunk = probe[:, s : s + repeat_chunk]
                     n = int(chunk.shape[1])
+                    if state is not None:
+                        state.q_weights = probe_w[s : s + n]
                     cache_positions = torch.arange(cur, cur + n, dtype=torch.long, device=self.device)
                     out = self.model.model(  # unpadded chunk: no all-ones mask (avoids a mask-builder host sync)
                         input_ids=chunk,
@@ -1032,12 +1078,17 @@ class NativeKvReader:
                         if str(self.device).startswith("cuda"):
                             torch.cuda.synchronize()
                         checkpoint_fn("kvzip_score")
-            if any(a is None for a in acc):
+            if any(a is None for a in acc) or (wacc is not None and any(a is None for a in wacc)):
                 raise RuntimeError("KVzip scoring did not reach every layer")
             del cache, out  # free the probe cache before the CPU copy of the scores
-            scores = torch.stack([a.cpu() for a in acc], dim=0)
+            scores = torch.stack(acc, dim=0).cpu()
             del acc
-        return scores
+            if wacc is None:
+                return scores
+            state.q_weights = None
+            wscores = torch.stack(wacc, dim=0).cpu()
+            del wacc, state, probe_w
+        return scores, wscores
 
     def _check_seq_limit(self, total_len: int, max_total_tokens: int | None = None) -> None:
         """Refuse (before any cache clone) a continuation past the caller budget or the model position limit."""
