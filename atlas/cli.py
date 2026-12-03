@@ -86,12 +86,11 @@ def _encoder(index: Path, name: str) -> Encoder:
 
 def _scan_corpus(
     corpus: Path, exclude_dirs: tuple[Path, ...]
-) -> tuple[list[tuple[str, bytes]], set[str], set[str], list[str]]:
+) -> tuple[list[tuple[str, bytes]], set[str], list[str]]:
     """Scan `corpus` while pruning `exclude_dirs` BEFORE reading any file bytes.
-    Returns `(sources, empty_ids, oversized_ids, read_errors)` so transient errors never trigger
-    deletions, while files truncated to 0 bytes or grown past `_MAX_FILE_BYTES` are cleanly retired."""
+    Returns `(sources, oversized_ids, read_errors)`; callers abort on any read error, so every
+    indexed source absent from `sources` (deleted, empty, oversized, symlinked, excluded) is retired."""
     sources: list[tuple[str, bytes]] = []
-    empty_ids: set[str] = set()
     oversized_ids: set[str] = set()
     errors: list[str] = []
     for dirpath, dirnames, filenames in os.walk(corpus, onerror=lambda exc: errors.append(str(exc))):
@@ -113,7 +112,6 @@ def _scan_corpus(
             try:
                 sz = fp.stat().st_size
                 if sz == 0:
-                    empty_ids.add(rel)
                     continue
                 if sz > _MAX_FILE_BYTES:
                     oversized_ids.add(rel)
@@ -121,7 +119,7 @@ def _scan_corpus(
                 sources.append((rel, fp.read_bytes()))
             except OSError as exc:
                 errors.append(f"{rel}: {exc}")
-    return sources, empty_ids, oversized_ids, errors
+    return sources, oversized_ids, errors
 
 
 def _maintain(args: argparse.Namespace) -> dict[str, Any]:
@@ -145,7 +143,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
-        sources, empty_ids, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
+        sources, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
         if read_errors:
             raise SystemExit(
                 f"Refusing maintain: {len(read_errors)} file(s) failed to read (e.g. {read_errors[0]}); "
@@ -165,10 +163,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             atlas, indexed = Atlas(encoder=enc), {}
         seen_ids = {sid for sid, _ in sources}
         changed = [(sid, data) for sid, data in sources if indexed.get(sid) != sha256_bytes(data)[:16]]
-        gone = sorted(
-            sid for sid in (set(indexed) - seen_ids)
-            if sid in empty_ids or sid in oversized_ids or not (corpus / sid).exists()
-        )
+        gone = sorted(set(indexed) - seen_ids)  # safe: read_errors already aborted fail-closed
         report = None
         saved = False
         if changed or gone:

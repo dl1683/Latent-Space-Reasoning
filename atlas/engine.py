@@ -385,9 +385,11 @@ def signature_clue(
     """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
     `pointers` (query tokens excluded), tie-broken by `(-weight, term)`.
 
-    On corpora of >= 20 active units, corpus-frequent boilerplate terms (posting count above
-    `max(12, 15% of active units)`) are skipped; if every candidate is skipped, the unfiltered
-    terms are used instead."""
+    On corpora of >= 20 active units, corpus-frequent boilerplate terms (live posting count above
+    `max(12, 15% of active units)`) are skipped; while the live corpus is still >= 80% of the epoch,
+    terms whose frozen epoch IDF implies DF above `max(12, 15% of epoch units)` are skipped too
+    (catches capped postings without stale-IDF false drops after large withdrawals). If every
+    candidate is skipped, the unfiltered terms are used instead."""
     q_toks = set(tokenize_generic(query))
     agg: Counter[str] = Counter()
     for p in pointers:
@@ -397,13 +399,17 @@ def signature_clue(
     n_act = state.n_active
     if n_act >= 20:
         df_cap = max(12, int(0.15 * n_act))
-        # Check both posting length AND uncapped epoch IDF (catches high-DF boilerplate whose
-        # postings were capped at per-source limits).
-        idf_floor = math.log((max(state.epoch_unit_count, n_act) + 1.0) / (df_cap + 1.0)) + 1.0
+        n_ep = int(state.epoch_unit_count)
+        # Uncapped epoch IDF catches high-DF boilerplate whose postings were capped per source, but
+        # only while the epoch still describes the live corpus (same denominator on both sides).
+        idf_floor = None
+        if n_act >= 0.8 * n_ep:
+            df_cap_epoch = max(12, int(0.15 * n_ep))
+            idf_floor = math.log((n_ep + 1.0) / (df_cap_epoch + 1.0)) + 1.0
         kept = Counter({
             t: w for t, w in agg.items()
             if _posting_len(state.postings, t) <= df_cap
-            and state.idf_epoch.get(t, idf_floor + 1.0) >= idf_floor
+            and (idf_floor is None or state.idf_epoch.get(t, idf_floor + 1.0) >= idf_floor)
         })
         if kept:
             agg = kept
@@ -433,6 +439,8 @@ def _tier0_disk_matches(
         return False
     if (ep, dv) != tier0:
         return False
+    if expected_base is not None and adir != expected_base:
+        return False  # includes a missing/empty arrays_dir
     if adir and expected_base != adir:
         return False
     return True

@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
+from atlas import cli as cli_mod
 from atlas.cli import main as cli_main
 from atlas.engine import signature_clue
 
@@ -157,6 +158,26 @@ class SignatureClueTests(unittest.TestCase):
         self.assertEqual(clue[:2], sorted(BRIDGE))
         self.assertTrue(set(BOILER) <= set(clue), clue)
 
+    def test_withdrawal_100_to_20_keeps_formerly_common_term(self) -> None:
+        # "commonterm": epoch DF 20 of 100 (> 15 cap); after withdrawing 80 files, live DF 5 of 20 (<= 12 cap).
+        has = lambda i: i % 5 == 0 and i < 75 or i >= 80 and i % 4 == 3  # noqa: E731
+        sources = [(sid, data + b"commonterm\n" if has(i) else data) for i, (sid, data) in enumerate(_code_corpus(100))]
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc), enc)
+
+        def clue() -> list[str]:
+            st = atlas.head().payload
+            ptr = next(st.pointers[int(u)] for u in st.active_ids if st.pointers[int(u)].source_id == "mod_99.py")
+            return signature_clue(st, [ptr], "where is routing").split()
+
+        self.assertNotIn("commonterm", clue())  # non-vacuous: common at 100 live units
+        atlas.maintain(withdraw_sources=[f"mod_{i:02d}.py" for i in range(80)])
+        st = atlas.head().payload
+        self.assertEqual((st.n_active, st.epoch_unit_count), (20, 100))
+        got = clue()
+        self.assertIn("commonterm", got)  # live DF 5 <= 12: stale epoch IDF must not drop it
+        self.assertTrue(set(BRIDGE) <= set(got) and not set(BOILER) & set(got), got)
+
 
 class ErgonomicAtlasTests(unittest.TestCase):
     def test_encoder_only_constructor(self) -> None:
@@ -243,6 +264,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rep["sources_skipped_oversized"], 1)
             self.assertTrue(rep["saved"])
             self.assertNotIn("big.txt", orient_ids("obsidianvault ledger"))
+
+    def test_newly_excluded_dir_retired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            _write(corpus, _code_corpus(5) + [("vendor/lib.txt", b"vendoredquokka helper\n")])
+            rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+            self.assertEqual(rep["sources_added_or_edited"], 6)
+            with mock.patch("atlas.cli._SKIP_DIRS", cli_mod._SKIP_DIRS | {"vendor"}):
+                rep = _cli("maintain", str(corpus), "--index", str(idx))
+            self.assertEqual((rep["sources_withdrawn"], rep["sources_added_or_edited"]), (1, 0))
+            out = _cli("orient", "vendoredquokka helper", "--index", str(idx), "--k", "20", "--json")
+            self.assertFalse({p["source_id"] for p in out["pointers"]} & {"vendor/lib.txt"})
 
     def test_cli_and_from_directory_fail_closed_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
