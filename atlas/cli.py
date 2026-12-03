@@ -28,7 +28,7 @@ import threading
 import time
 
 _ENCODERS = {"bge": "bge", "hashing": "hash"}
-_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "data_local"})
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _CLI_LOCKS: dict[str, threading.Lock] = {}
 _CLI_LOCKS_GUARD = threading.Lock()
@@ -84,12 +84,15 @@ def _encoder(index: Path, name: str) -> Encoder:
     return _make_encoder(_ENCODERS[name])
 
 
-def _scan_corpus(corpus: Path, exclude_dirs: tuple[Path, ...]) -> tuple[list[tuple[str, bytes]], set[str], list[str]]:
+def _scan_corpus(
+    corpus: Path, exclude_dirs: tuple[Path, ...]
+) -> tuple[list[tuple[str, bytes]], set[str], set[str], list[str]]:
     """Scan `corpus` while pruning `exclude_dirs` BEFORE reading any file bytes.
-    Returns `(sources, empty_ids, read_errors)` so transient errors never trigger deletions,
-    while files explicitly truncated to 0 bytes are cleanly retired."""
+    Returns `(sources, empty_ids, oversized_ids, read_errors)` so transient errors never trigger
+    deletions, while files truncated to 0 bytes or grown past `_MAX_FILE_BYTES` are cleanly retired."""
     sources: list[tuple[str, bytes]] = []
     empty_ids: set[str] = set()
+    oversized_ids: set[str] = set()
     errors: list[str] = []
     for dirpath, dirnames, filenames in os.walk(corpus, onerror=lambda exc: errors.append(str(exc))):
         cur = Path(dirpath).resolve()
@@ -113,11 +116,12 @@ def _scan_corpus(corpus: Path, exclude_dirs: tuple[Path, ...]) -> tuple[list[tup
                     empty_ids.add(rel)
                     continue
                 if sz > _MAX_FILE_BYTES:
+                    oversized_ids.add(rel)
                     continue
                 sources.append((rel, fp.read_bytes()))
             except OSError as exc:
                 errors.append(f"{rel}: {exc}")
-    return sources, empty_ids, errors
+    return sources, empty_ids, oversized_ids, errors
 
 
 def _maintain(args: argparse.Namespace) -> dict[str, Any]:
@@ -141,7 +145,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
-        sources, empty_ids, read_errors = _scan_corpus(corpus, excludes)
+        sources, empty_ids, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
         if read_errors:
             raise SystemExit(
                 f"Refusing maintain: {len(read_errors)} file(s) failed to read (e.g. {read_errors[0]}); "
@@ -163,7 +167,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         changed = [(sid, data) for sid, data in sources if indexed.get(sid) != sha256_bytes(data)[:16]]
         gone = sorted(
             sid for sid in (set(indexed) - seen_ids)
-            if sid in empty_ids or not (corpus / sid).exists()
+            if sid in empty_ids or sid in oversized_ids or not (corpus / sid).exists()
         )
         report = None
         saved = False
@@ -184,6 +188,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             "sources_seen": len(sources),
             "sources_added_or_edited": len(changed),
             "sources_withdrawn": len(gone),
+            "sources_skipped_oversized": len(oversized_ids),
             "saved": saved,
             "report": asdict(report) if report is not None else None,
             "tier1_revocation": atlas.last_tier1_revocation,

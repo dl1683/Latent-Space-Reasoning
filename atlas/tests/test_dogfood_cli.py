@@ -6,10 +6,12 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
 from atlas.cli import main as cli_main
@@ -126,6 +128,35 @@ class SignatureClueTests(unittest.TestCase):
                    if state.pointers[int(u)].source_id == "mod_09.py")
         self.assertTrue(set(BOILER) <= set(signature_clue(state, [ptr], "q").split()))
 
+    def test_frozen_idf_epoch_across_withdrawal_and_rotation(self) -> None:
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_code_corpus(30), enc), enc)
+
+        def clue_and_state():
+            st = atlas.head().payload
+            ptrs = {p.source_id: p for p in (st.pointers[int(u)] for u in st.active_ids)}
+            return signature_clue(st, [ptrs["mod_29.py"], ptrs["mod_25.py"]], "where is routing").split(), st
+
+        clue, st = clue_and_state()
+        bridge_idf_30 = st.idf_epoch[BRIDGE[0]]
+        self.assertEqual(clue, sorted(BRIDGE))  # 30 live units: boilerplate filtered
+        # Withdraw 20 files (keeping the bridge pair) WITHOUT rotating: IDF stays frozen at the
+        # 30-unit epoch while live postings shrink to 10 -> below the 20-unit filter threshold.
+        atlas.maintain(withdraw_sources=[f"mod_{i:02d}.py" for i in range(20)])
+        clue, st = clue_and_state()
+        self.assertEqual((st.n_active, st.epoch_unit_count, atlas.snapshot.epoch_id), (10, 30, 1))
+        self.assertEqual(st.idf_epoch[BRIDGE[0]], bridge_idf_30)
+        self.assertEqual(clue[:2], sorted(BRIDGE))  # bridge still ranks first
+        self.assertTrue(set(BOILER) <= set(clue), clue)  # small live corpus -> unfiltered
+        # Rotation recomputes epoch statistics over the 10 survivors only.
+        atlas.maintain(rotate_epoch=True)
+        clue, st = clue_and_state()
+        self.assertEqual((st.n_active, st.epoch_unit_count, atlas.snapshot.epoch_id), (10, 10, 2))
+        self.assertAlmostEqual(st.idf_epoch[BRIDGE[0]], math.log(11 / 3) + 1.0)
+        self.assertLess(st.idf_epoch[BRIDGE[0]], bridge_idf_30)
+        self.assertEqual(clue[:2], sorted(BRIDGE))
+        self.assertTrue(set(BOILER) <= set(clue), clue)
+
 
 class ErgonomicAtlasTests(unittest.TestCase):
     def test_encoder_only_constructor(self) -> None:
@@ -188,6 +219,30 @@ class CliTests(unittest.TestCase):
             lines = buf.getvalue().splitlines()
             self.assertRegex(lines[1], r"^\[(direct|bridge)\] \d\.\d{3} \S+:L\d+-L\d+ "
                                        r"bytes=\[\d+:\d+\] sha=[0-9a-f]{12}$")
+
+    def test_oversized_replacement_withdrawn_and_data_local_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("atlas.cli._MAX_FILE_BYTES", 256):
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            _write(corpus, _code_corpus(5) + [
+                ("big.txt", b"obsidianvault ledger reconciliation\n"),
+                ("data_local/scratch.txt", b"benchmarkscratch artifact\n"),
+            ])
+            rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+            self.assertEqual((rep["sources_added_or_edited"], rep["sources_skipped_oversized"]), (6, 0))
+
+            def orient_ids(q: str) -> set[str]:
+                out = _cli("orient", q, "--index", str(idx), "--k", "20", "--json")
+                return {p["source_id"] for p in out["pointers"]}
+
+            self.assertIn("big.txt", orient_ids("obsidianvault ledger"))  # non-vacuous
+            self.assertFalse({s for s in orient_ids("benchmarkscratch artifact") if s.startswith("data_local/")})
+
+            (corpus / "big.txt").write_bytes(b"obsidianvault " * 40)  # 560 bytes > 256
+            rep = _cli("maintain", str(corpus), "--index", str(idx))
+            self.assertEqual(rep["sources_withdrawn"], 1)
+            self.assertEqual(rep["sources_skipped_oversized"], 1)
+            self.assertTrue(rep["saved"])
+            self.assertNotIn("big.txt", orient_ids("obsidianvault ledger"))
 
     def test_cli_and_from_directory_fail_closed_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
