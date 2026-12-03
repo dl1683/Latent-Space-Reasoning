@@ -360,10 +360,10 @@ def main() -> int:
         losses.append(float(loss.item()))
         if (step + 1) % 100 == 0 or step == 0:
             print(f"  step {step+1:4d}/{args.steps} | loss={np.mean(losses[-25:]):.3f} | elapsed={time.perf_counter()-t_tr:.1f}s", flush=True)
-            if (step + 1) % 150 == 0:
-                ckpt_tmp = ROOT / "data_local/wsp_pretrain_bridge_qwen4b.pt"
-                ckpt_tmp.parent.mkdir(parents=True, exist_ok=True)
-                bridge.save(ckpt_tmp, adapters)
+        if (step + 1) % 150 == 0:
+            ckpt_tmp = ROOT / "data_local/wsp_pretrain_bridge_qwen4b.pt"
+            ckpt_tmp.parent.mkdir(parents=True, exist_ok=True)
+            bridge.save(ckpt_tmp, adapters)
 
     train_s = time.perf_counter() - t_tr
 

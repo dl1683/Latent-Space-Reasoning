@@ -177,7 +177,7 @@ def _masked_sdpa_forward(
 
     state = _KV_MASK.get()
     if state is None:
-        if query.is_cuda and int(query.shape[2]) > 1:
+        if query.is_cuda:
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
             with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
@@ -210,9 +210,17 @@ def _masked_sdpa_forward(
             ~allowed, float("-inf")
         )
     use_gqa = n_q != int(key.shape[1])
-    out = F.scaled_dot_product_attention(
-        query, key, value, attn_mask=mask, dropout_p=dropout, scale=scaling, enable_gqa=use_gqa
-    )
+    if query.is_cuda:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+            out = F.scaled_dot_product_attention(
+                query, key, value, attn_mask=mask, dropout_p=dropout, scale=scaling, enable_gqa=use_gqa
+            )
+    else:
+        out = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask, dropout_p=dropout, scale=scaling, enable_gqa=use_gqa
+        )
     return out.transpose(1, 2).contiguous(), None
 
 
