@@ -31,7 +31,7 @@ from atlas.benchmarks.gate4b_latent_2hop_panel import (
 from atlas.benchmarks.train_gist_memory import name_pools
 from atlas.benchmarks.train_gist_pointer import auroc, make_multi_query_world, paired_bootstrap_ci, score_ranking
 from atlas.benchmarks.verified_opens import OpenLedger
-from atlas.embed import discover_default_bge_snapshot
+from atlas.embed import discover_default_bge_snapshot, discover_default_nomic_snapshot
 from atlas.engine import clean_clue, hop2_query, merge_two_hop
 from atlas.salient import LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 
@@ -71,10 +71,21 @@ def _ci0(xs: Sequence[float]) -> dict[str, float]:
     return paired_bootstrap_ci(list(xs), [0.0] * len(xs))
 
 
-def run_synthetic_panel(*, n_worlds: int = 32) -> dict[str, Any]:
+def _make_tok_encoder(kind: str) -> LocalTokenStateEncoder:
+    if kind == "bge":
+        return LocalTokenStateEncoder(discover_default_bge_snapshot(), device="cpu", max_length=MAX_LEN,
+                                      batch_size=16, l0_alpha=L0_ALPHA)
+    if kind == "nomic":
+        return LocalTokenStateEncoder(discover_default_nomic_snapshot(), pooling="mean",
+                                      doc_prefix="search_document: ", query_prefix="search_query: ",
+                                      trust_remote_code=True, device="cpu", max_length=MAX_LEN,
+                                      batch_size=16, l0_alpha=L0_ALPHA)
+    raise ValueError(f"unsupported encoder {kind!r}")
+
+
+def run_synthetic_panel(*, n_worlds: int = 32, encoder_kind: str = "bge") -> dict[str, Any]:
     t0 = time.perf_counter()
-    raw = LocalTokenStateEncoder(discover_default_bge_snapshot(), device="cpu", max_length=MAX_LEN, batch_size=16,
-                                 l0_alpha=L0_ALPHA)
+    raw = _make_tok_encoder(encoder_kind)
     enc, rng = _CachedTok(raw), np.random.default_rng(SEED)
     regs, pool = _filler_regexes(), name_pools(SPLIT)[0]
     h = lambda s: hashlib.sha256(s.encode()).hexdigest()  # noqa: E731
@@ -165,19 +176,19 @@ def run_synthetic_panel(*, n_worlds: int = 32) -> dict[str, Any]:
     return res
 
 
-def run_tasks_code_panel(*, open_budget: int = 10, q2: int = 3, hop1_seeds: int = 6) -> dict[str, Any]:
+def run_tasks_code_panel(*, open_budget: int = 10, q2: int = 3, hop1_seeds: int = 6,
+                         encoder_kind: str = "bge") -> dict[str, Any]:
     t0 = time.perf_counter()
     K, Q2, H = int(open_budget), int(q2), int(hop1_seeds)
     raw_files, tasks = load_tasks_code(TASKS_CODE_DIR, "dev")
-    enc = _CachedQueryEncoder(make_tier0_encoder("bge"))
+    enc = _CachedQueryEncoder(make_tier0_encoder(encoder_kind))
     t_b = time.perf_counter()
     atlas = build_tier0(raw_files, enc)
     t_b = time.perf_counter() - t_b
     snap, state = atlas.snapshot, atlas.head().payload
     ptr_map = {int(u): state.pointers[int(u)] for u in state.active_ids}
     active = {u: p.binding_sha256 for u, p in ptr_map.items()}
-    tok = LocalTokenStateEncoder(discover_default_bge_snapshot(), device="cpu", max_length=MAX_LEN, batch_size=16,
-                                 l0_alpha=L0_ALPHA)
+    tok = _make_tok_encoder(encoder_kind)
     corpus_tok = _CachedTok(tok)  # one corpus encode shared by the k=16 and k=24 banks
     t_e = time.perf_counter()
     b16, sync_report = SalientBank.sync_from_snapshot(snap, raw_files, corpus_tok, k_slots=16, df_max_frac=DF_MAX_FRAC)
@@ -257,17 +268,18 @@ def run_tasks_code_panel(*, open_budget: int = 10, q2: int = 3, hop1_seeds: int 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--part", choices=("all", "synthetic", "tasks_code"), default="all")
+    p.add_argument("--encoder", choices=("bge", "nomic"), default="bge")
     p.add_argument("--n-worlds", type=int, default=32)
     p.add_argument("--output", type=Path, default=ROOT / "atlas/benchmarks/results/salient_world_state_receipt.json")
     a = p.parse_args(argv)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    rec: dict[str, Any] = {"benchmark": "salient_world_state", "git_commit": commit, "part": a.part}
+    rec: dict[str, Any] = {"benchmark": "salient_world_state", "git_commit": commit, "part": a.part, "encoder": a.encoder}
     if a.part in ("all", "synthetic"):
-        rec["synthetic"] = run_synthetic_panel(n_worlds=a.n_worlds)
+        rec["synthetic"] = run_synthetic_panel(n_worlds=a.n_worlds, encoder_kind=a.encoder)
         for arm, d in rec["synthetic"]["arms"].items():
             print(f"  A {arm:20s} " + " ".join(f"{k}={v:.3f}" for k, v in d.items()))
     if a.part in ("all", "tasks_code"):
-        rec["tasks_code"] = run_tasks_code_panel()
+        rec["tasks_code"] = run_tasks_code_panel(encoder_kind=a.encoder)
         for arm, d in rec["tasks_code"]["results"].items():
             print(f"  B {arm:32s} complete={d['complete_count']}/{d['n_tasks']} rec={d['mean_doc_recall']:.3f} "
                   f"p50={d['latency_p50_ms']:.1f}ms p95={d['latency_p95_ms']:.1f}ms")
