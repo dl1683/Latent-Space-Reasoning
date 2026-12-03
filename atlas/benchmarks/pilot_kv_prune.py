@@ -27,6 +27,7 @@ import gc
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import time
 import traceback
@@ -442,6 +443,16 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
     report["mean_physical_compression"] = round(sum(s["c_mib"] / max(s["compact_mib"], 1e-9) for s in sizes) / len(sizes), 2)
     report["mean_int8_physical_compression"] = round(sum(s["c_mib"] / max(s["int8_mib"], 1e-9) for s in sizes) / len(sizes), 2)
     report["preds"] = {arm: [[p[:120] for p in row] for row in rows] for arm, rows in preds.items()}
+    stage_s: dict[str, float] = {}
+    for b in bursts:
+        lbl = str(b.get("burst", ""))
+        key = re.sub(r"^world\d+_", "", lbl).rstrip("0123456789") or lbl
+        stage_s[key] = round(stage_s.get(key, 0.0) + float(b.get("seconds", 0.0)), 2)
+    git_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    report["git_commit"] = git_sha
+    report["pacing"] = {"duty_rest_frac": DUTY_REST_FRAC, "cooldown_s": COOLDOWN_S,
+                        "pace_every_layers": PACE_EVERY_LAYERS, "pace_active_s": PACE_ACTIVE_S}
+    report["stage_seconds"] = stage_s
     report["peak_reserved_vram_gb"] = round(max(b["peak_cuda_reserved_mib"] for b in bursts) / 1024, 3)
     report["max_temp_c"] = max(b["telemetry"].get("peak_temp_c", 0.0) for b in bursts)
     report["wall_seconds"] = round(time.perf_counter() - t0, 1)
