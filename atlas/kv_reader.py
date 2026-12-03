@@ -738,6 +738,204 @@ class NativeKvReader:
             k, v = self._stack_cache(out.past_key_values)
         return k.contiguous(), v.contiguous(), int(joint.shape[1])
 
+    # ------------------------------------------------------------- corpus bank + consolidation
+
+    def exact_corpus_bank(self, texts: Sequence[str], *, max_total_tokens: int = 4096) -> tuple[Any, Any, int]:
+        """One joint prefill over sink + every '- text\\n' doc, never truncated (overflow raises)."""
+        import torch
+
+        parts = [self.sink_ids[0]]
+        for text in texts:
+            ids = self.tokenizer(
+                f"{self.sink_prefix}- {text}\n", add_special_tokens=True, truncation=False, return_tensors="pt"
+            )["input_ids"].to(self.device)
+            if int(ids.shape[1]) <= self.sink_len or not torch.equal(ids[0, : self.sink_len], self.sink_ids[0]):
+                raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of doc prompt.")
+            parts.append(ids[0, self.sink_len :])
+        joint = torch.cat(parts).unsqueeze(0)
+        if int(joint.shape[1]) > int(max_total_tokens):
+            raise ValueError(f"corpus is {int(joint.shape[1])} tokens > max_total_tokens={int(max_total_tokens)}")
+        with torch.inference_mode():
+            out = self.model.model(input_ids=joint, use_cache=True)
+            k, v = self._stack_cache(out.past_key_values)
+        return k.contiguous(), v.contiguous(), int(joint.shape[1])
+
+    def continue_from_bank(
+        self, bank: tuple[Any, Any, int], *, input_ids: Any = None, inputs_embeds: Any = None
+    ) -> tuple[Any, Any, int, Any]:
+        """Append ids OR embeds to a clone of `bank`; returns (k, v, new_len, last-row fp32 logits)."""
+        import torch
+
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("pass exactly one of input_ids or inputs_embeds")
+        n_new = int(input_ids.shape[1] if input_ids is not None else inputs_embeds.shape[1])
+        mem_len = int(bank[2])
+        new_len = mem_len + n_new
+        with torch.inference_mode():
+            cache = self._build_dynamic_cache(bank[0], bank[1])
+            out = self.model.model(
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=torch.ones((1, new_len), dtype=torch.long, device=self.device),
+                position_ids=torch.arange(mem_len, new_len, dtype=torch.long, device=self.device).unsqueeze(0),
+                past_key_values=cache,
+                use_cache=True,
+            )
+            last_logits = self.model.lm_head(out.last_hidden_state[:, -1:, :])[0, 0].float()
+            k, v = self._stack_cache(out.past_key_values)
+        return k.contiguous(), v.contiguous(), new_len, last_logits
+
+    def verify_inputs_embeds_parity(
+        self, bank: tuple[Any, Any, int], probe_text: str = "Question: test\nShort answer:"
+    ) -> dict[str, Any]:
+        """Gate: appending token IDs vs their input embeddings must give the same KV and logits."""
+        import torch
+
+        ids = self.tokenizer(probe_text, add_special_tokens=False, return_tensors="pt")["input_ids"].to(self.device)
+        mem_in = int(bank[2])
+        k1, v1, n1, l1 = self.continue_from_bank(bank, input_ids=ids)
+        shape1 = tuple(k1.shape)
+        # Copy only the small appended probe slice to CPU and release full GPU continuation bank before pass 2.
+        k1_new = k1[:, :, mem_in:, :].detach().cpu()
+        v1_new = v1[:, :, mem_in:, :].detach().cpu()
+        l1_cpu = l1.detach().cpu()
+        del k1, v1, l1
+        with torch.inference_mode():
+            embeds = self.model.get_input_embeddings()(ids)
+        k2, v2, n2, l2 = self.continue_from_bank(bank, inputs_embeds=embeds)
+        len_match = n1 == n2 and shape1 == tuple(k2.shape)
+        if len_match:
+            kv_diff = float(max((k1_new - k2[:, :, mem_in:, :].detach().cpu()).abs().max(),
+                                (v1_new - v2[:, :, mem_in:, :].detach().cpu()).abs().max()))
+        else:
+            kv_diff = float("inf")
+        l2_cpu = l2.detach().cpu()
+        del k2, v2, l2
+        logit_diff = float((l1_cpu - l2_cpu).abs().max())
+        top1 = bool(int(l1_cpu.argmax()) == int(l2_cpu.argmax()))
+        return {
+            "len_match": bool(len_match),
+            "kv_max_abs_diff": kv_diff,
+            "logit_max_abs_diff": logit_diff,
+            "top1_match": top1,
+            "passed": bool(len_match and top1 and kv_diff <= 1e-2 and logit_diff <= 5e-2),
+        }
+
+    def consolidate_bank(
+        self,
+        bank: tuple[Any, Any, int],
+        writer_prompt: str,
+        *,
+        mode: str = "soft",
+        n_steps: int = 24,
+        temperature: float = 0.7,
+        top_k: int = 64,
+        replay_embeds: Any = None,
+        inert_token_text: str = " .",
+        checkpoint_fn: Any = None,
+    ) -> tuple[tuple[Any, Any, int], dict[str, Any]]:
+        """Append writer prompt + exactly `n_steps` consolidation positions to a clone of `bank`.
+
+        soft: each step feeds the temperature/top-k convex combination of input embeddings
+        (recorded as `meta["recorded_embeds"]` [1, n_steps, H] on CPU). discrete: greedy tokens.
+        inert: one repeated filler token. replay: feeds given embeds in one batched prefill.
+        Special/chat-control tokens are masked, so no mode can terminate early.
+        """
+        import torch
+
+        if mode not in ("soft", "discrete", "inert", "replay"):
+            raise ValueError(f"mode must be soft|discrete|inert|replay, got {mode!r}")
+        if int(n_steps) < 1 or not float(temperature) > 0.0 or int(top_k) < 1:
+            raise ValueError("need n_steps >= 1, temperature > 0, top_k >= 1")
+        n_steps = int(n_steps)
+        w_ids = self.tokenizer(writer_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(self.device)
+        n_w = int(w_ids.shape[1])
+        if n_w == 0:
+            raise ValueError("writer_prompt tokenizes to nothing")
+        if mode == "replay":
+            if replay_embeds is None or tuple(replay_embeds.shape) != (1, n_steps, self.hidden_size):
+                got = None if replay_embeds is None else tuple(replay_embeds.shape)
+                raise ValueError(f"replay_embeds must be [1, {n_steps}, {self.hidden_size}], got {got}")
+        mem_in = int(bank[2])
+        meta: dict[str, Any] = {"mode": mode, "n_steps": n_steps, "writer_tokens": n_w, "mem_len_in": mem_in}
+
+        def _step(cache: Any, cur: int, n: int, **inp: Any) -> Any:
+            # 1-token cached steps need no mask (avoids the per-token padding-mask host sync).
+            mask = None if n == 1 else torch.ones((1, cur + n), dtype=torch.long, device=self.device)
+            return self.model.model(
+                **inp,
+                attention_mask=mask,
+                position_ids=torch.arange(cur, cur + n, dtype=torch.long, device=self.device).unsqueeze(0),
+                past_key_values=cache,
+                use_cache=True,
+            )
+
+        with torch.inference_mode():
+            cache = self._build_dynamic_cache(bank[0], bank[1])
+            cur_len = mem_in
+            out = _step(cache, cur_len, n_w, input_ids=w_ids)
+            cache = out.past_key_values
+            cur_len += n_w
+            if mode in ("soft", "discrete"):
+                emb_weight = self.model.get_input_embeddings().weight
+                vocab_rows = int(emb_weight.shape[0])
+                # Special/EOS/chat-control/added tokens + lm_head padding rows beyond the tokenizer.
+                tok = self.tokenizer
+                bad = {int(i) for i in (getattr(tok, "all_special_ids", None) or ())} | {int(i) for i in self.stop_ids}
+                if tok.eos_token_id is not None:
+                    bad.add(int(tok.eos_token_id))
+                for name in ("<|im_start|>", "<|im_end|>", "<|endoftext|>"):
+                    tid = tok.convert_tokens_to_ids(name)
+                    if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", None):
+                        bad.add(tid)
+                bad |= {int(i) for i in (getattr(tok, "added_tokens_decoder", None) or {})}
+                bad |= set(range(len(tok), vocab_rows))
+                neg = torch.zeros(vocab_rows, dtype=torch.float32, device=self.device)
+                neg[torch.tensor(sorted(i for i in bad if 0 <= i < vocab_rows), dtype=torch.long, device=self.device)] = float("-inf")
+                meta["disallowed_ids"] = int(torch.isinf(neg).sum())
+                k_eff = min(int(top_k), vocab_rows)
+                embs: list[Any] = []
+                emitted: list[Any] = []
+                for s_i in range(n_steps):
+                    logits = self.model.lm_head(out.last_hidden_state[:, -1:, :])[0, 0].float() + neg
+                    if mode == "soft":
+                        top_v, top_i = logits.topk(k_eff)
+                        probs = torch.softmax(top_v / float(temperature), dim=-1)
+                        e_t = (probs @ emb_weight[top_i].float()).to(self.dtype)
+                        embs.append(e_t)
+                        out = _step(cache, cur_len, 1, inputs_embeds=e_t.view(1, 1, -1))
+                    else:
+                        tok_id = logits.argmax().view(1, 1)
+                        emitted.append(tok_id)
+                        out = _step(cache, cur_len, 1, input_ids=tok_id)
+                    cache = out.past_key_values
+                    cur_len += 1
+                    if checkpoint_fn is not None and (s_i + 1) % 4 == 0:
+                        if str(self.device).startswith("cuda"):
+                            torch.cuda.synchronize()
+                        checkpoint_fn(f"consolidate_{mode}")
+                if mode == "soft":
+                    meta["recorded_embeds"] = torch.stack(embs, dim=0).unsqueeze(0).detach().cpu()
+                else:
+                    ids_list = torch.cat(emitted, dim=1)[0].cpu().tolist()
+                    meta["emitted_ids"] = ids_list
+                    meta["discrete_text"] = self.tokenizer.decode(ids_list, skip_special_tokens=False)
+            elif mode == "inert":
+                filler = self.tokenizer(inert_token_text, add_special_tokens=False)["input_ids"]
+                if not filler:
+                    raise ValueError("inert_token_text tokenizes to nothing")
+                meta["inert_token_id"] = int(filler[0])
+                rep = torch.full((1, n_steps), int(filler[0]), dtype=torch.long, device=self.device)
+                cache = _step(cache, cur_len, n_steps, input_ids=rep).past_key_values
+                cur_len += n_steps
+            else:
+                emb = replay_embeds.to(device=self.device, dtype=self.dtype)
+                cache = _step(cache, cur_len, n_steps, inputs_embeds=emb).past_key_values
+                cur_len += n_steps
+            k, v = self._stack_cache(cache)
+        meta["mem_len_out"] = cur_len
+        return (k.contiguous(), v.contiguous(), cur_len), meta
+
     # ----------------------------------------------------------------------- CacheBlend-lite
 
     def _check_refresh_arch(self) -> None:
