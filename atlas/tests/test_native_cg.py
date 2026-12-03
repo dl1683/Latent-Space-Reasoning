@@ -84,6 +84,15 @@ class TestNativeCG(unittest.TestCase):
         self.assertEqual(P._token_ids_sha256(ids), expected)
         self.assertNotEqual(P._token_ids_sha256(ids), P._token_ids_sha256(torch.tensor([[1, 42, 3]])))
 
+    def test_bank_sha256_covers_exact_bytes_dtype_shape_and_key_value_order(self):
+        k = torch.tensor([[[[1.0, 2.0]]]], dtype=torch.float32)
+        v = torch.tensor([[[[3.0, 4.0]]]], dtype=torch.float32)
+        digest = P._bank_sha256((k, v), chunk_bytes=3)
+        self.assertEqual(digest, P._bank_sha256((k.clone(), v.clone()), chunk_bytes=3))
+        self.assertNotEqual(digest, P._bank_sha256((k, v + 1), chunk_bytes=3))
+        self.assertNotEqual(digest, P._bank_sha256((v, k), chunk_bytes=3))
+        self.assertNotEqual(digest, P._bank_sha256((k.half(), v.half()), chunk_bytes=3))
+
     @classmethod
     def setUpClass(cls):
         cls.r = mock_reader()

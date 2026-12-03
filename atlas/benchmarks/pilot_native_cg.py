@@ -203,6 +203,31 @@ def _token_ids_sha256(ids: Any) -> str:
     return h.hexdigest()
 
 
+def _bank_sha256(bank: Any, *, chunk_bytes: int = 32 << 20) -> str:
+    """Hash exact K/V bank bytes in bounded chunks, including dtype and shape."""
+    import torch
+
+    if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes < 1:
+        raise ValueError("chunk_bytes must be a positive integer")
+    h = hashlib.sha256(b"latent-atlas-kv-bank-v1\0")
+    for name, tensor in ((b"k", bank[0]), (b"v", bank[1])):
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_contiguous():
+            raise ValueError(f"{name.decode()} bank tensor must be contiguous")
+        h.update(name)
+        dtype = str(tensor.dtype).encode("ascii")
+        h.update(struct.pack("<I", len(dtype)))
+        h.update(dtype)
+        h.update(struct.pack("<I", tensor.ndim))
+        for dim in tensor.shape:
+            h.update(struct.pack("<Q", int(dim)))
+        raw = tensor.detach().view(torch.uint8).reshape(-1)
+        h.update(struct.pack("<Q", int(raw.numel())))
+        for start in range(0, int(raw.numel()), chunk_bytes):
+            block = raw[start : start + chunk_bytes].to(device="cpu").contiguous()
+            h.update(block.numpy().tobytes())
+    return h.hexdigest()
+
+
 def _check_same_c(a: Sequence[Any], b: Sequence[Any], label: str) -> None:
     """Fail closed if a rebuilt C differs from the original (shape exact, finite sums within CHECKSUM_REL_TOL)."""
     import math
@@ -297,7 +322,7 @@ def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], 
         raise RuntimeError("canonical source token stream length changed between receipt hash and corpus prefill")
     preds = {"exact_C": _answers(reader, c, world, exact_suffix, pace)}
     out: dict[str, Any] = {"c_tokens": c[2], "source_token_ids_sha256": source_token_ids_sha256,
-                           "c_mib": _mib(c), "c_checksum": _checksum(c)}
+                           "c_mib": _mib(c), "c_checksum": _checksum(c), "c_bank_sha256": _bank_sha256(c)}
     for arm, mode in (("C_plus_discrete_summary", "discrete"),
                       ("C_plus_neutral_input_continuation", "neutral"), ("C_plus_soft_G", "soft")):
         g, meta = reader.consolidate_bank(c, WRITER_PROMPT, mode=mode, checkpoint_fn=pace, **cfg)
@@ -324,13 +349,14 @@ def eval_world_phase_b(reader: Any, world: dict[str, Any], donor_embeds: Any, cf
     if source_token_count != c_tokens:
         raise RuntimeError("canonical source token stream length changed between receipt hash and corpus prefill")
     c_checksum = _checksum(c)
+    c_bank_sha256 = _bank_sha256(c)
     g, _ = reader.consolidate_bank(c, WRITER_PROMPT, mode="replay", n_steps=cfg["n_steps"],
                                    replay_embeds=donor_embeds, checkpoint_fn=pace)
     del c
     preds = _answers(reader, g, world, g_suffix, pace)
     del g
-    return {"preds": preds, "c_checksum": c_checksum, "source_token_ids_sha256": source_token_ids_sha256,
-            "c_tokens": c_tokens}
+    return {"preds": preds, "c_checksum": c_checksum, "c_bank_sha256": c_bank_sha256,
+            "source_token_ids_sha256": source_token_ids_sha256, "c_tokens": c_tokens}
 
 
 def _bootstrap(a: Sequence[float], b: Sequence[float], n_boot: int = 10000) -> dict[str, float]:
@@ -431,7 +457,8 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                     preds[arm].append(p)
                 recorded.append(res["recorded_embeds"])
                 sizes.append({"c_tokens": res["c_tokens"], "source_token_ids_sha256": res["source_token_ids_sha256"],
-                              "c_mib": res["c_mib"], "cg_mib": res["cg_mib"], "c_checksum": res["c_checksum"]})
+                              "c_bank_sha256": res["c_bank_sha256"], "c_mib": res["c_mib"],
+                              "cg_mib": res["cg_mib"], "c_checksum": res["c_checksum"]})
                 summaries.append(res["discrete_text"])
                 res = None
                 gc.collect()
@@ -442,8 +469,9 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                 preds["C_plus_swapped_G"].append(res_b["preds"])
                 _check_same_c(sizes[i]["c_checksum"], res_b["c_checksum"], f"world{i}_b")
                 if (sizes[i]["source_token_ids_sha256"] != res_b["source_token_ids_sha256"]
-                        or sizes[i]["c_tokens"] != res_b["c_tokens"]):
-                    raise RuntimeError(f"canonical source token stream changed at world{i}_b")
+                        or sizes[i]["c_tokens"] != res_b["c_tokens"]
+                        or sizes[i]["c_bank_sha256"] != res_b["c_bank_sha256"]):
+                    raise RuntimeError(f"canonical source stream or exact C bank changed at world{i}_b")
                 sizes[i]["swap_c_identical"] = True
                 res_b = None
                 gc.collect()
