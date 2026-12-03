@@ -1153,13 +1153,11 @@ class AtlasSnapshot:
                     overlap_bytes=overlap_bytes,
                 )
             )
-        if kwargs.get("include_source_context", True):
-            texts = [f"{u.source_id}\n{u.text}" for u in raw_units]
-        else:
-            texts = [u.text for u in raw_units]
+        use_ctx = bool(kwargs.get("include_source_context", True))
+        texts = [f"{u.source_id}\n{u.text}" for u in raw_units] if use_ctx else [u.text for u in raw_units]
         routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
         return cls.build_from_precomputed(
-            raw_units, routing, multivecs, encoder_id=encoder.model_id, **kwargs
+            raw_units, routing, multivecs, encoder_id=encoder.model_id, **{**kwargs, "include_source_context": use_ctx}
         )
 
     @classmethod
@@ -1180,6 +1178,8 @@ class AtlasSnapshot:
         if len(units) != n or len(multivecs) != n:
             raise ValueError("units, routing_vecs, and multivecs must have equal length")
 
+        # Precomputed vectors have caller-defined encoding policy; default False unless explicitly opted in.
+        kwargs.setdefault("include_source_context", False)
         snap = cls(dim=d, encoder_id=encoder_id, **kwargs)
         snap.epoch_id = 1
         snap.data_version = 1

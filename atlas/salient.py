@@ -638,25 +638,31 @@ class SalientBank:
 
 
 def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_pointers_map: Mapping[int, Pointer],
-                       *, k: int = 10, hop2_quota: int = 3
+                       *, k: int = 10, hop2_quota: int = 3, max_per_source: int | None = None
                        ) -> tuple[tuple[Pointer, ...], tuple[str, ...], tuple[float, ...], int]:
     """`engine.merge_two_hop` contract with salient hop-2: first k-q2 hop-1 pointers, up to q2 NEW
     hop-2 pointers (absent from every hop-1 pointer; uids without a live pointer, or whose live binding
     differs from the scored `bindings`, are skipped fail-closed), then the hop-1 tail as backfill.
     A fenced G (`g_fenced`) returns pure hop-1; hop-2 candidates with score <= 0 never displace hop-1.
-    Zero fitted weights."""
+    Optional `max_per_source` caps per-source pointers across the merged result (backfilling overflow
+    only if fewer than `k` capped pointers exist). Zero fitted weights."""
     k = max(int(k), 0)
+    cap = None if (max_per_source is None or int(max_per_source) < 1) else int(max_per_source)
     h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))
     if salient_out.get("g_fenced"):
         return (tuple(p for p, _, _ in h1[:k]), tuple(r for _, r, _ in h1[:k]),
                 tuple(float(s) for _, _, s in h1[:k]), 0)
     q2 = min(max(int(hop2_quota), 0), k)
     n1 = k - q2
-    out = h1[:n1]
+    out = list(h1[:n1])
+    src_counts: dict[str, int] = {}
+    for p, _, _ in out:
+        src_counts[p.source_id] = src_counts.get(p.source_id, 0) + 1
     hop1_ids = {p.unit_id for p in hop1_res.pointers}
     score = dict(zip(salient_out["unit_ids"], np.asarray(salient_out["hop2_scores"]).tolist()))
     scored_bind = dict(zip(salient_out["unit_ids"], np.asarray(salient_out["bindings"]).tolist()))
     added = 0
+    overflow_h2: list[tuple[Pointer, str, float]] = []
     for uid in salient_out["ranked_hop2"]:
         if added >= q2:
             break
@@ -667,10 +673,29 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
             continue  # no live pointer, or binding changed since scoring -> fail closed
         if p.unit_id in hop1_ids or any(p.unit_id == o[0].unit_id for o in out):
             continue
+        if cap is not None and src_counts.get(p.source_id, 0) >= cap:
+            overflow_h2.append((p, "hop2", float(score[uid])))
+            continue
         out.append((p, "hop2", float(score[uid])))
+        src_counts[p.source_id] = src_counts.get(p.source_id, 0) + 1
         added += 1
+    overflow_h1: list[tuple[Pointer, str, float]] = []
     for item in h1[n1:]:
         if len(out) >= k:
             break
+        if cap is not None and src_counts.get(item[0].source_id, 0) >= cap:
+            overflow_h1.append(item)
+            continue
         out.append(item)
+        src_counts[item[0].source_id] = src_counts.get(item[0].source_id, 0) + 1
+    if len(out) < k and cap is not None:
+        for item in overflow_h2:
+            if len(out) >= k or added >= q2:
+                break
+            out.append(item)
+            added += 1
+        for item in overflow_h1:
+            if len(out) >= k:
+                break
+            out.append(item)
     return (tuple(p for p, _, _ in out), tuple(r for _, r, _ in out), tuple(float(s) for _, _, s in out), added)

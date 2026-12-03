@@ -313,7 +313,9 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
                                       expected_epoch_id=int(state.epoch_id))
         finally:
             _close(tok_enc)
-        ptrs, roles, scores, added = merge_salient_hop2(h1, sal, ptr_map, k=args.k, hop2_quota=min(3, max(args.k, 0)))
+        ptrs, roles, scores, added = merge_salient_hop2(
+            h1, sal, ptr_map, k=args.k, hop2_quota=min(3, max(args.k, 0)), max_per_source=cap
+        )
         text = h1.orientation_text + (f" [+{added} salient G hop-2]" if added > 0 else "")
         if args.json:
             d = h1.to_dict()
