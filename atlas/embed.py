@@ -129,17 +129,17 @@ class LocalTransformerEncoder:
     ) -> None:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        import torch
-        from transformers import AutoModel, AutoTokenizer
 
-        self._torch = torch
         self._path = Path(model_path)
+        if not self._path.exists():
+            raise FileNotFoundError(f"Local model snapshot not found: {self._path}")
         self._dim = int(dim)
         self._batch_size = int(batch_size)
         self._max_length = int(max_length)
         self._doc_prefix = doc_prefix
         self._query_prefix = query_prefix
         self._matryoshka = matryoshka
+        self._trust_remote_code = trust_remote_code
         if pooling == "auto":
             self._pooling = "cls" if "bge" in str(self._path).lower() else "mean"
         elif pooling in ("cls", "mean"):
@@ -147,25 +147,40 @@ class LocalTransformerEncoder:
         else:
             raise ValueError(f"Unsupported pooling={pooling!r}; expected 'auto', 'cls', or 'mean'.")
         self._checkpoint_fn = checkpoint_fn
-        self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._device_arg = device
+        self._device: str | None = device
+        self._torch: Any = None
+        self._tok: Any = None
+        self._model: Any = None
+        self._native_dim: int | None = None
+        self._proj: np.ndarray | None = None
 
+    def _ensure_loaded(self) -> None:
+        """Lazily load tokenizer and transformer weights on first non-empty encode."""
+        if self._model is not None:
+            return
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        self._torch = torch
+        self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
         self._tok = AutoTokenizer.from_pretrained(
-            str(self._path), local_files_only=True, trust_remote_code=trust_remote_code
+            str(self._path), local_files_only=True, trust_remote_code=self._trust_remote_code
         )
         load_kwargs: dict[str, Any] = {
             "local_files_only": True,
-            "trust_remote_code": trust_remote_code,
+            "trust_remote_code": self._trust_remote_code,
         }
         if str(self._device).startswith("cuda"):
             load_kwargs["dtype"] = torch.bfloat16
         self._model = AutoModel.from_pretrained(str(self._path), **load_kwargs).to(self._device).eval()
-        native_dim = int(getattr(self._model.config, "hidden_size", dim))
+        native_dim = int(getattr(self._model.config, "hidden_size", self._dim))
         self._native_dim = native_dim
-        if not matryoshka and native_dim != self._dim:
+        if not self._matryoshka and native_dim != self._dim:
             rng = np.random.default_rng(20261202)
             mat = rng.standard_normal((native_dim, self._dim)).astype(np.float32)
             q, _ = np.linalg.qr(mat)
-            self._proj: np.ndarray | None = q[:, : self._dim].astype(np.float32)
+            self._proj = q[:, : self._dim].astype(np.float32)
         else:
             self._proj = None
 
@@ -185,6 +200,7 @@ class LocalTransformerEncoder:
     def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
         if not texts:
             return np.zeros((0, self._dim), dtype=np.float32)
+        self._ensure_loaded()
         torch = self._torch
         out_chunks: list[np.ndarray] = []
         prefixed = [prefix + t for t in texts]

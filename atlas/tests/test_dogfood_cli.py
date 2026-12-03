@@ -339,7 +339,9 @@ class CliTests(unittest.TestCase):
             self.assertTrue(all(s > 0 for s, r in zip(out["pointer_scores"], out["pointer_roles"]) if r == "hop2"))
             self.assertEqual({k: out["salient"][k] for k in ("r_slots", "g_fenced", "hop2_added", "n_excluded")},
                              {"r_slots": 8, "g_fenced": False, "hop2_added": 1, "n_excluded": 0})
+            self.assertTrue(out["orientation_text"].endswith("[+1 salient G hop-2]"))
             lines = _cli_text("orient", "qent", "--index", str(idx), "--k", "2", "--salient").splitlines()
+            self.assertTrue(lines[0].endswith("[+1 salient G hop-2]"))
             self.assertRegex(lines[1], r"^\[hop2\] \d\.\d{3} s01\.txt:L\d+-L\d+ bytes=\[\d+:\d+\] sha=[0-9a-f]{12}$")
 
     @_salient_cli
@@ -412,6 +414,21 @@ class CliTests(unittest.TestCase):
                 Atlas.from_directory(corpus, encoder=HashingEncoder(64), atlas_dir=idx)
             with self.assertRaises(ValueError):
                 Atlas.from_directory(corpus, encoder=HashingEncoder(64), atlas_dir=corpus)
+
+    def test_local_transformer_encoder_lazy_load(self) -> None:
+        from atlas.embed import LocalTransformerEncoder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "models--BAAI--bge-small-en-v1.5" / "snapshots" / "abc123456789"
+            snap.mkdir(parents=True)
+            with mock.patch("transformers.AutoModel.from_pretrained", side_effect=AssertionError("eager load")):
+                enc = LocalTransformerEncoder(snap, dim=256, device="cpu")
+                self.assertEqual(enc.dim, 256)
+                self.assertEqual(enc.model_id, "hf:BAAI--bge-small-en-v1.5@abc123456789:d=256:pool=cls")
+                self.assertEqual(enc.encode_queries([]).shape, (0, 256))
+                self.assertIsNone(enc._model)
+            with self.assertRaises(FileNotFoundError):
+                LocalTransformerEncoder(Path(tmp) / "missing_snap", dim=256, device="cpu")
 
 
 if __name__ == "__main__":
