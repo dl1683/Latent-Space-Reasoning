@@ -172,8 +172,16 @@ def g_suffix(q: str) -> str:
     return f"\n{exact_suffix(q)}"
 
 
-def _answers(reader: Any, bank: Any, world: dict[str, Any], suffix: Callable[[str], str], pace: Any) -> list[str]:
-    return [generate_from_bank(reader, bank, suffix(q["q"]), checkpoint_fn=pace, **GEN)["text"] for q in world["questions"]]
+def _answers(reader: Any, bank: Any, world: dict[str, Any], suffix: Callable[[str], str], pace: Any,
+             *, mask_c_len: int | None = None) -> list[str]:
+    if mask_c_len is None:
+        return [generate_from_bank(reader, bank, suffix(q["q"]), checkpoint_fn=pace, **GEN)["text"] for q in world["questions"]]
+    import torch
+
+    vis = torch.ones((reader.n_layers, reader.n_kv_heads, int(bank[2])), dtype=torch.bool, device=reader.device)
+    vis[:, :, reader.sink_len : int(mask_c_len)] = False
+    with reader.kv_mask(vis):
+        return [generate_from_bank(reader, bank, suffix(q["q"]), checkpoint_fn=pace, **GEN)["text"] for q in world["questions"]]
 
 
 def _mib(bank: Any) -> float:
@@ -312,22 +320,27 @@ def gate2_latent_parity(reader: Any, world: dict[str, Any], cfg: dict[str, Any],
     }
 
 
-def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], max_total_tokens: int, pace: Any) -> dict[str, Any]:
+def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], max_total_tokens: int, pace: Any,
+                       *, mask_c: bool = False) -> dict[str, Any]:
     """Arms 1-4 on one immutable C; returns preds, soft recorded embeds (CPU) and bank sizes."""
     source_ids = reader.strict_exact_prefix_ids(world["docs"], max_total_tokens=max_total_tokens)
     source_token_count = int(source_ids.shape[1])
     source_token_ids_sha256 = _token_ids_sha256(source_ids)
     del source_ids
     c = reader.exact_corpus_bank(world["docs"], max_total_tokens=max_total_tokens)
-    if source_token_count != int(c[2]):
+    c_tokens = int(c[2])
+    if source_token_count != c_tokens:
         raise RuntimeError("canonical source token stream length changed between receipt hash and corpus prefill")
     preds = {"exact_C": _answers(reader, c, world, exact_suffix, pace)}
-    out: dict[str, Any] = {"c_tokens": c[2], "source_token_ids_sha256": source_token_ids_sha256,
+    out: dict[str, Any] = {"c_tokens": c_tokens, "source_token_ids_sha256": source_token_ids_sha256,
                            "c_mib": _mib(c), "c_checksum": _checksum(c), "c_bank_sha256": _bank_sha256(c)}
+    if mask_c:
+        out["empty_preds"] = _answers(reader, c, world, exact_suffix, pace, mask_c_len=c_tokens)
+    mc = c_tokens if mask_c else None
     for arm, mode in (("C_plus_discrete_summary", "discrete"),
                       ("C_plus_neutral_input_continuation", "neutral"), ("C_plus_soft_G", "soft")):
         g, meta = reader.consolidate_bank(c, WRITER_PROMPT, mode=mode, checkpoint_fn=pace, **cfg)
-        preds[arm] = _answers(reader, g, world, g_suffix, pace)
+        preds[arm] = _answers(reader, g, world, g_suffix, pace, mask_c_len=mc)
         if mode == "discrete":
             out["discrete_text"] = meta["discrete_text"][:240]
         if mode == "soft":
@@ -339,7 +352,8 @@ def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], 
     return out
 
 
-def eval_world_phase_b(reader: Any, world: dict[str, Any], donor_embeds: Any, cfg: dict[str, Any], max_total_tokens: int, pace: Any) -> dict[str, Any]:
+def eval_world_phase_b(reader: Any, world: dict[str, Any], donor_embeds: Any, cfg: dict[str, Any], max_total_tokens: int, pace: Any,
+                       *, mask_c: bool = False) -> dict[str, Any]:
     """Arm 5: donor world's recorded soft embeds replayed onto this world's rebuilt C + writer prompt."""
     source_ids = reader.strict_exact_prefix_ids(world["docs"], max_total_tokens=max_total_tokens)
     source_token_count = int(source_ids.shape[1])
@@ -354,7 +368,7 @@ def eval_world_phase_b(reader: Any, world: dict[str, Any], donor_embeds: Any, cf
     g, _ = reader.consolidate_bank(c, WRITER_PROMPT, mode="replay", n_steps=cfg["n_steps"],
                                    replay_embeds=donor_embeds, checkpoint_fn=pace)
     del c
-    preds = _answers(reader, g, world, g_suffix, pace)
+    preds = _answers(reader, g, world, g_suffix, pace, mask_c_len=c_tokens if mask_c else None)
     del g
     return {"preds": preds, "c_checksum": c_checksum, "c_bank_sha256": c_bank_sha256,
             "source_token_ids_sha256": source_token_ids_sha256, "c_tokens": c_tokens}
@@ -390,7 +404,8 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
     }
 
 
-def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: float, max_total_tokens: int) -> dict[str, Any]:
+def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: float,
+        max_total_tokens: int, device: str = "cuda:0", mask_c: bool = False) -> dict[str, Any]:
     import torch
 
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
@@ -401,14 +416,20 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
     snap = SNAPSHOTS[model]
     if not snap.exists():
         raise FileNotFoundError(f"Local snapshot missing: {snap}")
+    use_cuda = str(device).startswith("cuda")
     worlds = make_worlds()[:n_worlds]
     cfg = {"n_steps": n_steps, "top_k": top_k, "temperature": temperature}
-    guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(0), max_temp_c=75.0, soft_temp_c=71.0, resume_temp_c=68.0,
-                            max_burst_seconds=240.0, require_ac=True)
+    guard = (
+        GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(0), max_temp_c=75.0, soft_temp_c=71.0, resume_temp_c=68.0,
+                        max_burst_seconds=240.0, require_ac=True)
+        if use_cuda else None
+    )
 
     last_pace = [time.perf_counter()]
 
     def pace(label: str) -> None:
+        if guard is None:
+            return
         # Rest >= DUTY_REST_FRAC x active GPU time since the previous pause (callers sync first).
         active_s = max(0.0, time.perf_counter() - last_pace[0])
         rest_s = max(PACE_MIN_SLEEP_S, DUTY_REST_FRAC * active_s)
@@ -417,13 +438,18 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
         last_pace[0] = time.perf_counter()
 
     def _layer_pace(_module: Any, _args: Any) -> None:
-        if str(reader.device).startswith("cuda"):
+        if use_cuda:
             torch.cuda.synchronize()
         pace("layer")
 
     @contextlib.contextmanager
     def paced_burst(label: str):
         t_b = time.perf_counter()
+        if guard is None:
+            yield
+            bursts.append({"burst": label, "seconds": round(time.perf_counter() - t_b, 2),
+                           "peak_cuda_reserved_mib": 0.0, "telemetry": {"peak_temp_c": 0.0}})
+            return
         last_pace[0] = t_b
         with _burst(guard, label, 0.0, bursts):
             yield
@@ -434,28 +460,34 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
     hooks: list[Any] = []
     res = res_b = None
     t0 = time.perf_counter()
-    report: dict[str, Any] = {"model": model, "checkpoint": snap.name, "seed": SEED, "n_worlds": n_worlds, "config": cfg,
-                              "max_total_tokens": max_total_tokens, "writer_prompt": WRITER_PROMPT, "gen": GEN}
-    with _gpu_job_lock(torch.device("cuda:0")):  # held through full VRAM teardown
+    report: dict[str, Any] = {"model": model, "device": device, "mask_c": bool(mask_c), "checkpoint": snap.name,
+                              "seed": SEED, "n_worlds": n_worlds, "config": cfg, "max_total_tokens": max_total_tokens,
+                              "writer_prompt": WRITER_PROMPT, "gen": GEN}
+    lock_ctx = _gpu_job_lock(torch.device(device)) if use_cuda else contextlib.nullcontext()
+    pace_cb = pace if use_cuda else None
+    with lock_ctx:  # held through full VRAM teardown
         try:
             with paced_burst("setup_gates"):
-                reader = NativeKvReader(snap, device="cuda:0", sink_prefix=CHAT_SINK_PREFIX)
-                hooks = [layer.register_forward_pre_hook(_layer_pace)
-                         for idx, layer in enumerate(reader.model.model.layers) if idx % PACE_EVERY_LAYERS == 0]
+                reader = NativeKvReader(snap, device=device, sink_prefix=CHAT_SINK_PREFIX)
+                if use_cuda:
+                    hooks = [layer.register_forward_pre_hook(_layer_pace)
+                             for idx, layer in enumerate(reader.model.model.layers) if idx % PACE_EVERY_LAYERS == 0]
                 _ = reader.newline_token_ids
                 g1 = gate1_token_parity(reader, worlds, max_total_tokens)
-                g2 = gate2_latent_parity(reader, worlds[0], cfg, max_total_tokens, pace) if g1["passed"] else None
+                g2 = gate2_latent_parity(reader, worlds[0], cfg, max_total_tokens, pace_cb) if g1["passed"] else None
             report["gates"] = {"gate1": g1, "gate2": g2}
             if not g1["passed"] or g2 is None or not g2["passed"]:
                 report["status"] = "aborted_gates"
                 return report
             preds: dict[str, list[list[str]]] = {arm: [] for arm in ARMS}
-            recorded, sizes, summaries = [], [], []
+            recorded, sizes, summaries, empty_preds = [], [], [], []
             for w in worlds:
                 with paced_burst(f"world{w['world']}_a"):
-                    res = eval_world_phase_a(reader, w, cfg, max_total_tokens, pace)
+                    res = eval_world_phase_a(reader, w, cfg, max_total_tokens, pace_cb, mask_c=mask_c)
                 for arm, p in res["preds"].items():
                     preds[arm].append(p)
+                if mask_c:
+                    empty_preds.append(res["empty_preds"])
                 recorded.append(res["recorded_embeds"])
                 sizes.append({"c_tokens": res["c_tokens"], "source_token_ids_sha256": res["source_token_ids_sha256"],
                               "c_bank_sha256": res["c_bank_sha256"], "c_mib": res["c_mib"],
@@ -463,10 +495,11 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                 summaries.append(res["discrete_text"])
                 res = None
                 gc.collect()
-                torch.cuda.empty_cache()
+                if use_cuda:
+                    torch.cuda.empty_cache()
             for i, w in enumerate(worlds):
                 with paced_burst(f"world{i}_b"):
-                    res_b = eval_world_phase_b(reader, w, recorded[(i + 1) % n_worlds], cfg, max_total_tokens, pace)
+                    res_b = eval_world_phase_b(reader, w, recorded[(i + 1) % n_worlds], cfg, max_total_tokens, pace_cb, mask_c=mask_c)
                 preds["C_plus_swapped_G"].append(res_b["preds"])
                 _check_same_c(sizes[i]["c_checksum"], res_b["c_checksum"], f"world{i}_b")
                 if (sizes[i]["source_token_ids_sha256"] != res_b["source_token_ids_sha256"]
@@ -476,7 +509,8 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                 sizes[i]["swap_c_identical"] = True
                 res_b = None
                 gc.collect()
-                torch.cuda.empty_cache()
+                if use_cuda:
+                    torch.cuda.empty_cache()
         finally:
             for h in hooks:
                 with contextlib.suppress(Exception):
@@ -487,12 +521,17 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                     reader.close()
             reader = res = res_b = None
             gc.collect()
-            with contextlib.suppress(Exception):
-                torch.cuda.empty_cache()
-            with contextlib.suppress(Exception):
-                guard.stop()
+            if use_cuda:
+                with contextlib.suppress(Exception):
+                    torch.cuda.empty_cache()
+            if guard is not None:
+                with contextlib.suppress(Exception):
+                    guard.stop()
     report["status"] = "ok"
     report.update(summarize(worlds, preds))
+    if mask_c:
+        e_scores = [grade(p, q) for row, w in zip(empty_preds, worlds) for p, q in zip(row, w["questions"])]
+        report["empty_no_C_no_G_acc"] = round(sum(e_scores) / max(len(e_scores), 1), 4)
     report["bank_sizes"] = sizes
     report["preds"] = {arm: [[p[:64] for p in row] for row in rows] for arm, rows in preds.items()}
     report["discrete_summaries"] = summaries
@@ -512,13 +551,16 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--max-total-tokens", type=int, default=3072)
     ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
+    ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
+    ap.add_argument("--mask-c", action="store_true", help="Mask corpus tokens [sink:c_len] on suffix arms (G-only compressed readout)")
     ap.add_argument("--output", type=Path, default=ROOT / "atlas/benchmarks/results/pilot_native_cg_qwen3_4b.json")
     args = ap.parse_args()
     n_worlds = 2 if args.smoke else args.n_worlds
     if not 2 <= n_worlds <= N_WORLDS:
         raise SystemExit(f"--n-worlds must be in [2, {N_WORLDS}]")
     res = run(args.model, n_worlds=n_worlds, n_steps=args.n_steps, top_k=args.top_k,
-              temperature=args.temperature, max_total_tokens=args.max_total_tokens)
+              temperature=args.temperature, max_total_tokens=args.max_total_tokens,
+              device=args.device, mask_c=args.mask_c)
     blob = json.dumps(res, separators=(",", ":"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(blob, encoding="utf-8")
