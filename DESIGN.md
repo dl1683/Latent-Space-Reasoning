@@ -1,6 +1,6 @@
 # Latent Atlas Design — End-to-End Architecture
 
-> **Status:** Post-reset clean-slate design (`research-review`).  
+> **Status:** Historical router-first proposal; superseded for implementation by [issue #6](https://github.com/dl1683/Latent-Space-Reasoning/issues/6). The current phase is design rethink / code hold.
 > **Mission:** Build a free-flowing, domain-agnostic **Latent Atlas** — an epoch-frozen, incrementally maintained whole-corpus latent snapshot + sparse structural operator + dumb SHA-256 verified pointers + co-evolved local reader — running **100% locally at serve time** (zero cloud map calls).
 
 ---
