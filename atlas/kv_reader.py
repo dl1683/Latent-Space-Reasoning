@@ -142,9 +142,12 @@ def value_norm_salience(v_stack: Any) -> Any:
 
 
 def compact_kv_bank(
-    bank: tuple[Any, Any, int], scores: Any, *, sink_len: int, keep_corpus_slots: int
+    bank: tuple[Any, Any, int], scores: Any, *, sink_len: int, keep_corpus_slots: int, recent_len: int = 0
 ) -> tuple[tuple[Any, Any, int], int]:
     """Physically gather the sink + top-`keep_corpus_slots` corpus slots per (layer, kv_head).
+
+    `recent_len` (default 0) reserves the last min(recent_len, m) of the m kept corpus slots for the
+    most recent tokens; the remaining m - rec are the top-scored slots strictly between sink and recent.
 
     `scores`: [mem_len] (shared by all heads) or [L, H_kv, mem_len]. Kept slots stay in ascending
     (causal) order and keep their post-RoPE keys, so readers must continue at RoPE position
@@ -165,10 +168,15 @@ def compact_kv_bank(
         sc = sc.view(1, 1, -1).expand(n_l, n_h, -1)
     if tuple(sc.shape) != (n_l, n_h, mem_len):
         raise ValueError(f"scores shape {tuple(sc.shape)} != {(n_l, n_h, mem_len)}")
+    if int(recent_len) < 0:
+        raise ValueError("recent_len must be >= 0")
     m = min(max(int(keep_corpus_slots), 0), max(mem_len - sink_len, 0))
+    rec = min(int(recent_len), m)
+    mid_keep, mid_end = m - rec, mem_len - rec
     sink_idx = torch.arange(sink_len, dtype=torch.long).view(1, 1, -1).expand(n_l, n_h, -1)
-    top = torch.topk(sc[..., sink_len:].float().cpu(), k=m, dim=-1).indices.sort(dim=-1).values + sink_len
-    idx = torch.cat([sink_idx, top], dim=-1).to(k.device)  # [L, H_kv, sink_len + m]
+    top = torch.topk(sc[..., sink_len:mid_end].float().cpu(), k=mid_keep, dim=-1).indices.sort(dim=-1).values + sink_len
+    rec_idx = torch.arange(mid_end, mem_len, dtype=torch.long).view(1, 1, -1).expand(n_l, n_h, -1)
+    idx = torch.cat([sink_idx, top, rec_idx], dim=-1).to(k.device)  # [L, H_kv, sink_len + m], ascending
     gidx = idx.unsqueeze(-1).expand(-1, -1, -1, int(k.shape[3]))
     k_c = torch.gather(k, 2, gidx).contiguous()
     v_c = torch.gather(v, 2, gidx).contiguous()

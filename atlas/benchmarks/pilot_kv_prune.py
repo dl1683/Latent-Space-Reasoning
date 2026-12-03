@@ -8,12 +8,15 @@ answered at its original RoPE positions (`position_offset = c_len`); exact C is 
 memory before any compact arm answers.
 
 Arms: exact_C | empty_no_C (sink only) | prune_random | prune_value_norm | prune_surprisal |
-prune_surprisal_span | prune_kvzip_prompt | prune_kvzip_repeat | swapped_kvzip_repeat (world
-i+1's compact kvzip_repeat bank + offset answering world i's questions; zero recipient C).
+prune_surprisal_span | prune_kvzip_prompt | prune_kvzip_repeat | prune_kvzip_repeat_int8 (the
+kvzip_repeat bank packed to INT8 + FP16 per-row scales, dequantized on the device to answer) |
+swapped_kvzip_repeat (world i+1's compact kvzip_repeat bank + offset answering world i's questions;
+zero recipient C). Every prune arm also keeps the last `min(recent_slots, keep_slots // 4)` corpus
+tokens as part of its `keep_slots` budget.
 
-Gate (world 0): prune_kvzip_repeat (k, v, seq_len, pos_offset) is saved with torch.save,
-reloaded, and must reproduce the in-memory answers exactly; the receipt records real .pt bytes
-vs the exact-C .pt bytes.
+Gate (world 0): prune_kvzip_repeat (k, v, seq_len, pos_offset) and its INT8 pack (k_q, k_s, v_q,
+v_s, seq_len, pos_offset, dtype) are saved with torch.save, reloaded, and must be bit-exact and
+reproduce the in-memory answers exactly; the receipt records real .pt bytes vs the exact-C .pt bytes.
 """
 from __future__ import annotations
 
@@ -31,11 +34,9 @@ from typing import Any, Sequence
 from atlas.benchmarks.pilot_native_cg import (
     COOLDOWN_S,
     DUTY_REST_FRAC,
-    GEN,
     KINDS,
     N_WORLDS,
     PACE_EVERY_LAYERS,
-    PACE_MIN_SLEEP_S,
     SEED,
     SNAPSHOTS,
     _bootstrap,
@@ -45,15 +46,19 @@ from atlas.benchmarks.pilot_native_cg import (
     grade,
     make_worlds,
 )
-from atlas.kv_reader import CHAT_SINK_PREFIX, compact_kv_bank
+from atlas.kv_reader import CHAT_SINK_PREFIX, _pack_int8, _unpack_int8, compact_kv_bank
 from atlas.native_generate import generate_from_bank
 
 ROOT = Path(__file__).resolve().parents[2]
 ALL_KINDS = KINDS + ("hop1_fact", "hop2_fact")
 PRUNE_ARMS = ("prune_random", "prune_value_norm", "prune_surprisal", "prune_surprisal_span",
               "prune_kvzip_prompt", "prune_kvzip_repeat")
-ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + ("swapped_kvzip_repeat",)
+INT8_ARM = "prune_kvzip_repeat_int8"
+ARMS = ("exact_C", "empty_no_C") + PRUNE_ARMS + (INT8_ARM, "swapped_kvzip_repeat")
 REPEAT_CHUNK = 128
+# Local override (pilot_native_cg keeps 24): full-sentence answers must not truncate before the gold value.
+GEN = {"max_new_tokens": 48, "latent_steps": 0, "stop_at_newline": True}
+PACE_ACTIVE_S = 0.25  # layer hook syncs + rests only after >= 250 ms of active compute
 _HOP1_RE = re.compile(r"Project (\S+) is coordinated by field liaison ([^.]+)\.")
 _HOP2_RE = re.compile(r"Field liaison ([^.]+?) is assigned vault access code (\S+?)\.")
 
@@ -134,8 +139,26 @@ def _to_device(bank: Any, device: Any) -> tuple[Any, Any, int]:
     return bank[0].to(device), bank[1].to(device), int(bank[2])
 
 
+def _pack_bank_int8(bank: Any) -> dict[str, Any]:
+    """CPU INT8 pack of a compact bank: int8 payload + FP16 per-(layer, head, slot) scale."""
+    k_q, k_s = _pack_int8(bank[0])
+    v_q, v_s = _pack_int8(bank[1])
+    return {"k_q": k_q, "k_s": k_s, "v_q": v_q, "v_s": v_s, "seq_len": int(bank[2]), "dtype": bank[0].dtype}
+
+
+def _int8_mib(packed: dict[str, Any]) -> float:
+    return round(sum(packed[n].numel() * packed[n].element_size() for n in ("k_q", "k_s", "v_q", "v_s")) / 2**20, 4)
+
+
+def _unpack_to_device(packed: dict[str, Any], device: Any) -> tuple[Any, Any, int]:
+    """Move the INT8 payload (not the dequantized bank) to the device, then dequantize there."""
+    k = _unpack_int8(packed["k_q"].to(device), packed["k_s"].to(device), packed["dtype"])
+    v = _unpack_int8(packed["v_q"].to(device), packed["v_s"].to(device), packed["dtype"])
+    return k, v, int(packed["seq_len"])
+
+
 def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_tokens: int, pace: Any,
-               burst: Any, *, save_dir: Path | None = None) -> dict[str, Any]:
+               burst: Any, *, save_dir: Path | None = None, recent_slots: int = 16) -> dict[str, Any]:
     """All non-swapped arms on one world; returns preds, the CPU donor bank and (world 0) the save gate.
 
     Compact banks are staged on CPU inside the score burst; each arm moves only its own bank to the
@@ -145,7 +168,7 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
 
     cuda = str(reader.device).startswith("cuda")
     preds: dict[str, list[str]] = {}
-    c = surp = ids = scores = c_cpu = None
+    c = surp = ids = scores = c_cpu = packed = None
     cpu_banks: dict[str, tuple[Any, Any, int]] = {}
     try:
         with burst(f"world{world['world']}_exact"):
@@ -160,7 +183,8 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
         with burst(f"world{world['world']}_score"):
             scores = _prune_scores(reader, c, surp, ids, int(world["world"]), pace, max_total_tokens)
             for arm in PRUNE_ARMS:  # one compact bank on the device at a time
-                k_c, v_c, n_c = compact_kv_bank(c, scores[arm], sink_len=reader.sink_len, keep_corpus_slots=keep_slots)[0]
+                k_c, v_c, n_c = compact_kv_bank(c, scores[arm], sink_len=reader.sink_len, keep_corpus_slots=keep_slots,
+                                                recent_len=min(recent_slots, keep_slots // 4))[0]
                 cpu_banks[arm] = (k_c.cpu(), v_c.cpu(), int(n_c))
                 del k_c, v_c
             if save_dir is not None:
@@ -172,18 +196,24 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
         repeat = cpu_banks["prune_kvzip_repeat"]
         out["compact_tokens"] = int(repeat[2])
         out["compact_mib"] = _mib(repeat)
+        packed = _pack_bank_int8(repeat)
+        out["int8_mib"] = _int8_mib(packed)
+        int8_path = None if save_dir is None else save_dir / "kvzip_repeat_int8.pt"
         if save_dir is not None:
             out["save_gate"] = {"exact_C_pt_bytes": _save_bank(save_dir / "exact_c.pt", c_cpu, c_len),
                                 "compact_pt_bytes": _save_bank(save_dir / "kvzip_repeat.pt", repeat, c_len)}
             (save_dir / "exact_c.pt").unlink()
             c_cpu = None
-        arms = list(PRUNE_ARMS)
+            torch.save({**packed, "pos_offset": c_len}, int8_path)
+            out["save_gate"]["int8_pt_bytes"] = int8_path.stat().st_size
+        arms = list(PRUNE_ARMS) + [INT8_ARM]
         for g_i in range(0, len(arms), 3):
             with burst(f"world{world['world']}_compact{g_i // 3}"):
                 for arm in arms[g_i : g_i + 3]:
                     bank_dev = None
                     try:
-                        bank_dev = _to_device(cpu_banks[arm], reader.device)
+                        bank_dev = (_unpack_to_device(packed, reader.device) if arm == INT8_ARM
+                                    else _to_device(cpu_banks[arm], reader.device))
                         preds[arm] = _answers(reader, bank_dev, world, pace, position_offset=c_len)
                     finally:
                         del bank_dev
@@ -203,11 +233,27 @@ def eval_world(reader: Any, world: dict[str, Any], keep_slots: int, max_total_to
             g["disk_ratio"] = round(g["exact_C_pt_bytes"] / max(g["compact_pt_bytes"], 1), 2)
             g["passed"] = bool(g["bit_exact_reload"] and g["answers_identical"])
             del loaded
+            blob = torch.load(int8_path, map_location="cpu", weights_only=True)
+            g["int8_bit_exact_reload"] = bool(
+                int(blob["pos_offset"]) == c_len and int(blob["seq_len"]) == packed["seq_len"]
+                and blob["dtype"] == packed["dtype"]
+                and all(blob[n].dtype == packed[n].dtype and blob[n].equal(packed[n]) for n in ("k_q", "k_s", "v_q", "v_s")))
+            with burst(f"world{world['world']}_reload_int8"):
+                loaded_dev = None
+                try:
+                    loaded_dev = _unpack_to_device(blob, reader.device)
+                    reloaded = _answers(reader, loaded_dev, world, pace, position_offset=int(blob["pos_offset"]))
+                finally:
+                    del loaded_dev
+            g["int8_answers_identical"] = reloaded == preds[INT8_ARM]
+            g["int8_disk_ratio"] = round(g["exact_C_pt_bytes"] / max(g["int8_pt_bytes"], 1), 2)
+            g["int8_passed"] = bool(g["int8_bit_exact_reload"] and g["int8_answers_identical"])
+            del blob
         out["donor"] = (repeat, c_len)
         out["preds"] = preds
         return out
     finally:  # an exception traceback must not pin device tensors past teardown
-        c = surp = ids = scores = c_cpu = None
+        c = surp = ids = scores = c_cpu = packed = None
         cpu_banks = {}
 
 
@@ -249,7 +295,8 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
     }
 
 
-def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, device: str = "cuda:0") -> dict[str, Any]:
+def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, device: str = "cuda:0",
+        recent_slots: int = 16) -> dict[str, Any]:
     import torch
 
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
@@ -270,17 +317,18 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
     last_pace = [time.perf_counter()]
     bursts: list[dict[str, Any]] = []
 
-    def pace(label: str) -> None:  # callers sync first; rest >= DUTY_REST_FRAC x active (uncapped)
+    def pace(label: str) -> None:  # callers sync first; rest = DUTY_REST_FRAC x active (uncapped) => duty <= 69%
         if guard is None:
             return
-        rest_s = max(PACE_MIN_SLEEP_S, DUTY_REST_FRAC * max(0.0, time.perf_counter() - last_pace[0]))
+        rest_s = DUTY_REST_FRAC * max(0.0, time.perf_counter() - last_pace[0])
         guard.pace(sleep_s=1.2, duty_sleep_s=rest_s)
         guard.checkpoint(label)
         last_pace[0] = time.perf_counter()
 
-    def _layer_pace(_module: Any, _args: Any) -> None:
-        torch.cuda.synchronize()
-        pace("layer")
+    def _layer_pace(_module: Any, _args: Any) -> None:  # sync + rest only every >= PACE_ACTIVE_S of compute
+        if time.perf_counter() - last_pace[0] >= PACE_ACTIVE_S:
+            torch.cuda.synchronize()
+            pace("layer")
 
     @contextlib.contextmanager
     def burst(label: str):
@@ -291,9 +339,11 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                            "peak_cuda_reserved_mib": 0.0, "telemetry": {"peak_temp_c": 0.0}})
             return
         last_pace[0] = t_b
-        with _burst(guard, label, 0.0, bursts):
-            yield
-        time.sleep(max(COOLDOWN_S, DUTY_REST_FRAC * (time.perf_counter() - t_b)))
+        try:
+            with _burst(guard, label, 0.0, bursts):
+                yield
+        finally:
+            time.sleep(max(COOLDOWN_S, DUTY_REST_FRAC * (time.perf_counter() - t_b)))
 
     pace_cb = pace if use_cuda else None
     reader = None
@@ -302,6 +352,7 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
     t0 = time.perf_counter()
     report: dict[str, Any] = {"model": model, "device": device, "checkpoint": snap.name, "seed": SEED,
                               "n_worlds": n_worlds, "keep_slots": keep_slots, "max_total_tokens": max_total_tokens,
+                              "recent_slots": recent_slots, "recent_len": min(recent_slots, keep_slots // 4),
                               "repeat_chunk": REPEAT_CHUNK, "gen": GEN}
     preds: dict[str, list[list[str]]] = {arm: [] for arm in ARMS}
     sizes: list[dict[str, Any]] = []
@@ -318,13 +369,13 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
                 _ = reader.newline_token_ids
             for w in worlds:
                 res = eval_world(reader, w, keep_slots, max_total_tokens, pace_cb, burst,
-                                 save_dir=Path(tmp) if w["world"] == 0 else None)
+                                 save_dir=Path(tmp) if w["world"] == 0 else None, recent_slots=recent_slots)
                 for arm, p in res["preds"].items():
                     preds[arm].append(p)
                 donors.append(res["donor"])
                 if "save_gate" in res:
                     report["save_gate"] = res["save_gate"]
-                sizes.append({k: res[k] for k in ("c_tokens", "c_mib", "compact_tokens", "compact_mib")})
+                sizes.append({k: res[k] for k in ("c_tokens", "c_mib", "compact_tokens", "compact_mib", "int8_mib")})
                 res = None
                 gc.collect()
                 if use_cuda:
@@ -371,11 +422,13 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
             if guard is not None:
                 with contextlib.suppress(Exception):
                     guard.stop()
-    report["status"] = "ok" if report.get("save_gate", {}).get("passed") else "save_gate_failed"
+    gate = report.get("save_gate", {})
+    report["status"] = "ok" if gate.get("passed") and gate.get("int8_passed") else "save_gate_failed"
     report.update(summarize(worlds, preds))
     report["bank_sizes"] = sizes
     report["mean_physical_compression"] = round(sum(s["c_mib"] / max(s["compact_mib"], 1e-9) for s in sizes) / len(sizes), 2)
-    report["preds"] = {arm: [[p[:32] for p in row] for row in rows] for arm, rows in preds.items()}
+    report["mean_int8_physical_compression"] = round(sum(s["c_mib"] / max(s["int8_mib"], 1e-9) for s in sizes) / len(sizes), 2)
+    report["preds"] = {arm: [[p[:120] for p in row] for row in rows] for arm, rows in preds.items()}
     report["peak_reserved_vram_gb"] = round(max(b["peak_cuda_reserved_mib"] for b in bursts) / 1024, 3)
     report["max_temp_c"] = max(b["telemetry"].get("peak_temp_c", 0.0) for b in bursts)
     report["wall_seconds"] = round(time.perf_counter() - t0, 1)
@@ -388,6 +441,8 @@ def main() -> int:
     ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
     ap.add_argument("--n-worlds", type=int, default=N_WORLDS)
     ap.add_argument("--keep-slots", type=int, default=96)
+    ap.add_argument("--recent-slots", type=int, default=16,
+                    help="most-recent corpus tokens kept inside the keep budget (capped at keep_slots // 4)")
     ap.add_argument("--max-total-tokens", type=int, default=3072)
     ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
     ap.add_argument("--output", type=Path, default=None)
@@ -397,9 +452,11 @@ def main() -> int:
         raise SystemExit(f"--n-worlds must be in [2, {N_WORLDS}]")
     if args.keep_slots < 1:
         raise SystemExit("--keep-slots must be positive")
+    if args.recent_slots < 0:
+        raise SystemExit("--recent-slots must be >= 0")
     out = args.output or ROOT / f"atlas/benchmarks/results/pilot_kv_prune_{args.model}.json"
     res = run(args.model, n_worlds=n_worlds, keep_slots=args.keep_slots, max_total_tokens=args.max_total_tokens,
-              device=args.device)
+              device=args.device, recent_slots=args.recent_slots)
     blob = json.dumps(res, separators=(",", ":"))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(blob, encoding="utf-8")
@@ -409,6 +466,7 @@ def main() -> int:
     for o, b in res["paired_bootstrap_kvzip_repeat_vs"].items():
         print(f"  kvzip_repeat - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
     print(f"  save_gate={res.get('save_gate')} compression={res['mean_physical_compression']}x "
+          f"int8_compression={res['mean_int8_physical_compression']}x "
           f"donor_pull={res['donor_pull_rate']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
     return 0 if res["status"] == "ok" else 2
 

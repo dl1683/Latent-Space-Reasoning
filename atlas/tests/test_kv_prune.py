@@ -90,6 +90,34 @@ class TestKvPrune(unittest.TestCase):
         back = torch.load(bufs[1], weights_only=True)
         self.assertTrue(torch.equal(back["k"], kc) and torch.equal(back["v"], vc) and back["seq_len"] == n)
 
+    def test_compact_kv_bank_recent_window(self):
+        g = torch.Generator().manual_seed(4)
+        L, H, T, D, sink, rec = 2, 3, 40, 8, 4, 4
+        k, v = torch.randn(L, H, T, D, generator=g), torch.randn(L, H, T, D, generator=g)
+        s3 = torch.randn(L, H, T, generator=g)
+        s3[..., -rec:] = -1e9  # recent window is kept regardless of its score
+        for m in (4, 9, 20, T - sink):
+            (kc, vc, n), orig = compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=m, recent_len=rec)
+            self.assertEqual((tuple(kc.shape), tuple(vc.shape), n, orig), ((L, H, sink + m, D),) * 2 + (sink + m, T))
+            for l_i in range(L):
+                for h_i in range(H):
+                    mid = (torch.topk(s3[l_i, h_i, sink : T - rec], m - rec).indices + sink).sort().values
+                    idx = torch.cat([torch.arange(sink), mid, torch.arange(T - rec, T)])
+                    self.assertTrue(bool((idx[1:] > idx[:-1]).all()))  # strictly ascending
+                    self.assertTrue(torch.equal(kc[l_i, h_i], k[l_i, h_i, idx]))
+                    self.assertTrue(torch.equal(vc[l_i, h_i], v[l_i, h_i, idx]))
+            self.assertTrue(torch.equal(kc[:, :, :sink], k[:, :, :sink]))
+            self.assertTrue(torch.equal(kc[:, :, -rec:], k[:, :, T - rec :]))
+        # recent_len is capped by the keep budget; recent_len=0 matches the default exactly.
+        (kc, _, n), _ = compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=2, recent_len=rec)
+        self.assertEqual(n, sink + 2)
+        self.assertTrue(torch.equal(kc[:, :, sink:], k[:, :, T - 2 :]))
+        a = compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=7)[0]
+        b = compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=7, recent_len=0)[0]
+        self.assertTrue(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]))
+        with self.assertRaises(ValueError):
+            compact_kv_bank((k, v, T), s3, sink_len=sink, keep_corpus_slots=7, recent_len=-1)
+
     def test_generate_from_bank_position_offset(self):
         r, c = self.r, self.c
         orig = c[2]
@@ -265,6 +293,9 @@ class TestKvPrune(unittest.TestCase):
         gate = res[0]["save_gate"]
         self.assertTrue(gate["passed"], gate)
         self.assertGreater(gate["disk_ratio"], 1.5)
+        self.assertTrue(gate["int8_passed"], gate)
+        self.assertGreater(gate["int8_disk_ratio"], gate["disk_ratio"])
+        self.assertTrue(all(len(p) == len(mini[0]["questions"]) for p in (x["preds"][KP.INT8_ARM] for x in res)))
         self.assertEqual(set(res[0]["preds"]), set(KP.ARMS) - {"swapped_kvzip_repeat"})
         preds = {a: [x["preds"][a] for x in res] for a in res[0]["preds"]} | {"swapped_kvzip_repeat": swapped}
         s = KP.summarize(mini, preds)
