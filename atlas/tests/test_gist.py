@@ -778,8 +778,8 @@ class CliTests(unittest.TestCase):
         args = T.build_parser().parse_args([])
         self.assertEqual((args.model, args.steps, args.soft_prompt_steps, args.n_slots), ("qwen3_4b", 1000, 200, 64))
         self.assertEqual((args.steps_per_burst, args.pace_every, args.cooldown_s, args.eval_items_per_burst),
-                         (25, 1, 25.0, 24))
-        self.assertEqual((args.layer_pace_every, args.layer_pace_ms), (4, 30.0))
+                         (25, 1, 5.0, 24))
+        self.assertEqual((args.layer_pace_every, args.layer_pace_ms, args.max_new_tokens), (4, 30.0, 32))
 
     def test_smoke_preset(self) -> None:
         args = T.build_parser().parse_args(["--smoke"])
@@ -819,18 +819,20 @@ class FrontierPointerTests(unittest.TestCase):
         on = G.GistMemory(_tiny_model(6), _ByteTokenizer(), fingerprint=FP, seed=6, enable_pointer_head=True)
         self.assertIsNone(off.pointer_head)
         self.assertEqual(set(off.geometry()), self.SPRINT_G_GEOMETRY)
-        self.assertEqual(on.geometry(), {**off.geometry(), "pointer_rank": HIDDEN})  # min(256, hidden)
+        self.assertEqual(on.geometry(), {**off.geometry(), "pointer_rank": HIDDEN,
+                                         "pointer_queries": 4, "pointer_heads": 4})  # min(256, hidden)
         lora_keys = {f"lora.{n}.{ab}" for n in off.lora for ab in ("A", "B")}
         base_keys = lora_keys | {"mem_queries", "unit_sep", "proj.down", "proj.up", "proj.bias", "proj.gain"}
         self.assertEqual(set(off.adapter_state()), base_keys)
-        self.assertEqual(set(on.adapter_state()), base_keys | {"ptr.q", "ptr.k", "ptr.suff_w", "ptr.suff_b"})
+        ph = on.pointer_head
+        ptr_keys = {f"ptr.{n}" for n, _ in ph.named_parameters()}
+        self.assertEqual(set(on.adapter_state()), base_keys | ptr_keys)
         # pointer head is drawn LAST from the seeded generator: every Sprint G tensor is bit-identical
         st_off, st_on = off.adapter_state(), on.adapter_state()
         for k in base_keys:
             self.assertTrue(torch.equal(st_off[k], st_on[k]), k)
-        self.assertEqual(len(off.memory_parameters()) + 4, len(on.memory_parameters()))
-        ph = on.pointer_head
-        self.assertEqual([tuple(p.shape) for p in ph.parameters()], [(HIDDEN, HIDDEN), (HIDDEN, HIDDEN), (1, HIDDEN), (1,)])
+        self.assertEqual(len(off.memory_parameters()) + len(list(ph.parameters())), len(on.memory_parameters()))
+        self.assertEqual(tuple(ph.query_tokens.shape), (4, HIDDEN))
         self.assertTrue(all(p.dtype == torch.float32 for p in ph.parameters()))
         self.assertEqual(float(ph.suff_proj.bias.detach()), 0.0)
         with self.assertRaisesRegex(ValueError, "pointer head disabled"):
@@ -883,23 +885,31 @@ class FrontierPointerTests(unittest.TestCase):
         self.assertEqual(calls, {"lm_head": 0, "trunk": 1})
         self.assertEqual((tuple(unit_logits.shape), tuple(suff_logit.shape)), ((12,), ()))
         self.assertTrue(torch.isfinite(unit_logits).all() and torch.isfinite(suff_logit))
-        # [UNIT_SEP] anchors sit right after each unit's 4 slots
-        _x, sep_pos, n_suf = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None, use_int8=True,
-                                                unit_sep=None)
+        # [UNIT_SEP] anchors sit right after each unit's 4 slots; u_pooled has N order-invariant vectors
+        _x, sep_pos, n_suf, u_pooled = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None,
+                                                          use_int8=True, unit_sep=None, collect_pooled=True)
         s0 = len(gm.sink_ids)
         self.assertEqual(sep_pos, [s0 + 5 * i + 4 for i in range(12)])
         self.assertEqual(int(_x.shape[1]), s0 + 5 * 12 + n_suf)
+        self.assertEqual(len(u_pooled), 12)
+        _x0, _s0, _n0, u_empty = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None,
+                                                    use_int8=True, unit_sep=None)
+        self.assertEqual(u_empty, [])  # pointer-disabled reader skips unused slot pooling
         loss = G.frontier_pointer_loss(unit_logits, suff_logit, [[0], [3, 7]])
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         ph = gm.pointer_head
-        for name, p in (("ptr.q", ph.q_proj.weight), ("ptr.k", ph.k_proj.weight), ("ptr.suff_w", ph.suff_proj.weight),
-                        ("ptr.suff_b", ph.suff_proj.bias), ("unit_sep", gm.unit_sep), ("proj.up", gm.projector.up),
+        for name, p in ((*[(f"ptr.{k}", v) for k, v in ph.named_parameters()],
+                        ("unit_sep", gm.unit_sep), ("proj.up", gm.projector.up),
                         ("proj.bias", gm.projector.bias), ("proj.gain", gm.projector.gain),
-                        ("mem_queries", gm.mem_queries)):  # proj.down: exactly 0 while up is zero-init
+                        ("mem_queries", gm.mem_queries))):  # proj.down: exactly 0 while up is zero-init
             self.assertIsNotNone(p.grad, name)
             self.assertTrue(torch.isfinite(p.grad).all(), name)
             self.assertGreater(float(p.grad.abs().sum()), 0.0, name)
+        # Reversing candidate order still gives finite scores of matching length
+        rev_logits, rev_suff = gm.score_frontier_units(list(slots)[::-1], SUFFIX, prefix_k=4)
+        self.assertEqual((tuple(rev_logits.shape), tuple(rev_suff.shape)), ((12,), ()))
+        self.assertTrue(torch.isfinite(rev_logits).all() and torch.isfinite(rev_suff))
         self.assertGreater(sum(float(m.lora_B.grad.abs().sum()) for m in gm.lora.values()), 0.0)  # encoder LoRA
         for _n, p in gm.base_named_parameters():
             self.assertIsNone(p.grad)
@@ -957,6 +967,53 @@ class FrontierPointerTests(unittest.TestCase):
             G.frontier_pointer_loss(z, s, [], frontier_sufficient=True)
         with self.assertRaises(ValueError):
             G.frontier_pointer_loss(z, s, [[0]], frontier_sufficient=1)
+
+
+    def test_wsp_warm_start_and_eos_chunked_decode(self) -> None:
+        gm = _gm(9)
+        base = {n: p.detach().clone() for n, p in gm.base_named_parameters()}
+        texts = [f"Fact unit {i}: {UNIT}" for i in range(6)]
+        info = gm.warm_start_manifold(texts, batch_size=3, ridge=1e-2)
+        self.assertEqual(info["n_vectors"], 6 * gm.n_slots)
+        self.assertGreater(info["cos_after"], info["cos_before"])
+        for bad_r in (0.0, -1.0, float("nan"), float("inf")):
+            before_sha = gm.adapter_sha256()
+            with self.assertRaises(ValueError):
+                gm.warm_start_manifold(texts, ridge=bad_r)
+            self.assertEqual(gm.adapter_sha256(), before_sha)  # fail-closed: state untouched
+        for n, p in gm.base_named_parameters():
+            self.assertTrue(torch.equal(p, base[n]), n)
+        # EOS-aware chunked decode stops early and matches full decode
+        x = gm.compose_inputs([], SUFFIX)
+        chk_calls = [0]
+        ids_full = gm.greedy_decode(x, max_new_tokens=12, check_every=12)
+        ids_chunk, meta = gm.greedy_decode(x, max_new_tokens=12, check_every=4,
+                                           checkpoint_fn=lambda: chk_calls.__setitem__(0, chk_calls[0] + 1),
+                                           return_meta=True)
+        self.assertEqual(ids_chunk, ids_full)
+        self.assertIn(meta["stop_reason"], ("eos", "max_new_tokens"))
+        if not meta["hit_eos"]:
+            self.assertGreaterEqual(chk_calls[0], 2)
+
+    def test_p4_floor_and_credited_idle_duty_rest(self) -> None:
+        # P4 must never pass vacuously when raw_text strict_answerable == 0.0
+        zero = {a: {"strict_answerable": 0.0, "swap_consistency": 0.0, "withdrawal_abstention": 0.0,
+                    "balanced": 0.0, "mean_positions": 100.0 if a != "memory_off" else 10.0} for a in T.ARMS}
+        zero["raw_text"]["mean_positions"] = 2000.0
+        paired = {a: {k: {"ci95_low": 0.0, "delta": 0.0} for k in ("answerable", "withdrawn", "all")}
+                  for a in T.ARMS if a != T.PRIMARY}
+        v = T.verdict(zero, paired, {"gist_m16_bytes_per_unit": 100.0, "l0_2_checkpoint_bytes_per_unit": 5000.0},
+                      {"nonfinite": False, "loss_decreased": True}, True)
+        self.assertFalse(v["pass_criteria"]["P4_near_raw_text"])
+        # Credited idle reduces redundant post-burst sleep while maintaining <= 70% active fraction
+        slept: list[float] = []
+        with mock.patch.object(T.time, "sleep", side_effect=lambda s: slept.append(s)):
+            r1 = T._duty_rest(object(), active_s=7.0, cooldown_s=0.0, credited_idle_s=0.0)
+            r2 = T._duty_rest(object(), active_s=7.0, cooldown_s=0.0, credited_idle_s=2.0)
+            r3 = T._duty_rest(object(), active_s=7.0, cooldown_s=0.0, credited_idle_s=5.0)
+        self.assertAlmostEqual(r1, 3.0, places=4)
+        self.assertAlmostEqual(r2, 1.0, places=4)
+        self.assertEqual(r3, 0.0)  # idle credit already satisfies <= 70% active fraction
 
 
 class GpuLockTests(unittest.TestCase):

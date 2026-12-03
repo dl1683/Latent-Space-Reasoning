@@ -443,10 +443,10 @@ def episode_names(eps: Sequence[Episode], split: str) -> set[str]:
     return _words(*(t for ep in eps for t in (*ep.units, ep.question))) & pool
 
 
-def query_suffix(ep: Episode) -> str:
+def query_suffix(ep: Episode, *, answer_prefix: str = "") -> str:
     from atlas.kv_reader import CHAT_QUERY_TAIL
 
-    return f"\nQuestion: {ep.question}\n{QUESTION_TAIL}{CHAT_QUERY_TAIL}"
+    return f"\nQuestion: {ep.question}\n{QUESTION_TAIL}{CHAT_QUERY_TAIL}{answer_prefix}"
 
 
 def recon_suffix() -> str:
@@ -581,7 +581,9 @@ def verdict(summ: dict[str, dict[str, Any]], paired: dict[str, dict[str, Any]], 
         # answerable CI must clear 0 too: withdrawal wins alone cannot carry the hierarchy claim
         "P3_fractal_hierarchy_beats_rand16_of_64": (low("gist_rand16_of_64", "answerable") > 0
                                                     and p["gist_rand16_of_64"]["all"]["delta"] > 0),
-        "P4_near_raw_text": s[PRIMARY]["strict_answerable"] >= s["raw_text"]["strict_answerable"] - 0.15,
+        # require qualified raw-text ceiling (>= 0.50) so P4 can never pass vacuously at 0.0
+        "P4_near_raw_text": (s["raw_text"]["strict_answerable"] >= 0.50
+                             and s[PRIMARY]["strict_answerable"] >= s["raw_text"]["strict_answerable"] - 0.15),
         "P5_counterfactual_consistency": s[PRIMARY]["swap_consistency"] >= 0.5,
         "P6_memory_level_abstention": (s[PRIMARY]["withdrawal_abstention"] >= 0.7
                                        and s[PRIMARY]["balanced"] >= s["raw_text_soft_prompt"]["balanced"] - 0.10),
@@ -663,9 +665,17 @@ def raw_segments(gm: Any, ep: Episode, *, max_length: int = 256) -> list[list[in
 
 def soft_prompt_loss(gm: Any, soft: Any, ep: Episode, *, max_length: int = 256,
                      segments: Sequence[Sequence[int]] | None = None) -> Any:
+    """Matched raw-text soft-prompt objective: averages the same-bank dead-end query on factual
+    episodes exactly like `gist_step_loss`, keeping P6 abstention targets identical."""
     segs = raw_segments(gm, ep, max_length=max_length) if segments is None else [list(s) for s in segments]
+    stop = list(gm.stop_ids[:1])
     x = gm.compose_embeds([gm.sink_ids, soft, *segs, gm.token_ids(query_suffix(ep))])
-    return gm.target_loss(x, gm.token_ids(ep.answer) + list(gm.stop_ids[:1]))
+    ans = gm.target_loss(x, gm.token_ids(ep.answer) + stop)
+    if ep.variant == "factual" and ep.dead_end_subject:
+        dep = dead_end_query_episode(ep)
+        xd = gm.compose_embeds([gm.sink_ids, soft, *segs, gm.token_ids(query_suffix(dep))])
+        ans = 0.5 * (ans + gm.target_loss(xd, gm.token_ids(dep.answer) + stop))
+    return ans
 
 
 def lr_factor(step: int, total: int, warmup: int = 30) -> float:
@@ -788,16 +798,18 @@ def _maybe_burst(
     log: list[dict[str, Any]],
     *,
     active: list[bool] | None = None,
+    idle: list[float] | None = None,
 ) -> Iterator[None]:
-    """One thermal burst (no-op without a guard). After a normal exit it rests
-    `_duty_rest(guard, active_s, cooldown_s)` so EVERY CUDA burst (utility phases included)
-    keeps sustained duty <= DUTY_CYCLE. Active time starts after the guard's admit/pace cooling
-    and includes the end-of-burst sync."""
+    """One thermal burst (no-op without a guard). Credits confirmed synchronized idle time inside
+    the burst (`idle[0]`) toward the `<= DUTY_CYCLE` rest budget so per-item/layer sleeps are not
+    double-charged as active GPU compute."""
     if guard is None:
         yield
         return
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
 
+    if idle is not None:
+        idle[0] = 0.0
     with _burst(guard, label, 0.0, log):
         t0 = time.perf_counter()
         if active is not None:
@@ -807,8 +819,10 @@ def _maybe_burst(
         finally:
             if active is not None:
                 active[0] = False
-    active_s = time.perf_counter() - t0
-    _duty_rest(guard, active_s, cooldown_s)
+    wall_s = time.perf_counter() - t0
+    confirmed_idle = min(wall_s, max(0.0, idle[0])) if idle is not None else 0.0
+    active_s = max(0.0, wall_s - confirmed_idle)
+    _duty_rest(guard, active_s, cooldown_s, credited_idle_s=confirmed_idle)
 
 
 def _burst_remaining_s(guard: Any) -> float:
@@ -831,6 +845,7 @@ def _sync_pace(
     cap_s: float = 60.0,
     reserve_s: float = 25.0,
     sync: bool = True,
+    idle: list[float] | None = None,
 ) -> None:
     if sync and device.type == "cuda":
         import torch
@@ -839,22 +854,29 @@ def _sync_pace(
     if guard is not None:
         wait_cap = min(float(cap_s), max(0.0, _burst_remaining_s(guard) - float(reserve_s)))
         step_sleep = min(float(sleep_s), wait_cap) if wait_cap > 0.0 else 0.0
+        t_wait = time.perf_counter()
         guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+        if idle is not None:
+            idle[0] += max(0.0, time.perf_counter() - t_wait)
 
 
-def _duty_rest(guard: Any, active_s: float, cooldown_s: float) -> float:
-    """Post-burst rest keeping sustained duty <= DUTY_CYCLE: max(cooldown_s, active * 3/7). No-op
-    without a guard (CPU). Returns the seconds slept."""
+def _duty_rest(guard: Any, active_s: float, cooldown_s: float, *, credited_idle_s: float = 0.0) -> float:
+    """Post-burst rest keeping sustained GPU active fraction <= DUTY_CYCLE while crediting
+    already-completed synchronized idle time (`credited_idle_s`). Returns seconds slept."""
     if guard is None:
         return 0.0
-    rest = max(float(cooldown_s), float(active_s) * (1.0 - DUTY_CYCLE) / DUTY_CYCLE)
-    time.sleep(rest)
+    req_rest = float(active_s) * (1.0 - DUTY_CYCLE) / DUTY_CYCLE
+    extra_rest = max(0.0, req_rest - max(0.0, float(credited_idle_s)))
+    rest = max(float(cooldown_s), extra_rest)
+    if rest > 0.0:
+        time.sleep(rest)
     return rest
 
 
 def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, guard: Any, device: Any,
              per_burst: int, cooldown_s: float, bursts: list[dict[str, Any]], pace_every: int = 8,
-             item_sleep_s: float = 0.0, active: list[bool] | None = None) -> None:
+             item_sleep_s: float = 0.0, active: list[bool] | None = None,
+             idle: list[float] | None = None) -> None:
     """Run fn over items in thermal bursts capped by count and BURST_FILL of the guard's burst deadline;
     `_maybe_burst` rests `_duty_rest` after every burst."""
     sleep_s = float(item_sleep_s)
@@ -863,7 +885,7 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
     budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
     pos = 0
     while pos < len(items):
-        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts, active=active):
+        with _maybe_burst(guard, f"{label}_b{pos}", cooldown_s, bursts, active=active, idle=idle):
             t0 = time.perf_counter()
             done = 0
             while pos < len(items) and done < per_burst:
@@ -884,9 +906,12 @@ def _bursted(items: Sequence[Any], fn: Callable[[Any], None], *, label: str, gua
                     synced = True
                     rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
                     if rem_cap > 0.0:
-                        time.sleep(min(sleep_s, rem_cap))
+                        dt = min(sleep_s, rem_cap)
+                        time.sleep(dt)
+                        if idle is not None:
+                            idle[0] += dt
                 if done % pace_every == 0:
-                    _sync_pace(guard, device, sync=not synced)
+                    _sync_pace(guard, device, sync=not synced, idle=idle)
                     if _burst_elapsed_s(guard, t0) > budget:
                         break
 
@@ -895,7 +920,8 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                step_fn: Callable[[Any], Any], guard: Any, device: Any, args: argparse.Namespace,
                config: dict[str, Any], bursts: list[dict[str, Any]],
                prep_fn: Callable[[int], Any] | None = None,
-               active: list[bool] | None = None) -> dict[str, Any]:
+               active: list[bool] | None = None,
+               idle: list[float] | None = None) -> dict[str, Any]:
     """Resumable bursted AdamW loop. `prep_fn(step)` (default: identity) builds each step's CPU
     inputs for the whole upcoming burst BEFORE the burst opens; `step_fn(prepared)` returns the
     scalar loss (already on graph). `_maybe_burst` rests `_duty_rest` after each burst (sustained <= 70%)."""
@@ -906,7 +932,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
     stem = run_dir / f"{name}_ckpt"
     meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "config": config}
     if stem.with_suffix(".safetensors").exists():
-        with _maybe_burst(guard, f"{name}_resume", 0.0, bursts, active=active):
+        with _maybe_burst(guard, f"{name}_resume", 0.0, bursts, active=active, idle=idle):
             meta = load_checkpoint(stem, params, opt, expected_config=config)
     plist = list(params.values())
     for g in opt.param_groups:
@@ -918,7 +944,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
         for s in range(step, min(steps, step + args.steps_per_burst)):  # CPU prep outside the burst
             if s not in prepared:
                 prepared[s] = prep_fn(s) if prep_fn is not None else s
-        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts, active=active):
+        with _maybe_burst(guard, f"{name}_s{step}", args.cooldown_s, bursts, active=active, idle=idle):
             t0 = time.perf_counter()
             for done in range(args.steps_per_burst):
                 if step >= steps:
@@ -945,7 +971,7 @@ def train_loop(*, name: str, run_dir: Path, steps: int, params: dict[str, Any], 
                 step += 1
                 meta["step"] = step
                 if step % args.pace_every == 0:
-                    _sync_pace(guard, device)
+                    _sync_pace(guard, device, idle=idle)
                 if step % args.save_every == 0 or step == steps:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
@@ -1002,6 +1028,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=True)
     bursts: list[dict[str, Any]] = []
     in_burst = [False]
+    idle_acc = [0.0]
     guard = None
     if device.type == "cuda":
         guard = GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
@@ -1045,10 +1072,14 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                         torch.cuda.synchronize(device)
                     rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
                     if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                        time.sleep(min(layer_sleep_s, rem_cap))
+                        dt = min(layer_sleep_s, rem_cap)
+                        time.sleep(dt)
+                        idle_acc[0] += dt
                     wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
                     step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
+                    t_wait = time.perf_counter()
                     guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+                    idle_acc[0] += max(0.0, time.perf_counter() - t_wait)
 
                 gm.gradient_checkpointing_enable(
                     layer_pace_every=args.layer_pace_every,
@@ -1082,10 +1113,12 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         train_info = train_loop(name="gist", run_dir=run_dir, steps=args.steps, params=params, opt=opt,
                                 step_fn=gist_step, guard=guard, device=device, args=args, config=cfg, bursts=bursts,
                                 prep_fn=lambda s: prepare_gist_step(gm, s, seed=args.seed, count_tokens=count),
-                                active=in_burst)
+                                active=in_burst, idle=idle_acc)
         with _maybe_burst(guard, "save_adapter_final", 0.0, bursts):
             trained = gm.save_adapter(run_dir / "adapter_final.safetensors")
         opt = None
+        for p in gm.trainable_parameters():
+            p.grad = None
 
         # ---- soft-prompt abstention control (same step-indexed episodes, raw text)
         g = torch.Generator().manual_seed(args.seed + 1)
@@ -1094,7 +1127,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             soft = torch.nn.Parameter(gm.embed_ids(init_ids).detach().float().clone())
         sopt = torch.optim.AdamW([soft], lr=args.lr_soft, weight_decay=0.0)
         scfg = {"model": args.model, "steps": args.soft_prompt_steps, "seed": args.seed, "lr": args.lr_soft,
-                "gradient_checkpointing": bool(args.gradient_checkpointing),
+                "gradient_checkpointing": bool(args.gradient_checkpointing), "soft_paired_dead_end": True,
                 "fingerprint": fingerprint, "generator": GENERATOR_VERSION}
 
         def soft_prep(s: int) -> tuple[Episode, list[list[int]]]:
@@ -1104,8 +1137,10 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
         soft_info = train_loop(
             name="soft", run_dir=run_dir, steps=args.soft_prompt_steps, params={"soft": soft}, opt=sopt,
             step_fn=lambda prep: soft_prompt_loss(gm, soft, prep[0], segments=prep[1]),
-            guard=guard, device=device, args=args, config=scfg, bursts=bursts, prep_fn=soft_prep, active=in_burst)
+            guard=guard, device=device, args=args, config=scfg, bursts=bursts, prep_fn=soft_prep,
+            active=in_burst, idle=idle_acc)
         sopt = None
+        soft.grad = None
         model.eval()
 
         # ---- held-out episodes + banks (encode -> disk -> reload)
@@ -1124,7 +1159,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                      lambda batch: enc.extend(gm.encode_units(batch, keep_bf16=False)),
                      label=f"encode_{tag}", guard=guard, device=device, per_burst=args.eval_items_per_burst,
                      cooldown_s=args.cooldown_s, bursts=bursts, pace_every=1,
-                     item_sleep_s=args.encode_item_sleep_ms / 1000.0, active=in_burst)
+                     item_sleep_s=args.encode_item_sleep_ms / 1000.0, active=in_burst, idle=idle_acc)
             save_gist_bank(bank_dir / f"{tag}_m64.safetensors", enc, fingerprint=fingerprint, adapter_sha256=adapter_sha)
             loaded = load_gist_bank(bank_dir / f"{tag}_m64.safetensors", fingerprint=fingerprint,
                                     adapter_sha256=adapter_sha)
@@ -1199,17 +1234,21 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             raise ValueError(arm)
 
         results: dict[str, list[dict[str, Any]]] = {a: [] for a in ARMS}
+        decode_chk = (lambda: guard.checkpoint("decode_chunk")) if guard is not None else None
         for arm in ARMS:
             def one(k: int, arm: str = arm) -> None:
                 x = inputs(arm, k)
-                out = tok.decode(gm.greedy_decode(x, max_new_tokens=args.max_new_tokens), skip_special_tokens=True)
+                ids, dmeta = gm.greedy_decode(x, max_new_tokens=args.max_new_tokens, check_every=4,
+                                              checkpoint_fn=decode_chk, return_meta=True)
+                out = tok.decode(ids, skip_special_tokens=True)
                 strict, clean = grade(out, items[k])
                 results[arm].append({"episode": items[k].episode_id, "variant": items[k].variant, "strict": strict,
-                                     "clean": clean, "positions": int(x.shape[1]), "text": out[:48]})
+                                     "clean": clean, "positions": int(x.shape[1]), "text": out,
+                                     "gen_tokens": dmeta["generated_tokens"], "stop_reason": dmeta["stop_reason"]})
             with torch.inference_mode():
                 _bursted(list(range(len(items))), one, label=f"eval_{arm}", guard=guard, device=device,
                          per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
-                         pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0, active=in_burst)
+                         pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0, active=in_burst, idle=idle_acc)
 
         # ---- supplemental same-bank paired-query abstention diagnostic (zero extra encoding;
         # identical memory bank queried with answerable `e` vs dead-end `e2` -> "unknown")
@@ -1242,14 +1281,18 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
                     x = gm.compose_inputs(gl, suf, prefix_k=16, use_int8=True)
                 else:
                     raise ValueError(arm)
-                out = tok.decode(gm.greedy_decode(x, max_new_tokens=args.max_new_tokens), skip_special_tokens=True)
+                ids, dmeta = gm.greedy_decode(x, max_new_tokens=args.max_new_tokens, check_every=4,
+                                              checkpoint_fn=decode_chk, return_meta=True)
+                out = tok.decode(ids, skip_special_tokens=True)
                 strict, clean = grade(out, dep)
-                out_rows.append({"strict": strict, "clean": clean, "text": out[:48]})
+                out_rows.append({"strict": strict, "clean": clean, "text": out,
+                                 "gen_tokens": dmeta["generated_tokens"], "stop_reason": dmeta["stop_reason"]})
 
             with torch.inference_mode():
                 _bursted(list(range(len(dead_eps))), one_dead, label=f"diag_paired_{arm}", guard=guard,
                          device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
-                         bursts=bursts, pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0, active=in_burst)
+                         bursts=bursts, pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0,
+                         active=in_burst, idle=idle_acc)
             fac_rows = [results[arm][ei * len(VARIANTS)] for ei in range(len(base_eps))]
             n_ep = max(1, len(base_eps))
             paired_diag["arms"][arm] = {
@@ -1348,10 +1391,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-name", default=None, help="default sprint_g (sprint_g_smoke with --smoke)")
     p.add_argument("--smoke", action="store_true", help="bounded verification run (never admissible)")
     p.add_argument("--probe-only", action="store_true", help="run the fused-SDPA preflight probe, print JSON, exit")
+    p.add_argument("--raw-oracle-check", action="store_true",
+                   help="fast raw_text ceiling qualification (no training; compares raw default vs Answer: prefill)")
     for k in FULL_PRESET:
         p.add_argument(f"--{k.replace('_', '-')}", type=int, default=None,
                        help=f"default {FULL_PRESET[k]} ({SMOKE_PRESET[k]} with --smoke)")
-    p.add_argument("--cooldown-s", type=float, default=25.0)
+    p.add_argument("--cooldown-s", type=float, default=5.0)
     p.add_argument("--layer-pace-every", type=int, default=4,
                    help="intra-layer CUDA sync/pace every N checkpointed layer calls (0 disables)")
     p.add_argument("--layer-pace-ms", type=float, default=30.0,
@@ -1362,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-item micro-sleep (ms) during eval and paired diagnostic decode")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-seed", type=int, default=20261202)
-    p.add_argument("--max-new-tokens", type=int, default=12)
+    p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--n-slots", type=int, default=64)
     p.add_argument("--r", type=int, default=16)
     p.add_argument("--alpha", type=float, default=32.0)
@@ -1373,6 +1418,132 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--out", type=Path, default=None, help="extra receipt path (receipt.json is always written)")
     return p
+
+
+def run_raw_oracle_check(args: argparse.Namespace) -> dict[str, Any]:
+    """Fast raw-text oracle qualification: compares raw_text (default prompt vs `Answer: ` prefill)
+    and memory_off on `args.eval_episodes` with EOS-aware decoding and full outputs, plus WSP
+    manifold warm-start before/after cosine telemetry."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    from atlas.benchmarks.wsp_checkpoint_joint_pilot import resolve_snapshot
+    from atlas.gist import GIST_CODEC, GistMemory, probe_fused_sdpa
+    from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+    from atlas.kv_reader import CHAT_SINK_PREFIX, model_fingerprint
+
+    _validate_args(args)
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable")
+    with _gpu_job_lock(device):
+        t0 = time.perf_counter()
+        bursts: list[dict[str, Any]] = []
+        in_burst = [False]
+        idle_acc = [0.0]
+        guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(device.index or 0), max_temp_c=74.0,
+                                 soft_temp_c=66.0, resume_temp_c=63.0, max_burst_seconds=MAX_BURST_S, require_ac=True)
+                 if device.type == "cuda" else None)
+        model = gm = None
+        completed_ok = False
+        try:
+            snap = resolve_snapshot(args.model)
+            tok = AutoTokenizer.from_pretrained(str(snap))
+            count = lambda s: len(tok(s, add_special_tokens=False)["input_ids"])  # noqa: E731
+            sink_ids = tok(CHAT_SINK_PREFIX, add_special_tokens=False)["input_ids"]
+            fingerprint = model_fingerprint(snap, sink_ids, codec=GIST_CODEC)
+            geo = {}
+            if device.type == "cuda":
+                mc = AutoConfig.from_pretrained(str(snap))
+                geo = {"n_q": int(mc.num_attention_heads), "n_kv": int(mc.num_key_value_heads),
+                       "head_dim": _head_dim(mc)}
+            with _maybe_burst(guard, "oracle_sdpa_probe", 0.0, bursts, active=in_burst, idle=idle_acc):
+                probe = probe_fused_sdpa(device, **geo)
+            if not probe["ok"]:
+                raise RuntimeError(f"fused SDPA preflight failed: {probe['checks']}")
+            with _maybe_burst(guard, "oracle_load", 0.0, bursts, active=in_burst, idle=idle_acc):
+                model = AutoModelForCausalLM.from_pretrained(str(snap), dtype=torch.bfloat16, attn_implementation="sdpa")
+                model = model.to(device)
+                gm = GistMemory(model, tok, fingerprint=fingerprint, n_slots=args.n_slots, r=args.r,
+                                alpha=args.alpha, seed=args.seed)
+                model.eval()
+            base_eps = [make_episode("heldout", i, seed=args.eval_seed, count_tokens=count)
+                        for i in range(args.eval_episodes)]
+            items = [variant_of(ep, v, count) for ep in base_eps for v in VARIANTS]
+            unit_tok_cache: dict[str, list[int]] = {}
+            nl = gm.token_ids("\n")
+
+            def cached_raw_segs(ep: Episode) -> list[list[int]]:
+                out_s = []
+                for u in ep.units:
+                    if u not in unit_tok_cache:
+                        unit_tok_cache[u] = gm.token_ids(u, max_length=256) + nl
+                    out_s.append(unit_tok_cache[u])
+                return out_s
+
+            # Also verify WSP manifold warm-start cosine gain on 16 train units (no heldout leakage)
+            train_texts = [u for i in range(2) for u in make_episode("train", i, seed=args.seed, count_tokens=count).units]
+            wsp_chk = (lambda: guard.checkpoint("oracle_wsp_batch")) if guard is not None else None
+            with _maybe_burst(guard, "oracle_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
+                wsp_info = gm.warm_start_manifold(train_texts, batch_size=4, checkpoint_fn=wsp_chk)
+
+            decode_chk = (lambda: guard.checkpoint("decode_chunk")) if guard is not None else None
+            arm_specs = (
+                ("raw_default", False, ""),
+                ("raw_answer_prefix", False, "Answer: "),
+                ("memory_off_answer_prefix", True, "Answer: "),
+            )
+            res_arms: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _ in arm_specs}
+            for name, mem_off, apref in arm_specs:
+                def one(k: int, name: str = name, mem_off: bool = mem_off, apref: str = apref) -> None:
+                    ep = items[k]
+                    suf = gm.token_ids(query_suffix(ep, answer_prefix=apref))
+                    if mem_off:
+                        x = gm.compose_inputs([], suf)
+                    else:
+                        x = gm.compose_embeds([gm.sink_ids, *cached_raw_segs(ep), suf])
+                    ids, dmeta = gm.greedy_decode(x, max_new_tokens=args.max_new_tokens, check_every=4,
+                                                  checkpoint_fn=decode_chk, return_meta=True)
+                    out = tok.decode(ids, skip_special_tokens=True)
+                    strict, clean = grade(out, ep)
+                    res_arms[name].append({
+                        "episode": ep.episode_id, "variant": ep.variant, "target": ep.answer,
+                        "strict": strict, "clean": clean, "positions": int(x.shape[1]),
+                        "gen_tokens": dmeta["generated_tokens"], "stop_reason": dmeta["stop_reason"], "text": out,
+                    })
+                with torch.inference_mode():
+                    _bursted(list(range(len(items))), one, label=f"oracle_{name}", guard=guard, device=device,
+                             per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
+                             pace_every=1, item_sleep_s=args.eval_item_sleep_ms / 1000.0,
+                             active=in_burst, idle=idle_acc)
+            summaries = {}
+            for name, rows in res_arms.items():
+                s = summarize_arm(rows)
+                s["mean_gen_tokens"] = round(sum(r["gen_tokens"] for r in rows) / max(1, len(rows)), 2)
+                s["eos_rate"] = round(sum(r["stop_reason"] == "eos" for r in rows) / max(1, len(rows)), 4)
+                summaries[name] = s
+            completed_ok = True
+            return {
+                "mode": "raw_oracle_check", "model": args.model, "eval_episodes": args.eval_episodes,
+                "max_new_tokens": args.max_new_tokens, "wsp_warm_start": wsp_info,
+                "arms": summaries,
+                "examples": [{
+                    "variant": items[k].variant, "target": items[k].answer,
+                    **{name: {"text": res_arms[name][k]["text"], "gen_tokens": res_arms[name][k]["gen_tokens"],
+                              "stop": res_arms[name][k]["stop_reason"]} for name, _, _ in arm_specs}
+                } for k in range(min(6, len(items)))],
+                "bursts": [{"burst": b.get("burst"), "s": b.get("seconds"),
+                            "peak_c": (b.get("telemetry") or {}).get("peak_temp_c"),
+                            "vram_mib": (b.get("telemetry") or {}).get("peak_vram_mib")} for b in bursts],
+                "wall_s": round(time.perf_counter() - t0, 1),
+            }
+        finally:
+            model = gm = None  # noqa: F841
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            if guard is not None:
+                guard.stop(raise_on_trip=completed_ok)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1403,6 +1574,12 @@ def main(argv: list[str] | None = None) -> int:
                     guard.stop(raise_on_trip=completed_ok)
         print(json.dumps(probe, indent=1))
         return 0 if probe["ok"] else 1
+    if args.raw_oracle_check:
+        res = run_raw_oracle_check(args)
+        out = args.out or (RUNS_DIR / args.run_name / "raw_oracle_check.json")
+        _write_receipt(res, out)
+        print(json.dumps(res, indent=1))
+        return 0
     if args.n_slots != 64:
         raise SystemExit("--n-slots must be 64 (arms slice 8/16/32/64 nested prefixes)")
     try:
