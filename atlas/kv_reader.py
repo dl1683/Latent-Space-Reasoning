@@ -727,8 +727,75 @@ class NativeKvReader:
             out_v = torch.cat([self._sink_v, v_u], dim=2).contiguous()
         return out_k, out_v, int(out_k.shape[2])
 
+    def strict_exact_prefix_ids(self, texts: Sequence[str], *, max_total_tokens: int) -> Any:
+        """Tokenize the declared full-corpus serialization once, without truncation.
+
+        The canonical stream is the sink followed by each unit as - {text} newline.
+        The returned CPU token IDs are the exact stream that both the bank prefill
+        and its full-text reference must consume. The total-token and model-context
+        bounds are checked before IDs are moved to the model device. The total-token
+        bound includes the sink; callers must reserve room for the later query.
+        """
+        import torch
+
+        if isinstance(max_total_tokens, bool) or not isinstance(max_total_tokens, int) or max_total_tokens < 1:
+            raise ValueError("max_total_tokens must be a positive integer")
+        if any(not isinstance(text, str) for text in texts):
+            raise TypeError("strict exact-prefix units must all be strings")
+
+        serialized = self.sink_prefix + "".join(f"- {text}\n" for text in texts)
+        encoded = self.tokenizer(
+            serialized,
+            add_special_tokens=True,
+            truncation=False,
+            return_tensors="pt",
+        )
+        ids = encoded.get("input_ids")
+        if not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.shape[0] != 1:
+            raise ValueError("Tokenizer must return one CPU input_ids row for exact-prefix preflight")
+        if ids.device.type != "cpu":
+            raise ValueError("Exact-prefix preflight requires CPU token IDs before bounded device allocation")
+        n_tokens = int(ids.shape[1])
+        if n_tokens > max_total_tokens:
+            raise ValueError(
+                f"Exact prefix overflow: {n_tokens} tokens exceed max_total_tokens={max_total_tokens}; "
+                "refusing truncation"
+            )
+        if n_tokens < self.sink_len:
+            raise ValueError("Tokenizer boundary mismatch: serialized prefix is shorter than the configured sink")
+        sink_cpu = self.sink_ids.detach().to(device="cpu")
+        if not torch.equal(ids[0, : self.sink_len], sink_cpu[0]):
+            raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of corpus serialization")
+        model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
+        if model_limit is not None and n_tokens > int(model_limit):
+            raise ValueError(
+                f"Exact prefix overflow: {n_tokens} tokens exceed model max_position_embeddings={int(model_limit)}"
+            )
+        return ids.contiguous()
+
+    def strict_exact_prefix_bank(
+        self, texts: Sequence[str], *, max_total_tokens: int
+    ) -> tuple[Any, Any, int]:
+        """Build exact corpus K/V from one bounded, non-truncating canonical token stream."""
+        import torch
+
+        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
+        n_tokens = int(cpu_ids.shape[1])
+        ids = cpu_ids.to(device=self.device)
+        positions = torch.arange(n_tokens, dtype=torch.long, device=self.device).unsqueeze(0)
+        with torch.inference_mode():
+            out = self.model.model(
+                input_ids=ids,
+                attention_mask=torch.ones_like(ids),
+                position_ids=positions,
+                cache_position=positions[0],
+                use_cache=True,
+            )
+            k, v = self._stack_cache(out.past_key_values)
+        return k.contiguous(), v.contiguous(), n_tokens
+
     def exact_prefix_bank(self, texts: Sequence[str], *, max_length: int = 256) -> tuple[Any, Any, int]:
-        """Upper bound: one joint prefill over sink + the exact per-unit token IDs (raw text needed)."""
+        """Legacy per-unit-truncating upper bound; use strict_exact_prefix_bank for exact C."""
         import torch
 
         parts = [self.sink_ids[0]] + [self._unit_ids(t, max_length)[0, self.sink_len :] for t in texts]
