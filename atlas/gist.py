@@ -80,18 +80,23 @@ def probe_fused_sdpa(device: torch.device | str, *, n_q: int = 32, n_kv: int = 8
     dev = torch.device(device)
     if dev.type != "cuda":
         return {"device": "cpu", "skipped": True, "ok": True}
-    # (name, batch, T_q, T_kv, is_causal, backward)
-    shapes = (("encoder_bwd", 8, 320, 320, True, True), ("reader_bwd", 1, 600, 600, True, True),
-              ("raw_prefix_bwd", 1, 2048, 2048, True, True), ("decode_tq1", 1, 1, 600, False, False))
+    # (name, batch, T_q, T_kv, is_causal, backward, q_heads, kv_heads, hd)
+    shapes = (
+        ("encoder_bwd", 8, 320, 320, True, True, n_q, n_kv, head_dim),
+        ("reader_bwd", 1, 600, 600, True, True, n_q, n_kv, head_dim),
+        ("raw_prefix_bwd", 1, 2048, 2048, True, True, n_q, n_kv, head_dim),
+        ("decode_tq1", 1, 1, 600, False, False, n_q, n_kv, head_dim),
+        ("pointer_bidir_bwd", 1, 36, 36, False, True, 4, 4, 64),
+    )
     g = torch.Generator(device=dev).manual_seed(0)
     checks: dict[str, Any] = {}
-    for name, b, tq, tk, causal, bwd in shapes:
+    for name, b, tq, tk, causal, bwd, hq, hkv, hd in shapes:
         try:
-            q = torch.randn((b, n_q, tq, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
-            k = torch.randn((b, n_kv, tk, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
-            v = torch.randn((b, n_kv, tk, head_dim), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            q = torch.randn((b, hq, tq, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            k = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            v = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
             with fused_sdpa(dev), torch.set_grad_enabled(bwd):
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=True)
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=(hq != hkv))
                 if bwd:
                     out.sum().backward()
             fin = [out] + ([q.grad, k.grad, v.grad] if bwd else [])
