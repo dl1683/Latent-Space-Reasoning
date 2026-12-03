@@ -819,8 +819,8 @@ class FrontierPointerTests(unittest.TestCase):
         on = G.GistMemory(_tiny_model(6), _ByteTokenizer(), fingerprint=FP, seed=6, enable_pointer_head=True)
         self.assertIsNone(off.pointer_head)
         self.assertEqual(set(off.geometry()), self.SPRINT_G_GEOMETRY)
-        self.assertEqual(on.geometry(), {**off.geometry(), "pointer_rank": HIDDEN,
-                                         "pointer_queries": 4, "pointer_heads": 4})  # min(256, hidden)
+        self.assertEqual(on.geometry(), {**off.geometry(), "pointer_version": 2, "pointer_rank": HIDDEN,
+                                         "pointer_queries": 4, "pointer_heads": 4, "pointer_layers": 2})  # min(256, hidden)
         lora_keys = {f"lora.{n}.{ab}" for n in off.lora for ab in ("A", "B")}
         base_keys = lora_keys | {"mem_queries", "unit_sep", "proj.down", "proj.up", "proj.bias", "proj.gain"}
         self.assertEqual(set(off.adapter_state()), base_keys)
@@ -885,24 +885,31 @@ class FrontierPointerTests(unittest.TestCase):
         self.assertEqual(calls, {"lm_head": 0, "trunk": 1})
         self.assertEqual((tuple(unit_logits.shape), tuple(suff_logit.shape)), ((12,), ()))
         self.assertTrue(torch.isfinite(unit_logits).all() and torch.isfinite(suff_logit))
-        # [UNIT_SEP] anchors sit right after each unit's 4 slots; u_pooled has N order-invariant vectors
-        _x, sep_pos, n_suf, u_pooled = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None,
-                                                          use_int8=True, unit_sep=None, collect_pooled=True)
+        # [UNIT_SEP] anchors sit right after each unit's 4 slots; u_slots has N [4, H] slot tensors
+        _x, sep_pos, n_suf, u_slots = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None,
+                                                         use_int8=True, unit_sep=None, collect_slots=True)
         s0 = len(gm.sink_ids)
         self.assertEqual(sep_pos, [s0 + 5 * i + 4 for i in range(12)])
         self.assertEqual(int(_x.shape[1]), s0 + 5 * 12 + n_suf)
-        self.assertEqual(len(u_pooled), 12)
+        self.assertEqual(len(u_slots), 12)
+        self.assertEqual(tuple(u_slots[0].shape), (4, HIDDEN))
         _x0, _s0, _n0, u_empty = gm._compose_reader(list(slots), SUFFIX, prefix_k=4, slot_indices=None,
                                                     use_int8=True, unit_sep=None)
-        self.assertEqual(u_empty, [])  # pointer-disabled reader skips unused slot pooling
+        self.assertEqual(u_empty, [])  # pointer-disabled reader skips unused slot collection
         loss = G.frontier_pointer_loss(unit_logits, suff_logit, [[0], [3, 7]])
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         ph = gm.pointer_head
-        for name, p in ((*[(f"ptr.{k}", v) for k, v in ph.named_parameters()],
-                        ("unit_sep", gm.unit_sep), ("proj.up", gm.projector.up),
-                        ("proj.bias", gm.projector.bias), ("proj.gain", gm.projector.gain),
-                        ("mem_queries", gm.mem_queries))):  # proj.down: exactly 0 while up is zero-init
+        for name, p in (
+            ("ptr.query_tokens", ph.query_tokens), ("ptr.q_proj", ph.q_proj.weight),
+            ("ptr.k_proj", ph.k_proj.weight), ("ptr.u_proj", ph.u_proj.weight),
+            ("ptr.sep_scale", ph.sep_scale), ("ptr.slot_scale", ph.slot_scale),
+            ("ptr.unit_bias", ph.unit_bias), ("ptr.suff_proj", ph.suff_proj.weight),
+            ("ptr.b0.alpha_attn", ph.blocks[0].alpha_attn), ("ptr.b0.alpha_ff", ph.blocks[0].alpha_ff),
+            ("unit_sep", gm.unit_sep), ("proj.up", gm.projector.up),
+            ("proj.bias", gm.projector.bias), ("proj.gain", gm.projector.gain),
+            ("mem_queries", gm.mem_queries),  # proj.down: 0 while up is zero-init
+        ):
             self.assertIsNotNone(p.grad, name)
             self.assertTrue(torch.isfinite(p.grad).all(), name)
             self.assertGreater(float(p.grad.abs().sum()), 0.0, name)
@@ -1048,6 +1055,46 @@ class FrontierPointerTests(unittest.TestCase):
         self.assertTrue(0.0 <= suff_p <= 1.0)
         self.assertEqual(top_scores, sorted(top_scores, reverse=True))
         self.assertTrue(all(p.unit_id != 999 for p in top_ptrs))
+
+    def test_decoupled_layer_pacing_matryoshka_and_two_hop_kv_grads(self) -> None:
+        # 1. Decoupled layer pacing fires in BOTH train() and eval() (encode_units + score_frontier_units)
+        #    and never double-counts when gradient_checkpointing_enable() is also active.
+        gm = G.GistMemory(_tiny_model(14), _ByteTokenizer(), fingerprint=FP, n_slots=16, seed=14,
+                          enable_pointer_head=True)
+        hits = [0]
+        n_hooked = gm.install_layer_pacing(layer_pace_every=2, pace_fn=lambda: hits.__setitem__(0, hits[0] + 1))
+        self.assertEqual(n_hooked, 4)  # _tiny_model has 4 layers
+        gm.gradient_checkpointing_enable(layer_pace_every=2, pace_fn=lambda: hits.__setitem__(0, hits[0] + 100))
+        units = gm.encode_units([f"Unit {i}: {UNIT[: 30 + i]}" for i in range(4)], keep_bf16=False)
+        self.assertEqual(hits[0], 2)  # 4 layers / every 2 = 2 eval hits, zero +100 double-count!
+        gm.model.train()
+        hits[0] = 0
+        # 2. 2-step KV-cached latent hop on frozen INT8 units flows non-zero grads into hop_up, hop2_tokens, blocks!
+        opt = torch.optim.AdamW(gm.pointer_parameters(), lr=1e-2)
+        for _ in range(2):
+            opt.zero_grad(set_to_none=True)
+            ul, sl = gm.score_frontier_units(units, SUFFIX, prefix_k=4, use_int8=True, two_hop_latent=True)
+            loss = G.frontier_pointer_loss(ul, sl, [[0], [2]], frontier_sufficient=True)
+            loss.backward()
+            opt.step()
+        self.assertGreater(hits[0], 0)  # Pass 1 + Pass 2 both paced cleanly
+        ph = gm.pointer_head
+        for name, p in (
+            ("hop2_tokens", ph.hop2_tokens), ("hop_up", ph.hop_up.weight), ("hop_down", ph.hop_down.weight),
+            ("u_proj", ph.u_proj.weight), ("q_proj", ph.q_proj.weight),
+            ("b0.qkv", ph.blocks[0].qkv_proj.weight), ("b0.out", ph.blocks[0].out_proj.weight),
+        ):
+            self.assertIsNotNone(p.grad, name)
+            self.assertTrue(torch.isfinite(p.grad).all(), name)
+            self.assertGreater(float(p.grad.abs().sum()), 0.0, name)
+        # 3. Matryoshka warm-start targets cover 100% of [0, T) in slots[0:8] (editing the end of a unit moves slots[0:8])
+        rf1 = torch.randn((256, 32), generator=torch.Generator().manual_seed(0))
+        rf2 = rf1.clone()
+        rf2[-16:] = rf2[-16:] + 5.0  # change ONLY the last 16 tokens (tokens 240..255)
+        t1 = G._matryoshka_targets(rf1, 64)
+        t2 = G._matryoshka_targets(rf2, 64)
+        self.assertEqual(tuple(t1.shape), (64, 32))
+        self.assertGreater(float((t1[:8] - t2[:8]).abs().max()), 0.1)
 
 
 class GpuLockTests(unittest.TestCase):

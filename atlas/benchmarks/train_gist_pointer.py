@@ -68,7 +68,7 @@ from atlas.chunk import tokenize_generic
 
 ROOT = Path(__file__).resolve().parents[2]
 PTR_RUNS_DIR = RUNS_DIR / "pointer"
-CKPT_VERSION = "gist-ptr-v1"
+CKPT_VERSION = "gist-ptr-v2"
 
 
 # --------------------------------------------------------------------------- multi-query synthetic worlds
@@ -107,19 +107,22 @@ def make_multi_query_world(
     seed: int = 0,
     n_units: int = 16,
     n_chains: int = 3,
+    n_decoys: int = 3,
     count_tokens: Callable[[str], int] = approx_token_count,
 ) -> MultiQueryWorld:
-    """Build one `n_units`-unit bank holding `n_chains` independent answerable 2-hop chains,
-    1 partial chain (hop-1 present, hop-2 absent -> `frontier_sufficient=False` with partial pointer
-    supervision), and 1 dead-end chain (`fact_groups=()`, `frontier_sufficient=False`)."""
+    """Build one `n_units`-unit bank holding `n_chains` independent answerable 2-hop chains
+    (each with `n_decoys` near-miss same-relation hop-2 decoys so lexical relation matching cannot
+    identify hop-2 without following the bridge), 1 partial chain (`frontier_sufficient=False`),
+    and 1 dead-end chain (`fact_groups=()`, `frontier_sufficient=False`)."""
     if n_units < 2 * n_chains + 4:
         raise ValueError(f"n_units ({n_units}) too small for {n_chains} chains + distractors")
+    nd = max(1, min(int(n_decoys), n_units - 2))
     rng = random.Random(f"gist-ptr-world:{split}:{seed}:{idx}")
     ents, places = name_pools(split)
     chains = _CHAINS[split]
-    # Reserve disjoint entities and places for all chains + decoys
-    need_ents = 3 * n_chains + 8
-    need_places = 2 * n_chains + 6
+    # Reserve disjoint entities and places for all chains + all near-miss decoys
+    need_ents = (2 + nd) * n_chains + 8
+    need_places = (1 + nd) * n_chains + 6
     e_pick = rng.sample(ents, need_ents)
     p_pick = rng.sample(places, need_places)
     used_e = set(e_pick)
@@ -140,20 +143,24 @@ def make_multi_query_world(
     bridge_info: tuple[int, str, str, int, int] | None = None
     for c in range(n_chains):
         ct = chains[(idx + c) % len(chains)]
-        e_sub, b_main, b_dec = e_pick[ec], e_pick[ec + 1], e_pick[ec + 2]
-        ec += 3
-        a_main, a_dec = p_pick[pc], p_pick[pc + 1]
-        pc += 2
+        e_sub, b_main = e_pick[ec], e_pick[ec + 1]
+        b_decs = e_pick[ec + 2 : ec + 2 + nd]
+        ec += 2 + nd
+        a_main = p_pick[pc]
+        a_decs = p_pick[pc + 1 : pc + 1 + nd]
+        pc += 1 + nd
         u1, u2 = slots[2 * c], slots[2 * c + 1]
         h1_orig = _cap(ct[0].format(e=e_sub, b=b_main))
-        h1_swap = _cap(ct[0].format(e=e_sub, b=b_dec))
+        h1_swap = _cap(ct[0].format(e=e_sub, b=b_decs[0]))
         planted[u1].append(h1_orig)
         planted[u2].append(_cap(ct[1].format(b=b_main, a=a_main)))
-        # Plant near-miss hop-2 decoy in another unit so relation wording alone never identifies u2
-        dec_u = rng.choice([u for u in range(n_units) if u not in (u1, u2)])
-        planted[dec_u].append(_cap(ct[1].format(b=b_dec, a=a_dec)))
+        # Plant `nd` distinct near-miss hop-2 decoys so relation wording alone never identifies u2
+        dec_pool = [u for u in range(n_units) if u not in (u1, u2)]
+        dec_units = rng.sample(dec_pool, nd)
+        for du, bd, ad in zip(dec_units, b_decs, a_decs):
+            planted[du].append(_cap(ct[1].format(b=bd, a=ad)))
         if c == 0:
-            bridge_info = (u1, h1_orig, h1_swap, u2, dec_u)
+            bridge_info = (u1, h1_orig, h1_swap, u2, dec_units[0])
         queries.append(FrontierQuery(
             query_id=f"{split}_{idx}_c{c}",
             question=ct[2].format(e=e_sub),
@@ -363,6 +370,64 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--frontier-k must be <= 48 (VRAM/context bound)")
     if args.open_k > args.frontier_k:
         raise ValueError("--open-k must be <= --frontier-k")
+    if int(getattr(args, "n_decoys", 3)) < 1:
+        raise ValueError("--n-decoys must be >= 1")
+    bw = float(getattr(args, "bridge_swap_weight", 1.5))
+    if not math.isfinite(bw) or bw < 0.0:
+        raise ValueError("--bridge-swap-weight must be finite and >= 0")
+
+
+def _bank_health(units: Sequence[Any], prefix_k: int) -> dict[str, float]:
+    """Measure cross-unit collapse health on a sample of encoded INT8 units (CPU, <10ms)."""
+    import torch
+
+    sample = list(units)[: min(64, len(units))]
+    if len(sample) < 2:
+        return {"n_sampled": len(sample), "offdiag_cos": 0.0, "centered_energy_ratio": 1.0, "norm_mean": 0.0}
+    xs = torch.stack([u.slots(use_int8=True, prefix_k=prefix_k).float().mean(dim=0) for u in sample])
+    norms = xs.norm(dim=-1)
+    xn = xs / norms.unsqueeze(-1).clamp_min(1e-8)
+    sim = xn @ xn.T
+    off = sim[~torch.eye(len(sample), dtype=torch.bool)]
+    centered = xs - xs.mean(dim=0, keepdim=True)
+    tot_e = float(xs.pow(2).sum().clamp_min(1e-12))
+    cen_e = float(centered.pow(2).sum())
+    return {
+        "n_sampled": len(sample),
+        "offdiag_cos": round(float(off.mean()), 4),
+        "centered_energy_ratio": round(cen_e / tot_e, 4),
+        "norm_mean": round(float(norms.mean()), 4),
+    }
+
+
+def _anti_collapse_penalty(slots: Any, prefix_k: int, *, margin: float = 0.55) -> Any:
+    """Cross-unit cosine hinge preventing Stage-2 encoder collapse when unfrozen."""
+    import torch
+
+    u = slots[:, :prefix_k, :].float().mean(dim=1)  # [U, H]
+    if int(u.shape[0]) < 2:
+        return u.new_zeros(())
+    un = u / u.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    sim = un @ un.T
+    mask = ~torch.eye(int(u.shape[0]), dtype=torch.bool, device=u.device)
+    return torch.relu(sim[mask] - float(margin)).pow(2).mean()
+
+
+def _burst_summary(b: dict[str, Any]) -> dict[str, Any]:
+    tel = b.get("telemetry") or {}
+    return {
+        "burst": b.get("burst"), "s": b.get("seconds"),
+        "peak_c": tel.get("peak_temp_c"), "vram_mib": tel.get("peak_vram_mib"),
+        "mean_w": tel.get("mean_power_w"),
+    }
+
+
+def _zscore(vals: Sequence[float]) -> np.ndarray:
+    a = np.asarray(vals, dtype=np.float64)
+    if a.size == 0:
+        return a
+    s = float(a.std())
+    return (a - float(a.mean())) / (s if s > 1e-8 else 1.0)
 
 
 def _extract_frozen_features(
@@ -444,34 +509,37 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 gm = GistMemory(model, tok, fingerprint=fingerprint, n_slots=args.n_slots, r=args.r,
                                 alpha=args.alpha, seed=args.seed, enable_pointer_head=True,
                                 pointer_rank=args.pointer_rank)
-                if args.gradient_checkpointing:
-                    layer_sleep_s = args.layer_pace_ms / 1000.0
+                layer_sleep_s = args.layer_pace_ms / 1000.0
 
-                    def _layer_pace() -> None:
-                        if guard is None or not in_burst[0]:
-                            return
-                        if device.type == "cuda":
-                            torch.cuda.synchronize(device)
-                        rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
-                        if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                            dt = min(layer_sleep_s, rem_cap)
-                            time.sleep(dt)
-                            idle_acc[0] += dt
-                        wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
-                        step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
-                        t_w = time.perf_counter()
-                        guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
-                        idle_acc[0] += max(0.0, time.perf_counter() - t_w)
+                def _layer_pace() -> None:
+                    if guard is None or not in_burst[0]:
+                        return
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
+                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
+                        dt = min(layer_sleep_s, rem_cap)
+                        time.sleep(dt)
+                        idle_acc[0] += dt
+                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
+                    t_w = time.perf_counter()
+                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+                    idle_acc[0] += max(0.0, time.perf_counter() - t_w)
 
-                    gm.gradient_checkpointing_enable(
+                # Decoupled intra-layer pacing covers train, warm-start, AND eval/encoding uniformly
+                if args.layer_pace_every > 0:
+                    gm.install_layer_pacing(
                         layer_pace_every=args.layer_pace_every,
                         layer_pace_s=0.0 if guard is not None else layer_sleep_s,
                         pace_fn=_layer_pace if guard is not None else None,
                     )
+                if args.gradient_checkpointing and not args.freeze_encoder:
+                    gm.gradient_checkpointing_enable()
 
             # Closed-form WSP manifold warm-start on train-only units before step 0
             warm_world = make_multi_query_world("train", 9999, seed=args.seed, n_units=args.frontier_k,
-                                                count_tokens=count)
+                                                n_decoys=args.n_decoys, count_tokens=count)
 
             def wsp_chk() -> None:
                 if guard is None:
@@ -496,23 +564,33 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     gm.save_adapter(step0_path)
                 cpu_emb = model.get_input_embeddings().weight.detach().cpu().float()
 
-            # ---- pointer-first multi-query training with gradient accumulation
-            params = {f"t{i}": p for i, p in enumerate(gm.trainable_parameters())}
-            opt = torch.optim.AdamW([
-                {"params": gm.lora_parameters(), "lr": args.lr, "weight_decay": 0.0},
-                {"params": gm.memory_parameters(), "lr": args.lr_mem, "weight_decay": 0.01},
-            ])
+            # ---- pointer-first multi-query training (default: frozen WSP-warm-started INT8 encoder)
+            if args.freeze_encoder:
+                for p in (*gm.lora_parameters(), *gm.encoder_memory_parameters()):
+                    p.requires_grad_(False)
+                active_params = gm.pointer_parameters()
+                opt = torch.optim.AdamW([{"params": active_params, "lr": args.lr_ptr, "weight_decay": 0.01}])
+            else:
+                active_params = gm.trainable_parameters()
+                opt = torch.optim.AdamW([
+                    {"params": gm.lora_parameters(), "lr": args.lr, "weight_decay": 0.0},
+                    {"params": gm.encoder_memory_parameters(), "lr": min(args.lr, args.lr_mem * 0.2), "weight_decay": 0.01},
+                    {"params": gm.pointer_parameters(), "lr": args.lr_ptr, "weight_decay": 0.01},
+                ])
+            params = {f"t{i}": p for i, p in enumerate(active_params)}
             cfg = {
                 "ckpt_version": CKPT_VERSION, "mode": "synthetic", "model": args.model, "steps": args.steps,
                 "accum_steps": args.accum_steps, "seed": args.seed, "lr": args.lr, "lr_mem": args.lr_mem,
-                "frontier_k": args.frontier_k, "prefix_k": args.prefix_k, "fingerprint": fingerprint,
-                "geometry": gm.geometry(),
+                "lr_ptr": args.lr_ptr, "freeze_encoder": bool(args.freeze_encoder), "n_decoys": args.n_decoys,
+                "bridge_swap_weight": args.bridge_swap_weight, "frontier_k": args.frontier_k,
+                "prefix_k": args.prefix_k, "fingerprint": fingerprint, "geometry": gm.geometry(),
             }
             stem = run_dir / "ptr_ckpt"
-            meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "config": cfg}
+            meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "train_bursts": [], "config": cfg}
             if stem.with_suffix(".safetensors").exists():
                 with _maybe_burst(guard, "ptr_resume", 0.0, bursts, active=in_burst, idle=idle_acc):
                     meta = load_checkpoint(stem, params, opt, expected_config=cfg)
+                    meta.setdefault("train_bursts", [])
             plist = list(params.values())
             for g in opt.param_groups:
                 g.setdefault("base_lr", g["lr"])
@@ -520,7 +598,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
             max_step_s = 0.0
             model.train()
-            m_train_choices = tuple(sorted({args.prefix_k, min(16, args.n_slots)}))
+            m_train_choices = (args.prefix_k,) if args.freeze_encoder else tuple(sorted({args.prefix_k, min(16, args.n_slots)}))
 
             while step < args.steps:
                 # Pre-build CPU worlds for this burst outside the GPU window
@@ -529,7 +607,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     batch_w = []
                     for a in range(args.accum_steps):
                         w = make_multi_query_world("train", s * args.accum_steps + a, seed=args.seed,
-                                                   n_units=args.frontier_k, count_tokens=count)
+                                                   n_units=args.frontier_k, n_decoys=args.n_decoys, count_tokens=count)
                         uids = [gm.token_ids(u, max_length=256) for u in w.units]
                         mk = m_train_choices[(s + a) % len(m_train_choices)]
                         batch_w.append((w, uids, mk))
@@ -558,21 +636,74 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                         from atlas.gist import fused_sdpa
 
                         for w, uids, mk in prep_worlds.pop(step):
-                            # Encode fixed bank ONCE per world in <= 8-unit micro-chunks (matches SDPA probe)
-                            slot_chunks = [gm.encode_slots(uids[b : b + 8]) for b in range(0, len(uids), 8)]
-                            slots = torch.cat(slot_chunks, dim=0)
-                            mem = [slots[i] for i in range(len(uids))]
-                            q_losses = []
-                            for q in w.queries:
-                                ul, sl = gm.score_frontier_units(mem, pointer_query_suffix(q.question),
-                                                                 prefix_k=mk, use_int8=False)
-                                q_losses.append(frontier_pointer_loss(
-                                    ul, sl, q.fact_groups, frontier_sufficient=q.frontier_sufficient))
-                            loss = torch.stack(q_losses).mean() / float(args.accum_steps)
-                            with fused_sdpa(device):
-                                loss.backward()
-                            step_loss_val += float(loss.detach().float())
-                            slots = slot_chunks = mem = ul = sl = loss = q_losses = None
+                            n_q = float(len(w.queries))
+                            if args.freeze_encoder:
+                                # Exact serving representation: frozen INT8 bank encoded ONCE with no_grad!
+                                mem_units = gm.encode_units(list(w.units), keep_bf16=False, batch_size=4)
+                                # Per-query backward keeps at most 1-2 Pass-2 KV graphs alive (3-5x lower VRAM!)
+                                for qi, q in enumerate(w.queries):
+                                    ul, sl = gm.score_frontier_units(mem_units, pointer_query_suffix(q.question),
+                                                                     prefix_k=mk, use_int8=True)
+                                    q_loss = frontier_pointer_loss(
+                                        ul, sl, q.fact_groups, frontier_sufficient=q.frontier_sufficient
+                                    ) / n_q
+                                    if qi == 0 and args.bridge_swap_weight > 0.0 and w.bridge_swap is not None:
+                                        bu1, bu1_sw_txt, bu2, bdec = w.bridge_swap
+                                        sw_mem = list(mem_units)
+                                        sw_mem[bu1] = gm.encode_unit(bu1_sw_txt, keep_bf16=False)
+                                        ul_sw, _ = gm.score_frontier_units(
+                                            sw_mem, pointer_query_suffix(q.question),
+                                            prefix_k=mk, use_int8=True,
+                                        )
+                                        m_orig = ul[bu2].float() - ul[bdec].float()
+                                        m_swap = ul_sw[bdec].float() - ul_sw[bu2].float()
+                                        swap_loss = 0.5 * (
+                                            torch.nn.functional.softplus(1.5 - m_orig)
+                                            + torch.nn.functional.softplus(1.5 - m_swap)
+                                        )
+                                        q_loss = q_loss + float(args.bridge_swap_weight) * swap_loss
+                                        ul_sw = sw_mem = None
+                                    part_loss = q_loss / float(args.accum_steps)
+                                    with fused_sdpa(device):
+                                        part_loss.backward()
+                                    step_loss_val += float(part_loss.detach().float())
+                                    ul = sl = q_loss = part_loss = None
+                                mem_units = None
+                            else:
+                                slot_chunks = [gm.encode_slots(uids[b : b + 8]) for b in range(0, len(uids), 8)]
+                                slots = torch.cat(slot_chunks, dim=0)
+                                mem_units = [slots[i] for i in range(len(uids))]
+                                q_losses = []
+                                ul0_ref = None
+                                for qi, q in enumerate(w.queries):
+                                    ul, sl = gm.score_frontier_units(mem_units, pointer_query_suffix(q.question),
+                                                                     prefix_k=mk, use_int8=False)
+                                    if qi == 0:
+                                        ul0_ref = ul
+                                    q_losses.append(frontier_pointer_loss(
+                                        ul, sl, q.fact_groups, frontier_sufficient=q.frontier_sufficient))
+                                w_loss = torch.stack(q_losses).mean()
+                                if args.bridge_swap_weight > 0.0 and w.bridge_swap is not None and ul0_ref is not None:
+                                    bu1, bu1_sw_txt, bu2, bdec = w.bridge_swap
+                                    sw_mem = list(mem_units)
+                                    sw_mem[bu1] = gm.encode_slots([gm.token_ids(bu1_sw_txt, max_length=256)])[0]
+                                    ul_sw, _ = gm.score_frontier_units(
+                                        sw_mem, pointer_query_suffix(w.queries[0].question),
+                                        prefix_k=mk, use_int8=False,
+                                    )
+                                    m_orig = ul0_ref[bu2].float() - ul0_ref[bdec].float()
+                                    m_swap = ul_sw[bdec].float() - ul_sw[bu2].float()
+                                    swap_loss = 0.5 * (
+                                        torch.nn.functional.softplus(1.5 - m_orig)
+                                        + torch.nn.functional.softplus(1.5 - m_swap)
+                                    )
+                                    w_loss = w_loss + float(args.bridge_swap_weight) * swap_loss
+                                w_loss = w_loss + 0.5 * _anti_collapse_penalty(slots, mk)
+                                loss = w_loss / float(args.accum_steps)
+                                with fused_sdpa(device):
+                                    loss.backward()
+                                step_loss_val += float(loss.detach().float())
+                                slots = slot_chunks = mem_units = ul = sl = ul0_ref = loss = q_losses = None
                         gnorm = torch.nn.utils.clip_grad_norm_(plist, 1.0)
                         gv = float(gnorm.detach().float())
                         if not (math.isfinite(step_loss_val) and math.isfinite(gv)):
@@ -584,11 +715,18 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                         meta["step"] = step
                         if step % args.pace_every == 0:
                             _sync_pace(guard, device, idle=idle_acc)
+                        step_dt = round(time.perf_counter() - t_step, 2)
+                        max_step_s = max(max_step_s, step_dt)
                         if step % args.save_every == 0 or step == args.steps:
                             if device.type == "cuda":
                                 torch.cuda.synchronize(device)
+                            tel_snap = guard.checkpoint(f"ptr_save_s{step}") if guard is not None else None
+                            meta["train_bursts"].append({
+                                "step": step, "step_s": step_dt,
+                                "temp_c": None if tel_snap is None else round(float(tel_snap.temp_c), 1),
+                                "vram_mib": None if tel_snap is None else round(float(tel_snap.vram_used_mib), 1),
+                            })
                             save_checkpoint(stem, params, opt, meta)
-                        max_step_s = max(max_step_s, time.perf_counter() - t_step)
                         if _burst_elapsed_s(guard, t0) > budget:
                             break
             with _maybe_burst(guard, "ptr_save_final", 0.0, bursts, active=in_burst, idle=idle_acc):
@@ -600,9 +738,11 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
 
             # ---- held-out worlds + persisted INT8 banks + analytical WSP ridge fit
             eval_worlds = [make_multi_query_world("heldout", i, seed=args.eval_seed, n_units=args.frontier_k,
-                                                  count_tokens=count) for i in range(args.eval_worlds)]
+                                                  n_decoys=args.n_decoys, count_tokens=count)
+                           for i in range(args.eval_worlds)]
             wsp_train_worlds = [make_multi_query_world("train", 5000 + i, seed=args.seed, n_units=args.frontier_k,
-                                                       count_tokens=count) for i in range(min(24, max(8, args.eval_worlds)))]
+                                                       n_decoys=args.n_decoys, count_tokens=count)
+                                for i in range(min(24, max(8, args.eval_worlds)))]
             bank_dir = run_dir / "eval_banks"
             all_eval_texts = sorted({
                 *(u for w in eval_worlds for u in w.units),
@@ -610,11 +750,11 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             })
             wsp_texts = sorted({u for w in wsp_train_worlds for u in w.units})
             banks: dict[str, dict[str, GistUnit]] = {}
-            for tag, ad_path, u_texts in (
-                ("untrained", step0_path, all_eval_texts),
-                ("trained", Path(trained["path"]), all_eval_texts),
-                ("wsp_train", step0_path, wsp_texts),
-            ):
+            enc_specs: list[tuple[str, Path, list[str]]] = [("untrained", step0_path, all_eval_texts)]
+            if not args.freeze_encoder:
+                enc_specs.append(("trained", Path(trained["path"]), all_eval_texts))
+            enc_specs.append(("wsp_train", step0_path, wsp_texts))
+            for tag, ad_path, u_texts in enc_specs:
                 with _maybe_burst(guard, f"ptr_load_{tag}", 0.0, bursts, active=in_burst, idle=idle_acc):
                     asha = gm.load_adapter(ad_path)
                 enc: list[GistUnit] = []
@@ -628,6 +768,12 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 save_gist_bank(bp, enc, fingerprint=fingerprint, adapter_sha256=asha, prefix_k=args.prefix_k)
                 loaded = load_gist_bank(bp, fingerprint=fingerprint, adapter_sha256=asha)
                 banks[tag] = {g.unit_key: g for g in loaded}
+            if args.freeze_encoder:
+                banks["trained"] = banks["untrained"]  # encoder weights are strictly frozen & bit-identical
+            bank_health = {
+                "untrained": _bank_health(list(banks["untrained"].values()), args.prefix_k),
+                "trained": _bank_health(list(banks["trained"].values()), args.prefix_k),
+            }
 
             # Fit closed-form WSP ridge readout on frozen step-0 gist features (100% CPU, zero backprop!)
             wsp_pairs = []
@@ -784,7 +930,10 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             return {
                 "experiment": "gist_pointer_first", "mode": "synthetic", "model": args.model,
                 "run_name": args.run_name, "fingerprint": fingerprint[:16],
-                "adapter_sha256": trained["adapter_sha256"][:16], "wsp_warm_start": wsp_warm,
+                "adapter_sha256": trained["adapter_sha256"][:16],
+                "freeze_encoder": bool(args.freeze_encoder), "n_decoys": args.n_decoys,
+                "bridge_swap_weight": args.bridge_swap_weight,
+                "wsp_warm_start": wsp_warm, "bank_health": bank_health,
                 "train": {
                     "steps": step, "accum_steps": args.accum_steps, "nonfinite": meta["nonfinite"],
                     "loss_first_window": round(sum(ls[:w]) / w, 4) if ls else None,
@@ -794,9 +943,8 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 "arms": summaries,
                 "paired_complete4_vs_trained": paired_c4,
                 "bridge_intervention": bridge_diag,
-                "bursts": [{"burst": b.get("burst"), "s": b.get("seconds"),
-                            "peak_c": (b.get("telemetry") or {}).get("peak_temp_c"),
-                            "vram_mib": (b.get("telemetry") or {}).get("peak_vram_mib")} for b in bursts],
+                "train_bursts": meta.get("train_bursts", []),
+                "bursts": [_burst_summary(b) for b in bursts],
                 "wall_s": round(time.perf_counter() - t_start, 1),
             }
         finally:
@@ -826,7 +974,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
     from atlas.embed import HashingEncoder, LocalTransformerEncoder, discover_default_bge_snapshot
     from atlas.gist import (
         GIST_CODEC, GistMemory, GistUnit, frontier_pointer_loss, fused_sdpa, load_gist_bank,
-        probe_fused_sdpa, save_gist_bank,
+        probe_fused_sdpa, save_gist_bank, unit_key_for,
     )
     from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
     from atlas.kv_reader import CHAT_SINK_PREFIX, model_fingerprint
@@ -935,30 +1083,32 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 gm = GistMemory(model, tok, fingerprint=fingerprint, n_slots=args.n_slots, r=args.r,
                                 alpha=args.alpha, seed=args.seed, enable_pointer_head=True,
                                 pointer_rank=args.pointer_rank)
-                if args.gradient_checkpointing:
-                    layer_sleep_s = args.layer_pace_ms / 1000.0
+                layer_sleep_s = args.layer_pace_ms / 1000.0
 
-                    def _layer_pace() -> None:
-                        if guard is None or not in_burst[0]:
-                            return
-                        if device.type == "cuda":
-                            torch.cuda.synchronize(device)
-                        rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
-                        if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                            dt = min(layer_sleep_s, rem_cap)
-                            time.sleep(dt)
-                            idle_acc[0] += dt
-                        wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
-                        step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
-                        t_w = time.perf_counter()
-                        guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
-                        idle_acc[0] += max(0.0, time.perf_counter() - t_w)
+                def _layer_pace() -> None:
+                    if guard is None or not in_burst[0]:
+                        return
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
+                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
+                        dt = min(layer_sleep_s, rem_cap)
+                        time.sleep(dt)
+                        idle_acc[0] += dt
+                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
+                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
+                    t_w = time.perf_counter()
+                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+                    idle_acc[0] += max(0.0, time.perf_counter() - t_w)
 
-                    gm.gradient_checkpointing_enable(
+                if args.layer_pace_every > 0:
+                    gm.install_layer_pacing(
                         layer_pace_every=args.layer_pace_every,
                         layer_pace_s=0.0 if guard is not None else layer_sleep_s,
                         pace_fn=_layer_pace if guard is not None else None,
                     )
+                if args.gradient_checkpointing and not args.freeze_encoder:
+                    gm.gradient_checkpointing_enable()
 
             # WSP warm-start on train-only frontier units (no dev leakage)
             tr_only_uids = sorted({uid for f in tr_frontiers for uid in f["unit_ids"]})[:32]
@@ -987,31 +1137,85 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     gm.save_adapter(step0_path)
                 cpu_emb = model.get_input_embeddings().weight.detach().cpu().float()
 
-            # Train pointer head + encoder LoRA on train_tasks frontiers (partial frontiers keep pointer signal!)
-            params = {f"t{i}": p for i, p in enumerate(gm.trainable_parameters())}
-            opt = torch.optim.AdamW([
-                {"params": gm.lora_parameters(), "lr": args.lr, "weight_decay": 0.0},
-                {"params": gm.memory_parameters(), "lr": args.lr_mem, "weight_decay": 0.01},
-            ])
+            # Encode full query-blind corpus bank ONCE before training when encoder is frozen!
+            bank_dir = run_dir / "eval_banks"
+            banks: dict[str, dict[int, GistUnit]] = {}
+            bank_digests: dict[str, str] = {}
+            expected_ukeys = {u: f"u{u}:{unit_key_for(uid_texts[u])[:16]}" for u in needed_uids}
+            if args.freeze_encoder:
+                bp0 = bank_dir / f"untrained_{corpus_sha[:12]}_m{args.prefix_k}.safetensors"
+                def _verify_frozen_bank(loaded_units: Sequence[GistUnit]) -> tuple[dict[int, GistUnit], str]:
+                    if len(loaded_units) != len(needed_uids):
+                        raise RuntimeError("cached frozen corpus bank entry count does not match active inventory")
+                    loaded_map: dict[int, GistUnit] = {}
+                    for g_u in loaded_units:
+                        uid_i = int(g_u.unit_key.split(":", 1)[0][1:])
+                        if uid_i in loaded_map:
+                            raise RuntimeError(f"cached frozen corpus bank contains duplicate unit id {uid_i}")
+                        loaded_map[uid_i] = g_u
+                    if set(loaded_map) != set(needed_uids) or any(
+                        loaded_map[u].unit_key != expected_ukeys[u] for u in needed_uids
+                    ):
+                        raise RuntimeError("cached frozen corpus bank does not match current snapshot inventory/hashes")
+                    digest = hashlib.sha256(json.dumps(
+                        [fingerprint, init_sha, [(u, loaded_map[u].unit_key, loaded_map[u].content_sha256())
+                                                 for u in needed_uids]]
+                    ).encode("utf-8")).hexdigest()[:16]
+                    return loaded_map, digest
+
+                if bp0.exists():
+                    loaded0 = load_gist_bank(bp0, fingerprint=fingerprint, adapter_sha256=init_sha)
+                    banks["untrained"], bank_digests["untrained"] = _verify_frozen_bank(loaded0)
+                else:
+                    enc0: list[GistUnit] = []
+                    _bursted([needed_uids[b : b + 4] for b in range(0, len(needed_uids), 4)],
+                             lambda batch: enc0.extend(gm.encode_units(
+                                 [uid_texts[u] for u in batch], keep_bf16=False,
+                                 unit_keys=[expected_ukeys[u] for u in batch])),
+                             label="code_encode_untrained", guard=guard, device=device,
+                             per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
+                             pace_every=1, item_sleep_s=args.encode_item_sleep_ms / 1000.0,
+                             active=in_burst, idle=idle_acc)
+                    save_gist_bank(bp0, enc0, fingerprint=fingerprint, adapter_sha256=init_sha,
+                                   prefix_k=args.prefix_k)
+                    loaded0 = load_gist_bank(bp0, fingerprint=fingerprint, adapter_sha256=init_sha)
+                    banks["untrained"], bank_digests["untrained"] = _verify_frozen_bank(loaded0)
+                banks["trained"] = banks["untrained"]
+                bank_digests["trained"] = bank_digests["untrained"]
+                for p in (*gm.lora_parameters(), *gm.encoder_memory_parameters()):
+                    p.requires_grad_(False)
+                active_params = gm.pointer_parameters()
+                opt = torch.optim.AdamW([{"params": active_params, "lr": args.lr_ptr, "weight_decay": 0.01}])
+            else:
+                active_params = gm.trainable_parameters()
+                opt = torch.optim.AdamW([
+                    {"params": gm.lora_parameters(), "lr": args.lr, "weight_decay": 0.0},
+                    {"params": gm.encoder_memory_parameters(), "lr": min(args.lr, args.lr_mem * 0.2), "weight_decay": 0.01},
+                    {"params": gm.pointer_parameters(), "lr": args.lr_ptr, "weight_decay": 0.01},
+                ])
+            params = {f"t{i}": p for i, p in enumerate(active_params)}
             cfg = {
                 "ckpt_version": CKPT_VERSION, "mode": "tasks_code", "model": args.model, "steps": args.steps,
                 "accum_steps": args.accum_steps, "seed": args.seed, "lr": args.lr, "lr_mem": args.lr_mem,
+                "lr_ptr": args.lr_ptr, "freeze_encoder": bool(args.freeze_encoder),
+                "bank_digest": bank_digests.get("untrained", ""),
                 "frontier_k": args.frontier_k, "prefix_k": args.prefix_k, "tier0_encoder": args.tier0_encoder,
                 "corpus_sha": corpus_sha, "fingerprint": fingerprint, "geometry": gm.geometry(),
             }
             stem = run_dir / "code_ptr_ckpt"
-            meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "config": cfg}
+            meta: dict[str, Any] = {"step": 0, "losses": [], "nonfinite": False, "train_bursts": [], "config": cfg}
             if stem.with_suffix(".safetensors").exists():
                 with _maybe_burst(guard, "code_ptr_resume", 0.0, bursts, active=in_burst, idle=idle_acc):
                     meta = load_checkpoint(stem, params, opt, expected_config=cfg)
+                    meta.setdefault("train_bursts", [])
             plist = list(params.values())
             for g in opt.param_groups:
                 g.setdefault("base_lr", g["lr"])
             step = int(meta["step"])
             budget = BURST_FILL * (guard.max_burst_seconds if guard is not None else float("inf"))
             max_step_s = 0.0
-            # Tokenize train units once on CPU
-            tok_cache = {uid: gm.token_ids(txt, max_length=256) for uid, txt in uid_texts.items()}
+            tok_cache = {} if args.freeze_encoder else {uid: gm.token_ids(txt, max_length=256)
+                                                        for uid, txt in uid_texts.items()}
             tr_order = list(range(len(tr_frontiers)))
             model.train()
 
@@ -1046,16 +1250,25 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                             inv = {old: new for new, old in enumerate(perm)}
                             p_uids = [f["unit_ids"][p] for p in perm]
                             p_groups = [tuple(inv[i] for i in g) for g in f["fact_groups"]]
-                            # Encode in micro-chunks of <= 8 units (matches SDPA probe)
-                            slot_chunks = [gm.encode_slots([tok_cache[u] for u in p_uids[b : b + 8]])
-                                           for b in range(0, len(p_uids), 8)]
-                            slots = torch.cat(slot_chunks, dim=0)
-                            ul, sl = gm.score_frontier_units([slots[i] for i in range(len(p_uids))],
-                                                             pointer_query_suffix(f["question"]),
-                                                             prefix_k=args.prefix_k, use_int8=False)
-                            loss = frontier_pointer_loss(
+                            if args.freeze_encoder:
+                                mem_u = [banks["untrained"][u] for u in p_uids]
+                                ul, sl = gm.score_frontier_units(mem_u, pointer_query_suffix(f["question"]),
+                                                                 prefix_k=args.prefix_k, use_int8=True)
+                                anti_col = None
+                            else:
+                                slot_chunks = [gm.encode_slots([tok_cache[u] for u in p_uids[b : b + 8]])
+                                               for b in range(0, len(p_uids), 8)]
+                                slots = torch.cat(slot_chunks, dim=0)
+                                ul, sl = gm.score_frontier_units([slots[i] for i in range(len(p_uids))],
+                                                                 pointer_query_suffix(f["question"]),
+                                                                 prefix_k=args.prefix_k, use_int8=False)
+                                anti_col = 0.5 * _anti_collapse_penalty(slots, args.prefix_k)
+                            w_loss = frontier_pointer_loss(
                                 ul, sl, p_groups, frontier_sufficient=f["frontier_sufficient"]
-                            ) / float(args.accum_steps)
+                            )
+                            if anti_col is not None:
+                                w_loss = w_loss + anti_col
+                            loss = w_loss / float(args.accum_steps)
                             with fused_sdpa(device):
                                 loss.backward()
                             step_loss_val += float(loss.detach().float())
@@ -1071,11 +1284,18 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                         meta["step"] = step
                         if step % args.pace_every == 0:
                             _sync_pace(guard, device, idle=idle_acc)
+                        step_dt = round(time.perf_counter() - t_step, 2)
+                        max_step_s = max(max_step_s, step_dt)
                         if step % args.save_every == 0 or step == args.steps:
                             if device.type == "cuda":
                                 torch.cuda.synchronize(device)
+                            tel_snap = guard.checkpoint(f"code_save_s{step}") if guard is not None else None
+                            meta["train_bursts"].append({
+                                "step": step, "step_s": step_dt,
+                                "temp_c": None if tel_snap is None else round(float(tel_snap.temp_c), 1),
+                                "vram_mib": None if tel_snap is None else round(float(tel_snap.vram_used_mib), 1),
+                            })
                             save_checkpoint(stem, params, opt, meta)
-                        max_step_s = max(max_step_s, time.perf_counter() - t_step)
                         if _burst_elapsed_s(guard, t0) > budget:
                             break
             with _maybe_burst(guard, "code_save_final", 0.0, bursts, active=in_burst, idle=idle_acc):
@@ -1085,27 +1305,29 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 p.grad = None
             model.eval()
 
-            # Encode all needed corpus units ONCE query-blind into persisted INT8 banks
-            bank_dir = run_dir / "eval_banks"
-            banks: dict[str, dict[int, GistUnit]] = {}
-            bank_digests: dict[str, str] = {}
-            for tag, ad_path in (("untrained", step0_path), ("trained", Path(trained["path"]))):
-                with _maybe_burst(guard, f"code_load_{tag}", 0.0, bursts, active=in_burst, idle=idle_acc):
-                    asha = gm.load_adapter(ad_path)
-                enc: list[GistUnit] = []
-                _bursted([needed_uids[b : b + 4] for b in range(0, len(needed_uids), 4)],
-                         lambda batch: enc.extend(gm.encode_units(
-                             [uid_texts[u] for u in batch], keep_bf16=False,
-                             unit_keys=[f"u{u}" for u in batch])),
-                         label=f"code_encode_{tag}", guard=guard, device=device,
-                         per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
-                         pace_every=1, item_sleep_s=args.encode_item_sleep_ms / 1000.0,
-                         active=in_burst, idle=idle_acc)
-                bp = bank_dir / f"{tag}_m{args.prefix_k}.safetensors"
-                binfo = save_gist_bank(bp, enc, fingerprint=fingerprint, adapter_sha256=asha, prefix_k=args.prefix_k)
-                bank_digests[tag] = binfo["bank_sha256"][:16]
-                loaded = load_gist_bank(bp, fingerprint=fingerprint, adapter_sha256=asha)
-                banks[tag] = {int(g.unit_key[1:]): g for g in loaded}
+            # Encode corpus banks if encoder was unfrozen (when frozen, bank was already persisted above!)
+            if not args.freeze_encoder:
+                for tag, ad_path in (("untrained", step0_path), ("trained", Path(trained["path"]))):
+                    with _maybe_burst(guard, f"code_load_{tag}", 0.0, bursts, active=in_burst, idle=idle_acc):
+                        asha = gm.load_adapter(ad_path)
+                    enc: list[GistUnit] = []
+                    _bursted([needed_uids[b : b + 4] for b in range(0, len(needed_uids), 4)],
+                             lambda batch: enc.extend(gm.encode_units(
+                                 [uid_texts[u] for u in batch], keep_bf16=False,
+                                 unit_keys=[f"u{u}" for u in batch])),
+                             label=f"code_encode_{tag}", guard=guard, device=device,
+                             per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s, bursts=bursts,
+                             pace_every=1, item_sleep_s=args.encode_item_sleep_ms / 1000.0,
+                             active=in_burst, idle=idle_acc)
+                    bp = bank_dir / f"{tag}_m{args.prefix_k}.safetensors"
+                    binfo = save_gist_bank(bp, enc, fingerprint=fingerprint, adapter_sha256=asha, prefix_k=args.prefix_k)
+                    bank_digests[tag] = binfo["bank_sha256"][:16]
+                    loaded = load_gist_bank(bp, fingerprint=fingerprint, adapter_sha256=asha)
+                    banks[tag] = {int(g.unit_key[1:]): g for g in loaded}
+            bank_health = {
+                "untrained": _bank_health(list(banks["untrained"].values()), args.prefix_k),
+                "trained": _bank_health(list(banks["trained"].values()), args.prefix_k),
+            }
 
             # Fit closed-form WSP ridge baseline on frozen step-0 features of train_tasks (100% CPU, 0 backprop!)
             wsp_pairs = []
@@ -1122,8 +1344,9 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
 
             # Evaluate all arms at matched open_k verified opens (real OpenLedger SHA-256 verification!)
             arm_names = ("tier0_sig_2hop", "wsp_ridge_rerank", "gist_ptr_untrained",
-                         "gist_ptr_trained", "gist_ptr_reversed", "gist_ptr_shuffled")
+                         "gist_ptr_trained", "gist_ptr_residual", "gist_ptr_reversed", "gist_ptr_shuffled")
             per_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arm_names}
+            trained_logits_cache: list[tuple[list[float], float]] = []
             rng_shuf = random.Random(args.eval_seed + 99)
             shuf_perms = [rng_shuf.sample(range(len(f["unit_ids"])), len(f["unit_ids"])) for f in dv_frontiers]
 
@@ -1189,6 +1412,8 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                         f = dv_frontiers[fi]
                         if not f["unit_ids"]:
                             per_arm[arm].append(eval_verified(f, [], 0.0))
+                            if arm == "gist_ptr_trained":
+                                trained_logits_cache.append(([], 0.0))
                             return
                         gs = [banks[btag][u] for u in f["unit_ids"]]
                         if arm == "gist_ptr_reversed":
@@ -1202,14 +1427,28 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                         else:
                             ul, sl = gm.score_frontier_units(gs, pointer_query_suffix(f["question"]),
                                                              prefix_k=args.prefix_k, use_int8=True)
-                        per_arm[arm].append(eval_verified(f, ul.detach().float().cpu().tolist(),
-                                                          float(sl.detach().float())))
+                        sc_list = ul.detach().float().cpu().tolist()
+                        sl_val = float(sl.detach().float())
+                        per_arm[arm].append(eval_verified(f, sc_list, sl_val))
+                        if arm == "gist_ptr_trained":
+                            trained_logits_cache.append((sc_list, sl_val))
 
                     with torch.inference_mode():
                         _bursted(list(range(len(dv_frontiers))), eval_one, label=f"code_eval_{arm}", guard=guard,
                                  device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
                                  bursts=bursts, pace_every=2, item_sleep_s=args.eval_item_sleep_ms / 1000.0,
                                  active=in_burst, idle=idle_acc)
+
+                # Residual Tier-0 + Gist reranking arm (zero extra GPU passes!)
+                for fi, f in enumerate(dv_frontiers):
+                    sc_list, sl_val = trained_logits_cache[fi]
+                    n_u = len(f["unit_ids"])
+                    if n_u == 0:
+                        per_arm["gist_ptr_residual"].append(eval_verified(f, [], 0.0))
+                        continue
+                    t0_z = _zscore([float(n_u - i) for i in range(n_u)])
+                    g_z = _zscore(sc_list)
+                    per_arm["gist_ptr_residual"].append(eval_verified(f, (t0_z + 0.5 * g_z).tolist(), sl_val))
 
             summaries = {}
             for arm, rows in per_arm.items():
@@ -1237,9 +1476,11 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 "experiment": "gist_pointer_first", "mode": "tasks_code", "model": args.model,
                 "run_name": args.run_name, "tier0_encoder": args.tier0_encoder,
                 "fingerprint": fingerprint[:16], "adapter_sha256": trained["adapter_sha256"][:16],
+                "freeze_encoder": bool(args.freeze_encoder),
                 "frontier_k": args.frontier_k, "open_k": args.open_k, "prefix_k": args.prefix_k,
                 "query_agnostic_bank": bool(args.full_corpus_bank), "bank_coverage": bank_coverage,
-                "bank_digests": bank_digests, "n_encoded_units": len(needed_uids), "wsp_warm_start": wsp_warm,
+                "bank_digests": bank_digests, "n_encoded_units": len(needed_uids),
+                "wsp_warm_start": wsp_warm, "bank_health": bank_health,
                 "frontier_oracle_complete": round(sum(f["frontier_sufficient"] for f in dv_frontiers)
                                                   / max(1, len(dv_frontiers)), 4),
                 "train": {
@@ -1250,9 +1491,8 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 },
                 "arms": summaries,
                 "paired_complete_vs_trained": paired,
-                "bursts": [{"burst": b.get("burst"), "s": b.get("seconds"),
-                            "peak_c": (b.get("telemetry") or {}).get("peak_temp_c"),
-                            "vram_mib": (b.get("telemetry") or {}).get("peak_vram_mib")} for b in bursts],
+                "train_bursts": meta.get("train_bursts", []),
+                "bursts": [_burst_summary(b) for b in bursts],
                 "wall_s": round(time.perf_counter() - t_start, 1),
             }
         finally:
@@ -1289,6 +1529,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--alpha", type=float, default=32.0)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--lr-mem", type=float, default=1e-3)
+    p.add_argument("--lr-ptr", type=float, default=3e-4, help="learning rate for _PointerHead controller")
+    p.add_argument("--freeze-encoder", action=argparse.BooleanOptionalAction, default=True,
+                   help="freeze WSP-warm-started encoder & train pointer controller on INT8 banks (default True)")
+    p.add_argument("--n-decoys", type=int, default=3, help="near-miss hop-2 decoys per synthetic chain")
+    p.add_argument("--bridge-swap-weight", type=float, default=1.5,
+                   help="counterfactual bridge-swap margin loss weight during synthetic training")
     p.add_argument("--steps-per-burst", type=int, default=12)
     p.add_argument("--eval-items-per-burst", type=int, default=24)
     p.add_argument("--save-every", type=int, default=24)

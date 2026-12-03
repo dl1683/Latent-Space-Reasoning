@@ -140,8 +140,10 @@ class PointerDryRunTests(unittest.TestCase):
                 self.assertFalse(res["train"]["nonfinite"])
                 self.assertEqual(set(res["arms"]), {
                     "tier0_sig_2hop", "wsp_ridge_rerank", "gist_ptr_untrained",
-                    "gist_ptr_trained", "gist_ptr_reversed", "gist_ptr_shuffled",
+                    "gist_ptr_trained", "gist_ptr_residual", "gist_ptr_reversed", "gist_ptr_shuffled",
                 })
+                self.assertIn("bank_health", res)
+                self.assertLess(res["bank_health"]["trained"]["offdiag_cos"], 0.99)
                 for a, m in res["arms"].items():
                     self.assertEqual(m["sha_failures"], 0, a)
                 # Mid-run interrupt/resume determinism: 2 uninterrupted steps (accum=2) == 1 step + resume to step 2

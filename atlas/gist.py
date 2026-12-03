@@ -86,20 +86,35 @@ def probe_fused_sdpa(device: torch.device | str, *, n_q: int = 32, n_kv: int = 8
         ("reader_bwd", 1, 600, 600, True, True, n_q, n_kv, head_dim),
         ("raw_prefix_bwd", 1, 2048, 2048, True, True, n_q, n_kv, head_dim),
         ("decode_tq1", 1, 1, 600, False, False, n_q, n_kv, head_dim),
+        ("hop2_kv_masked_189_bwd", 1, 4, 189, False, True, n_q, n_q, head_dim),
+        ("hop2_kv_masked_304_bwd", 1, 4, 304, False, True, n_q, n_q, head_dim),
         ("pointer_bidir_bwd", 1, 36, 36, False, True, 4, 4, 64),
     )
     g = torch.Generator(device=dev).manual_seed(0)
     checks: dict[str, Any] = {}
     for name, b, tq, tk, causal, bwd, hq, hkv, hd in shapes:
         try:
-            q = torch.randn((b, hq, tq, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
-            k = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
-            v = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+            mask = None
+            if name.startswith("hop2_kv_masked_"):
+                # Exact HF Qwen3 Pass-2 layout: transposed non-contiguous [B, H, T, D] + rectangular bool causal mask
+                q0 = torch.randn((b, tq, hq, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                k0 = torch.randn((b, tk, hkv, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                v0 = torch.randn((b, tk, hkv, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                q, k, v = q0.transpose(1, 2), k0.transpose(1, 2), v0.transpose(1, 2)
+                mask = torch.ones((b, 1, tq, tk), device=dev, dtype=torch.bool)
+                mask[..., :, tk - tq :] = torch.tril(torch.ones((tq, tq), device=dev, dtype=torch.bool))
+            else:
+                q0 = torch.randn((b, hq, tq, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                k0 = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                v0 = torch.randn((b, hkv, tk, hd), device=dev, dtype=dtype, generator=g).requires_grad_(bwd)
+                q, k, v = q0, k0, v0
             with fused_sdpa(dev), torch.set_grad_enabled(bwd):
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=(hq != hkv))
+                out = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=(hq != hkv)
+                )
                 if bwd:
                     out.sum().backward()
-            fin = [out] + ([q.grad, k.grad, v.grad] if bwd else [])
+            fin = [out] + ([q0.grad, k0.grad, v0.grad] if bwd else [])
             ok = all(t is not None and bool(torch.isfinite(t).all()) for t in fin)
             checks[name] = {"ok": ok}
         except RuntimeError as exc:
@@ -166,16 +181,71 @@ class _GistProjector(nn.Module):
         return z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.gain
 
 
-class _PointerHead(nn.Module):
-    """Opt-in bidirectional multi-head joint-frontier pointer head.
+class _BidirBlock(nn.Module):
+    """Lightweight ReZero bidirectional self-attention + FFN block (BF16 fused SDPA on CUDA)."""
 
-    Appends `n_query_tokens` learned `<PTR_Q>` readout embeddings after the query suffix so the
-    frozen reader attends across all frontier units + the query in one trunk pass, then runs one
-    lightweight bidirectional self-attention + FFN block over `[u_key(h_units, u_pooled), q_vec]`
-    (killing hop2-before-hop1 causal blindness) and scores each unit via multi-head LogSumExp across
-    the `n_query_tokens` readout heads (killing the single-mode multi-hop bottleneck), plus a
-    sufficiency logit from the bidirectional query summary. All weights are float32 drawn from
-    `generator` via `skip_init` (global RNG untouched); sufficiency bias starts at zero."""
+    def __init__(self, rank: int, n_heads: int, device: torch.device, *, generator: torch.Generator) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.rank // self.n_heads
+        bound_r = 1.0 / float(self.rank) ** 0.5
+        mk = lambda i, o, bias: nn.utils.skip_init(nn.Linear, i, o, bias=bias,  # noqa: E731
+                                                   device=device, dtype=torch.float32)
+        self.norm1 = nn.LayerNorm(self.rank, device=device, dtype=torch.float32)
+        self.qkv_proj = mk(self.rank, 3 * self.rank, False)
+        self.out_proj = mk(self.rank, self.rank, False)
+        self.norm2 = nn.LayerNorm(self.rank, device=device, dtype=torch.float32)
+        self.ff1 = mk(self.rank, 2 * self.rank, True)
+        self.ff2 = mk(2 * self.rank, self.rank, True)
+        self.alpha_attn = nn.Parameter(torch.zeros((), device=device, dtype=torch.float32))
+        self.alpha_ff = nn.Parameter(torch.zeros((), device=device, dtype=torch.float32))
+        with torch.no_grad():
+            for lin, b in (
+                (self.qkv_proj, bound_r), (self.out_proj, bound_r),
+                (self.ff1, bound_r), (self.ff2, 1.0 / float(2 * self.rank) ** 0.5),
+            ):
+                w = (torch.rand(tuple(lin.weight.shape), generator=generator) * 2.0 - 1.0) * b
+                lin.weight.copy_(w.to(device))
+                if lin.bias is not None:
+                    lin.bias.zero_()
+            self.norm1.weight.fill_(1.0)
+            self.norm1.bias.zero_()
+            self.norm2.weight.fill_(1.0)
+            self.norm2.bias.zero_()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq = int(x.shape[1])
+        h1 = self.norm1(x)
+        qkv = self.qkv_proj(h1).view(1, seq, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        if x.device.type == "cuda":
+            with fused_sdpa(x.device):
+                attn = F.scaled_dot_product_attention(
+                    qkv[0].bfloat16(), qkv[1].bfloat16(), qkv[2].bfloat16(), is_causal=False
+                ).float()
+        else:
+            attn = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2], is_causal=False)
+        attn = attn.transpose(1, 2).contiguous().view(1, seq, self.rank)
+        x = x + self.alpha_attn * self.out_proj(attn)
+        x = x + self.alpha_ff * self.ff2(F.gelu(self.ff1(self.norm2(x))))
+        return x
+
+
+class _PointerHead(nn.Module):
+    """Opt-in 2-hop KV-cached, slot-attentive bidirectional joint-frontier pointer head.
+
+    Pass 1 appends `n_query_tokens` `<HOP1_Q>` readout tokens after the query suffix (building
+    `past_key_values` over all frontier slots + query). Pass 2 projects `h_hop1` onto the frozen
+    reader's `embed_rms` shell (`make_hop2_inputs`) and runs `n_query_tokens` `<HOP2_Q>` tokens
+    against `past_key_values` (<5% extra FLOPs, zero token decoding) so all trunk layers attend
+    from the resolved hop-1 latent bridge across every individual unit slot.
+
+    `_PointerHead.forward` then scores every unit via:
+      1. Slot-level query attention over `[N, M, H]` individual unit slots (killing slot-averaging
+         and query-blind causal `[UNIT_SEP]` bias; `q_proj` and `u_proj` share a single aligned
+         initial projection so step 0 preserves true semantic inner products).
+      2. Two ReZero bidirectional cross-unit self-attention + FFN blocks over `[u_0..u_{N-1}, q_0..q_{Q-1}]`.
+      3. Multi-head LogSumExp across all query heads + sufficiency logit."""
 
     def __init__(
         self,
@@ -187,9 +257,12 @@ class _PointerHead(nn.Module):
         generator: torch.Generator,
         n_query_tokens: int = 4,
         n_heads: int = 4,
+        n_layers: int = 2,
     ) -> None:
         super().__init__()
+        self.hidden = int(hidden)
         self.rank = int(rank)
+        self.embed_rms = float(embed_rms)
         self.n_query_tokens = int(n_query_tokens)
         if not 1 <= self.rank <= hidden:
             raise ValueError(f"pointer rank must be in [1, {hidden}]")
@@ -206,56 +279,67 @@ class _PointerHead(nn.Module):
                                                    device=device, dtype=torch.float32)
         qtok = torch.randn((self.n_query_tokens, hidden), generator=generator) * float(embed_rms)
         self.query_tokens = nn.Parameter(qtok.to(device, torch.float32))
+        h2tok = torch.randn((self.n_query_tokens, hidden), generator=generator) * float(embed_rms)
+        self.hop2_tokens = nn.Parameter(h2tok.to(device, torch.float32))
+        # Low-rank hop-1 -> hop-2 latent query projector (RMS-matched to embed_rms shell)
+        self.hop_down = mk(hidden, self.rank, False)
+        self.hop_up = mk(self.rank, hidden, True)
         self.q_proj = mk(hidden, self.rank, False)
         self.k_proj = mk(hidden, self.rank, False)
         self.u_proj = mk(hidden, self.rank, False)
-        self.norm1 = nn.LayerNorm(self.rank, device=device, dtype=torch.float32)
-        self.qkv_proj = mk(self.rank, 3 * self.rank, False)
-        self.out_proj = mk(self.rank, self.rank, False)
-        self.norm2 = nn.LayerNorm(self.rank, device=device, dtype=torch.float32)
-        self.ff1 = mk(self.rank, 2 * self.rank, True)
-        self.ff2 = mk(2 * self.rank, self.rank, True)
+        self.sep_scale = nn.Parameter(torch.tensor(0.1, device=device, dtype=torch.float32))
+        self.slot_scale = nn.Parameter(torch.tensor(1.0, device=device, dtype=torch.float32))
+        self.unit_bias = nn.Parameter(torch.zeros((), device=device, dtype=torch.float32))
+        self.blocks = nn.ModuleList([
+            _BidirBlock(self.rank, self.n_heads, device, generator=generator)
+            for _ in range(max(1, int(n_layers)))
+        ])
         self.suff_proj = mk(self.rank, 1, True)
         with torch.no_grad():
+            # Shared aligned initial basis for q_proj & u_proj preserves semantic dot products at step 0
+            shared = (torch.rand((self.rank, hidden), generator=generator) * 2.0 - 1.0) * bound_h
+            self.q_proj.weight.copy_(shared.to(device))
+            self.u_proj.weight.copy_(shared.to(device))
             for lin, b in (
-                (self.q_proj, bound_h), (self.k_proj, bound_h), (self.u_proj, bound_h),
-                (self.qkv_proj, bound_r), (self.out_proj, bound_r),
-                (self.ff1, bound_r), (self.ff2, 1.0 / float(2 * self.rank) ** 0.5),
-                (self.suff_proj, bound_r),
+                (self.k_proj, bound_h), (self.hop_down, bound_h), (self.suff_proj, bound_r),
             ):
                 w = (torch.rand(tuple(lin.weight.shape), generator=generator) * 2.0 - 1.0) * b
                 lin.weight.copy_(w.to(device))
                 if lin.bias is not None:
                     lin.bias.zero_()
-            self.norm1.weight.fill_(1.0)
-            self.norm1.bias.zero_()
-            self.norm2.weight.fill_(1.0)
-            self.norm2.bias.zero_()
+            # Zero-init hop_up so Pass 2 starts cleanly on hop2_tokens (on embed_rms shell)
+            self.hop_up.weight.zero_()
+            self.hop_up.bias.zero_()
+
+    def make_hop2_inputs(self, h_hop1: torch.Tensor) -> torch.Tensor:
+        """Map Pass-1 `<HOP1_Q>` hidden states `[Kq, H]` onto the frozen reader's `embed_rms` shell."""
+        delta = self.hop_up(F.gelu(self.hop_down(h_hop1.float())))
+        z = self.hop2_tokens + delta
+        return (z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.embed_rms).unsqueeze(0)
 
     def forward(
-        self, h_queries: torch.Tensor, h_units: torch.Tensor, u_pooled: torch.Tensor
+        self, h_queries: torch.Tensor, h_units: torch.Tensor, u_slots: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """h_queries [Kq, H], h_units [N, H], u_pooled [N, H] -> (unit_logits [N], scalar suff_logit)."""
+        """h_queries [Q, H], h_units [N, H], u_slots [N, M, H] (or legacy [N, H]) -> (unit_logits [N], scalar suff)."""
         n = int(h_units.shape[0])
-        u = self.k_proj(h_units.float()) + self.u_proj(u_pooled.float())
-        q = self.q_proj(h_queries.float())
-        x = torch.cat([u, q], dim=0).unsqueeze(0)  # [1, N + Kq, r]
-        seq = int(x.shape[1])
-        h1 = self.norm1(x)
-        qkv = self.qkv_proj(h1).view(1, seq, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        if x.device.type == "cuda":
-            with fused_sdpa(x.device):
-                attn = F.scaled_dot_product_attention(
-                    qkv[0].bfloat16(), qkv[1].bfloat16(), qkv[2].bfloat16(), is_causal=False
-                ).float()
-        else:
-            attn = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2], is_causal=False)
-        attn = attn.transpose(1, 2).contiguous().view(1, seq, self.rank)
-        x = x + self.out_proj(attn)
-        x = x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
+        us = u_slots.float()
+        if us.ndim == 2:
+            us = us.unsqueeze(1)
+        m_slots = int(us.shape[1])
+        s = self.u_proj(us)  # [N, M, r]
+        q = self.q_proj(h_queries.float())  # [Q, r]
+        scale = float(self.rank) ** 0.5
+        sq = torch.einsum("nmr,qr->nmq", s, q) / scale  # [N, M, Q]
+        slot_lse = torch.logsumexp(sq, dim=1) - math.log(max(1, m_slots))  # [N, Q]
+        slot_w = F.softmax(sq.amax(dim=-1), dim=1)  # [N, M]
+        u_att = (slot_w.unsqueeze(-1) * s).sum(dim=1)  # [N, r]
+        u = u_att + self.sep_scale * self.k_proj(h_units.float())
+        x = torch.cat([u, q], dim=0).unsqueeze(0)  # [1, N + Q, r]
+        for blk in self.blocks:
+            x = blk(x)
         u_out, q_out = x[0, :n], x[0, n:]
-        pair = (u_out @ q_out.T) / float(self.rank) ** 0.5
-        unit_logits = torch.logsumexp(pair, dim=-1) - math.log(int(q_out.shape[0]))
+        pair = (u_out @ q_out.T) / scale + self.slot_scale * slot_lse
+        unit_logits = torch.logsumexp(pair, dim=-1) - math.log(int(q_out.shape[0])) + self.unit_bias
         return unit_logits, self.suff_proj(q_out.mean(dim=0)).squeeze(-1)
 
 
@@ -542,6 +626,51 @@ def _embed_rms(weight: torch.Tensor, rows_per_chunk: int = 8192) -> float:
     return float((total / weight.numel()).sqrt())
 
 
+def _matryoshka_targets(rf: torch.Tensor, n_slots: int) -> torch.Tensor:
+    """Build coarse-to-fine salience-weighted whole-unit targets `[n_slots, H]` so every
+    Matryoshka prefix (`0:8`, `0:16`, `0:32`, `0:64`) covers 100% of the unit `[0, T)`.
+
+    Token salience weights `0.25 + ||e_t - mean(e)||_2` upweight rare entity/identifier tokens
+    over high-frequency filler/stopwords."""
+    t_len = int(rf.shape[0])
+    w = 0.25 + (rf - rf.mean(dim=0, keepdim=True)).norm(dim=-1)  # [T]
+    # Partition n_slots into nested coarse-to-fine bands (e.g. 64 -> [8, 8, 16, 32], 16 -> [8, 8])
+    bands: list[int] = []
+    rem = int(n_slots)
+    cur = min(8, rem)
+    while rem > 0:
+        take = min(cur, rem)
+        bands.append(take)
+        rem -= take
+        if len(bands) >= 2:
+            cur *= 2
+
+    def _span_pool(lo: int, hi: int) -> torch.Tensor:
+        if hi <= lo:
+            hi = min(t_len, lo + 1)
+            lo = max(0, hi - 1)
+        seg = rf[lo:hi]
+        sw = w[lo:hi].unsqueeze(-1)
+        return (seg * sw).sum(dim=0) / sw.sum(dim=0).clamp_min(1e-6)
+
+    rows: list[torch.Tensor] = []
+    for bi, bsz in enumerate(bands):
+        # Band 1 (shifted coarse grid) offsets boundaries by half a span to cover mid-span splits
+        shift = (0.5 * t_len / bsz) if (bi == 1 and bsz >= 2 and t_len >= 2 * bsz) else 0.0
+        for j in range(bsz):
+            lo = int(round(j * t_len / bsz + shift)) % t_len if shift > 0.0 else int(j * t_len // bsz)
+            hi = int(round((j + 1) * t_len / bsz + shift)) if shift > 0.0 else int((j + 1) * t_len // bsz)
+            if shift > 0.0 and hi > t_len:
+                # Wrap tail+head cleanly for shifted boundary slot
+                idx = list(range(lo, t_len)) + list(range(0, max(1, hi - t_len)))
+                seg = rf[idx]
+                sw = w[idx].unsqueeze(-1)
+                rows.append((seg * sw).sum(dim=0) / sw.sum(dim=0).clamp_min(1e-6))
+            else:
+                rows.append(_span_pool(lo, max(lo + 1, min(t_len, hi))))
+    return torch.stack(rows, dim=0)
+
+
 class GistMemory:
     """Frozen Qwen3 + in-place LoRA encoder + `<MEM>` queries + projector (see module docstring)."""
 
@@ -600,6 +729,8 @@ class GistMemory:
                          self.embed_rms, self.device, generator=g)
             if enable_pointer_head else None)
         self._lora_on = False
+        self._layer_pace_handles: list[Any] = []
+        self._layer_pace_active = False
         self.sink_ids = self.token_ids(sink_prefix)
         self.stop_ids = self._stop_ids()
 
@@ -608,11 +739,17 @@ class GistMemory:
     def lora_parameters(self) -> list[nn.Parameter]:
         return [p for m in self.lora.values() for p in (m.lora_A, m.lora_B)]
 
+    def encoder_memory_parameters(self) -> list[nn.Parameter]:
+        """Encoder-side memory params: `<MEM>` queries, `[UNIT_SEP]`, projector down/up/bias/gain."""
+        return [self.mem_queries, self.unit_sep, *self.projector.parameters()]
+
+    def pointer_parameters(self) -> list[nn.Parameter]:
+        """Pointer-controller params (empty if pointer head is disabled)."""
+        return [] if self.pointer_head is None else list(self.pointer_head.parameters())
+
     def memory_parameters(self) -> list[nn.Parameter]:
-        """`<MEM>` queries, `[UNIT_SEP]`, projector down/up/bias/gain, then (when enabled) pointer
-        q/k/suff weight/suff bias (fixed order)."""
-        ptr = [] if self.pointer_head is None else list(self.pointer_head.parameters())
-        return [self.mem_queries, self.unit_sep, *self.projector.parameters(), *ptr]
+        """Encoder memory params followed by pointer head params (fixed order)."""
+        return self.encoder_memory_parameters() + self.pointer_parameters()
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return self.lora_parameters() + self.memory_parameters()
@@ -636,6 +773,56 @@ class GistMemory:
         for m in self.lora.values():
             m.enabled = flag
 
+    def install_layer_pacing(
+        self,
+        *,
+        layer_pace_every: int = 0,
+        layer_pace_s: float = 0.0,
+        pace_fn: Callable[[], None] | None = None,
+    ) -> int:
+        """Install decoupled intra-layer forward pre-hooks across transformer layers so BOTH
+        training (forward + checkpoint backward recompute) AND eval/encoding/warm-start receive
+        uniform thermal pacing without double-counting. Returns the number of hooked layers."""
+        for h in self._layer_pace_handles:
+            h.remove()
+        self._layer_pace_handles.clear()
+        self._layer_pace_active = False
+        every, sleep_s = int(layer_pace_every), float(layer_pace_s)
+        if every < 0 or not math.isfinite(sleep_s) or sleep_s < 0.0 or sleep_s > 2.0:
+            raise ValueError("layer_pace_every must be >= 0 and layer_pace_s must be in [0, 2.0]")
+        if every == 0:
+            return 0
+        backbone = getattr(self.model, "model", self.model)
+        layers = getattr(backbone, "layers", None)
+        if layers is None or len(layers) == 0:
+            return 0
+        calls = 0
+
+        def _tick() -> None:
+            nonlocal calls
+            calls += 1
+            if calls % every == 0:
+                if pace_fn is not None:
+                    pace_fn()
+                elif self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                    if sleep_s > 0.0:
+                        time.sleep(sleep_s)
+
+        def _pre_hook(_mod: nn.Module, _inp: Any) -> None:
+            _tick()
+
+        def _bwd_hook(_mod: nn.Module, _grad_out: Any) -> None:
+            # Skip when gradient checkpointing is active (recompute already fires _pre_hook)
+            if not getattr(self.model, "is_gradient_checkpointing", False):
+                _tick()
+
+        for layer in layers:
+            self._layer_pace_handles.append(layer.register_forward_pre_hook(_pre_hook))
+            self._layer_pace_handles.append(layer.register_full_backward_pre_hook(_bwd_hook))
+        self._layer_pace_active = True
+        return len(layers)
+
     def gradient_checkpointing_enable(
         self,
         *,
@@ -647,7 +834,8 @@ class GistMemory:
         SDPA lock (a plain checkpoint would recompute encoder layers with LoRA OFF in backward).
         Optional intra-layer micro-pacing (`layer_pace_every > 0`) synchronizes CUDA, sleeps
         `layer_pace_s`, and calls `pace_fn()` every N checkpointed layer calls to flatten laptop
-        GPU power/thermal transients without changing gradients."""
+        GPU power/thermal transients without changing gradients (skipped when `install_layer_pacing`
+        is already active so hooks are never double-counted)."""
         from torch.utils.checkpoint import checkpoint
 
         every, sleep_s = int(layer_pace_every), float(layer_pace_s)
@@ -658,7 +846,7 @@ class GistMemory:
 
         def _replay(fn: Any, state: bool, *args: Any) -> Any:
             nonlocal calls
-            if every > 0:
+            if every > 0 and not self._layer_pace_active:
                 calls += 1
                 if calls % every == 0:
                     if pace_fn is not None:
@@ -897,12 +1085,7 @@ class GistMemory:
                 sel = torch.gather(hs, 1, idx.unsqueeze(-1).expand(-1, -1, self.hidden_size)).float().cpu()
                 raw_h.append(sel.reshape(-1, self.hidden_size))
                 for rf in chunk_cpu:
-                    chunks = torch.tensor_split(rf, min(self.n_slots, int(rf.shape[0])))
-                    pooled = torch.stack([c.mean(dim=0) for c in chunks], dim=0)
-                    if int(pooled.shape[0]) < self.n_slots:
-                        pad = pooled[-1:].expand(self.n_slots - int(pooled.shape[0]), -1)
-                        pooled = torch.cat([pooled, pad], dim=0)
-                    tgt_y.append(pooled)
+                    tgt_y.append(_matryoshka_targets(rf, self.n_slots))
             H = torch.cat(raw_h, dim=0)
             Y = torch.cat(tgt_y, dim=0)
             Y = Y * torch.rsqrt(Y.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.embed_rms
@@ -940,6 +1123,18 @@ class GistMemory:
             for param, val in staged:
                 param.data.copy_(val)
             self.projector.gain.data.fill_(float(self.embed_rms))
+            if (ph := self.pointer_head) is not None:
+                # Place <HOP1_Q> and <HOP2_Q> readout tokens on the real token-embedding manifold
+                for prompt_txt, p_param in (
+                    (" Bridge entity and key facts:", ph.query_tokens),
+                    (" Target linked evidence unit:", ph.hop2_tokens),
+                ):
+                    pids = self.token_ids(prompt_txt) or self.sink_ids[:1]
+                    pe = self.embed_ids(pids).cpu().float()
+                    reps = (ph.n_query_tokens + int(pe.shape[0]) - 1) // int(pe.shape[0])
+                    pv = pe.repeat(reps, 1)[: ph.n_query_tokens]
+                    pv = pv * torch.rsqrt(pv.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * float(self.embed_rms)
+                    p_param.data.copy_(pv.to(p_param.device, torch.float32))
             return {"n_vectors": int(H.shape[0]), "cos_before": round(cos_before, 4),
                     "cos_after": round(cos_after, 4)}
 
@@ -990,31 +1185,32 @@ class GistMemory:
         use_int8: bool,
         unit_sep: torch.Tensor | None,
         extra_tail: torch.Tensor | None = None,
-        collect_pooled: bool = False,
+        collect_slots: bool = False,
     ) -> tuple[torch.Tensor, list[int], int, list[torch.Tensor]]:
         """`compose_inputs` layout plus each unit's `[UNIT_SEP]` token index, suffix length, and
-        (only when `collect_pooled=True`) device-aligned mean-pooled slot vectors."""
+        (only when `collect_slots=True`) device-aligned `[M, H]` slot tensors per unit."""
         sep = self.unit_sep if unit_sep is None else unit_sep
         segs: list[Sequence[int] | torch.Tensor] = [self.sink_ids]
         sep_pos: list[int] = []
-        u_pooled: list[torch.Tensor] = []
+        u_slots: list[torch.Tensor] = []
         pos = len(self.sink_ids)
         for g in gists:
             if isinstance(g, GistUnit):  # slice BEFORE dequantizing / upcasting
                 x = g.slots(use_int8=use_int8, prefix_k=prefix_k, slot_indices=slot_indices)
             else:
                 x = select_slots(g, prefix_k=prefix_k, slot_indices=slot_indices)
-            if collect_pooled:
-                u_pooled.append(x.float().mean(dim=0).to(self.device))
-            pos += int(x.shape[0])
+            x_dev = x.to(self.device, self.dtype)
+            if collect_slots:
+                u_slots.append(x_dev.float())
+            pos += int(x_dev.shape[0])
             sep_pos.append(pos)
             pos += int(sep.shape[0])
-            segs += [x, sep]
+            segs += [x_dev, sep]
         suffix = self.token_ids(query_suffix) if isinstance(query_suffix, str) else list(query_suffix)
         segs.append(suffix)
         if extra_tail is not None:
             segs.append(extra_tail)
-        return self.compose_embeds(segs), sep_pos, len(suffix), u_pooled
+        return self.compose_embeds(segs), sep_pos, len(suffix), u_slots
 
     def score_frontier_units(
         self,
@@ -1025,26 +1221,49 @@ class GistMemory:
         slot_indices: Sequence[int] | None = None,
         use_int8: bool = True,
         unit_sep: torch.Tensor | None = None,
+        two_hop_latent: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Non-autoregressive bidirectional joint-frontier rerank: ONE reader-trunk forward (LoRA
-        OFF, no `lm_head`, no decoding) over `[sink, u0, SEP, ..., query, <PTR_Q_0..K-1>]`;
-        bidirectional self-attention + multi-head LogSumExp scores every unit against the query
-        readout tokens. Returns (unit_logits [N], scalar suff_logit)."""
+        """Non-autoregressive 2-step KV-cached latent-hop + slot-attentive joint-frontier rerank.
+
+        On frozen banks (zero input grad), Pass 1 runs `[sink, u0..u_{N-1}, query, <HOP1_Q>]` with
+        `no_grad()` + `use_cache=True`, then Pass 2 projects `h_hop1` onto `embed_rms` and runs only
+        `K` `<HOP2_Q>` tokens against `past_key_values` (with gradients enabled during training!) so
+        all reader layers attend from the resolved hop-1 bridge across every unit's individual slots.
+        When `gists` carry autograd graphs (Stage-2 encoder fine-tune) or `two_hop_latent=False`,
+        runs a single-pass trunk forward compatible with gradient checkpointing.
+        Returns `(unit_logits [N], scalar suff_logit)`."""
         if self.pointer_head is None:
             raise ValueError("pointer head disabled; construct GistMemory(enable_pointer_head=True)")
         if len(gists) < 1:
             raise ValueError("score_frontier_units needs at least one gist")
-        x, sep_pos, n_suffix, u_pooled = self._compose_reader(
+        ph = self.pointer_head
+        x, sep_pos, n_suffix, u_slots_list = self._compose_reader(
             gists, query_suffix, prefix_k=prefix_k, slot_indices=slot_indices, use_int8=use_int8,
-            unit_sep=unit_sep, extra_tail=self.pointer_head.query_tokens, collect_pooled=True)
+            unit_sep=unit_sep, extra_tail=ph.query_tokens, collect_slots=True)
         if n_suffix == 0:
             raise ValueError("query suffix must be non-empty")
+        u_slots = torch.stack(u_slots_list, dim=0)  # [N, M, H]
+        gists_need_grad = any(torch.is_tensor(g) and g.requires_grad for g in gists)
+        use_two_hop = bool(two_hop_latent) and not gists_need_grad
         with self.lora_enabled(False), fused_sdpa(self.device):
-            hs = self.model.model(inputs_embeds=x, use_cache=False).last_hidden_state[0]
-        h_units = hs[torch.tensor(sep_pos, dtype=torch.long, device=hs.device)]
-        h_queries = hs[-self.pointer_head.n_query_tokens:]
-        u_pool = torch.stack(u_pooled, dim=0)
-        return self.pointer_head(h_queries, h_units, u_pool)
+            if use_two_hop:
+                with self._eval_mode():
+                    with torch.no_grad():
+                        out1 = self.model.model(inputs_embeds=x.detach(), use_cache=True)
+                        hs1 = out1.last_hidden_state[0]
+                        pkv = out1.past_key_values
+                        h_units = hs1[torch.tensor(sep_pos, dtype=torch.long, device=hs1.device)]
+                        h_hop1 = hs1[-ph.n_query_tokens:]
+                    hop2_in = ph.make_hop2_inputs(h_hop1).to(self.dtype)
+                    hs2 = self.model.model(
+                        inputs_embeds=hop2_in, past_key_values=pkv, use_cache=False
+                    ).last_hidden_state[0]
+                h_queries = torch.cat([h_hop1, hs2], dim=0)
+            else:
+                hs = self.model.model(inputs_embeds=x, use_cache=False).last_hidden_state[0]
+                h_units = hs[torch.tensor(sep_pos, dtype=torch.long, device=hs.device)]
+                h_queries = hs[-ph.n_query_tokens:]
+        return ph(h_queries, h_units, u_slots)
 
     def reader_forward(self, inputs_embeds: torch.Tensor, *, logits_to_keep: int = 1) -> torch.Tensor:
         with self.lora_enabled(False), fused_sdpa(self.device):
@@ -1116,9 +1335,11 @@ class GistMemory:
                "vocab_size": int(cfg.vocab_size), "n_slots": self.n_slots, "r": self.r,
                "alpha": self.alpha, "targets": list(self.targets), "proj_rank": self.projector.rank}
         if (ph := self.pointer_head) is not None:
+            geo["pointer_version"] = 2
             geo["pointer_rank"] = ph.rank
             geo["pointer_queries"] = ph.n_query_tokens
             geo["pointer_heads"] = ph.n_heads
+            geo["pointer_layers"] = len(ph.blocks)
         return geo
 
     def adapter_state(self) -> dict[str, torch.Tensor]:
