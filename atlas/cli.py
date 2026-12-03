@@ -1,7 +1,7 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|hashing] [--salient]
-  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--sig-2hop | --salient] [--json]
+  python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2] [--sig-2hop | --salient] [--json]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
 deleted ones. `orient` reads only the persisted snapshot (zero raw file reads, zero cloud
@@ -273,6 +273,9 @@ def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existin
 def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     if int(args.k) < 1:
         raise SystemExit("--k must be >= 1")
+    if int(args.max_per_source) < 0:
+        raise SystemExit("--max-per-source must be >= 0 (0 = uncapped)")
+    cap = int(args.max_per_source) or None
     if args.sig_2hop and args.salient:
         raise SystemExit("Cannot combine --sig-2hop and --salient")
     index = Path(args.index)
@@ -289,7 +292,8 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
         raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
     if bank is None:
         res = atlas.orient(
-            args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0))
+            args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0)),
+            max_per_source=cap,
         )
         if args.json:
             return res.to_dict()
@@ -304,7 +308,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
             ptr_map = {int(u): state.pointers[int(u)] for u in state.active_ids}
             active = {u: p.binding_sha256 for u, p in ptr_map.items()}
             h1 = atlas.orient(args.query, k=args.k, n_seeds=args.k, steps=0, transport_quota=0,
-                              empty_seed_floor=0.0)
+                              empty_seed_floor=0.0, max_per_source=cap)
             sal = bank.score_one_pass(args.query, tok_enc, active, use_world_state=True, g_weight=0.35,
                                       expected_epoch_id=int(state.epoch_id))
         finally:
@@ -347,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("query")
     p_o.add_argument("--index", required=True, help="Atlas snapshot directory")
     p_o.add_argument("--k", type=int, default=10)
+    p_o.add_argument("--max-per-source", type=int, default=2, help="Max pointers per source (0 = uncapped)")
     p_o.add_argument("--sig-2hop", action=argparse.BooleanOptionalAction, default=False)
     p_o.add_argument("--encoder", **enc_kw)
     p_o.add_argument("--json", action="store_true")

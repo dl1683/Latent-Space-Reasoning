@@ -23,7 +23,7 @@ from atlas import (
 )
 from atlas.__main__ import main as cli_main
 from atlas.moments import MomentForest
-from atlas.snapshot import dequantize_multivec
+from atlas.snapshot import dequantize_multivec, effective_df_cap
 
 
 def _corpus(n: int = 30) -> list[tuple[str, bytes]]:
@@ -648,6 +648,90 @@ class TestSaveReloadParity(unittest.TestCase):
         v = [p.unit_id for p in changed.pointers]
         self.assertEqual(len(u), 10)
         self.assertEqual(u, v)
+
+    def test_effective_df_cap_scales_with_corpus(self) -> None:
+        self.assertEqual(effective_df_cap(500, 160), 160)
+        self.assertEqual(effective_df_cap(1066, 160), 160)
+        self.assertEqual(effective_df_cap(47671, 160), 7150)
+        self.assertEqual(effective_df_cap(-5, 160), 160)
+
+    def test_max_degree_zero_skips_dense_edge_scan(self) -> None:
+        enc = HashingEncoder(dim=64, seed=5)
+        for degree, expect_scan in ((16, True), (0, False)):
+            with self.subTest(max_degree=degree):
+                snap = AtlasSnapshot.build_from_sources(_corpus(12), enc, max_degree=degree)
+                with patch.object(
+                    AtlasSnapshot, "_z_views", autospec=True, side_effect=AtlasSnapshot._z_views
+                ) as zv:
+                    rep = snap.maintain(rotate_epoch=True)
+                self.assertEqual(zv.called, expect_scan)  # Q @ Z.T needs _z_views
+                self.assertEqual(rep.epoch_id, 2)
+                if degree == 0:
+                    self.assertTrue(all(not snap.get_row(u) for u in snap.active_ids))
+                    res = Atlas(snap, enc).orient("ledger subsystem beta_1", k=3)
+                    self.assertEqual(len(res.pointers), 3)
+
+    def test_max_per_source_diversifies_orient(self) -> None:
+        enc = HashingEncoder(dim=64, seed=3)
+        big = "".join(
+            f"datadog quarterly revenue guidance item_{i} segment_{i % 9} region_{i % 5}.\n"
+            for i in range(120)
+        ).encode()
+        small = [
+            (f"notes/{n}.txt", (f"{n} memo on revenue only; {n} filler {n} words.\n" * 8).encode())
+            for n in ("alpha", "beta", "gamma")
+        ]
+        atlas = Atlas(AtlasSnapshot.build_from_sources([("filings/big_10k.txt", big)] + small, enc), enc)
+        q = "datadog quarterly revenue guidance"
+        control = atlas.orient(q, k=3, steps=0)
+        self.assertEqual([p.source_id for p in control.pointers], ["filings/big_10k.txt"] * 3)
+        for kw in ({"steps": 0}, {}, {"sig_2hop": True, "hop2_quota": 1}):
+            with self.subTest(**kw):
+                res = atlas.orient(q, k=3, max_per_source=1, **kw)
+                srcs = [p.source_id for p in res.pointers]
+                self.assertEqual(len(srcs), 3)
+                self.assertEqual(len(set(srcs)), 3)
+                self.assertEqual(srcs[0], "filings/big_10k.txt")
+                self.assertEqual(len(res.pointer_roles), 3)
+                self.assertEqual(len(res.pointer_scores), 3)
+                self.assertEqual(res.funnel.selected_total, 3)
+                self.assertIn("surfaced 3 candidate spans", res.orientation_text)
+        two = atlas.orient(q, k=3, steps=0, max_per_source=2)
+        self.assertEqual([p.source_id for p in two.pointers].count("filings/big_10k.txt"), 2)
+        # None and 0 leave the default path untouched
+        for cap in (None, 0):
+            again = atlas.orient(q, k=3, steps=0, max_per_source=cap)
+            self.assertEqual(again.pointers, control.pointers)
+            self.assertEqual(again.pointer_scores, control.pointer_scores)
+        # Backfill: a single-source corpus still fills k
+        solo = Atlas(AtlasSnapshot.build_from_sources([("filings/big_10k.txt", big)], enc), enc)
+        self.assertEqual(len(solo.orient(q, k=3, steps=0, max_per_source=1).pointers), 3)
+
+    def test_source_context_encoding_and_manifest_compat(self) -> None:
+        enc = HashingEncoder(dim=64, seed=9)
+        seen: list[str] = []
+        real = enc.encode_units
+
+        def spy(texts, **kw):
+            seen.extend(texts)
+            return real(texts, **kw)
+
+        with patch.object(enc, "encode_units", side_effect=spy):
+            snap = AtlasSnapshot.build_from_sources(_corpus(3), enc)
+            snap.maintain(add_or_edit_sources=[("new/doc.txt", b"fresh ledger record body")], encoder=enc)
+        self.assertTrue(snap.include_source_context)
+        self.assertTrue(seen[0].startswith("doc_00.txt\n"))
+        self.assertEqual(seen[-1], "new/doc.txt\nfresh ledger record body")
+        bare = AtlasSnapshot.build_from_sources(_corpus(3), enc, include_source_context=False)
+        self.assertFalse(np.allclose(bare._X[: bare._n], snap._X[: bare._n]))
+        with tempfile.TemporaryDirectory() as td:
+            snap.save(td)
+            self.assertTrue(AtlasSnapshot.load(td).include_source_context)
+            mpath = Path(td) / "manifest.json"
+            meta = json.loads(mpath.read_text(encoding="utf-8"))
+            del meta["include_source_context"]  # pre-key manifest
+            mpath.write_text(json.dumps(meta), encoding="utf-8")
+            self.assertFalse(AtlasSnapshot.load(td).include_source_context)
 
     def test_gpu_guard_fail_closed_cooldown_and_trip_sticky(self) -> None:
         import time

@@ -172,7 +172,7 @@ def _sources(corpus=CORPUS) -> list[tuple[str, bytes]]:
 
 def _atlas(**kw) -> Atlas:
     enc = HashingEncoder(dim=64, seed=7)
-    return Atlas(AtlasSnapshot.build_from_sources(_sources(), enc), enc, **kw)
+    return Atlas(AtlasSnapshot.build_from_sources(_sources(), enc, include_source_context=False), enc, **kw)
 
 
 def _uids(atlas: Atlas, source_id: str) -> list[int]:

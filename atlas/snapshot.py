@@ -255,6 +255,11 @@ def default_edge_scorer(
 # ----------------------------------------------------------------------
 
 
+def effective_df_cap(n_active: int, base_cap: int) -> int:
+    """Corpus-relative common-term cap: base_cap on small corpora, 15% of units at scale."""
+    return max(int(base_cap), int(0.15 * max(int(n_active), 0)))
+
+
 def _grow(arr: np.ndarray, need: int, fill: Any = 0) -> np.ndarray:
     """Return arr (or an amortized-doubled copy) with leading capacity >= need."""
     cap = arr.shape[0]
@@ -424,8 +429,11 @@ class AtlasSnapshot:
         edge_scorer: EdgeScorerFn | None = None,
         whiten: bool = False,
         whiten_shrinkage: str | float = "oas",
+        include_source_context: bool = True,
     ) -> None:
         self.dim = int(dim)
+        # Encode units as "{source_id}\n{text}" so every chunk carries its source identity
+        self.include_source_context = bool(include_source_context)
         self.encoder_id = str(encoder_id)
         self.max_degree = int(max_degree)
         self.sparse_top_l = int(sparse_top_l)
@@ -853,7 +861,7 @@ class AtlasSnapshot:
     ) -> dict[str, float]:
         """Compute normalized top-L rare-IDF sparse signature under frozen idf_epoch.
 
-        Common terms (df > posting_df_cap) are recorded with idf_epoch[w] == 0.0 so they
+        Common terms (df > effective_df_cap(n, posting_df_cap)) are recorded with idf_epoch[w] == 0.0 so they
         can never masquerade as rare novel terms. During initial epoch build, allow_novel=False
         also skips df==1 singletons so they cannot crowd out cross-document bridge terms.
         """
@@ -1017,7 +1025,7 @@ class AtlasSnapshot:
         self, target_uids: Sequence[int], *, to_base: bool = False
     ) -> None:
         """Build bounded top-k co-inspection edges for target_uids without N^2 scan."""
-        if len(target_uids) == 0 or self._n_active <= 1:
+        if len(target_uids) == 0 or self._n_active <= 1 or self.max_degree <= 0:
             for u in target_uids:
                 self._set_row(int(u), {}, to_base=to_base)
             return
@@ -1054,10 +1062,11 @@ class AtlasSnapshot:
                 # (b) Rare-term sparse posting candidates (zero domain parsers)
                 a, b = int(self._sig_off[u]), int(self._sig_off[u + 1])
                 if b > a:
+                    df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
                     lex_acc: dict[int, float] = defaultdict(float)
                     for tid, wu in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist()):
                         plist = self.postings.get(voc[tid])
-                        if not plist or len(plist) > self.posting_df_cap:
+                        if not plist or len(plist) > df_cap:
                             continue
                         for v, wv in plist.items():
                             if v == u or not act[v]:
@@ -1144,7 +1153,10 @@ class AtlasSnapshot:
                     overlap_bytes=overlap_bytes,
                 )
             )
-        texts = [u.text for u in raw_units]
+        if kwargs.get("include_source_context", True):
+            texts = [f"{u.source_id}\n{u.text}" for u in raw_units]
+        else:
+            texts = [u.text for u in raw_units]
         routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
         return cls.build_from_precomputed(
             raw_units, routing, multivecs, encoder_id=encoder.model_id, **kwargs
@@ -1195,8 +1207,9 @@ class AtlasSnapshot:
         for ts in tok_lists:
             for w in set(ts):
                 df[w] += 1
+        df_cap = effective_df_cap(n, snap.posting_df_cap)
         for w, c in df.items():
-            if c > snap.posting_df_cap:
+            if c > df_cap:
                 snap.idf_epoch[w] = 0.0
             elif c >= 2:
                 snap.idf_epoch[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
@@ -1360,7 +1373,11 @@ class AtlasSnapshot:
                     )
                 if staged_new_units:
                     routing, multivecs = encoder.encode_units(
-                        [u.text for u in staged_new_units], max_subspans=max_subspans
+                        [
+                            f"{u.source_id}\n{u.text}" if self.include_source_context else u.text
+                            for u in staged_new_units
+                        ],
+                        max_subspans=max_subspans,
                     )
                     if len(routing) != len(staged_new_units) or len(multivecs) != len(staged_new_units):
                         raise ValueError("encoder returned mismatched unit vector counts")
@@ -1536,10 +1553,11 @@ class AtlasSnapshot:
         owner_active = np.repeat(self._active[:n_all], tok_counts)
         tids = self._tok_tid[: int(self._tok_off[n_all])][owner_active]
         df = np.bincount(tids, minlength=len(self._vocab)) if tids.size else np.zeros(0, np.int64)
+        df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
         for tid in np.flatnonzero(df).tolist():
             c = int(df[tid])
             w = self._vocab[tid]
-            if c > self.posting_df_cap:
+            if c > df_cap:
                 idf[w] = 0.0
             elif c >= 2:
                 idf[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
@@ -1627,6 +1645,7 @@ class AtlasSnapshot:
             "moment_leaf_size": self.moment_leaf_size,
             "whiten": self.whiten,
             "whiten_shrinkage": self.whiten_shrinkage,
+            "include_source_context": self.include_source_context,
         }
 
     def save(self, directory: str | Path) -> Path:
@@ -1875,6 +1894,8 @@ class AtlasSnapshot:
             edge_scorer=edge_scorer,
             whiten=bool(meta.get("whiten", False)),
             whiten_shrinkage=meta.get("whiten_shrinkage", "oas"),
+            # Older manifests predate source-context encoding; keep them bit-compatible.
+            include_source_context=bool(meta.get("include_source_context", False)),
         )
         snap.epoch_id = int(meta["epoch_id"])
         snap.data_version = int(meta["data_version"])

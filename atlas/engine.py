@@ -25,7 +25,7 @@ from pathlib import Path
 from threading import Lock
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -50,6 +50,7 @@ from .snapshot import (
     _disk_key,
     _save_lock,
     dequantize_multivec,
+    effective_df_cap,
 )
 
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
@@ -183,9 +184,10 @@ class _EnginePinState:
             return {}
         default_idf = math.log(max(self.epoch_unit_count, 2) + 1.0)
         scored = []
+        df_cap = effective_df_cap(len(self.active_ids), self.posting_df_cap)
         for token in set(tokens):
             df = _posting_len(self.postings, token)  # O(1): never materializes the posting
-            if df == 0 or df > self.posting_df_cap:
+            if df == 0 or df > df_cap:
                 continue
             idf = self.idf_epoch.get(token, default_idf)
             if idf > 0.0:
@@ -446,15 +448,38 @@ def _tier0_disk_matches(
     return True
 
 
+def _cap_per_source(sources: Iterable[str], limit: int, max_per_source: int) -> list[int]:
+    """Two-pass source cap over a priority-ordered (lazy) source stream: indices (ascending) of
+    the first `limit` items whose source has < max_per_source picks, backfilled from over-cap
+    items only if still short. Stops consuming `sources` once `limit` picks are made."""
+    counts: Counter[str] = Counter()
+    picked: list[int] = []
+    skipped: list[int] = []
+    if limit <= 0:
+        return picked
+    for i, src in enumerate(sources):
+        if counts[src] < max_per_source:
+            counts[src] += 1
+            picked.append(i)
+            if len(picked) >= limit:
+                break
+        else:
+            skipped.append(i)
+    picked += skipped[: limit - len(picked)]
+    return sorted(picked)
+
+
 def merge_two_hop(
     hop1: OrientationResult,
     hop2: OrientationResult | None,
     *,
     k: int,
     hop2_quota: int,
+    max_per_source: int | None = None,
 ) -> tuple[tuple[Pointer, ...], tuple[str, ...], tuple[float, ...], int]:
     """K-slot allocation shared by every two-hop arm: the first `k - q2` hop-1 pointers, then up
     to `q2` NEW hop-2 pointers (absent from every hop-1 pointer), then the hop-1 tail as backfill.
+    `max_per_source` re-caps the merged list (unused hop-1 pointers refill freed slots).
 
     Returns (pointers, roles, scores, hop2_added); hop-2 pointers carry role "hop2".
     """
@@ -477,6 +502,14 @@ def merge_two_hop(
         if len(out) >= k:
             break
         out.append(item)
+    if max_per_source is not None:
+        # Refill from unused hop-1 pointers only, so hop-2 never exceeds its q2 quota
+        used = {o[0].unit_id for o in out}
+        priority = out + [it for it in h1 if it[0].unit_id not in used]
+        out = [priority[i] for i in _cap_per_source(
+            [p.source_id for p, _, _ in priority], k, max_per_source
+        )]
+        added = sum(r == "hop2" for _, r, _ in out)
     return (
         tuple(p for p, _, _ in out),
         tuple(r for _, r, _ in out),
@@ -1070,6 +1103,7 @@ class Atlas:
         transport_quota: int,
         empty_seed_floor: float,
         drop_warn_threshold: float,
+        max_per_source: int | None = None,
     ) -> OrientationResult:
         t0 = time.perf_counter()
         pinned_epoch = state.epoch_id
@@ -1104,10 +1138,11 @@ class Atlas:
         q_toks = tokenize_generic(query)
         q_sig = state.compute_sparse_sig(q_toks)
         lex_hits: dict[int, float] = defaultdict(float)
+        df_cap = effective_df_cap(len(state.active_ids), state.posting_df_cap)
         for term, wq in q_sig.items():
             # Cap check in O(1) BEFORE materializing; each accepted posting is materialized once.
             df = _posting_len(state.postings, term)
-            if df == 0 or df > state.posting_df_cap:
+            if df == 0 or df > df_cap:
                 continue
             plist = state.postings.get(term)
             if not plist:
@@ -1167,7 +1202,14 @@ class Atlas:
             )
             return res
 
-        chosen_seeds = ranked_seeds[: min(n_seeds, frontier_cap)]
+        if max_per_source is None:
+            chosen_seeds = ranked_seeds[: min(n_seeds, frontier_cap)]
+        else:
+            # Source-diverse seeding so graph-free (steps=0) frontiers span sources too
+            chosen_seeds = [ranked_seeds[i] for i in _cap_per_source(
+                (state.pointers[uid].source_id for uid, _ in ranked_seeds),
+                min(n_seeds, frontier_cap), max_per_source,
+            )]
         # Sharp softmax temperature on seed weights to preserve top anchors cleanly
         s_max = chosen_seeds[0][1]
         seed_weights = {
@@ -1307,6 +1349,16 @@ class Atlas:
                 break
             if uid not in selected_sorted:
                 selected_sorted.append(uid)
+        if max_per_source is not None:
+            # Keep in-cap picks in priority order; replace over-cap picks from the ranked frontier
+            picked = set(selected_sorted)
+            priority = selected_sorted + [
+                uid for uid in sorted(frontier_ids, key=lambda u: (-rank_scores[u], u))
+                if uid not in picked
+            ]
+            selected_sorted = [priority[i] for i in _cap_per_source(
+                (state.pointers[uid].source_id for uid in priority), k, max_per_source
+            )]
 
         selected_sorted = sorted(selected_sorted, key=lambda uid: (-rank_scores[uid], uid))
 
@@ -1421,13 +1473,14 @@ class Atlas:
         hop1_seeds: int,
         hop2_quota: int,
         sig_terms: int,
+        max_per_source: int | None = None,
     ) -> OrientationResult:
         """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
         t0 = time.perf_counter()
         lookup, lookup2 = self._two_hop_lookups(
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
             edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
-            drop_warn_threshold=drop_warn_threshold,
+            drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
         )
         hop1 = self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
@@ -1436,7 +1489,9 @@ class Atlas:
         if clue:
             q2 = hop2_query(query, clue)
             hop2 = self._orient_once(q2, self.encoder.encode_queries([q2])[0], state, **lookup2)
-        ptrs, roles, scores, added = merge_two_hop(hop1, hop2, k=k, hop2_quota=hop2_quota)
+        ptrs, roles, scores, added = merge_two_hop(
+            hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
+        )
         direct_n = sum(r == "direct" for r in roles)
         hop2_n = sum(r == "hop2" for r in roles)
         direct_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "direct")
@@ -1493,13 +1548,14 @@ class Atlas:
         max_new_tokens: int,
         max_composed_tokens: int,
         checkpoint_fn: Callable[[str], None] | None,
+        max_per_source: int | None = None,
     ) -> OrientationResult:
         """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
         t0 = time.perf_counter()
         lookup, lookup2 = self._two_hop_lookups(
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
             edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
-            drop_warn_threshold=drop_warn_threshold,
+            drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
         )
         hop1 =self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
@@ -1532,7 +1588,9 @@ class Atlas:
                 meta["clue"] = ""
                 meta.setdefault("error", "binding revoked before release")
                 clue, hop2 = "", None
-        ptrs, roles, scores, added = merge_two_hop(hop1, hop2, k=k, hop2_quota=hop2_quota)
+        ptrs, roles, scores, added = merge_two_hop(
+            hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
+        )
         meta["hop2_selected"] = sum(r == "hop2" for r in roles)
         meta["hop1_kept"] = len(ptrs) - meta["hop2_selected"]
 
@@ -1596,6 +1654,7 @@ class Atlas:
         checkpoint_fn: Callable[[str], None] | None = None,
         sig_2hop: bool = False,
         sig_terms: int = 12,
+        max_per_source: int | None = None,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -1616,8 +1675,13 @@ class Atlas:
         `sig_2hop=True` (mutually exclusive with `deep`) runs the same pinned two-hop with a
         zero-LLM clue: the top `sig_terms` sparse-signature terms of the top `hop1_seeds` hop-1
         units (`signature_clue`). Tier-0 only; `funnel.deep_meta` stays None.
+
+        `max_per_source` (>= 1; None / 0 = uncapped) diversifies seeds and returned pointers: at most
+        that many per source_id, backfilled from over-cap candidates only if fewer than k remain.
         """
         started = time.perf_counter()
+        if max_per_source is not None and max_per_source < 1:
+            max_per_source = None  # 0 / negative = uncapped
         if deep and sig_2hop:
             raise ValueError("orient: deep=True and sig_2hop=True are mutually exclusive")
         if (deep or sig_2hop) and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
@@ -1648,6 +1712,7 @@ class Atlas:
                     max_new_tokens=max_new_tokens,
                     max_composed_tokens=max_composed_tokens,
                     checkpoint_fn=checkpoint_fn,
+                    max_per_source=max_per_source,
                 )
             )
         elif sig_2hop:
@@ -1665,6 +1730,7 @@ class Atlas:
                 hop1_seeds=hop1_seeds,
                 hop2_quota=hop2_quota,
                 sig_terms=sig_terms,
+                max_per_source=max_per_source,
             )
         else:
             callback = lambda pin: self._orient_once(  # noqa: E731
@@ -1680,6 +1746,7 @@ class Atlas:
                 transport_quota=transport_quota,
                 empty_seed_floor=empty_seed_floor,
                 drop_warn_threshold=drop_warn_threshold,
+                max_per_source=max_per_source,
             )
         read = self._publication.read(callback)
         if read.partial or read.value is None:
