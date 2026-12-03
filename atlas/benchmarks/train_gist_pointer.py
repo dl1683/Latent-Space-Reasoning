@@ -89,12 +89,15 @@ class FrontierQuery:
 
 @dataclass(frozen=True)
 class MultiQueryWorld:
-    """One fixed N-unit bank carrying multiple independent 2-hop chains for late queries."""
+    """One fixed N-unit bank carrying multiple independent 2-hop chains for late queries.
+    `bridge_swap` holds `(u1_idx, u1_swapped_text, hop2_orig_idx, hop2_alt_idx)` for chain 0:
+    changing ONLY the bridge entity in `u1` switches which of two unchanged hop-2 units is relevant."""
 
     world_id: str
     split: str
     units: tuple[str, ...]
     queries: tuple[FrontierQuery, ...]
+    bridge_swap: tuple[int, str, int, int] | None = None
 
 
 def make_multi_query_world(
@@ -134,6 +137,7 @@ def make_multi_query_world(
     planted: list[list[str]] = [[] for _ in range(n_units)]
     queries: list[FrontierQuery] = []
     ec = pc = 0
+    bridge_info: tuple[int, str, str, int, int] | None = None
     for c in range(n_chains):
         ct = chains[(idx + c) % len(chains)]
         e_sub, b_main, b_dec = e_pick[ec], e_pick[ec + 1], e_pick[ec + 2]
@@ -141,11 +145,15 @@ def make_multi_query_world(
         a_main, a_dec = p_pick[pc], p_pick[pc + 1]
         pc += 2
         u1, u2 = slots[2 * c], slots[2 * c + 1]
-        planted[u1].append(_cap(ct[0].format(e=e_sub, b=b_main)))
+        h1_orig = _cap(ct[0].format(e=e_sub, b=b_main))
+        h1_swap = _cap(ct[0].format(e=e_sub, b=b_dec))
+        planted[u1].append(h1_orig)
         planted[u2].append(_cap(ct[1].format(b=b_main, a=a_main)))
         # Plant near-miss hop-2 decoy in another unit so relation wording alone never identifies u2
         dec_u = rng.choice([u for u in range(n_units) if u not in (u1, u2)])
         planted[dec_u].append(_cap(ct[1].format(b=b_dec, a=a_dec)))
+        if c == 0:
+            bridge_info = (u1, h1_orig, h1_swap, u2, dec_u)
         queries.append(FrontierQuery(
             query_id=f"{split}_{idx}_c{c}",
             question=ct[2].format(e=e_sub),
@@ -184,7 +192,11 @@ def make_multi_query_world(
     for u in range(n_units):
         txt, _nt = _fill_unit(planted[u], rng, filler, count_tokens, window=UNIT_TOKENS)
         units.append(txt)
-    return MultiQueryWorld(f"{split}_w{idx:04d}", split, tuple(units), tuple(queries))
+    bswap = None
+    if bridge_info is not None:
+        bu1, h1_orig, h1_swap, bu2, bdec = bridge_info
+        bswap = (bu1, units[bu1].replace(h1_orig, h1_swap, 1), bu2, bdec)
+    return MultiQueryWorld(f"{split}_w{idx:04d}", split, tuple(units), tuple(queries), bridge_swap=bswap)
 
 
 def pointer_query_suffix(question: str) -> str:
@@ -573,7 +585,10 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             wsp_train_worlds = [make_multi_query_world("train", 5000 + i, seed=args.seed, n_units=args.frontier_k,
                                                        count_tokens=count) for i in range(min(24, max(8, args.eval_worlds)))]
             bank_dir = run_dir / "eval_banks"
-            all_eval_texts = sorted({u for w in eval_worlds for u in w.units})
+            all_eval_texts = sorted({
+                *(u for w in eval_worlds for u in w.units),
+                *(w.bridge_swap[1] for w in eval_worlds if w.bridge_swap is not None),
+            })
             wsp_texts = sorted({u for w in wsp_train_worlds for u in w.units})
             banks: dict[str, dict[str, GistUnit]] = {}
             for tag, ad_path, u_texts in (
@@ -624,7 +639,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 bm_s = bm25_rank_units(w.units, q.question)
                 bm_m = score_ranking(bm_s, q.fact_groups, ks=(2, 4), hop2_idx=q.hop2_idx,
                                      frontier_sufficient=q.frontier_sufficient)
-                per_arm["bm25_frontier"].append({"kind": q.kind, "suff_y": int(q.frontier_sufficient),
+                per_arm["bm25_frontier"].append({"world": wi, "kind": q.kind, "suff_y": int(q.frontier_sufficient),
                                                  "suff_s": float(bm_s.max()), **bm_m})
                 gs0 = [banks["untrained"][unit_key_for(u)] for u in w.units]
                 u_f, q_f = _extract_frozen_features(gm, gs0, q.question, prefix_k=args.prefix_k,
@@ -632,7 +647,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 ws_s = apply_wsp_ridge_readout(u_f, q_f, wsp_w, wsp_b)
                 ws_m = score_ranking(ws_s, q.fact_groups, ks=(2, 4), hop2_idx=q.hop2_idx,
                                      frontier_sufficient=q.frontier_sufficient)
-                per_arm["wsp_ridge_readout"].append({"kind": q.kind, "suff_y": int(q.frontier_sufficient),
+                per_arm["wsp_ridge_readout"].append({"world": wi, "kind": q.kind, "suff_y": int(q.frontier_sufficient),
                                                      "suff_s": float(ws_s.max()), **ws_m})
 
             # GPU pointer arms (single non-autoregressive trunk forward each!)
@@ -664,7 +679,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     scores = ul.detach().float().cpu().tolist()
                     m = score_ranking(scores, q.fact_groups, ks=(2, 4), hop2_idx=q.hop2_idx,
                                       frontier_sufficient=q.frontier_sufficient)
-                    per_arm[arm].append({"kind": q.kind, "suff_y": int(q.frontier_sufficient),
+                    per_arm[arm].append({"world": wi, "kind": q.kind, "suff_y": int(q.frontier_sufficient),
                                          "suff_s": float(sl.detach().float()), **m})
 
                 with torch.inference_mode():
@@ -673,7 +688,50 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                              pace_every=2, item_sleep_s=args.eval_item_sleep_ms / 1000.0,
                              active=in_burst, idle=idle_acc)
 
-            # Summarize metrics + paired 95% CIs
+            # Bridge-intervention counterfactual diagnostic (peer #7363597230):
+            # Alter ONLY u1's bridge entity; keep u2, dec_u, all other units, positions, and query fixed.
+            # An independent ranker scores signed_delta == 0.0 identically.
+            bridge_rows: list[dict[str, float]] = []
+            with _maybe_burst(guard, "ptr_bridge_load", 0.0, bursts, active=in_burst, idle=idle_acc):
+                gm.load_adapter(Path(trained["path"]))
+
+            def _eval_bridge(wi: int) -> None:
+                w = eval_worlds[wi]
+                if w.bridge_swap is None:
+                    return
+                bu1, sw_txt, bu2, bdec = w.bridge_swap
+                q0 = w.queries[0]
+                suf0 = pointer_query_suffix(q0.question)
+                gs_orig = [banks["trained"][unit_key_for(u)] for u in w.units]
+                gs_swap = list(gs_orig)
+                gs_swap[bu1] = banks["trained"][unit_key_for(sw_txt)]
+                ul_o, _ = gm.score_frontier_units(gs_orig, suf0, prefix_k=args.prefix_k, use_int8=True)
+                ul_s, _ = gm.score_frontier_units(gs_swap, suf0, prefix_k=args.prefix_k, use_int8=True)
+                so = ul_o.detach().float().cpu().tolist()
+                ss = ul_s.detach().float().cpu().tolist()
+                m_orig = so[bu2] - so[bdec]
+                m_swap = ss[bu2] - ss[bdec]
+                bridge_rows.append({
+                    "margin_orig": m_orig, "margin_swap": m_swap,
+                    "signed_delta": m_orig - m_swap,
+                    "flipped": 1.0 if (m_orig > 0.0 and m_swap < 0.0) else 0.0,
+                })
+
+            with torch.inference_mode():
+                _bursted(list(range(len(eval_worlds))), _eval_bridge, label="ptr_bridge_swap", guard=guard,
+                         device=device, per_burst=args.eval_items_per_burst, cooldown_s=args.cooldown_s,
+                         bursts=bursts, pace_every=2, item_sleep_s=args.eval_item_sleep_ms / 1000.0,
+                         active=in_burst, idle=idle_acc)
+            bridge_diag = {
+                "n_worlds": len(bridge_rows),
+                "mean_margin_orig": round(sum(r["margin_orig"] for r in bridge_rows) / max(1, len(bridge_rows)), 4),
+                "mean_margin_swap": round(sum(r["margin_swap"] for r in bridge_rows) / max(1, len(bridge_rows)), 4),
+                "signed_delta_ci95": paired_bootstrap_ci(
+                    [r["margin_orig"] for r in bridge_rows], [r["margin_swap"] for r in bridge_rows]),
+                "flip_rate": round(sum(r["flipped"] for r in bridge_rows) / max(1, len(bridge_rows)), 4),
+            }
+
+            # Summarize metrics + world-clustered paired 95% CIs (resampling entire worlds!)
             summaries: dict[str, dict[str, float]] = {}
             for arm, rows in per_arm.items():
                 ans = [r for r in rows if r["kind"] == "answerable"]
@@ -688,11 +746,17 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                     "suff_auroc": auroc([r["suff_y"] for r in rows], [r["suff_s"] for r in rows]),
                     "n_answerable": len(ans),
                 }
-            tr_ans = [r["complete@4"] for r in per_arm["gist_ptr_trained"] if r["kind"] == "answerable"]
+
+            def _world_means(arm: str) -> list[float]:
+                by_w: dict[int, list[float]] = {}
+                for r in per_arm[arm]:
+                    if r["kind"] == "answerable":
+                        by_w.setdefault(int(r["world"]), []).append(float(r["complete@4"]))
+                return [sum(v) / len(v) for _, v in sorted(by_w.items())]
+
+            tr_w = _world_means("gist_ptr_trained")
             paired_c4 = {
-                other: paired_bootstrap_ci(
-                    tr_ans, [r["complete@4"] for r in per_arm[other] if r["kind"] == "answerable"]
-                )
+                other: paired_bootstrap_ci(tr_w, _world_means(other))
                 for other in arm_names if other != "gist_ptr_trained"
             }
             ls = meta["losses"]
@@ -710,6 +774,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 },
                 "arms": summaries,
                 "paired_complete4_vs_trained": paired_c4,
+                "bridge_intervention": bridge_diag,
                 "bursts": [{"burst": b.get("burst"), "s": b.get("seconds"),
                             "peak_c": (b.get("telemetry") or {}).get("peak_temp_c"),
                             "vram_mib": (b.get("telemetry") or {}).get("peak_vram_mib")} for b in bursts],
@@ -820,8 +885,12 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
         tr_frontiers = build_frontiers(train_tasks)
         dv_frontiers = build_frontiers(dev_tasks)
         tr_ev_docs = set().union(*(f["evidence_docs"] for f in tr_frontiers)) if tr_frontiers else set()
-        # Only encode units that appear in train/dev frontiers when fast-scoping, or all active units
-        needed_uids = sorted({uid for f in (*tr_frontiers, *dv_frontiers) for uid in f["unit_ids"]})
+        all_active_uids = sorted(snap_t0.active_ids)
+        if args.full_corpus_bank:
+            needed_uids = all_active_uids  # query-agnostic full-corpus pin (zero late-query inventory dependence)
+        else:
+            needed_uids = sorted({uid for f in (*tr_frontiers, *dv_frontiers) for uid in f["unit_ids"]})
+        bank_coverage = round(len(needed_uids) / max(1, len(all_active_uids)), 4)
         uid_texts = {uid: unit_text(uid) for uid in needed_uids}
 
         model = gm = opt = params = plist = slots = slot_chunks = mem = ul = sl = loss = q_losses = banks = None
@@ -981,6 +1050,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
             # Encode all needed corpus units ONCE query-blind into persisted INT8 banks
             bank_dir = run_dir / "eval_banks"
             banks: dict[str, dict[int, GistUnit]] = {}
+            bank_digests: dict[str, str] = {}
             for tag, ad_path in (("untrained", step0_path), ("trained", Path(trained["path"]))):
                 with _maybe_burst(guard, f"code_load_{tag}", 0.0, bursts, active=in_burst, idle=idle_acc):
                     asha = gm.load_adapter(ad_path)
@@ -994,7 +1064,8 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                          pace_every=1, item_sleep_s=args.encode_item_sleep_ms / 1000.0,
                          active=in_burst, idle=idle_acc)
                 bp = bank_dir / f"{tag}_m{args.prefix_k}.safetensors"
-                save_gist_bank(bp, enc, fingerprint=fingerprint, adapter_sha256=asha, prefix_k=args.prefix_k)
+                binfo = save_gist_bank(bp, enc, fingerprint=fingerprint, adapter_sha256=asha, prefix_k=args.prefix_k)
+                bank_digests[tag] = binfo["bank_sha256"][:16]
                 loaded = load_gist_bank(bp, fingerprint=fingerprint, adapter_sha256=asha)
                 banks[tag] = {int(g.unit_key[1:]): g for g in loaded}
 
@@ -1129,7 +1200,8 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                 "run_name": args.run_name, "tier0_encoder": args.tier0_encoder,
                 "fingerprint": fingerprint[:16], "adapter_sha256": trained["adapter_sha256"][:16],
                 "frontier_k": args.frontier_k, "open_k": args.open_k, "prefix_k": args.prefix_k,
-                "n_encoded_units": len(needed_uids), "wsp_warm_start": wsp_warm,
+                "query_agnostic_bank": bool(args.full_corpus_bank), "bank_coverage": bank_coverage,
+                "bank_digests": bank_digests, "n_encoded_units": len(needed_uids), "wsp_warm_start": wsp_warm,
                 "frontier_oracle_complete": round(sum(f["frontier_sufficient"] for f in dv_frontiers)
                                                   / max(1, len(dv_frontiers)), 4),
                 "train": {
@@ -1165,6 +1237,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tier0-encoder", choices=("bge", "hashing"), default="bge")
     p.add_argument("--max-train-tasks", type=int, default=0)
     p.add_argument("--max-dev-tasks", type=int, default=0)
+    p.add_argument("--full-corpus-bank", action=argparse.BooleanOptionalAction, default=True,
+                   help="encode all active snapshot units query-blind (default True); disable only for fast dry runs")
     p.add_argument("--steps", type=int, default=120, help="optimizer steps (each sees accum_steps x 5 queries)")
     p.add_argument("--accum-steps", type=int, default=2)
     p.add_argument("--eval-worlds", type=int, default=16)

@@ -104,6 +104,8 @@ class PointerDryRunTests(unittest.TestCase):
                     "gist_ptr_trained", "gist_ptr_reversed", "gist_ptr_shuffled",
                 })
                 self.assertTrue((tmp / "dry_ptr" / "ptr_ckpt.safetensors").exists())
+                self.assertEqual(res["bridge_intervention"]["n_worlds"], 2)
+                self.assertIn("signed_delta_ci95", res["bridge_intervention"])
                 # Resuming from completed step-2 checkpoint reproduces identical adapter sha
                 again = P.run_synthetic_pointer(P.build_parser().parse_args(argv))
                 self.assertEqual(again["adapter_sha256"], res["adapter_sha256"])
@@ -118,6 +120,7 @@ class PointerDryRunTests(unittest.TestCase):
             tmp = Path(d)
             argv = [
                 "--mode", "tasks_code", "--device", "cpu", "--run-name", "dry_code",
+                "--no-full-corpus-bank",
                 "--tier0-encoder", "hashing", "--max-train-tasks", "2", "--max-dev-tasks", "2",
                 "--steps", "1", "--accum-steps", "1", "--frontier-k", "6", "--open-k", "3",
                 "--prefix-k", "4", "--n-slots", "16", "--pointer-rank", "16",
