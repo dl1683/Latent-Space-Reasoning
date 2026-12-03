@@ -141,6 +141,40 @@ def value_norm_salience(v_stack: Any) -> Any:
     return v_stack[mid_s:mid_e].float().norm(dim=-1).mean(dim=(0, 1)).contiguous()
 
 
+def compact_kv_bank(
+    bank: tuple[Any, Any, int], scores: Any, *, sink_len: int, keep_corpus_slots: int
+) -> tuple[tuple[Any, Any, int], int]:
+    """Physically gather the sink + top-`keep_corpus_slots` corpus slots per (layer, kv_head).
+
+    `scores`: [mem_len] (shared by all heads) or [L, H_kv, mem_len]. Kept slots stay in ascending
+    (causal) order and keep their post-RoPE keys, so readers must continue at RoPE position
+    `orig_len` (`generate_from_bank(..., position_offset=orig_len)`). Returns
+    ((k_c, v_c, sink_len + m), orig_len) with fresh contiguous [L, H_kv, sink_len + m, D] tensors.
+    """
+    import torch
+
+    k, v, mem_len = bank
+    n_l, n_h, mem_len = (int(x) for x in k.shape[:3])
+    if int(bank[2]) != mem_len or tuple(v.shape) != tuple(k.shape):
+        raise ValueError("bank length/shape mismatch")
+    sink_len = int(sink_len)
+    if not 0 <= sink_len <= mem_len:
+        raise ValueError("sink_len must be in [0, mem_len]")
+    sc = torch.as_tensor(scores)
+    if sc.ndim == 1:
+        sc = sc.view(1, 1, -1).expand(n_l, n_h, -1)
+    if tuple(sc.shape) != (n_l, n_h, mem_len):
+        raise ValueError(f"scores shape {tuple(sc.shape)} != {(n_l, n_h, mem_len)}")
+    m = min(max(int(keep_corpus_slots), 0), max(mem_len - sink_len, 0))
+    sink_idx = torch.arange(sink_len, dtype=torch.long).view(1, 1, -1).expand(n_l, n_h, -1)
+    top = torch.topk(sc[..., sink_len:].float().cpu(), k=m, dim=-1).indices.sort(dim=-1).values + sink_len
+    idx = torch.cat([sink_idx, top], dim=-1).to(k.device)  # [L, H_kv, sink_len + m]
+    gidx = idx.unsqueeze(-1).expand(-1, -1, -1, int(k.shape[3]))
+    k_c = torch.gather(k, 2, gidx).contiguous()
+    v_c = torch.gather(v, 2, gidx).contiguous()
+    return (k_c, v_c, sink_len + m), mem_len
+
+
 # --------------------------------------------------------------------------- masked-KV attention
 
 MASKED_SDPA = "atlas_masked_sdpa"
@@ -153,6 +187,68 @@ class _KvMaskState:
 
 
 _KV_MASK: contextvars.ContextVar[_KvMaskState | None] = contextvars.ContextVar("atlas_kv_mask", default=None)
+
+
+@dataclass
+class _KvAttnScoreState:
+    owner: Any  # the recorded model's config object (identity-checked per call)
+    mem_len: int  # record max attention onto memory slots [0, mem_len)
+    max_attn: list[Any]  # per layer: [H_kv, mem_len] fp32 running max (None until touched)
+    q_block: int = 64
+
+
+_KV_ATTN_SCORE: contextvars.ContextVar[_KvAttnScoreState | None] = contextvars.ContextVar(
+    "atlas_kv_attn_score", default=None
+)
+
+
+def _record_kv_attention(
+    state: _KvAttnScoreState, module: Any, query: Any, key: Any, attention_mask: Any, scaling: float | None
+) -> None:
+    """Exact fp32 softmax (bounded query blocks, grouped bmm: K is never copied across the GQA group);
+    running max over queries and the group. Honors `attention_mask` (bool or additive float, broadcast
+    over heads or per query head); with no mask, the bottom-right causal mask is applied."""
+    import torch
+
+    if module.config is not state.owner:
+        raise RuntimeError("record_kv_attention is active for a different model")
+    if _KV_MASK.get() is not None:
+        raise RuntimeError("record_kv_attention cannot run while kv_mask is active")
+    if int(key.shape[2]) < state.mem_len:
+        return
+    with torch.no_grad():
+        h_q, t_q, head_d = int(query.shape[1]), int(query.shape[2]), int(query.shape[3])
+        h_kv, t_k = int(key.shape[1]), int(key.shape[2])
+        n_rep = h_q // h_kv
+        scale = float(scaling) if scaling is not None else head_d ** -0.5
+        if attention_mask is not None and (attention_mask.dim() != 4 or int(attention_mask.shape[1]) not in (1, h_q)):
+            raise RuntimeError(f"record_kv_attention: unsupported attention_mask shape {tuple(attention_mask.shape)}")
+        k_t = key[0].float().transpose(-1, -2)  # [H_kv, D, T_k]
+        cols = torch.arange(t_k, device=query.device)
+        for s in range(0, t_q, state.q_block):
+            e = min(s + state.q_block, t_q)
+            q_flat = query[0, :, s:e, :].float().reshape(h_kv, n_rep * (e - s), head_d)
+            logits = (torch.bmm(q_flat, k_t) * scale).view(h_kv, n_rep, e - s, t_k)
+            if attention_mask is None:
+                rows = torch.arange(s, e, device=query.device)
+                allowed = cols.view(1, -1) <= (t_k - t_q) + rows.view(-1, 1)  # bottom-right causal
+                logits = logits.masked_fill(~allowed, float("-inf"))
+                del rows, allowed
+            else:
+                m_tile = attention_mask[0]
+                m_tile = (m_tile if int(m_tile.shape[1]) == 1 else m_tile[:, s:e])[..., :t_k]
+                m_tile = m_tile.reshape(h_kv, n_rep, *m_tile.shape[1:]) if int(m_tile.shape[0]) == h_q > 1                     else m_tile.unsqueeze(0)  # [H_kv, n_rep, Bq|1, T_k] or [1, 1, Bq|1, T_k]
+                if m_tile.dtype == torch.bool:
+                    logits = logits.masked_fill(~m_tile, float("-inf"))
+                else:  # additive float mask
+                    logits = logits + m_tile.float()
+                del m_tile
+            probs = torch.nan_to_num(torch.softmax(logits, dim=-1)[..., : state.mem_len], nan=0.0)
+            chunk_max = probs.amax(dim=(1, 2))  # [H_kv, mem_len]
+            prev = state.max_attn[module.layer_idx]
+            state.max_attn[module.layer_idx] = chunk_max if prev is None else torch.maximum(prev, chunk_max)
+            del q_flat, logits, probs, chunk_max
+        del k_t
 
 
 def _masked_sdpa_forward(
@@ -175,6 +271,9 @@ def _masked_sdpa_forward(
     import torch.nn.functional as F
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
+    score_state = _KV_ATTN_SCORE.get()
+    if score_state is not None:
+        _record_kv_attention(score_state, module, query, key, attention_mask, scaling)
     state = _KV_MASK.get()
     if state is None:
         if query.is_cuda:
@@ -488,6 +587,22 @@ class NativeKvReader:
             yield
         finally:
             _KV_MASK.reset(token)
+
+    @contextlib.contextmanager
+    def record_kv_attention(self, mem_len: int, *, q_block: int = 64) -> Any:
+        """Within the block, every attention call records the exact fp32 max attention probability
+        (over queries and each kv_head's query group) onto memory slots [0, mem_len). Yields the
+        per-layer list of [n_kv_heads, mem_len] tensors (None for layers never run)."""
+        if self.model.config._attn_implementation != MASKED_SDPA:
+            raise RuntimeError(f"model attention is {self.model.config._attn_implementation!r}, not {MASKED_SDPA!r}")
+        if int(mem_len) < 1 or int(q_block) < 1:
+            raise ValueError("mem_len and q_block must be positive")
+        acc: list[Any] = [None] * self.n_layers
+        token = _KV_ATTN_SCORE.set(_KvAttnScoreState(self.model.config, int(mem_len), acc, int(q_block)))
+        try:
+            yield acc
+        finally:
+            _KV_ATTN_SCORE.reset(token)
 
     def close(self) -> None:
         """Release all live CUDA tensor and model references (caller owns empty_cache)."""
@@ -813,6 +928,108 @@ class NativeKvReader:
             )
             k, v = self._stack_cache(out.past_key_values)
         return k.contiguous(), v.contiguous(), n_tokens
+
+    def exact_corpus_bank_with_surprisal(
+        self, texts: Sequence[str], *, max_total_tokens: int = 4096, lm_head_chunk: int = 128,
+        checkpoint_fn: Any = None,
+    ) -> tuple[tuple[Any, Any, int], Any, Any]:
+        """`exact_corpus_bank` plus free token self-surprisal from the same prefill.
+
+        surp[t] = -log p(token_t | tokens_<t) as fp32 CPU [n_tokens] (surp[0] = 0). lm_head runs on
+        `lm_head_chunk` rows at a time, so no [1, T, V] logits tensor is ever allocated; surprisal
+        stays on device and is copied to CPU once at the end. Returns ((k, v, n_tokens), surp, cpu_ids).
+        """
+        import torch
+        import torch.nn.functional as F
+
+        if isinstance(lm_head_chunk, bool) or not isinstance(lm_head_chunk, int) or lm_head_chunk < 1:
+            raise ValueError("lm_head_chunk must be a positive integer")
+        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
+        n_tokens = int(cpu_ids.shape[1])
+        joint = cpu_ids.to(device=self.device)
+        positions = torch.arange(n_tokens, dtype=torch.long, device=self.device).unsqueeze(0)
+        surp = torch.zeros(n_tokens, dtype=torch.float32, device=self.device)
+        with torch.inference_mode():
+            out = self.model.model(
+                input_ids=joint,
+                attention_mask=None,
+                position_ids=positions,
+                cache_position=positions[0],
+                use_cache=True,
+            )
+            hidden = out.last_hidden_state[0, :-1, :]
+            for s in range(0, n_tokens - 1, lm_head_chunk):
+                e = min(s + lm_head_chunk, n_tokens - 1)
+                logits = self.model.lm_head(hidden[s:e]).float()
+                surp[s + 1 : e + 1] = F.cross_entropy(logits, joint[0, s + 1 : e + 1], reduction="none")
+                del logits
+                if checkpoint_fn is not None:
+                    if str(self.device).startswith("cuda"):
+                        torch.cuda.synchronize()
+                    checkpoint_fn("surprisal_lm_head")
+            k, v = self._stack_cache(out.past_key_values)
+            del out, hidden
+            surp_cpu = surp.cpu()
+            del surp
+        return (k.contiguous(), v.contiguous(), n_tokens), surp_cpu, cpu_ids
+
+    def score_kvzip_attention(
+        self,
+        bank: tuple[Any, Any, int],
+        *,
+        corpus_ids: Any | None = None,
+        prompt: str = "Repeat all records above verbatim:\n",
+        repeat_chunk: int = 128,
+        checkpoint_fn: Any = None,
+        max_total_tokens: int | None = None,
+    ) -> Any:
+        """Query-blind KVzip-style slot importance: [n_layers, n_kv_heads, mem_len] fp32 CPU.
+
+        Feeds `prompt` (+ the corpus body `corpus_ids[:, sink_len:]` teacher-forced, when given) onto
+        a clone of `bank` in `repeat_chunk` chunks, recording the max attention every memory slot
+        receives from any probe query. The bank itself is never modified.
+        """
+        import torch
+
+        if isinstance(repeat_chunk, bool) or not isinstance(repeat_chunk, int) or repeat_chunk < 1:
+            raise ValueError("repeat_chunk must be a positive integer")
+        probe = self.tokenizer(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"]
+        if corpus_ids is not None:
+            probe = torch.cat([probe, corpus_ids[:, self.sink_len :].to(device=probe.device, dtype=probe.dtype)], dim=1)
+        probe_len = int(probe.shape[1])
+        if probe_len == 0:
+            raise ValueError("empty KVzip probe")
+        mem_in = int(bank[2])
+        self._check_seq_limit(mem_in + probe_len, max_total_tokens)
+        probe = probe.to(self.device)
+        with torch.inference_mode():
+            cache = self._build_dynamic_cache(bank[0], bank[1])
+            cur = mem_in
+            with self.record_kv_attention(mem_in) as acc:
+                for s in range(0, probe_len, repeat_chunk):
+                    chunk = probe[:, s : s + repeat_chunk]
+                    n = int(chunk.shape[1])
+                    cache_positions = torch.arange(cur, cur + n, dtype=torch.long, device=self.device)
+                    out = self.model.model(  # unpadded chunk: no all-ones mask (avoids a mask-builder host sync)
+                        input_ids=chunk,
+                        attention_mask=None,
+                        position_ids=cache_positions.unsqueeze(0),
+                        cache_position=cache_positions,
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    cache = out.past_key_values
+                    cur += n
+                    if checkpoint_fn is not None:
+                        if str(self.device).startswith("cuda"):
+                            torch.cuda.synchronize()
+                        checkpoint_fn("kvzip_score")
+            if any(a is None for a in acc):
+                raise RuntimeError("KVzip scoring did not reach every layer")
+            del cache, out  # free the probe cache before the CPU copy of the scores
+            scores = torch.stack([a.cpu() for a in acc], dim=0)
+            del acc
+        return scores
 
     def _check_seq_limit(self, total_len: int, max_total_tokens: int | None = None) -> None:
         """Refuse (before any cache clone) a continuation past the caller budget or the model position limit."""
@@ -1620,18 +1837,24 @@ class NativeKvReader:
         checkpoint_fn: Any | None,
         label: str,
         stop_after_ids: frozenset[int] = frozenset(),
+        cache_len: int | None = None,
     ) -> list[int]:
         """Chunked device-resident greedy decode: one host sync per chunk, all stop IDs checked.
 
         The seed token counts toward the first chunk; the stop check and thermal checkpoint run
         after EVERY chunk, including EOS and 1-token runs. `stop_after_ids` end decoding AFTER
         emitting the token (inclusive stop, e.g. newline tokens); stop IDs are never emitted.
+        `cache_len` (physical cache length) is only needed when it differs from the RoPE
+        position `base_len`, e.g. for a compacted bank that keeps its original positions.
         """
         import torch
 
         gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
         gen_buf[0] = first_tok[0, 0]
         pos_grid = torch.arange(base_len, base_len + max_new_tokens, dtype=torch.long, device=self.device)
+        cache_grid = None
+        if cache_len is not None and int(cache_len) != int(base_len):
+            cache_grid = torch.arange(int(cache_len), int(cache_len) + max_new_tokens, dtype=torch.long, device=self.device)
         stop_set = set(self.stop_ids)
         emitted: list[int] = []
         stopped = False
@@ -1643,12 +1866,14 @@ class NativeKvReader:
             chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
             for s_i in range(max(1, chunk_start), chunk_end):
                 pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
+                extra = {} if cache_grid is None else {"cache_position": cache_grid[s_i - 1 : s_i]}
                 out_t = self.model.model(
                     input_ids=next_tok,
                     attention_mask=None,
                     position_ids=pos_t,
                     past_key_values=cache,
                     use_cache=True,
+                    **extra,
                 )
                 cache = out_t.past_key_values
                 next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)

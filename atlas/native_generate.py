@@ -20,6 +20,7 @@ def generate_from_bank(
     decode_chunk: int = 4,
     checkpoint_fn: Any | None = None,
     stop_at_newline: bool = False,
+    position_offset: int | None = None,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -30,6 +31,8 @@ def generate_from_bank(
     positions and compute budget. Neither writes into the shared world.
     `stop_at_newline` ends decoding on the first newline-bearing token and keeps
     only the text before the newline (short-answer mode).
+    `position_offset` sets the RoPE position of the first prompt token independently of the
+    physical cache length (a compacted bank keeps its original positions); default mem_len.
     """
     import torch
 
@@ -51,6 +54,9 @@ def generate_from_bank(
     mask_len = active_kv_mask_len()
     if mask_len is not None and mask_len != mem_len:
         raise ValueError(f"active kv_mask covers {mask_len} memory slots, bank has {mem_len}")
+    pos_base = mem_len if position_offset is None else int(position_offset)
+    if pos_base < mem_len:
+        raise ValueError("position_offset must be >= memory length")
     ids = reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")["input_ids"].to(reader.device)
     q_len = int(ids.shape[1])
     if q_len == 0:
@@ -58,11 +64,12 @@ def generate_from_bank(
 
     with torch.inference_mode():
         cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
-        base_len = mem_len + q_len
+        cache_len, pos_end = mem_len + q_len, pos_base + q_len
         out = reader.model.model(
             input_ids=ids,
-            attention_mask=torch.ones((1, base_len), dtype=torch.long, device=reader.device),
-            position_ids=torch.arange(mem_len, base_len, device=reader.device).unsqueeze(0),
+            attention_mask=torch.ones((1, cache_len), dtype=torch.long, device=reader.device),
+            position_ids=torch.arange(pos_base, pos_end, dtype=torch.long, device=reader.device).unsqueeze(0),
+            cache_position=torch.arange(mem_len, cache_len, dtype=torch.long, device=reader.device),
             past_key_values=cache,
             use_cache=True,
         )
@@ -77,21 +84,24 @@ def generate_from_bank(
             emb = h if update == "feedback" else pause
             out = reader.model.model(
                 inputs_embeds=emb,
-                attention_mask=torch.ones((1, base_len + 1), dtype=torch.long, device=reader.device),
-                position_ids=torch.tensor([[base_len]], dtype=torch.long, device=reader.device),
+                attention_mask=None,  # unpadded 1-token cached step: no all-ones mask (no host sync)
+                position_ids=torch.tensor([[pos_end]], dtype=torch.long, device=reader.device),
+                cache_position=torch.tensor([cache_len], dtype=torch.long, device=reader.device),
                 past_key_values=out.past_key_values,
                 use_cache=True,
             )
-            base_len += 1
+            cache_len += 1
+            pos_end += 1
             if checkpoint_fn is not None:
                 checkpoint_fn("native_latent_step")
         first = reader.model.lm_head(out.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
-        decode_args = (out.past_key_values, first, base_len, max_new_tokens, decode_chunk,
+        decode_args = (out.past_key_values, first, pos_end, max_new_tokens, decode_chunk,
                        checkpoint_fn, "native_free_decode")
+        # cache_len only differs from pos_end for offset (compacted) banks; omitted otherwise.
+        decode_kw: dict[str, Any] = {} if cache_len == pos_end else {"cache_len": cache_len}
         if stop_at_newline:
-            emitted = reader._greedy_decode(*decode_args, stop_after_ids=reader.newline_token_ids)
-        else:
-            emitted = reader._greedy_decode(*decode_args)
+            decode_kw["stop_after_ids"] = reader.newline_token_ids
+        emitted = reader._greedy_decode(*decode_args, **decode_kw)
         text = reader.tokenizer.decode(emitted, skip_special_tokens=True)
     newline = stop_at_newline and "\n" in text
     text = text.split("\n", 1)[0].strip() if newline else text.strip()
