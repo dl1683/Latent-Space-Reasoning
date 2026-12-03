@@ -650,14 +650,37 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
     cap = None if (max_per_source is None or int(max_per_source) < 1) else int(max_per_source)
     h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))
     if salient_out.get("g_fenced"):
-        return (tuple(p for p, _, _ in h1[:k]), tuple(r for _, r, _ in h1[:k]),
-                tuple(float(s) for _, _, s in h1[:k]), 0)
+        if cap is None:
+            out = h1[:k]
+        else:
+            out = []
+            overflow: list[tuple[Pointer, str, float]] = []
+            source_counts: dict[str, int] = {}
+            for item in h1:
+                if len(out) >= k:
+                    break
+                source_id = item[0].source_id
+                if source_counts.get(source_id, 0) < cap:
+                    out.append(item)
+                    source_counts[source_id] = source_counts.get(source_id, 0) + 1
+                else:
+                    overflow.append(item)
+            if len(out) < k:
+                out.extend(overflow[: k - len(out)])
+        return (tuple(p for p, _, _ in out), tuple(r for _, r, _ in out),
+                tuple(float(s) for _, _, s in out), 0)
     q2 = min(max(int(hop2_quota), 0), k)
     n1 = k - q2
-    out = list(h1[:n1])
+    out: list[tuple[Pointer, str, float]] = []
     src_counts: dict[str, int] = {}
-    for p, _, _ in out:
-        src_counts[p.source_id] = src_counts.get(p.source_id, 0) + 1
+    overflow_h1_head: list[tuple[Pointer, str, float]] = []
+    for item in h1[:n1]:
+        source_id = item[0].source_id
+        if cap is not None and src_counts.get(source_id, 0) >= cap:
+            overflow_h1_head.append(item)
+            continue
+        out.append(item)
+        src_counts[source_id] = src_counts.get(source_id, 0) + 1
     hop1_ids = {p.unit_id for p in hop1_res.pointers}
     score = dict(zip(salient_out["unit_ids"], np.asarray(salient_out["hop2_scores"]).tolist()))
     scored_bind = dict(zip(salient_out["unit_ids"], np.asarray(salient_out["bindings"]).tolist()))
@@ -689,6 +712,10 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
         out.append(item)
         src_counts[item[0].source_id] = src_counts.get(item[0].source_id, 0) + 1
     if len(out) < k and cap is not None:
+        for item in overflow_h1_head:
+            if len(out) >= k:
+                break
+            out.append(item)
         for item in overflow_h2:
             if len(out) >= k or added >= q2:
                 break

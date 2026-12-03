@@ -257,6 +257,54 @@ class SalientTests(unittest.TestCase):
         ptrs, roles, scores, added = merge_salient_hop2(h1, dict(sal, g_fenced=True), pmap, k=10, hop2_quota=3)
         self.assertEqual((added, ptrs, roles, scores), (0, h1.pointers, h1.pointer_roles, h1.pointer_scores))
 
+    def test_merge_salient_hop2_caps_initial_hop1_and_fenced_results(self) -> None:
+        def ptr(uid: int, source: str) -> Pointer:
+            return Pointer(uid, source, "v", 0, 10, "a" * 64, 0, 0)
+
+        pmap = {0: ptr(0, "a"), 1: ptr(1, "a"), 2: ptr(2, "b"), 3: ptr(3, "c"), 4: ptr(4, "d")}
+        h1 = SimpleNamespace(
+            pointers=tuple(pmap[u] for u in range(4)),
+            pointer_roles=("direct",) * 4,
+            pointer_scores=(1.0, 0.9, 0.8, 0.7),
+        )
+        uids = list(pmap)
+        hop2_scores = np.zeros(len(uids), np.float32)
+        hop2_scores[4] = 0.95
+        sal = {
+            "unit_ids": uids,
+            "hop2_scores": hop2_scores,
+            "bindings": [pmap[u].binding_sha256 for u in uids],
+            "ranked_hop2": [4, 0, 1, 2, 3],
+        }
+
+        ptrs, roles, _, added = merge_salient_hop2(
+            h1, sal, pmap, k=4, hop2_quota=1, max_per_source=1
+        )
+        self.assertEqual([p.unit_id for p in ptrs], [0, 2, 4, 3])
+        self.assertEqual(roles, ("direct", "direct", "hop2", "direct"))
+        self.assertEqual(added, 1)
+        self.assertEqual(len({p.source_id for p in ptrs}), 4)
+
+        # A fenced G must still source-cap the hop-1 prefix and pull a later diverse pointer.
+        ptrs, roles, _, added = merge_salient_hop2(
+            h1, dict(sal, g_fenced=True), pmap, k=3, hop2_quota=1, max_per_source=1
+        )
+        self.assertEqual([p.unit_id for p in ptrs], [0, 2, 3])
+        self.assertEqual(roles, ("direct",) * 3)
+        self.assertEqual(added, 0)
+
+        # If the only available source overflows the cap, backfill from it when fewer than k
+        # source-capped candidates exist.
+        only_a = SimpleNamespace(
+            pointers=(pmap[0], pmap[1]),
+            pointer_roles=("direct", "direct"),
+            pointer_scores=(1.0, 0.9),
+        )
+        ptrs, _, _, _ = merge_salient_hop2(
+            only_a, dict(sal, g_fenced=True), pmap, k=3, max_per_source=1
+        )
+        self.assertEqual([p.unit_id for p in ptrs], [0, 1])
+
     def test_compile_world_state_persistence_and_v1_compat(self) -> None:
         bank, act, enc = build(corpus())
         self.assertEqual((bank.r_slots, bank.metadata()["r_slots"], bank.g_slots_q.shape), (0, 0, (16, 0, DIM)))
