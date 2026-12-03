@@ -7,7 +7,7 @@ Docs 2-3), revision (Doc 0 cap superseded by Doc 5; Doc 6 unrelated site update)
 another, so grading (gold present, no distractor/stale present) and donor pull are unconfounded.
 
 Arms on the same immutable C (one joint exact prefill, never truncated):
-exact_C | C_plus_discrete_summary | C_plus_inert_suffix | C_plus_soft_G | C_plus_swapped_G
+exact_C | C_plus_discrete_summary | C_plus_neutral_input_continuation | C_plus_soft_G | C_plus_swapped_G
 (world i+1's recorded soft embeds replayed onto world i). All answers: `generate_from_bank`
 greedy, newline stop, 24 tokens, no-think chat tail, identical question text across arms.
 
@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import hashlib
 import json
 from pathlib import Path
 import random
 import re
+import struct
 import time
 from typing import Any, Callable, Sequence
 
@@ -38,7 +40,8 @@ SNAPSHOTS = {
 SEED = 20261203
 N_WORLDS = 12
 KINDS = ("multihop", "revision", "control")
-ARMS = ("exact_C", "C_plus_discrete_summary", "C_plus_inert_suffix", "C_plus_soft_G", "C_plus_swapped_G")
+ARMS = ("exact_C", "C_plus_discrete_summary", "C_plus_neutral_input_continuation", "C_plus_soft_G",
+        "C_plus_swapped_G")
 WRITER_PROMPT = (
     "Consolidated working notes for the memos above (resolve every cross-document link and keep "
     "only the latest superseding figures):\n"
@@ -185,6 +188,21 @@ def _checksum(bank: Any) -> tuple[float, float, tuple[int, ...]]:
     return float(k.sum(dtype=torch.float32)), float(v.sum(dtype=torch.float32)), tuple(k.shape)
 
 
+def _token_ids_sha256(ids: Any) -> str:
+    """Hash a canonical token-ID stream with a versioned, endian-stable encoding."""
+    import torch
+
+    values = ids.detach().to(device="cpu", dtype=torch.int64).contiguous().view(-1).tolist()
+    h = hashlib.sha256(b"latent-atlas-token-ids-v1\0")
+    h.update(struct.pack("<Q", len(values)))
+    for token_id in values:
+        value = int(token_id)
+        if value < 0:
+            raise ValueError(f"token IDs must be nonnegative, got {value}")
+        h.update(struct.pack("<Q", value))
+    return h.hexdigest()
+
+
 def _check_same_c(a: Sequence[Any], b: Sequence[Any], label: str) -> None:
     """Fail closed if a rebuilt C differs from the original (shape exact, finite sums within CHECKSUM_REL_TOL)."""
     import math
@@ -210,16 +228,15 @@ def gate1_token_parity(reader: Any, worlds: Sequence[dict[str, Any]], max_total_
         overflow_refused = False
     except ValueError:
         overflow_refused = True
-    sink = enc(CHAT_SINK_PREFIX, True)
+    sink = list(enc(CHAT_SINK_PREFIX, True))
     nl = enc("\n", False)
     exact_ok = writer_ok = g_ok = template_ok = True
     lens = []
     for w in worlds:
         body = "".join(f"- {d}\n" for d in w["docs"])
-        joint = list(sink)
-        for d in w["docs"]:
-            joint += enc(f"{CHAT_SINK_PREFIX}- {d}\n", True)[len(sink) :]
+        joint = list(enc(CHAT_SINK_PREFIX + body, True))
         lens.append(len(joint))
+        exact_ok &= joint[: len(sink)] == sink
         writer_ok &= enc(CHAT_SINK_PREFIX + body + WRITER_PROMPT, True) == joint + enc(WRITER_PROMPT, False)
         for q in w["questions"]:
             sfx = exact_suffix(q["q"])
@@ -271,10 +288,18 @@ def gate2_latent_parity(reader: Any, world: dict[str, Any], cfg: dict[str, Any],
 
 def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], max_total_tokens: int, pace: Any) -> dict[str, Any]:
     """Arms 1-4 on one immutable C; returns preds, soft recorded embeds (CPU) and bank sizes."""
+    source_ids = reader.strict_exact_prefix_ids(world["docs"], max_total_tokens=max_total_tokens)
+    source_token_count = int(source_ids.shape[1])
+    source_token_ids_sha256 = _token_ids_sha256(source_ids)
+    del source_ids
     c = reader.exact_corpus_bank(world["docs"], max_total_tokens=max_total_tokens)
+    if source_token_count != int(c[2]):
+        raise RuntimeError("canonical source token stream length changed between receipt hash and corpus prefill")
     preds = {"exact_C": _answers(reader, c, world, exact_suffix, pace)}
-    out: dict[str, Any] = {"c_tokens": c[2], "c_mib": _mib(c), "c_checksum": _checksum(c)}
-    for arm, mode in (("C_plus_discrete_summary", "discrete"), ("C_plus_inert_suffix", "inert"), ("C_plus_soft_G", "soft")):
+    out: dict[str, Any] = {"c_tokens": c[2], "source_token_ids_sha256": source_token_ids_sha256,
+                           "c_mib": _mib(c), "c_checksum": _checksum(c)}
+    for arm, mode in (("C_plus_discrete_summary", "discrete"),
+                      ("C_plus_neutral_input_continuation", "neutral"), ("C_plus_soft_G", "soft")):
         g, meta = reader.consolidate_bank(c, WRITER_PROMPT, mode=mode, checkpoint_fn=pace, **cfg)
         preds[arm] = _answers(reader, g, world, g_suffix, pace)
         if mode == "discrete":
@@ -290,14 +315,22 @@ def eval_world_phase_a(reader: Any, world: dict[str, Any], cfg: dict[str, Any], 
 
 def eval_world_phase_b(reader: Any, world: dict[str, Any], donor_embeds: Any, cfg: dict[str, Any], max_total_tokens: int, pace: Any) -> dict[str, Any]:
     """Arm 5: donor world's recorded soft embeds replayed onto this world's rebuilt C + writer prompt."""
+    source_ids = reader.strict_exact_prefix_ids(world["docs"], max_total_tokens=max_total_tokens)
+    source_token_count = int(source_ids.shape[1])
+    source_token_ids_sha256 = _token_ids_sha256(source_ids)
+    del source_ids
     c = reader.exact_corpus_bank(world["docs"], max_total_tokens=max_total_tokens)
+    c_tokens = int(c[2])
+    if source_token_count != c_tokens:
+        raise RuntimeError("canonical source token stream length changed between receipt hash and corpus prefill")
     c_checksum = _checksum(c)
     g, _ = reader.consolidate_bank(c, WRITER_PROMPT, mode="replay", n_steps=cfg["n_steps"],
                                    replay_embeds=donor_embeds, checkpoint_fn=pace)
     del c
     preds = _answers(reader, g, world, g_suffix, pace)
     del g
-    return {"preds": preds, "c_checksum": c_checksum}
+    return {"preds": preds, "c_checksum": c_checksum, "source_token_ids_sha256": source_token_ids_sha256,
+            "c_tokens": c_tokens}
 
 
 def _bootstrap(a: Sequence[float], b: Sequence[float], n_boot: int = 10000) -> dict[str, float]:
@@ -397,7 +430,8 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                 for arm, p in res["preds"].items():
                     preds[arm].append(p)
                 recorded.append(res["recorded_embeds"])
-                sizes.append({"c_tokens": res["c_tokens"], "c_mib": res["c_mib"], "cg_mib": res["cg_mib"], "c_checksum": res["c_checksum"]})
+                sizes.append({"c_tokens": res["c_tokens"], "source_token_ids_sha256": res["source_token_ids_sha256"],
+                              "c_mib": res["c_mib"], "cg_mib": res["cg_mib"], "c_checksum": res["c_checksum"]})
                 summaries.append(res["discrete_text"])
                 res = None
                 gc.collect()
@@ -407,6 +441,9 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
                     res_b = eval_world_phase_b(reader, w, recorded[(i + 1) % n_worlds], cfg, max_total_tokens, pace)
                 preds["C_plus_swapped_G"].append(res_b["preds"])
                 _check_same_c(sizes[i]["c_checksum"], res_b["c_checksum"], f"world{i}_b")
+                if (sizes[i]["source_token_ids_sha256"] != res_b["source_token_ids_sha256"]
+                        or sizes[i]["c_tokens"] != res_b["c_tokens"]):
+                    raise RuntimeError(f"canonical source token stream changed at world{i}_b")
                 sizes[i]["swap_c_identical"] = True
                 res_b = None
                 gc.collect()

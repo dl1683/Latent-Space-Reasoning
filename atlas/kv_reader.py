@@ -777,22 +777,7 @@ class NativeKvReader:
         self, texts: Sequence[str], *, max_total_tokens: int
     ) -> tuple[Any, Any, int]:
         """Build exact corpus K/V from one bounded, non-truncating canonical token stream."""
-        import torch
-
-        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
-        n_tokens = int(cpu_ids.shape[1])
-        ids = cpu_ids.to(device=self.device)
-        positions = torch.arange(n_tokens, dtype=torch.long, device=self.device).unsqueeze(0)
-        with torch.inference_mode():
-            out = self.model.model(
-                input_ids=ids,
-                attention_mask=torch.ones_like(ids),
-                position_ids=positions,
-                cache_position=positions[0],
-                use_cache=True,
-            )
-            k, v = self._stack_cache(out.past_key_values)
-        return k.contiguous(), v.contiguous(), n_tokens
+        return self.exact_corpus_bank(texts, max_total_tokens=max_total_tokens)
 
     def exact_prefix_bank(self, texts: Sequence[str], *, max_length: int = 256) -> tuple[Any, Any, int]:
         """Legacy per-unit-truncating upper bound; use strict_exact_prefix_bank for exact C."""
@@ -808,24 +793,23 @@ class NativeKvReader:
     # ------------------------------------------------------------- corpus bank + consolidation
 
     def exact_corpus_bank(self, texts: Sequence[str], *, max_total_tokens: int = 4096) -> tuple[Any, Any, int]:
-        """One joint prefill over sink + every '- text\\n' doc, never truncated (overflow raises)."""
+        """One bounded prefill over the canonical sink + bullet-unit serialization; never truncates."""
         import torch
 
-        parts = [self.sink_ids[0]]
-        for text in texts:
-            ids = self.tokenizer(
-                f"{self.sink_prefix}- {text}\n", add_special_tokens=True, truncation=False, return_tensors="pt"
-            )["input_ids"].to(self.device)
-            if int(ids.shape[1]) <= self.sink_len or not torch.equal(ids[0, : self.sink_len], self.sink_ids[0]):
-                raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of doc prompt.")
-            parts.append(ids[0, self.sink_len :])
-        joint = torch.cat(parts).unsqueeze(0)
-        if int(joint.shape[1]) > int(max_total_tokens):
-            raise ValueError(f"corpus is {int(joint.shape[1])} tokens > max_total_tokens={int(max_total_tokens)}")
+        cpu_ids = self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens)
+        n_tokens = int(cpu_ids.shape[1])
+        joint = cpu_ids.to(device=self.device)
+        positions = torch.arange(n_tokens, dtype=torch.long, device=self.device).unsqueeze(0)
         with torch.inference_mode():
-            out = self.model.model(input_ids=joint, use_cache=True)
+            out = self.model.model(
+                input_ids=joint,
+                attention_mask=torch.ones_like(joint),
+                position_ids=positions,
+                cache_position=positions[0],
+                use_cache=True,
+            )
             k, v = self._stack_cache(out.past_key_values)
-        return k.contiguous(), v.contiguous(), int(joint.shape[1])
+        return k.contiguous(), v.contiguous(), n_tokens
 
     def continue_from_bank(
         self, bank: tuple[Any, Any, int], *, input_ids: Any = None, inputs_embeds: Any = None
@@ -838,13 +822,15 @@ class NativeKvReader:
         n_new = int(input_ids.shape[1] if input_ids is not None else inputs_embeds.shape[1])
         mem_len = int(bank[2])
         new_len = mem_len + n_new
+        cache_positions = torch.arange(mem_len, new_len, dtype=torch.long, device=self.device)
         with torch.inference_mode():
             cache = self._build_dynamic_cache(bank[0], bank[1])
             out = self.model.model(
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,
                 attention_mask=torch.ones((1, new_len), dtype=torch.long, device=self.device),
-                position_ids=torch.arange(mem_len, new_len, dtype=torch.long, device=self.device).unsqueeze(0),
+                position_ids=cache_positions.unsqueeze(0),
+                cache_position=cache_positions,
                 past_key_values=cache,
                 use_cache=True,
             )
@@ -898,20 +884,23 @@ class NativeKvReader:
         temperature: float = 0.7,
         top_k: int = 64,
         replay_embeds: Any = None,
-        inert_token_text: str = " .",
         checkpoint_fn: Any = None,
     ) -> tuple[tuple[Any, Any, int], dict[str, Any]]:
-        """Append writer prompt + exactly `n_steps` consolidation positions to a clone of `bank`.
+        """Append writer prompt + exactly n_steps consolidation positions to a clone of bank.
 
         soft: each step feeds the temperature/top-k convex combination of input embeddings
-        (recorded as `meta["recorded_embeds"]` [1, n_steps, H] on CPU). discrete: greedy tokens.
-        inert: one repeated filler token. replay: feeds given embeds in one batched prefill.
-        Special/chat-control tokens are masked, so no mode can terminate early.
+        (recorded as a [1, n_steps, H] CPU tensor). discrete: greedy tokens. neutral: zero input
+        embeddings at every suffix position. They still attend to C and form target-conditioned
+        deeper-layer K/V; this is a neutral-input continuation control, not a no-computation or
+        no-position-effect control. replay feeds given embeds in one batched prefill. Special/chat
+        control tokens are masked, so no mode can terminate early.
         """
         import torch
 
-        if mode not in ("soft", "discrete", "inert", "replay"):
-            raise ValueError(f"mode must be soft|discrete|inert|replay, got {mode!r}")
+        if mode == "inert":  # compatibility alias; this arm is not computationally inert
+            mode = "neutral"
+        if mode not in ("soft", "discrete", "neutral", "replay"):
+            raise ValueError(f"mode must be soft|discrete|neutral|replay, got {mode!r}")
         if int(n_steps) < 1 or not float(temperature) > 0.0 or int(top_k) < 1:
             raise ValueError("need n_steps >= 1, temperature > 0, top_k >= 1")
         n_steps = int(n_steps)
@@ -929,10 +918,12 @@ class NativeKvReader:
         def _step(cache: Any, cur: int, n: int, **inp: Any) -> Any:
             # 1-token cached steps need no mask (avoids the per-token padding-mask host sync).
             mask = None if n == 1 else torch.ones((1, cur + n), dtype=torch.long, device=self.device)
+            cache_positions = torch.arange(cur, cur + n, dtype=torch.long, device=self.device)
             return self.model.model(
                 **inp,
                 attention_mask=mask,
-                position_ids=torch.arange(cur, cur + n, dtype=torch.long, device=self.device).unsqueeze(0),
+                position_ids=cache_positions.unsqueeze(0),
+                cache_position=cache_positions,
                 past_key_values=cache,
                 use_cache=True,
             )
@@ -987,13 +978,10 @@ class NativeKvReader:
                     ids_list = torch.cat(emitted, dim=1)[0].cpu().tolist()
                     meta["emitted_ids"] = ids_list
                     meta["discrete_text"] = self.tokenizer.decode(ids_list, skip_special_tokens=False)
-            elif mode == "inert":
-                filler = self.tokenizer(inert_token_text, add_special_tokens=False)["input_ids"]
-                if not filler:
-                    raise ValueError("inert_token_text tokenizes to nothing")
-                meta["inert_token_id"] = int(filler[0])
-                rep = torch.full((1, n_steps), int(filler[0]), dtype=torch.long, device=self.device)
-                cache = _step(cache, cur_len, n_steps, input_ids=rep).past_key_values
+            elif mode == "neutral":
+                neutral = torch.zeros((1, n_steps, self.hidden_size), dtype=self.dtype, device=self.device)
+                meta["neutral_input_rms"] = 0.0
+                cache = _step(cache, cur_len, n_steps, inputs_embeds=neutral).past_key_values
                 cur_len += n_steps
             else:
                 emb = replay_embeds.to(device=self.device, dtype=self.dtype)

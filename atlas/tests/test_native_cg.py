@@ -1,6 +1,8 @@
 """CPU checks for native corpus-bank consolidation (tiny random Qwen3 + char tokenizer; no downloads)."""
 import json
+import hashlib
 import re
+import struct
 import unittest
 from unittest import mock
 
@@ -73,6 +75,15 @@ DOCS = ["Project A is run by Mara.", "Mara holds code KX-1234.", "Cap is $40,100
 
 
 class TestNativeCG(unittest.TestCase):
+    def test_source_token_ids_sha256_is_versioned_and_sensitive(self):
+        ids = torch.tensor([[1, 42, 2]], dtype=torch.long)
+        expected = hashlib.sha256(
+            b"latent-atlas-token-ids-v1\0" + struct.pack("<Q", 3)
+            + struct.pack("<Q", 1) + struct.pack("<Q", 42) + struct.pack("<Q", 2)
+        ).hexdigest()
+        self.assertEqual(P._token_ids_sha256(ids), expected)
+        self.assertNotEqual(P._token_ids_sha256(ids), P._token_ids_sha256(torch.tensor([[1, 42, 3]])))
+
     @classmethod
     def setUpClass(cls):
         cls.r = mock_reader()
@@ -118,14 +129,15 @@ class TestNativeCG(unittest.TestCase):
         n_w, steps, calls = len(P.WRITER_PROMPT), 6, []
         soft, ms = r.consolidate_bank(c, P.WRITER_PROMPT, mode="soft", n_steps=steps, top_k=8, checkpoint_fn=calls.append)
         disc, md = r.consolidate_bank(c, P.WRITER_PROMPT, mode="discrete", n_steps=steps)
-        inert, mi = r.consolidate_bank(c, P.WRITER_PROMPT, mode="inert", n_steps=steps)
+        neutral, mn = r.consolidate_bank(c, P.WRITER_PROMPT, mode="neutral", n_steps=steps)
         rep, _ = r.consolidate_bank(c, P.WRITER_PROMPT, mode="replay", n_steps=steps, replay_embeds=ms["recorded_embeds"])
-        for bank in (soft, disc, inert, rep):
+        for bank in (soft, disc, neutral, rep):
             self.assertEqual((bank[2], int(bank[0].shape[2])), (c[2] + n_w + steps,) * 2)
         self.assertEqual(tuple(ms["recorded_embeds"].shape), (1, steps, 32))
         self.assertEqual(len(md["emitted_ids"]), steps)
         self.assertTrue(all(5 <= i < VOCAB for i in md["emitted_ids"]), md["emitted_ids"])
-        self.assertEqual(mi["inert_token_id"], ord(" "))
+        self.assertEqual(mn["mode"], "neutral")
+        self.assertEqual(mn["neutral_input_rms"], 0.0)
         self.assertEqual(calls, ["consolidate_soft"])  # every 4 steps
         diff = max(float((soft[0] - rep[0]).abs().max()), float((soft[1] - rep[1]).abs().max()))
         self.assertLess(diff, 1e-4)
