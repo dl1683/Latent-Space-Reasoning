@@ -323,6 +323,14 @@ class SalientTests(unittest.TestCase):
         bad_out = g.score_one_pass("qent", enc, bad)
         self.assertTrue(bad_out["g_fenced"] and np.all(bad_out["g_scores"] == 0.0))
         self.assertNotIn(1, bad_out["ranked_total"])
+        added = {**act, 99: "f" * 64}
+        added_out = g.score_one_pass("qent", enc, added)
+        self.assertEqual((added_out["n_admitted"], added_out["n_excluded"],
+                          added_out["n_active_unrepresented"], added_out["g_fenced"]), (16, 0, 1, True))
+        self.assertTrue(np.all(added_out["g_scores"] == 0.0))
+        np.testing.assert_allclose(added_out["u_scores"], o["u_scores"], atol=1e-6)
+        u_only_added = g.score_one_pass("qent", enc, added, use_world_state=False)
+        self.assertFalse(u_only_added["g_fenced"])
 
 
 if __name__ == "__main__":

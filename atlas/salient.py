@@ -560,9 +560,12 @@ class SalientBank:
         q_idf = self.query_idf(qs.token_ids)
         _, _, u_sc = hop1_arrays(summ, slots, mask, q_sum, q_tok, q_idf, block_units=block_units)
         g_ex = np.zeros(uids.shape[0], np.float32)
-        all_admitted = rows.size == admit.size
+        bank_ids, active_ids = set(self.unit_ids.tolist()), set(active_bindings)
+        # The compiled G is a function of the complete active U, not only of the rows that
+        # happen to remain in this bank. Fence it when the active map contains additions too.
+        all_admitted = rows.size == admit.size and active_ids == bank_ids
         # Fail-closed G custody: G carries cross-unit slots from compiled donors; if any bank row
-        # was withdrawn/mismatched, fence G off until recompiled so revoked content can never leak.
+        # changed or the active set differs, fence G off until recompiled.
         g_fenced = bool(use_world_state and self.r_slots > 0 and not all_admitted)
         if use_world_state and self.r_slots > 0 and all_admitted:
             g_summ, g_slots = self._g_mats()
@@ -577,7 +580,8 @@ class SalientBank:
         return {"unit_ids": [int(u) for u in uids], "bindings": binds, "u_scores": u_sc, "g_scores": g_ex,
                 "hop2_scores": g_ex, "total_scores": total, "ranked_u": _ranked(uids, u_sc), "ranked_g": ranked_g,
                 "ranked_hop2": ranked_g, "ranked_total": _ranked(uids, total), "n_admitted": int(rows.size),
-                "n_excluded": int(admit.size - rows.size), "g_fenced": g_fenced,
+                "n_excluded": int(admit.size - rows.size),
+                "n_active_unrepresented": len(active_ids - bank_ids), "g_fenced": g_fenced,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
 
     def query_idf(self, token_ids: np.ndarray) -> np.ndarray:
