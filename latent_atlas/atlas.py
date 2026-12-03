@@ -6,7 +6,7 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -264,7 +264,11 @@ class AtlasSnapshot:
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("schema_version") != SCHEMA_VERSION:
             raise ValueError(f"unsupported Atlas schema: {manifest.get('schema_version')}")
-        if manifest.get("encoder_mode", "joint") not in {"joint", "independent"}:
+        if manifest.get("encoder_mode", "joint") not in {
+            "joint",
+            "independent",
+            "independent_position_matched",
+        }:
             raise ValueError("unsupported Atlas encoder mode")
         tensors_path = root / "atlas.safetensors"
         if _file_sha256(tensors_path) != manifest["tensors_sha256"]:
@@ -432,14 +436,19 @@ class ICAEAtlas(nn.Module):
             raise ValueError("Atlas pin was built with a different reader adapter")
 
     def _encoder_hidden(
-        self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        position_kwargs = {} if position_ids is None else {"position_ids": position_ids}
         transformer = getattr(self.backbone, "model", None)
         if transformer is not None:
             output = transformer(
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
                 use_cache=False,
+                **position_kwargs,
             )
             states = getattr(output, "last_hidden_state", None)
         else:
@@ -448,6 +457,7 @@ class ICAEAtlas(nn.Module):
                 attention_mask=attention_mask,
                 output_hidden_states=True,
                 use_cache=False,
+                **position_kwargs,
             )
             states = output.hidden_states[-1]
         if states is None:
@@ -528,14 +538,24 @@ class ICAEAtlas(nn.Module):
         *,
         with_grad: bool = False,
         mode: str = "joint",
+        source_batch_size: int = 8,
+        pace_fn: Callable[[str], None] | None = None,
     ) -> AtlasSnapshot:
         """Build a joint pin or an equal-budget independently encoded control."""
-        if mode not in {"joint", "independent"}:
-            raise ValueError("mode must be 'joint' or 'independent'")
+        if mode not in {"joint", "independent", "independent_position_matched"}:
+            raise ValueError(
+                "mode must be 'joint', 'independent', or 'independent_position_matched'"
+            )
+        if source_batch_size < 1:
+            raise ValueError("source_batch_size must be positive")
         token_ids, source_tokens, detail_refs = self._corpus_inputs(sources)
         maximum = getattr(self.backbone.config, "max_position_embeddings", None)
         longest_source = max(source.token_end - source.token_start for source in source_tokens)
-        required = (len(token_ids) if mode == "joint" else longest_source + 2) + self.memory_token_count
+        required = (
+            len(token_ids)
+            if mode in {"joint", "independent_position_matched"}
+            else longest_source + 2
+        ) + self.memory_token_count
         if maximum is not None and required > maximum:
             raise ValueError(
                 f"encoder input uses {required - self.memory_token_count} tokens plus {self.memory_token_count} "
@@ -547,40 +567,68 @@ class ICAEAtlas(nn.Module):
             # evidence bank fixed across joint and independent global-slot arms.
             bos = self.tokenizer.bos_token_id
             eos = self.tokenizer.eos_token_id
-            rows: list[list[int]] = []
-            source_offsets = []
-            for source in source_tokens:
-                content = token_ids[source.token_start : source.token_end]
-                prefix = [int(bos)] if bos is not None else []
-                suffix = [int(eos)] if eos is not None else []
-                rows.append(prefix + content + suffix)
-                source_offsets.append((len(prefix), len(prefix) + len(content)))
             pad_id = self.tokenizer.pad_token_id
             if pad_id is None:
                 pad_id = eos if eos is not None else 0
-            max_length = max(len(row) for row in rows)
-            padded = torch.full(
-                (len(rows), max_length), int(pad_id), dtype=torch.long, device=self.device
-            )
-            source_mask = torch.zeros_like(padded)
-            for row_index, row in enumerate(rows):
-                padded[row_index, : len(row)] = torch.tensor(
-                    row, dtype=torch.long, device=self.device
+            independent_slot_sum = None
+            pooled: list[torch.Tensor] = []
+            ref_index = 0
+            for batch_start in range(0, len(source_tokens), source_batch_size):
+                if pace_fn is not None:
+                    pace_fn(f"source_detail_batch_{batch_start // source_batch_size}")
+                batch_sources = source_tokens[batch_start : batch_start + source_batch_size]
+                rows: list[list[int]] = []
+                source_offsets = []
+                for source in batch_sources:
+                    content = token_ids[source.token_start : source.token_end]
+                    prefix = [int(bos)] if bos is not None else []
+                    suffix = [int(eos)] if eos is not None else []
+                    rows.append(prefix + content + suffix)
+                    source_offsets.append((len(prefix), len(prefix) + len(content)))
+                max_length = max(len(row) for row in rows)
+                padded = torch.full(
+                    (len(rows), max_length), int(pad_id), dtype=torch.long, device=self.device
                 )
-                source_mask[row_index, : len(row)] = 1
-            input_embed = self.backbone.get_input_embeddings()(padded)
-            slots = self.memory_token_embeddings.to(dtype=input_embed.dtype)
-            slots = slots.unsqueeze(0).expand(len(rows), -1, -1)
-            inputs_embeds = torch.cat([input_embed, slots], dim=1)
-            slot_mask = torch.ones(
-                (len(rows), self.memory_token_count), dtype=torch.long, device=self.device
-            )
-            attention_mask = torch.cat([source_mask, slot_mask], dim=1)
-            source_states = self._encoder_hidden(inputs_embeds, attention_mask)
-            independent_global_slots = source_states[:, -self.memory_token_count :, :].mean(dim=0)
-            context_by_source = [source_states[index] for index in range(len(rows))]
+                source_mask = torch.zeros_like(padded)
+                for row_index, row in enumerate(rows):
+                    padded[row_index, : len(row)] = torch.tensor(
+                        row, dtype=torch.long, device=self.device
+                    )
+                    source_mask[row_index, : len(row)] = 1
+                input_embed = self.backbone.get_input_embeddings()(padded)
+                slots = self.memory_token_embeddings.to(dtype=input_embed.dtype)
+                slots = slots.unsqueeze(0).expand(len(rows), -1, -1)
+                inputs_embeds = torch.cat([input_embed, slots], dim=1)
+                slot_mask = torch.ones(
+                    (len(rows), self.memory_token_count), dtype=torch.long, device=self.device
+                )
+                attention_mask = torch.cat([source_mask, slot_mask], dim=1)
+                source_states = self._encoder_hidden(inputs_embeds, attention_mask)
+                for local_index, source in enumerate(batch_sources):
+                    if mode == "independent":
+                        source_slots = source_states[
+                            local_index, -self.memory_token_count :, :
+                        ]
+                        independent_slot_sum = (
+                            source_slots
+                            if independent_slot_sum is None
+                            else independent_slot_sum + source_slots
+                        )
+                    count = source.token_end - source.token_start
+                    window_count = (count + self.detail_token_width - 1) // self.detail_token_width
+                    context_states = source_states[local_index]
+                    offset_start, _ = source_offsets[local_index]
+                    for window in range(window_count):
+                        start = offset_start + window * self.detail_token_width
+                        end = min(start + self.detail_token_width, offset_start + count)
+                        if ref_index >= len(detail_refs):
+                            raise RuntimeError("detail pointer and token windows became misaligned")
+                        pooled.append(context_states[start:end].mean(dim=0))
+                        ref_index += 1
 
             if mode == "joint":
+                if pace_fn is not None:
+                    pace_fn("joint_global_pass")
                 ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
                 joint_embed = self.backbone.get_input_embeddings()(ids)
                 joint_slots = self.memory_token_embeddings.to(dtype=joint_embed.dtype).unsqueeze(0)
@@ -590,24 +638,106 @@ class ICAEAtlas(nn.Module):
                 )
                 joint_states = self._encoder_hidden(joint_inputs, joint_mask)[0]
                 global_slots = joint_states[-self.memory_token_count :]
+            elif mode == "independent":
+                if independent_slot_sum is None:
+                    raise RuntimeError("source encoder produced no slots")
+                global_slots = independent_slot_sum / len(source_tokens)
             else:
-                global_slots = independent_global_slots
+                # Encode each source without access to other source content, while
+                # retaining its absolute corpus positions. Each source sees the
+                # shared BOS and its immediately preceding separator, if any.
+                # Global memory slots always occupy the corpus-end positions, so
+                # this control matches joint-mode RoPE positions and context length.
+                position_matched_sum = None
+                position_matched_count = 0
+                corpus_end = len(token_ids)
+                slot_positions = torch.arange(
+                    corpus_end,
+                    corpus_end + self.memory_token_count,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                for batch_start in range(0, len(source_tokens), source_batch_size):
+                    if pace_fn is not None:
+                        pace_fn(
+                            f"position_matched_global_batch_{batch_start // source_batch_size}"
+                        )
+                    batch_sources = source_tokens[
+                        batch_start : batch_start + source_batch_size
+                    ]
+                    rows: list[list[int]] = []
+                    row_positions: list[list[int]] = []
+                    for source in batch_sources:
+                        ids: list[int] = []
+                        positions: list[int] = []
+                        if bos is not None:
+                            ids.append(int(bos))
+                            positions.append(0)
+                        if source.token_start > (1 if bos is not None else 0) and eos is not None:
+                            separator_position = source.token_start - 1
+                            if token_ids[separator_position] == int(eos):
+                                ids.append(int(eos))
+                                positions.append(separator_position)
+                        ids.extend(token_ids[source.token_start : source.token_end])
+                        positions.extend(range(source.token_start, source.token_end))
+                        rows.append(ids)
+                        row_positions.append(positions)
 
-            pooled: list[torch.Tensor] = []
-            ref_index = 0
-            for source_index, source in enumerate(source_tokens):
-                count = source.token_end - source.token_start
-                window_count = (count + self.detail_token_width - 1) // self.detail_token_width
-                context_states = context_by_source[source_index]
-                offset_start, _ = source_offsets[source_index]
-                for window in range(window_count):
-                    start = offset_start + window * self.detail_token_width
-                    end = min(start + self.detail_token_width, offset_start + count)
-                    # Each non-empty token window has a corresponding pointer.
-                    if ref_index >= len(detail_refs):
-                        raise RuntimeError("detail pointer and token windows became misaligned")
-                    pooled.append(context_states[start:end].mean(dim=0))
-                    ref_index += 1
+                    max_length = max(len(row) for row in rows)
+                    padded = torch.full(
+                        (len(rows), max_length),
+                        int(pad_id),
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    source_mask = torch.zeros_like(padded)
+                    position_ids = torch.zeros_like(padded)
+                    for row_index, (row, positions) in enumerate(
+                        zip(rows, row_positions)
+                    ):
+                        padded[row_index, : len(row)] = torch.tensor(
+                            row, dtype=torch.long, device=self.device
+                        )
+                        source_mask[row_index, : len(row)] = 1
+                        position_ids[row_index, : len(positions)] = torch.tensor(
+                            positions, dtype=torch.long, device=self.device
+                        )
+
+                    input_embed = self.backbone.get_input_embeddings()(padded)
+                    slots = self.memory_token_embeddings.to(dtype=input_embed.dtype)
+                    slots = slots.unsqueeze(0).expand(len(rows), -1, -1)
+                    inputs_embeds = torch.cat([input_embed, slots], dim=1)
+                    slot_mask = torch.ones(
+                        (len(rows), self.memory_token_count),
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    attention_mask = torch.cat([source_mask, slot_mask], dim=1)
+                    slot_position_ids = slot_positions.unsqueeze(0).expand(
+                        len(rows), -1
+                    )
+                    position_ids = torch.cat(
+                        [position_ids, slot_position_ids], dim=1
+                    )
+                    source_states = self._encoder_hidden(
+                        inputs_embeds,
+                        attention_mask,
+                        position_ids=position_ids,
+                    )
+                    for local_index in range(len(rows)):
+                        source_slots = source_states[
+                            local_index, -self.memory_token_count :, :
+                        ]
+                        position_matched_sum = (
+                            source_slots
+                            if position_matched_sum is None
+                            else position_matched_sum + source_slots
+                        )
+                        position_matched_count += 1
+                if position_matched_sum is None or position_matched_count != len(source_tokens):
+                    raise RuntimeError("position-matched encoder produced no source slots")
+                global_slots = position_matched_sum / position_matched_count
+
             if ref_index != len(detail_refs):
                 raise RuntimeError("not all detail pointers were paired with latent vectors")
             detail_vectors = (
@@ -677,6 +807,7 @@ class ICAEAtlas(nn.Module):
         support_ref_indices: Sequence[int] | None = None,
         memory_enabled: bool = True,
         pointer_only: bool = False,
+        global_slots_enabled: bool = True,
     ) -> dict[str, torch.Tensor | None]:
         """Run the shared reader with a pin or with memory=None.
 
@@ -685,6 +816,11 @@ class ICAEAtlas(nn.Module):
         type embeddings through the causal reader and replaces pointer keys with zeros.
         ``pointer_only=True`` skips the vocabulary head on supported backbones and
         returns no language logits or language loss. It cannot consume target_text.
+        ``global_slots_enabled=False`` keeps the same global-slot positions and all
+        source-local details, but replaces global corpus content with fixed zero
+        vectors. This isolates the contribution of global slot values without
+        shifting the detail or query positions. ``memory_enabled=False`` remains
+        the stricter no-corpus-content control.
         """
         if pointer_only and target_text is not None:
             raise ValueError("pointer_only cannot consume target_text")
@@ -702,6 +838,8 @@ class ICAEAtlas(nn.Module):
                 global_slots = snapshot.global_slots.to(
                     device=self.device, dtype=query_embed.dtype
                 )
+                if not global_slots_enabled:
+                    global_slots = torch.zeros_like(global_slots)
                 detail_vectors = snapshot.detail_vectors.to(
                     device=self.device, dtype=query_embed.dtype
                 )

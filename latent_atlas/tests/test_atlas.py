@@ -47,6 +47,8 @@ class TinyCausalLM(nn.Module):
         )
         self.embedding = nn.Embedding(vocab_size, hidden_size)
         self.output = nn.Linear(hidden_size, vocab_size)
+        self.position_history = []
+        self.last_seq_len = 0
 
     def get_input_embeddings(self):
         return self.embedding
@@ -56,10 +58,16 @@ class TinyCausalLM(nn.Module):
         *,
         inputs_embeds,
         attention_mask=None,
+        position_ids=None,
         labels=None,
         output_hidden_states=True,
         use_cache=False,
     ):
+        self.last_seq_len = int(inputs_embeds.shape[1])
+        if position_ids is not None:
+            self.position_history.append(
+                (position_ids.detach().cpu().clone(), attention_mask.detach().cpu().clone())
+            )
         mask = (
             attention_mask.unsqueeze(-1).to(inputs_embeds.dtype)
             if attention_mask is not None
@@ -219,8 +227,8 @@ def test_joint_and_independent_modes_keep_equal_reader_budgets():
         TinyCausalLM(), TinyTokenizer(), memory_tokens=4, detail_tokens=4
     )
     sources = [Source("a", "alpha has one fact"), Source("b", "beta has another fact")]
-    joint = atlas.encode_corpus(sources, mode="joint")
-    independent = atlas.encode_corpus(sources, mode="independent")
+    joint = atlas.encode_corpus(sources, mode="joint", source_batch_size=1)
+    independent = atlas.encode_corpus(sources, mode="independent", source_batch_size=2)
     assert joint.global_slots.shape == independent.global_slots.shape == (4, 16)
     assert joint.detail_vectors.shape == independent.detail_vectors.shape
     assert torch.equal(joint.detail_vectors, independent.detail_vectors)
@@ -228,6 +236,54 @@ def test_joint_and_independent_modes_keep_equal_reader_budgets():
     assert joint.encoder_mode == "joint"
     assert independent.encoder_mode == "independent"
     assert not torch.allclose(joint.global_slots, independent.global_slots)
+
+
+def test_position_matched_independent_uses_corpus_positions_without_cross_source_content(
+    tmp_path,
+):
+    model = TinyCausalLM()
+    atlas = ICAEAtlas(
+        model, TinyTokenizer(), memory_tokens=3, detail_tokens=4,
+        model_id="tiny", model_revision="test",
+    )
+    sources = [
+        Source("a", "alpha fact"),
+        Source("b", "beta fact"),
+        Source("c", "gamma fact"),
+    ]
+    joint = atlas.encode_corpus(sources, mode="joint", source_batch_size=2)
+    matched = atlas.encode_corpus(
+        sources, mode="independent_position_matched", source_batch_size=2
+    )
+    matched_one_at_a_time = atlas.encode_corpus(
+        sources, mode="independent_position_matched", source_batch_size=1
+    )
+
+    assert matched.encoder_mode == "independent_position_matched"
+    assert torch.equal(joint.detail_vectors, matched.detail_vectors)
+    assert torch.allclose(matched.global_slots, matched_one_at_a_time.global_slots)
+    assert not torch.allclose(joint.global_slots, matched.global_slots)
+    loaded = AtlasSnapshot.load(matched.save(tmp_path / "position-matched"))
+    assert loaded.encoder_mode == "independent_position_matched"
+
+    # The final recorded source batch is the one-row batch for source C. Its
+    # visible positions include BOS, the preceding EOS separator, its own text,
+    # and memory slots at the same absolute corpus-end positions as joint mode.
+    positions, attention_mask = model.position_history[-1]
+    corpus_length = 1 + sum(len(source.text) for source in sources) + 2
+    visible_positions = positions[0, attention_mask[0].bool()]
+    assert visible_positions.tolist() == [
+        0,
+        corpus_length - len(sources[-1].text) - 1,
+        *range(corpus_length - len(sources[-1].text), corpus_length),
+        *range(corpus_length, corpus_length + 3),
+    ]
+
+
+def test_invalid_source_batch_size_is_rejected():
+    atlas = ICAEAtlas(TinyCausalLM(), TinyTokenizer(), memory_tokens=2, detail_tokens=4)
+    with pytest.raises(ValueError, match="source_batch_size must be positive"):
+        atlas.encode_corpus([Source("one", "one fact")], source_batch_size=0)
 
 
 def test_no_corpus_content_control_matches_query_only_reader():
@@ -239,6 +295,9 @@ def test_no_corpus_content_control_matches_query_only_reader():
     sources = [Source("left", "left evidence"), Source("right", "right evidence")]
     snapshot = atlas.encode_corpus(sources)
 
+    with_global = atlas.reader_forward("which source?", snapshot)
+    full_prefix_length = model.last_seq_len
+
     ablated = atlas.reader_forward("which source?", snapshot, memory_enabled=False)
     query_only = atlas.reader_forward("which source?", None)
 
@@ -246,6 +305,15 @@ def test_no_corpus_content_control_matches_query_only_reader():
     assert torch.count_nonzero(ablated["pointer_scores"]) == 0
     assert set(ablated["source_scores"].values()) == {0.0}
     assert ablated["detail_refs"] == snapshot.detail_refs
+
+    details_only = atlas.reader_forward(
+        "which source?", snapshot, global_slots_enabled=False
+    )
+    assert model.last_seq_len == full_prefix_length
+    assert details_only["logits"].shape == with_global["logits"].shape
+    assert not torch.allclose(details_only["logits"], with_global["logits"])
+    assert details_only["pointer_scores"].shape == ablated["pointer_scores"].shape
+    assert details_only["detail_refs"] == snapshot.detail_refs
 
 
 def test_reader_adapter_round_trip_and_pin_compatibility(tmp_path):
