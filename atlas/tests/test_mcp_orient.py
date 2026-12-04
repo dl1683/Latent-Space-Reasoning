@@ -919,6 +919,283 @@ class CoverageHonestyTests(unittest.TestCase):
         self.assertEqual(out["structuredContent"]["unlisted_siblings"], [forged])  # structured stays raw
 
 
+_BG_WORDS = "lunar harbor crane river forest violin quartz meadow copper falcon glacier orchid canyon pixel".split()
+_SYN = {"automobile": "car", "engine": "motor", "repair": "fix"}
+
+
+class _SynonymEncoder(HashingEncoder):
+    """Dense space that knows synonyms the lexical index cannot see (zero-overlap semantic matches)."""
+
+    def _embed_one(self, text: str):
+        return super()._embed_one(" ".join(_SYN.get(w, w) for w in text.lower().split()))
+
+
+class CartographerV2Tests(unittest.TestCase):
+    """Deleted-corpus CPU tests: near-tie custody, auto-facets, zero-overlap bridges, compact structuredContent."""
+
+    def _atlas(self, files: dict[str, bytes], encoder: HashingEncoder | None = None) -> Atlas:
+        atlas = Atlas(encoder=encoder or HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        return atlas
+
+    @staticmethod
+    def _background(n: int = 20) -> dict[str, bytes]:
+        return {f"c/f{i}.txt": (" ".join(_BG_WORDS[(i + j) % len(_BG_WORDS)] for j in range(6)) + f" note{i}\n").encode()
+                for i in range(n)}
+
+    def _orient_kw(self) -> dict:
+        import inspect
+
+        params = inspect.signature(Atlas.orient).parameters
+        return {n: params[n].default for n in ("n_seeds", "steps", "alpha", "frontier_cap", "edge_budget",
+                                               "transport_quota", "empty_seed_floor", "drop_warn_threshold")}
+
+    def test_exact_sha_reverse_lex_tie_break_and_distinct_revisions_survive(self) -> None:
+        body = ("acme registration statement revenue recognition risk factors underwriters offering prospectus "
+                "dilution capitalization dividend policy selected financial data management discussion liquidity "
+                "capital resources contractual obligations market risk controls procedures governance")
+        s1 = (body + "\n").encode()
+        files = {"acme/2019_s1.txt": s1, **{f"acme/2019_s1 ({i}).txt": s1 for i in (1, 2, 3)}}
+        files["acme/2026_10k.txt"] = (body + " auditors\n").encode()  # distinct sha, near-dup, within 2%
+        atlas = self._atlas({**files, **self._background()})
+        state = atlas.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+        self.assertGreaterEqual(float(state.z_for(uid["acme/2019_s1.txt"]) @ state.z_for(uid["acme/2026_10k.txt"])),
+                                0.93)
+        # the 2019 group ranks first on the query facet; 2026 is a near-tie -> reverse-lexicographic source wins
+        (only,) = atlas.orient(body, k=1, evidence_set=True, hybrid_bm25=True).pointers
+        self.assertEqual(only.source_id, "acme/2026_10k.txt")
+        res = atlas.orient(body, k=4, evidence_set=True, hybrid_bm25=True)
+        srcs = [p.source_id for p in res.pointers]
+        s1_sha = hashlib.sha256(s1).hexdigest()
+        self.assertEqual(sum(p.sha256 == s1_sha for p in res.pointers), 1)  # 4 copies never flood fill slots
+        i = next(j for j, p in enumerate(res.pointers) if p.sha256 == s1_sha)
+        self.assertEqual(srcs[i], "acme/2019_s1.txt")  # canonical copy: reverse-lex over the FULL sha group
+        self.assertEqual(res.pointer_dup_counts[i], 3)
+        self.assertEqual(list(res.sibling_sources[i]), ["acme/2019_s1 (3).txt", "acme/2019_s1 (2).txt",
+                                                        "acme/2019_s1 (1).txt"])
+        self.assertEqual(srcs[0], "acme/2026_10k.txt")
+        # canonical selection ignores retrieval scores: with every copy scored, older source_ids out-rank the
+        # reverse-lex greatest copy (beyond the 2% band), yet the greatest source_id is still the representative
+        import numpy as np
+        from atlas import engine
+
+        copies = sorted((state.pointers[u] for u in uid.values() if state.pointers[u].sha256 == s1_sha),
+                        key=lambda p: p.source_id)  # lex-ascending: the greatest source_id ranks LAST
+        real = atlas._orient_once
+
+        def all_copies_scored(text, *a, **kw):
+            out = real(text, *a, **kw)
+            rest = [(p, r, s_) for p, r, s_ in zip(out.pointers, out.pointer_roles, out.pointer_scores)
+                    if p.sha256 != s1_sha]
+            top = max(out.pointer_scores) + 1.0
+            return replace(out, pointers=tuple(copies) + tuple(p for p, _, _ in rest),
+                           pointer_roles=("direct",) * len(copies) + tuple(r for _, r, _ in rest),
+                           pointer_scores=tuple(top - 0.1 * j for j in range(len(copies))) + tuple(x for *_, x in rest))
+
+        with mock.patch.object(engine, "_distinct_first", lambda order, groups, m: np.asarray(order)[:m]), \
+                mock.patch.object(atlas, "_orient_once", all_copies_scored):
+            scored = atlas.orient(body, k=4, evidence_set=True)  # RRF: "(1)" 1/61 vs "s1.txt" 1/64 (> 2% apart)
+        self.assertEqual(copies[-1].source_id, "acme/2019_s1.txt")
+        self.assertEqual([p.source_id for p in scored.pointers if p.sha256 == s1_sha], ["acme/2019_s1.txt"])
+        # distinct-sha revisions (cos >= 0.93) that win SEPARATE facets both survive (no facet-slot penalty)
+        base = ("acme annual report revenue recognition refund reserves segment results liquidity capital resources "
+                "market risk controls procedures governance auditors")
+        revs = {"acme/10k_2025.txt": (base + " fiscal twentyfive\n").encode(),
+                "acme/10k_2026.txt": (base + " fiscal twentysix\n").encode(),
+                "acme/press.txt": b"acme annual report press release revenue highlights\n"}
+        ra = self._atlas({**revs, **self._background()})
+        st = ra.head().payload
+        ru = {st.pointers[int(u)].source_id: int(u) for u in st.active_ids}
+        self.assertGreaterEqual(float(st.z_for(ru["acme/10k_2025.txt"]) @ st.z_for(ru["acme/10k_2026.txt"])), 0.93)
+        for kw in ({}, {"hybrid_bm25": True}):
+            out = ra.orient(base + " fiscal twentyfive", k=2, subqueries=[base + " fiscal twentysix"], **kw)
+            self.assertEqual(sorted(p.source_id for p in out.pointers), ["acme/10k_2025.txt", "acme/10k_2026.txt"], kw)
+            self.assertNotIn("UNCOVERED_FACET", out.warnings, kw)
+
+    def test_auto_facets_split_clauses_only_and_explicit_subqueries_win(self) -> None:
+        from atlas.engine import _split_auto_facets
+
+        self.assertEqual(_split_auto_facets("alpha topic; beta topic"), ["alpha topic", "beta topic"])
+        self.assertEqual(_split_auto_facets("alpha topic\n beta topic ;x; "), ["alpha topic", "beta topic"])
+        for q in ("alpha topic beta topic", "alpha topic; beta", "a b; c d", ";".join(["aa bb"] * 7), "; ;"):
+            self.assertEqual(_split_auto_facets(q), [], q)
+        files = {f"a/alpha{i}.txt": f"alpha topic notes paragraph {i} alpha topic\n".encode() for i in range(8)}
+        files["b/beta.txt"] = b"beta topic summary\n"
+        atlas = self._atlas(files)
+        calls: list[str] = []
+        real = atlas._orient_once
+
+        def spy(text, *a, **kw):
+            calls.append(text)
+            return real(text, *a, **kw)
+
+        atlas._orient_once = spy  # type: ignore[method-assign]
+        res = atlas.orient("alpha topic; beta topic", k=2, evidence_set=True)
+        self.assertEqual(calls, ["alpha topic", "beta topic"])  # 2 clause facets, never the blended 3rd
+        self.assertEqual(sorted(_folder for _folder in {p.source_id.split("/")[0] for p in res.pointers}), ["a", "b"])
+        self.assertIn("facets=2", res.orientation_text)
+        self.assertEqual(res.query, "alpha topic; beta topic")
+        self.assertNotIn("UNCOVERED_FACET", res.warnings)
+        calls.clear()
+        miss = atlas.orient("alpha topic; zzqx wvut", k=2, evidence_set=True, empty_seed_floor=0.3)
+        self.assertEqual(calls, ["alpha topic", "zzqx wvut"])
+        self.assertIn("UNCOVERED_FACET", miss.warnings)  # the zero-match clause abstains
+        self.assertEqual(miss.sufficiency_score, 0.0)  # min over the actual clauses
+        calls.clear()
+        atlas.orient("alpha topic; beta topic", k=2, subqueries=["gamma topic"])
+        self.assertEqual(calls, ["alpha topic; beta topic", "gamma topic"])  # explicit subqueries: no auto-split
+        calls.clear()
+        atlas.orient("alpha topic; beta topic", k=2, evidence_set=True, subqueries=[" alpha topic; beta topic "])
+        self.assertEqual(calls, ["alpha topic; beta topic"])  # subqueries=[query] dedups away yet never auto-splits
+        calls.clear()
+        atlas.orient("alpha topic beta topic", k=2, evidence_set=True)
+        self.assertEqual(calls, ["alpha topic beta topic"])  # single clause: unchanged path
+        calls.clear()
+        atlas.orient("alpha topic; beta topic", k=2)  # evidence_set off: never split
+        self.assertEqual(calls, ["alpha topic; beta topic"])
+        atlas._orient_once = real  # type: ignore[method-assign]
+
+    def _bridge_world(self, extra: dict[str, bytes]):
+        import numpy as np
+
+        files = {f"kw/hit{i:02d}.txt": ("car " + " ".join(_BG_WORDS[(i + j) % len(_BG_WORDS)] for j in range(4))
+                                        + f" item{i}\n").encode() for i in range(20)}  # 20 BM25 keyword hits
+        atlas = self._atlas({**files, **extra}, encoder=_SynonymEncoder(dim=64))
+        state = atlas.head().payload
+        query = "car motor fix"
+        vecs = np.asarray(atlas.encoder.encode_queries([query]), dtype=np.float32)
+
+        def run(k: int, hybrid: bool = True, **kw):
+            okw = {**self._orient_kw(), **kw}
+            return atlas._evidence_once(query, [], vecs, state, k=k, hybrid_bm25=hybrid, folder_diversity=False,
+                                        max_per_source=None, residual=False, orient_kw=okw)
+
+        return atlas, state, query, run
+
+    def test_zero_overlap_bridge_slot_admits_strong_and_rejects_weak(self) -> None:
+        atlas, state, query, run = self._bridge_world({"bridge/manual.txt": b"automobile engine repair\n"})
+        bm = atlas._bm25_for(state)
+        pos = {state.pointers[int(u)].source_id: i for i, u in enumerate(state.active_ids)}
+        self.assertEqual(len(bm.top(query, 100)), 20)
+        self.assertFalse(bm.overlaps(pos["bridge/manual.txt"], bm.query_tids(query)))
+        dense = state.z_matrix @ state.center_vector(atlas.encoder.encode_queries([query])[0])
+        self.assertEqual(int(dense.argmax()), pos["bridge/manual.txt"])  # top dense unit, zero lexical overlap
+        srcs = [p.source_id for p in run(3).pointers]
+        self.assertEqual(len(srcs), 3)
+        self.assertIn("bridge/manual.txt", srcs)  # survives top-k against 20 keyword hits
+        from atlas import engine
+
+        with mock.patch.object(engine, "_BRIDGE_SLOTS", 0):  # counterfactual: keyword fusion buries it
+            self.assertNotIn("bridge/manual.txt", [p.source_id for p in run(3).pointers])
+        self.assertNotIn("bridge/manual.txt", [p.source_id for p in run(3, steps=0).pointers])  # graph-free: unused
+        (one,) = run(1).pointers  # k=1: the facet winner first, no bridge slot, no crash
+        self.assertTrue(one.source_id.startswith("kw/"))
+        # weak noise: zero overlap, graph-reached, clears the seed floor, but < 0.75 of the facet's top support
+        weak = b"automobile engine lunar harbor crane river forest violin\n"
+        atlas2, state2, _, run2 = self._bridge_world({"noise/weak.txt": weak, "other/far.txt": b"motor bulletin\n"})
+        bm2 = atlas2._bm25_for(state2)
+        p2 = {state2.pointers[int(u)].source_id: i for i, u in enumerate(state2.active_ids)}
+        self.assertFalse(bm2.overlaps(p2["noise/weak.txt"], bm2.query_tids(query)))
+        d2 = state2.z_matrix @ state2.center_vector(atlas2.encoder.encode_queries([query])[0])
+        self.assertGreaterEqual(float(d2[p2["noise/weak.txt"]]), self._orient_kw()["empty_seed_floor"])
+        self.assertLess(float(d2[p2["noise/weak.txt"]]), 0.75 * float(d2.max()))
+        res = run2(3)
+        self.assertEqual(len(res.pointers), 3)  # quota left unused: filled normally
+        self.assertTrue(all(p.source_id.startswith("kw/") for p in res.pointers))
+        with mock.patch.object(engine, "_BRIDGE_REL", 0.0):  # counterfactual: only the 0.75 gate rejects it
+            self.assertIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
+        # the dense floor is independent of graph rank: a top graph rank score never rescues dense < 0.75 * top_d
+        real2 = atlas2._orient_once
+        boosted_seen: list[bool] = []
+
+        def boosted(text, *a, **kw):
+            out = real2(text, *a, **kw)
+            top = max(out.pointer_scores)
+            boosted_seen.append(any(p.source_id == "noise/weak.txt" for p in out.pointers))
+            return replace(out, pointer_scores=tuple(top if p.source_id == "noise/weak.txt" else s_
+                                                     for p, s_ in zip(out.pointers, out.pointer_scores)))
+
+        with mock.patch.object(atlas2, "_orient_once", boosted):
+            self.assertNotIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
+            self.assertTrue(boosted_seen[-1])  # it was in the lane with graph rank == the facet's top
+            with mock.patch.object(engine, "_BRIDGE_REL", 0.0):
+                self.assertIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
+
+    def test_bridge_overlap_uses_full_postings_not_truncated_bm25(self) -> None:
+        files = {f"kw/doc{i:02d}.txt": f"car motor fix bulletin item{i}\n".encode() for i in range(45)}
+        files["deep/long.txt"] = ("car " + " ".join(_BG_WORDS) + " extra words padding here\n").encode()
+        files["zero/none.txt"] = b"automobile engine repair\n"
+        atlas = self._atlas(files, encoder=_SynonymEncoder(dim=64))
+        state = atlas.head().payload
+        bm = atlas._bm25_for(state)
+        pos = {state.pointers[int(u)].source_id: i for i, u in enumerate(state.active_ids)}
+        query = "car motor fix"
+        tids = bm.query_tids(query)
+        top40 = {state.pointers[u].source_id for u in bm.top(query, 40)}
+        self.assertNotIn("deep/long.txt", top40)  # below the truncated BM25 cutoff...
+        self.assertTrue(bm.overlaps(pos["deep/long.txt"], tids))  # ...but it DOES share a query term
+        self.assertFalse(bm.overlaps(pos["zero/none.txt"], tids))
+        self.assertFalse(bm.overlaps(pos["deep/long.txt"], bm.query_tids("zzqx unknownword")))
+        for sid, i in pos.items():  # exact agreement with the persisted token ids
+            uid = int(state.active_ids[i])
+            toks = {int(t) for t in state.tok_tid[int(state.tok_off[uid]): int(state.tok_off[uid + 1])]}
+            self.assertEqual(bm.overlaps(i, tids), bool(toks & tids), sid)
+
+    def test_structured_content_puts_navigation_first_and_keeps_custody(self) -> None:
+        same = b"Refund policy: customers may request a refund within thirty days of purchase.\n"
+        files = {f"copy{i}/policy.txt": same for i in range(4)}
+        for year in (2023, 2024, 2025, 2026):
+            files[f"acme/sec/10-K/{year}.txt"] = f"acme annual report refund reserves fiscal {year}\n".encode()
+        atlas = self._atlas(files)
+        out = OrientServer(atlas, evidence_set=True).call_orient({"query": "refund policy thirty days purchase", "k": 2})
+        sc = out["structuredContent"]
+        keys = list(sc)
+        self.assertEqual(keys[:4], ["warnings", "unlisted_siblings", "orientation_text", "pointers"])
+        self.assertEqual(sc["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
+        res = atlas.orient("refund policy thirty days purchase", k=2, evidence_set=True, max_per_source=2,
+                           hop2_quota=2).to_dict()
+        self.assertEqual(sc["orientation_text"], res["orientation_text"])  # backward compatible, not renamed
+        self.assertNotIn("orientation", sc)
+        self.assertLess(keys.index("pointers"), keys.index("path_census"))
+        for key in ("sufficiency_score", "partial", "partial_flag", "atlas_version", "backend", "backend_wall_ms",
+                    "route_ms", "orient_ms", "epoch_id", "data_version", "pointer_scores", "tier1_memory_status"):
+            self.assertIn(key, sc)
+        self.assertLess(keys.index("path_census"), keys.index("sufficiency_score"))
+        self.assertEqual(sc["atlas_version"], f"e{sc['epoch_id']}.v{sc['data_version']}")
+        self.assertEqual(sc["backend"], "tier0_structural")
+        self.assertEqual(sc["path_census"], res["path_census"])  # list of [prefix, count] pairs
+        self.assertTrue(all(isinstance(pc, list) and len(pc) == 2 for pc in sc["path_census"]))
+        if res.get("pointer_terms"):
+            self.assertEqual(sc["pointer_terms"], res["pointer_terms"])
+            self.assertLess(keys.index("pointers"), keys.index("pointer_terms"))
+        else:
+            self.assertNotIn("pointer_terms", sc)
+        custody = ("source_id", "byte_start", "byte_end", "line_start", "line_end", "sha256", "epoch_id",
+                   "data_version")
+        self.assertTrue(any("sibling_sources" in p for p in sc["pointers"]))
+        for i, p in enumerate(sc["pointers"]):
+            for key in custody:
+                self.assertIn(key, p)
+            self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(all(p[x] not in (None, "", []) for x in ("sibling_sources", "why") if x in p))
+            self.assertEqual(p.get("sibling_sources", []), sc["sibling_sources"][i])
+            raw = files[p["source_id"]][p["byte_start"]:p["byte_end"]]  # captured pre-deletion bytes
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), p["sha256"])
+        text = out["content"][0]["text"]
+        self.assertEqual(text.count(mcp_orient.ABSENCE_CLAUSE), 1)
+        # plain Tier-0 pointers stay byte-identical to Pointer.to_dict() (no optional clutter)
+        plain = OrientServer(atlas).call_orient({"query": "acme annual report", "k": 2})["structuredContent"]
+        expect = atlas.orient("acme annual report", k=2, max_per_source=2, hop2_quota=2).to_dict()["pointers"]
+        self.assertEqual(plain["pointers"], expect)
+        self.assertEqual(plain["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
+        listed = lambda srv: srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[  # noqa: E731
+            "result"]["tools"][0]["description"]
+        self.assertIn("subqueries", listed(OrientServer(atlas)))
+        self.assertNotIn("subqueries", listed(OrientServer(atlas, sig_2hop=True)))
+        self.assertIn("atlas_orient again", listed(OrientServer(atlas)))
+
+
 class OrientLockTests(unittest.TestCase):
     """Warm-daemon CPU inference serialization: one backend.orient at a time, bounded queue wait."""
 

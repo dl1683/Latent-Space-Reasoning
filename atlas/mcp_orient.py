@@ -62,8 +62,11 @@ SCHEMA = {
 DESCRIPTION = (
     "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns free-form "
     "orientation plus hash-pinned candidate pointers (source_id, line/byte span, sha256, epoch_id, "
-    "data_version). Open and verify the cited spans yourself with your own file tools."
+    "data_version). Open and verify the cited spans yourself with your own file tools. Read `warnings` "
+    "and `unlisted_siblings` first; call atlas_orient again with new terms that surface in opened files."
+    " For multi-part questions pass each part in `subqueries`."
 )
+SUBQUERIES_HINT = " For multi-part questions pass each part in `subqueries`."  # stripped when not offered
 # Same literal as atlas.engine.ABSENCE_CLAUSE (kept local: this module must stay importable stdlib-only).
 ABSENCE_CLAUSE = (
     "NOT exhaustive: absence from this list never implies absence from the corpus; "
@@ -412,35 +415,55 @@ class OrientServer:
         self._write_receipt(q, res, memory_status=tier1_memory_status, partial=partial,
                             tier1_receipt=tier1_receipt, native_success=native_success,
                             backend_wall_ms=elapsed_ms, route_ms=route_ms)
-        payload = {
-            "orientation_text": d["orientation_text"], "epoch_id": d["epoch_id"],
-            "data_version": d["data_version"], "n_active_units": int(self.atlas.snapshot._n_active),
-            "folder_counts": self.folders, "pointers": d["pointers"], "pointer_roles": d["pointer_roles"],
-            "pointer_scores": d["pointer_scores"], "orient_ms": _orient_ms(funnel, elapsed_ms),
-            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms,
-            "partial": partial, "tier1_memory_status": tier1_memory_status,
-        }
         terms, dups = d.get("pointer_terms") or [], d.get("pointer_dup_counts") or []
         sibs = d.get("sibling_sources") or []
         census = d.get("path_census") or []
         listed = {p.get("source_id") for p in d["pointers"]}  # Tier-1 adapters may append pointers late
         unlisted = [s for s in d.get("unlisted_siblings") or [] if s not in listed]
         warnings = list(d.get("warnings") or [])
+        # Installed Claude Code serializes structuredContent (not content[0].text) to the model, so the
+        # navigation signals come FIRST: warnings (+ the absence clause), unlisted siblings, then the
+        # backward-compatible orientation_text / pointers (full custody dicts; non-empty sibling_sources / why
+        # only) / pointer_terms / list-of-pairs path_census, then telemetry.
+        flags = warnings + (["PARTIAL_RESULT"] if partial and "PARTIAL_FRONTIER" not in warnings else [])
+        payload: dict[str, Any] = {"warnings": [*flags, ABSENCE_CLAUSE]}
+        if unlisted:
+            payload["unlisted_siblings"] = unlisted
+        payload["orientation_text"] = d["orientation_text"]
+        pointers = []
+        for i, p in enumerate(d["pointers"]):
+            p = dict(p)
+            if i < len(sibs) and sibs[i]:
+                p["sibling_sources"] = list(sibs[i])
+            if i < len(terms) and terms[i]:
+                p["why"] = list(terms[i])
+            pointers.append(p)
+        payload["pointers"] = pointers
         if terms:
             payload["pointer_terms"] = terms
+        if census:
+            payload["path_census"] = census
+        payload.update({
+            "sufficiency_score": d.get("sufficiency_score"), "partial": partial, "partial_flag": partial,
+            "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
+            "backend": getattr(self.backend, "name", "tier0"),
+            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": _orient_ms(funnel, elapsed_ms),
+            "epoch_id": d["epoch_id"], "data_version": d["data_version"],
+            "n_active_units": int(self.atlas.snapshot._n_active), "folder_counts": self.folders,
+            "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
+            "tier1_memory_status": tier1_memory_status,
+        })
+        if any(sibs):
+            payload["sibling_sources"] = sibs  # parallel per-pointer list (kept for existing consumers)
         if dups:
             payload["pointer_dup_counts"] = dups
-        for key, val in (("path_census", census), ("sibling_sources", sibs if any(sibs) else []),
-                         ("unlisted_siblings", unlisted), ("warnings", warnings)):
-            if val:
-                payload[key] = val
         if subs:
             payload["subqueries_applied"] = use_subs
         text = d["orientation_text"]
         lines = [text, f"{len(d['pointers'])} hash-pinned candidate span(s) below; open and verify each yourself.",
                  f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}"]
-        if warnings:
-            lines.append(f"warnings={','.join(_shown(w) for w in warnings)}")
+        if flags:
+            lines.append(f"warnings={','.join(_shown(w) for w in flags)}")
         if census:
             shown = ", ".join(f"{_shown(p)} ({c})" for p, c in census[:MAX_CENSUS_SHOWN])
             more = f" +{len(census) - MAX_CENSUS_SHOWN} more" if len(census) > MAX_CENSUS_SHOWN else ""
@@ -488,7 +511,8 @@ class OrientServer:
                 if not getattr(self.backend, "supports_subqueries", False):  # never advertise what is ignored
                     schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items()
                                                        if k != "subqueries"}}
-                result = {"tools": [{"name": TOOL, "description": DESCRIPTION, "inputSchema": schema}]}
+                desc = DESCRIPTION if schema is SCHEMA else DESCRIPTION.replace(SUBQUERIES_HINT, "")
+                result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
             elif method == "tools/call":
                 if not isinstance(params, dict) or params.get("name") != TOOL:
                     raise RpcError(-32601, f"Tool not found: {params.get('name') if isinstance(params, dict) else None}")
