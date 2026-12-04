@@ -3034,9 +3034,16 @@ class BankPin:
         return tuple(self.pin.payload.units)
 
     def load(
-        self, unit_ids: Sequence[str], *, device: str = "cpu", geometry: tuple[int, int, int] | None = None
+        self,
+        unit_ids: Sequence[str],
+        *,
+        device: str = "cpu",
+        geometry: tuple[int, int, int] | None = None,
+        max_total_slots: int | None = None,
     ) -> list[PackedUnitKV]:
-        return self.store.load(self, unit_ids, device=device, geometry=geometry)
+        return self.store.load(
+            self, unit_ids, device=device, geometry=geometry, max_total_slots=max_total_slots
+        )
 
 
 class KvBankStore:
@@ -3488,22 +3495,36 @@ class KvBankStore:
         *,
         device: str = "cpu",
         geometry: tuple[int, int, int] | None = None,
+        max_total_slots: int | None = None,
     ) -> list[PackedUnitKV]:
         """All-or-nothing multi-unit load from one pinned generation.
 
-        Revocation is checked before reading and again after every object is verified on CPU;
-        the second check is the linearization point. Nothing reaches `device` unless the
-        entire batch passes.
+        Revocation is checked before reading and again after every admitted object is verified on
+        CPU; the second check is the linearization point. When `max_total_slots` is set, trailing
+        units that would exceed the cumulative slot budget are stopped on CPU before any device
+        transfer. Nothing reaches `device` unless the entire admitted batch passes.
         """
         if pin.store is not self:
             raise ValueError("BankPin belongs to a different KvBankStore instance")
+        if max_total_slots is not None and (isinstance(max_total_slots, bool) or int(max_total_slots) < 0):
+            raise ValueError("max_total_slots must be a non-negative integer or None")
         units_map = pin.manifest.units
         missing = [u for u in unit_ids if u not in units_map]
         if missing:
             raise KeyError(f"units not in generation {pin.generation}: {missing[:8]}")
         entries = [(u, units_map[u]) for u in unit_ids]
         self._check_revoked(entries)
-        loaded = [self._load_object_cpu(e) for _, e in entries]
+        admitted_entries: list[tuple[str, BankEntry]] = []
+        loaded: list[dict[str, np.ndarray]] = []
+        acc_slots = 0
+        for u, e in entries:
+            arrs = self._load_object_cpu(e)
+            n_slots = int(arrs["k_q"].shape[2])
+            if max_total_slots is not None and acc_slots + n_slots > int(max_total_slots):
+                break
+            admitted_entries.append((u, e))
+            loaded.append(arrs)
+            acc_slots += n_slots
         metas = [_ckpt_meta(a) for a in loaded]
         geoms = {(full, a["k_q"].shape[1], a["k_q"].shape[3]) for a, (_, full) in zip(loaded, metas)}
         if len(geoms) > 1 or (geometry is not None and geoms and geoms != {tuple(geometry)}):
@@ -3514,8 +3535,8 @@ class KvBankStore:
         hidden_sizes = {int(a[k].shape[1]) for a in loaded for k in a if _HIDDEN_KEY_RE.fullmatch(k)}
         if len(hidden_sizes) > 1:
             raise BankIntegrityError(f"mixed hidden_size in batch: {sorted(hidden_sizes)}")
-        self._check_revoked(entries)
-        return [_arrays_to_unit(u, a, device) for (u, _), a in zip(entries, loaded)]
+        self._check_revoked(admitted_entries)
+        return [_arrays_to_unit(u, a, device) for (u, _), a in zip(admitted_entries, loaded)]
 
     # ---- garbage collection
 

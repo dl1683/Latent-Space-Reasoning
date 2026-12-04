@@ -572,19 +572,25 @@ def latent_hop_clue(
                 keys.append(key)
         if seeds and not keys:
             return bp.generation, keys, missing, mismatch, rev, None
-        units = bp.load(keys, device=kv_reader.device, geometry=kv_reader.geometry) if keys else []
+        slot_budget = max(0, int(max_composed_tokens) - int(kv_reader.sink_len))
+        units = (
+            bp.load(keys, device=kv_reader.device, geometry=kv_reader.geometry, max_total_slots=slot_budget)
+            if keys
+            else []
+        )
+        admitted_keys = keys[: len(units)]
         try:
-            if [u.unit_key for u in units] != keys:
+            if [u.unit_key for u in units] != admitted_keys:
                 raise BankIntegrityError("loaded Tier-1 unit keys differ from the verified bindings")
-            _fence(keys, units_map)  # admission: nothing revoked after load reaches composition
+            _fence(admitted_keys, units_map)  # admission: nothing revoked after load reaches composition
             info = kv_reader.emit_hop_clue(
                 units, query, max_new_tokens=max_new_tokens,
                 max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
             )
-            _fence(keys, units_map)  # release: a clue from since-revoked memory is discarded
+            _fence(admitted_keys, units_map)  # release: a clue from since-revoked memory is discarded
         finally:
             units.clear()
-        return bp.generation, keys, missing, mismatch, rev, info
+        return bp.generation, admitted_keys, missing, mismatch, rev, info
 
     try:
         read = kv_store.read(_pinned)

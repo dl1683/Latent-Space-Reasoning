@@ -141,11 +141,17 @@ class LocalTransformerEncoder:
         self._matryoshka = matryoshka
         self._trust_remote_code = trust_remote_code
         if pooling == "auto":
-            self._pooling = "cls" if "bge" in str(self._path).lower() else "mean"
-        elif pooling in ("cls", "mean"):
+            low = str(self._path).lower()
+            if "bge" in low:
+                self._pooling = "cls"
+            elif "qwen" in low:
+                self._pooling = "last_token"
+            else:
+                self._pooling = "mean"
+        elif pooling in ("cls", "mean", "last_token"):
             self._pooling = pooling
         else:
-            raise ValueError(f"Unsupported pooling={pooling!r}; expected 'auto', 'cls', or 'mean'.")
+            raise ValueError(f"Unsupported pooling={pooling!r}; expected 'auto', 'cls', 'mean', or 'last_token'.")
         self._checkpoint_fn = checkpoint_fn
         self._device_arg = device
         self._device: str | None = device
@@ -164,9 +170,17 @@ class LocalTransformerEncoder:
 
         self._torch = torch
         self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._tok = AutoTokenizer.from_pretrained(
-            str(self._path), local_files_only=True, trust_remote_code=self._trust_remote_code
-        )
+        tok_kw: dict[str, Any] = {
+            "local_files_only": True,
+            "trust_remote_code": self._trust_remote_code,
+        }
+        if self._pooling == "last_token":
+            tok_kw["padding_side"] = "left"
+        self._tok = AutoTokenizer.from_pretrained(str(self._path), **tok_kw)
+        if self._pooling == "last_token":
+            self._tok.padding_side = "left"
+            if self._tok.pad_token_id is None and self._tok.eos_token_id is not None:
+                self._tok.pad_token = self._tok.eos_token
         load_kwargs: dict[str, Any] = {
             "local_files_only": True,
             "trust_remote_code": self._trust_remote_code,
@@ -174,6 +188,8 @@ class LocalTransformerEncoder:
         if str(self._device).startswith("cuda"):
             load_kwargs["dtype"] = torch.bfloat16
         self._model = AutoModel.from_pretrained(str(self._path), **load_kwargs).to(self._device).eval()
+        if self._pooling == "last_token" and hasattr(self._model, "config"):
+            self._model.config.use_cache = False
         native_dim = int(getattr(self._model.config, "hidden_size", self._dim))
         self._native_dim = native_dim
         if not self._matryoshka and native_dim != self._dim:
@@ -216,9 +232,17 @@ class LocalTransformerEncoder:
                     max_length=self._max_length,
                     return_tensors="pt",
                 ).to(self._device)
-                hs = self._model(**enc).last_hidden_state
+                fwd_kw = {"use_cache": False} if self._pooling == "last_token" else {}
+                hs = self._model(**enc, **fwd_kw).last_hidden_state
                 if self._pooling == "cls":
                     pooled = hs[:, 0].float()
+                elif self._pooling == "last_token":
+                    if getattr(self._tok, "padding_side", "right") == "left":
+                        pooled = hs[:, -1].float()
+                    else:
+                        seq_idx = enc["attention_mask"].sum(dim=1).clamp(min=1) - 1
+                        batch_idx = torch.arange(hs.shape[0], device=hs.device)
+                        pooled = hs[batch_idx, seq_idx].float()
                 else:
                     hs_f = hs.float()
                     mask = enc["attention_mask"].unsqueeze(-1).float()
@@ -279,6 +303,15 @@ def discover_default_nomic_snapshot() -> Path | None:
 def discover_default_bge_snapshot() -> Path | None:
     """Locate cached local bge-small-en-v1.5 snapshot if present."""
     base = Path.home() / ".cache/huggingface/hub/models--BAAI--bge-small-en-v1.5/snapshots"
+    if not base.exists():
+        return None
+    snaps = [p for p in sorted(base.iterdir()) if p.is_dir()]
+    return snaps[0] if snaps else None
+
+
+def discover_default_qwen_embedding_snapshot() -> Path | None:
+    """Locate cached local Qwen3-Embedding-0.6B snapshot if present."""
+    base = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots"
     if not base.exists():
         return None
     snaps = [p for p in sorted(base.iterdir()) if p.is_dir()]

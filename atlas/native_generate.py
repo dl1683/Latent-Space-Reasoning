@@ -61,6 +61,8 @@ def generate_from_bank(
     q_len = int(ids.shape[1])
     if q_len == 0:
         raise ValueError("empty prompt tokenization")
+    if hasattr(reader, "_check_seq_limit"):
+        reader._check_seq_limit(pos_base + q_len + latent_steps + max_new_tokens)
 
     with torch.inference_mode():
         cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
