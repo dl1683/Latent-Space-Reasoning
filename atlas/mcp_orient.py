@@ -60,14 +60,19 @@ class AtlasBackend:
 
     kind = "tier0"
 
-    def __init__(self, atlas: Any, *, sig_2hop: bool = False) -> None:
+    def __init__(
+        self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
+    ) -> None:
         self.atlas = atlas
         self.sig_2hop = sig_2hop
+        self.hybrid_bm25 = hybrid_bm25
+        self.folder_diversity = folder_diversity
         self.name = "tier0_signature" if sig_2hop else "tier0_structural"
 
     def orient(self, query: str, *, k: int, hop2_quota: int, max_per_source: int) -> tuple[Any, Mapping[str, Any]]:
         result = self.atlas.orient(
             query, k=k, sig_2hop=self.sig_2hop, hop2_quota=hop2_quota, max_per_source=max_per_source,
+            hybrid_bm25=self.hybrid_bm25, folder_diversity=self.folder_diversity,
         )
         return result, {}
 
@@ -126,9 +131,13 @@ class OrientServer:
         backend: Any | None = None,
         receipt_path: str | Path | None = None,
         run_id: str | None = None,
+        hybrid_bm25: bool = False,
+        folder_diversity: bool = False,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
-        self.backend = backend if backend is not None else AtlasBackend(atlas, sig_2hop=sig_2hop)
+        self.backend = backend if backend is not None else AtlasBackend(
+            atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
+        )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
         if getattr(self.backend, "kind", None) == "tier1":
@@ -397,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "hashing", "hash"))
     ap.add_argument("--default-k", type=int, default=10)
     ap.add_argument("--sig-2hop", action="store_true")
+    ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")
+    ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
     ap.add_argument("--receipt-log", help="out-of-prompt JSONL receipt path (required for Tier-1)")
     ap.add_argument("--run-id", help="question/run identifier used to aggregate multiple tool calls")
@@ -405,6 +416,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--default-k must be in [1, {MAX_K}]")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
+    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity):
+        ap.error("--hybrid-bm25/--folder-diversity apply to the built-in Tier-0 backend only")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
@@ -440,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     server = OrientServer(
         atlas, args.default_k, args.sig_2hop, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,
+        hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
     )
     serve(server, sys.stdin.buffer, out)
     return 0

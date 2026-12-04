@@ -271,6 +271,32 @@ class McpOrientTests(unittest.TestCase):
         self.assertNotIn("deep", spy.orient_kwargs[0])
         self.assertEqual(response["structuredContent"]["tier1_memory_status"], "not_configured")
 
+    def _orient_files(self, files: dict[str, bytes], query: str, k: int, **kw):
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        # corpus exists only in memory: orient must work from the snapshot alone (no raw reads)
+        return atlas, atlas.orient(query, k=k, max_per_source=2, **kw)
+
+    def test_hybrid_bm25_folder_diversity_keeps_both_branches(self) -> None:
+        files = {f"main/doc{i}.txt": f"zephyrlink gateway datacenter report number {i}\n".encode() for i in range(8)}
+        files["other/target.txt"] = b"quasarbridge handshake protocol notes\n"
+        atlas, res = self._orient_files(files, "zephyrlink gateway quasarbridge handshake", 3,
+                                        hybrid_bm25=True, folder_diversity=True)
+        srcs = {p.source_id for p in res.pointers}
+        self.assertIn("other/target.txt", srcs)
+        self.assertTrue(any(s.startswith("main/") for s in srcs))
+        self.assertEqual((res.epoch_id, res.data_version), (atlas.snapshot.epoch_id, atlas.snapshot.data_version))
+        self.assertIs(atlas._bm25_cache[1], atlas._bm25_for(atlas._publication.read(lambda p: p.payload).value))
+
+    def test_folder_diversity_never_starves_single_or_dominant_folder(self) -> None:
+        one = {f"main/doc{i}.txt": f"refund policy item {i}\n".encode() for i in range(10)}
+        dom = {**one, "other/weak.txt": b"unrelated lunar weather\n"}
+        for files in (one, dom):
+            _, res = self._orient_files(files, "refund policy item", 6, hybrid_bm25=True, folder_diversity=True)
+            self.assertEqual(len(res.pointers), 6)
+            self.assertGreaterEqual(sum(p.source_id.startswith("main/") for p in res.pointers), 5)
+
+
     def test_stdio_session_with_raw_corpus_deleted(self) -> None:
         if True:
             tmp = tempfile.mkdtemp()

@@ -165,6 +165,10 @@ class _EnginePinState:
     mv_s: np.ndarray
     pointers: Mapping[int, Pointer]
     whiten_w0: np.ndarray | None = None
+    tok_off: np.ndarray | None = None
+    tok_tid: np.ndarray | None = None
+    vocab: Sequence[str] = ()
+    vocab_len: int = 0
 
     @property
     def n_active(self) -> int:
@@ -299,6 +303,58 @@ def _ro_view(array: np.ndarray) -> np.ndarray:
     return view
 
 
+_RRF_K = 60.0
+
+
+class _BinaryBM25:
+    """Compact binary (tf=1) BM25 over one pin's persisted unit token ids (zero raw reads)."""
+
+    def __init__(self, state: _EnginePinState) -> None:
+        self.n = state.n_active
+        v = max(int(state.vocab_len), 1)
+        self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
+        owners: list[np.ndarray] = []
+        tids: list[np.ndarray] = []
+        if state.tok_off is not None and state.tok_tid is not None:
+            for pos, uid in enumerate(state.active_ids.tolist()):
+                a, b = int(state.tok_off[uid]), int(state.tok_off[uid + 1])
+                if b > a:
+                    tids.append(state.tok_tid[a:b])
+                    owners.append(np.full(b - a, pos, dtype=np.int64))
+        if tids:
+            key = np.unique(np.concatenate(owners) * v + np.concatenate(tids).astype(np.int64))
+            owner, tid = key // v, key % v
+        else:
+            owner = tid = np.zeros(0, dtype=np.int64)
+        self.dl = np.bincount(owner, minlength=self.n).astype(np.float64)
+        self.avgdl = float(self.dl.mean()) if self.n else 1.0
+        self.df = np.bincount(tid, minlength=v)
+        order = np.argsort(tid, kind="stable")
+        self.post_pos = owner[order]
+        self.off = np.concatenate(([0], np.cumsum(self.df)))
+        self.active_ids = state.active_ids
+
+    def top(self, query: str, m: int, k1: float = 1.2, b: float = 0.75) -> list[int]:
+        qt = {self.lookup[t] for t in tokenize_generic(query) if t in self.lookup}
+        if not qt or self.n == 0:
+            return []
+        scores = np.zeros(self.n, dtype=np.float64)
+        norm = k1 * (1.0 - b + b * self.dl / max(self.avgdl, 1e-9))
+        for t in qt:
+            df = int(self.df[t])
+            if df == 0:
+                continue
+            idx = self.post_pos[self.off[t]: self.off[t + 1]]
+            scores[idx] += math.log(1.0 + (self.n - df + 0.5) / (df + 0.5)) * (k1 + 1.0) / (1.0 + norm[idx])
+        hit = np.flatnonzero(scores > 0.0)
+        order = hit[np.lexsort((self.active_ids[hit], -scores[hit]))][:m]
+        return [int(self.active_ids[p]) for p in order]
+
+
+def _folder_of(source_id: str) -> str:
+    return source_id.split("/", 1)[0] if "/" in source_id else "."
+
+
 def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     """Capture the exact latent providers used by orient as a CoW immutable pin.
 
@@ -363,6 +419,10 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             mv_s=mv_s,
             pointers=pointers,
             whiten_w0=whiten_w0,
+            tok_off=_ro_view(frozen._tok_off[: n + 1]),
+            tok_tid=_ro_view(frozen._tok_tid[: int(frozen._tok_off[n])]),
+            vocab=frozen._vocab,
+            vocab_len=int(frozen._frozen_vocab_len),
         )
 
 
@@ -873,6 +933,8 @@ class Atlas:
         self._maintenance_lock = Lock()
         initial_state = _capture_engine_pin(snapshot)
         self._publication = Publication(Pin(initial_state.epoch_id, 0, initial_state))
+        self._bm25_lock = Lock()
+        self._bm25_cache: tuple[tuple[int, int], _BinaryBM25] | None = None
 
     def head(self) -> Pin[_EnginePinState]:
         """Return the currently published immutable orientation pin."""
@@ -1658,6 +1720,85 @@ class Atlas:
             funnel=funnel,
         )
 
+    def _bm25_for(self, state: _EnginePinState) -> _BinaryBM25:
+        """Binary BM25 index cached strictly by immutable publication pin object identity."""
+        with self._bm25_lock:
+            cached = self._bm25_cache
+            if cached is not None and cached[0] is state:
+                return cached[1]
+        index = _BinaryBM25(state)
+        with self._bm25_lock:
+            self._bm25_cache = (state, index)
+        return index
+
+    def _fuse_hybrid(
+        self,
+        query: str,
+        state: _EnginePinState,
+        base: OrientationResult,
+        *,
+        k: int,
+        hybrid_bm25: bool,
+        folder_diversity: bool,
+        max_per_source: int | None,
+    ) -> OrientationResult:
+        """RRF-fuse the dense/orient list with snapshot BM25, then reserve bounded folder slots."""
+        t0 = time.perf_counter()
+        pool = max(k * 4, 40)
+        lists: list[list[int]] = [[p.unit_id for p in base.pointers]]
+        if hybrid_bm25:
+            lists.append(self._bm25_for(state).top(query, pool))
+        fused: dict[int, float] = {}
+        for ranked in lists:
+            for rank, uid in enumerate(ranked, start=1):
+                fused[uid] = fused.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
+        order = sorted(fused, key=lambda u: (-fused[u], u))
+        if not order:
+            return base
+        priority: list[int] = []
+        if folder_diversity:
+            qualified = {_folder_of(state.pointers[u].source_id) for ranked in lists for u in ranked[:k]}
+            max_reserved = min(k, max(2, k // 2))
+            seen: set[str] = set()
+            for uid in order:
+                folder = _folder_of(state.pointers[uid].source_id)
+                if folder in qualified and folder not in seen and len(priority) < max_reserved:
+                    seen.add(folder)
+                    priority.append(uid)
+        chosen_set = set(priority)
+        priority += [u for u in order if u not in chosen_set]
+        if max_per_source is not None:
+            priority = [priority[i] for i in _cap_per_source(
+                (state.pointers[u].source_id for u in priority), k, max_per_source
+            )]
+        else:
+            priority = priority[:k]
+        final = sorted(priority, key=lambda u: (-fused[u], u))
+        base_roles = {p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)}
+        roles = tuple(base_roles.get(u, "direct") for u in final)
+        final_ptrs = tuple(state.pointers[u] for u in final)
+        src_counts = Counter(p.source_id for p in final_ptrs)
+        src_summary = ", ".join(f"{src} ({cnt})" for src, cnt in src_counts.most_common(6))
+        orient_text = (
+            f"Surfaced {len(final_ptrs)} verified span(s) across {len(src_counts)} source(s) "
+            f"(hybrid_bm25={hybrid_bm25}, folder_diversity={folder_diversity}): {src_summary}."
+        )
+        fuse_ms = (time.perf_counter() - t0) * 1000.0
+        return replace(
+            base,
+            orientation_text=orient_text,
+            pointers=final_ptrs,
+            pointer_roles=roles,
+            pointer_scores=tuple(fused[u] for u in final),
+            funnel=replace(
+                base.funnel,
+                selected_total=len(final),
+                selected_direct_seeds=sum(r == "direct" for r in roles),
+                selected_diffused_bridges=sum(r == "bridge" for r in roles),
+                route_ms=float(base.funnel.route_ms) + fuse_ms,
+            ),
+        )
+
     def orient(
         self,
         query: str,
@@ -1681,8 +1822,14 @@ class Atlas:
         sig_2hop: bool = False,
         sig_terms: int = 12,
         max_per_source: int | None = None,
+        hybrid_bm25: bool = False,
+        folder_diversity: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
+
+        Opt-in `hybrid_bm25` RRF-fuses the orient candidates (up to max(4k, 40)) with snapshot
+        binary-BM25; `folder_diversity` reserves at most one slot per qualified top-level
+        folder and fills the rest by fused score. Both run inside the same publication pin.
 
         Every latent provider is bound to one immutable publication pin. Any
         head change retries the complete orientation once; a second change
@@ -1715,6 +1862,8 @@ class Atlas:
             raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
         if sig_2hop and sig_terms < 0:
             raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
+        fuse = hybrid_bm25 or folder_diversity
+        k_eff = max(k * 4, 40) if fuse else k
         q_raw = self.encoder.encode_queries([query])[0]
         if deep:
             store = self._tier1_store()
@@ -1727,7 +1876,7 @@ class Atlas:
                     query,
                     q_raw,
                     pin.payload,
-                    k=k,
+                    k=k_eff,
                     n_seeds=n_seeds,
                     alpha=alpha,
                     frontier_cap=frontier_cap,
@@ -1747,7 +1896,7 @@ class Atlas:
                 query,
                 q_raw,
                 pin.payload,
-                k=k,
+                k=k_eff,
                 n_seeds=n_seeds,
                 alpha=alpha,
                 frontier_cap=frontier_cap,
@@ -1764,7 +1913,7 @@ class Atlas:
                 query,
                 q_raw,
                 pin.payload,
-                k=k,
+                k=k_eff,
                 n_seeds=n_seeds,
                 steps=steps,
                 alpha=alpha,
@@ -1774,6 +1923,12 @@ class Atlas:
                 empty_seed_floor=empty_seed_floor,
                 drop_warn_threshold=drop_warn_threshold,
                 max_per_source=max_per_source,
+            )
+        if fuse:
+            inner = callback
+            callback = lambda pin: self._fuse_hybrid(  # noqa: E731
+                query, pin.payload, inner(pin), k=k, hybrid_bm25=hybrid_bm25,
+                folder_diversity=folder_diversity, max_per_source=max_per_source,
             )
         read = self._publication.read(callback)
         if read.partial or read.value is None:
