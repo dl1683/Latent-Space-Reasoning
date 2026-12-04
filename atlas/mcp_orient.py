@@ -35,6 +35,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any
 
@@ -60,9 +61,24 @@ SCHEMA = {
 }
 DESCRIPTION = (
     "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns free-form "
-    "orientation plus verified pointers (source_id, line/byte span, sha256, epoch_id, data_version). "
-    "Open and verify the cited spans yourself with your own file tools."
+    "orientation plus hash-pinned candidate pointers (source_id, line/byte span, sha256, epoch_id, "
+    "data_version). Open and verify the cited spans yourself with your own file tools."
 )
+# Same literal as atlas.engine.ABSENCE_CLAUSE (kept local: this module must stay importable stdlib-only).
+ABSENCE_CLAUSE = (
+    "NOT exhaustive: absence from this list never implies absence from the corpus; "
+    "check unlisted sibling/newer files or verify absence with Grep/Glob."
+)
+BUSY_TEXT = "atlas_orient busy: inference queue timeout; retry shortly"
+MAX_CENSUS_SHOWN = 8
+
+
+def _shown(source_id: Any) -> str:
+    """Displayed source_id with control/format/line-separator characters escaped (text only).
+
+    Ordinary non-ASCII (incl. NBSP and other spaces) is kept so the shown path stays openable."""
+    return "".join(repr(c)[1:-1] if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
+                   for c in str(source_id))
 
 
 class RpcError(Exception):
@@ -167,9 +183,14 @@ class OrientServer:
         hybrid_bm25: bool = False,
         folder_diversity: bool = False,
         evidence_set: bool = False,
+        orient_wait_s: float = 15.0,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self._receipt_lock = threading.Lock()
+        # Serializes backend inference only (warm daemon: one CPU orient at a time); never held
+        # across receipt writing or socket I/O. Waiters give up after orient_wait_s.
+        self._orient_lock = threading.Lock()
+        self.orient_wait_s = max(0.0, float(orient_wait_s))
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set,
@@ -348,9 +369,14 @@ class OrientServer:
             subs = [x.strip() for x in subs]
         use_subs = bool(subs) and bool(getattr(self.backend, "supports_subqueries", False))
         extra = {"subqueries": subs} if use_subs else {}
-        t0 = time.perf_counter()
-        call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2, **extra)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not self._orient_lock.acquire(timeout=self.orient_wait_s):
+            return {"content": [{"type": "text", "text": BUSY_TEXT}], "isError": True}
+        try:
+            t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
+            call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2, **extra)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        finally:
+            self._orient_lock.release()
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
         res, raw_receipt = call
@@ -395,23 +421,45 @@ class OrientServer:
             "partial": partial, "tier1_memory_status": tier1_memory_status,
         }
         terms, dups = d.get("pointer_terms") or [], d.get("pointer_dup_counts") or []
+        sibs = d.get("sibling_sources") or []
+        census = d.get("path_census") or []
+        listed = {p.get("source_id") for p in d["pointers"]}  # Tier-1 adapters may append pointers late
+        unlisted = [s for s in d.get("unlisted_siblings") or [] if s not in listed]
+        warnings = list(d.get("warnings") or [])
         if terms:
             payload["pointer_terms"] = terms
         if dups:
             payload["pointer_dup_counts"] = dups
+        for key, val in (("path_census", census), ("sibling_sources", sibs if any(sibs) else []),
+                         ("unlisted_siblings", unlisted), ("warnings", warnings)):
+            if val:
+                payload[key] = val
         if subs:
             payload["subqueries_applied"] = use_subs
-        lines = [d["orientation_text"], f"epoch={d['epoch_id']} data_version={d['data_version']} "
-                 f"folders={json.dumps(self.folders)}"]
+        text = d["orientation_text"]
+        lines = [text, f"{len(d['pointers'])} hash-pinned candidate span(s) below; open and verify each yourself.",
+                 f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}"]
+        if warnings:
+            lines.append(f"warnings={','.join(_shown(w) for w in warnings)}")
+        if census:
+            shown = ", ".join(f"{_shown(p)} ({c})" for p, c in census[:MAX_CENSUS_SHOWN])
+            more = f" +{len(census) - MAX_CENSUS_SHOWN} more" if len(census) > MAX_CENSUS_SHOWN else ""
+            lines.append(f"path_census (distinct sources in top candidates): {shown}{more}")
+        if unlisted:
+            lines.append(f"unlisted_siblings (not opened above): {', '.join(_shown(s) for s in unlisted)}")
         for i, (p, role, sc) in enumerate(zip(d["pointers"], d["pointer_roles"], d["pointer_scores"])):
-            line = (f"[{role}] {sc:.3f} {p['source_id']}:L{p['line_start']}-L{p['line_end']} "
+            line = (f"[{role}] {sc:.3f} {_shown(p['source_id'])}:L{p['line_start']}-L{p['line_end']} "
                     f"bytes=[{p['byte_start']}:{p['byte_end']}] sha256={p['sha256']}")
             if i < len(terms) and terms[i]:
                 line += f" terms=[{', '.join(terms[i])}]"
             if i < len(dups) and dups[i]:
                 line += f" (+{dups[i]} identical copies)"
+            if i < len(sibs) and sibs[i]:
+                line += f" siblings=[{', '.join(_shown(s) for s in sibs[i])}]"
             lines.append(line)
         lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
+        if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
+            lines.append(ABSENCE_CLAUSE)
         return {"content": [{"type": "text", "text": "\n".join(lines)}], "structuredContent": payload,
                 "isError": False}
 

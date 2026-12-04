@@ -57,6 +57,24 @@ from .snapshot import (
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
 _MAX_CLUE_CHARS = 256
 
+# Coverage honesty: every orient() result ends with this clause (also empty / aborted results).
+ABSENCE_CLAUSE = (
+    "NOT exhaustive: absence from this list never implies absence from the corpus; "
+    "check unlisted sibling/newer files or verify absence with Grep/Glob."
+)
+_LOW_CONFIDENCE_BELOW = 0.25
+_WARNING_TEXT = {
+    "UNCOVERED_FACET": "UNCOVERED_FACET: the best match of at least one requested facet was not returned; "
+                       "search that facet directly.",
+    "LOW_CONFIDENCE": "LOW_CONFIDENCE: weak corpus match; broaden search or rephrase query.",
+    "PARTIAL_FRONTIER": "PARTIAL_FRONTIER: budget/pruning cap hit (dropped_mass={dropped:.2f}).",
+}
+_CENSUS_POOL = 50  # top-ranked candidates (pre-truncation) counted per path prefix
+_CENSUS_DEPTH = 3  # directory segments per path prefix
+_MAX_UNLISTED = 6
+_MAX_SIBLINGS = 3
+_NEAR_DUP_COS = 0.93
+
 
 @dataclass(frozen=True)
 class FunnelTelemetry:
@@ -99,6 +117,11 @@ class OrientationResult:
     # Set only by the opt-in evidence-set selector; omitted from to_dict() when empty.
     pointer_terms: tuple[tuple[str, ...], ...] = ()
     pointer_dup_counts: tuple[int, ...] = ()
+    # Coverage-honest structural cartography (pinned snapshot only); omitted from to_dict() when empty.
+    path_census: tuple[tuple[str, int], ...] = ()  # (path prefix, distinct sources in the top-50 pool)
+    sibling_sources: tuple[tuple[str, ...], ...] = ()  # per pointer: exact-sha / near-dup sibling sources
+    unlisted_siblings: tuple[str, ...] = ()  # active sources under matched prefixes, not in pointers
+    warnings: tuple[str, ...] = ()  # UNCOVERED_FACET | LOW_CONFIDENCE | PARTIAL_FRONTIER
 
     def to_dict(self) -> dict[str, Any]:
         out = self._base_dict()
@@ -106,6 +129,14 @@ class OrientationResult:
             out["pointer_terms"] = [list(t) for t in self.pointer_terms]
         if self.pointer_dup_counts:
             out["pointer_dup_counts"] = [int(c) for c in self.pointer_dup_counts]
+        if self.path_census:
+            out["path_census"] = [[p, int(c)] for p, c in self.path_census]
+        if any(self.sibling_sources):
+            out["sibling_sources"] = [list(s) for s in self.sibling_sources]
+        if self.unlisted_siblings:
+            out["unlisted_siblings"] = list(self.unlisted_siblings)
+        if self.warnings:
+            out["warnings"] = list(self.warnings)
         return out
 
     def _base_dict(self) -> dict[str, Any]:
@@ -182,6 +213,8 @@ class _EnginePinState:
     vocab: Sequence[str] = ()
     vocab_len: int = 0
     p_sha: np.ndarray | None = None  # per-unit-id sha256 column (S64), read-only
+    p_src: np.ndarray | None = None  # per-unit-id interned source index, read-only
+    src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
 
     @property
     def n_active(self) -> int:
@@ -351,6 +384,12 @@ class _BinaryBM25:
                 np.asarray(state.p_sha)[act], return_inverse=True, return_counts=True)
         else:
             self.sha_group, self.sha_size = np.arange(act.size), np.ones(act.size, dtype=np.int64)
+        self._sha_order = np.argsort(self.sha_group, kind="stable")
+        self._sha_off = np.concatenate(([0], np.cumsum(self.sha_size)))
+
+    def sha_members(self, g: int) -> np.ndarray:
+        """ALL active positions of exact-sha256 group `g` (never truncated)."""
+        return self._sha_order[int(self._sha_off[g]): int(self._sha_off[g + 1])]
 
     def idf(self, tid: int) -> float:
         df = int(self.df[tid])
@@ -376,6 +415,14 @@ class _BinaryBM25:
         order = hit[np.lexsort((self.active_ids[hit], -scores[hit]))]
         order = self.distinct_sha(order, m) if distinct else order[:m]
         return [int(self.active_ids[p]) for p in order]
+
+
+_PROSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\x85]")
+
+
+def _esc_prose(text: str) -> str:
+    """Escape control and line-separator characters before embedding source IDs in prose summaries."""
+    return _PROSE_CTRL_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
 
 
 _TERM_SHAPE = re.compile(r"[a-z][a-z_]{1,22}[a-z]")
@@ -411,6 +458,59 @@ def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray
 
 def _folder_of(source_id: str) -> str:
     return source_id.split("/", 1)[0] if "/" in source_id else "."
+
+
+def _path_prefix(source_id: str) -> str:
+    """Up to `_CENSUS_DEPTH` leading directory segments of a source_id ("." for root files)."""
+    dirs = source_id.split("/")[:-1]
+    return "/".join(dirs[:_CENSUS_DEPTH]) if dirs else "."
+
+
+def _sibling_key(source_id: str) -> tuple[str, str]:
+    return source_id.rsplit("/", 1)[-1], source_id
+
+
+class _PathIndex:
+    """Active source_ids of one pin grouped by path prefix, reverse-lexicographic by basename."""
+
+    def __init__(self, state: _EnginePinState) -> None:
+        act = np.asarray(state.active_ids, dtype=np.int64)
+        if state.p_src is not None and act.size:
+            names = [state.src_names[int(i)] for i in np.unique(np.asarray(state.p_src)[act])]
+        else:
+            names = sorted({state.pointers[int(u)].source_id for u in act})
+        groups: dict[str, list[str]] = defaultdict(list)
+        for sid in names:
+            groups[_path_prefix(sid)].append(sid)
+        self.by_prefix = {p: tuple(sorted(v, key=_sibling_key, reverse=True)) for p, v in groups.items()}
+
+
+def _path_census(state: _EnginePinState, pool: Sequence[int]) -> tuple[tuple[str, int], ...]:
+    """(prefix, distinct active sources) over the top-`_CENSUS_POOL` candidates, by (-count, prefix)."""
+    seen: dict[str, set[str]] = defaultdict(set)
+    for uid in list(pool)[:_CENSUS_POOL]:
+        sid = state.pointers[int(uid)].source_id
+        seen[_path_prefix(sid)].add(sid)
+    return tuple(sorted(((p, len(s)) for p, s in seen.items()), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _coverage_honest(result: OrientationResult) -> OrientationResult:
+    """Recompute LOW_CONFIDENCE / PARTIAL_FRONTIER from the FINAL result and append warnings plus
+    the absence clause to the planner text (append-only, idempotent)."""
+    warns = [w for w in dict.fromkeys(result.warnings) if w not in ("LOW_CONFIDENCE", "PARTIAL_FRONTIER")]
+    dropped = float(result.funnel.dropped_mass_total)
+    if result.sufficiency_score < _LOW_CONFIDENCE_BELOW or not result.pointers:
+        warns.append("LOW_CONFIDENCE")
+    if result.partial or dropped > 0.0:
+        warns.append("PARTIAL_FRONTIER")
+    text = result.orientation_text
+    for w in warns:
+        line = _WARNING_TEXT[w].format(dropped=dropped) if w in _WARNING_TEXT else w
+        if line not in text:
+            text = f"{text} {line}"
+    if ABSENCE_CLAUSE not in text:
+        text = f"{text} {ABSENCE_CLAUSE}"
+    return replace(result, orientation_text=text, warnings=tuple(warns))
 
 
 def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
@@ -482,6 +582,8 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             vocab=frozen._vocab,
             vocab_len=int(frozen._frozen_vocab_len),
             p_sha=_ro_view(frozen._p_sha[:n]),
+            p_src=_ro_view(frozen._p_src[:n]),
+            src_names=frozen._src_names,
         )
 
 
@@ -994,6 +1096,7 @@ class Atlas:
         self._publication = Publication(Pin(initial_state.epoch_id, 0, initial_state))
         self._bm25_lock = Lock()
         self._bm25_cache: tuple[tuple[int, int], _BinaryBM25] | None = None
+        self._paths_cache: tuple[_EnginePinState, _PathIndex] | None = None
 
     def head(self) -> Pin[_EnginePinState]:
         """Return the currently published immutable orientation pin."""
@@ -1535,6 +1638,7 @@ class Atlas:
         )
         dropped_total = float(sum(tr.dropped_mass))
         is_partial = bool(tr.partial or dropped_total > drop_warn_threshold)
+        census = _path_census(state, sorted(frontier_ids, key=lambda u: (-rank_scores[u], u)))
 
         # Build concise, free-form planner orientation (ZERO raw file text read!)
         direct_srcs = Counter(
@@ -1544,10 +1648,10 @@ class Atlas:
             p.source_id for p, r in zip(ptrs, roles) if r == "bridge"
         )
         direct_summary = ", ".join(
-            f"{src} ({cnt})" for src, cnt in direct_srcs.most_common(4)
+            f"{_esc_prose(src)} ({cnt})" for src, cnt in direct_srcs.most_common(4)
         )
         bridge_summary = ", ".join(
-            f"{src} ({cnt})" for src, cnt in bridge_srcs.most_common(4)
+            f"{_esc_prose(src)} ({cnt})" for src, cnt in bridge_srcs.most_common(4)
         )
         # Surface top shared rare corpus signals from selected latent signatures (latent-only!)
         sig_agg: Counter[str] = Counter()
@@ -1560,8 +1664,7 @@ class Atlas:
             f"Atlas e{pinned_epoch}.v{pinned_ver} ({n_act} active units): "
             f"surfaced {len(ptrs)} candidate spans "
             f"({sum(r == 'direct' for r in roles)} direct, "
-            f"{sum(r == 'bridge' for r in roles)} cross-doc bridges; "
-            f"sufficiency={suff:.2f})."
+            f"{sum(r == 'bridge' for r in roles)} cross-doc bridges; hash-pinned)."
         ]
         if direct_summary:
             parts.append(f"Primary regions: {direct_summary}.")
@@ -1571,14 +1674,7 @@ class Atlas:
             )
         if clue_terms:
             parts.append(f"Latent corpus terms in neighborhood: {', '.join(clue_terms)}.")
-        if is_partial:
-            parts.append(
-                f"PARTIAL_FRONTIER: budget/pruning cap hit (dropped_mass={dropped_total:.2f})."
-            )
-        if suff < 0.35:
-            parts.append(
-                "LOW_CONFIDENCE: weak corpus match; broaden search or rephrase query."
-            )
+        # LOW_CONFIDENCE / PARTIAL_FRONTIER are recomputed once from the FINAL result (_coverage_honest).
 
         dt = (time.perf_counter() - t0) * 1000.0
         funnel = FunnelTelemetry(
@@ -1603,6 +1699,7 @@ class Atlas:
             epoch_id=pinned_epoch,
             data_version=pinned_ver,
             funnel=funnel,
+            path_census=census,
         )
         return result
 
@@ -1654,17 +1751,17 @@ class Atlas:
         direct_n = sum(r == "direct" for r in roles)
         hop2_n = sum(r == "hop2" for r in roles)
         direct_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "direct")
-        direct_summary = ", ".join(f"{src} ({cnt})" for src, cnt in direct_srcs.most_common(4))
+        direct_summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in direct_srcs.most_common(4))
         parts = [
             f"Atlas e{state.epoch_id}.v{state.data_version} ({state.n_active} active units): "
             f"surfaced {len(ptrs)} candidate spans "
-            f"({direct_n} direct, {hop2_n} hop-2; sufficiency={hop1.sufficiency_score:.2f})."
+            f"({direct_n} direct, {hop2_n} hop-2; hash-pinned)."
         ]
         if direct_summary:
             parts.append(f"Primary regions: {direct_summary}.")
         if clue:
             hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
-            summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
+            summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
             parts.append(
                 f"Signature 2-hop ({len(seeds)} hop-1 units): clue \"{clue}\"; added {added} new "
                 f"hop-2 span(s)" + (f": {summary}." if summary else ".")
@@ -1811,6 +1908,39 @@ class Atlas:
             self._bm25_cache = (state, index)
             return index
 
+    def _paths_for(self, state: _EnginePinState) -> _PathIndex:
+        """Path-prefix index cached strictly by immutable publication pin object identity."""
+        with self._bm25_lock:
+            cached = self._paths_cache
+            if cached is not None and cached[0] is state:
+                return cached[1]
+            index = _PathIndex(state)
+            self._paths_cache = (state, index)
+            return index
+
+    def _with_unlisted(self, state: _EnginePinState, result: OrientationResult) -> OrientationResult:
+        """Inside the pin: up to `_MAX_UNLISTED` active sources under the census prefixes that are NOT
+        returned pointers, round-robin across prefixes (census order), reverse-lexicographic by
+        basename within each prefix (so newer dated siblings surface next to older listed ones)."""
+        if not result.path_census:
+            return result
+        by_prefix = self._paths_for(state).by_prefix
+        listed = {p.source_id for p in result.pointers}
+        queues = [(s for s in by_prefix.get(prefix, ()) if s not in listed) for prefix, _ in result.path_census]
+        out: list[str] = []
+        while queues and len(out) < _MAX_UNLISTED:
+            alive = []
+            for q in queues:
+                sid = next(q, None)
+                if sid is None:
+                    continue
+                alive.append(q)
+                out.append(sid)  # prefixes partition sources: always distinct
+                if len(out) >= _MAX_UNLISTED:
+                    break
+            queues = alive
+        return replace(result, unlisted_siblings=tuple(out))
+
     def _fuse_hybrid(
         self,
         query: str,
@@ -1858,9 +1988,9 @@ class Atlas:
         roles = tuple(base_roles.get(u, "direct") for u in final)
         final_ptrs = tuple(state.pointers[u] for u in final)
         src_counts = Counter(p.source_id for p in final_ptrs)
-        src_summary = ", ".join(f"{src} ({cnt})" for src, cnt in src_counts.most_common(6))
+        src_summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in src_counts.most_common(6))
         orient_text = (
-            f"Surfaced {len(final_ptrs)} verified span(s) across {len(src_counts)} source(s) "
+            f"Surfaced {len(final_ptrs)} hash-pinned candidate span(s) across {len(src_counts)} source(s) "
             f"(hybrid_bm25={hybrid_bm25}, folder_diversity={folder_diversity}): {src_summary}."
         )
         fuse_ms = (time.perf_counter() - t0) * 1000.0
@@ -1870,6 +2000,7 @@ class Atlas:
             pointers=final_ptrs,
             pointer_roles=roles,
             pointer_scores=tuple(fused[u] for u in final),
+            path_census=_path_census(state, order),
             funnel=replace(
                 base.funnel,
                 selected_total=len(final),
@@ -1953,9 +2084,11 @@ class Atlas:
                         break
                 if lane:
                     facets.append({u: 1.0 / (_RRF_K + i) for i, u in enumerate(lane, start=1)})
+        explicit = facets[: len(texts)]  # query + subqueries (the residual lane is not a requested facet)
         facets = [f for f in facets if f]
         if not facets:
-            return bases[0]
+            return replace(bases[0], sufficiency_score=min(b.sufficiency_score for b in bases),
+                           warnings=("UNCOVERED_FACET",))
 
         # Exact-SHA256 collapse: one canonical pointer (best fused score, then lowest unit id).
         raw_total: dict[int, float] = defaultdict(float)
@@ -2008,7 +2141,7 @@ class Atlas:
             for u, sc_ in scores.items():
                 if u in chosen or (capped and not under_cap(u)):
                     continue
-                key = (sc_ * (0.72 if max_cos[idx[u]] >= 0.93 else 1.0), -u)
+                key = (sc_ * (0.72 if max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0), -u)
                 if pick is None or key > pick[0]:
                     pick = (key, u)
             return None if pick is None else pick[1]
@@ -2042,11 +2175,31 @@ class Atlas:
             base_roles.update({p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)})
         roles = tuple(base_roles.get(u, "direct") for u in final)
         ptrs = tuple(state.pointers[u] for u in final)
-        src_summary = ", ".join(f"{s_} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
+        src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
         collapsed = sum(dup_counts.values())
+        def facet_best(f: Mapping[int, float]) -> int | None:
+            m: dict[int, float] = {}
+            for u, sc_ in f.items():
+                m[canon[u]] = max(m.get(canon[u], 0.0), sc_)
+            return min(m, key=lambda x: (-m[x], x)) if m else None
+
+        # A requested facet is uncovered unless its best canonical match is actually returned; a
+        # high-cosine near-duplicate (e.g. a contradicting policy revision at cos=0.97) must NEVER
+        # suppress UNCOVERED_FACET.
+        uncovered = any((b := facet_best(f)) is None or b not in chosen for f in explicit)
+
+        def siblings(u: int) -> tuple[str, ...]:
+            """Up to 3 other sources: the FULL active exact-sha group + near-dups demoted against u."""
+            own = srcs[u]
+            found = {state.pointers[int(state.active_ids[p])].source_id for p in bm25.sha_members(grp(u))}
+            cos = zc @ zc[idx[u]]
+            found.update(srcs[c] for c in cand if c not in chosen and cos[idx[c]] >= _NEAR_DUP_COS)
+            found.discard(own)
+            return tuple(sorted(found, reverse=True)[:_MAX_SIBLINGS])
+
         text = (
-            f"Surfaced {len(ptrs)} verified span(s) across {len({p.source_id for p in ptrs})} source(s) "
-            f"(evidence_set facets={len(merged)}, identical_copies_collapsed={collapsed}, "
+            f"Surfaced {len(ptrs)} hash-pinned candidate span(s) across {len({p.source_id for p in ptrs})} "
+            f"source(s) (evidence_set facets={len(merged)}, identical_copies_collapsed={collapsed}, "
             f"hybrid_bm25={hybrid_bm25}, folder_diversity={folder_diversity}): {src_summary}."
         )
         return replace(
@@ -2055,8 +2208,12 @@ class Atlas:
             pointers=ptrs,
             pointer_roles=roles,
             pointer_scores=tuple(total[u] for u in final),
-            sufficiency_score=max(b.sufficiency_score for b in bases),
+            # weakest requested facet (abstentions included): never the optimistic max
+            sufficiency_score=min(b.sufficiency_score for b in bases),
             partial=any(b.partial for b in bases),
+            path_census=_path_census(state, cand),
+            sibling_sources=tuple(siblings(u) for u in final),
+            warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=replace(
                 bases[0].funnel,
                 selected_total=len(final),
@@ -2108,6 +2265,14 @@ class Atlas:
         Opt-in `hybrid_bm25` RRF-fuses the orient candidates (up to max(4k, 40)) with snapshot
         binary-BM25; `folder_diversity` reserves at most one slot per qualified top-level
         folder and fills the rest by fused score. Both run inside the same publication pin.
+
+        Coverage honesty (inside the accepted pin, zero raw reads): `path_census` counts distinct
+        active sources per path prefix (<= 3 directory segments) over the top-50 pre-truncation
+        candidates; `unlisted_siblings` lists up to 6 other active sources under those prefixes
+        (reverse-lexicographic basenames); evidence-set pointers carry `sibling_sources` (exact-sha
+        group + cos >= 0.93 near-duplicates). `warnings` (UNCOVERED_FACET, LOW_CONFIDENCE when
+        sufficiency < 0.25 or no pointers, PARTIAL_FRONTIER when partial or any dropped mass) are
+        recomputed from the final result, and the text always ends with ABSENCE_CLAUSE.
 
         Every latent provider is bound to one immutable publication pin. Any
         head change retries the complete orientation once; a second change
@@ -2232,10 +2397,12 @@ class Atlas:
                 query, pin.payload, inner(pin), k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
             )
+        routed = callback
+        callback = lambda pin: self._with_unlisted(pin.payload, routed(pin))  # noqa: E731
         read = self._publication.read(callback)
         if read.partial or read.value is None:
             state = read.pin.payload
-            return OrientationResult(
+            return _coverage_honest(OrientationResult(
                 query=query,
                 orientation_text=(
                     "ORIENTATION_ABORTED: Atlas changed during both pinned attempts; "
@@ -2252,8 +2419,10 @@ class Atlas:
                     state.n_active, 0, 0, 0, 0.0, 0, 0, 0,
                     (time.perf_counter() - started) * 1000.0,
                 ),
-            )
-        return self._finalize_result(read.value, session_id=session_id, pin_version=read.pin.version)
+            ))  # churn: no cartography (nothing from an unaccepted pin is released)
+        return _coverage_honest(
+            self._finalize_result(read.value, session_id=session_id, pin_version=read.pin.version)
+        )
 
     def _finalize_result(
         self, result: OrientationResult, *, session_id: str | None, pin_version: int | None = None

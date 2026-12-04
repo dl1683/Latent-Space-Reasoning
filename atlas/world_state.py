@@ -132,7 +132,10 @@ class StreamingPass1State:
     it, the update is refused and `needs_recompute` is set so the caller rebuilds from the
     surviving rows. Mass is tracked for the denominator (den) and per numerator entry
     (abs_num = sum e * |v|), so a drop that cancels a value-dominant row is caught even when
-    the attention weights are even.
+    the attention weights are even. Accumulators stay in PROJECTED value coordinates (unlike the
+    folded compile stream): the abs_num guard is only exact there, e.g. dropping (A, -A) from
+    {(A, -A), (A, -A + 128)} under W_v = [1, 1] must leave 128, which an unprojected numerator
+    rounds away while its |x| mass stays large.
     The Pass-1 projections are cloned at construction: later edits to the live compiler
     never leak into incremental updates.
     """
@@ -249,15 +252,18 @@ class WorldStateCompiler(nn.Module):
 
     @staticmethod
     def _chunk_step(
-        x: Tensor, Q: Tensor, scale: Tensor, m: Tensor, num: Tensor, den: Tensor,
-        W_k: nn.Linear, W_v: nn.Linear, L: int,
+        x: Tensor, q_k: Tensor, scale: Tensor, m: Tensor, num: Tensor, den: Tensor, L: int,
     ) -> tuple[Tensor, ...]:
-        """One online log-sum-exp update over chunk x; plus top-L postings of x when L > 0."""
-        logits = (Q @ W_k(x).T) * scale  # [K, c]
+        """One online log-sum-exp update over chunk x with folded keys q_k = Q W_k [K, d].
+
+        Accumulates attention-weighted UNPROJECTED rows (num [K, d]); the caller applies W_v once
+        after the reduction. Plus top-L postings of x when L > 0.
+        """
+        logits = (q_k @ x.T) * scale  # [K, c] == Q @ W_k(x).T (bias-free W_k)
         m_new = torch.maximum(m, logits.detach().max(dim=1).values)  # result is m-invariant
         a = torch.exp(m - m_new)
         e = torch.exp(logits - m_new[:, None])
-        out = (m_new, num * a[:, None] + e @ W_v(x), den * a + e.sum(dim=1))
+        out = (m_new, num * a[:, None] + e @ x, den * a + e.sum(dim=1))
         if not L:
             return out
         aff = logits.T  # [c, K] slot affinity of each window
@@ -271,19 +277,27 @@ class WorldStateCompiler(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """Online log-sum-exp attention of queries Q over all rows of D; optionally top-L postings.
 
+        W_k and W_v are bias-free, so the key projection folds into the queries (q_k = Q W_k, once
+        per pass) and the value projection commutes with the attention average (W_v applied once
+        to the pooled rows): no per-row W_k(x) / W_v(x). Exact in real arithmetic; float rounding
+        differs from the per-row form only by reassociation.
+
         checkpoint_chunks recomputes each chunk's activations in backward (from the chunk tensor
         already in memory, never re-reading D), bounding activation memory for large-N training.
         """
+        if W_k.bias is not None or W_v.bias is not None:
+            raise ValueError("folded streaming attention requires bias-free W_k and W_v")
         scale = self._scale()
         K = Q.shape[0]
+        q_k = Q @ W_k.weight  # [K, d], inside the autograd graph
         m = torch.full((K,), -math.inf, dtype=Q.dtype, device=Q.device)
-        num = Q.new_zeros(Q.shape)
+        num = Q.new_zeros(K, W_k.weight.shape[1])
         den = Q.new_zeros(K)
         idx_parts: list[Tensor] = []
         val_parts: list[Tensor] = []
         ckpt = checkpoint_chunks and torch.is_grad_enabled()
         for _, x in _chunks(D, chunk_size, Q):
-            args = (x, Q, scale, m, num, den, W_k, W_v, L)
+            args = (x, q_k, scale, m, num, den, L)
             res = checkpoint(self._chunk_step, *args, use_reentrant=False) if ckpt else self._chunk_step(*args)
             m, num, den = res[:3]
             if L:
@@ -291,7 +305,7 @@ class WorldStateCompiler(nn.Module):
                 val_parts.append(res[4])
         if not torch.all(den > 0):
             raise ValueError("world-state compile needs at least one window")
-        out = num / den[:, None]
+        out = W_v(num / den[:, None])
         if not L:
             return out
         return out, torch.cat(idx_parts), torch.cat(val_parts)

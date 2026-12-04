@@ -54,6 +54,21 @@ def _dense_reference(comp: WorldStateCompiler, D: np.ndarray):
     return G0.numpy(), G.numpy(), P_idx, P_val
 
 
+def _dense_differentiable(c: WorldStateCompiler, x: torch.Tensor):
+    """Naive dense per-row-projection compile (autograd-enabled): the pre-folding formulation."""
+    scale = 1.0 / (math.sqrt(c.dim) * c.tau)
+    G0 = torch.softmax(c.slot_queries @ c.W_k(x).T * scale, dim=1) @ c.W_v(x)
+    logits = c.W_q2(c.interact(G0)) @ c.W_k2(x).T * scale
+    G = torch.softmax(logits, dim=1) @ c.W_v2(x)
+    aff = logits.T
+    P_idx = torch.sort(aff.detach(), dim=1, descending=True, stable=True).indices[:, : c.link_budget]
+    P_val = torch.softmax(aff.gather(1, P_idx), dim=1)
+    if c.p_norm == "slot":
+        col = P_val.new_zeros(c.n_slots).scatter_add(0, P_idx.reshape(-1), P_val.reshape(-1))
+        P_val = P_val / col[P_idx]
+    return G, P_idx, P_val
+
+
 def _dense_assign(scores: np.ndarray, null: np.ndarray):
     B = scores.shape[0]
     nulls = np.full((B, B), -np.inf)
@@ -109,6 +124,89 @@ class TestCompilerStreaming(unittest.TestCase):
                                 self.assertLess(np.abs(G - G_ref).max(), 1e-5)
                                 np.testing.assert_array_equal(Pi, Pi_ref[rows])
                                 self.assertLess(np.abs(Pv - Pv_ref[rows]).max(), 1e-5)
+
+    def test_folded_stream_gradients_match_naive_dense_fp64(self):
+        # Every compiler parameter AND input gradient of the folded (q_k = Q W_k, W_v after the
+        # reduction) streaming compile equals the naive dense per-row-projection reference.
+        for interact, p_norm in ((True, "window"), (True, "slot"), (False, "window")):
+            torch.manual_seed(21)
+            comp = WorldStateCompiler(dim=16, n_slots=8, link_budget=3, n_heads=4,
+                                      slot_interact=interact, p_norm=p_norm).double()
+            D = torch.randn(45, 16, dtype=torch.float64)
+            wG, wP = torch.randn(8, 16, dtype=torch.float64), torch.randn(45, 3, dtype=torch.float64)
+            ref_mod = copy.deepcopy(comp)
+            x_ref = D.clone().requires_grad_(True)
+            G_r, Pi_r, Pv_r = _dense_differentiable(ref_mod, x_ref)
+            ((G_r * wG).sum() + (Pv_r * wP).sum()).backward()
+            ref = {n: p.grad for n, p in ref_mod.named_parameters()}
+            for ck in (False, True):
+                with self.subTest(slot_interact=interact, p_norm=p_norm, checkpoint_chunks=ck):
+                    comp.zero_grad(set_to_none=True)
+                    x = D.clone().requires_grad_(True)
+                    G, Pi, Pv = comp.compile(x, 7, checkpoint_chunks=ck)
+                    ((G * wG).sum() + (Pv * wP).sum()).backward()
+                    torch.testing.assert_close(G.detach(), G_r.detach(), rtol=1e-11, atol=1e-12)
+                    self.assertTrue(torch.equal(Pi, Pi_r))
+                    torch.testing.assert_close(Pv.detach(), Pv_r.detach(), rtol=1e-11, atol=1e-12)
+                    torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-9, atol=1e-11)
+                    self.assertTrue(torch.any(x.grad != 0))
+                    for n, p in comp.named_parameters():
+                        if ref[n] is None:
+                            self.assertTrue(p.grad is None or not torch.any(p.grad != 0), n)
+                            continue
+                        torch.testing.assert_close(p.grad, ref[n], rtol=1e-9, atol=1e-11, msg=n)
+                    for n in ("slot_queries", "W_k.weight", "W_v.weight", "log_tau", "W_q2.weight",
+                              "W_k2.weight", "W_v2.weight"):
+                        self.assertTrue(torch.any(dict(comp.named_parameters())[n].grad != 0), n)
+
+    def test_near_tie_postings_follow_dense_order(self):
+        # Slot affinities separated by 1e-9 relative (plus one EXACT duplicate slot pair) must post
+        # in the dense FP64 order: folding q_k = Q W_k never flips a near tie, exact ties keep the
+        # lowest slot, and the result is chunk-size invariant.
+        torch.manual_seed(22)
+        K, d, L, delta = 6, 8, 4, 1e-9
+        comp = WorldStateCompiler(dim=d, n_slots=K, link_budget=L, n_heads=2, slot_interact=False).double()
+        u = torch.randn(d, dtype=torch.float64)
+        # score_j = mult_j * (u . W_k x): slots 2 and 3 are bit-identical (exact tie)
+        mult = torch.tensor([1.0, 1.0 + delta, 1.0 + 2 * delta, 1.0 + 2 * delta, 1.0 + 3 * delta, 1.0 - delta],
+                            dtype=torch.float64)
+        with torch.no_grad():
+            comp.slot_queries.copy_(mult[:, None] * u[None, :])
+        D = np.random.default_rng(22).standard_normal((31, d))
+        x = torch.as_tensor(D)
+        with torch.no_grad():
+            base = x @ comp.W_k.weight.T @ u  # [N] per-row sign decides the order
+            naive = (comp.slot_queries @ comp.W_k(x).T).T  # [N, K] dense per-row-projection affinity
+        self.assertGreater(float(base.abs().min()), 1e-3)  # no row is itself a near-zero cancellation
+        dense_order = np.argsort(-naive.numpy(), axis=1, kind="stable")[:, :L]
+        expect = np.array([[4, 2, 3, 1] if b > 0 else [5, 0, 1, 2] for b in base.tolist()])
+        self.assertTrue(np.any(base.numpy() > 0) and np.any(base.numpy() < 0))
+        np.testing.assert_array_equal(dense_order, expect)
+        for cs in (1, 3, 31):  # folded keys inside _stream, postings over the slot queries themselves
+            with torch.no_grad():
+                _, Pi, _ = comp._stream(D, comp.slot_queries, comp.W_k, comp.W_v, cs, L)
+            np.testing.assert_array_equal(Pi.numpy(), expect)
+
+    def test_pass1_state_projected_coordinates_survive_value_cancellation(self):
+        # Codex counterexample: rows (A, -A) and (A, -A + 128) under W_v = [1, 1] project to values
+        # 0 and 128. Withdrawing (A, -A) must leave exactly 128. Unprojected accumulation rounds the
+        # 128 away (|x| mass stays ~2A, so no guard could notice); projected accumulation is exact.
+        A = 2.0**60
+        self.assertEqual((-A + 128.0) + A, 128.0)  # -A + 128 is exactly representable in float64
+        comp = WorldStateCompiler(dim=2, n_slots=1, link_budget=1, n_heads=1, slot_interact=False).double()
+        with torch.no_grad():
+            comp.slot_queries.zero_()  # even attention weights
+            comp.W_k.weight.copy_(torch.eye(2, dtype=torch.float64))
+            comp.W_v.weight.fill_(1.0)  # each output coordinate is x0 + x1
+        D = np.array([[A, -A], [A, -A + 128.0]])
+        st = comp.pass1_state(D, 1)
+        self.assertTrue(st.update_additive(drop_D=D[:1]))
+        self.assertFalse(st.needs_recompute)
+        np.testing.assert_array_equal(st.G0().numpy(), [[128.0, 128.0]])
+        np.testing.assert_array_equal(comp.pass1_state(D[1:], 1).G0().numpy(), [[128.0, 128.0]])
+        # The same withdrawal in unprojected coordinates silently returns 0, not 128.
+        unproj = (D[0] + D[1]) - D[0]
+        self.assertEqual(float(unproj.sum()), 0.0)
 
     def test_pooled_control_has_no_slot_interaction(self):
         comp = WorldStateCompiler(dim=16, n_slots=8, link_budget=2, n_heads=4, slot_interact=False)
