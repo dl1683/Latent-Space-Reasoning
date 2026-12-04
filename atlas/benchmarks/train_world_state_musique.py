@@ -20,6 +20,14 @@ swapped_G, zeroed_G, shuffled_pool, fp16_artifact (NumPy route from a persisted
 WorldStateArtifact, D unavailable). Paired pool-level bootstrap CIs and a pre-registered verdict
 are written to an atomic JSON receipt.
 
+`--router-mode latent_d` keeps the same pools, overlap audit, embedding cache, flat_dense and bm25,
+and swaps the learned arms for three LatentWitnessRouter arms scored against the pool's
+unit-normalized D rows: latent_d_with_G (slot-interacting compiler), latent_d_pooled_G (no slot
+interaction) and latent_d_no_G (no compiler, G never read), all cloned from one init with matched
+pool order, optimizer and clipping. It records a step-0 diagnostic (perturbation norm and top-B
+overlap with flat_dense), runs swapped_G / zeroed_G / shuffled_pool / fp16_bank controls on
+latent_d_with_G, and applies its own pre-registered verdict (swapped_G is an ADVANCE gate).
+
 CPU only (encoding is hard-pinned to CPU float32; at least 2 dev pools). Example (fast hash smoke):
 
     python -m atlas.benchmarks.train_world_state_musique --encoder hash --n-train-pools 2 \\
@@ -44,6 +52,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from atlas.benchmarks.musique_gate1_pilot import STOPWORDS_PATH, TOKEN_RE, _load_stopwords
 from atlas.embed import (
@@ -55,11 +64,13 @@ from atlas.embed import (
 from atlas.world_state import (
     CompiledWorldState,
     FORMAT,
+    LatentWitnessRouter,
     SetWitnessRouter,
     WorldStateArtifact,
     WorldStateCompiler,
     assign_witnesses,
     export_numpy_router,
+    grouped_latent_d_gradients,
     grouped_step_gradients,
     hungarian_set_loss,
     module_digest,
@@ -83,6 +94,28 @@ METRICS = ("all_support_hit_at_B", "support_recall_at_B", "depth_ge_2_recall",
            "zero_overlap_recall", "bridge_intersection_recall")
 LEARNED = ("joint_set", "single_mixture", "pooled_G", "independent_source")
 COMPARATORS = ("single_mixture", "pooled_G", "independent_source", "flat_dense", "bm25")
+
+# ---------------------------------------------------------------- latent_d protocol constants
+ROUTER_MODES = ("p_only", "latent_d")
+LATENT_D_ONLY_ARGS = ("router_mode", "init_res_scale")  # omitted from p_only receipts (legacy args schema)
+LATENT_D_LEAD = "latent_d_with_G"
+LATENT_D_ARMS = ("latent_d_with_G", "latent_d_pooled_G", "latent_d_no_G")
+LATENT_D_NATIVE_ARMS = ("latent_d_with_G", "latent_d_no_G")
+LATENT_D_ADVANCE_MARGIN = 0.03  # latent_d_with_G must beat every comparator by >= 3 pp all-support hit@B
+LATENT_D_COMPARATORS = ("flat_dense", "bm25", "latent_d_no_G", "latent_d_pooled_G")
+LATENT_D_BRIDGE_COMPARATORS = ("flat_dense", "bm25", "latent_d_no_G", "swapped_G")
+LATENT_D_KILL_UPPER = ("flat_dense", "bm25", "latent_d_no_G")
+LATENT_D_CI_ARMS = (*LATENT_D_COMPARATORS, "swapped_G")
+LATENT_D_CONTROLS = ("swapped_G", "zeroed_G", "shuffled_pool", "fp16_bank")
+LATENT_D_SHARED_TRUNK = ("seeds", "ln_q", "q_in", "ln_s", "self_attn", "ln_f", "ffn", "ln_o", "null_head",
+                         "w_proj", "res_scale", "log_scale")
+LATENT_D_G_ONLY_PREFIXES = ("ln_g.", "ln_c.", "cross.")
+LATENT_D_RES_SCALE_NUMERATOR = 0.05  # default init res_scale = 0.05 / sqrt(dim): step 0 starts near flat_dense
+LATENT_D_NULL_GRAD_NOTE = (
+    "joint training (detach_null=False): in the use_G arms (latent_d_with_G, latent_d_pooled_G) G receives unscaled "
+    "gradients through null_head(h) via cross-attention, in addition to the res_scale-scaled W @ D_norm.T ranking "
+    "path, so a small res_scale does not bound G's gradient; latent_d_no_G has no G"
+)
 
 
 def _norm(s: str) -> str:
@@ -413,6 +446,54 @@ def _top_rows(scores: np.ndarray, B: int) -> np.ndarray:
     return np.lexsort((np.arange(scores.size), -scores))[:B]
 
 
+def _zero_residual_witnesses(q: torch.Tensor, B: int) -> torch.Tensor:
+    """[B, d] FP32 witnesses LatentWitnessRouter emits at res_scale == 0: row-wise normalize(q_unit + 0).
+
+    Re-normalizing q_unit is not bit-exact in FP32 and [1, d] vs [B, d] GEMMs can reduce in different orders, so
+    flat_dense (latent_d mode) replays the router's exact op sequence and shapes for bit-for-bit top-B parity.
+    """
+    q_unit = F.normalize(q, dim=-1, eps=1e-8)
+    return F.normalize(q_unit[None, :].repeat(B, 1), dim=-1, eps=1e-8)
+
+
+def _cosine_rank_scores(W: torch.Tensor, D_norm: torch.Tensor) -> np.ndarray:
+    """Unscaled FP32 cosine W @ D_norm.T [B, N]: the one ranking surface of flat_dense (latent_d mode) and the primary
+    latent_d route. A positive scale never changes the nulls-disabled optimum, but FP32 x scale merges near-ties."""
+    return (W @ D_norm.T).cpu().numpy()
+
+
+def _baseline_retrieval(
+    pools: Sequence[Pool], dev_tensors: Sequence[tuple[torch.Tensor, list[torch.Tensor], Any]], stop: set[str], B: int,
+    dense_norm: Sequence[torch.Tensor] | None = None,
+) -> tuple[dict[str, list[list[set[int]]]], dict[str, list[float]]]:
+    """flat_dense (cosine top-B over row-normalized D) and bm25 top-B per dev query; shared by both router modes.
+
+    dense_norm=None keeps the legacy p_only NumPy cosine. latent_d passes its canonical FP32 D_norm rows so
+    flat_dense ranks the exact array the router ranks at res_scale == 0 (ascending-row tie-break on both sides).
+    """
+    retrieved: dict[str, list[list[set[int]]]] = {}
+    route_ms: dict[str, list[float]] = {}
+    for name in ("flat_dense", "bm25"):
+        retrieved[name], route_ms[name] = [], []
+        for p, (pool, (D, qs, _)) in enumerate(zip(pools, dev_tensors)):
+            Dn = D.numpy()
+            Dn = Dn / np.maximum(np.linalg.norm(Dn, axis=1, keepdims=True), 1e-12)
+            bm = _BM25(pool.texts, stop) if name == "bm25" else None
+            rows_p = []
+            for q, qt in zip(qs, pool.qtexts):
+                t0 = time.perf_counter()
+                if bm:
+                    s = bm.scores(qt)
+                elif dense_norm is not None:
+                    s = _cosine_rank_scores(_zero_residual_witnesses(q, B), dense_norm[p])[0]
+                else:
+                    s = Dn @ (q.numpy() / max(float(np.linalg.norm(q.numpy())), 1e-12))
+                rows_p.append(set(_top_rows(s, B).tolist()))
+                route_ms[name].append(time.perf_counter() - t0)
+            retrieved[name].append(rows_p)
+    return retrieved, route_ms
+
+
 # ---------------------------------------------------------------- training
 
 
@@ -536,6 +617,98 @@ def _train(
     return curve
 
 
+def _default_res_scale(dim: int) -> float:
+    """Init res_scale so ||res_scale * w_proj(h)|| << 1 = ||q_unit|| at every width (w_proj(h) ~ O(sqrt(d)))."""
+    return LATENT_D_RES_SCALE_NUMERATOR / math.sqrt(dim)
+
+
+def _init_latent_d_arms(
+    dim: int, args: argparse.Namespace, res_scale: float,
+) -> dict[str, tuple[WorldStateCompiler | None, LatentWitnessRouter]]:
+    """latent_d_with_G / latent_d_pooled_G / latent_d_no_G cloned from one seeded init (asserted bit-identical)."""
+    with torch.device("cpu"):
+        torch.manual_seed(args.seed)
+        comp = WorldStateCompiler(dim, args.n_slots, args.link_budget, args.n_heads, slot_interact=True)
+        router = LatentWitnessRouter(dim, args.budget, args.n_heads, use_G=True, init_res_scale=res_scale)
+        pooled = WorldStateCompiler(dim, args.n_slots, args.link_budget, args.n_heads, slot_interact=False)
+        missing, unexpected = pooled.load_state_dict(comp.state_dict(), strict=False)
+        if missing or any(not k.startswith("mixer.") for k in unexpected):
+            raise AssertionError(f"latent_d_pooled_G init clone mismatch: missing={missing} unexpected={unexpected}")
+        no_g = LatentWitnessRouter(dim, args.budget, args.n_heads, use_G=False, init_res_scale=res_scale)
+        missing, unexpected = no_g.load_state_dict(router.state_dict(), strict=False)
+        if missing or any(not k.startswith(LATENT_D_G_ONLY_PREFIXES) for k in unexpected):
+            raise AssertionError(f"latent_d_no_G init clone mismatch: missing={missing} unexpected={unexpected}")
+        trunk = {k.split(".")[0] for k in no_g.state_dict()}
+        if trunk != set(LATENT_D_SHARED_TRUNK):
+            raise AssertionError(f"latent_d_no_G trunk keys {sorted(trunk)} != {sorted(LATENT_D_SHARED_TRUNK)}")
+        arms: dict[str, tuple[WorldStateCompiler | None, LatentWitnessRouter]] = {
+            "latent_d_with_G": (comp, router),
+            "latent_d_pooled_G": (pooled, copy.deepcopy(router)),
+            "latent_d_no_G": (None, no_g),
+        }
+        ref_c, ref_r = comp.state_dict(), router.state_dict()
+        for name, (c, r) in arms.items():
+            for k, v in ({} if c is None else c.state_dict()).items():
+                if not torch.equal(v, ref_c[k]):
+                    raise AssertionError(f"{name}: compiler tensor {k} differs at init")
+            for k, v in r.state_dict().items():
+                if not torch.equal(v, ref_r[k]):
+                    raise AssertionError(f"{name}: router tensor {k} differs at init")
+        return arms
+
+
+def _grad_norm(params: Sequence[torch.nn.Parameter]) -> float:
+    norms = [p.grad.detach().norm() for p in params if p.grad is not None]
+    return float(torch.linalg.vector_norm(torch.stack(norms))) if norms else 0.0
+
+
+def _train_latent_d(
+    comp: WorldStateCompiler | None, router: LatentWitnessRouter,
+    data: Sequence[tuple[torch.Tensor, list, list[torch.Tensor]]], args: argparse.Namespace,
+) -> tuple[list[float], dict[str, Any]]:
+    """Grouped latent_d training with the same pool order, AdamW and clipping as every other latent_d arm."""
+    comp_params = [] if comp is None else list(comp.parameters())
+    params = comp_params + list(router.parameters())
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
+    if comp is not None:
+        comp.train()
+    router.train()
+    curve: list[float] = []
+    norms: list[float] = []
+    comp_norms: list[float] = []
+    for epoch in range(args.epochs):
+        order = np.random.default_rng(args.seed + epoch).permutation(len(data))  # identical across arms
+        losses: list[float] = []
+        for i in order:
+            D, questions, _ = data[i]
+            opt.zero_grad(set_to_none=True)
+            # Joint training (detach_null=False): with use_G, G also gets unscaled grads via null_head(h), not only
+            # the res_scale-scaled W @ D_norm.T ranking path (LATENT_D_NULL_GRAD_NOTE, recorded in the receipt).
+            losses += grouped_latent_d_gradients(comp, router, D, questions, chunk_size=args.chunk_size)
+            if comp is not None:
+                comp_norms.append(_grad_norm(comp_params))
+            norms.append(float(torch.nn.utils.clip_grad_norm_(params, args.grad_clip)))  # returns the pre-clip norm
+            opt.step()
+        curve.append(float(np.mean(losses)))
+    if comp is not None:
+        comp.eval()
+    router.eval()
+    clipped = int(sum(n > args.grad_clip for n in norms))
+    stats = {
+        "active_param_count": int(sum(p.numel() for p in params)),
+        "compiler_param_count": int(sum(p.numel() for p in comp_params)),
+        "router_param_count": int(sum(p.numel() for p in router.parameters())),
+        "total_steps": len(norms), "clipped_steps": clipped,
+        "clip_fraction": clipped / len(norms) if norms else None,
+        "grad_norm": float(np.mean(norms)) if norms else None,  # mean pre-clip global grad norm over steps
+        "grad_norm_preclip_max": float(np.max(norms)) if norms else None,
+        "compiler_grad_norm_preclip_mean": float(np.mean(comp_norms)) if comp_norms else None,
+        "compiler_grad_norm_preclip_min": float(np.min(comp_norms)) if comp_norms else None,
+        "optimizer": {"name": "AdamW", "lr": args.lr, "weight_decay": args.weight_decay, "grad_clip": args.grad_clip},
+    }
+    return curve, stats
+
+
 # ---------------------------------------------------------------- evaluation
 
 
@@ -549,6 +722,35 @@ def _route(router: SetWitnessRouter, q: torch.Tensor, G: torch.Tensor, Pi: torch
         raise AssertionError(f"primary eval returned {prim.rows.size} handles, expected {B} unique")
     nat = assign_witnesses(s, null.cpu().numpy()) if native else None
     return prim.rows, nat, alpha.cpu().numpy(), s
+
+
+@torch.no_grad()
+def _route_latent(router: LatentWitnessRouter, q: torch.Tensor, G: torch.Tensor | None, D_norm: torch.Tensor, B: int,
+                  native: bool = False) -> tuple[np.ndarray, Any, np.ndarray]:
+    """Primary latent_d route: nulls disabled, exactly B unique handles; native abstention optional.
+
+    The primary assignment ranks unscaled cosine (_cosine_rank_scores, shared with latent_d flat_dense); the scaled
+    logits s drive native abstention and the logit-diff controls.
+    """
+    W, null = router(q, G)
+    s = router.handle_logits(W, D_norm).cpu().numpy()
+    prim = assign_witnesses(_cosine_rank_scores(W, D_norm), np.full(B, NULL_DISABLED))
+    if prim.rows.size != B or np.unique(prim.rows).size != B:
+        raise AssertionError(f"primary latent_d eval returned {prim.rows.size} handles, expected {B} unique")
+    nat = assign_witnesses(s, null.cpu().numpy()) if native else None
+    return prim.rows, nat, s
+
+
+@torch.no_grad()
+def _witness_perturbation_norms(router: LatentWitnessRouter, q: torch.Tensor, G: torch.Tensor | None) -> np.ndarray:
+    """Per-witness ||res_scale * w_proj(h_b)||_2: the residual added to the unit-norm q_unit before renormalization."""
+    cap: dict[str, torch.Tensor] = {}
+    hook = router.w_proj.register_forward_hook(lambda _m, _i, o: cap.__setitem__("w", o.detach()))
+    try:
+        router(q, G)
+    finally:
+        hook.remove()
+    return (router.res_scale.detach() * cap["w"]).norm(dim=-1).cpu().numpy()
 
 
 def _tallies(pools: Sequence[Pool], retrieved: list[list[set[int]]]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -630,6 +832,49 @@ def _verdict(cis: dict[str, dict[str, Any]], bridge_contributing_pools: int) -> 
     return {"verdict": verdict, "rule": rule, "failed_conditions": reasons}
 
 
+def _verdict_latent_d(cis: dict[str, dict[str, Any]], bridge_contributing_pools: int) -> dict[str, Any]:
+    """Pre-registered latent_d verdict; cis are latent_d_with_G minus each arm in LATENT_D_CI_ARMS."""
+    reasons, advance = [], True
+    if bridge_contributing_pools < MIN_BRIDGE_POOLS:
+        advance = False
+        reasons.append(f"bridge_contributing_pools={bridge_contributing_pools} (need >= {MIN_BRIDGE_POOLS})")
+    for c in LATENT_D_COMPARATORS:
+        r = cis[c]["all_support_hit_at_B"]
+        if r["delta"] is None or r["ci95"] is None or r["delta"] < LATENT_D_ADVANCE_MARGIN or r["ci95"][0] <= 0:
+            advance = False
+            reasons.append(f"all_support vs {c}: delta={r['delta']}, ci95={r['ci95']} "
+                           f"(need >= {LATENT_D_ADVANCE_MARGIN} and lower > 0)")
+    for c in LATENT_D_BRIDGE_COMPARATORS:
+        r = cis[c]["bridge_intersection_recall"]
+        if r["ci95"] is None or r["ci95"][0] <= 0:
+            advance = False
+            reasons.append(f"bridge_intersection vs {c}: delta={r['delta']}, ci95={r['ci95']} (need lower > 0)")
+    worse = any(cis[c]["all_support_hit_at_B"]["ci95"] is not None and cis[c]["all_support_hit_at_B"]["ci95"][1] < 0
+                for c in LATENT_D_KILL_UPPER)
+    base = [cis[c]["all_support_hit_at_B"] for c in ("flat_dense", "bm25")]
+    no_gain = all(r["delta"] is not None and r["delta"] <= 0 for r in base)
+    verdict = "ADVANCE" if advance else ("KILL/DIAGNOSE" if worse or no_gain else "INCONCLUSIVE")
+    rule = (f"ADVANCE iff >= {MIN_BRIDGE_POOLS} dev pools contribute bridge_intersection denominators AND "
+            f"{LATENT_D_LEAD} beats every comparator {list(LATENT_D_COMPARATORS)} by >= {LATENT_D_ADVANCE_MARGIN} "
+            f"all-support hit@B with paired pool-bootstrap lower 95% CI > 0 AND beats "
+            f"{list(LATENT_D_BRIDGE_COMPARATORS)} on bridge_intersection_recall with lower 95% CI > 0 (swapped_G is an "
+            f"ADVANCE gate); KILL/DIAGNOSE iff all-support upper 95% CI < 0 vs any of {list(LATENT_D_KILL_UPPER)}, "
+            "or point delta <= 0 vs both flat_dense and bm25; else INCONCLUSIVE")
+    return {"verdict": verdict, "rule": rule, "failed_conditions": reasons}
+
+
+def _write_receipt(out: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    receipt = _json_clean(receipt)
+    tmp = out.with_name(f"{out.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return receipt
+
+
 def _json_clean(x: Any) -> Any:
     if isinstance(x, dict):
         return {str(k): _json_clean(v) for k, v in x.items()}
@@ -656,6 +901,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"encoding is CPU-only; got --device {args.device!r}")
     if args.n_dev_pools < MIN_DEV_POOLS:
         raise ValueError(f"--n-dev-pools must be >= {MIN_DEV_POOLS} (swapped_G control); got {args.n_dev_pools}")
+    mode = getattr(args, "router_mode", "p_only")
+    if mode not in ROUTER_MODES:
+        raise ValueError(f"--router-mode must be one of {ROUTER_MODES}; got {mode!r}")
+    res = getattr(args, "init_res_scale", None)
+    if res is not None and mode != "latent_d":
+        raise ValueError("--init-res-scale only applies to --router-mode latent_d")
+    if res is not None and not (math.isfinite(res) and res != 0.0):
+        raise ValueError(f"--init-res-scale must be finite and nonzero; got {res}")
     torch.set_num_threads(args.threads)
     with torch.device("cpu"):
         return _run_cpu(args)
@@ -713,6 +966,39 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
         train_data.append((D, [(q, [[g] for g in gold]) for q, gold in zip(qs, p.gold)], source_rows))
     dev_tensors = [tensors(p) for p in dev_pools]
 
+    protocol_common = {
+        "budget_B": B, "hop_quota_per_pool": HOP_QUOTA, "questions_per_pool": sum(HOP_QUOTA.values()),
+        "packing": f"ascending sum of normalized title/body question-frequency^{FREQ_EXPONENT}, ties by qid; greedy, "
+                   "hardest stratum first; asserted 0 title/body/question-text overlap across dev pools and "
+                   "train vs dev "
+                   "(train pools may share paragraphs with each other)",
+        "normalization": "NFKC, casefold, \\W+ -> single space",
+        "canonical_ids": "rank of sorted (norm_title, norm_body); representative text = lexicographic min",
+        "retriever_input": "title + '\\n' + paragraph_text",
+        "hop_depth": "1 if no #n reference, else 1 + max depth of referenced prior hops",
+        "lexical_overlap": {"tokenizer": TOKEN_RE.pattern, "casefold": True, "stopwords": STOPWORDS_PATH.name,
+                            "stopwords_sha256": stop_sha, "count": len(stop)},
+        "primary_null": NULL_DISABLED, "bm25": {"k1": BM25_K1, "b": BM25_B, "idf": "log(1 + (N - df + .5)/(df + .5))"},
+        "bootstrap": {"unit": "dev pool", "resamples": N_BOOT, "paired": True, "ci": "percentile 95%"},
+        "model_inputs": "passage retriever inputs + question text only (no answers, decompositions, flags, membership)",
+    }
+    dataset_info = {
+        "train_file": train_path.name, "train_sha256": _sha256_file(train_path),
+        "dev_file": dev_path.name, "dev_sha256": _sha256_file(dev_path), "test_file_read": False,
+        "parsed": {"train": len(train_qs), "dev": len(dev_qs)}, "skipped": {"train": train_skips, "dev": dev_skips},
+        "pool_manifest_sha256": manifest_sha, "overlap_audit": audit, "pack_s": pack_s,
+        "pools": [{"pool_id": p.pool_id, "n_handles": len(p.texts), "n_candidates": p.n_candidates,
+                   "qids": p.qids, "gold_rows": p.gold, "gold_distinct_title_counts": dev_gold_source_counts[i],
+                   "depth": p.depth, "zero_overlap": p.zero_overlap}
+                  for i, p in enumerate(dev_pools)],
+        "train_pool_handles": {"mean": float(np.mean([len(p.texts) for p in train_pools])),
+                               "min": min(len(p.texts) for p in train_pools), "max": max(len(p.texts) for p in train_pools)},
+    }
+    embedding_info = {**binding, "encoder": args.encoder, **embed_timing}
+    if getattr(args, "router_mode", "p_only") == "latent_d":
+        return _run_latent_d(args, out, stop, dim, dev_pools, dev_tensors, train_data, train_pools,
+                             {"protocol": protocol_common, "dataset": dataset_info, "embedding": embedding_info})
+
     # -- train all learned arms from identical initial weights
     arms = _init_arms(dim, args)
     init_digest = {k: (module_digest(c), module_digest(r)) for k, (c, r) in arms.items()}
@@ -756,19 +1042,9 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
             retrieved[name].append(rows_p)
         native[name] = {"mean_returned": float(np.mean(n_ret)), "abstention_rate": float(np.sum(n_abs) / (B * len(n_abs))),
                         "questions_with_any_abstain": float(np.mean(np.asarray(n_abs) > 0))}
-    for name in ("flat_dense", "bm25"):
-        retrieved[name], route_ms[name] = [], []
-        for pool, (D, qs, _) in zip(dev_pools, dev_tensors):
-            Dn = D.numpy()
-            Dn = Dn / np.maximum(np.linalg.norm(Dn, axis=1, keepdims=True), 1e-12)
-            bm = _BM25(pool.texts, stop) if name == "bm25" else None
-            rows_p = []
-            for q, qt in zip(qs, pool.qtexts):
-                t0 = time.perf_counter()
-                s = bm.scores(qt) if bm else Dn @ (q.numpy() / max(float(np.linalg.norm(q.numpy())), 1e-12))
-                rows_p.append(set(_top_rows(s, B).tolist()))
-                route_ms[name].append(time.perf_counter() - t0)
-            retrieved[name].append(rows_p)
+    base_retrieved, base_ms = _baseline_retrieval(dev_pools, dev_tensors, stop, B)
+    retrieved.update(base_retrieved)
+    route_ms.update(base_ms)
 
     # -- causal and serving controls on joint_set
     comp, router = arms["joint_set"]
@@ -856,19 +1132,7 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
     receipt = {
         "benchmark": "stage_b_world_state_musique",
         "protocol": {
-            "budget_B": B, "hop_quota_per_pool": HOP_QUOTA, "questions_per_pool": sum(HOP_QUOTA.values()),
-            "packing": f"ascending sum of normalized title/body question-frequency^{FREQ_EXPONENT}, ties by qid; greedy, "
-                       "hardest stratum first; asserted 0 title/body/question-text overlap across dev pools and "
-                       "train vs dev "
-                       "(train pools may share paragraphs with each other)",
-            "normalization": "NFKC, casefold, \\W+ -> single space",
-            "canonical_ids": "rank of sorted (norm_title, norm_body); representative text = lexicographic min",
-            "retriever_input": "title + '\\n' + paragraph_text",
-            "hop_depth": "1 if no #n reference, else 1 + max depth of referenced prior hops",
-            "lexical_overlap": {"tokenizer": TOKEN_RE.pattern, "casefold": True, "stopwords": STOPWORDS_PATH.name,
-                                "stopwords_sha256": stop_sha, "count": len(stop)},
-            "primary_null": NULL_DISABLED, "bm25": {"k1": BM25_K1, "b": BM25_B, "idf": "log(1 + (N - df + .5)/(df + .5))"},
-            "bootstrap": {"unit": "dev pool", "resamples": N_BOOT, "paired": True, "ci": "percentile 95%"},
+            **protocol_common,
             "activated_slot_rule": ACTIVATED_SLOT_RULE, "p_reach_rule": P_REACH_RULE,
             "independent_source_control": {
                 "source_key": "normalized MuSiQue title",
@@ -876,22 +1140,10 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
                 "G_aggregate": "fixed slotwise mean weighted by source handle count, applied only after per-source G/P compilation",
                 "stored_bytes_and_reader_budget": "same K, L, reader, and exact B as joint_set",
             },
-            "model_inputs": "passage retriever inputs + question text only (no answers, decompositions, flags, membership)",
         },
-        "args": vars(args),
-        "dataset": {
-            "train_file": train_path.name, "train_sha256": _sha256_file(train_path),
-            "dev_file": dev_path.name, "dev_sha256": _sha256_file(dev_path), "test_file_read": False,
-            "parsed": {"train": len(train_qs), "dev": len(dev_qs)}, "skipped": {"train": train_skips, "dev": dev_skips},
-            "pool_manifest_sha256": manifest_sha, "overlap_audit": audit, "pack_s": pack_s,
-            "pools": [{"pool_id": p.pool_id, "n_handles": len(p.texts), "n_candidates": p.n_candidates,
-                       "qids": p.qids, "gold_rows": p.gold, "gold_distinct_title_counts": dev_gold_source_counts[i],
-                       "depth": p.depth, "zero_overlap": p.zero_overlap}
-                      for i, p in enumerate(dev_pools)],
-            "train_pool_handles": {"mean": float(np.mean([len(p.texts) for p in train_pools])),
-                                   "min": min(len(p.texts) for p in train_pools), "max": max(len(p.texts) for p in train_pools)},
-        },
-        "embedding": {**binding, "encoder": args.encoder, **embed_timing},
+        "args": {k: v for k, v in vars(args).items() if k not in LATENT_D_ONLY_ARGS},  # legacy p_only args schema
+        "dataset": dataset_info,
+        "embedding": embedding_info,
         "training": {"init_digests_compiler_router": init_digest, "loss_curves": curves, "train_s": train_s,
                      "steps_per_arm": args.epochs * len(train_pools),
                      "independent_source_compile_calls": {
@@ -934,15 +1186,214 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
         },
         "verdict": verdict,
     }
-    receipt = _json_clean(receipt)
-    tmp = out.with_name(f"{out.name}.tmp-{uuid.uuid4().hex}")
-    try:
-        tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
-        os.replace(tmp, out)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    return receipt
+    return _write_receipt(out, receipt)
+
+
+def _run_latent_d(
+    args: argparse.Namespace, out: Path, stop: set[str], dim: int, dev_pools: Sequence[Pool],
+    dev_tensors: Sequence[tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]],
+    train_data: Sequence[tuple[torch.Tensor, list, list[torch.Tensor]]], train_pools: Sequence[Pool],
+    common: dict[str, Any],
+) -> dict[str, Any]:
+    """--router-mode latent_d: same pools/cache/baselines; three matched LatentWitnessRouter arms + controls."""
+    B = args.budget
+    n_dev = len(dev_pools)
+    res_arg = getattr(args, "init_res_scale", None)
+    res_scale = res_arg if res_arg is not None else _default_res_scale(dim)
+    dev_norm = [F.normalize(D, dim=-1, eps=1e-8) for D, _, _ in dev_tensors]  # canonical bank rows (FP32)
+    retrieved, route_ms = _baseline_retrieval(dev_pools, dev_tensors, stop, B, dense_norm=dev_norm)
+
+    arms = _init_latent_d_arms(dim, args, res_scale)
+    init_digest = {k: (None if c is None else module_digest(c), module_digest(r)) for k, (c, r) in arms.items()}
+
+    # -- step-0 diagnostic on dev pools, before latent_d_with_G sees any gradient
+    comp, router = arms[LATENT_D_LEAD]
+    comp.eval(), router.eval()
+    step0_rows: list[list[set[int]]] = []
+    pert: list[float] = []
+    dense_overlap0: list[float] = []
+    for p, (D, qs, _) in enumerate(dev_tensors):
+        with torch.no_grad():
+            G0 = comp.compile(D, args.chunk_size).G
+        rows_p = []
+        for qi, q in enumerate(qs):
+            pert.extend(_witness_perturbation_norms(router, q, G0).tolist())
+            rows = set(_route_latent(router, q, G0, dev_norm[p], B)[0].tolist())
+            rows_p.append(rows)
+            dense_overlap0.append(len(rows & retrieved["flat_dense"][p][qi]) / B)
+        step0_rows.append(rows_p)
+    step0 = {
+        "init_res_scale": res_scale,
+        "step0_metrics": _summary(_tallies(dev_pools, step0_rows)),
+        "perturbation_norm": {"mean": float(np.mean(pert)), "max": float(np.max(pert)), "n_witness_queries": len(pert),
+                              "rule": "||res_scale * w_proj(h_b)||_2 per witness, relative to ||q_unit|| = 1"},
+        "flat_dense_top_B_overlap_mean": float(np.mean(dense_overlap0)),
+        "flat_dense_top_B_overlap_rule": "|top-B(latent_d_with_G, nulls disabled) & top-B(flat_dense)| / B per query",
+    }
+
+    # -- train all three arms with matched pool order, optimizer and clipping
+    curves, train_s, train_stats = {}, {}, {}
+    for name, (c, r) in arms.items():
+        t0 = time.perf_counter()
+        curves[name], train_stats[name] = _train_latent_d(c, r, train_data, args)
+        train_s[name] = time.perf_counter() - t0
+
+    # -- primary eval (nulls disabled, exact B) + native abstention diagnostics
+    compile_ms: dict[str, list[float]] = {}
+    compiled_G: dict[str, list[torch.Tensor]] = {}
+    lead_scores: list[list[np.ndarray]] = []
+    native: dict[str, dict[str, float]] = {}
+    for name, (c, r) in arms.items():
+        retrieved[name], route_ms[name] = [], []
+        if c is not None:
+            compile_ms[name], compiled_G[name] = [], []
+        n_ret, n_abs = [], []
+        for p, (D, qs, _) in enumerate(dev_tensors):
+            G = None
+            if c is not None:
+                t0 = time.perf_counter()
+                with torch.no_grad():
+                    G = c.compile(D, args.chunk_size).G
+                compile_ms[name].append(time.perf_counter() - t0)
+                compiled_G[name].append(G)
+            rows_p, scores_p = [], []
+            for q in qs:
+                t0 = time.perf_counter()
+                rows, nat, s = _route_latent(r, q, G, dev_norm[p], B, native=name in LATENT_D_NATIVE_ARMS)
+                route_ms[name].append(time.perf_counter() - t0)
+                rows_p.append(set(rows.tolist()))
+                scores_p.append(s)
+                if nat is not None:
+                    n_ret.append(nat.rows.size)
+                    n_abs.append(nat.n_abstain)
+            retrieved[name].append(rows_p)
+            if name == LATENT_D_LEAD:
+                lead_scores.append(scores_p)
+        if name in LATENT_D_NATIVE_ARMS:
+            native[name] = {"mean_returned": float(np.mean(n_ret)), "abstention_rate": float(np.sum(n_abs) / (B * len(n_abs))),
+                            "questions_with_any_abstain": float(np.mean(np.asarray(n_abs) > 0))}
+
+    # -- causal and quantization controls on trained latent_d_with_G
+    comp, router = arms[LATENT_D_LEAD]
+    ctrl: dict[str, list[list[set[int]]]] = {k: [] for k in LATENT_D_CONTROLS}
+    rng = np.random.default_rng(args.seed + 7)
+    sh_overlap, sh_parity, sh_max_ds, sh_dG = [], [], [], []
+    fp_overlap, fp_max_ds, fp_mean_ds = [], [], []
+    donors = []
+    for p, (D, qs, _) in enumerate(dev_tensors):
+        G = compiled_G[LATENT_D_LEAD][p]
+        donor = (p + 1) % n_dev  # deterministic preselected disjoint donor (dev pools asserted disjoint)
+        donors.append({"pool_id": dev_pools[p].pool_id, "donor_pool_id": dev_pools[donor].pool_id})
+        G_swap = compiled_G[LATENT_D_LEAD][donor]
+        perm = rng.permutation(D.shape[0])
+        with torch.no_grad():
+            G_sh = comp.compile(D[torch.from_numpy(perm)], args.chunk_size).G  # only compiler input rows permuted
+        sh_dG.append(float((G_sh - G).abs().max()))
+        Dn16 = F.normalize(D.to(torch.float16).to(torch.float32), dim=-1, eps=1e-8)  # FP16 round-trip BEFORE L2 norm
+        G16 = G.to(torch.float16).to(torch.float32)
+        rows = {k: [] for k in ctrl}
+        for qi, q in enumerate(qs):
+            r0, s0 = retrieved[LATENT_D_LEAD][p][qi], lead_scores[p][qi]
+            rows["swapped_G"].append(set(_route_latent(router, q, G_swap, dev_norm[p], B)[0].tolist()))
+            rows["zeroed_G"].append(set(_route_latent(router, q, torch.zeros_like(G), dev_norm[p], B)[0].tolist()))
+            r_sh, _, s_sh = _route_latent(router, q, G_sh, dev_norm[p], B)  # scored against canonical D_norm
+            r_sh = set(r_sh.tolist())
+            rows["shuffled_pool"].append(r_sh)
+            sh_overlap.append(len(r_sh & r0) / B)
+            sh_parity.append(r_sh == r0)
+            sh_max_ds.append(float(np.abs(s_sh - s0).max()))
+            r16, _, s16 = _route_latent(router, q, G16, Dn16, B)
+            r16 = set(r16.tolist())
+            rows["fp16_bank"].append(r16)
+            fp_overlap.append(len(r16 & r0) / B)
+            diff = np.abs(s16.astype(np.float64) - s0.astype(np.float64))
+            fp_max_ds.append(float(diff.max()))
+            fp_mean_ds.append(float(diff.mean()))
+        for k in ctrl:
+            ctrl[k].append(rows[k])
+
+    # -- metrics, bootstrap, verdict
+    tallies = {k: _tallies(dev_pools, v) for k, v in {**retrieved, **ctrl}.items()}
+    cis = {c: _paired_bootstrap(tallies[LATENT_D_LEAD], tallies[c], args.seed + i) for i, c in enumerate(LATENT_D_CI_ARMS)}
+    control_cis = {c: _paired_bootstrap(tallies[LATENT_D_LEAD], tallies[c], args.seed + 100 + i)
+                   for i, c in enumerate(LATENT_D_CONTROLS) if c != "swapped_G"}
+    bridge_pools = int((tallies[LATENT_D_LEAD]["bridge_intersection_recall"][1] > 0).sum())
+    verdict = {**_verdict_latent_d(cis, bridge_pools), "bridge_contributing_pools": bridge_pools}
+    lead_all = _summary(tallies[LATENT_D_LEAD])["all_support_hit_at_B"]["value"]
+    fp16_all = _summary(tallies["fp16_bank"])["all_support_hit_at_B"]["value"]
+
+    receipt = {
+        "benchmark": "stage_b_world_state_musique",
+        "router_mode": "latent_d",
+        "protocol": {
+            **common["protocol"],
+            "latent_d": {
+                "lead_arm": LATENT_D_LEAD,
+                "arms": {
+                    "latent_d_with_G": "WorldStateCompiler(slot_interact=True) G + LatentWitnessRouter(use_G=True)",
+                    "latent_d_pooled_G": "WorldStateCompiler(slot_interact=False; cloned minus mixer.*) G + cloned "
+                                         "LatentWitnessRouter(use_G=True)",
+                    "latent_d_no_G": "no compiler; LatentWitnessRouter(use_G=False) cloned on every shared trunk key",
+                },
+                "shared_trunk_keys": list(LATENT_D_SHARED_TRUNK),
+                "scoring": "scale * W_b . D_norm_i, D_norm = row-L2-normalized FP32 D, "
+                           "W_b = normalize(q_unit + res_scale * w_proj(h_b))",
+                "primary_ranking": "nulls-disabled primary assignment ranks unscaled FP32 cosine W @ D_norm.T (a "
+                                   "positive scale never changes that optimum but FP32 x scale merges near-ties); "
+                                   "scaled logits drive native abstention and logit-diff controls",
+                "flat_dense": "FP32 cosine over the same D_norm with the router's zero-residual witnesses "
+                              "normalize(q_unit) replicated to [B, d] (same ops and GEMM shape), top-B ties by "
+                              "ascending row: bit-for-bit equal to the primary route at res_scale = 0",
+                "init_res_scale_rule": f"--init-res-scale, else {LATENT_D_RES_SCALE_NUMERATOR} / sqrt(dim)",
+                "matched_training": "same pool permutation per epoch (seed + epoch), steps, AdamW lr/weight_decay, grad_clip",
+                "clip_rule": "a step is clipped iff its pre-clip global grad norm > grad_clip",
+                "comparators": list(LATENT_D_COMPARATORS),
+                "bridge_comparators": list(LATENT_D_BRIDGE_COMPARATORS),
+                "advance_margin": LATENT_D_ADVANCE_MARGIN,
+                "independent_source": "dropped in latent_d mode (non-diagnostic)",
+                "controls": {
+                    "swapped_G": "G compiled by the trained compiler from donor dev pool (p + 1) % n_dev; router, "
+                                 "query and target canonical D_norm held fixed",
+                    "zeroed_G": "zero_input_control: G = zeros_like(G); still traverses affine ln_g and cross-attention",
+                    "shuffled_pool": "compiler input rows D[perm] only; scored against canonical D_norm",
+                    "fp16_bank": "D -> float16 -> float32 BEFORE row L2-normalization; G compiled from FP32 D, then "
+                                 "G -> float16 -> float32",
+                },
+            },
+        },
+        "args": vars(args),
+        "dataset": common["dataset"],
+        "embedding": common["embedding"],
+        "training": {
+            "init_digests_compiler_router": init_digest, "init_res_scale": res_scale,
+            "loss_curves": curves, "train_s": train_s,
+            "steps_per_arm": args.epochs * len(train_pools), "per_arm": train_stats,
+            "notes": [LATENT_D_NULL_GRAD_NOTE],
+        },
+        "step0": step0,
+        "timing": {"compile_per_pool": {k: _ms(v) for k, v in compile_ms.items()},
+                   "warm_route_per_query": {k: _ms(v) for k, v in route_ms.items()}},
+        "arms": {k: _summary(tallies[k]) for k in (*LATENT_D_ARMS, "flat_dense", "bm25")},
+        "native_abstention": native,
+        "paired_bootstrap_latent_d_with_G_minus": cis,
+        "controls": {
+            "metrics": {k: _summary(tallies[k]) for k in ctrl},
+            "paired_bootstrap_latent_d_with_G_minus": control_cis,
+            "swapped_G": {"donors": donors},
+            "zeroed_G": {"label": "zero_input_control",
+                         "note": "G = torch.zeros_like(G); the router still applies affine ln_g and cross-attention"},
+            "shuffled_pool": {"handle_set_parity_rate": float(np.mean(sh_parity)),
+                              "handle_overlap_mean": float(np.mean(sh_overlap)),
+                              "max_abs_logit_diff": float(np.max(sh_max_ds)), "max_abs_dG": float(np.max(sh_dG))},
+            "fp16_bank": {"max_abs_logit_diff": float(np.max(fp_max_ds)),
+                          "mean_abs_logit_diff": float(np.mean(fp_mean_ds)),
+                          "top_B_overlap_mean_vs_fp32": float(np.mean(fp_overlap)),
+                          "fp32_vs_fp16_all_support_delta": None if lead_all is None or fp16_all is None
+                          else fp16_all - lead_all},
+        },
+        "verdict": verdict,
+    }
+    return _write_receipt(out, receipt)
 
 
 def _print_report(r: dict[str, Any]) -> None:
@@ -956,15 +1407,23 @@ def _print_report(r: dict[str, Any]) -> None:
             v = ms[m]
             cells.append(f"{'-' if v['value'] is None else f'{v['value']:.3f}'} ({v['denominator']})".rjust(24))
         print(f"{name:<20}" + "".join(cells))
-    for c, d in r["paired_bootstrap_joint_set_minus"].items():
+    lead = LATENT_D_LEAD if r.get("router_mode") == "latent_d" else "joint_set"
+    if lead == LATENT_D_LEAD:
+        s0 = r["step0"]
+        print(f"step0: res_scale={s0['init_res_scale']:.4g} perturbation mean={s0['perturbation_norm']['mean']:.4g} "
+              f"max={s0['perturbation_norm']['max']:.4g} flat_dense_overlap={s0['flat_dense_top_B_overlap_mean']:.3f}")
+        for name, st in r["training"]["per_arm"].items():
+            print(f"train {name:<18} params={st['active_param_count']} steps={st['total_steps']} "
+                  f"clip_fraction={st['clip_fraction']} grad_norm(pre-clip mean)={st['grad_norm']}")
+    for c, d in r[f"paired_bootstrap_{lead}_minus"].items():
         a, b = d["all_support_hit_at_B"], d["bridge_intersection_recall"]
-        print(f"joint_set - {c:<15} all_support {a['delta']} ci95={a['ci95']} | bridge {b['delta']} ci95={b['ci95']}")
+        print(f"{lead} - {c:<15} all_support {a['delta']} ci95={a['ci95']} | bridge {b['delta']} ci95={b['ci95']}")
     print(f"VERDICT: {r['verdict']['verdict']}")
     for reason in r["verdict"]["failed_conditions"]:
         print(f"  - {reason}")
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--encoder", choices=("bge", "qwen", "hash"), default="bge")
     ap.add_argument("--device", default="cpu", choices=("cpu",), help="encoder device (CPU-only, hard-pinned)")
@@ -985,9 +1444,20 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--seed", type=int, default=20261204)
     ap.add_argument("--out", default="data_local/world_state_musique.json")
+    ap.add_argument("--router-mode", choices=ROUTER_MODES, default="p_only",
+                    help="p_only: slot-mixture router over P (default); latent_d: LatentWitnessRouter over D_norm")
+    ap.add_argument("--init-res-scale", type=float, default=None,
+                    help=f"latent_d only; default {LATENT_D_RES_SCALE_NUMERATOR} / sqrt(dim)")
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
     args = ap.parse_args()
     if args.n_dev_pools < MIN_DEV_POOLS:
         ap.error(f"--n-dev-pools must be >= {MIN_DEV_POOLS} (swapped_G control)")
+    if args.init_res_scale is not None and args.router_mode != "latent_d":
+        ap.error("--init-res-scale only applies to --router-mode latent_d")
     _print_report(run(args))
 
 
