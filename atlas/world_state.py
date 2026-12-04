@@ -13,6 +13,12 @@ s_bi = scale * alpha_b^T P_{:i} over active handles only; assign_witnesses solve
 1-to-1 witness->handle assignment on the union of per-witness top-B candidates plus B
 private null columns. NumpyWitnessRouter is the dependency-light CPU inference mirror.
 
+LatentWitnessRouter shares that witness trunk (G cross-attention only when use_G) but emits B
+unit witness queries W [B, d] in D's embedding space, residual around q: handles are scored by
+cosine against a BoundLatentBank (immutable unit-normalized D rows bound to one artifact and
+snapshot generation, validated before and after every route), so handles with identical
+(P_idx, P_val) rows stay separable. NumpyLatentWitnessRouter is its CPU mirror.
+
 WorldStateArtifact persists (G, P) bound to one AtlasSnapshot generation (epoch_id,
 data_version, snapshot content digest, snapshot input digest over the active embedding rows,
 encoder_id, compiler digest incl. config), SHA-256 verified on load and fail-closed on any
@@ -28,8 +34,9 @@ import math
 import os
 import time
 import uuid
+import warnings
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -548,6 +555,140 @@ def grouped_step_gradients(
     return losses
 
 
+def _readonly_tensor(a: np.ndarray) -> Tensor:
+    """Zero-copy tensor view of a read-only array for no-grad scoring (never written through)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
+        return torch.from_numpy(a)
+
+
+class LatentWitnessRouter(nn.Module):
+    """q [d] (+ G [K, d] when use_G) -> B unit witness queries W [B, d] in D's embedding space + null logits [B].
+
+    Same interacting-witness trunk as SetWitnessRouter; instead of slot mixtures over P, each
+    witness is a residual query W_b = normalize(q/|q| + res_scale * w_proj(h_b)) scored against
+    the unit-normalized detail vectors of a BoundLatentBank, so handles that share identical
+    (P_idx, P_val) rows stay separable. use_G=False is a literal ablation: no G cross-attention
+    modules exist and G is never read, even when passed.
+    """
+
+    def __init__(
+        self, dim: int = 512, n_witness: int = 10, n_heads: int = 8, use_G: bool = True,
+        init_scale: float = 10.0, init_res_scale: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if not init_scale > 1.0:
+            raise ValueError("init_scale must exceed 1")
+        if not (math.isfinite(init_res_scale) and init_res_scale != 0.0):
+            raise ValueError("init_res_scale must be finite and nonzero")
+        self.dim, self.n_witness, self.n_heads, self.use_G = dim, n_witness, n_heads, use_G
+        self.seeds = nn.Parameter(torch.randn(n_witness, dim) * 0.02)
+        self.ln_q, self.ln_s, self.ln_f, self.ln_o = (nn.LayerNorm(dim) for _ in range(4))
+        self.q_in = nn.Linear(dim, dim)
+        if use_G:
+            self.ln_g, self.ln_c, self.cross = nn.LayerNorm(dim), nn.LayerNorm(dim), _MHA(dim, n_heads)
+        else:
+            self.ln_g = None
+            self.ln_c = None
+            self.cross = None
+        self.self_attn = _MHA(dim, n_heads)
+        self.ffn = _ffn(dim)
+        self.null_head = nn.Linear(dim, 1)
+        self.w_proj = nn.Linear(dim, dim)
+        self.res_scale = nn.Parameter(torch.tensor(float(init_res_scale)))
+        self.log_scale = nn.Parameter(torch.tensor(math.log(math.expm1(init_scale - 1.0))))
+
+    @property
+    def config(self) -> dict[str, Any]:
+        return {"dim": self.dim, "n_witness": self.n_witness, "n_heads": self.n_heads, "use_G": self.use_G}
+
+    def extra_repr(self) -> str:
+        return ", ".join(f"{k}={v!r}" for k, v in self.config.items())
+
+    @property
+    def scale(self) -> Tensor:
+        return F.softplus(self.log_scale) + 1.0
+
+    def forward(self, q: Tensor, G: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        h = self.seeds + self.q_in(self.ln_q(q))[None, :]
+        if self.use_G:
+            if G is None:
+                raise ValueError("use_G=True router needs G")
+            Gn = self.ln_g(G)
+            h = h + self.cross(self.ln_c(h), Gn)
+        y = self.ln_s(h)
+        h = h + self.self_attn(y, y)
+        h = h + self.ffn(self.ln_f(h))
+        h = self.ln_o(h)
+        q_unit = F.normalize(q, dim=-1, eps=1e-8)
+        W = F.normalize(q_unit[None, :] + self.res_scale * self.w_proj(h), dim=-1, eps=1e-8)
+        return W, self.null_head(h)[:, 0]
+
+    def handle_logits(self, W: Tensor, D_norm: Tensor, active_mask: Tensor | None = None) -> Tensor:
+        """Calibrated cosine logits scale * W_b . D_norm_i [B, N]; inactive handles -inf."""
+        s = self.scale * (W @ D_norm.T)
+        if active_mask is not None:
+            s = s.masked_fill(~active_mask[None, :], -math.inf)
+        return s
+
+    @torch.no_grad()
+    def route(
+        self, q: Any, artifact: "WorldStateArtifact", bank: "BoundLatentBank", *, snapshot: Any = None,
+    ) -> WitnessAssignment:
+        """Fail-closed route: the bank is validated before scoring and again after assignment."""
+        bank.validate(artifact, snapshot=snapshot)
+        like = self.seeds
+        q_t = torch.as_tensor(np.asarray(q, dtype=np.float32)).to(like)
+        G_t = torch.from_numpy(artifact.G.astype(np.float32)).to(like) if self.use_G else None
+        W, null = self(q_t, G_t)
+        s = self.handle_logits(W, _readonly_tensor(bank.D_norm).to(like),
+                               torch.from_numpy(artifact.active_mask).to(device=like.device))
+        out = assign_witnesses(s.cpu().numpy(), null.cpu().numpy(), bank.unit_ids)
+        bank.validate(artifact, snapshot=snapshot)
+        return out
+
+
+def grouped_latent_d_gradients(
+    compiler: WorldStateCompiler | None,
+    router: LatentWitnessRouter,
+    D: Any,
+    questions: Sequence[tuple[Tensor, Sequence[Sequence[int]]]],
+    *,
+    chunk_size: int = 4096,
+    active_mask: Tensor | None = None,
+    checkpoint_chunks: bool = False,
+    detach_null: bool = False,
+) -> list[float]:
+    """Grouped Q-question set-loss gradients for LatentWitnessRouter over fixed (detached) D_norm.
+
+    use_G: compile G once, accumulate each question's cotangent on a detached G leaf, then push
+    it through the compiler graph in one backward (== backward of the summed loss). Without G
+    the compiler is never touched. Grads accumulate (caller zeroes them).
+    """
+    if not questions:
+        return []
+    like = router.seeds
+    D_det = (D.detach() if torch.is_tensor(D) else torch.as_tensor(np.asarray(D))).to(device=like.device, dtype=like.dtype)
+    D_norm = F.normalize(D_det, dim=-1, eps=1e-8)
+    losses: list[float] = []
+    if router.use_G:
+        if compiler is None:
+            raise ValueError("use_G=True router needs a compiler")
+        G, _, _ = compiler.compile(D, chunk_size, checkpoint_chunks=checkpoint_chunks)
+        G_leaf = G.detach().requires_grad_(True)
+    else:
+        G, G_leaf = None, None
+    for q, groups in questions:
+        W, null = router(q, G_leaf)
+        null_in = null.detach() if detach_null else null
+        loss = hungarian_set_loss(router.handle_logits(W, D_norm, active_mask), null_in, groups)
+        loss.backward()
+        losses.append(float(loss.detach()))
+    if G is not None and G.requires_grad:  # a frozen compiler (and detached D) has nothing to push into
+        torch.autograd.backward([G], [torch.zeros_like(G_leaf) if G_leaf.grad is None else G_leaf.grad])
+    return losses
+
+
 # ----------------------------------------------------------------------
 # NumPy / SciPy CPU inference mirror
 # ----------------------------------------------------------------------
@@ -577,6 +718,18 @@ def _mha(x: np.ndarray, ctx: np.ndarray, w: dict[str, np.ndarray], p: str, h: in
     return _lin((att @ v).transpose(1, 0, 2).reshape(x.shape[0], -1), w, f"{p}.o")
 
 
+def _np_witness_trunk(w: dict[str, np.ndarray], q: np.ndarray, Gn: np.ndarray | None, nh: int) -> np.ndarray:
+    """Interacting witness states h [B, d] (post ln_o); G cross-attention only when Gn is given."""
+    h = w["seeds"] + _lin(_ln(np.asarray(q, dtype=np.float32), w, "ln_q"), w, "q_in")[None, :]
+    if Gn is not None:
+        h = h + _mha(_ln(h, w, "ln_c"), Gn, w, "cross", nh)
+    y = _ln(h, w, "ln_s")
+    h = h + _mha(y, y, w, "self_attn", nh)
+    f = _lin(_ln(h, w, "ln_f"), w, "ffn.0")
+    h = h + _lin(np.float32(0.5) * f * (1 + erf(f / np.float32(math.sqrt(2)))).astype(np.float32), w, "ffn.2")
+    return _ln(h, w, "ln_o")
+
+
 @dataclass
 class NumpyWitnessRouter:
     """Pure NumPy/SciPy float32 mirror of SetWitnessRouter.eval()."""
@@ -589,15 +742,9 @@ class NumpyWitnessRouter:
     scale: float
 
     def forward(self, q: np.ndarray, G: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        w, nh = self.w, self.n_heads
+        w = self.w
         Gn = _ln(np.asarray(G, dtype=np.float32), w, "ln_g")
-        h = w["seeds"] + _lin(_ln(np.asarray(q, dtype=np.float32), w, "ln_q"), w, "q_in")[None, :]
-        h = h + _mha(_ln(h, w, "ln_c"), Gn, w, "cross", nh)
-        y = _ln(h, w, "ln_s")
-        h = h + _mha(y, y, w, "self_attn", nh)
-        f = _lin(_ln(h, w, "ln_f"), w, "ffn.0")
-        h = h + _lin(np.float32(0.5) * f * (1 + erf(f / np.float32(math.sqrt(2)))).astype(np.float32), w, "ffn.2")
-        h = _ln(h, w, "ln_o")
+        h = _np_witness_trunk(w, q, Gn, self.n_heads)
         alpha = _softmax(_lin(h, w, "a_proj") @ Gn.T / np.float32(math.sqrt(self.dim)))
         if self.single_mixture:
             alpha = np.broadcast_to(alpha.mean(axis=0, keepdims=True), alpha.shape)
@@ -618,6 +765,57 @@ def export_numpy_router(router: SetWitnessRouter) -> NumpyWitnessRouter:
     return NumpyWitnessRouter(
         w=w, dim=router.dim, n_witness=router.n_witness, n_heads=router.n_heads,
         single_mixture=router.single_mixture, scale=float(router.scale.detach()),
+    )
+
+
+@dataclass
+class NumpyLatentWitnessRouter:
+    """Pure NumPy/SciPy float32 mirror of LatentWitnessRouter.eval() (use_G=True and use_G=False)."""
+
+    w: dict[str, np.ndarray]
+    dim: int
+    n_witness: int
+    n_heads: int
+    use_G: bool
+    scale: float
+    res_scale: float
+
+    def forward(self, q: np.ndarray, G: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        w = self.w
+        if self.use_G and G is None:
+            raise ValueError("use_G=True router needs G")
+        Gn = _ln(np.asarray(G, dtype=np.float32), w, "ln_g") if self.use_G else None
+        h = _np_witness_trunk(w, q, Gn, self.n_heads)
+        q32 = np.asarray(q, dtype=np.float32)
+        q_unit = q32 / np.maximum(np.linalg.norm(q32), np.float32(1e-8))
+        W = q_unit[None, :] + np.float32(self.res_scale) * _lin(h, w, "w_proj")
+        W = W / np.maximum(np.linalg.norm(W, axis=-1, keepdims=True), np.float32(1e-8))
+        return W.astype(np.float32), _lin(h, w, "null_head")[:, 0]
+
+    def handle_logits(
+        self, W: np.ndarray, bank: "BoundLatentBank", active_mask: np.ndarray | None = None
+    ) -> np.ndarray:
+        s = (np.ascontiguousarray(W, dtype=np.float32) @ bank.D_norm.T) * np.float32(self.scale)
+        if active_mask is not None:
+            s[:, ~active_mask] = -np.inf
+        return s
+
+    def route(
+        self, q: np.ndarray, artifact: "WorldStateArtifact", bank: "BoundLatentBank", *, snapshot: Any = None,
+    ) -> WitnessAssignment:
+        """Fail-closed route: the bank is validated before scoring and again after assignment."""
+        bank.validate(artifact, snapshot=snapshot)
+        W, null = self.forward(q, artifact.G.astype(np.float32) if self.use_G else None)
+        out = assign_witnesses(self.handle_logits(W, bank, artifact.active_mask), null, bank.unit_ids)
+        bank.validate(artifact, snapshot=snapshot)
+        return out
+
+
+def export_numpy_latent_router(router: LatentWitnessRouter) -> NumpyLatentWitnessRouter:
+    w = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in router.state_dict().items()}
+    return NumpyLatentWitnessRouter(
+        w=w, dim=router.dim, n_witness=router.n_witness, n_heads=router.n_heads, use_G=router.use_G,
+        scale=float(router.scale.detach()), res_scale=float(router.res_scale.detach()),
     )
 
 
@@ -647,6 +845,18 @@ def snapshot_input_digest(snap: Any, block_rows: int = 4096) -> str:
     h.update(f"rows={ids.size}:dim={X.shape[1]}:<f4\n".encode("utf-8"))
     for s in range(0, ids.size, block_rows):
         h.update(np.ascontiguousarray(X[ids[s : s + block_rows]], dtype=np.float32).tobytes())
+    return h.hexdigest()
+
+
+def _snapshot_input_digest_from_rows(
+    snapshot_sha256: str, raw_rows: np.ndarray, dim: int, block_rows: int = 4096,
+) -> str:
+    """snapshot_input_digest over already-extracted rows (sorted active-id order); 0 rows is valid."""
+    n = int(raw_rows.shape[0])
+    h = hashlib.sha256(f"{FORMAT}:snapshot-input\n{snapshot_sha256}\n".encode("utf-8"))
+    h.update(f"rows={n}:dim={int(dim)}:<f4\n".encode("utf-8"))
+    for s in range(0, n, block_rows):
+        h.update(np.ascontiguousarray(raw_rows[s : s + block_rows], dtype=np.float32).tobytes())
     return h.hexdigest()
 
 
@@ -771,8 +981,11 @@ class WorldStateArtifact:
         self.active_mask[rows] = False
         return newly
 
-    def validate_against_snapshot(self, snap: Any) -> None:
-        """Fail closed unless bound to exactly this snapshot generation, untombstoned, rows == active set."""
+    def validate_against_snapshot(self, snap: Any) -> dict[str, Any]:
+        """Fail closed unless bound to exactly this snapshot generation, untombstoned, rows == active set.
+
+        Returns the snapshot binding it verified (so callers need not re-hash the snapshot).
+        """
         problems: list[str] = []
         if self.tombstoned_dirty:
             problems.append(f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
@@ -790,6 +1003,46 @@ class WorldStateArtifact:
             problems.append(f"snapshot units missing from world-state: {np.sort(missing)[:8].tolist()}")
         if problems:
             raise StaleWorldStateError("stale world-state: " + "; ".join(problems))
+        return now
+
+    def bind_detail_bank(self, snap: Any, *, fp16_quantize: bool = False) -> "BoundLatentBank":
+        """Immutable unit-normalized detail bank D_norm [N, d] in exact artifact row (unit_id) order.
+
+        The snapshot binding, artifact SHA-256, and a private copy of unit_ids are captured before
+        extraction (which reads only that copy); afterwards the artifact must be untombstoned, its
+        content and unit_ids unchanged, and the snapshot binding identical, else StaleWorldStateError.
+        The bank is built from the captured values only. N = 0 yields an empty (0, d) bank.
+        fp16_quantize rounds raw vectors through float16 first.
+        """
+        before_binding = self.validate_against_snapshot(snap)
+        artifact_sha = self.content_sha256()
+        ids_copy = np.array(self.unit_ids, dtype=np.int64, copy=True)
+        d = int(self.G.shape[1])
+        if ids_copy.size:
+            raw = np.ascontiguousarray(snap._raw_x[ids_copy], dtype=np.float32)
+        else:
+            raw = np.zeros((0, d), dtype=np.float32)
+        # The rows actually extracted must hash to the bound input digest: a transient swap of
+        # _raw_x restored before the re-check below (ABA) would otherwise slip through.
+        if (_snapshot_input_digest_from_rows(before_binding["snapshot_sha256"], raw, d)
+                != before_binding["snapshot_input_sha256"]):
+            raise StaleWorldStateError("extracted detail rows do not match bound snapshot_input_sha256")
+        if (self.tombstoned_dirty or self.content_sha256() != artifact_sha
+                or not np.array_equal(self.unit_ids, ids_copy)
+                or self.validate_against_snapshot(snap) != before_binding):
+            raise StaleWorldStateError("artifact or snapshot changed while binding the detail bank")
+        if fp16_quantize:
+            raw = raw.astype(np.float16).astype(np.float32)
+        norms = np.linalg.norm(raw, axis=-1, keepdims=True)
+        D_norm = _bytes_backed(raw / np.maximum(norms, np.float32(1e-8)), np.float32)
+        unit_ids = _bytes_backed(ids_copy, np.int64)
+        snap_in = before_binding["snapshot_input_sha256"]
+        return BoundLatentBank(
+            D_norm=D_norm, unit_ids=unit_ids, artifact_sha256=artifact_sha, snapshot_input_sha256=snap_in,
+            fp16_quantized=bool(fp16_quantize),
+            bank_sha256=_compute_bank_sha256(artifact_sha, snap_in, bool(fp16_quantize), unit_ids, D_norm),
+            _token=_BANK_TOKEN,
+        )
 
     def content_sha256(self) -> str:
         h = hashlib.sha256(json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -829,3 +1082,118 @@ class WorldStateArtifact:
         if snapshot is not None:
             art.validate_against_snapshot(snapshot)
         return art
+
+
+_BANK_TOKEN = object()  # private construction sentinel: banks come only from bind_detail_bank
+
+
+def _bytes_backed(a: np.ndarray, dtype: type) -> np.ndarray:
+    """C-contiguous view over an immutable Python `bytes` copy: setflags(write=True) raises ValueError."""
+    a = np.ascontiguousarray(a, dtype=dtype)
+    return np.frombuffer(a.tobytes(), dtype=dtype).reshape(a.shape)
+
+
+def _compute_bank_sha256(
+    artifact_sha256: str, snapshot_input_sha256: str, fp16_quantized: bool, unit_ids: np.ndarray, D_norm: np.ndarray,
+) -> str:
+    h = hashlib.sha256(f"{FORMAT}:latent-bank\n{artifact_sha256}\n{snapshot_input_sha256}\n"
+                       f"fp16={bool(fp16_quantized)}\n".encode("utf-8"))
+    for name, a in (("unit_ids", unit_ids), ("D_norm", D_norm)):
+        a = np.ascontiguousarray(a)
+        h.update(f"{name}:{a.dtype.str}:{a.shape}\n".encode("utf-8"))
+        if a.size:  # memoryview cannot cast zero-size shapes; an empty array adds no bytes
+            h.update(memoryview(a).cast("B"))  # no 97 MB .tobytes() copy
+    return h.hexdigest()
+
+
+@dataclass(frozen=True, eq=False)
+class BoundLatentBank:
+    """Immutable detail bank bound to one (WorldStateArtifact, snapshot generation).
+
+    Construct only via WorldStateArtifact.bind_detail_bank: `_token` is an InitVar checked in
+    __post_init__ and never stored, so dataclasses.replace cannot copy it (TypeError). D_norm and
+    unit_ids are views over immutable Python `bytes`, so they cannot be made writable again.
+    Hot validation (verify_bytes=False) is O(artifact) not O(N d): dtype, C-contiguity, read-only
+    flags, the original arrays' identity, data pointers, shapes and strides, plus the artifact
+    content SHA-256 and binding; full SHA-256 of D_norm bytes (~35 ms at N=47,671, d=512) runs
+    only with verify_bytes=True / verify_integrity().
+    """
+
+    D_norm: np.ndarray  # [N, d] float32, unit rows, bytes-backed read-only
+    unit_ids: np.ndarray  # [N] int64, bytes-backed read-only
+    artifact_sha256: str
+    snapshot_input_sha256: str
+    fp16_quantized: bool
+    bank_sha256: str
+    _token: InitVar[object]
+    _d_ref: np.ndarray | None = field(default=None, init=False, repr=False)  # keeps the originals alive
+    _ids_ref: np.ndarray | None = field(default=None, init=False, repr=False)
+    _d_ptr: int = field(default=0, init=False, repr=False)
+    _ids_ptr: int = field(default=0, init=False, repr=False)
+    _d_shape: tuple[int, ...] = field(default=(), init=False, repr=False)
+    _d_strides: tuple[int, ...] = field(default=(), init=False, repr=False)
+    _ids_shape: tuple[int, ...] = field(default=(), init=False, repr=False)
+    _ids_strides: tuple[int, ...] = field(default=(), init=False, repr=False)
+
+    def __post_init__(self, _token: object) -> None:
+        if _token is not _BANK_TOKEN:
+            raise TypeError("use WorldStateArtifact.bind_detail_bank(snapshot)")
+        if problems := self._layout_problems():
+            raise ValueError("bad bank arrays: " + "; ".join(problems))
+        for k, v in (("_d_ref", self.D_norm), ("_ids_ref", self.unit_ids),
+                     ("_d_ptr", self.D_norm.__array_interface__["data"][0]),
+                     ("_ids_ptr", self.unit_ids.__array_interface__["data"][0]),
+                     ("_d_shape", self.D_norm.shape), ("_d_strides", self.D_norm.strides),
+                     ("_ids_shape", self.unit_ids.shape), ("_ids_strides", self.unit_ids.strides)):
+            object.__setattr__(self, k, v)
+        self.verify_integrity()
+
+    def _layout_problems(self) -> list[str]:
+        problems: list[str] = []
+        if self.D_norm.dtype != np.float32 or self.unit_ids.dtype != np.int64:
+            problems.append(f"dtypes {self.D_norm.dtype}/{self.unit_ids.dtype} != float32/int64")
+        if not (self.D_norm.flags.c_contiguous and self.unit_ids.flags.c_contiguous):
+            problems.append("bank arrays are not C-contiguous")
+        if self.D_norm.flags.writeable or self.unit_ids.flags.writeable:
+            problems.append("bank arrays became writable")
+        return problems
+
+    @property
+    def n(self) -> int:
+        return int(self.unit_ids.size)
+
+    def verify_integrity(self) -> None:
+        """Full SHA-256 over D_norm + unit_ids bytes; StaleWorldStateError on any mismatch."""
+        got = _compute_bank_sha256(self.artifact_sha256, self.snapshot_input_sha256, self.fp16_quantized,
+                                   self.unit_ids, self.D_norm)
+        if got != self.bank_sha256:
+            raise StaleWorldStateError("detail bank bytes fail their SHA-256 (tampered or reordered rows)")
+
+    def validate(self, artifact: WorldStateArtifact, *, snapshot: Any = None, verify_bytes: bool = False) -> None:
+        """Fail closed unless this bank still matches `artifact` (and `snapshot`'s generation, if given)."""
+        problems: list[str] = []
+        if artifact.tombstoned_dirty:
+            problems.append("artifact has tombstoned units")
+        if artifact.content_sha256() != self.artifact_sha256:
+            problems.append("artifact content changed since binding")
+        if artifact.meta.get("snapshot_input_sha256") != self.snapshot_input_sha256:
+            problems.append("artifact snapshot_input_sha256 differs from the bank's")
+        if not np.array_equal(artifact.unit_ids, self.unit_ids):
+            problems.append("unit_ids differ from the artifact rows")
+        if self.D_norm.shape != (artifact.unit_ids.size, artifact.G.shape[1]):
+            problems.append(f"D_norm shape {self.D_norm.shape} != (N, d) of the artifact")
+        problems += self._layout_problems()
+        if (self.D_norm is not self._d_ref or self.unit_ids is not self._ids_ref
+                or self.D_norm.__array_interface__["data"][0] != self._d_ptr
+                or self.unit_ids.__array_interface__["data"][0] != self._ids_ptr
+                or self.D_norm.shape != self._d_shape or self.D_norm.strides != self._d_strides
+                or self.unit_ids.shape != self._ids_shape or self.unit_ids.strides != self._ids_strides):
+            problems.append("bank arrays were replaced after binding")
+        if problems:
+            raise StaleWorldStateError("stale detail bank: " + "; ".join(problems))
+        if verify_bytes:
+            self.verify_integrity()
+        if snapshot is not None:
+            now = artifact.validate_against_snapshot(snapshot)
+            if now["snapshot_input_sha256"] != self.snapshot_input_sha256:
+                raise StaleWorldStateError("detail bank is bound to a different snapshot generation")

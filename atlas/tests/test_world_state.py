@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import os
 import tempfile
@@ -13,19 +14,24 @@ from unittest import mock
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
 from atlas import HashingEncoder
 from atlas.snapshot import AtlasSnapshot
 from atlas import world_state
 from atlas.world_state import (
+    BoundLatentBank,
+    LatentWitnessRouter,
     SetWitnessRouter,
     StaleWorldStateError,
     WorldStateArtifact,
     WorldStateCompiler,
     WorldStateIntegrityError,
     assign_witnesses,
+    export_numpy_latent_router,
     export_numpy_router,
+    grouped_latent_d_gradients,
     grouped_step_gradients,
     hungarian_set_loss,
     module_digest,
@@ -752,6 +758,579 @@ class TestNumpyParityAndScale(unittest.TestCase):
               f"route median={med:.2f} ms max={max(times) * 1e3:.2f} ms D reads after compile=0")
         self.assertLess(med, 50.0)
         self.assertEqual(corpus.reads, 2 * math.ceil(n / 4096))
+
+
+# ----------------------------------------------------------------------
+# Latent-D witness router + bound detail bank
+# ----------------------------------------------------------------------
+
+
+def _synthetic_bound(snap, K: int = 8, L: int = 2, seed: int = 0, P_idx=None, P_val=None) -> WorldStateArtifact:
+    """Snapshot-bound artifact over synthetic (G, P): bind_detail_bank needs a real binding."""
+    rng = np.random.default_rng(seed)
+    ids = np.array(sorted(int(u) for u in snap.active_ids), np.int64)
+    n, d = ids.size, snap._raw_x.shape[1]
+    G = rng.standard_normal((K, d)).astype(np.float32)
+    P_idx = rng.integers(0, K, (n, L)) if P_idx is None else P_idx
+    P_val = rng.dirichlet(np.ones(L), n) if P_val is None else P_val
+    return WorldStateArtifact.bind(snap, (G, P_idx, P_val), ids, "synthetic")
+
+
+def _sparse_stub(X: np.ndarray, active) -> SimpleNamespace:
+    snap = _stub_snapshot(X)
+    snap.active_ids = {int(u) for u in active}
+    return snap
+
+
+def _real_snap() -> AtlasSnapshot:
+    return TestProvenanceAndCustody._snap(None)
+
+
+class TestLatentWitnessRouter(unittest.TestCase):
+    def test_collision_separation_gold_outside_p_tie_winners(self):
+        # 20 handles share one identical (P_idx, P_val) row: P-only scores tie exactly, so the
+        # P router's lowest-row tie-break returns rows 0, 1 and misses gold rows 15 and 18.
+        d, n = 32, 20
+        rng = np.random.default_rng(31)
+        active = [3 * i + 1 for i in range(n)]  # sparse unit ids
+        X = rng.standard_normal((3 * n + 1, d)).astype(np.float32)
+        q = rng.standard_normal(d).astype(np.float32)
+        gold_rows = [15, 18]
+        for r in gold_rows:
+            X[active[r]] = q + 0.05 * rng.standard_normal(d).astype(np.float32)
+        snap = _sparse_stub(X, active)
+        art = _synthetic_bound(snap, K=4, L=2, P_idx=np.tile([0, 1], (n, 1)), P_val=np.full((n, 2), 0.5))
+        self.assertEqual(len({tuple(r) for r in art.P_idx.tolist()}), 1)
+        self.assertEqual(len({tuple(r) for r in art.P_val.tolist()}), 1)
+        torch.manual_seed(31)
+        p_router = SetWitnessRouter(dim=d, n_witness=2, n_heads=4).eval()
+        latent = LatentWitnessRouter(dim=d, n_witness=2, n_heads=4).eval()
+        with torch.no_grad():
+            p_router.null_head.bias.fill_(-1e3)
+            latent.null_head.bias.fill_(-1e3)
+        p_got = p_router.route(q, art)
+        self.assertEqual(sorted(p_got.rows.tolist()), [0, 1])
+        self.assertFalse(set(gold_rows) & set(p_got.rows.tolist()))
+        bank = art.bind_detail_bank(snap)
+        expect_ids = sorted(active[r] for r in gold_rows)
+        for got in (latent.route(q, art, bank, snapshot=snap),
+                    export_numpy_latent_router(latent).route(q, art, bank, snapshot=snap)):
+            self.assertEqual(sorted(got.rows.tolist()), gold_rows)
+            self.assertEqual(sorted(got.unit_ids.tolist()), expect_ids)
+            self.assertEqual(len(set(got.witness_idx.tolist())), 2)  # distinct witnesses
+            self.assertEqual(got.n_abstain, 0)
+            srcs = {snap._pointer_at(int(u)).source_id for u in got.unit_ids}
+            self.assertEqual(len(srcs), 2)  # distinct provenance
+
+    def test_use_G_false_is_literal_causal_control(self):
+        torch.manual_seed(32)
+        d = 16
+        router = LatentWitnessRouter(dim=d, n_witness=4, n_heads=4, use_G=False).eval()
+        self.assertIsNone(router.ln_g)
+        self.assertIsNone(router.ln_c)
+        self.assertIsNone(router.cross)
+        self.assertFalse(any(n.split(".")[0] in ("ln_g", "ln_c", "cross") for n in router.state_dict()))
+        q, G, D_norm = torch.randn(d), torch.randn(6, d), F.normalize(torch.randn(40, d), dim=-1)
+        with torch.no_grad():
+            W0, n0 = router(q, None)
+            s0 = router.handle_logits(W0, D_norm)
+            for Gp in (G * 100.0, -G, torch.randn(6, d), torch.randn(3, d) * 1e6):
+                W, nl = router(q, Gp)
+                self.assertEqual(float((W - W0).abs().max()), 0.0)
+                self.assertEqual(float((nl - n0).abs().max()), 0.0)
+                self.assertEqual(float((router.handle_logits(W, D_norm) - s0).abs().max()), 0.0)
+        Gg = torch.randn(6, d, requires_grad=True)
+        W, nl = router(q, Gg)
+        hungarian_set_loss(router.handle_logits(W, D_norm), nl, [[0], [5]]).backward()
+        self.assertIsNone(Gg.grad)  # absent from the backward graph
+        self.assertTrue(torch.any(router.w_proj.weight.grad != 0))
+        npr = export_numpy_latent_router(router)
+        Wn0, nn0 = npr.forward(q.numpy(), None)
+        Wn1, nn1 = npr.forward(q.numpy(), (G * 100.0).numpy())
+        np.testing.assert_array_equal(Wn0, Wn1)
+        np.testing.assert_array_equal(nn0, nn1)
+        # The use_G=True arm does read G (so the control is a real ablation), and requires it.
+        with_g = LatentWitnessRouter(dim=d, n_witness=4, n_heads=4, use_G=True).eval()
+        with torch.no_grad():
+            self.assertGreater(float((with_g(q, G)[0] - with_g(q, -G)[0]).abs().max()), 1e-6)
+        with self.assertRaises(ValueError):
+            with_g(q, None)
+        for bad in ({"init_scale": 1.0}, {"init_res_scale": 0.0}, {"init_res_scale": math.nan}):
+            with self.assertRaises(ValueError):
+                LatentWitnessRouter(dim=d, n_heads=4, **bad)
+
+    def _grad_fixture(self):
+        torch.manual_seed(33)
+        comp = WorldStateCompiler(dim=16, n_slots=8, link_budget=3, n_heads=4).double()
+        router = LatentWitnessRouter(dim=16, n_witness=4, n_heads=4).double()
+        D = torch.randn(60, 16, dtype=torch.float64)
+        active = torch.ones(60, dtype=torch.bool)
+        active[[7, 30]] = False
+        questions = [(torch.randn(16, dtype=torch.float64), [[0, 1], [5]]),
+                     (torch.randn(16, dtype=torch.float64), [[20, 21, 22], [40], [59]])]
+        return comp, router, D, active, questions
+
+    @staticmethod
+    def _grads(*mods):
+        return {f"{i}.{n}": (None if p.grad is None else p.grad.clone())
+                for i, m in enumerate(mods) for n, p in m.named_parameters()}
+
+    def test_grouped_latent_gradients_match_summed_backward(self):
+        comp, router, D, active, questions = self._grad_fixture()
+        losses = grouped_latent_d_gradients(comp, router, D, questions, chunk_size=17,
+                                            active_mask=active, detach_null=True)
+        grouped = self._grads(comp, router)
+        comp.zero_grad(set_to_none=True)
+        router.zero_grad(set_to_none=True)
+        G, _, _ = comp.compile(D, 17)
+        D_norm = F.normalize(D, dim=-1, eps=1e-8)
+        ref = []
+        for q, groups in questions:
+            W, nl = router(q, G)
+            ref.append(hungarian_set_loss(router.handle_logits(W, D_norm, active), nl.detach(), groups))
+        torch.stack(ref).sum().backward()
+        summed = self._grads(comp, router)
+        np.testing.assert_allclose(losses, [float(x.detach()) for x in ref], rtol=1e-10)
+        for k, g in summed.items():
+            if g is None:
+                self.assertIsNone(grouped[k], k)
+                continue
+            torch.testing.assert_close(grouped[k], g, rtol=1e-9, atol=1e-12, msg=k)  # well within 1e-5
+        comp_grads = [g for k, g in grouped.items() if k.startswith("0.") and g is not None]
+        self.assertTrue(comp_grads and all(bool(torch.all(torch.isfinite(g))) for g in comp_grads))
+        for k in ("0.slot_queries", "0.W_k.weight", "0.W_v2.weight", "0.W_q2.weight"):
+            self.assertTrue(grouped[k] is not None and torch.any(grouped[k] != 0), k)
+        self.assertIsNone(grouped["1.null_head.weight"])  # detached nulls: no null-head gradient
+        self.assertTrue(torch.any(grouped["1.res_scale"] != 0))
+
+    def test_grouped_latent_edge_cases(self):
+        comp, router, D, active, questions = self._grad_fixture()
+        self.assertEqual(grouped_latent_d_gradients(comp, router, D, []), [])
+        self.assertEqual(grouped_latent_d_gradients(None, router, D, []), [])
+        self.assertTrue(all(p.grad is None for m in (comp, router) for p in m.parameters()))
+        with self.assertRaises(ValueError):
+            grouped_latent_d_gradients(None, router, D, questions)
+        # use_G=True with D requiring grad: the scored D_norm is detached (D.grad comes only via G).
+        Dg = D.clone().requires_grad_(True)
+        with mock.patch.object(router, "handle_logits", wraps=router.handle_logits) as spy:
+            grouped_latent_d_gradients(comp, router, Dg, questions, chunk_size=17, active_mask=active)
+        self.assertEqual(spy.call_count, len(questions))
+        self.assertTrue(all(not c.args[1].requires_grad for c in spy.call_args_list))
+        # use_G=False: the compiler is never touched and D gets no gradient at all.
+        torch.manual_seed(34)
+        no_g = LatentWitnessRouter(dim=16, n_witness=4, n_heads=4, use_G=False).double()
+        fake = mock.Mock()
+        Dg2 = D.clone().requires_grad_(True)
+        losses = grouped_latent_d_gradients(fake, no_g, Dg2, questions, active_mask=active)
+        self.assertEqual(len(losses), 2)
+        self.assertEqual(fake.mock_calls, [])
+        self.assertIsNone(Dg2.grad)
+        self.assertTrue(torch.any(no_g.w_proj.weight.grad != 0))
+
+    def test_frozen_compiler_still_trains_router(self):
+        comp, router, D, active, questions = self._grad_fixture()
+        comp.requires_grad_(False)
+        losses = grouped_latent_d_gradients(comp, router, D, questions, chunk_size=17, active_mask=active)
+        self.assertEqual(len(losses), len(questions))
+        self.assertTrue(all(math.isfinite(x) for x in losses))
+        self.assertTrue(all(p.grad is None for p in comp.parameters()))
+        self.assertTrue(torch.any(router.w_proj.weight.grad != 0))
+        cross = [p.grad for n, p in router.named_parameters() if n.startswith("cross.")]
+        self.assertTrue(cross and any(g is not None and torch.any(g != 0) for g in cross))  # G path trains
+
+    # Designed handle logits [B=4, N=12] (null logits are exactly 0). Witness 0: top-B cutoff
+    # between rows 3 (1.5) and 4 (0.0); witness 1 takes row 4 (5.0); witness 2 takes row 5 at
+    # +2.0 (just above its null); witness 3's best is row 6 at -1.0 (just below: abstains).
+    # Every other entry is distinct and <= -2.5, so no ties anywhere.
+    @staticmethod
+    def _designed_logits() -> np.ndarray:
+        L = np.stack([-2.5 - 0.5 * ((np.arange(12) + 3 * b) % 12) for b in range(4)])
+        L[0, :5] = [6.0, 4.5, 3.0, 1.5, 0.0]
+        L[1, 4], L[2, 5], L[3, 6] = 5.0, 2.0, -1.0
+        return L
+
+    def _clear_margin_fixture(self, use_G: bool):
+        """Bank vectors solved from the router's own W so its logits equal _designed_logits()."""
+        d, B, K, L_slots = 32, 4, 8, 2
+        L = self._designed_logits()
+        n = L.shape[1]
+        torch.manual_seed(39)
+        router = LatentWitnessRouter(dim=d, n_witness=B, n_heads=4, use_G=use_G, init_res_scale=2.0).eval()
+        G = np.random.default_rng(39).standard_normal((K, d)).astype(np.float32)
+        q = np.random.default_rng(40).standard_normal(d).astype(np.float32)
+        G16 = G.astype(np.float16).astype(np.float32)  # what the artifact stores and both routers read
+        with torch.no_grad():
+            router.seeds.copy_(torch.randn(B, d) * 3.0)  # well-separated witnesses
+            router.null_head.weight.zero_()
+            router.null_head.bias.zero_()
+            W = router(torch.from_numpy(q), torch.from_numpy(G16) if use_G else None)[0].double().numpy()
+        pinv = np.linalg.pinv(W)  # [d, B]: min-norm x with W x = c
+        scale = max(2.0, float(np.linalg.norm(pinv @ L, axis=0).max()) / 0.6)
+        with torch.no_grad():
+            router.log_scale.fill_(math.log(math.expm1(scale - 1.0)))
+        s = float(router.scale.detach())
+        x0 = pinv @ (L / s)  # [d, N]
+        perp = np.eye(d) - W.T @ pinv.T  # projector onto the orthogonal complement of span(W)
+        u = perp @ np.random.default_rng(41).standard_normal((d, n))
+        u /= np.linalg.norm(u, axis=0, keepdims=True)
+        X = (x0 + np.sqrt(1.0 - (x0 ** 2).sum(0, keepdims=True)) * u).T.astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = WorldStateArtifact.bind(snap, (G, np.tile([0, 1], (n, 1)), np.full((n, L_slots), 0.5)),
+                                      np.arange(n), "synthetic")
+        return router, art, art.bind_detail_bank(snap), q, s
+
+    def test_torch_numpy_parity_both_arms(self):
+        L = self._designed_logits()
+        for use_G in (True, False):
+            router, art, bank, q, s = self._clear_margin_fixture(use_G)
+            npr = export_numpy_latent_router(router)
+            G = art.G.astype(np.float32) if use_G else None
+            with torch.no_grad():
+                Wt, nt = router(torch.from_numpy(q), torch.from_numpy(G) if use_G else None)
+                st = router.handle_logits(Wt, torch.from_numpy(bank.D_norm.copy())).numpy()
+            Wn, nn_ = npr.forward(q, G)
+            sn = npr.handle_logits(Wn, bank)
+            tol = 1e-5 * s  # float32 cosine error is relative to the logit scale
+            with self.subTest(use_G=use_G, part="fixture"):
+                np.testing.assert_array_equal(nt.numpy(), 0.0)
+                np.testing.assert_array_equal(nn_, 0.0)
+                np.testing.assert_allclose(st, L, atol=1e-3)  # realized margins: >= 0.5 - 1e-3
+                self.assertLess(tol, 0.05)  # tolerance far below every designed margin (>= 0.5)
+                self.assertLess(np.abs(sn - st).max(), tol)
+            for b in range(L.shape[0]):
+                with self.subTest(use_G=use_G, witness=b, part="top-B cutoff"):
+                    top_t, top_n = world_state._top_b(st[b], 4), world_state._top_b(sn[b], 4)
+                    np.testing.assert_array_equal(top_t, top_n)
+                    np.testing.assert_array_equal(top_t, np.argsort(-L[b], kind="stable")[:4])
+            np.testing.assert_array_equal(world_state._top_b(st[0], 4), [0, 1, 2, 3])  # row 4 just cut
+            a, b_ = router.route(q, art, bank), npr.route(q, art, bank)
+            for got in (a, b_):
+                with self.subTest(use_G=use_G, part="assignment"):
+                    self.assertEqual(got.rows.tolist(), [0, 4, 5])
+                    self.assertEqual(got.witness_idx.tolist(), [0, 1, 2])
+                    self.assertEqual(got.abstained, (3,))  # -1.0 < null 0.0 abstains; +2.0 selects
+            np.testing.assert_array_equal(a.rows, b_.rows)
+            np.testing.assert_array_equal(a.unit_ids, b_.unit_ids)
+            np.testing.assert_array_equal(a.witness_idx, b_.witness_idx)
+            self.assertEqual(a.abstained, b_.abstained)
+            np.testing.assert_allclose(a.scores, b_.scores, atol=tol)
+            self.assertAlmostEqual(a.total, b_.total, delta=4 * tol)
+        # Random (unstructured) queries: the same exact parity holds across both arms.
+        rng = np.random.default_rng(35)
+        n, d = 300, 32
+        snap = _stub_snapshot(rng.standard_normal((n, d)).astype(np.float32))
+        art = _synthetic_bound(snap, K=8, L=3, seed=35)
+        bank = art.bind_detail_bank(snap)
+        for use_G in (True, False):
+            torch.manual_seed(35)
+            router = LatentWitnessRouter(dim=d, n_witness=6, n_heads=4, use_G=use_G, init_res_scale=2.0).eval()
+            with torch.no_grad():
+                router.null_head.bias.fill_(3.5)  # exercise null decisions
+            npr = export_numpy_latent_router(router)
+            G = art.G.astype(np.float32)
+            assigned = abstained = 0
+            for seed in range(30):
+                q = np.random.default_rng(seed).standard_normal(d).astype(np.float32)
+                a, b = router.route(q, art, bank), npr.route(q, art, bank)
+                with self.subTest(use_G=use_G, seed=seed):
+                    np.testing.assert_array_equal(a.rows, b.rows)
+                    np.testing.assert_array_equal(a.unit_ids, b.unit_ids)
+                    np.testing.assert_array_equal(a.witness_idx, b.witness_idx)
+                    self.assertEqual(a.abstained, b.abstained)
+                    with torch.no_grad():
+                        Wt, nt = router(torch.from_numpy(q), torch.from_numpy(G) if use_G else None)
+                        st = router.handle_logits(Wt, torch.from_numpy(bank.D_norm.copy())).numpy()
+                    Wn, nn_ = npr.forward(q, G if use_G else None)
+                    self.assertLess(np.abs(npr.handle_logits(Wn, bank) - st).max(), 1e-4)
+                    self.assertLess(np.abs(nn_ - nt.numpy()).max(), 1e-4)
+                assigned += a.rows.size
+                abstained += a.n_abstain
+            self.assertGreater(assigned, 30)
+            self.assertGreater(abstained, 30)
+
+    def test_warm_route_latency_at_scale(self):
+        n, d, K, L, B = 47_671, 512, 128, 4, 10
+        rng = np.random.default_rng(36)
+        snap = _stub_snapshot(rng.standard_normal((n, d), dtype=np.float32))
+        art = _synthetic_bound(snap, K=K, L=L, seed=36)
+        t = time.perf_counter()
+        bank = art.bind_detail_bank(snap)
+        bind_ms = (time.perf_counter() - t) * 1e3
+        torch.manual_seed(36)
+        npr = export_numpy_latent_router(LatentWitnessRouter(dim=d, n_witness=B, n_heads=8).eval())
+        qs = rng.standard_normal((25, d)).astype(np.float32)
+        for q in qs[:5]:
+            npr.route(q, art, bank)
+        times, vtimes = [], []
+        for q in qs[5:]:
+            t = time.perf_counter()
+            got = npr.route(q, art, bank)
+            times.append(time.perf_counter() - t)
+            self.assertEqual(got.rows.size + got.n_abstain, B)
+            t = time.perf_counter()
+            bank.validate(art)
+            vtimes.append(time.perf_counter() - t)
+        with mock.patch.object(world_state, "_compute_bank_sha256", wraps=world_state._compute_bank_sha256) as sha:
+            npr.route(qs[0], art, bank)
+        self.assertEqual(sha.call_count, 0)  # warm route never re-hashes the 97.6 MB bank
+        t = time.perf_counter()
+        bank.verify_integrity()
+        full_ms = (time.perf_counter() - t) * 1e3
+        med = float(np.median(times)) * 1e3
+        print(f"\n[latent bank scale] N={n} d={d} B={B}: D_norm={bank.D_norm.nbytes / 1e6:.1f} MB "
+              f"bind={bind_ms:.0f} ms route median={med:.2f} ms max={max(times) * 1e3:.2f} ms "
+              f"hot validate median={float(np.median(vtimes)) * 1e3:.2f} ms full SHA-256 verify={full_ms:.1f} ms")
+        self.assertLess(med, 150.0)
+
+
+class TestBoundLatentBank(unittest.TestCase):
+    def _bank(self, snap=None):
+        snap = _real_snap() if snap is None else snap
+        art = _synthetic_bound(snap, K=4, L=2)
+        return snap, art, art.bind_detail_bank(snap)
+
+    def test_factory_only_frozen_and_read_only(self):
+        snap, art, bank = self._bank()
+        kw = {f.name: getattr(bank, f.name) for f in dataclasses.fields(bank) if f.init and f.name != "_token"}
+        with self.assertRaisesRegex(TypeError, "_token"):  # required InitVar
+            BoundLatentBank(**kw)
+        with self.assertRaisesRegex(TypeError, "bind_detail_bank"):
+            BoundLatentBank(**kw, _token=object())
+        with self.assertRaises(ValueError):
+            bank.D_norm[0, 0] = 0.0
+        with self.assertRaises(ValueError):
+            bank.unit_ids[0] = 99
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            bank.D_norm = bank.D_norm.copy()
+        self.assertNotIn("_token", vars(bank))  # InitVar: checked, never stored
+        bank.validate(art)
+        bank.validate(art, snapshot=snap, verify_bytes=True)
+        bank.verify_integrity()
+        np.testing.assert_allclose(np.linalg.norm(bank.D_norm, axis=1), 1.0, atol=1e-6)
+
+    def test_row_shuffle_and_byte_tamper_fail_closed(self):
+        snap, art, bank = self._bank()
+        perm = np.array([1, 0, 3, 2])
+        shuffled = bank.D_norm[perm]
+        shuffled.setflags(write=False)
+        self.assertEqual(shuffled.shape, bank.D_norm.shape)
+        forged_sha = world_state._compute_bank_sha256(bank.artifact_sha256, bank.snapshot_input_sha256,
+                                                      bank.fp16_quantized, bank.unit_ids, shuffled)
+        for changes in ({}, {"D_norm": shuffled}, {"D_norm": shuffled, "bank_sha256": forged_sha}):
+            with self.assertRaisesRegex(TypeError, "InitVar '_token'"):  # token cannot be copied
+                dataclasses.replace(bank, **changes)
+        object.__setattr__(bank, "D_norm", shuffled)  # same shape, unit_ids unchanged
+        with self.assertRaisesRegex(StaleWorldStateError, "replaced"):
+            bank.validate(art)
+        with self.assertRaisesRegex(StaleWorldStateError, "SHA-256"):
+            bank.verify_integrity()
+        # Even with every hot-path guard field forged, the full byte check still catches it.
+        for k, v in (("_d_ref", shuffled), ("_d_ptr", shuffled.__array_interface__["data"][0]),
+                     ("_d_shape", shuffled.shape), ("_d_strides", shuffled.strides)):
+            object.__setattr__(bank, k, v)
+        bank.validate(art)
+        with self.assertRaisesRegex(StaleWorldStateError, "SHA-256"):
+            bank.validate(art, verify_bytes=True)
+        # Bytes-backed arrays can never be made writable again; in-place dtype edits fail hot.
+        _, art2, bank2 = self._bank(snap)
+        for a in (bank2.D_norm, bank2.unit_ids):
+            with self.assertRaisesRegex(ValueError, "WRITEABLE"):
+                a.setflags(write=True)
+        bank2.validate(art2, verify_bytes=True)
+        bank2.D_norm.dtype = np.int32  # reinterpreting metadata is allowed by NumPy...
+        with self.assertRaisesRegex(StaleWorldStateError, "dtypes"):  # ...and caught by validate
+            bank2.validate(art2)
+
+    def test_snapshot_vector_mutation_fails_closed(self):
+        snap, art, bank = self._bank()
+        router = LatentWitnessRouter(dim=32, n_witness=2, n_heads=4).eval()
+        q = np.ones(32, np.float32)
+        router.route(q, art, bank, snapshot=snap)
+        snap._X[2] += np.float32(0.25)  # pointers / data_version unchanged
+        with self.assertRaises(StaleWorldStateError):
+            bank.validate(art, snapshot=snap)
+        with self.assertRaises(StaleWorldStateError):
+            router.route(q, art, bank, snapshot=snap)
+        with self.assertRaises(StaleWorldStateError):
+            export_numpy_latent_router(router).route(q, art, bank, snapshot=snap)
+        with self.assertRaises(StaleWorldStateError):
+            art.bind_detail_bank(snap)
+
+    def test_mutation_between_validation_and_extraction_fails_closed(self):
+        snap = _real_snap()
+        art = _synthetic_bound(snap, K=4, L=2)
+        real = WorldStateArtifact.validate_against_snapshot
+        calls = []
+
+        def racing(self_, s):
+            calls.append(1)
+            out = real(self_, s)
+            if len(calls) == 1:
+                s._X[2] += np.float32(0.25)  # lands after validation, before extraction
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+            with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
+                art.bind_detail_bank(snap)
+        self.assertEqual(len(calls), 1)  # the extracted-row digest catches it before the re-check
+
+    def test_aba_row_swap_during_extraction_fails_closed(self):
+        X = np.random.default_rng(44).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        real = WorldStateArtifact.validate_against_snapshot
+        before = real(art, snap)
+        calls = []
+
+        class _SwapOnce:  # serves swapped rows to the extraction, then restores _raw_x (ABA)
+            shape = X.shape
+
+            def __getitem__(self, idx):
+                snap._raw_x = X
+                rows = X[idx].copy()
+                rows[[0, 1]] = rows[[1, 0]]
+                return rows
+
+        def racing(self_, s):
+            calls.append(1)
+            out = real(self_, s)
+            if len(calls) == 1:
+                s._raw_x = _SwapOnce()  # after pre-validation, before extraction
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+            with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
+                art.bind_detail_bank(snap)
+        self.assertEqual(len(calls), 1)  # caught by the row digest, before the re-check runs
+        self.assertIs(snap._raw_x, X)  # restored: the post-extraction re-check alone would pass
+        self.assertEqual(real(art, snap), before)
+
+    def test_artifact_mutation_mid_bind_fails_closed(self):
+        X = np.random.default_rng(42).standard_normal((6, 16)).astype(np.float32)
+
+        def swap_ids(a):
+            a.unit_ids[[0, 1]] = a.unit_ids[[1, 0]]  # same id set: the snapshot check alone misses it
+
+        def bump_p_val(a):
+            a.P_val[0, 0] = np.float16(float(a.P_val[0, 0]) + 0.25)
+
+        def bump_g(a):
+            a.G[0, 0] = np.float16(float(a.G[0, 0]) + 1.0)
+
+        for mutate in (swap_ids, bump_p_val, bump_g):
+            with self.subTest(mutation=mutate.__name__):
+                snap = _stub_snapshot(X)
+                art = _synthetic_bound(snap, K=4, L=2)
+                seen = []
+
+                class _Racing:  # the extraction read itself mutates the artifact
+                    shape = X.shape
+
+                    def __getitem__(self, idx, _art=art, _mutate=mutate):
+                        seen.append(np.array(idx, copy=True))
+                        _mutate(_art)
+                        return X[idx]
+
+                snap._raw_x = _Racing()
+                with mock.patch.object(world_state, "snapshot_input_digest", return_value="pinned"), \
+                        mock.patch.object(world_state, "_snapshot_input_digest_from_rows", return_value="pinned"):
+                    art.meta["snapshot_input_sha256"] = "pinned"  # isolate the artifact-side checks
+                    with self.assertRaisesRegex(StaleWorldStateError, "changed while binding"):
+                        art.bind_detail_bank(snap)
+                self.assertEqual(len(seen), 1)
+                np.testing.assert_array_equal(seen[0], np.arange(6))  # read with the pre-mutation copy
+
+    def test_empty_bank_binds_and_validates(self):
+        X = np.random.default_rng(43).standard_normal((5, 16)).astype(np.float32)
+        snap = _sparse_stub(X, [])
+        art = _synthetic_bound(snap, K=4, L=2)
+        self.assertEqual(art.unit_ids.size, 0)
+        bank = art.bind_detail_bank(snap)
+        self.assertEqual(bank.n, 0)
+        self.assertEqual(bank.D_norm.shape, (0, 16))
+        self.assertEqual((bank.D_norm.dtype, bank.unit_ids.dtype), (np.float32, np.int64))
+        self.assertFalse(bank.D_norm.flags.writeable or bank.unit_ids.flags.writeable)
+        bank.validate(art, snapshot=snap, verify_bytes=True)
+        bank.verify_integrity()
+        self.assertEqual(art.bind_detail_bank(snap, fp16_quantize=True).D_norm.shape, (0, 16))
+
+    def test_stale_generation_pair_fails_closed(self):
+        snap, old_art, old_bank = self._bank()
+        router = LatentWitnessRouter(dim=32, n_witness=2, n_heads=4).eval()
+        npr = export_numpy_latent_router(router)
+        q = np.ones(32, np.float32)
+        snap.maintain(withdraw_sources=["b.txt"])  # new generation publishes
+        old_bank.validate(old_art)  # self-consistent pair...
+        with self.assertRaises(StaleWorldStateError):  # ...but not for the new generation
+            old_bank.validate(old_art, snapshot=snap)
+        for r in (router, npr):
+            with self.assertRaises(StaleWorldStateError):
+                r.route(q, old_art, old_bank, snapshot=snap)
+        new_art = _synthetic_bound(snap, K=4, L=2)
+        new_bank = new_art.bind_detail_bank(snap)
+        self.assertEqual(new_bank.unit_ids.tolist(), [0, 2, 3])
+        got = router.route(q, new_art, new_bank, snapshot=snap)
+        self.assertNotIn(1, got.unit_ids.tolist())
+        for bank, art in ((old_bank, new_art), (new_bank, old_art)):
+            with self.assertRaises(StaleWorldStateError):
+                bank.validate(art)
+
+    def test_withdrawal_after_binding_and_mid_route(self):
+        router = LatentWitnessRouter(dim=32, n_witness=2, n_heads=4).eval()
+        q = np.ones(32, np.float32)
+        snap, art, bank = self._bank()
+        art.withdraw_units([2])
+        with self.assertRaisesRegex(StaleWorldStateError, "tombstoned"):
+            bank.validate(art)
+        for r in (router, export_numpy_latent_router(router)):
+            with self.assertRaises(StaleWorldStateError):
+                r.route(q, art, bank)
+        real_assign = world_state.assign_witnesses
+        for r in (router, export_numpy_latent_router(router)):
+            _, art, bank = self._bank(snap)
+
+            def withdraw_mid_route(*a, _art=art, **k):
+                _art.withdraw_units([3])  # concurrent withdrawal while scoring is in flight
+                return real_assign(*a, **k)
+
+            with mock.patch.object(world_state, "assign_witnesses", side_effect=withdraw_mid_route) as spy:
+                with self.assertRaisesRegex(StaleWorldStateError, "tombstoned"):
+                    r.route(q, art, bank)
+            self.assertEqual(spy.call_count, 1)
+
+    def test_sparse_unit_ids_map_exact_vectors(self):
+        rng = np.random.default_rng(37)
+        X = rng.standard_normal((50, 16)).astype(np.float32)
+        active = [2, 5, 11, 30, 47]
+        snap = _sparse_stub(X, active)
+        _, art, bank = self._bank(snap)
+        self.assertEqual(bank.unit_ids.tolist(), active)
+        for row, u in enumerate(bank.unit_ids.tolist()):
+            np.testing.assert_allclose(bank.D_norm[row], X[u] / np.linalg.norm(X[u]), rtol=1e-6, atol=1e-7)
+        router = LatentWitnessRouter(dim=16, n_witness=1, n_heads=4, init_res_scale=1e-3).eval()
+        with torch.no_grad():
+            router.null_head.bias.fill_(-1e3)
+        for u in active:
+            for r in (router, export_numpy_latent_router(router)):
+                self.assertEqual(r.route(X[u], art, bank, snapshot=snap).unit_ids.tolist(), [u])
+
+    def test_fp16_quantize_deterministic_round_trip(self):
+        rng = np.random.default_rng(38)
+        X = rng.standard_normal((40, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        b1, b2 = art.bind_detail_bank(snap, fp16_quantize=True), art.bind_detail_bank(snap, fp16_quantize=True)
+        b0 = art.bind_detail_bank(snap)
+        self.assertTrue(b1.fp16_quantized and not b0.fp16_quantized)
+        np.testing.assert_array_equal(b1.D_norm, b2.D_norm)
+        self.assertEqual(b1.bank_sha256, b2.bank_sha256)
+        self.assertNotEqual(b1.bank_sha256, b0.bank_sha256)
+        raw = X.astype(np.float16).astype(np.float32)
+        expect = (raw / np.maximum(np.linalg.norm(raw, axis=-1, keepdims=True), np.float32(1e-8))).astype(np.float32)
+        np.testing.assert_array_equal(b1.D_norm, expect)
+        self.assertFalse(np.array_equal(b1.D_norm, b0.D_norm))
+        self.assertLess(np.abs(b1.D_norm - b0.D_norm).max(), 1e-3)
+        b1.validate(art, snapshot=snap, verify_bytes=True)
 
 
 if __name__ == "__main__":
