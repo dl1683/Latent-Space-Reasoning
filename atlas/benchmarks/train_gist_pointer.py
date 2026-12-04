@@ -54,6 +54,8 @@ from atlas.benchmarks.train_gist_memory import (
     _gpu_job_lock,
     _head_dim,
     _maybe_burst,
+    _make_layer_pace,
+    _make_wsp_chk,
     _sync_pace,
     _write_receipt,
     approx_token_count,
@@ -509,21 +511,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
                                 pointer_rank=args.pointer_rank)
                 layer_sleep_s = args.layer_pace_ms / 1000.0
 
-                def _layer_pace() -> None:
-                    if guard is None or not in_burst[0]:
-                        return
-                    if device.type == "cuda":
-                        torch.cuda.synchronize(device)
-                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
-                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                        dt = min(layer_sleep_s, rem_cap)
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
-                    t_w = time.perf_counter()
-                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
-                    idle_acc[0] += max(0.0, time.perf_counter() - t_w)
+                _layer_pace = _make_layer_pace(guard, device, in_burst, idle_acc, layer_sleep_s)
 
                 # Decoupled intra-layer pacing covers train, warm-start, AND eval/encoding uniformly
                 if args.layer_pace_every > 0:
@@ -539,16 +527,7 @@ def run_synthetic_pointer(args: argparse.Namespace) -> dict[str, Any]:
             warm_world = make_multi_query_world("train", 9999, seed=args.seed, n_units=args.frontier_k,
                                                 n_decoys=args.n_decoys, count_tokens=count)
 
-            def wsp_chk() -> None:
-                if guard is None:
-                    return
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    if dt > 0.0:
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                _sync_pace(guard, device, sync=False, idle=idle_acc)
+            wsp_chk = _make_wsp_chk(guard, device, idle_acc)
 
             with _maybe_burst(guard, "ptr_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
                 wsp_warm = gm.warm_start_manifold(warm_world.units, batch_size=2, checkpoint_fn=wsp_chk)
@@ -1083,21 +1062,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
                                 pointer_rank=args.pointer_rank)
                 layer_sleep_s = args.layer_pace_ms / 1000.0
 
-                def _layer_pace() -> None:
-                    if guard is None or not in_burst[0]:
-                        return
-                    if device.type == "cuda":
-                        torch.cuda.synchronize(device)
-                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
-                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                        dt = min(layer_sleep_s, rem_cap)
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
-                    t_w = time.perf_counter()
-                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
-                    idle_acc[0] += max(0.0, time.perf_counter() - t_w)
+                _layer_pace = _make_layer_pace(guard, device, in_burst, idle_acc, layer_sleep_s)
 
                 if args.layer_pace_every > 0:
                     gm.install_layer_pacing(
@@ -1111,16 +1076,7 @@ def run_tasks_code_pointer(args: argparse.Namespace) -> dict[str, Any]:
             # WSP warm-start on train-only frontier units (no dev leakage)
             tr_only_uids = sorted({uid for f in tr_frontiers for uid in f["unit_ids"]})[:32]
 
-            def wsp_chk() -> None:
-                if guard is None:
-                    return
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    if dt > 0.0:
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                _sync_pace(guard, device, sync=False, idle=idle_acc)
+            wsp_chk = _make_wsp_chk(guard, device, idle_acc)
 
             with _maybe_burst(guard, "code_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
                 wsp_warm = gm.warm_start_manifold([uid_texts[u] for u in tr_only_uids], batch_size=2,

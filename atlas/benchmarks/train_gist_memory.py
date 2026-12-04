@@ -860,6 +860,42 @@ def _sync_pace(
             idle[0] += max(0.0, time.perf_counter() - t_wait)
 
 
+def _make_layer_pace(guard: Any, device: Any, in_burst: list[bool], idle_acc: list[float],
+                     layer_sleep_s: float) -> Callable[[], None]:
+    def _layer_pace() -> None:
+        if guard is None or not in_burst[0]:
+            return
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
+        if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
+            dt = min(layer_sleep_s, rem_cap)
+            time.sleep(dt)
+            idle_acc[0] += dt
+        wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
+        step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
+        t_wait = time.perf_counter()
+        guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
+        idle_acc[0] += max(0.0, time.perf_counter() - t_wait)
+
+    return _layer_pace
+
+
+def _make_wsp_chk(guard: Any, device: Any, idle_acc: list[float]) -> Callable[[], None]:
+    def wsp_chk() -> None:
+        if guard is None:
+            return
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
+            if dt > 0.0:
+                time.sleep(dt)
+                idle_acc[0] += dt
+        _sync_pace(guard, device, sync=False, idle=idle_acc)
+
+    return wsp_chk
+
+
 def _duty_rest(guard: Any, active_s: float, cooldown_s: float, *, credited_idle_s: float = 0.0) -> float:
     """Post-burst rest keeping sustained GPU active fraction <= DUTY_CYCLE while crediting
     already-completed synchronized idle time (`credited_idle_s`). Returns seconds slept."""
@@ -1065,21 +1101,7 @@ def _run(args: argparse.Namespace, device: Any) -> dict[str, Any]:
             if args.gradient_checkpointing:
                 layer_sleep_s = args.layer_pace_ms / 1000.0
 
-                def _layer_pace() -> None:
-                    if guard is None or not in_burst[0]:
-                        return
-                    if device.type == "cuda":
-                        torch.cuda.synchronize(device)
-                    rem_cap = max(0.0, _burst_remaining_s(guard) - 25.0)
-                    if device.type == "cuda" and layer_sleep_s > 0.0 and rem_cap > 0.0:
-                        dt = min(layer_sleep_s, rem_cap)
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                    wait_cap = min(45.0, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    step_sleep = min(1.0, wait_cap) if wait_cap > 0.0 else 0.0
-                    t_wait = time.perf_counter()
-                    guard.pace(sleep_s=step_sleep, max_wait_s=wait_cap)
-                    idle_acc[0] += max(0.0, time.perf_counter() - t_wait)
+                _layer_pace = _make_layer_pace(guard, device, in_burst, idle_acc, layer_sleep_s)
 
                 gm.gradient_checkpointing_enable(
                     layer_pace_every=args.layer_pace_every,
@@ -1484,16 +1506,7 @@ def run_raw_oracle_check(args: argparse.Namespace) -> dict[str, Any]:
             # Also verify WSP manifold warm-start cosine gain on 16 train units (no heldout leakage)
             train_texts = [u for i in range(2) for u in make_episode("train", i, seed=args.seed, count_tokens=count).units]
 
-            def wsp_chk() -> None:
-                if guard is None:
-                    return
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                    dt = min(0.35, max(0.0, _burst_remaining_s(guard) - 25.0))
-                    if dt > 0.0:
-                        time.sleep(dt)
-                        idle_acc[0] += dt
-                _sync_pace(guard, device, sync=False, idle=idle_acc)
+            wsp_chk = _make_wsp_chk(guard, device, idle_acc)
 
             with _maybe_burst(guard, "oracle_wsp_warmstart", args.cooldown_s, bursts, active=in_burst, idle=idle_acc):
                 wsp_info = gm.warm_start_manifold(train_texts, batch_size=2, checkpoint_fn=wsp_chk)
