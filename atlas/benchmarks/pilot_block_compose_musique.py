@@ -63,6 +63,16 @@ BOOT_PAIRS = (("indep_blocks_capped_kvzip_int8", "joint_exact_C"), ("indep_block
               ("joint_exact_C", "empty_no_C"), ("indep_blocks_capped_kvzip_int8", "empty_no_C"),
               ("indep_blocks_capped_kvzip_int8", "swapped_blocks_int8"),
               ("withdrawn_hop_block_int8", "indep_blocks_capped_kvzip_int8"), ("withdrawn_hop_block_int8", "empty_no_C"))
+
+
+def _active(skip_am: bool) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """(arms, attr_arms, boot_pairs) with every AM entry dropped when `skip_am`."""
+    if not skip_am:
+        return ARMS, ATTR_ARMS, BOOT_PAIRS
+    return (tuple(a for a in ARMS if a != "indep_blocks_capped_am_int8"), tuple(a for a in ATTR_ARMS if a != "indep_blocks_capped_am_int8"),
+            tuple(p for p in BOOT_PAIRS if "indep_blocks_capped_am_int8" not in p))
+
+
 GEN = {"max_new_tokens": 24, "latent_steps": 0, "stop_at_newline": True}
 DEFAULT_CFG = {"mean_keep": 128, "max_per_head": 256, "max_block_tokens": 2048, "max_joint_tokens": 4096,
                "repeat_chunk": 128}
@@ -337,7 +347,7 @@ def _answer_blocks(reader: Any, blocks: Sequence[dict[str, Any]], question: str,
 
 
 def eval_example(reader: Any, rec: dict[str, Any], cfg: dict[str, Any], pace: Any, burst: Any, *,
-                 measure_disk: bool = False) -> dict[str, Any]:
+                 measure_disk: bool = False, skip_am: bool = False) -> dict[str, Any]:
     """Every non-swapped arm on one example; returns preds, attributions, telemetry and the CPU kvzip donor blocks.
 
     `measure_disk`: also record real `torch.save` bytes of the joint bank vs the 4 compressed blocks."""
@@ -372,11 +382,13 @@ def eval_example(reader: Any, rec: dict[str, Any], cfg: dict[str, Any], pace: An
         with burst(f"ex_{rec['id']}_block{b}"):
             t0 = time.perf_counter()
             blocks.append(_encode_block(reader, [(i, paras[i]) for i in range(b * BLOCK, (b + 1) * BLOCK)], cfg, pace,
-                                        raw=True, am=True))
+                                        raw=True, am=not skip_am))
             stage["encode_blocks"] += time.perf_counter() - t0
     for arm, key, use_bias in (("indep_blocks_uncompressed", "raw", False),
                                ("indep_blocks_capped_kvzip_int8", "kvzip", False),
                                ("indep_blocks_capped_am_int8", "am", True)):
+        if skip_am and key == "am":
+            continue
         with burst(f"ex_{rec['id']}_{key}"):
             t0 = time.perf_counter()
             preds[arm], attrs[arm], t = _answer_blocks(reader, [blk[key] for blk in blocks], q, pace, max_total,
@@ -421,8 +433,11 @@ def eval_swapped(reader: Any, rec: dict[str, Any], donor_blocks: Sequence[dict[s
                           attribute=False)[0]
 
 
-def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]], *, skip_am: bool = False) -> dict[str, Any]:
     n = len(recs)
+    ARMS, ATTR_ARMS, BOOT_PAIRS = _active(skip_am)
+    packs = ("raw", "kvzip") if skip_am else ("raw", "kvzip", "am")
+    disks = ("kvzip",) if skip_am else ("kvzip", "am")
     golds = [[r["answer"], *r.get("answer_aliases", [])] for r in recs]
     f1 = {a: [answer_f1_em(rows[i]["preds"][a], golds[i])[0] for i in range(n)] for a in ARMS}
     em = {a: [answer_f1_em(rows[i]["preds"][a], golds[i])[1] for i in range(n)] for a in ARMS}
@@ -452,13 +467,13 @@ def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]]) ->
     mean = lambda k: round(sum(t[k] for t in tel) / n, 2)  # noqa: E731
     out["systems"] = {
         "mean_joint_len": mean("joint_len"),
-        **{f"mean_{k}_pad_len": mean(f"{k}_pad_len") for k in ("raw", "kvzip", "am")},
+        **{f"mean_{k}_pad_len": mean(f"{k}_pad_len") for k in packs},
         **{f"{k}_live_kv_tensor_ratio": round(sum(t["joint_kv_bytes"] / t[f"{k}_live_kv_bytes"] for t in tel) / n, 3)
-           for k in ("raw", "kvzip", "am")},
+           for k in packs},
         **{f"{k}_disk_ratio": round(sum(t["joint_kv_bytes"] / t[f"{k}_disk_bytes"] for t in tel) / n, 3)
-           for k in ("kvzip", "am")},
+           for k in disks},
         **{f"{k}_disk_pt_ratio": round(t["joint_pt_bytes"] / t[f"{k}_pt_bytes"], 3)
-           for t in tel[:1] if "joint_pt_bytes" in t for k in ("kvzip", "am")},  # example 0, real torch.save bytes
+           for t in tel[:1] if "joint_pt_bytes" in t for k in disks},  # example 0, real torch.save bytes
         "max_head_len": max(t["kvzip_max_head_len"] for t in tel),
         "maintain_1block_fraction": 1.0 / N_BLOCKS,
         "mean_maintain_tokens_fraction": round(sum(t["maintain_tokens_fraction"] for t in tel) / n, 4),
@@ -469,7 +484,8 @@ def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]]) ->
 # --------------------------------------------------------------------------- runner
 
 
-def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, device: str = "cuda:0") -> dict[str, Any]:
+def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, device: str = "cuda:0",
+        skip_am: bool = False) -> dict[str, Any]:
     import torch
 
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
@@ -530,7 +546,7 @@ def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, devi
                             hooks.append(layer.register_forward_pre_hook(_layer_pace))
                 _ = reader.newline_token_ids
             for i, rec in enumerate(recs):
-                row = eval_example(reader, rec, cfg, pace_cb, burst, measure_disk=i == 0)
+                row = eval_example(reader, rec, cfg, pace_cb, burst, measure_disk=i == 0, skip_am=skip_am)
                 donor = row.pop("donor_blocks")
                 if i == 0:
                     first_donor = donor
@@ -580,8 +596,8 @@ def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, devi
                     guard.stop()
     report: dict[str, Any] = {"model": model, "device": device, "checkpoint": snap.name, "seed": SEED, "cfg": cfg,
                               "gen": GEN, "n_examples": len(recs), "example_ids": [r["id"] for r in recs]}
-    report.update(summarize(recs, rows))
-    report["preds"] = {a: [r["preds"][a][:120] for r in rows] for a in ARMS}
+    report.update(summarize(recs, rows, skip_am=skip_am))
+    report["preds"] = {a: [r["preds"][a][:120] for r in rows] for a in _active(skip_am)[0]}
     stage_s: dict[str, float] = {}
     for r in rows:
         for k, s in r["stage_seconds"].items():
@@ -616,6 +632,7 @@ def main() -> int:
     ap.add_argument("--mean-keep", type=int, default=DEFAULT_CFG["mean_keep"])
     ap.add_argument("--max-per-head", type=int, default=DEFAULT_CFG["max_per_head"])
     ap.add_argument("--max-joint-tokens", type=int, default=DEFAULT_CFG["max_joint_tokens"])
+    ap.add_argument("--skip-am", action="store_true", help="skip the attention-matching pack and its answer arm")
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args()
     n = 4 if args.smoke else args.n_examples
@@ -632,7 +649,7 @@ def main() -> int:
     answer = lambda q: len(tok(exact_suffix(q), add_special_tokens=False)["input_ids"]) + int(GEN["max_new_tokens"])  # noqa: E731
     recs, skipped = select_examples(records, n, count_tokens=count, max_joint_tokens=cfg["max_joint_tokens"],
                                     max_block_tokens=cfg["max_block_tokens"], answer_tokens=answer)
-    res = run(args.model, recs, cfg, device=args.device)
+    res = run(args.model, recs, cfg, device=args.device, skip_am=args.skip_am)
     res["data"] = {**source, "selection_skipped": skipped}
     out = args.output or ROOT / f"atlas/benchmarks/results/pilot_block_compose_musique_{args.model}.json"
     blob = json.dumps(res, separators=(",", ":"))

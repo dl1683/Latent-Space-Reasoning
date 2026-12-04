@@ -481,6 +481,29 @@ class TestBlockCompose(unittest.TestCase):
         with self.assertRaises(ValueError):  # the real answer prompt + max_new_tokens must fit the joint budget
             BC.eval_example(self.r, sel[0], {**cfg, "max_joint_tokens": rows[0]["telemetry"]["joint_len"] + 1}, None, burst)
         self.assertEqual(len(s["support_retrieval"]), 1 + len(BC.ATTR_ARMS) * len(BC.ATTR_VARIANTS))
+        # --skip-am: no AM pack/answer; the report carries only executed arms.
+        AM = "indep_blocks_capped_am_int8"
+        with mock.patch.dict(BC.GEN, {"max_new_tokens": 2}):
+            rows2 = [BC.eval_example(self.r, rec, cfg, None, burst, measure_disk=i == 0, skip_am=True)
+                     for i, rec in enumerate(sel[:2])]
+            for i, row in enumerate(rows2):
+                row["preds"]["swapped_blocks_int8"] = BC.eval_swapped(self.r, sel[i], rows2[(i + 1) % 2]["donor_blocks"],
+                                                                      None, cfg)
+        for row in rows2:
+            self.assertNotIn(AM, row["preds"])
+            self.assertNotIn(AM, row["attrs"])
+            self.assertFalse(any(k.startswith("am_") for k in row["telemetry"]))
+            self.assertTrue(row["telemetry"]["reused_blocks_bit_identical"])
+        s2 = BC.summarize(sel[:2], rows2, skip_am=True)
+        self.assertEqual(set(s2["arms"]), set(BC.ARMS) - {AM})
+        self.assertFalse(any(AM in k for k in s2["paired_bootstrap_f1"]))
+        self.assertFalse(any(AM in k for k in s2["support_retrieval"]))
+        self.assertFalse(any("am" in k.split("_") for k in s2["systems"]))
+        self.assertEqual(len(s2["paired_bootstrap_f1"]), len(BC.BOOT_PAIRS) - 1)
+        self.assertEqual(s2["arms"]["joint_exact_C"], s["arms"]["joint_exact_C"])
+        s_default = BC.summarize(sel[:2], rows, skip_am=False)  # default path unchanged
+        self.assertEqual(set(s_default["arms"]), set(BC.ARMS))
+        self.assertEqual(set(s_default["paired_bootstrap_f1"]), {f"{a}-{b}" for a, b in BC.BOOT_PAIRS})
 
 
 if __name__ == "__main__":

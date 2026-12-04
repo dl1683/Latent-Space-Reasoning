@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import queue
 import subprocess
@@ -12,9 +14,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from atlas import Atlas, HashingEncoder
-from atlas.mcp_orient import OrientServer
+from atlas.mcp_orient import AtlasBackend, OrientServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FILES = {
@@ -196,6 +199,52 @@ class McpOrientTests(unittest.TestCase):
             self.assertTrue(record["native_memory_success"])
             self.assertEqual(record["raw_source_reads"], 0)
 
+    def test_orient_ms_prefers_valid_route_ms_else_measured_elapsed(self) -> None:
+        atlas = self._atlas()
+
+        class FunnelBackend(AtlasBackend):
+            route_ms: object = None
+            has_route_ms = True
+
+            def orient(self, query, **kwargs):
+                res, receipt = super().orient(query, **kwargs)
+                outer = self
+
+                class Proxy:  # OrientationResult is frozen: delegate everything but to_dict
+                    def __getattr__(self, name):
+                        return getattr(res, name)
+
+                    def to_dict(self):
+                        d = res.to_dict()
+                        d["funnel"] = dict(d.get("funnel") or {})
+                        d["funnel"].pop("route_ms", None)
+                        if outer.has_route_ms:
+                            d["funnel"]["route_ms"] = outer.route_ms
+                        return d
+
+                return Proxy(), receipt
+
+        backend = FunnelBackend(atlas)
+        server = OrientServer(atlas, backend=backend)
+        ticks = iter([100.0, 100.0125])  # measured elapsed = 12.5 ms
+        with mock.patch("atlas.mcp_orient.time", SimpleNamespace(perf_counter=lambda: next(ticks))):
+            backend.has_route_ms = False
+            out = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]["orient_ms"]
+        self.assertIsInstance(out, float)
+        self.assertAlmostEqual(out, 12.5, places=6)
+        for route, expected in ((0.0, 0.0), (7, 7.0), (3.5, 3.5)):
+            backend.has_route_ms, backend.route_ms = True, route
+            out = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]["orient_ms"]
+            self.assertIsInstance(out, float)
+            self.assertEqual(out, expected)
+        for bad in (None, float("nan"), float("inf"), -1.0, True, "5"):
+            backend.has_route_ms, backend.route_ms = True, bad
+            ticks = iter([5.0, 5.002])
+            with mock.patch("atlas.mcp_orient.time", SimpleNamespace(perf_counter=lambda: next(ticks))):
+                out = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]["orient_ms"]
+            self.assertIsInstance(out, float, bad)
+            self.assertAlmostEqual(out, 2.0, places=6, msg=repr(bad))
+
     def test_builtin_tier0_does_not_enter_native_backend(self) -> None:
         atlas = self._atlas()
 
@@ -288,6 +337,8 @@ class McpOrientTests(unittest.TestCase):
                 self.assertEqual(sc["epoch_id"], snap.epoch_id)
                 self.assertEqual(sc["data_version"], snap.data_version)
                 self.assertEqual(sc["n_active_units"], snap._n_active)
+                self.assertIsInstance(sc["orient_ms"], float)
+                self.assertTrue(math.isfinite(sc["orient_ms"]) and sc["orient_ms"] >= 0.0)
                 self.assertEqual(sc["folder_counts"], {"alpha": 2, "beta": 1})
                 self.assertTrue(sc["pointers"])
                 self.assertEqual(res["content"][0]["type"], "text")

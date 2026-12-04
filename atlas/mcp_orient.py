@@ -24,7 +24,9 @@ import importlib
 import json
 import os
 from pathlib import Path
+import math
 import sys
+import time
 import uuid
 from typing import Any
 
@@ -99,6 +101,19 @@ def folder_counts(source_ids: Any, top: int = TOP_FOLDERS) -> dict[str, int]:
     """Top-level folder -> file count, derived purely from persisted source_id strings."""
     c = Counter(s.split("/", 1)[0] if "/" in s else "." for s in source_ids)
     return dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[:top])
+
+
+def _orient_ms(funnel: Any, elapsed_ms: float) -> float:
+    """Backend-reported route_ms when a finite non-negative number, else the measured wall time."""
+    v = funnel.get("route_ms") if isinstance(funnel, Mapping) else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            fv = float(v)
+        except OverflowError:
+            fv = float("nan")
+        if math.isfinite(fv) and fv >= 0.0:
+            return fv
+    return float(elapsed_ms)
 
 
 class OrientServer:
@@ -267,7 +282,9 @@ class OrientServer:
             raise RpcError(-32602, f"query exceeds {MAX_QUERY_CHARS} chars")
         if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_K:
             raise RpcError(-32602, f"k must be an integer in [1, {MAX_K}]")
+        t0 = time.perf_counter()
         call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
         res, raw_receipt = call
@@ -305,7 +322,7 @@ class OrientServer:
             "orientation_text": d["orientation_text"], "epoch_id": d["epoch_id"],
             "data_version": d["data_version"], "n_active_units": int(self.atlas.snapshot._n_active),
             "folder_counts": self.folders, "pointers": d["pointers"], "pointer_roles": d["pointer_roles"],
-            "pointer_scores": d["pointer_scores"], "orient_ms": funnel.get("elapsed_ms"),
+            "pointer_scores": d["pointer_scores"], "orient_ms": _orient_ms(funnel, elapsed_ms),
             "partial": partial, "tier1_memory_status": tier1_memory_status,
         }
         lines = [d["orientation_text"], f"epoch={d['epoch_id']} data_version={d['data_version']} "
