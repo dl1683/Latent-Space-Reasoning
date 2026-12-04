@@ -998,10 +998,125 @@ class AtlasSnapshot:
         out.update(np.flatnonzero(hit).tolist())
         return out
 
+    def _build_lexical_csr(
+        self, active_ids_arr: np.ndarray, id_to_pos: np.ndarray, df_cap: int
+    ) -> tuple[Any, np.ndarray]:
+        """Return (M_post [|V|, n_act] FP64 CSR, row_nonempty) of eligible rare-term postings.
+
+        Applies exactly the dict-path filters: a posting list is eligible iff
+        0 < len(plist) <= df_cap (measured BEFORE dropping inactive units), and an entry
+        (v, wv) survives iff act[v] and wv > 0.0. Columns are active positions, so column
+        order equals ascending unit-id order.
+        """
+        from scipy.sparse import csr_matrix
+
+        voc = self._vocab
+        postings = self.postings
+        act = self._active
+        n_voc = len(voc)
+        n_act = len(active_ids_arr)
+        n_sig = int(self._sig_off[self._n])
+        # Only terms that appear in some signature can ever be queried.
+        sig_tids = np.unique(np.asarray(self._sig_tid[:n_sig], dtype=np.int64)).tolist()
+
+        # Pass 1: count raw entries of eligible posting lists.
+        row_raw = np.zeros(n_voc, dtype=np.int64)
+        for tid in sig_tids:
+            plist = postings.get(voc[tid])
+            if plist and len(plist) <= df_cap:
+                row_raw[tid] = len(plist)
+        total = int(row_raw.sum())
+        keys = np.empty(total, dtype=np.int64)
+        vals = np.empty(total, dtype=np.float64)
+
+        # Pass 2: fill typed arrays (row-major, so rows stay contiguous after masking).
+        o = 0
+        for tid in np.flatnonzero(row_raw).tolist():
+            plist = postings[voc[tid]]
+            k = int(row_raw[tid])
+            keys[o : o + k] = np.fromiter(plist.keys(), dtype=np.int64, count=k)
+            vals[o : o + k] = np.fromiter(plist.values(), dtype=np.float64, count=k)
+            o += k
+
+        in_range = keys < act.shape[0]
+        keep = np.zeros(total, dtype=np.bool_)
+        keep[in_range] = act[keys[in_range]]
+        keep &= vals > 0.0
+        row_of = np.repeat(np.arange(n_voc, dtype=np.int64), row_raw)
+        row_len = np.bincount(row_of[keep], minlength=n_voc)
+        indptr = np.zeros(n_voc + 1, dtype=np.int32)
+        np.cumsum(row_len, out=indptr[1:])
+        indices = id_to_pos[keys[keep]].astype(np.int32)
+        M_post = csr_matrix(
+            (vals[keep], indices, indptr), shape=(n_voc, n_act), dtype=np.float64
+        )
+        return M_post, row_len > 0
+
+    def _lexical_top_csr(
+        self,
+        sub: Sequence[int],
+        M_post: Any,
+        row_nonempty: np.ndarray,
+        id_to_pos: np.ndarray,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Top lex_candidates (cols, vals) per unit in sub via one FP64 sparse matmul.
+
+        Q rows keep each unit's signature-term order (never sorted), so SciPy accumulates
+        sum(wu * wv) per column in the same order as the dict path: bit-identical scores.
+        Selection is by (-val, unit_id), with unit_id order == column order.
+        """
+        from scipy.sparse import csr_matrix
+
+        sig_off = self._sig_off
+        tid_parts: list[np.ndarray] = []
+        w_parts: list[np.ndarray] = []
+        q_ptr = np.zeros(len(sub) + 1, dtype=np.int32)
+        for i, u in enumerate(sub):
+            a, b = int(sig_off[u]), int(sig_off[u + 1])
+            t = np.asarray(self._sig_tid[a:b], dtype=np.int64)
+            m = row_nonempty[t]
+            tid_parts.append(t[m])
+            w_parts.append(np.asarray(self._sig_w[a:b], dtype=np.float64)[m])
+            q_ptr[i + 1] = q_ptr[i] + tid_parts[-1].shape[0]
+        q_idx = np.concatenate(tid_parts).astype(np.int32) if tid_parts else np.zeros(0, np.int32)
+        q_val = np.concatenate(w_parts) if w_parts else np.zeros(0, np.float64)
+        Q_sub = csr_matrix(
+            (q_val, q_idx, q_ptr), shape=(len(sub), M_post.shape[0]), dtype=np.float64
+        )
+        L_sub = Q_sub @ M_post
+        L_ptr, L_idx, L_val = L_sub.indptr, L_sub.indices, L_sub.data
+        k = self.lex_candidates
+        out: list[tuple[np.ndarray, np.ndarray]] = []
+        for i, u in enumerate(sub):
+            s, e = int(L_ptr[i]), int(L_ptr[i + 1])
+            cols = L_idx[s:e]
+            vals = L_val[s:e]
+            m = (vals > 0.0) & (cols != id_to_pos[u])
+            cols, vals = cols[m], vals[m]
+            if k == 0:
+                cols, vals = cols[:0], vals[:0]
+            elif k > 0 and cols.shape[0] > k:
+                # Keep every entry tied with the k-th value, then exact (-val, col) order.
+                thr = -np.partition(-vals, k - 1)[k - 1]
+                m = vals >= thr
+                cols, vals = cols[m], vals[m]
+            order = np.lexsort((cols, -vals))[:k]
+            out.append((cols[order], vals[order]))
+        return out
+
     def _build_edges_for_units(
-        self, target_uids: Sequence[int], *, to_base: bool = False
+        self,
+        target_uids: Sequence[int],
+        *,
+        to_base: bool = False,
+        _force_lexical_csr: bool | None = None,
     ) -> None:
-        """Build bounded top-k co-inspection edges for target_uids without N^2 scan."""
+        """Build bounded top-k co-inspection edges for target_uids without N^2 scan.
+
+        Full base builds (to_base with >= 64 targets) score rare-term candidates with an
+        FP64 sparse matmul; incremental repairs and small batches use the posting dicts.
+        Both paths produce identical rows. _force_lexical_csr overrides the choice (tests).
+        """
         if len(target_uids) == 0 or self._n_active <= 1 or self.max_degree <= 0:
             for u in target_uids:
                 self._set_row(int(u), {}, to_base=to_base)
@@ -1016,7 +1131,22 @@ class AtlasSnapshot:
 
         # Process dense candidate retrieval in bounded batches to cap RAM
         batch = 256
+        lex_batch = 64
         valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
+        use_csr = _force_lexical_csr
+        if use_csr is None:
+            use_csr = to_base and len(valid_targets) >= 64 and self.lex_candidates >= 0
+            if use_csr:
+                # Dict path keeps non-positive lex sums that the CSR path drops; signature
+                # weights are positive by construction, but stay exact if that ever breaks.
+                n_sig = int(self._sig_off[self._n])
+                use_csr = not bool((np.asarray(self._sig_w[:n_sig]) <= 0.0).any())
+        df_cap = 0
+        M_post: Any = None
+        row_nonempty = np.zeros(0, dtype=np.bool_)
+        if use_csr and valid_targets:
+            df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
+            M_post, row_nonempty = self._build_lexical_csr(active_ids_arr, id_to_pos, df_cap)
         for b0 in range(0, len(valid_targets), batch):
             chunk = valid_targets[b0 : b0 + batch]
             Q = Zf[chunk]  # [B, d]
@@ -1026,6 +1156,15 @@ class AtlasSnapshot:
                 top_idx = np.argpartition(-S_dense, k_d - 1, axis=1)[:, :k_d]
             else:
                 top_idx = np.broadcast_to(np.arange(n_act)[None, :], (len(chunk), n_act))
+
+            lex_top: list[tuple[np.ndarray, np.ndarray]] = []
+            if use_csr:
+                for s0 in range(0, len(chunk), lex_batch):
+                    lex_top.extend(
+                        self._lexical_top_csr(
+                            chunk[s0 : s0 + lex_batch], M_post, row_nonempty, id_to_pos
+                        )
+                    )
 
             for bi, u in enumerate(chunk):
                 cands: dict[int, tuple[float, float, bool]] = {}
@@ -1038,7 +1177,16 @@ class AtlasSnapshot:
 
                 # (b) Rare-term sparse posting candidates (zero domain parsers)
                 a, b = int(self._sig_off[u]), int(self._sig_off[u + 1])
-                if b > a:
+                if use_csr:
+                    l_cols, l_vals = lex_top[bi]
+                    for col, lsim in zip(l_cols.tolist(), l_vals.tolist()):
+                        v = int(active_ids_arr[col])
+                        if v in cands:
+                            dsim, _, adj = cands[v]
+                            cands[v] = (dsim, float(lsim), adj)
+                        else:
+                            cands[v] = (float(S_dense[bi, col]), float(lsim), False)
+                elif b > a:
                     df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
                     lex_acc: dict[int, float] = defaultdict(float)
                     for tid, wu in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist()):
