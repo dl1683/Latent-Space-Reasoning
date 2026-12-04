@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from threading import Lock
 import time
@@ -95,8 +96,19 @@ class OrientationResult:
     epoch_id: int
     data_version: int
     funnel: FunnelTelemetry
+    # Set only by the opt-in evidence-set selector; omitted from to_dict() when empty.
+    pointer_terms: tuple[tuple[str, ...], ...] = ()
+    pointer_dup_counts: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        out = self._base_dict()
+        if self.pointer_terms:
+            out["pointer_terms"] = [list(t) for t in self.pointer_terms]
+        if self.pointer_dup_counts:
+            out["pointer_dup_counts"] = [int(c) for c in self.pointer_dup_counts]
+        return out
+
+    def _base_dict(self) -> dict[str, Any]:
         return {
             "query": self.query,
             "orientation_text": self.orientation_text,
@@ -169,6 +181,7 @@ class _EnginePinState:
     tok_tid: np.ndarray | None = None
     vocab: Sequence[str] = ()
     vocab_len: int = 0
+    p_sha: np.ndarray | None = None  # per-unit-id sha256 column (S64), read-only
 
     @property
     def n_active(self) -> int:
@@ -313,19 +326,17 @@ class _BinaryBM25:
         self.n = state.n_active
         v = max(int(state.vocab_len), 1)
         self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
-        owners: list[np.ndarray] = []
-        tids: list[np.ndarray] = []
-        if state.tok_off is not None and state.tok_tid is not None:
-            for pos, uid in enumerate(state.active_ids.tolist()):
-                a, b = int(state.tok_off[uid]), int(state.tok_off[uid + 1])
-                if b > a:
-                    tids.append(state.tok_tid[a:b])
-                    owners.append(np.full(b - a, pos, dtype=np.int64))
-        if tids:
-            key = np.unique(np.concatenate(owners) * v + np.concatenate(tids).astype(np.int64))
-            owner, tid = key // v, key % v
-        else:
-            owner = tid = np.zeros(0, dtype=np.int64)
+        act = np.asarray(state.active_ids, dtype=np.int64)  # ACTIVE ids only: tombstones never enter
+        owner = tid = np.zeros(0, dtype=np.int64)
+        if state.tok_off is not None and state.tok_tid is not None and act.size:
+            starts = np.asarray(state.tok_off[act], dtype=np.int64)
+            lens = np.asarray(state.tok_off[act + 1], dtype=np.int64) - starts
+            total = int(lens.sum())
+            if total > 0:
+                pos = np.repeat(np.arange(act.size, dtype=np.int64), lens)
+                gather = np.arange(total, dtype=np.int64) + np.repeat(starts - (np.cumsum(lens) - lens), lens)
+                key = np.unique(pos * v + np.asarray(state.tok_tid[gather], dtype=np.int64))
+                owner, tid = key // v, key % v
         self.dl = np.bincount(owner, minlength=self.n).astype(np.float64)
         self.avgdl = float(self.dl.mean()) if self.n else 1.0
         self.df = np.bincount(tid, minlength=v)
@@ -333,8 +344,23 @@ class _BinaryBM25:
         self.post_pos = owner[order]
         self.off = np.concatenate(([0], np.cumsum(self.df)))
         self.active_ids = state.active_ids
+        self.vocab = state.vocab
+        # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes.
+        if state.p_sha is not None and act.size:
+            _, self.sha_group, self.sha_size = np.unique(
+                np.asarray(state.p_sha)[act], return_inverse=True, return_counts=True)
+        else:
+            self.sha_group, self.sha_size = np.arange(act.size), np.ones(act.size, dtype=np.int64)
 
-    def top(self, query: str, m: int, k1: float = 1.2, b: float = 0.75) -> list[int]:
+    def idf(self, tid: int) -> float:
+        df = int(self.df[tid])
+        return math.log(1.0 + (self.n - df + 0.5) / (df + 0.5))
+
+    def distinct_sha(self, order: np.ndarray, m: int) -> np.ndarray:
+        return _distinct_first(order, self.sha_group, m)
+
+    def top(self, query: str, m: int, k1: float = 1.2, b: float = 0.75, *, distinct: bool = False) -> list[int]:
+        """Top-`m` unit ids; `distinct` collapses exact-sha256 copies BEFORE truncating to `m`."""
         qt = {self.lookup[t] for t in tokenize_generic(query) if t in self.lookup}
         if not qt or self.n == 0:
             return []
@@ -347,8 +373,40 @@ class _BinaryBM25:
             idx = self.post_pos[self.off[t]: self.off[t + 1]]
             scores[idx] += math.log(1.0 + (self.n - df + 0.5) / (df + 0.5)) * (k1 + 1.0) / (1.0 + norm[idx])
         hit = np.flatnonzero(scores > 0.0)
-        order = hit[np.lexsort((self.active_ids[hit], -scores[hit]))][:m]
+        order = hit[np.lexsort((self.active_ids[hit], -scores[hit]))]
+        order = self.distinct_sha(order, m) if distinct else order[:m]
         return [int(self.active_ids[p]) for p in order]
+
+
+_TERM_SHAPE = re.compile(r"[a-z][a-z_]{1,22}[a-z]")
+_HEX_RUN = re.compile(r"[0-9a-f]+")
+_SECRET_PREFIXES = ("sk_", "pk_", "rk_", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia")
+
+
+def _secret_like(term: str) -> bool:
+    """Credential-shaped or high-entropy: key prefixes, long hex runs, or random-looking segments."""
+    if term.startswith(_SECRET_PREFIXES):
+        return True
+    for seg in term.split("_"):
+        if len(seg) >= 8 and _HEX_RUN.fullmatch(seg):
+            return True
+        if len(seg) >= 10 and sum(c in "aeiouy" for c in seg) < 0.2 * len(seg):
+            return True
+        if len(seg) >= 14:
+            n = float(len(seg))
+            entropy = -sum((cnt / n) * math.log2(cnt / n) for cnt in Counter(seg).values())
+            if entropy >= 3.85:
+                return True
+    return False
+
+
+def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray:
+    """First (best-ranked) position of each of the first `m` distinct groups in `order`."""
+    order = np.asarray(order, dtype=np.int64)
+    if not order.size:
+        return order
+    _, first = np.unique(groups[order], return_index=True)
+    return order[np.sort(first)[:m]]
 
 
 def _folder_of(source_id: str) -> str:
@@ -423,6 +481,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             tok_tid=_ro_view(frozen._tok_tid[: int(frozen._tok_off[n])]),
             vocab=frozen._vocab,
             vocab_len=int(frozen._frozen_vocab_len),
+            p_sha=_ro_view(frozen._p_sha[:n]),
         )
 
 
@@ -1006,8 +1065,9 @@ class Atlas:
         kv_store: KvBankStore | None = None,
         kv_reader: NativeKvReader | None = None,
         kv_dir: str | Path | None = None,
+        mmap: bool = False,
     ) -> "Atlas":
-        snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer)
+        snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap)
         return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir)
 
     def save(self, atlas_dir: str | Path) -> Path:
@@ -1182,7 +1242,10 @@ class Atlas:
         empty_seed_floor: float,
         drop_warn_threshold: float,
         max_per_source: int | None = None,
+        sha_group: np.ndarray | None = None,
     ) -> OrientationResult:
+        """`sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
+        dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds."""
         t0 = time.perf_counter()
         pinned_epoch = state.epoch_id
         pinned_ver = state.data_version
@@ -1236,7 +1299,9 @@ class Atlas:
         # rare-term hit has raw dot product ~1/sqrt(L); scale by sqrt(L)/2 (capped at 1.0)
         # to restore [0, 1] scale parity with centered dense cosine across prose, code, and logs.
         top_d = min(max(n_seeds * 4, 32), n_act)
-        if top_d < n_act:
+        if sha_group is not None:
+            d_idx = _distinct_first(np.argsort(-dense_scores, kind="stable"), sha_group, top_d)
+        elif top_d < n_act:
             d_idx = np.argpartition(-dense_scores, top_d - 1)[:top_d]
         else:
             d_idx = np.arange(n_act)
@@ -1257,6 +1322,10 @@ class Atlas:
                 seed_cand[uid] = boosted
 
         ranked_seeds = sorted(seed_cand.items(), key=lambda kv: (-kv[1], kv[0]))
+        if sha_group is not None:  # one seed per exact-sha256 group (lexical hits can re-add copies)
+            seen_g: set[int] = set()
+            ranked_seeds = [(u, sc) for u, sc in ranked_seeds
+                            if (g := int(sha_group[int(id_to_pos[u])])) not in seen_g and not seen_g.add(g)]
         max_seed_score = ranked_seeds[0][1] if ranked_seeds else 0.0
 
         # Empty-seed floor short-circuit (explicit abstain, never noisy pointers)
@@ -1362,6 +1431,18 @@ class Atlas:
                     + 0.35 * direct_scores[uid]
                     + 0.20 * ab_val
                 )
+
+        if sha_group is not None:  # one frontier rep per exact-sha256 group (seed first) before the budget cut
+            rep_of: dict[int, int] = {}
+            for uid in frontier_ids:
+                g = int(sha_group[int(id_to_pos[uid])])
+                cur = rep_of.get(g)
+                if cur is None or (uid not in seed_id_set, -rank_scores[uid], uid) < (
+                        cur not in seed_id_set, -rank_scores[cur], cur):
+                    rep_of[g] = uid
+            keep = set(rep_of.values())
+            tr = replace(tr, frontier=tuple(fm for fm in tr.frontier if fm[0] in keep))
+            frontier_ids = [uid for uid in frontier_ids if uid in keep]
 
         # Greedy latent diversity selection over frontier (suppresses near-duplicate copies)
         eff_quota = min(max(transport_quota, 0), k)
@@ -1722,14 +1803,13 @@ class Atlas:
 
     def _bm25_for(self, state: _EnginePinState) -> _BinaryBM25:
         """Binary BM25 index cached strictly by immutable publication pin object identity."""
-        with self._bm25_lock:
+        with self._bm25_lock:  # build under the lock: concurrent callers never duplicate the build
             cached = self._bm25_cache
             if cached is not None and cached[0] is state:
                 return cached[1]
-        index = _BinaryBM25(state)
-        with self._bm25_lock:
+            index = _BinaryBM25(state)
             self._bm25_cache = (state, index)
-        return index
+            return index
 
     def _fuse_hybrid(
         self,
@@ -1799,6 +1879,195 @@ class Atlas:
             ),
         )
 
+    def _signature_terms(self, state: _EnginePinState, bm25: _BinaryBM25, uid: int, top: int = 6) -> tuple[str, ...]:
+        """Up to `top` highest-IDF terms of the unit's PERSISTED sparse signature (snapshot-only).
+
+        Never emits raw rare tokens: a term must be in the signature, occur in >= 2 active units
+        (even on 1-unit snapshots a df==1 literal can be a secret), and be identifier/word shaped
+        (3..24 chars, letters with optional internal `_`, no digits, not credential/high-entropy)."""
+        scored = []
+        for term in state.sparse_signatures[uid]:
+            tid = bm25.lookup.get(term)
+            if tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term) or _secret_like(term):
+                continue
+            scored.append((-bm25.idf(tid), term))
+        return tuple(t for _, t in sorted(scored)[:top])
+
+    def _evidence_once(
+        self,
+        query: str,
+        subqueries: Sequence[str],
+        vecs: np.ndarray,
+        state: _EnginePinState,
+        *,
+        k: int,
+        hybrid_bm25: bool,
+        folder_diversity: bool,
+        max_per_source: int | None,
+        residual: bool,
+        orient_kw: dict[str, Any],
+    ) -> OrientationResult:
+        """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
+        greedy selection with a soft near-duplicate penalty (never a hard drop)."""
+        t0 = time.perf_counter()
+        pool = max(k * 4, 40)
+        bm25 = self._bm25_for(state)
+        texts = [query, *subqueries]
+        bases = [
+            self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_group=bm25.sha_group,
+                              **orient_kw)
+            for i, t in enumerate(texts)
+        ]
+        facets: list[dict[int, float]] = []
+        def grp(u: int) -> int:
+            return int(bm25.sha_group[int(state.id_to_pos[u])])
+
+        for text, base in zip(texts, bases):
+            dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
+            lists = [[int(state.active_ids[i]) for i in bm25.distinct_sha(dense_pos, pool)]]
+            if hybrid_bm25:
+                lists.append(bm25.top(text, pool, distinct=True))
+            sc: dict[int, float] = {}
+            for ranked in lists:
+                for rank, uid in enumerate(ranked, start=1):
+                    sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
+            facets.append(sc)
+        floor = float(orient_kw.get("empty_seed_floor", 0.0))
+        if residual and state.n_active and bases[0].pointers:  # never after a primary abstention
+            q_cent = state.center_vector(vecs[0])
+            dense = state.z_matrix @ q_cent
+            v_top = state.z_matrix[int(np.argmax(dense))]
+            r = q_cent - float(q_cent @ v_top) * v_top
+            r_norm = float(np.linalg.norm(r))
+            if r_norm >= 0.20:
+                r = r / r_norm
+                r_scores = state.z_matrix @ r
+                order = bm25.distinct_sha(np.lexsort((state.active_ids, -r_scores)), pool)
+                lex = set(bm25.top(query, pool, distinct=True)) if hybrid_bm25 else set()
+                lane: list[int] = []
+                for pos in order.tolist():
+                    uid = int(state.active_ids[pos])
+                    if r_scores[pos] > 0.0 and r_scores[pos] >= floor and (dense[pos] > 0.0 or uid in lex):
+                        lane.append(uid)
+                    if len(lane) >= k:
+                        break
+                if lane:
+                    facets.append({u: 1.0 / (_RRF_K + i) for i, u in enumerate(lane, start=1)})
+        facets = [f for f in facets if f]
+        if not facets:
+            return bases[0]
+
+        # Exact-SHA256 collapse: one canonical pointer (best fused score, then lowest unit id).
+        raw_total: dict[int, float] = defaultdict(float)
+        for f in facets:
+            for u, sc_ in f.items():
+                raw_total[u] += sc_
+        groups: dict[int, list[int]] = defaultdict(list)
+        for u in raw_total:
+            groups[grp(u)].append(u)
+        canon: dict[int, int] = {}
+        dup_counts: dict[int, int] = {}  # exact: full active sha256 group size - 1, not lane survivors
+        for g, members in groups.items():
+            best = min(members, key=lambda u: (-raw_total[u], u))
+            canon.update((u, best) for u in members)
+            if int(bm25.sha_size[g]) > 1:
+                dup_counts[best] = int(bm25.sha_size[g]) - 1
+        merged: list[dict[int, float]] = []
+        for f in facets:
+            m: dict[int, float] = {}
+            for u, sc_ in f.items():
+                c = canon[u]
+                if sc_ > m.get(c, 0.0):
+                    m[c] = sc_
+            merged.append(m)
+        total: dict[int, float] = defaultdict(float)
+        for m in merged:
+            for u, sc_ in m.items():
+                total[u] += sc_
+        cand = sorted(total, key=lambda u: (-total[u], u))
+        idx = {u: i for i, u in enumerate(cand)}
+        zc = np.stack([state.z_for(u) for u in cand])
+        max_cos = np.full(len(cand), -1.0)
+        srcs = {u: state.pointers[u].source_id for u in cand}
+        selected: list[int] = []
+        chosen: set[int] = set()
+        src_count: Counter[str] = Counter()
+
+        def take(u: int) -> None:
+            nonlocal max_cos
+            selected.append(u)
+            chosen.add(u)
+            src_count[srcs[u]] += 1
+            max_cos = np.maximum(max_cos, zc @ zc[idx[u]])
+
+        def under_cap(u: int) -> bool:
+            return max_per_source is None or src_count[srcs[u]] < max_per_source
+
+        def best(scores: Mapping[int, float], *, capped: bool) -> int | None:
+            pick = None
+            for u, sc_ in scores.items():
+                if u in chosen or (capped and not under_cap(u)):
+                    continue
+                key = (sc_ * (0.72 if max_cos[idx[u]] >= 0.93 else 1.0), -u)
+                if pick is None or key > pick[0]:
+                    pick = (key, u)
+            return None if pick is None else pick[1]
+
+        for m in merged[: min(k, len(merged))]:  # one reserved slot per supported facet, priority order
+            u = best(m, capped=True)
+            if u is not None:
+                take(u)
+        if folder_diversity:
+            qualified = {
+                _folder_of(srcs[u]) for m in merged for u in sorted(m, key=lambda x: (-m[x], x))[:k]
+            }
+            seen = {_folder_of(srcs[u]) for u in selected}
+            max_reserved = min(k, max(2, k // 2))
+            while len(selected) < k and len(seen) < max_reserved:
+                # re-scored each round with the same soft near-duplicate penalty (max_cos moves on take)
+                open_folders = qualified - seen
+                u = best({c: total[c] for c in cand if _folder_of(srcs[c]) in open_folders}, capped=True)
+                if u is None:
+                    break
+                seen.add(_folder_of(srcs[u]))
+                take(u)
+        while len(selected) < k and (u := best(total, capped=True)) is not None:
+            take(u)
+        while len(selected) < k and (u := best(total, capped=False)) is not None:
+            take(u)  # soft cap: over-cap candidates only fill leftover slots
+
+        final = sorted(selected, key=lambda u: (-total[u], u))
+        base_roles: dict[int, str] = {}
+        for base in reversed(bases):
+            base_roles.update({p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)})
+        roles = tuple(base_roles.get(u, "direct") for u in final)
+        ptrs = tuple(state.pointers[u] for u in final)
+        src_summary = ", ".join(f"{s_} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
+        collapsed = sum(dup_counts.values())
+        text = (
+            f"Surfaced {len(ptrs)} verified span(s) across {len({p.source_id for p in ptrs})} source(s) "
+            f"(evidence_set facets={len(merged)}, identical_copies_collapsed={collapsed}, "
+            f"hybrid_bm25={hybrid_bm25}, folder_diversity={folder_diversity}): {src_summary}."
+        )
+        return replace(
+            bases[0],
+            orientation_text=text,
+            pointers=ptrs,
+            pointer_roles=roles,
+            pointer_scores=tuple(total[u] for u in final),
+            sufficiency_score=max(b.sufficiency_score for b in bases),
+            partial=any(b.partial for b in bases),
+            funnel=replace(
+                bases[0].funnel,
+                selected_total=len(final),
+                selected_direct_seeds=sum(r == "direct" for r in roles),
+                selected_diffused_bridges=sum(r == "bridge" for r in roles),
+                route_ms=(time.perf_counter() - t0) * 1000.0,
+            ),
+            pointer_terms=tuple(self._signature_terms(state, bm25, u) for u in final),
+            pointer_dup_counts=tuple(dup_counts.get(u, 0) for u in final),
+        )
+
     def orient(
         self,
         query: str,
@@ -1824,8 +2093,17 @@ class Atlas:
         max_per_source: int | None = None,
         hybrid_bm25: bool = False,
         folder_diversity: bool = False,
+        evidence_set: bool = False,
+        subqueries: Sequence[str] | None = None,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
+
+        Opt-in `evidence_set` / `subqueries` (up to 6 extra facet strings, batch-encoded with the
+        query in one call) select a multi-facet evidence set inside one pin: per-facet ranking
+        (dense + BM25 when `hybrid_bm25`), exact-sha256 duplicate collapse (`pointer_dup_counts`),
+        one reserved slot per supported facet, a soft x0.72 penalty for cos >= 0.93 near-duplicates,
+        and snapshot-only high-IDF `pointer_terms`. With `evidence_set` and no subqueries one
+        orthogonal-residual facet is added when ||residual|| >= 0.20.
 
         Opt-in `hybrid_bm25` RRF-fuses the orient candidates (up to max(4k, 40)) with snapshot
         binary-BM25; `folder_diversity` reserves at most one slot per qualified top-level
@@ -1862,10 +2140,34 @@ class Atlas:
             raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
         if sig_2hop and sig_terms < 0:
             raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
-        fuse = hybrid_bm25 or folder_diversity
+        subs: list[str] = []
+        for sq in subqueries or ():
+            sq = str(sq).strip()
+            if sq and sq != query and sq not in subs:
+                subs.append(sq)
+        subs = subs[:6]
+        evidence = bool(evidence_set or subs)
+        if evidence and (deep or sig_2hop):
+            raise ValueError("orient: evidence_set/subqueries cannot combine with deep or sig_2hop")
+        fuse = (hybrid_bm25 or folder_diversity) and not evidence
         k_eff = max(k * 4, 40) if fuse else k
-        q_raw = self.encoder.encode_queries([query])[0]
-        if deep:
+        if evidence:
+            vecs = np.asarray(self.encoder.encode_queries([query, *subs]), dtype=np.float32)
+            q_raw = vecs[0]
+        else:
+            q_raw = self.encoder.encode_queries([query])[0]
+        if evidence:
+            orient_kw = dict(
+                n_seeds=n_seeds, steps=steps, alpha=alpha, frontier_cap=frontier_cap, edge_budget=edge_budget,
+                transport_quota=transport_quota, empty_seed_floor=empty_seed_floor,
+                drop_warn_threshold=drop_warn_threshold,
+            )
+            callback = lambda pin: self._evidence_once(  # noqa: E731
+                query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
+                folder_diversity=folder_diversity, max_per_source=max_per_source,
+                residual=not subs, orient_kw=orient_kw,
+            )
+        elif deep:
             store = self._tier1_store()
             if store is None or self.kv_reader is None:
                 raise ValueError("orient(deep=True) requires an attached kv_store (or kv_dir bank) and kv_reader")

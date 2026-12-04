@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import shutil
 import queue
+import socket
 import subprocess
 import sys
 import tempfile
@@ -386,6 +387,437 @@ class McpOrientTests(unittest.TestCase):
             self.assertIn("result", r)
             self.assertEqual(send("ping")["result"], {})  # still alive after every error path
             self.assertIsNone(proc.poll())
+
+
+def _tok_sets(state) -> dict[int, set[int]]:
+    return {int(u): {int(t) for t in state.tok_tid[int(state.tok_off[u]): int(state.tok_off[u + 1])]}
+            for u in state.active_ids}
+
+
+class EvidenceSetTests(unittest.TestCase):
+    """Deleted-corpus CPU tests: everything below runs from the in-memory snapshot only."""
+
+    def _atlas(self, files: dict[str, bytes]) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        return atlas
+
+    def test_vectorized_bm25_matches_reference_and_excludes_tombstones(self) -> None:
+        import numpy as np
+        from atlas.chunk import tokenize_generic
+        from atlas.engine import _BinaryBM25
+
+        files = {f"d/doc{i}.txt": f"alpha{i % 3} shared beta{i} gamma{i % 2} common words here\n".encode()
+                 for i in range(9)}
+        atlas = self._atlas(files)
+        atlas.maintain(add_or_edit_sources=[], withdraw_sources=["d/doc1.txt", "d/doc4.txt"])
+        state = atlas.head().payload
+        gone = {u for sid in ("d/doc1.txt", "d/doc4.txt") for u in range(9) if u not in set(state.active_ids.tolist())}
+        bm = _BinaryBM25(state)
+        self.assertEqual(bm.n, len(state.active_ids))
+        self.assertEqual(len(state.active_ids), 7)
+        toks, vocab = _tok_sets(state), {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
+        uids = state.active_ids.tolist()
+        dl = {u: len(toks[u]) for u in uids}
+        avgdl = sum(dl.values()) / len(uids)
+        for query in ("alpha1 shared beta3", "common words gamma0", "beta2 beta5 zzzunknown"):
+            qt = {vocab[t] for t in tokenize_generic(query) if t in vocab}
+            scores = {}
+            for u in uids:
+                sc = 0.0
+                for t in qt:
+                    if t in toks[u]:
+                        df = sum(t in toks[v] for v in uids)
+                        sc += math.log(1.0 + (len(uids) - df + 0.5) / (df + 0.5)) * 2.2 / (
+                            1.0 + 1.2 * (0.25 + 0.75 * dl[u] / avgdl))
+                if sc > 0.0:
+                    scores[u] = sc
+            ref = [u for u, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))]
+            got = bm.top(query, 50)
+            self.assertEqual(got, ref, query)
+            self.assertTrue(set(got) <= set(uids))
+        self.assertTrue(gone.isdisjoint(bm.top("shared common words", 50)))
+
+    def test_bm25_cache_builds_once_under_concurrency(self) -> None:
+        from atlas import engine
+
+        atlas = self._atlas(FILES)
+        state = atlas.head().payload
+        builds = []
+        real = engine._BinaryBM25
+
+        def counting(st):
+            builds.append(1)
+            time_mod = __import__("time")
+            time_mod.sleep(0.05)
+            return real(st)
+
+        with mock.patch.object(engine, "_BinaryBM25", counting):
+            out: list = []
+            threads = [threading.Thread(target=lambda: out.append(atlas._bm25_for(state))) for _ in range(6)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertEqual(len(builds), 1)
+        self.assertTrue(all(o is out[0] for o in out))
+
+    def test_exact_sha_collapse_and_soft_near_duplicate_penalty(self) -> None:
+        same = b"Refund policy: customers may request a refund within thirty days of purchase.\n"
+        files = {f"copy{i}/policy.txt": same for i in range(5)}
+        files["rev/policy.txt"] = b"Refund policy: customers may request a refund within forty five days of purchase.\n"
+        files["other/notes.txt"] = b"Quarterly notes: the zephyrlink gateway was migrated to the new datacenter.\n"
+        atlas = self._atlas(files)
+        res = atlas.orient("refund policy thirty days", k=4, evidence_set=True)
+        shas = [p.sha256 for p in res.pointers]
+        self.assertEqual(len(shas), len(set(shas)))
+        same_sha = hashlib.sha256(same).hexdigest()
+        self.assertEqual(shas.count(same_sha), 1)
+        self.assertEqual(res.pointer_dup_counts[shas.index(same_sha)], 4)
+        self.assertIn("rev/policy.txt", {p.source_id for p in res.pointers})  # soft penalty, never dropped
+        d = res.to_dict()
+        self.assertEqual(len(d["pointer_terms"]), len(res.pointers))
+        self.assertNotIn("pointer_terms", atlas.orient("refund policy", k=4).to_dict())  # backward compatible
+
+    def test_subqueries_cover_facets_under_small_k_with_snapshot_only_terms(self) -> None:
+        files = {f"main/refund{i}.txt": f"refund policy section {i} refund policy clause\n".encode() for i in range(8)}
+        files["ops/gateway.txt"] = b"zephyrlink gateway migration\n"
+        files["ops/rollback.txt"] = b"zephyrlink rollback window\n"  # df >= 2: eligible as a pointer term
+        files["dev/handshake.txt"] = b"quasarbridge handshake protocol\n"
+        files["dev/retry.txt"] = b"quasarbridge retry budget\n"
+        atlas = self._atlas(files)  # no corpus on disk at all
+        res = atlas.orient("refund policy", k=3, subqueries=["zephyrlink gateway migration",
+                                                              "quasarbridge handshake protocol"])
+        srcs = [p.source_id for p in res.pointers]
+        self.assertEqual(len(srcs), 3)
+        self.assertIn("ops/gateway.txt", srcs)
+        self.assertIn("dev/handshake.txt", srcs)
+        terms = dict(zip(srcs, res.pointer_terms))
+        self.assertIn("zephyrlink", terms["ops/gateway.txt"])
+        self.assertIn("quasarbridge", terms["dev/handshake.txt"])
+        self.assertNotIn("migration", terms["ops/gateway.txt"])  # df == 1 literal never surfaces
+        self.assertTrue(all(0 < len(t) <= 6 and len(set(t)) == len(t) for t in res.pointer_terms))
+        # residual lane (no subqueries) must run and stay deterministic on one pin
+        a = atlas.orient("refund policy zephyrlink", k=3, evidence_set=True)
+        b = atlas.orient("refund policy zephyrlink", k=3, evidence_set=True)
+        self.assertEqual([p.unit_id for p in a.pointers], [p.unit_id for p in b.pointers])
+
+    def test_mcp_subqueries_schema_telemetry_and_text(self) -> None:
+        files = {"main/refund.txt": b"refund policy thirty days\n", "ops/gateway.txt": b"zephyrlink gateway migration\n",
+                 "ops/runbook.txt": b"zephyrlink gateway refund policy runbook\n"}
+        atlas = self._atlas(files)
+        server = OrientServer(atlas, evidence_set=True)
+        props = mcp_orient.SCHEMA["properties"]["subqueries"]
+        self.assertEqual((props["minItems"], props["maxItems"], props["items"]["maxLength"]), (1, 6, 400))
+        for bad in ([], "x", [""], [1], ["x"] * 7, ["y" * 401]):
+            with self.assertRaises(mcp_orient.RpcError) as cm:
+                server.call_orient({"query": "refund", "subqueries": bad})
+            self.assertEqual(cm.exception.code, -32602)
+        out = server.call_orient({"query": "refund policy", "k": 2, "subqueries": ["zephyrlink gateway"]})
+        sc = out["structuredContent"]
+        self.assertTrue(sc["subqueries_applied"])
+        self.assertGreaterEqual(sc["backend_wall_ms"], 0.0)
+        self.assertIn("orient_ms", sc)
+        self.assertTrue(sc["route_ms"] is None or sc["route_ms"] >= 0.0)
+        self.assertIn("terms=[", out["content"][0]["text"])
+        # Tier-1 4-kwarg contract: subqueries are accepted but never forwarded
+        t1 = _MockTier1Backend(atlas, _MockNativeReader())
+        with tempfile.TemporaryDirectory() as tmp:
+            s1 = OrientServer(atlas, backend=t1, receipt_path=Path(tmp) / "r.jsonl", run_id="q")
+            r = s1.call_orient({"query": "refund", "subqueries": ["gateway"]})["structuredContent"]
+            self.assertFalse(r["subqueries_applied"])
+            rec = json.loads((Path(tmp) / "r.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertIn("backend_wall_ms", rec)
+            self.assertIn("route_ms", rec)
+
+    def test_signature_terms_never_leak_rare_or_secret_literals(self) -> None:
+        from atlas.engine import _BinaryBM25
+
+        files = {  # every secret-shaped literal has df >= 2, so only the shape/credential guard can stop it
+            "cfg/prod.txt": b"deploy gateway sk_live_qzvwxkjhgfdsamnb qzvwxkjhgfdsamnbtr qawesirutyopldfghjcvbnzm rotate credentials\n",
+            "cfg/stage.txt": b"deploy gateway credentials rotate apikey123 deadbeefcafebabe sk_live_qzvwxkjhgfdsamnb qawesirutyopldfghjcvbnzm\n",
+            "cfg/dev.txt": b"deploy gateway rotate apikey123 deadbeefcafebabe qzvwxkjhgfdsamnbtr nightly\n",
+        }
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        bm = _BinaryBM25(state)
+        res = atlas.orient("deploy gateway credentials rotate", k=3, evidence_set=True, hybrid_bm25=True)
+        self.assertTrue(any(res.pointer_terms))
+        for p, terms in zip(res.pointers, res.pointer_terms):
+            self.assertTrue(set(terms) <= set(state.sparse_signatures[p.unit_id]), terms)
+            for t in terms:
+                self.assertGreaterEqual(int(bm.df[bm.lookup[t]]), 2, t)
+        flat = {t for terms in res.pointer_terms for t in terms}
+        self.assertTrue(flat.isdisjoint({"sk_live_qzvwxkjhgfdsamnb", "qzvwxkjhgfdsamnbtr", "apikey123",
+                                         "deadbeefcafebabe", "nightly"}))
+        self.assertIn("credentials", flat)  # ordinary df >= 2 words still surface
+        # a withdrawal drops a persisted signature term to live df == 1: it must stop surfacing
+        two = self._atlas({"cfg/a.txt": b"deploy gateway frobnicator\n", "cfg/b.txt": b"deploy gateway frobnicator rotate\n",
+                           "cfg/c.txt": b"deploy gateway rotate\n"})
+        two.maintain(add_or_edit_sources=[], withdraw_sources=["cfg/b.txt"])
+        st2 = two.head().payload
+        res2 = two.orient("deploy gateway frobnicator", k=2, evidence_set=True, hybrid_bm25=True)
+        a_uid = next(int(u) for u in st2.active_ids if st2.pointers[int(u)].source_id == "cfg/a.txt")
+        self.assertIn("frobnicator", st2.sparse_signatures[a_uid])
+        self.assertNotIn("frobnicator", {t for terms in res2.pointer_terms for t in terms})
+
+    def test_identical_copies_never_crowd_out_distinct_bm25_hits(self) -> None:
+        filler = "lunar telemetry calibration offsets harbor crane maintenance schedule violin quartz meadow copper"
+        files = {f"copy{i:03d}/notes.txt": b"zephyrlink quasarbridge rollout notes\n" for i in range(140)}
+        files["ops/a.txt"] = f"zephyrlink quasarbridge {filler} glacier alpha\n".encode()
+        files["ops/b.txt"] = f"zephyrlink quasarbridge {filler} glacier beta\n".encode()
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        bm = atlas._bm25_for(state)
+        src = lambda uids: [state.pointers[u].source_id for u in uids]  # noqa: E731
+        self.assertTrue(all(s.startswith("copy") for s in src(bm.top("zephyrlink quasarbridge", 3))))  # crowded
+        self.assertEqual(src(bm.top("zephyrlink quasarbridge", 3, distinct=True))[1:], ["ops/a.txt", "ops/b.txt"])
+        # 140 identical copies outrank the distinct hits in the dense seed window, the diffusion frontier and
+        # BM25: every lane must collapse sha256 groups BEFORE truncating, with or without BM25 / graph steps
+        for kw in ({"hybrid_bm25": True, "steps": 0}, {"hybrid_bm25": False}, {"hybrid_bm25": False, "steps": 0}):
+            res = atlas.orient("zephyrlink quasarbridge", k=3, evidence_set=True, max_per_source=2, **kw)
+            srcs = [p.source_id for p in res.pointers]
+            self.assertIn("ops/a.txt", srcs, kw)
+            self.assertIn("ops/b.txt", srcs, kw)
+            self.assertEqual(sum(s.startswith("copy") for s in srcs), 1)
+            self.assertEqual(res.pointer_dup_counts[next(i for i, s in enumerate(srcs) if s.startswith("copy"))], 139)
+
+    def test_empty_seed_floor_abstention_blocks_residual_lane(self) -> None:
+        words = "lunar harbor crane river forest violin quartz meadow copper falcon glacier orchid canyon pixel".split()
+        atlas = self._atlas({f"c/f{i}.txt": (" ".join(words[(i + j) % len(words)] for j in range(6))
+                                             + f" note{i}\n").encode() for i in range(20)})
+        # 0.25: the residual floor gate alone would admit a pointer, so only the abstention gate blocks it
+        for query, floor in (("gamma ray burst", 0.25), ("refund policy thirty days", 0.99)):
+            self.assertEqual(atlas.orient(query, k=3, empty_seed_floor=floor).pointers, ())  # primary abstains
+            res = atlas.orient(query, k=3, evidence_set=True, empty_seed_floor=floor)
+            self.assertEqual(res.pointers, (), query)
+            self.assertEqual(res.sufficiency_score, 0.0)
+            self.assertTrue(res.orientation_text.startswith("INSUFFICIENT_SIGNAL"))
+
+    def test_folder_reservation_applies_near_duplicate_penalty(self) -> None:
+        import inspect
+        import numpy as np
+
+        text = "refund policy thirty days purchase receipt window customers store"
+        words = "lunar harbor crane river forest violin quartz meadow copper falcon glacier orchid canyon pixel".split()
+        files = {"b/dup.txt": f"{text} desk\n".encode(), "a/twin.txt": f"{text}\n".encode(),
+                 "a/other.txt": b"refund policy thirty days exceptions damaged goods\n"}
+        for i in range(20):  # background so epoch centering keeps the twins near-identical
+            files[f"c/f{i}.txt"] = (" ".join(words[(i + j) % len(words)] for j in range(6)) + f" note{i}\n").encode()
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+        self.assertGreaterEqual(float(state.z_for(uid["a/twin.txt"]) @ state.z_for(uid["b/dup.txt"])), 0.93)
+        params = inspect.signature(Atlas.orient).parameters
+        kw = {n: params[n].default for n in ("n_seeds", "steps", "alpha", "frontier_cap", "edge_budget",
+                                             "transport_quota", "empty_seed_floor", "drop_warn_threshold")}
+        vecs = np.asarray(atlas.encoder.encode_queries([text]), dtype=np.float32)
+        base = [p.source_id for p in atlas.orient(text, k=40).pointers]
+        self.assertLess(base.index("a/twin.txt"), base.index("a/other.txt"))  # unpenalized scan takes the twin
+        res = atlas._evidence_once(text, [], vecs, state, k=2, hybrid_bm25=False, folder_diversity=True,
+                                   max_per_source=None, residual=False, orient_kw=kw)
+        # facet slot takes b/dup; the folder-a slot is re-scored with the x0.72 near-duplicate penalty
+        self.assertEqual([p.source_id for p in res.pointers], ["b/dup.txt", "a/other.txt"])
+
+    def test_sig_2hop_omits_subqueries_from_schema_and_never_errors(self) -> None:
+        atlas = self._atlas(FILES)
+        listed = lambda srv: srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[  # noqa: E731
+            "result"]["tools"][0]["inputSchema"]["properties"]
+        self.assertIn("subqueries", listed(OrientServer(atlas)))
+        sig = OrientServer(atlas, sig_2hop=True)
+        self.assertFalse(sig.backend.supports_subqueries)
+        self.assertNotIn("subqueries", listed(sig))
+        self.assertIn("subqueries", mcp_orient.SCHEMA["properties"])  # module schema never mutated
+        reply = sig.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "atlas_orient", "arguments": {"query": "refund policy", "k": 2, "subqueries": ["zephyrlink"]}}})
+        self.assertFalse(reply["result"]["isError"])
+        self.assertFalse(reply["result"]["structuredContent"]["subqueries_applied"])
+
+
+class Tier1TimingTests(unittest.TestCase):
+    """Peer regression: inherited backend route_ms and the measured backend wall clock stay separate."""
+
+    class _Backend(_MockTier1Backend):
+        route_ms: object = 260.0
+        has_route_ms = True
+
+        def orient(self, query, **kwargs):
+            res, receipt = super().orient(query, **kwargs)
+            outer = self
+
+            class Proxy:
+                def __getattr__(self, name):
+                    return getattr(res, name)
+
+                def to_dict(self):
+                    d = res.to_dict()
+                    d["funnel"] = dict(d.get("funnel") or {})
+                    d["funnel"].pop("route_ms", None)
+                    if outer.has_route_ms:
+                        d["funnel"]["route_ms"] = outer.route_ms
+                    return d
+
+            return Proxy(), receipt
+
+    def test_backend_wall_ms_and_route_ms_reported_separately(self) -> None:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
+        backend = self._Backend(atlas, _MockNativeReader())
+        cases = [  # (label, setup, expected status, expected route_ms)
+            ("success", {}, "ok", 260.0),
+            ("partial", {"force_partial": True}, "partial_memory", 260.0),
+            ("late_fallback", {"fallback": True}, "fallback", 260.0),
+            ("zero_route", {"route_ms": 0.0}, "ok", 0.0),
+            ("missing_route", {"has_route_ms": False}, "ok", None),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.jsonl"
+            server = OrientServer(atlas, backend=backend, receipt_path=path, run_id="timing")
+            for label, setup, status, route in cases:
+                backend.force_partial, backend.fallback = False, False
+                backend.route_ms, backend.has_route_ms = 260.0, True
+                for name, val in setup.items():
+                    setattr(backend, name, val)
+                ticks = iter([10.0, 10.9])  # slower measured backend clock: 900 ms
+                with mock.patch("atlas.mcp_orient.time", SimpleNamespace(perf_counter=lambda: next(ticks))):
+                    sc = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]
+                rec = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(sc["tier1_memory_status"], status, label)
+                self.assertAlmostEqual(sc["backend_wall_ms"], 900.0, places=6, msg=label)
+                self.assertAlmostEqual(rec["backend_wall_ms"], 900.0, places=3, msg=label)
+                self.assertEqual(sc["route_ms"], route, label)
+                self.assertEqual(rec["route_ms"], route, label)
+                self.assertAlmostEqual(sc["orient_ms"], 900.0 if route is None else route, places=6, msg=label)
+
+
+class TcpDaemonTests(unittest.TestCase):
+    TOKEN = "t0ken-" + "x" * 24
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
+        atlas.save(self.tmp / "idx")
+        self.env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "ATLAS_MCP_TOKEN": self.TOKEN}
+        self.errlog = open(self.tmp / "daemon.err", "wb")
+        self.daemon = subprocess.Popen(
+            [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(self.tmp / "idx"), "--encoder", "hash",
+             "--evidence-set", "--serve-tcp", "127.0.0.1:0"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errlog, cwd=REPO_ROOT, env=self.env,
+            text=True, encoding="utf-8",
+        )
+        self.addCleanup(lambda: (self.daemon.kill(), self.daemon.wait(), self.daemon.stdin.close(),
+                                 self.daemon.stdout.close(), self.errlog.close()))
+        lines: queue.Queue = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(ln) for ln in self.daemon.stdout], daemon=True).start()
+        ready = json.loads(lines.get(timeout=90))
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["host"], "127.0.0.1")
+        self.assertGreater(ready["warm_startup_ms"], 0)
+        # generation binding: the daemon reports the in-memory digest of the exact snapshot it loaded
+        self.assertEqual(ready["snapshot_sha256"], mcp_orient.snapshot_content_digest(atlas.snapshot))
+        self.assertEqual((ready["epoch_id"], ready["data_version"]),
+                         (atlas.snapshot.epoch_id, atlas.snapshot.data_version))
+        self.port = ready["port"]
+
+    def _proxy(self, token: str | None, wrapper: bool = False) -> subprocess.Popen:
+        script = str(REPO_ROOT / "atlas" / "mcp_orient.py")
+        env = {k: v for k, v in self.env.items() if k != "ATLAS_MCP_TOKEN"}
+        if token is not None:
+            env["ATLAS_MCP_TOKEN"] = token
+        addr = f"127.0.0.1:{self.port}"
+        if wrapper:  # runs the script by path, then reports which heavy modules got imported
+            code = ("import runpy,sys\nscript,addr=sys.argv[1:3]\nsys.argv=[script,'--connect-tcp',addr]\n"
+                    "try:\n runpy.run_path(script,run_name='__main__')\nexcept SystemExit:\n pass\n"
+                    "sys.stderr.write('MODS:'+','.join(m for m in ('numpy','torch','atlas') if m in sys.modules)+'|')\n")
+            cmd = [sys.executable, "-B", "-P", "-c", code, script, addr]
+        else:
+            cmd = [sys.executable, "-B", "-P", script, "--connect-tcp", addr]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, text=True, encoding="utf-8", cwd=self.tmp)
+        self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdin.close(), proc.stdout.close(), proc.stderr.close()))
+        return proc
+
+    def _session(self, proc: subprocess.Popen) -> tuple[dict, dict]:
+        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "atlas_orient", "arguments": {"query": "refund within thirty days", "k": 2}}}]
+        replies = []
+        for r in reqs:
+            proc.stdin.write(json.dumps(r) + "\n")
+            proc.stdin.flush()
+            replies.append(json.loads(proc.stdout.readline()))
+        proc.stdin.close()  # clean EOF
+        return replies[0], replies[1]
+
+    def test_two_sessions_wrong_token_and_clean_eof(self) -> None:
+        # wrong token: handshake refused and no RPC frame is ever served
+        bad = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        bad.sendall(b'{"auth":"nope"}\n{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
+        data = b""
+        while chunk := bad.recv(4096):
+            data += chunk
+        bad.close()
+        self.assertNotIn(b'"ok"', data)
+        self.assertNotIn(b'"id":9', data)
+        wrong = self._proxy("not-the-token")
+        self.assertEqual(wrong.wait(timeout=20), 3)
+        missing = self._proxy(None)
+        self.assertEqual(missing.wait(timeout=20), 2)
+
+        for _ in range(2):  # two sequential client sessions share one warm daemon
+            proc = self._proxy(self.TOKEN)
+            init, call = self._session(proc)
+            self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+            self.assertFalse(call["result"]["isError"])
+            sc = call["result"]["structuredContent"]
+            self.assertTrue(sc["pointers"])
+            self.assertIn("backend_wall_ms", sc)
+            self.assertEqual(proc.wait(timeout=20), 0)
+            self.assertIsNone(self.daemon.poll())
+        # daemon shuts down cleanly when its stdin closes
+        self.daemon.stdin.close()
+        self.assertEqual(self.daemon.wait(timeout=20), 0)
+
+    def _auth_ok(self) -> bool:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(json.dumps({"auth": self.TOKEN}).encode() + b"\n")
+            try:
+                return s.recv(64).startswith(b'{"auth":"ok"}')
+            except OSError:
+                return False
+
+    def test_connection_semaphore_rejects_saturation_cleanly(self) -> None:
+        import time
+
+        held = [socket.create_connection(("127.0.0.1", self.port), timeout=10)
+                for _ in range(mcp_orient.MAX_CONNECTIONS)]  # unauthenticated: each pins one slot
+        try:
+            extra = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+            t0 = time.monotonic()
+            try:
+                data = extra.recv(64)  # closed at accept: EOF (or reset), never a handshake reply
+            except ConnectionResetError:
+                data = b""
+            extra.close()
+            self.assertEqual(data, b"")
+            self.assertLess(time.monotonic() - t0, mcp_orient.AUTH_TIMEOUT_S - 1.0)
+        finally:
+            for s in held:
+                s.close()
+        deadline = time.monotonic() + 10
+        while not self._auth_ok():  # slots are released once held connections end
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        self.assertIsNone(self.daemon.poll())
+
+    def test_proxy_imports_no_numpy_or_torch(self) -> None:
+        proc = self._proxy(self.TOKEN, wrapper=True)
+        proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        proc.stdin.flush()
+        self.assertEqual(json.loads(proc.stdout.readline())["result"], {})
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertIn("MODS:|", proc.stderr.read())
 
 
 class _FakeQwenHF:

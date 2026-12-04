@@ -8,6 +8,10 @@ original stdout; fd 1 / sys.stdout are pointed at stderr for the whole process s
 warnings can never corrupt the stream. Zero raw corpus reads, no open/read tool, snapshot is
 never mutated: the calling harness opens raw files itself with its own tools.
 
+Warm mode: `--serve-tcp 127.0.0.1:0` loads the encoder/snapshot once and serves per-connection MCP sessions on
+loopback after a bearer-token handshake (token from env ATLAS_MCP_TOKEN); `python -B -P <abs>/atlas/mcp_orient.py
+--connect-tcp 127.0.0.1:<port>` is the stdlib-only stdio<->TCP proxy (no atlas/numpy/torch import).
+
 A Tier-1 factory is trusted local code called once at startup as factory(atlas=..., index=..., encoder=...).
 It returns an object with kind="tier1", name, and orient(query, *, k, hop2_quota, max_per_source), which
 returns (OrientationResult, receipt). The receipt is persisted outside the prompt and requires exact
@@ -19,13 +23,17 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Mapping
+import contextlib
 import hashlib
+import hmac
 import importlib
 import json
 import os
 from pathlib import Path
 import math
+import socket
 import sys
+import threading
 import time
 import uuid
 from typing import Any
@@ -33,12 +41,20 @@ from typing import Any
 TOOL = "atlas_orient"
 PROTOCOLS = ("2025-11-25", "2025-06-18")  # non-batching versions only
 MAX_QUERY_CHARS, MAX_K, TOP_FOLDERS = 2000, 30, 16
+MAX_SUBQUERIES, MAX_SUBQUERY_CHARS = 6, 400
+TOKEN_ENV, AUTH_TIMEOUT_S, MAX_FRAME_BYTES = "ATLAS_MCP_TOKEN", 5.0, 1 << 20
+MAX_CONNECTIONS = 16  # warm daemon: concurrent connections (incl. pre-auth); excess are closed at accept
 SCHEMA = {
     "type": "object",
     "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS,
                   "description": "Question or follow-up lead to orient over the corpus."},
         "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "description": "Number of pointers."},
+        "subqueries": {
+            "type": "array", "minItems": 1, "maxItems": MAX_SUBQUERIES,
+            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS},
+            "description": "Optional extra facets of the question; each gets a reserved evidence slot.",
+        },
     },
     "required": ["query"],
 }
@@ -62,17 +78,28 @@ class AtlasBackend:
 
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
+        evidence_set: bool = False,
     ) -> None:
         self.atlas = atlas
+        # sig_2hop cannot combine with facets; Tier-1 factories keep the 4-kwarg contract and never receive them
+        self.supports_subqueries = bool(evidence_set or not sig_2hop)
+        self.evidence_set = evidence_set
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
         self.name = "tier0_signature" if sig_2hop else "tier0_structural"
 
-    def orient(self, query: str, *, k: int, hop2_quota: int, max_per_source: int) -> tuple[Any, Mapping[str, Any]]:
+    def orient(
+        self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
+    ) -> tuple[Any, Mapping[str, Any]]:
+        extra: dict[str, Any] = {}
+        if self.evidence_set:
+            extra["evidence_set"] = True
+        if subqueries:
+            extra["subqueries"] = subqueries
         result = self.atlas.orient(
             query, k=k, sig_2hop=self.sig_2hop, hop2_quota=hop2_quota, max_per_source=max_per_source,
-            hybrid_bm25=self.hybrid_bm25, folder_diversity=self.folder_diversity,
+            hybrid_bm25=self.hybrid_bm25, folder_diversity=self.folder_diversity, **extra,
         )
         return result, {}
 
@@ -108,17 +135,23 @@ def folder_counts(source_ids: Any, top: int = TOP_FOLDERS) -> dict[str, int]:
     return dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[:top])
 
 
-def _orient_ms(funnel: Any, elapsed_ms: float) -> float:
-    """Backend-reported route_ms when a finite non-negative number, else the measured wall time."""
+def _route_ms(funnel: Any) -> float | None:
+    """Backend-reported route_ms when a finite non-negative number, else None."""
     v = funnel.get("route_ms") if isinstance(funnel, Mapping) else None
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         try:
             fv = float(v)
         except OverflowError:
-            fv = float("nan")
+            return None
         if math.isfinite(fv) and fv >= 0.0:
             return fv
-    return float(elapsed_ms)
+    return None
+
+
+def _orient_ms(funnel: Any, elapsed_ms: float) -> float:
+    """Backend-reported route_ms when valid, else the measured wall time."""
+    v = _route_ms(funnel)
+    return float(elapsed_ms) if v is None else v
 
 
 class OrientServer:
@@ -133,10 +166,13 @@ class OrientServer:
         run_id: str | None = None,
         hybrid_bm25: bool = False,
         folder_diversity: bool = False,
+        evidence_set: bool = False,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
+        self._receipt_lock = threading.Lock()
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
+            evidence_set=evidence_set,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -227,7 +263,16 @@ class OrientServer:
         return receipt
 
     def _write_receipt(self, query: str, result: Any, *, memory_status: str, partial: bool,
-                       tier1_receipt: Mapping[str, Any] | None, native_success: bool) -> None:
+                       tier1_receipt: Mapping[str, Any] | None, native_success: bool,
+                       backend_wall_ms: float, route_ms: float | None) -> None:
+        with self._receipt_lock:
+            self._write_receipt_locked(query, result, memory_status=memory_status, partial=partial,
+                                       tier1_receipt=tier1_receipt, native_success=native_success,
+                                       backend_wall_ms=backend_wall_ms, route_ms=route_ms)
+
+    def _write_receipt_locked(self, query: str, result: Any, *, memory_status: str, partial: bool,
+                              tier1_receipt: Mapping[str, Any] | None, native_success: bool,
+                              backend_wall_ms: float, route_ms: float | None) -> None:
         self._call_index += 1
         if self.receipt_path is None:
             return
@@ -264,6 +309,8 @@ class OrientServer:
             "raw_source_reads": tier1_receipt["raw_source_reads"] if tier1_receipt else 0,
             "latent_steps": tier1_receipt["latent_steps"] if tier1_receipt else 0,
             "memory_budget": tier1_receipt["memory_budget"] if tier1_receipt else None,
+            "backend_wall_ms": round(backend_wall_ms, 3),
+            "route_ms": None if route_ms is None else round(route_ms, 3),
             "run_totals": {
                 "calls": self._run_totals["calls"],
                 "unique_admitted_items": len(self._run_totals["admitted_item_ids"]),
@@ -291,8 +338,18 @@ class OrientServer:
             raise RpcError(-32602, f"query exceeds {MAX_QUERY_CHARS} chars")
         if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_K:
             raise RpcError(-32602, f"k must be an integer in [1, {MAX_K}]")
+        subs = args.get("subqueries")
+        if subs is not None:
+            if (not isinstance(subs, list) or not 1 <= len(subs) <= MAX_SUBQUERIES
+                    or any(not isinstance(x, str) or not x.strip() or len(x.strip()) > MAX_SUBQUERY_CHARS
+                           for x in subs)):
+                raise RpcError(-32602, f"subqueries must be 1..{MAX_SUBQUERIES} non-empty strings "
+                                       f"(<= {MAX_SUBQUERY_CHARS} chars each)")
+            subs = [x.strip() for x in subs]
+        use_subs = bool(subs) and bool(getattr(self.backend, "supports_subqueries", False))
+        extra = {"subqueries": subs} if use_subs else {}
         t0 = time.perf_counter()
-        call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2)
+        call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2, **extra)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
@@ -325,20 +382,35 @@ class OrientServer:
             "partial_memory", "no_memory", "reader_not_invoked", "fallback", "unavailable", "error",
             "raw_source_read_violation",
         )
+        route_ms = _route_ms(funnel)
         self._write_receipt(q, res, memory_status=tier1_memory_status, partial=partial,
-                            tier1_receipt=tier1_receipt, native_success=native_success)
+                            tier1_receipt=tier1_receipt, native_success=native_success,
+                            backend_wall_ms=elapsed_ms, route_ms=route_ms)
         payload = {
             "orientation_text": d["orientation_text"], "epoch_id": d["epoch_id"],
             "data_version": d["data_version"], "n_active_units": int(self.atlas.snapshot._n_active),
             "folder_counts": self.folders, "pointers": d["pointers"], "pointer_roles": d["pointer_roles"],
             "pointer_scores": d["pointer_scores"], "orient_ms": _orient_ms(funnel, elapsed_ms),
+            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms,
             "partial": partial, "tier1_memory_status": tier1_memory_status,
         }
+        terms, dups = d.get("pointer_terms") or [], d.get("pointer_dup_counts") or []
+        if terms:
+            payload["pointer_terms"] = terms
+        if dups:
+            payload["pointer_dup_counts"] = dups
+        if subs:
+            payload["subqueries_applied"] = use_subs
         lines = [d["orientation_text"], f"epoch={d['epoch_id']} data_version={d['data_version']} "
                  f"folders={json.dumps(self.folders)}"]
-        for p, role, sc in zip(d["pointers"], d["pointer_roles"], d["pointer_scores"]):
-            lines.append(f"[{role}] {sc:.3f} {p['source_id']}:L{p['line_start']}-L{p['line_end']} "
-                         f"bytes=[{p['byte_start']}:{p['byte_end']}] sha256={p['sha256']}")
+        for i, (p, role, sc) in enumerate(zip(d["pointers"], d["pointer_roles"], d["pointer_scores"])):
+            line = (f"[{role}] {sc:.3f} {p['source_id']}:L{p['line_start']}-L{p['line_end']} "
+                    f"bytes=[{p['byte_start']}:{p['byte_end']}] sha256={p['sha256']}")
+            if i < len(terms) and terms[i]:
+                line += f" terms=[{', '.join(terms[i])}]"
+            if i < len(dups) and dups[i]:
+                line += f" (+{dups[i]} identical copies)"
+            lines.append(line)
         lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
         return {"content": [{"type": "text", "text": "\n".join(lines)}], "structuredContent": payload,
                 "isError": False}
@@ -364,7 +436,11 @@ class OrientServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": [{"name": TOOL, "description": DESCRIPTION, "inputSchema": SCHEMA}]}
+                schema = SCHEMA
+                if not getattr(self.backend, "supports_subqueries", False):  # never advertise what is ignored
+                    schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items()
+                                                       if k != "subqueries"}}
+                result = {"tools": [{"name": TOOL, "description": DESCRIPTION, "inputSchema": schema}]}
             elif method == "tools/call":
                 if not isinstance(params, dict) or params.get("name") != TOOL:
                     raise RpcError(-32601, f"Tool not found: {params.get('name') if isinstance(params, dict) else None}")
@@ -381,26 +457,245 @@ class OrientServer:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": e.message}}
 
 
+def _reply_text(server: Any, raw: Any) -> str | None:
+    """One newline-delimited JSON-RPC frame -> serialized reply (None for blanks/notifications)."""
+    line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
+    if not line:
+        return None
+    try:
+        reply = server.handle(json.loads(line))
+    except (json.JSONDecodeError, ValueError):
+        reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+    if reply is None:
+        return None
+    try:
+        return json.dumps(reply, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
+    except ValueError:  # NaN/inf in a result: report instead of crashing the server
+        return json.dumps({"jsonrpc": "2.0", "id": reply.get("id"), "error": {
+            "code": -32603, "message": "Internal error: non-finite value in result"}})
+
+
 def serve(server: OrientServer, stdin: Any, out: Any) -> None:
     for raw in stdin:
-        line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
-        if not line:
-            continue
-        try:
-            reply = server.handle(json.loads(line))
-        except (json.JSONDecodeError, ValueError):
-            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-        if reply is not None:
-            try:
-                text = json.dumps(reply, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
-            except ValueError:  # NaN/inf in a result: report instead of crashing the server
-                text = json.dumps({"jsonrpc": "2.0", "id": reply.get("id"), "error": {
-                    "code": -32603, "message": "Internal error: non-finite value in result"}})
+        text = _reply_text(server, raw)
+        if text is not None:
             out.write(text + "\n")
             out.flush()
 
 
+class _ConnSession:
+    """Fresh per-connection MCP protocol state over the shared, immutable warm OrientServer."""
+
+    def __init__(self, server: OrientServer) -> None:
+        self.server, self.protocol_version = server, None
+
+    def handle(self, msg: Any) -> dict[str, Any] | None:
+        reply = self.server.handle(msg)
+        if isinstance(msg, dict) and msg.get("method") == "initialize" and reply and "result" in reply:
+            self.protocol_version = reply["result"].get("protocolVersion")
+        return reply
+
+
+def _read_line(sock: socket.socket, limit: int, deadline: float) -> bytes | None:
+    """Byte-wise bounded line read (never over-reads past the newline); None on EOF/overflow/timeout."""
+    buf = bytearray()
+    while len(buf) < limit:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        sock.settimeout(left)
+        try:
+            ch = sock.recv(1)
+        except OSError:
+            return None
+        if not ch:
+            return None
+        if ch == b"\n":
+            return bytes(buf)
+        buf += ch
+    return None
+
+
+def _parse_loopback(spec: str, *, allow_port_zero: bool) -> tuple[str, int]:
+    host, sep, port_s = spec.rpartition(":")
+    if not sep or host not in ("127.0.0.1", "localhost") or not port_s.isdigit():
+        raise SystemExit(f"{spec!r}: need literal loopback host:port (127.0.0.1:<port>)")
+    port = int(port_s)
+    if not (0 if allow_port_zero else 1) <= port <= 65535:
+        raise SystemExit(f"{spec!r}: invalid port")
+    return "127.0.0.1", port
+
+
+def _proxy_main(argv: list[str]) -> int:
+    """stdio <-> loopback TCP bridge. Stdlib only: must never import atlas, numpy or torch."""
+    ap = argparse.ArgumentParser(prog="mcp_orient.py --connect-tcp")
+    ap.add_argument("--connect-tcp", required=True)
+    args, _ = ap.parse_known_args(argv)
+    host, port = _parse_loopback(args.connect_tcp, allow_port_zero=False)
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        print(f"{TOKEN_ENV} is not set", file=sys.stderr)
+        return 2
+    try:
+        sock = socket.create_connection((host, port), timeout=AUTH_TIMEOUT_S)
+    except OSError as exc:
+        print(f"cannot connect to {host}:{port}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        sock.sendall(json.dumps({"auth": token}).encode("utf-8") + b"\n")
+        resp = _read_line(sock, 256, time.monotonic() + AUTH_TIMEOUT_S)
+        try:
+            ok = resp is not None and json.loads(resp).get("auth") == "ok"
+        except (ValueError, AttributeError):
+            ok = False
+        if not ok:
+            print("atlas daemon rejected the handshake", file=sys.stderr)
+            return 3
+    except OSError as exc:
+        print(f"handshake failed: {exc}", file=sys.stderr)
+        return 3
+    sock.settimeout(None)
+
+    def pump_in() -> None:
+        try:
+            while True:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                sock.sendall(chunk)
+        except OSError:
+            pass
+        try:
+            sock.shutdown(socket.SHUT_WR)  # clean half-close: daemon drains and ends the session
+        except OSError:
+            pass
+
+    threading.Thread(target=pump_in, daemon=True).start()
+    out = sys.stdout.buffer
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            out.write(data)
+            out.flush()
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return 0
+
+
+def _serve_tcp(server: OrientServer, spec: str, ready_out: Any, startup_t0: float, idle_s: float,
+               ready_extra: Mapping[str, Any] | None = None) -> None:
+    import socketserver
+
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        raise SystemExit(f"{TOKEN_ENV} must be set (non-empty) for --serve-tcp (fail closed)")
+    expected = token.encode("utf-8")
+    host, port = _parse_loopback(spec, allow_port_zero=True)
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            conn: socket.socket = self.request
+            line = _read_line(conn, 512, time.monotonic() + AUTH_TIMEOUT_S)
+            try:
+                got = json.loads(line).get("auth") if line is not None else None
+            except (ValueError, AttributeError):
+                got = None
+            if not isinstance(got, str) or not hmac.compare_digest(got.encode("utf-8"), expected):
+                with contextlib.suppress(OSError):
+                    conn.sendall(b'{"auth":"denied"}\n')
+                return  # closed by the server loop; no RPC frame is ever read
+            conn.sendall(b'{"auth":"ok"}\n')
+            conn.settimeout(idle_s)
+            session = _ConnSession(server)
+            with conn.makefile("rb") as rfile:
+                while True:
+                    try:
+                        raw = rfile.readline(MAX_FRAME_BYTES + 1)
+                    except OSError:  # idle timeout / reset
+                        return
+                    if not raw or len(raw) > MAX_FRAME_BYTES:
+                        return
+                    text = _reply_text(session, raw)
+                    if text is not None:
+                        try:
+                            conn.sendall(text.encode("utf-8") + b"\n")
+                        except OSError:
+                            return
+
+    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = False
+        daemon_threads = True
+
+        def process_request(self, request: Any, client_address: Any) -> None:
+            if not slots.acquire(blocking=False):  # saturated: close before any thread is spawned
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                slots.release()
+                raise
+
+        def process_request_thread(self, request: Any, client_address: Any) -> None:
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                slots.release()
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            print(f"connection error from {client_address}", file=sys.stderr)
+
+    srv = Server((host, port), Handler, bind_and_activate=False)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: no port sharing/hijack
+            srv.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        srv.server_bind()
+        srv.server_activate()
+    except BaseException:
+        srv.server_close()
+        raise
+
+    def watch_stdin() -> None:  # parent closing our stdin (or exiting) is the clean shutdown signal
+        try:
+            while sys.stdin.buffer.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass
+        srv.shutdown()
+
+    threading.Thread(target=watch_stdin, daemon=True).start()
+    ready_out.write(json.dumps({
+        "ready": True, "host": host, "port": srv.server_address[1],
+        "warm_startup_ms": round((time.perf_counter() - startup_t0) * 1000.0, 1), **(ready_extra or {}),
+    }) + "\n")
+    ready_out.flush()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+
+def snapshot_content_digest(snap: Any) -> str:
+    """TOCTOU-proof SHA-256 of the IN-MEMORY loaded AtlasSnapshot generation and active pointers."""
+    h = hashlib.sha256()
+    h.update(f"{int(snap.epoch_id)}:{int(snap.data_version)}:{snap.encoder_id}:{int(snap.dim)}\n".encode("utf-8"))
+    for uid in sorted(int(u) for u in snap.active_ids):
+        p = snap._pointer_at(uid)
+        h.update(f"{uid}:{p.source_id}:{p.byte_start}:{p.byte_end}:{p.sha256}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--connect-tcp" in argv:  # stdlib-only proxy: branch before any atlas/numpy/torch import
+        return _proxy_main(argv)
+    startup_t0 = time.perf_counter()
     ap = argparse.ArgumentParser(prog="python -m atlas.mcp_orient", description=__doc__)
     ap.add_argument("--index", required=True)
     ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "hashing", "hash"))
@@ -408,6 +703,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sig-2hop", action="store_true")
     ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")
     ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
+    ap.add_argument("--evidence-set", action="store_true", help="multi-facet evidence-set selector (Tier-0 only)")
+    ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
+    ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
     ap.add_argument("--receipt-log", help="out-of-prompt JSONL receipt path (required for Tier-1)")
     ap.add_argument("--run-id", help="question/run identifier used to aggregate multiple tool calls")
@@ -416,8 +714,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--default-k must be in [1, {MAX_K}]")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
-    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity):
-        ap.error("--hybrid-bm25/--folder-diversity apply to the built-in Tier-0 backend only")
+    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set):
+        ap.error("--hybrid-bm25/--folder-diversity/--evidence-set apply to the built-in Tier-0 backend only")
+    if args.evidence_set and args.sig_2hop:
+        ap.error("--evidence-set and --sig-2hop are mutually exclusive")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
@@ -434,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}")
     enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder)
-    atlas = Atlas.load(index, enc)
+    atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp))
     try:
         verify_snapshot_encoder(atlas.snapshot, enc)
     except ValueError as exc:
@@ -454,7 +754,17 @@ def main(argv: list[str] | None = None) -> int:
         atlas, args.default_k, args.sig_2hop, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
+        evidence_set=args.evidence_set,
     )
+    if args.serve_tcp:
+        enc.encode_queries(["warmup"])  # pre-warm the encoder
+        if args.hybrid_bm25 or args.evidence_set:
+            atlas._bm25_for(atlas.head().payload)  # pre-build the binary BM25 once
+        snap = atlas.snapshot
+        ident = {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
+                 "snapshot_sha256": snapshot_content_digest(snap)}
+        _serve_tcp(server, args.serve_tcp, out, startup_t0, args.idle_timeout_s, ready_extra=ident)
+        return 0
     serve(server, sys.stdin.buffer, out)
     return 0
 
