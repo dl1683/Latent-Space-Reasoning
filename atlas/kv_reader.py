@@ -1364,11 +1364,12 @@ class NativeKvReader:
             k_q, v_q, k_s, v_s = k_rows.to(k.dtype).contiguous(), v_rows.to(k.dtype).contiguous(), None, None
         return {"codec": "int8" if int8 else "raw", "k_q": k_q, "k_s": k_s, "v_q": v_q, "v_s": v_s,
                 "beta": beta_rows, "unit_ids": uid[sink:].view(1, 1, -1).expand(n_l, n_h, -1)[keep].contiguous(),
+                "rel_pos": torch.arange(body, dtype=torch.int32).view(1, 1, -1).expand(n_l, n_h, -1)[keep].contiguous(),
                 "source_unit_ids": source_unit_ids, "lengths": keep.sum(dim=-1).to(torch.int32), "n_layers": n_l, "n_kv_heads": n_h, "head_dim": d,
                 "orig_body_len": body, "dtype": k.dtype}
 
     def compose_prerope_blocks(
-        self, blocks: Sequence[Mapping[str, Any]], *, device: Any | None = None
+        self, blocks: Sequence[Mapping[str, Any]], *, device: Any | None = None, preserve_positions: bool = False
     ) -> tuple[tuple[Any, Any, int], Any, Any | None, Any]:
         """Compose independently encoded Pre-RoPE blocks behind ONE shared sink, ragged per head.
 
@@ -1415,14 +1416,28 @@ class NativeKvReader:
         sink, n_lh = self.sink_len, n_l * n_h
         total_len = sink + torch.stack(lens).sum(dim=0)  # [L, H] long CPU
         pad_len = int(total_len.max())
-        self._check_seq_limit(pad_len)
+        use_rel_pos = bool(preserve_positions)
+        orig_pos_end = sink + sum(int(b["orig_body_len"]) for b in blocks)
+        if use_rel_pos:
+            for b, lengths in zip(blocks, lens):
+                rp = b.get("rel_pos")
+                total = int(lengths.sum())
+                if (rp is None or not torch.is_tensor(rp) or rp.layout != torch.strided
+                        or rp.dtype not in (torch.int16, torch.int32, torch.int64)
+                        or tuple(rp.shape) != (total,) or rp.device.type != "cpu"):
+                    raise ValueError("preserve_positions=True requires CPU integer block rel_pos [total_rows]")
+                if total and (int(rp.min()) < 0 or int(rp.max()) >= int(b["orig_body_len"])):
+                    raise ValueError("block rel_pos out of [0, orig_body_len)")
+        self._check_seq_limit(orig_pos_end if use_rel_pos else pad_len)
         use_bias = any(b.get("beta") is not None for b in blocks)
         with torch.inference_mode():
             k_pre = torch.zeros((n_lh, pad_len, d), dtype=torch.float32, device=dev)
             v_pad = torch.zeros((n_lh, pad_len, d), dtype=self.dtype, device=dev)
             bias = torch.zeros((n_lh, pad_len), dtype=torch.float32, device=dev) if use_bias else None
             uid_pad = torch.full((n_lh, pad_len), -1, dtype=torch.int32)
+            pos_pad = torch.zeros((n_lh, pad_len), dtype=torch.long) if use_rel_pos else None
             off = torch.full((n_lh,), sink, dtype=torch.long)
+            orig_off = sink
             for b, lengths in zip(blocks, lens):  # loop over blocks only; rows scatter in one shot
                 lf = lengths.reshape(-1)
                 n_rows = int(lf.sum())
@@ -1432,9 +1447,12 @@ class NativeKvReader:
                 k_pre[head_d, slot_d] = _dequant_rows(b["k_q"], b["k_s"], torch.float32, dev)
                 v_pad[head_d, slot_d] = _dequant_rows(b["v_q"], b["v_s"], self.dtype, dev)
                 uid_pad[head, slot] = b["unit_ids"].to(torch.int32)
+                if pos_pad is not None:
+                    pos_pad[head, slot] = orig_off + b["rel_pos"].to(torch.long)
                 if bias is not None and b.get("beta") is not None:
                     bias[head_d, slot_d] = b["beta"].to(device=dev, dtype=torch.float32)
                 off += lf
+                orig_off += int(b["orig_body_len"])
                 del head_d, slot_d
             k_pre = k_pre.view(n_l, n_h, pad_len, d)
             v_pad = v_pad.view(n_l, n_h, pad_len, d)
@@ -1442,8 +1460,19 @@ class NativeKvReader:
             k_pad[:, :, :sink] = self._sink_k.to(device=dev, dtype=self.dtype)
             v_pad[:, :, :sink] = self._sink_v.to(device=dev, dtype=self.dtype)
             if pad_len > sink:
-                cos, sin = self._rotary_cos_sin(torch.arange(sink, pad_len))
-                k_pad[:, :, sink:] = _apply_rope_k_fp32(k_pre[:, :, sink:], cos.to(dev), sin.to(dev)).to(self.dtype)
+                if pos_pad is not None:
+                    cos_all, sin_all = self._rotary_cos_sin(torch.arange(orig_pos_end))
+                    c_tab = cos_all[0].to(dev).float()
+                    s_tab = sin_all[0].to(dev).float()
+                    pos_body = pos_pad.view(n_l, n_h, pad_len)[:, :, sink:].to(dev)
+                    for l_i in range(n_l):  # per-layer gather keeps peak temp at [H, pad_len-sink, d] (~10 MiB)
+                        p_l = pos_body[l_i]
+                        kf_l = k_pre[l_i, :, sink:]
+                        k_pad[l_i, :, sink:] = ((kf_l * c_tab[p_l]) + (_rotate_half(kf_l) * s_tab[p_l])).to(self.dtype)
+                    del pos_body, c_tab, s_tab, kf_l, p_l
+                else:
+                    cos, sin = self._rotary_cos_sin(torch.arange(sink, pad_len))
+                    k_pad[:, :, sink:] = _apply_rope_k_fp32(k_pre[:, :, sink:], cos.to(dev), sin.to(dev)).to(self.dtype)
             del k_pre
             vis = torch.arange(pad_len, device=dev).view(1, 1, -1) < total_len.to(dev).unsqueeze(-1)
         return ((k_pad.contiguous(), v_pad.contiguous(), pad_len), vis,

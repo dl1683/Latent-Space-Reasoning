@@ -16,6 +16,7 @@ from atlas.kv_reader import (
     _apply_rope_k_fp32,
     _masked_sdpa_forward,
     _record_kv_attention,
+    _rotate_half,
     compact_kv_bank_ragged_int8,
     unpack_ragged_kv_bank,
 )
@@ -280,6 +281,44 @@ class TestBlockCompose(unittest.TestCase):
         self.assertLessEqual(padc, sink + 2 * 9)
         self.assertTrue(torch.equal(visc.sum(-1) - sink, (capped["lengths"] + c2["lengths"]).long()))
         self.assertLess(padc * 2, exact[2] + bank2[2])  # real live-KV compaction
+        # Preserved rel_pos RoPE: keeps compact pad_len while rotating each kept slot at orig_off + rel_pos.
+        capped_raw = r.compress_block_prerope_int8(bank, sc, slots, mean_keep_slots=6, max_per_head=9, int8=False)
+        c2_raw = r.compress_block_prerope_int8(bank2, sc2, s2, mean_keep_slots=6, max_per_head=9, int8=False)
+        (krp, _, padrp), visrp, _, _ = r.compose_prerope_blocks([capped_raw, c2_raw], preserve_positions=True)
+        self.assertEqual(padrp, padc)
+        self.assertTrue(torch.equal(visrp, visc))
+        k_pre_1 = _rope_inv(r, bank[0][:, :, sink:], sink)
+        k_pre_2 = _rope_inv(r, bank2[0][:, :, sink:], sink)
+        orig_len_1 = int(capped_raw["orig_body_len"])
+        cos_all, sin_all = r._rotary_cos_sin(torch.arange(sink + orig_len_1 + int(c2_raw["orig_body_len"])))
+        off1 = off2 = 0
+        for l_i in range(2):
+            for h_i in range(2):
+                n1 = int(capped_raw["lengths"][l_i, h_i])
+                n2 = int(c2_raw["lengths"][l_i, h_i])
+                rp1 = capped_raw["rel_pos"][off1 : off1 + n1].long()
+                rp2 = c2_raw["rel_pos"][off2 : off2 + n2].long()
+                off1 += n1
+                off2 += n2
+                if n1:
+                    k_got1 = krp[l_i, h_i, sink : sink + n1].float()
+                    c1, s1 = cos_all[0, sink + rp1].float(), sin_all[0, sink + rp1].float()
+                    k_back1 = (k_got1 * c1) - (_rotate_half(k_got1) * s1)
+                    self.assertLess(float((k_back1 - k_pre_1[l_i, h_i, rp1]).abs().max()), 1e-4)
+                if n2:
+                    k_got2 = krp[l_i, h_i, sink + n1 : sink + n1 + n2].float()
+                    p2 = sink + orig_len_1 + rp2
+                    c2t, s2t = cos_all[0, p2].float(), sin_all[0, p2].float()
+                    k_back2 = (k_got2 * c2t) - (_rotate_half(k_got2) * s2t)
+                    self.assertLess(float((k_back2 - k_pre_2[l_i, h_i, rp2]).abs().max()), 1e-4)
+        for bad_rp in (
+            {k: v for k, v in c2.items() if k != "rel_pos"},
+            dict(c2, rel_pos=c2["rel_pos"].float()),
+            dict(c2, rel_pos=c2["rel_pos"].to_sparse()),
+            dict(c2, rel_pos=torch.full_like(c2["rel_pos"], int(c2["orig_body_len"]))),
+        ):
+            with self.assertRaises(ValueError):
+                r.compose_prerope_blocks([capped, bad_rp], preserve_positions=True)
         # Attention matching: finite beta >= 0, values change exactly where mass was merged.
         am = r.compress_block_prerope_int8(bank, sc, slots, mean_keep_slots=6, max_per_head=9, am_merge=True,
                                            am_sim_thresh=0.0)

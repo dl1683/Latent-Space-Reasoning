@@ -225,7 +225,7 @@ def select_examples(records: Sequence[dict[str, Any]], n: int, *,
 
 def _payload_bytes(block: dict[str, Any]) -> int:
     return int(sum(block[n].numel() * block[n].element_size()
-                   for n in ("k_q", "k_s", "v_q", "v_s", "beta", "unit_ids") if block.get(n) is not None))
+                   for n in ("k_q", "k_s", "v_q", "v_s", "beta", "unit_ids", "rel_pos") if block.get(n) is not None))
 
 
 class _ByteCount(io.RawIOBase):
@@ -260,7 +260,7 @@ def _block_digest(block: dict[str, Any]) -> str:
     import torch
 
     h = hashlib.sha256()
-    for n in ("k_q", "k_s", "v_q", "v_s", "beta", "unit_ids", "lengths"):
+    for n in ("k_q", "k_s", "v_q", "v_s", "beta", "unit_ids", "rel_pos", "lengths"):
         x = block.get(n)
         h.update(n.encode())
         if x is not None:
@@ -269,15 +269,17 @@ def _block_digest(block: dict[str, Any]) -> str:
 
 
 def _answer(reader: Any, bank: Any, question: str, pace: Any, max_total: int, *, vis: Any = None, bias: Any = None,
-            unit_id_pad: Any = None, head_weights: Any = None) -> tuple[str, dict[str, dict[int, float]] | None]:
+            unit_id_pad: Any = None, head_weights: Any = None, position_offset: int | None = None) -> tuple[str, dict[str, dict[int, float]] | None]:
     """One answer call; with `unit_id_pad`, attention onto memory is recorded in the SAME call."""
     import torch
 
-    reader._check_seq_limit(int(bank[2]) + _answer_budget(reader, question), max_total)  # before any device work
+    pos_base = int(bank[2]) if position_offset is None else int(position_offset)
+    reader._check_seq_limit(max(int(bank[2]), pos_base) + _answer_budget(reader, question), max_total)  # before any device work
     ctx = reader.kv_bias(vis, bias) if vis is not None else contextlib.nullcontext()
     with ctx:
         if unit_id_pad is None:
-            return generate_from_bank(reader, bank, exact_suffix(question), checkpoint_fn=pace, **GEN)["text"], None
+            return generate_from_bank(reader, bank, exact_suffix(question), checkpoint_fn=pace,
+                                      position_offset=position_offset, **GEN)["text"], None
         snap: dict[str, list[Any]] = {}
         with reader.record_kv_attention(int(bank[2]), respect_kv_mask=True) as acc:
             def _cb(label: str) -> None:
@@ -286,7 +288,8 @@ def _answer(reader: Any, bank: Any, question: str, pace: Any, max_total: int, *,
                 if pace is not None:
                     pace(label)
 
-            text = generate_from_bank(reader, bank, exact_suffix(question), checkpoint_fn=_cb, **GEN)["text"]
+            text = generate_from_bank(reader, bank, exact_suffix(question), checkpoint_fn=_cb,
+                                      position_offset=position_offset, **GEN)["text"]
             snap["full"] = list(acc)
     attr = {}
     for when, rows in snap.items():
@@ -321,10 +324,11 @@ def _answer_blocks(reader: Any, blocks: Sequence[dict[str, Any]], question: str,
     """Compose blocks (one bank on the device), answer, free. Returns (text, attribution, telemetry)."""
     bank = vis = bias = None
     try:
-        bank, vis, bias, uid_pad = reader.compose_prerope_blocks(blocks)
+        bank, vis, bias, uid_pad = reader.compose_prerope_blocks(blocks, preserve_positions=True)
+        pos_offset = reader.sink_len + sum(int(b["orig_body_len"]) for b in blocks)
         hw = (vis.sum(dim=-1) - reader.sink_len).float().cpu()  # kept slots per head
         text, attr = _answer(reader, bank, question, pace, max_total, vis=vis, bias=bias if use_bias else None,
-                             unit_id_pad=uid_pad if attribute else None, head_weights=hw)
+                             unit_id_pad=uid_pad if attribute else None, head_weights=hw, position_offset=pos_offset)
         tel = {"pad_len": int(bank[2]), "live_kv_bytes": int(2 * bank[0].numel() * bank[0].element_size()),
                "unit_id_pad": uid_pad}
         return text, attr, tel
@@ -477,7 +481,7 @@ def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, devi
     if not snap.exists():
         raise FileNotFoundError(f"Local snapshot missing: {snap}")
     use_cuda = str(device).startswith("cuda")
-    guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(torch.device(device).index or 0), max_temp_c=75.0, soft_temp_c=71.0, resume_temp_c=68.0,
+    guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(torch.device(device).index or 0), max_temp_c=75.0, soft_temp_c=67.0, resume_temp_c=63.0,
                              max_burst_seconds=240.0, require_ac=True) if use_cuda else None)
     last_pace = [time.perf_counter()]
     bursts: list[dict[str, Any]] = []
