@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import inspect
+import json
 import os
 import threading
 import unittest
@@ -17,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from transformers import DynamicCache, Qwen3Config, Qwen3ForCausalLM, StaticCache
 
+import atlas.gated_reader as GR
 from atlas.gated_reader import (
     DonorCrossAttentionAdapter,
     GatedLatentReader,
@@ -24,6 +26,7 @@ from atlas.gated_reader import (
     PreparedMemoryCache,
     capture_kv_inputs,
     default_attach_layers,
+    extract_attached_prerope_kv,
     fit_wsp_bridge,
 )
 from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact
@@ -705,6 +708,375 @@ class GatedReaderTest(unittest.TestCase):
         self.assertEqual(sorted(diags), list(r.attach_layers))
         for l in r.attach_layers:
             self.assertEqual((H[l].dtype, H[l].device.type, tuple(H[l].shape)), (torch.float64, "cpu", (6, 64)))
+
+    # ------------------------------------------------------------- null slot
+    def _null_reader(self, gate: float = 2.0, null: float = 0.0) -> GatedLatentReader:
+        torch.manual_seed(5)
+        r = GatedLatentReader(copy.deepcopy(self.ref), d_atlas=D_ATLAS, use_null_slot=True).eval()
+        with torch.no_grad():
+            for a in r.adapters.values():
+                a.gate.fill_(gate)
+                a.null_logit.fill_(null)
+        return r
+
+    def test_null_slot_contract(self):
+        self.assertTrue(all(a.null_logit is None and not a.use_null_slot for a in self._reader().adapters.values()))
+        r = self._null_reader(gate=2.0)
+        a, attn = r.adapters["4"], r.base_model.model.layers[4].self_attn
+        self.assertEqual(tuple(a.null_logit.shape), (r.base_model.config.num_attention_heads,))
+        x = torch.randn(2, 5, 64, generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():
+            K, Vm = a.project_memory_kv(attn, self.M_A.global_slots, self.M_A.witness_slots)
+            open_delta = a.attend(attn, x, K, Vm)
+            self.assertGreater(float(open_delta.abs().max()), 1e-3)
+            a.null_logit.fill_(50.0)  # |q.k| * scale <= sqrt(head_dim) = 4 after q_norm/k_norm, so p_mem ~ e^-46
+            self.assertLess(float(a.attend(attn, x, K, Vm).abs().max()), 1e-6)
+            a.null_logit.fill_(float("-inf"))  # sink weight exactly 0: equals the SDPA path
+            with_null = a.attend(attn, x, K, Vm)
+            a.use_null_slot = False
+            sdpa = a.attend(attn, x, K, Vm)
+            a.use_null_slot = True
+            self.assertLess(_maxdiff(with_null, sdpa), 1e-5)
+            base = self.ref(input_ids=self.ids).logits
+            self.assertEqual(_maxdiff(r(input_ids=self.ids).logits, base), 0.0)  # memory=None exact
+        r0 = self._null_reader(gate=0.0, null=1.0)
+        with torch.no_grad():
+            self.assertEqual(_maxdiff(r0(input_ids=self.ids, memory=self.M_A).logits, base), 0.0)
+        r0.train()  # grad path (no shortcut): tanh(0) = 0 keeps the donor exact
+        self.assertEqual(_maxdiff(r0(input_ids=self.ids, memory=self.M_A).logits.detach(), base), 0.0)
+
+    def test_null_slot_neg_inf_matches_sdpa_fp32_and_bf16(self):
+        r = self._null_reader(gate=2.0)
+        for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 1e-4)):
+            a = copy.deepcopy(r.adapters["4"]).to(dtype)
+            attn = copy.deepcopy(r.base_model.model.layers[4].self_attn).to(dtype)
+            with torch.no_grad():
+                a.null_logit.fill_(float("-inf"))
+                K, Vm = a.project_memory_kv(attn, self.M_A.global_slots, self.M_A.witness_slots)
+                for seed in range(8):
+                    with self.subTest(dtype=str(dtype), seed=seed):
+                        x = torch.randn(2, 5, 64, generator=torch.Generator().manual_seed(seed)).to(dtype)
+                        a.use_null_slot = True
+                        with_null = a.attend(attn, x, K, Vm)
+                        a.use_null_slot = False
+                        sdpa = a.attend(attn, x, K, Vm)
+                        self.assertEqual(with_null.dtype, dtype)
+                        self.assertGreater(float(sdpa.abs().max()), 1e-3)
+                        self.assertLess(_maxdiff(with_null.float(), sdpa.float()), tol)
+            a.use_null_slot = True
+
+    # ------------------------------------------------------------- native pre-RoPE KV
+    def _mem_ids(self, seed: int, B: int = 1, T: int = 9):
+        return torch.randint(3, V, (B, T), generator=torch.Generator().manual_seed(seed))
+
+    def _native(self, r, seed: int, keep: int | None = None):
+        kv, _ = extract_attached_prerope_kv(r, self._mem_ids(seed), keep_slots=keep)
+        return kv
+
+    def test_extract_prerope_kv_exact_parity_and_padding(self):
+        r = self._reader()
+        ids = self._mem_ids(20, B=2, T=9)
+        mask = torch.ones_like(ids)
+        mask[1, -3:] = 0
+        calls = []
+        h = r.base_model.lm_head.register_forward_hook(lambda *_a: calls.append(1))
+        try:
+            pos = [0, 2, 5]
+            kv, sel = extract_attached_prerope_kv(r, ids, mask, pinned_positions=pos)
+            single, sel1 = extract_attached_prerope_kv(r, ids[1], mask[1], keep_slots=None)
+            topk, selk = extract_attached_prerope_kv(r, ids[1], mask[1], keep_slots=4, sink_tokens=1)
+        finally:
+            h.remove()
+        self.assertEqual(calls, [])  # lm_head never invoked
+        self.assertEqual(sel.tolist(), [pos, pos])
+        self.assertEqual(sel1.tolist(), [list(range(6))])  # padding excluded
+        self.assertEqual(selk.shape, (1, 4))
+        self.assertEqual(int(selk[0, 0]), 0)  # sink kept
+        self.assertTrue(bool((selk[0, 1:] > selk[0, :-1]).all()) and int(selk.max()) < 6)
+        hkv, hd = r.base_model.config.num_key_value_heads, 16
+
+        @torch.no_grad()
+        def manual(x_ids, x_mask):  # k_norm(k_proj(input_layernorm(x))) and v_proj(input_layernorm(x))
+            hs = r.base_model.model(input_ids=x_ids, attention_mask=x_mask, output_hidden_states=True).hidden_states
+            out = {}
+            for l in r.attach_layers:
+                layer = r.base_model.model.layers[l]
+                attn, (b, t) = layer.self_attn, x_ids.shape
+                x = layer.input_layernorm(hs[l])  # hidden_states[l] is layer l's input
+                out[l] = (attn.k_norm(attn.k_proj(x).view(b, t, -1, hd)).transpose(1, 2),
+                          attn.v_proj(x).view(b, t, -1, hd).transpose(1, 2))
+            return out
+
+        ref2, ref1 = manual(ids, mask), manual(ids[1:], mask[1:])
+        for l in r.attach_layers:
+            self.assertEqual(tuple(kv[l][0].shape), (2, hkv, 3, hd))
+            self.assertEqual(_maxdiff(kv[l][0], ref2[l][0][:, :, pos]), 0.0)
+            self.assertEqual(_maxdiff(kv[l][1], ref2[l][1][:, :, pos]), 0.0)
+            self.assertEqual(_maxdiff(single[l][0], ref1[l][0][:, :, :6]), 0.0)
+            self.assertEqual(_maxdiff(topk[l][1], ref1[l][1][:, :, selk[0]]), 0.0)
+        with self.assertRaises(ValueError):
+            extract_attached_prerope_kv(r, ids, mask, pinned_positions=[0, 7])  # row 1 pads position 7
+        with self.assertRaises(ValueError):
+            extract_attached_prerope_kv(r, ids, mask, keep_slots=None)  # unequal valid counts
+
+    def test_pinned_positions_identical_across_sequences(self):
+        r = self._reader()
+        ids = torch.cat([self._mem_ids(30), self._mem_ids(31)])
+        kv, sel = extract_attached_prerope_kv(r, ids, pinned_positions=torch.tensor([7, 1, 3, 3]))
+        self.assertEqual(sel.tolist(), [[1, 3, 7], [1, 3, 7]])
+        k = kv[r.attach_layers[0]][0]
+        self.assertGreater(_maxdiff(k[0], k[1]), 1e-3)  # same positions, different content
+
+    def test_native_kv_standalone_and_combined(self):
+        r0, r2 = self._reader(gate=0.0), self._reader(gate=2.0)
+        kvA, kvB = self._native(r2, 40), self._native(r2, 41, keep=5)
+        mems = {
+            "native": (LatentMemoryInput(native_kv=kvA), LatentMemoryInput(native_kv=kvB)),
+            "combined": (LatentMemoryInput(global_slots=self.M_A.global_slots, native_kv=kvA),
+                         LatentMemoryInput(global_slots=self.M_A.global_slots, native_kv=kvB)),
+        }
+        with torch.no_grad():
+            base = self.ref(input_ids=self.ids).logits
+            bridged_only = r2(input_ids=self.ids, memory=LatentMemoryInput(global_slots=self.M_A.global_slots)).logits
+            self.assertEqual(_maxdiff(r2(input_ids=self.ids).logits, base), 0.0)
+            for name, (mA, mB) in mems.items():
+                with self.subTest(name=name):
+                    self.assertEqual(_maxdiff(r0(input_ids=self.ids, memory=mA).logits, base), 0.0)
+                    la, lb = r2(input_ids=self.ids, memory=mA).logits, r2(input_ids=self.ids, memory=mB).logits
+                    self.assertGreater(_maxdiff(la, base), 1e-3)
+                    self.assertGreater(_maxdiff(la, lb), 1e-3)  # only native_kv differs
+                    cache = r2.prepare_memory(mA)
+                    S = (4 if name == "combined" else 0) + 9
+                    self.assertEqual(tuple(cache.kv[2][0].shape), (1, 4, S, 16))
+                    ga = _gen(r2, self.ids, memory=cache)
+                    step = self._teacher_forced(r2, ga, memory=cache)
+                    full = r2(input_ids=ga, memory=cache).logits[:, PROMPT - 1:]
+                    self.assertLess(_maxdiff(step, full), 1e-5)
+            self.assertGreater(_maxdiff(r2(input_ids=self.ids, memory=mems["combined"][0]).logits, bridged_only), 1e-3)
+        with mock.patch.object(DonorCrossAttentionAdapter, "project_memory_kv") as proj, torch.no_grad():
+            r2(input_ids=self.ids, memory=mems["native"][0])
+        self.assertEqual(proj.call_count, 0)  # standalone native_kv bypasses the bridge
+        k, v = kvA[2]
+        for bad in ({3: (k, v)}, {2: (k[:, :1], v[:, :1])}, {2: (k[..., :8], v[..., :8])}):
+            with self.assertRaises(ValueError):
+                r2.prepare_memory(LatentMemoryInput(native_kv=bad))
+        for bad in ({2: (k, v[:, :, :2])}, {2: (k * float("nan"), v)}, {}):
+            with self.assertRaises(ValueError):
+                LatentMemoryInput(native_kv=bad)
+
+    def test_native_kv_autograd_reaches_gate_null_and_kv(self):
+        r = self._null_reader(gate=0.5, null=0.3).train()
+        kv = {l: (k.clone().requires_grad_(True), v.clone().requires_grad_(True))
+              for l, (k, v) in self._native(r, 50).items()}
+        g = self.M_A.global_slots.clone().requires_grad_(True)
+        self._loss(r, LatentMemoryInput(global_slots=g, native_kv=kv)).backward()
+        self.assertTrue(all(p.grad is None for p in r.base_model.parameters()))
+        for a in r.adapters.values():
+            for p in (a.gate, a.null_logit, a.bridge.weight):
+                self.assertTrue(torch.isfinite(p.grad).all())
+                self.assertGreater(float(p.grad.abs().max()), 0.0)
+        for t in (g, *[t for pair in kv.values() for t in pair]):
+            self.assertTrue(torch.isfinite(t.grad).all())
+            self.assertGreater(float(t.grad.abs().max()), 0.0)
+
+    def test_native_kv_swap_rejects_dynamic_cache_and_refreshes(self):
+        r = self._reader(gate=2.0)
+        kvA, kvB = self._native(r, 60), self._native(r, 61)
+        nxt = self.ids[:, -1:]
+        step = lambda c, m: r(input_ids=nxt, past_key_values=c, use_cache=True, memory=m)
+        with torch.no_grad():
+            for G in (None, self.M_A.global_slots):  # native-only and combined: only native_kv swaps
+                with self.subTest(with_global=G is not None):
+                    cache = DynamicCache()
+                    r(input_ids=self.ids, past_key_values=cache, use_cache=True,
+                      memory=LatentMemoryInput(global_slots=G, native_kv=kvA))
+                    _exact_type(self, ValueError, lambda: step(cache, LatentMemoryInput(global_slots=G, native_kv=kvB)))
+                    _exact_type(self, ValueError, lambda: step(cache, None))
+                    self.assertEqual(cache.get_seq_length(), PROMPT)
+                    same = {l: (k.clone(), v.clone()) for l, (k, v) in kvA.items()}
+                    step(cache, LatentMemoryInput(global_slots=G, native_kv=same))  # identical content continues
+                    self.assertEqual(cache.get_seq_length(), PROMPT + 1)
+            # In-place edit of a native K invalidates the prepared no-grad K/V.
+            own = {l: (k.clone(), v.clone()) for l, (k, v) in kvA.items()}
+            prepared = r.prepare_memory(LatentMemoryInput(native_kv=own))
+            before = r(input_ids=self.ids, memory=prepared).logits
+            own[4][1].mul_(3.0)
+            after = r(input_ids=self.ids, memory=prepared).logits
+            fresh = r(input_ids=self.ids, memory=LatentMemoryInput(native_kv=own)).logits
+        self.assertGreater(_maxdiff(before, after), 1e-3)
+        self.assertEqual(_maxdiff(after, fresh), 0.0)
+
+    def test_native_kv_under_live_custody(self):
+        r = self._reader(gate=2.0)
+        snap, art, bank = _custody()
+        kv = {l: (k.clone(), v.clone()) for l, (k, v) in self._native(r, 70).items()}
+        mem = LatentMemoryInput.from_world_state(art, bank, [4, 1], snapshot=snap, native_kv=kv)
+        plain = LatentMemoryInput.from_world_state(art, bank, [4, 1], snapshot=snap)
+        self.assertNotEqual(mem._slots_sha256, plain._slots_sha256)
+        with torch.no_grad():
+            ok = r(input_ids=self.ids, memory=mem).logits
+            self.assertGreater(_maxdiff(ok, r(input_ids=self.ids, memory=plain).logits), 1e-3)
+        kv[6][0].view(-1)[0].add_(1e-3)
+        with self.assertRaises(StaleWorldStateError), torch.no_grad():
+            r(input_ids=self.ids, memory=mem)
+
+    def test_fp64_native_kv_original_dtype_digest_fails_closed(self):
+        r = self._reader(gate=2.0)
+        kv64 = {l: (k.double(), v.double()) for l, (k, v) in self._native(r, 80).items()}
+        near = {l: (k.clone(), v.clone()) for l, (k, v) in kv64.items()}
+        k0 = near[6][0].view(-1)
+        k0[0] += abs(float(k0[0])) * 1e-12 + 1e-30  # distinct in FP64, identical after FP32 rounding
+        self.assertFalse(torch.equal(near[6][0], kv64[6][0]))
+        self.assertTrue(torch.equal(near[6][0].float(), kv64[6][0].float()))
+        dig = lambda kv: GR._slots_digest(None, None, None, None, kv)
+        self.assertNotEqual(dig(kv64), dig(near))
+        cast_dig = lambda kv: dig({l: (k.float(), v.float()) for l, (k, v) in kv.items()})
+        self.assertEqual(cast_dig(kv64), cast_dig(near))  # the collision an FP32-cast hash would have
+        with torch.no_grad():
+            cache = DynamicCache()
+            r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=LatentMemoryInput(native_kv=kv64))
+            _exact_type(self, ValueError, lambda: r(input_ids=self.ids[:, -1:], past_key_values=cache, use_cache=True,
+                                                    memory=LatentMemoryInput(native_kv=near)))
+            self.assertEqual(cache.get_seq_length(), PROMPT)
+        snap, art, bank = _custody()
+        own = {l: (k.clone(), v.clone()) for l, (k, v) in kv64.items()}
+        mem = LatentMemoryInput.from_world_state(art, bank, [4, 1], snapshot=snap, native_kv=own)
+        with torch.no_grad():
+            r(input_ids=self.ids, memory=mem)
+        own[6][0].copy_(near[6][0])  # in-place edit invisible to an FP32-cast hash
+        with self.assertRaises(StaleWorldStateError), torch.no_grad():
+            r(input_ids=self.ids, memory=mem)
+
+    def test_cache_disabled_forward_skips_memory_digest(self):
+        r = self._reader(gate=2.0)
+        mem = LatentMemoryInput(native_kv=self._native(r, 90))
+        real = PreparedMemoryCache._memory_digest
+        with mock.patch.object(PreparedMemoryCache, "_memory_digest", autospec=True, side_effect=real) as md, \
+                mock.patch.object(GR, "_slots_digest", wraps=GR._slots_digest) as sd, torch.no_grad():
+            r(input_ids=self.ids, memory=mem, use_cache=False)
+            self.assertEqual((md.call_count, sd.call_count), (0, 0))
+            r(input_ids=self.ids, memory=mem, use_cache=True)  # positive control: a cache is produced
+            self.assertEqual(md.call_count, 1)
+
+    # ------------------------------------------------------------- Gate-3 swap benchmark smoke
+    def test_swap_benchmark_smoke_tiny(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        self.assertAlmostEqual(S.sign_test_p(14, 18), 2 * 4048 / 2 ** 18, places=12)
+        self.assertAlmostEqual(S.sign_test_p(14, 18), 0.031, places=3)
+        self.assertEqual(S.min_significant_flips(18), 14)
+        s = S.score_arm([1.0, 2.0, -1.0, 0.5], [-1.0, 3.0, -2.0, 0.5])
+        self.assertEqual((s["flips"], s["ties"], s["n"]), (2, 1, 4))
+        self.assertAlmostEqual(s["paired_acc"], 0.25)
+        self.assertAlmostEqual(s["mean_margin_shift"], (2.0 - 1.0 + 1.0 + 0.0) / 4)
+        tok = S.WordHashTokenizer(4096)
+        rep = S.validate_pairs(S.PAIRS, tok.encode)
+        self.assertEqual((rep["n_calib"], rep["n_heldout"], rep["token_problems"]), (6, 18, []))
+        calib, held = [p for p in S.PAIRS if p.split == "calib"], [p for p in S.PAIRS if p.split == "heldout"]
+        leak = list(S.PAIRS[:-1]) + [S.SwapPair(**{**held[-1].__dict__, "slot_a": calib[0].slot_a})]
+        with self.assertRaises(ValueError):
+            S.validate_pairs(leak)  # held-out slot word reused from calibration
+        arm = lambda f, n=18: S.score_arm([1.0] * f + [-1.0] * (n - f), [-1.0] * n)  # f flips, f/n paired
+        arms = {"memory_none": S.score_arm([0.0] * 18, [0.0] * 18), "random_bridge_control": arm(9),
+                "native_kv_matched": arm(14), "ridge_512d_matched": arm(14)}
+        self.assertEqual(S.verdict(arms, 15, 18)["overall"], "INVALID_PAIRS")  # oracle gate: >= 16/18 held-out
+        self.assertEqual(S.verdict(arms, 16, 18)["per_arm"], {"native_kv_matched": "ADVANCE",
+                                                              "ridge_512d_matched": "ADVANCE"})
+        v = S.verdict({**arms, "native_kv_matched": arm(13), "random_bridge_control": arm(15)}, 18, 18)
+        self.assertEqual((v["overall"], v["per_arm"]["ridge_512d_matched"]), ("KILL", "KILL"))  # 13/18; ridge <= random
+        res = S.run_smoke_tiny()
+        self.assertLess(res["seconds"], 2.0)
+        json.dumps(res)  # the full report serializes (main() writes it after the expensive part)
+        self.assertIn(res["verdict"]["overall"], ("ADVANCE", "KILL", "INVALID_PAIRS"))
+        want = {"memory_none", "native_kv_matched", "native_kv_swapped", "ridge_512d_matched", "ridge_512d_swapped",
+                "random_bridge_control", "native_kv_matched_rope4_diag"}
+        self.assertEqual(set(res["arms"]), want)
+        none = res["arms"]["memory_none"]
+        self.assertEqual((none["flips"], none["mean_margin_shift"], none["p_value_nontie"]), (0, 0.0, 1.0))
+        gate = res["oracle_text"]["oracle_two_choice_solvability"]
+        self.assertEqual((gate["n"], gate["required"]), (3, "16/18"))  # held-out pairs only, not calib + held
+        m, w = res["arms"]["native_kv_matched"], res["arms"]["native_kv_swapped"]
+        self.assertEqual(w["flips"], m["n"] - m["flips"] - m["ties"])  # derived label-crossed control
+        self.assertTrue(all(len(v["positions"]) == 8 for v in res["native_positions"].values()))
+
+    def test_swap_sign_tests_and_oracle_gate(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        none = S.score_arm([0.0] * 18, [0.0] * 18)  # memory_none: delta_A == delta_B by construction
+        self.assertEqual((none["ties"], none["n_nontie"], none["p_value_nontie"], none["p_fixed18"]), (18, 0, 1.0, None))
+        s14 = S.score_arm([1.0] * 14 + [-1.0] * 4, [-1.0] * 14 + [1.0] * 4)
+        self.assertEqual((s14["flips"], s14["anti_flips"], s14["ties"], s14["n_nontie"]), (14, 4, 0, 18))
+        self.assertAlmostEqual(s14["p_fixed18"], 0.0309, places=4)
+        self.assertAlmostEqual(s14["p_value_nontie"], s14["p_fixed18"], places=12)
+        mixed = S.score_arm([1.0] * 3 + [0.0] * 15, [0.0] * 18)  # 3 flips, 15 ties
+        self.assertEqual((mixed["n_nontie"], mixed["p_fixed18"]), (3, None))
+        self.assertAlmostEqual(mixed["p_value_nontie"], 0.25)
+        self.assertEqual([S.oracle_gate_ok(k, 18) for k in (15, 16, 18)], [False, True, True])
+        self.assertFalse(S.oracle_gate_ok(0, 0))
+        arms = {"memory_none": none, "random_bridge_control": S.score_arm([1.0] * 9 + [-1.0] * 9, [-1.0] * 18),
+                "native_kv_matched": s14, "ridge_512d_matched": s14}
+        self.assertEqual(S.verdict(arms, 15, 18)["overall"], "INVALID_PAIRS")
+        self.assertEqual(S.verdict(arms, 16, 18)["k_star"], 14)
+
+    def test_swap_lease_admission_reverifies_and_rolls_back(self):
+        import tempfile
+        from pathlib import Path
+
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        with tempfile.TemporaryDirectory() as td:
+            leases, ours = Path(td), Path(td) / S.OUR_LEASE.name
+            peer = leases / "peer_gpu.json"
+            peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
+            real_set = S._set_our_lease
+
+            def racing_set(state, **kw):  # a peer that ignores the mutex publishes right after we do
+                real_set(state, **kw)
+                if state == "running":
+                    peer.write_text(json.dumps({"state": "running", "task": "peer"}), encoding="utf-8")
+
+            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
+                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"), \
+                    mock.patch.object(S, "_set_our_lease", racing_set):
+                with self.assertRaisesRegex(RuntimeError, "peer_gpu.json is running"):
+                    with S.gpu_session("t") as admit:
+                        admit(1)
+                self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "idle")  # rolled back
+                self.assertFalse((leases / ".gpu_job.lock").exists())
+                with S._bridge_lease_mutex():  # mutex released after admission, re-acquirable
+                    pass
+                peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
+                real_set("running", owner_token="me")
+                S._check_peer_leases(owner_token="me")  # our own running lease passes re-verification
+                with self.assertRaisesRegex(RuntimeError, "is running"):
+                    S._check_peer_leases(owner_token="other")
+
+    def test_swap_clear_exc_chain_frees_cause_and_context_frames(self):
+        import gc
+        import weakref
+
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        Buf, refs = type("Buf", (), {}), []
+
+        def inner():  # buffer pinned only by this frame, reachable via __cause__ -> __context__ tracebacks
+            buf = Buf(); refs.append(weakref.ref(buf)); raise ValueError("inner")
+
+        def middle():
+            buf = Buf(); refs.append(weakref.ref(buf))
+            try:
+                inner()
+            except ValueError:
+                raise KeyError("middle")  # __context__ = ValueError
+
+        try:
+            try:
+                middle()
+            except KeyError as e:
+                raise RuntimeError("top") from e  # __cause__ = KeyError
+        except RuntimeError as exc:
+            top = exc
+        gc.collect()
+        self.assertTrue(all(r() is not None for r in refs))  # pinned before clearing
+        S._clear_exc_chain(top)
+        gc.collect()
+        self.assertEqual([r() for r in refs], [None, None])
 
 
 if __name__ == "__main__":
