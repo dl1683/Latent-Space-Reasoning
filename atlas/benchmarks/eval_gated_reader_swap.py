@@ -1039,7 +1039,7 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
                                        **{s: v.tolist() for s, v in sel.items() if s.startswith("k")},
                                        **{f"diff_covered_{s}": bool(set(diff) <= set(v.tolist()))
                                           for s, v in sel.items() if v is not None}}
-                for name, rd, layers, s, zero_v in plan:
+                for idx, (name, rd, layers, s, zero_v) in enumerate(plan):
                     mem = _joint_memory(kv, M, sets[layers], sel[s], zero_v_sink=zero_v)
                     rt.checkpoint(f"{name}_{fam}_{w}")  # a watchdog trip stops before the next forward
                     d = _delta_of(_last_logits(readers[rd], as_ids(split[fam][w][1]), mem), *tid[fam])
@@ -1049,6 +1049,9 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
                     res["kept"][name].append(M if sel[s] is None else int(sel[s].numel()))
                     res["prefix_len"] = M
                     del mem
+                    if (idx + 1) % 3 == 0:
+                        rt.breathe(f"pass2_{fam}_{w}_{idx}")
+                rt.breathe(f"pass2_{fam}_{w}_end")
             return res  # this pair's captures die with this frame
 
         dk: dict[str, dict[str, dict[str, float]]] = {n: {} for n, *_ in plan}
