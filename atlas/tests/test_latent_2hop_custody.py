@@ -920,6 +920,73 @@ class DeepOrientTests(unittest.TestCase):
         self.assertEqual((meta["status"], meta["mode"], meta["units_loaded"], meta["seed_units"]), ("ok", "qonly", 0, 0))
         self.assertEqual(meta["composed_tokens"], READER.sink_len)
 
+    def test_slot_budget_excluding_all_seeds_refuses_query_only_fallback(self) -> None:
+        seed = self._seed_only().pointers[0]
+        key = str(seed.unit_id)
+        n_slots = int(self.store.head().load([key], device="cpu")[0].n_slots)
+        self.assertGreater(n_slots, 0)
+        max_composed_tokens = READER.sink_len + n_slots - 1
+
+        with mock.patch.object(READER, "emit_hop_clue", return_value={"clue": "must_not_be_used"}) as emit:
+            res = self.atlas.orient(
+                QUERY, k=self.K, n_seeds=self.K, empty_seed_floor=0.0, deep=True,
+                hop1_seeds=1, hop2_quota=self.Q2, max_new_tokens=3,
+                max_composed_tokens=max_composed_tokens,
+            )
+
+        emit.assert_not_called()
+        meta = res.funnel.deep_meta
+        self.assertEqual((meta["status"], meta["units_loaded"], meta["budget_omitted_count"]), ("no_memory", 0, 1))
+        self.assertEqual(meta["budget_omitted_units"], [key])
+        self.assertEqual(res.funnel.latent_clue, "")
+        self.assertNotIn("hop2", res.pointer_roles)
+        self.assertIn("budget_omitted=1", res.orientation_text)
+
+    def test_partial_slot_budget_is_reported_with_omitted_seed_count(self) -> None:
+        seeds = self._seed_only().pointers[:2]
+        keys = [str(pointer.unit_id) for pointer in seeds]
+        pin = self.store.head()
+        first_slots = int(pin.load([keys[0]], device="cpu")[0].n_slots)
+        second_slots = int(pin.load([keys[1]], device="cpu")[0].n_slots)
+        self.assertGreater(first_slots, 0)
+        self.assertGreater(second_slots, 0)
+        max_composed_tokens = READER.sink_len + first_slots
+        fake = {
+            "clue": "zebrafish_reconciler", "mode": "checkpoint", "units_used": 1,
+            "units_dropped": 0, "unit_keys_used": [keys[0]],
+            "composed_tokens": max_composed_tokens, "prompt_tokens": 0,
+            "generated_tokens": 3, "stop_reason": "newline",
+            "compose_s": 0.0, "decode_s": 0.0, "paced_s": 0.0,
+        }
+        observed_units: list[list[str]] = []
+
+        def record_emit(units, *args, **kwargs):
+            observed_units.append([unit.unit_key for unit in units])
+            return fake
+
+        with mock.patch.object(READER, "emit_hop_clue", side_effect=record_emit) as emit:
+            meta = latent_hop_clue(
+                self.store, READER, seeds, QUERY,
+                max_composed_tokens=max_composed_tokens,
+            )
+
+        self.assertGreater(first_slots + second_slots, first_slots)
+        emit.assert_called_once()
+        self.assertEqual(observed_units, [[keys[0]]])
+        self.assertEqual((meta["status"], meta["units_loaded"], meta["budget_omitted_count"]), ("partial_memory", 1, 1))
+        self.assertEqual(meta["budget_omitted_units"], [keys[1]])
+
+        display_meta = {
+            **fake, "status": "partial_memory", "missing_units": [],
+            "binding_mismatch_units": [], "revoked_units": [],
+            "budget_omitted_count": 1,
+        }
+        with mock.patch("atlas.engine.latent_hop_clue", return_value=display_meta):
+            res = self._deep(hop1_seeds=2)
+        self.assertTrue(res.partial)
+        self.assertIn("LATENT_MEMORY_PARTIAL", res.orientation_text)
+        self.assertIn("budget_omitted=1", res.orientation_text)
+
 
 # --------------------------------------------------------------------------- 7. maintain ordering
 

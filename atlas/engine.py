@@ -540,7 +540,7 @@ def latent_hop_clue(
     meta: dict[str, Any] = {
         "status": "ok", "tier1_generation": None, "seed_units": len(seeds), "units_loaded": 0,
         "missing_units": [], "binding_mismatch_units": [], "revoked_units": [],
-        "budget_omitted_units": [], "clue": "",
+        "budget_omitted_units": [], "budget_omitted_count": 0, "clue": "",
     }
     if kv_reader.fingerprint != kv_store.fingerprint:
         meta["status"] = "fingerprint_mismatch"
@@ -611,15 +611,17 @@ def latent_hop_clue(
     gen, keys, missing, mismatch, rev, budget_omitted, info = read.value
     meta.update(
         tier1_generation=gen, units_loaded=len(keys), missing_units=missing,
-        binding_mismatch_units=mismatch, revoked_units=rev, budget_omitted_units=budget_omitted,
+        binding_mismatch_units=mismatch, revoked_units=rev,
+        budget_omitted_units=budget_omitted,
+        budget_omitted_count=len(budget_omitted),
     )
     if info is None:
         meta["status"] = "no_memory"
         return meta
     meta.update(info)
     if budget_omitted:
-        meta["units_dropped"] = int(meta.get("units_dropped", 0)) + len(budget_omitted)
-    if missing or mismatch or rev or budget_omitted:
+        meta["units_dropped"] = int(meta.get("units_dropped", 0) or 0) + len(budget_omitted)
+    if missing or mismatch or rev or budget_omitted or int(meta.get("units_dropped", 0) or 0) > 0:
         meta["status"] = "partial_memory"
     return meta
 
@@ -1619,12 +1621,22 @@ class Atlas:
             )
         else:
             tag = "NO_CLUE" if status == "ok" else status.upper()
-            parts.append(f"LATENT_HOP_{tag}: no hop-2 lookup ran; pointers are hop-1 only.")
+            if status == "no_memory" and meta.get("budget_omitted_count", 0):
+                parts.append(
+                    "LATENT_HOP_NO_MEMORY: the slot budget admitted none of the eligible "
+                    f"Tier-1 units (budget_omitted={meta['budget_omitted_count']}); "
+                    "no hop-2 lookup ran; pointers are hop-1 only."
+                )
+            else:
+                parts.append(f"LATENT_HOP_{tag}: no hop-2 lookup ran; pointers are hop-1 only.")
         if status == "partial_memory":
+            budget_omitted = int(meta.get("budget_omitted_count", 0) or 0)
+            reader_dropped = max(0, int(meta.get("units_dropped", 0) or 0) - budget_omitted)
             parts.append(
-                "LATENT_MEMORY_PARTIAL: some hop-1 units were omitted or lacked a verified Tier-1 checkpoint "
+                "LATENT_MEMORY_PARTIAL: only part of the selected Tier-1 memory was usable "
                 f"(missing={len(meta['missing_units'])}, binding_mismatch={len(meta['binding_mismatch_units'])}, "
-                f"revoked={len(meta['revoked_units'])}, budget_omitted={len(meta.get('budget_omitted_units', ())) })."
+                f"revoked={len(meta['revoked_units'])}, budget_omitted={budget_omitted}, "
+                f"reader_dropped={reader_dropped})."
             )
         funnel = replace(
             hop1.funnel,
