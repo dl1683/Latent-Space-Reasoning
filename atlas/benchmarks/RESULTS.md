@@ -194,9 +194,7 @@ python -m unittest -v atlas.tests.test_custody atlas.tests.test_engine_and_custo
 Result: 47 tests passed, including transport, diffusion, router, moment, custody,
 engine publication, and WSP. The run used the local CUDA virtual environment's
 Python because the base interpreter does not have the PyTorch dependency
-required by the WSP tests. The shared worktree also has a separate 9-test
-NanoHotpotQA prototype module; those uncommitted files are excluded from this
-tracked-suite record.
+required by the WSP tests.
 
 ## Immutable Atlas pin and custody pilot
 

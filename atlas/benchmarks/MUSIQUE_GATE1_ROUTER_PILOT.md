@@ -205,13 +205,3 @@ identify the executed implementation files:
 | `atlas/benchmarks/embed_musique.py` | `a04d422ee343f2533c460069f4332fb562714838425528afed255d6afbed5b24` |
 | `atlas/benchmarks/embed_nano_hotpotqa.py` | `1f696f395108ccfaa9082f77c26abb900c84e1917c50668ec1210972ca791635` |
 
-Targeted verification run after the router fixes:
-
-```powershell
-python -m unittest -v atlas.tests.test_nano_hotpotqa_multihop atlas.tests.test_custody
-```
-
-Result: 15 tests passed. The tests cover deterministic graph construction,
-degree-preserving shuffles, seed-score alignment, centroid dimensions,
-support-weighted bootstrap behavior, and the fetched custody seam's concurrent
-publication cases.
