@@ -1,0 +1,181 @@
+"""CPU checks for atlas.prerope_backend through the real MCP server, with the raw corpus deleted before serving."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+import torch
+
+from atlas import Atlas, HashingEncoder
+from atlas.mcp_orient import OrientServer
+from atlas.prerope_backend import PreRopeBackend, _build_identity, make_backend
+from atlas.tests.test_block_compose import block_reader
+
+FILES = {
+    "alpha/policy.txt": b"Refund policy: customers may request a refund within thirty days of purchase.\n",
+    "beta/notes.txt": b"Quarterly notes: the zephyrlink gateway was migrated to the new datacenter.\n",
+}
+SETTINGS = {"mean_keep": 6, "max_per_head": 9, "max_block_tokens": 1024, "max_units_per_block": 6}
+
+
+def _call(server: OrientServer, rid: int, query: str, k: int) -> dict:
+    reply = server.handle({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                           "params": {"name": "atlas_orient", "arguments": {"query": query, "k": k}}})
+    return reply["result"]
+
+
+class PreRopeBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        corpus = self.tmp / "corpus"
+        for sid, raw in FILES.items():
+            (corpus / sid).parent.mkdir(parents=True, exist_ok=True)
+            (corpus / sid).write_bytes(raw)
+        self.atlas = Atlas(encoder=HashingEncoder(dim=64))
+        self.atlas.maintain(add_or_edit_sources=[(s, (corpus / s).read_bytes()) for s in sorted(FILES)],
+                            withdraw_sources=[], rotate_epoch=True)
+        snap = self.atlas.snapshot
+        self.model_dir = self.tmp / "model"
+        self.model_dir.mkdir()
+        (self.model_dir / "config.json").write_text('{"fake": true}', encoding="utf-8")
+        ident, self.sha = _build_identity(snap=snap, model_dir=self.model_dir, **SETTINGS)
+        self.bank_dir = self.tmp / "bank"
+        self.stage = self.bank_dir / f"build_{self.sha[:16]}"
+        self.stage.mkdir(parents=True)
+        r = self.reader = block_reader()
+        specs = []
+        for i, sid in enumerate(sorted(FILES)):
+            uids = sorted(int(u) for u in snap.source_to_units[sid] if snap._is_active(int(u)))
+            items = []
+            for uid in uids:
+                p = snap.pointers[uid]
+                txt = FILES[sid][p.byte_start:p.byte_end].decode("utf-8").strip()
+                items.append((uid, f"[{sid}:{p.line_start}-{p.line_end}]\n{txt}"))
+            bank, ids, slots = r.exact_block_bank(items, max_total_tokens=512)
+            scores = r.score_kvzip_attention(bank, corpus_ids=ids, repeat_chunk=32)
+            packed = r.compress_block_prerope_int8(bank, scores, slots, mean_keep_slots=SETTINGS["mean_keep"],
+                                                   max_per_head=SETTINGS["max_per_head"], int8=True)
+            bid = f"blk_{i:04d}"
+            packed.update(block_id=bid, source_id=sid, build_identity_sha256=self.sha, source_manifest_sha256="m" * 8)
+            torch.save(packed, self.stage / f"{bid}.pt")
+            specs.append({"block_id": bid, "source_id": sid, "source_unit_ids": uids, "est_tokens": 0})
+        self.manifest = {"source_manifest_sha256": "m" * 8, "build_identity": ident, "build_identity_sha256": self.sha,
+                         "stage_subdir": self.stage.name, "n_blocks": len(specs), "blocks": specs}
+        (self.bank_dir / "block_manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+        shutil.rmtree(corpus)  # serve-time proof: no raw corpus exists
+
+    def _backend(self, **kw) -> PreRopeBackend:
+        return PreRopeBackend(self.atlas, self.bank_dir, device=kw.pop("device", "cpu"), top_blocks=2, max_new_tokens=8,
+                              _reader_factory=kw.pop("factory", lambda: self.reader), **kw)
+
+    def test_two_calls_zero_raw_reads_and_receipts(self) -> None:
+        receipts = self.tmp / "receipts.jsonl"
+        server = OrientServer(self.atlas, backend=self._backend(), receipt_path=receipts, run_id="q-test")
+        k = 6
+        for rid, query in enumerate(("refund within thirty days", "zephyrlink gateway datacenter"), 1):
+            res = _call(server, rid, query, k)
+            self.assertFalse(res["isError"])
+            body = res["structuredContent"]
+            self.assertLessEqual(len(body["pointers"]), k)
+            self.assertEqual(body["tier1_memory_status"], "ok")
+            for p in body["pointers"]:
+                self.assertEqual(hashlib.sha256(FILES[p["source_id"]][p["byte_start"]:p["byte_end"]]).hexdigest(), p["sha256"])
+        rows = [json.loads(line) for line in receipts.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual((row["memory_status"], row["native_memory_success"], row["raw_source_reads"]), ("ok", True, 0))
+            self.assertTrue(row["admitted_items"] and row["used_items"])
+            self.assertGreater(row["memory_budget"]["pos_offset"], row["memory_budget"]["pad_len"])
+        self.assertEqual(rows[-1]["run_totals"]["reader_invocations"], 2)
+
+    def test_startup_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"ATLAS_PREROPE_BANK_DIR": "", "ATLAS_PREROPE_DEVICE": "cpu"}):
+            with self.assertRaises(ValueError):
+                make_backend(atlas=self.atlas, index=self.tmp, encoder=None)
+        with mock.patch.dict(os.environ, {"ATLAS_PREROPE_BANK_DIR": str(self.bank_dir), "ATLAS_PREROPE_DEVICE": "cpu"}):
+            self.assertEqual(make_backend(atlas=self.atlas, index=self.tmp, encoder=None).name, "tier1_prerope_kvzip")
+        path = self.bank_dir / "block_manifest.json"
+        path.write_text(json.dumps({**self.manifest, "build_identity_sha256": "0" * 64}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            self._backend()
+        path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        (self.stage / "blk_0001.pt").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self._backend()
+
+    def test_post_startup_block_loss_falls_back_to_tier0(self) -> None:
+        receipts = self.tmp / "receipts.jsonl"
+        server = OrientServer(self.atlas, backend=self._backend(), receipt_path=receipts, run_id="q-fb")
+        for pt in self.stage.glob("*.pt"):
+            pt.unlink()
+        k, query = 4, "refund within thirty days"
+        body = _call(server, 1, query, k)["structuredContent"]
+        tier0 = self.atlas.orient(query, k=k, sig_2hop=False, hop2_quota=0, max_per_source=2).to_dict()["pointers"]
+        self.assertEqual(body["pointers"], tier0)
+        self.assertEqual(body["tier1_memory_status"], "fallback")
+        row = json.loads(receipts.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((row["fallback"], row["memory_status"], row["native_memory_success"]), (True, "fallback", False))
+        self.assertEqual((row["reader_invocations"], row["raw_source_reads"], row["admitted_items"], row["used_items"]),
+                         (0, 0, [], []))
+
+    def test_on_disk_withdrawal_fails_closed(self) -> None:
+        index = self.tmp / "index"
+        self.atlas.save(index)
+        backend = self._backend(index=index)
+        res, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        self.assertEqual(receipt["status"], "ok")
+        other = Atlas.load(index, HashingEncoder(dim=64))
+        other.maintain(add_or_edit_sources=[], withdraw_sources=["alpha/policy.txt"], rotate_epoch=True)
+        other.save(index)  # in-memory snapshot untouched; only the on-disk one withdrew the source
+        with self.assertRaisesRegex(RuntimeError, "snapshot changed or withdrew; refusing stale output"):
+            backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+
+    def test_startup_rejects_corrupt_or_foreign_blocks(self) -> None:
+        pt = self.stage / "blk_0000.pt"
+        good = torch.load(pt, map_location="cpu", weights_only=True)
+        torch.save({**good, "source_manifest_sha256": "x" * 8}, pt)
+        with self.assertRaisesRegex(ValueError, "startup validation"):
+            self._backend()
+        pt.write_bytes(b"not a torch file")
+        with self.assertRaisesRegex(ValueError, "startup validation"):
+            self._backend()
+
+    def test_post_generation_failure_keeps_actual_accounting(self) -> None:
+        backend = self._backend()
+        with mock.patch.object(PreRopeBackend, "_generate", side_effect=RuntimeError("boom")):
+            _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        self.assertEqual((receipt["status"], receipt["fallback"], receipt["reader_invocations"]), ("fallback", True, 1))
+        self.assertTrue(receipt["admitted_items"])
+        self.assertEqual(receipt["used_items"], [])
+
+    def test_cuda_zero_free_vram_refuses_before_model_load(self) -> None:
+        import contextlib
+        import types
+
+        loads: list[int] = []
+        guard = mock.MagicMock()
+        guard.checkpoint.return_value = types.SimpleNamespace(ac_online=True, temp_c=50.0)
+        guard.__enter__.return_value = guard
+
+        @contextlib.contextmanager
+        def lock(_path):
+            yield
+
+        backend = self._backend(device="cuda:0", factory=lambda: loads.append(1) or self.reader)
+        with mock.patch("atlas.benchmarks.train_gist_memory._exclusive_gpu_lock", lock),                 mock.patch("atlas.gpu_guard.GpuThermalGuard", return_value=guard),                 mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index", return_value=0),                 mock.patch("torch.cuda.mem_get_info", return_value=(0, 16 * 2**30)),                 mock.patch("torch.cuda.empty_cache"):
+            _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        self.assertEqual(loads, [])
+        self.assertIsNone(backend._reader)
+        self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
+        self.assertIn("VRAM", receipt["memory_budget"]["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
