@@ -559,10 +559,6 @@ class AtlasSnapshot:
         return _IndexedView(self._n, lambda i: _SigRow(self, i))
 
     @property
-    def _unit_tokens(self) -> _IndexedView:
-        return _IndexedView(self._n, self._tokens_at)
-
-    @property
     def _block_paths(self) -> _IndexedView:
         return _IndexedView(self._n, self._block_path_for)
 

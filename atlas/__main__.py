@@ -100,8 +100,6 @@ def _qwen_from_manifest(enc_id: str, dim: int, device: str | None) -> Encoder:
         raise SystemExit(f"Unknown Qwen profile version {version!r} in manifest (supported: {QWEN_PROFILE_VERSION!r}).")
     if m.group(3) != str(id_dim) or f"d{m.group(3)}" != f"d{dim}":
         raise SystemExit(f"Non-canonical or mismatched dim tag d{m.group(3)} for manifest dim={dim} (fail-closed).")
-    if id_dim != dim:
-        raise SystemExit(f"Qwen dim mismatch: manifest dim={dim} but encoder_id says d{id_dim} (fail-closed).")
     return _make_qwen_encoder(_qwen_snapshot(revision), dim, device)
 
 

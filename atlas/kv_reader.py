@@ -713,7 +713,6 @@ class NativeKvReader:
         self._sink_k = None
         self._sink_v = None
         self.sink_ids = None
-        self._stop_ids_t = None
 
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(str(self.snapshot_path), local_files_only=True)
@@ -734,7 +733,6 @@ class NativeKvReader:
             if self.tokenizer.eos_token_id is not None and int(self.tokenizer.eos_token_id) not in stop_ids:
                 stop_ids.append(int(self.tokenizer.eos_token_id))
             self.stop_ids = tuple(sorted(set(stop_ids)))
-            self._stop_ids_t = torch.tensor(self.stop_ids, dtype=torch.long, device=device)
 
             self.n_layers = len(self.model.model.layers)
             self.n_kv_heads = int(self.model.config.num_key_value_heads)
@@ -890,7 +888,7 @@ class NativeKvReader:
 
     def close(self) -> None:
         """Release all live CUDA tensor and model references (caller owns empty_cache)."""
-        for attr in ("_sink_k", "_sink_v", "sink_ids", "_stop_ids_t", "model", "tokenizer"):
+        for attr in ("_sink_k", "_sink_v", "sink_ids", "model", "tokenizer"):
             if hasattr(self, attr):
                 setattr(self, attr, None)
 

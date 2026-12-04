@@ -14,7 +14,6 @@ Design invariants (per DESIGN.md):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -25,14 +24,6 @@ from .wsp import WspLinearProjector
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
-
-@dataclass(frozen=True)
-class LatentReadResult:
-    orientation_text: str
-    pointer_probs: tuple[float, ...]
-    insufficiency_prob: float
-    latency_ms: float
 
 
 def flatten_unit_codes(mv: np.ndarray, *, max_codes: int = 2) -> np.ndarray:
