@@ -1497,5 +1497,59 @@ class SyncTier1DiskFenceTests(unittest.TestCase):
             self.assertEqual(res["results"]["atlas_qonly_2hop"]["n_tasks"], 3)
 
 
+class SlotCapMemoryBoundaryTests(unittest.TestCase):
+    def test_zero_and_partial_slot_budget_preserve_memory_boundary(self) -> None:
+        atlas = _atlas()
+        with tempfile.TemporaryDirectory() as d:
+            store, _ = _tier1(atlas, Path(d) / "kv")
+            snap = atlas.head().payload
+            seeds = [snap.pointers[uid] for uid in list(snap.active_ids)[:2]]
+            loaded = store.head().load([str(seeds[0].unit_id), str(seeds[1].unit_id)])
+            n0 = int(loaded[0].n_slots)
+            n1 = int(loaded[1].n_slots)
+
+            # 1. Budget below first verified unit -> no_memory, empty clue, emit_hop_clue NOT called.
+            with mock.patch.object(READER, "emit_hop_clue", wraps=READER.emit_hop_clue) as spy:
+                m0 = latent_hop_clue(
+                    store, READER, seeds, "who owns project?",
+                    max_composed_tokens=int(READER.sink_len) + n0 - 1,
+                )
+            self.assertEqual(m0["status"], "no_memory")
+            self.assertEqual(m0["clue"], "")
+            self.assertEqual(m0["units_loaded"], 0)
+            self.assertEqual(m0["budget_omitted_units"], [str(seeds[0].unit_id), str(seeds[1].unit_id)])
+            self.assertEqual(spy.call_count, 0)
+
+            # 2. Budget fits first unit only -> partial_memory + budget_omitted_units + units_dropped >= 1.
+            m1 = latent_hop_clue(
+                store, READER, seeds, "who owns project?",
+                max_composed_tokens=int(READER.sink_len) + n0,
+            )
+            self.assertEqual(m1["status"], "partial_memory")
+            self.assertEqual(m1["units_loaded"], 1)
+            self.assertEqual(m1["budget_omitted_units"], [str(seeds[1].unit_id)])
+            self.assertGreaterEqual(int(m1["units_dropped"]), 1)
+
+            # 3. Budget fits both verified units -> ok, zero omitted.
+            m2 = latent_hop_clue(
+                store, READER, seeds, "who owns project?",
+                max_composed_tokens=int(READER.sink_len) + n0 + n1,
+            )
+            self.assertEqual(m2["status"], "ok")
+            self.assertEqual(m2["units_loaded"], 2)
+            self.assertEqual(m2["budget_omitted_units"], [])
+
+            # 4. Deliberate empty-seed qonly control stays ok and invokes emit_hop_clue once.
+            with mock.patch.object(READER, "emit_hop_clue", wraps=READER.emit_hop_clue) as spy:
+                mq = latent_hop_clue(
+                    store, READER, [], "who owns project?",
+                    max_composed_tokens=int(READER.sink_len) + n0,
+                )
+            self.assertEqual(mq["status"], "ok")
+            self.assertEqual(mq["units_loaded"], 0)
+            self.assertEqual(mq["budget_omitted_units"], [])
+            self.assertEqual(spy.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

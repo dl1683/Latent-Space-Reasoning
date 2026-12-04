@@ -539,7 +539,8 @@ def latent_hop_clue(
     seeds = list(pointers)
     meta: dict[str, Any] = {
         "status": "ok", "tier1_generation": None, "seed_units": len(seeds), "units_loaded": 0,
-        "missing_units": [], "binding_mismatch_units": [], "revoked_units": [], "clue": "",
+        "missing_units": [], "binding_mismatch_units": [], "revoked_units": [],
+        "budget_omitted_units": [], "clue": "",
     }
     if kv_reader.fingerprint != kv_store.fingerprint:
         meta["status"] = "fingerprint_mismatch"
@@ -571,7 +572,7 @@ def latent_hop_clue(
             else:
                 keys.append(key)
         if seeds and not keys:
-            return bp.generation, keys, missing, mismatch, rev, None
+            return bp.generation, keys, missing, mismatch, rev, [], None
         slot_budget = max(0, int(max_composed_tokens) - int(kv_reader.sink_len))
         units = (
             bp.load(keys, device=kv_reader.device, geometry=kv_reader.geometry, max_total_slots=slot_budget)
@@ -579,6 +580,10 @@ def latent_hop_clue(
             else []
         )
         admitted_keys = keys[: len(units)]
+        budget_omitted = keys[len(units) :]
+        if seeds and not admitted_keys:
+            units.clear()
+            return bp.generation, admitted_keys, missing, mismatch, rev, budget_omitted, None
         try:
             if [u.unit_key for u in units] != admitted_keys:
                 raise BankIntegrityError("loaded Tier-1 unit keys differ from the verified bindings")
@@ -590,7 +595,7 @@ def latent_hop_clue(
             _fence(admitted_keys, units_map)  # release: a clue from since-revoked memory is discarded
         finally:
             units.clear()
-        return bp.generation, admitted_keys, missing, mismatch, rev, info
+        return bp.generation, admitted_keys, missing, mismatch, rev, budget_omitted, info
 
     try:
         read = kv_store.read(_pinned)
@@ -603,16 +608,18 @@ def latent_hop_clue(
     if read.partial or read.value is None:
         meta["status"] = "tier1_churn"
         return meta
-    gen, keys, missing, mismatch, rev, info = read.value
+    gen, keys, missing, mismatch, rev, budget_omitted, info = read.value
     meta.update(
         tier1_generation=gen, units_loaded=len(keys), missing_units=missing,
-        binding_mismatch_units=mismatch, revoked_units=rev,
+        binding_mismatch_units=mismatch, revoked_units=rev, budget_omitted_units=budget_omitted,
     )
     if info is None:
         meta["status"] = "no_memory"
         return meta
     meta.update(info)
-    if missing or mismatch or rev:
+    if budget_omitted:
+        meta["units_dropped"] = int(meta.get("units_dropped", 0)) + len(budget_omitted)
+    if missing or mismatch or rev or budget_omitted:
         meta["status"] = "partial_memory"
     return meta
 
@@ -1615,9 +1622,9 @@ class Atlas:
             parts.append(f"LATENT_HOP_{tag}: no hop-2 lookup ran; pointers are hop-1 only.")
         if status == "partial_memory":
             parts.append(
-                "LATENT_MEMORY_PARTIAL: some hop-1 units had no verified Tier-1 checkpoint "
+                "LATENT_MEMORY_PARTIAL: some hop-1 units were omitted or lacked a verified Tier-1 checkpoint "
                 f"(missing={len(meta['missing_units'])}, binding_mismatch={len(meta['binding_mismatch_units'])}, "
-                f"revoked={len(meta['revoked_units'])})."
+                f"revoked={len(meta['revoked_units'])}, budget_omitted={len(meta.get('budget_omitted_units', ())) })."
             )
         funnel = replace(
             hop1.funnel,
