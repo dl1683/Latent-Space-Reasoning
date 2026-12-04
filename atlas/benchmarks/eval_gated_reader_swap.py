@@ -299,7 +299,13 @@ class _Runtime:
             if gpu_index is None:
                 raise ValueError("cuda runtime needs the UUID-resolved nvidia-smi gpu_index")
             from atlas.gpu_guard import GpuThermalGuard  # only on explicit --device cuda
-            self.guard = GpuThermalGuard(gpu_index=int(gpu_index), max_burst_seconds=600.0)
+            self.guard = GpuThermalGuard(
+                gpu_index=int(gpu_index),
+                max_temp_c=74.0,
+                soft_temp_c=71.0,
+                resume_temp_c=67.0,
+                max_burst_seconds=600.0,
+            )
 
     @contextlib.contextmanager
     def burst(self) -> Any:
@@ -315,7 +321,7 @@ class _Runtime:
     def breathe(self, label: str = "pair") -> None:
         if self.guard is not None:
             self.guard.checkpoint(label)
-            self.guard.pace(duty_sleep_s=PAIR_BREATHER_S)
+            self.guard.pace(duty_sleep_s=PAIR_BREATHER_S, max_wait_s=60.0)
 
 
 def _ids(encode: Callable[[str], list[int]], text: str, device: Any) -> torch.Tensor:
