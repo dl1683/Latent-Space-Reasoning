@@ -32,8 +32,8 @@ the copied G / D_norm rows fail closed. Projection never reads the caller-held s
 reads private clones verified against `_slots_sha256`, so an edit-and-revert (ABA) around the
 projection cannot change the K/V. On a rejected request nothing is released: streamer events are
 buffered and dropped, and a caller-supplied `past_key_values` is rolled back to its exact pre-call
-layer state. Rollback is exact only for out-of-place caches, so live custody accepts only
-DynamicCache (or past_key_values=None) and raises TypeError for static/in-place caches.
+layer state. Rollback is exact only for out-of-place caches, so live custody and joint mode accept
+only DynamicCache (or past_key_values=None) and raise TypeError for static/in-place caches.
 `past_key_values` and `streamer` are intercepted whether passed by keyword or positionally.
 
 KV-cache binding: a `past_key_values` cache produced under memory is bound to (memory digest,
@@ -56,6 +56,26 @@ null_logit = -inf reproduces the no-null SDPA output in FP32 and BF16. gate=0 an
 
 Digests hash every slot tensor in its original dtype (dtype + shape + raw bytes, never cast), so two
 FP64 tensors that round to the same FP32 values still get distinct digests.
+
+Joint mode (opt-in, attachment_mode="joint"): instead of a gated residual delta, memory joins the donor's
+own self-attention softmax as extra keys (one shared normalizer). Each attached `self_attn.forward` gets ONE
+dispatcher over a per-module stack of joint readers (`_atlas_joint_readers`; readers can be removed in any order
+and the original forward returns when the stack empties). Dispatch is request-scoped through the same ContextVar;
+memory=None, other owners and layers without memory delegate to the untouched original, so memory=None stays
+bit-identical. Joint mode accepts only DynamicCache and rejects a nonempty cache it did not bind under memory.
+On an active layer the wrapper
+mirrors Qwen3Attention.forward: q/k/v + q_norm/k_norm + prompt RoPE, `past_key_values.update` exactly once
+with ONLY the prompt (k, v) at native KV-head count, then
+
+    K = [K_mem ; K_self], V = [V_mem ; V_self] (GQA-repeated), logits_mem += g_bias[h]
+    attn = SDPA(Q, K, V, mask = [g_bias columns | donor causal/padding mask], is_causal=False)
+
+memory_rope_mode="negative" rotates the stored pre-RoPE K_mem with the donor rotary_emb to
+`slot_positions - prefix_len` (prefix_len = the FULL original prefix length M, never the retained slot
+count), so a full-prefix all-layer memory with g_bias=0 reproduces the concatenated [prefix, prompt]
+logits; "none" leaves K_mem unrotated (ablation). Joint mode has no gate shortcut and no null sink.
+slot_positions / prefix_len are bound into the custody digest, the no-grad K/V fingerprint and the
+DynamicCache binding (together with both modes); the cache never stores memory slots.
 """
 from __future__ import annotations
 
@@ -67,13 +87,14 @@ import threading
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers import DynamicCache
+from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, rotate_half
 
 from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact
 
@@ -135,6 +156,44 @@ def _as_batched_kv(x: Any, name: str) -> Tensor:
     return x
 
 
+# id(tensor) -> (weakref, _version) of tensors already proven finite; an in-place edit bumps _version (miss).
+_FINITE_OK: dict[int, tuple[weakref.ref, int]] = {}
+
+
+def _finite_memo_hit(t: Tensor) -> bool:
+    e = _FINITE_OK.get(id(t))
+    if e is None or e[0]() is not t:
+        return False
+    try:
+        return e[1] == t._version
+    except RuntimeError:  # no version counter (inference mode): never memoized
+        return False
+
+
+def _finite_memo_put(t: Tensor) -> None:
+    try:
+        ver = t._version
+    except RuntimeError:
+        return
+    key = id(t)
+    _FINITE_OK[key] = (weakref.ref(t, lambda _r, key=key: _FINITE_OK.pop(key, None)), ver)
+
+
+def _all_finite(ts: Sequence[Tensor]) -> bool:
+    """One batched isfinite reduction (one host sync per device) over tensors not already proven finite."""
+    todo = [t for t in ts if not _finite_memo_hit(t)]
+    if not todo:
+        return True
+    flags: dict[torch.device, list[Tensor]] = {}
+    for t in todo:
+        flags.setdefault(t.device, []).append(torch.isfinite(t).all())
+    if not all(bool(torch.stack(f).all().item()) for f in flags.values()):
+        return False
+    for t in todo:
+        _finite_memo_put(t)
+    return True
+
+
 def _normalize_native_kv(native_kv: Mapping[int, tuple[Tensor, Tensor]] | None
                          ) -> dict[int, tuple[Tensor, Tensor]] | None:
     """-> {layer: (K, V)} sorted by layer, each a [B, H_kv, S, hd] view; validates shape agreement + finiteness."""
@@ -150,9 +209,10 @@ def _normalize_native_kv(native_kv: Mapping[int, tuple[Tensor, Tensor]] | None
         k, v = _as_batched_kv(pair[0], f"native_kv[{l}].K"), _as_batched_kv(pair[1], f"native_kv[{l}].V")
         if k.shape != v.shape or k.shape[2] < 1:
             raise ValueError(f"native_kv[{l}] K {tuple(k.shape)} / V {tuple(v.shape)} must match with S >= 1")
-        if not (bool(torch.isfinite(k).all()) and bool(torch.isfinite(v).all())):
-            raise ValueError(f"native_kv[{l}] must be finite")
         out[l] = (k, v)
+    if not _all_finite([t for pair in out.values() for t in pair]):
+        bad = next(l for l, (k, v) in out.items() if not _all_finite([k, v]))  # failure path only
+        raise ValueError(f"native_kv[{bad}] must be finite")
     return out
 
 
@@ -173,11 +233,13 @@ def _hash_tensor(t: Tensor) -> bytes:
 
 def _slots_digest(global_slots: Tensor | None, witness_slots: Tensor | None,
                   witness_rows: tuple[int, ...] | None, artifact_sha256: str | None,
-                  native_kv: Mapping[int, tuple[Tensor, Tensor]] | None = None) -> str:
+                  native_kv: Mapping[int, tuple[Tensor, Tensor]] | None = None,
+                  positions: tuple[Tensor | None, int | None] | None = None) -> str:
     """SHA-256 over (artifact SHA, witness_rows, dtype/batched shape + original-dtype bytes of each slot tensor).
 
     native_kv (when given) appends sorted (layer, K bytes digest, V bytes digest); None leaves the
-    digest byte-identical to the G / D_norm-only digest.
+    digest byte-identical to the G / D_norm-only digest. positions = (slot_positions, prefix_len) appends
+    prefix_len + the original-dtype position bytes; (None, None) / None leave the digest unchanged.
     """
     h = hashlib.sha256(f"gated-reader-slots:v1:{artifact_sha256}\n".encode("utf-8"))
     h.update(b"rows:none" if witness_rows is None else b"rows:" + np.asarray(witness_rows, np.int64).tobytes())
@@ -195,7 +257,44 @@ def _slots_digest(global_slots: Tensor | None, witness_slots: Tensor | None,
                 t = _as_batched_kv(t, "native_kv")
                 parts.append(f"{t.dtype}:{tuple(t.shape)}:{hashlib.sha256(_hash_tensor(t)).hexdigest()}")
             h.update(f"\nN:{l}:{parts[0]}:{parts[1]}".encode("utf-8"))
+    if positions is not None and (positions[0] is not None or positions[1] is not None):
+        pos, plen = positions
+        h.update(f"\nP:{plen}:".encode("utf-8"))
+        if pos is None:
+            h.update(b"none")
+        else:
+            h.update(f"{pos.dtype}:{tuple(pos.shape)}:".encode("utf-8"))
+            h.update(_hash_tensor(pos))
     return h.hexdigest()
+
+
+def _normalize_positions(slot_positions: Any, prefix_len: Any) -> tuple[Tensor | None, int | None]:
+    """Validate (slot_positions, prefix_len) fail closed -> (private clone, int); (None, None) passes through.
+
+    slot_positions: integer tensor [M_kept] or [B, M_kept] of original token positions (>= 0);
+    prefix_len: the full original prefix length M, required >= max(slot_positions) + 1. Both or neither.
+    """
+    if slot_positions is None and prefix_len is None:
+        return None, None
+    if slot_positions is None or prefix_len is None:
+        raise ValueError("slot_positions and prefix_len must be given together "
+                         "(prefix_len is the full original prefix length M, not the retained slot count)")
+    if not torch.is_tensor(slot_positions):
+        raise TypeError("slot_positions must be a torch.Tensor")
+    if slot_positions.is_floating_point() or slot_positions.is_complex() or slot_positions.dtype == torch.bool:
+        raise TypeError(f"slot_positions must be an integer tensor, got {slot_positions.dtype}")
+    if slot_positions.dim() not in (1, 2) or slot_positions.shape[-1] < 1:
+        raise ValueError(f"slot_positions must be [M_kept] or [B, M_kept] with M_kept >= 1, "
+                         f"got {tuple(slot_positions.shape)}")
+    if isinstance(prefix_len, bool) or not isinstance(prefix_len, (int, np.integer)):
+        raise TypeError(f"prefix_len must be an int, got {type(prefix_len).__name__}")
+    plen = int(prefix_len)
+    lo, hi = int(slot_positions.min()), int(slot_positions.max())
+    if lo < 0:
+        raise ValueError(f"slot_positions must be >= 0, got min {lo}")
+    if plen < hi + 1:
+        raise ValueError(f"prefix_len {plen} must be >= max(slot_positions) + 1 = {hi + 1}")
+    return slot_positions.detach().clone(), plen
 
 
 def _versions(ts: Sequence[Tensor]) -> tuple[tuple[int, int], ...] | None:
@@ -215,7 +314,8 @@ def _kv_cache_state(past: Any) -> tuple[list[Any], list[dict[str, Any]], dict[st
 
 
 def _restore_kv_cache(past: Any, state: tuple[list[Any], list[dict[str, Any]], dict[str, Any]] | None) -> None:
-    """Undo a rejected call: exact for caches that update out of place (DynamicLayer torch.cat)."""
+    """Undo a rejected call: exact only for caches that update out of place (DynamicLayer torch.cat), hence
+    live custody and joint mode reject every non-DynamicCache before any mutation."""
     if state is None:
         return
     layers, layer_states, cache_state = state
@@ -290,6 +390,9 @@ class LatentMemoryInput:
 
     global_slots [K, d_atlas] | [B, K, d_atlas]; witness_slots [M, d_atlas] | [B, M, d_atlas].
     native_kv {layer: (K, V)} donor pre-RoPE K/V, each [H_kv, S, head_dim] | [B, H_kv, S, head_dim].
+    slot_positions [M_kept] | [B, M_kept] (integer) + prefix_len (full original prefix length M): joint-mode
+    memory coordinates, given together or not at all (default arange(M_kept), prefix_len = M_kept); stored
+    as a private clone.
     Optional live custody refs are re-validated by the reader; build them via from_world_state.
     With custody refs, `_slots_sha256` pins the slot bytes so any in-place edit fails closed.
     """
@@ -304,9 +407,12 @@ class LatentMemoryInput:
     _slots_sha256: str | None = field(default=None, repr=False)
     _custody_key: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
     native_kv: Mapping[int, tuple[Tensor, Tensor]] | None = None
+    slot_positions: Tensor | None = None
+    prefix_len: int | None = None
 
     def __post_init__(self) -> None:
         self.native_kv = _normalize_native_kv(self.native_kv)
+        self.slot_positions, self.prefix_len = _normalize_positions(self.slot_positions, self.prefix_len)
         if self.global_slots is None and self.witness_slots is None and self.native_kv is None:
             raise ValueError("LatentMemoryInput needs global_slots, witness_slots and/or native_kv "
                              "(use memory=None for none)")
@@ -318,21 +424,27 @@ class LatentMemoryInput:
             self._artifact_sha256 = self.artifact.content_sha256()
         if self._slots_sha256 is None:
             self._slots_sha256 = _slots_digest(self.global_slots, self.witness_slots, self._witness_rows,
-                                               self._artifact_sha256, self.native_kv)
+                                               self._artifact_sha256, self.native_kv, self._positions)
         snap = self.snapshot
         self._custody_key = (self._artifact_sha256, None if self.bank is None else self.bank.bank_sha256,
                              None if snap is None else (getattr(snap, "epoch_id", None),
                                                         getattr(snap, "data_version", None)))
+
+    @property
+    def _positions(self) -> tuple[Tensor | None, int | None]:
+        return self.slot_positions, self.prefix_len
 
     @classmethod
     def from_world_state(
         cls, artifact: WorldStateArtifact, bank: BoundLatentBank | None = None,
         witness_rows: Sequence[int] | np.ndarray | Tensor | None = None, snapshot: Any | None = None,
         native_kv: Mapping[int, tuple[Tensor, Tensor]] | None = None,
+        slot_positions: Tensor | None = None, prefix_len: int | None = None,
     ) -> "LatentMemoryInput":
         """Validate custody fail closed, then extract G and bank.D_norm[witness_rows] (bank row order).
 
-        Optional native_kv is pinned into the custody slot digest as passed (in-place edits fail closed).
+        Optional native_kv and (slot_positions, prefix_len) are pinned into the custody slot digest as passed
+        (in-place edits fail closed).
         """
         if artifact.tombstoned_dirty:
             raise StaleWorldStateError("artifact has tombstoned units; recompile (G, P) before reading it")
@@ -355,13 +467,14 @@ class LatentMemoryInput:
         if artifact.tombstoned_dirty or artifact.content_sha256() != sha:
             raise StaleWorldStateError("artifact changed while extracting latent memory")
         nkv = _normalize_native_kv(native_kv)
+        pos, plen = _normalize_positions(slot_positions, prefix_len)
         return cls(global_slots=G, witness_slots=W, artifact=artifact, bank=bank, snapshot=snapshot,
-                   _artifact_sha256=sha, _witness_rows=rows_t, native_kv=nkv,
-                   _slots_sha256=_slots_digest(G, W, rows_t, sha, nkv))
+                   _artifact_sha256=sha, _witness_rows=rows_t, native_kv=nkv, slot_positions=pos, prefix_len=plen,
+                   _slots_sha256=_slots_digest(G, W, rows_t, sha, nkv, (pos, plen)))
 
     def custody_validator(self) -> Callable[[], None]:
         """Closure re-checking the live custody refs + slot bytes; raises StaleWorldStateError on any drift."""
-        return self._custody_check(lambda: (self.global_slots, self.witness_slots, self.native_kv))
+        return self._custody_check(lambda: (self.global_slots, self.witness_slots, self.native_kv, self._positions))
 
     def _custody_check(self, slots: Callable[[], tuple[Any, ...]]) -> Callable[[], None]:
         """`slots` returns the tensors actually projected, read at check time (catches rebinding too)."""
@@ -387,11 +500,12 @@ class LatentMemoryInput:
         return check
 
     def _slots_verifier(self) -> Callable[..., None]:
-        """Closure hashing given (G, W, native_kv) against `_slots_sha256`; no-op when unpinned."""
+        """Closure hashing given (G, W, native_kv, (slot_positions, prefix_len)) against `_slots_sha256`; no-op when unpinned."""
         rows, digest, sha = self._witness_rows, self._slots_sha256, self._artifact_sha256
 
-        def verify(g: Tensor | None, w: Tensor | None, nkv: Mapping | None = None) -> None:
-            if digest is not None and _slots_digest(g, w, rows, sha, nkv) != digest:
+        def verify(g: Tensor | None, w: Tensor | None, nkv: Mapping | None = None,
+                   pos: tuple[Tensor | None, int | None] | None = None) -> None:
+            if digest is not None and _slots_digest(g, w, rows, sha, nkv, pos) != digest:
                 raise StaleWorldStateError("latent memory slots were modified since extraction")
 
         return verify
@@ -413,11 +527,25 @@ class PreparedMemoryCache:
     live_custody: bool = False
     custody_key: tuple[Any, ...] | None = None
     slots_sha256: str | None = None
-    verify_slots: Callable[..., None] = field(default=lambda g, w, n=None: None, repr=False)
+    verify_slots: Callable[..., None] = field(default=lambda g, w, n=None, p=None: None, repr=False)
     kv: dict[int, tuple[Tensor, Tensor]] = field(default_factory=dict)
     _fingerprint: tuple[Any, ...] | None = field(default=None, repr=False)
     _digest_memo: tuple[Any, str] | None = field(default=None, repr=False)
     native_kv: dict[int, tuple[Tensor, Tensor]] | None = None
+    slot_positions: Tensor | None = None
+    prefix_len: int | None = None
+
+    @property
+    def _positions(self) -> tuple[Tensor | None, int | None]:
+        return self.slot_positions, self.prefix_len
+
+    @property
+    def _position_versions(self) -> tuple[Any, ...] | None:
+        """(prefix_len, (id, _version) of slot_positions); None when uncacheable (no version counter)."""
+        if self.slot_positions is None:
+            return (self.prefix_len,)
+        v = _versions([self.slot_positions])
+        return None if v is None else (self.prefix_len, v)
 
     @property
     def n_slots(self) -> int:
@@ -433,11 +561,11 @@ class PreparedMemoryCache:
         """Content digest of the exact slot tensors (custody digest when pinned, else memoized on versions)."""
         if self.slots_sha256 is not None:  # re-verified against the live bytes by validate_custody
             return self.slots_sha256
-        vers, nvers = _versions(self._slots), _native_versions(self.native_kv)
-        vers = None if vers is None or nvers is None else (vers, nvers)
+        vers, nvers, pvers = _versions(self._slots), _native_versions(self.native_kv), self._position_versions
+        vers = None if vers is None or nvers is None or pvers is None else (vers, nvers, pvers)
         if vers is not None and self._digest_memo is not None and self._digest_memo[0] == vers:
             return self._digest_memo[1]
-        key = _slots_digest(self.global_slots, self.witness_slots, None, None, self.native_kv)
+        key = _slots_digest(self.global_slots, self.witness_slots, None, None, self.native_kv, self._positions)
         self._digest_memo = None if vers is None else (vers, key)
         return key
 
@@ -449,7 +577,7 @@ class DonorCrossAttentionAdapter(nn.Module):
     """Per-layer gated cross-attention into latent memory through the donor's frozen projections."""
 
     def __init__(self, d_atlas: int, hidden_size: int, n_q_heads: int, use_role_embed: bool = True,
-                 use_null_slot: bool = False) -> None:
+                 use_null_slot: bool = False, joint_bias_init: float | None = None) -> None:
         super().__init__()
         self.bridge = nn.Linear(int(d_atlas), int(hidden_size), bias=True)
         self.role_embed = nn.Parameter(torch.zeros(2, int(hidden_size))) if use_role_embed else None
@@ -457,14 +585,17 @@ class DonorCrossAttentionAdapter(nn.Module):
         self.use_null_slot = bool(use_null_slot)
         # Per-head logit of a zero-value sink key: lets a head attend to "nothing" in memory.
         self.null_logit = nn.Parameter(torch.zeros(int(n_q_heads))) if self.use_null_slot else None
+        # Joint mode only: per-query-head bias on memory logits inside the shared softmax (0 = contextual prefix).
+        self.g_bias = (None if joint_bias_init is None
+                       else nn.Parameter(torch.full((int(n_q_heads),), float(joint_bias_init))))
 
     def _bridged(self, M: Tensor, role: int) -> Tensor:
         x = self.bridge(M.to(device=self.bridge.weight.device, dtype=self.bridge.weight.dtype))
         return x if self.role_embed is None else x + self.role_embed[role]
 
     def project_memory_kv(self, donor_attn: nn.Module, M_global: Tensor | None,
-                          M_witness: Tensor | None) -> tuple[Tensor, Tensor]:
-        """-> (K_mem, V_mem) each [B, H, S_mem, head_dim]; frozen donor k_proj+k_norm / v_proj, no RoPE."""
+                          M_witness: Tensor | None, repeat: bool = True) -> tuple[Tensor, Tensor]:
+        """-> (K_mem, V_mem) each [B, H, S_mem, head_dim] ([B, H_kv, ...] if not repeat); donor k_proj+k_norm / v_proj, no RoPE."""
         parts = [self._bridged(M, role) for M, role in ((_as_batched(M_global, "M_global"), ROLE_GLOBAL),
                                                          (_as_batched(M_witness, "M_witness"), ROLE_WITNESS))
                  if M is not None and M.shape[1] > 0]
@@ -479,14 +610,15 @@ class DonorCrossAttentionAdapter(nn.Module):
         S, hd = x.shape[1], donor_attn.head_dim
         k = donor_attn.k_norm(donor_attn.k_proj(x).view(B, S, -1, hd)).transpose(1, 2)
         v = donor_attn.v_proj(x).view(B, S, -1, hd).transpose(1, 2)
-        n_rep = donor_attn.num_key_value_groups
+        n_rep = donor_attn.num_key_value_groups if repeat else 1
         return _repeat_kv(k, n_rep), _repeat_kv(v, n_rep)
 
     @staticmethod
-    def native_memory_kv(donor_attn: nn.Module, K_nat: Tensor, V_nat: Tensor) -> tuple[Tensor, Tensor]:
-        """Donor pre-RoPE (K, V) [B, H_kv, S, hd] -> GQA-repeated [B, H, S, hd] on the donor device."""
+    def native_memory_kv(donor_attn: nn.Module, K_nat: Tensor, V_nat: Tensor,
+                         repeat: bool = True) -> tuple[Tensor, Tensor]:
+        """Donor pre-RoPE (K, V) [B, H_kv, S, hd] -> GQA-repeated [B, H, S, hd] (unless not repeat) on the donor device."""
         dev = donor_attn.k_proj.weight.device
-        n_rep = donor_attn.num_key_value_groups
+        n_rep = donor_attn.num_key_value_groups if repeat else 1
         return _repeat_kv(K_nat.to(device=dev), n_rep), _repeat_kv(V_nat.to(device=dev), n_rep)
 
     def attend(self, donor_attn: nn.Module, normed_x: Tensor, K_mem: Tensor, V_mem: Tensor) -> Tensor:
@@ -518,15 +650,147 @@ class DonorCrossAttentionAdapter(nn.Module):
         return F.linear(o, donor_attn.o_proj.weight)  # o_proj bias already added by the donor path
 
 
+# --------------------------------------------------------------------------- joint attention
+
+
+def _joint_self_mask(attention_mask: Tensor | None, q: Tensor, T_q: int, T_k: int) -> Tensor:
+    """Donor self-attention mask as an additive float mask [B|1, 1|H, T_q, T_k] in q.dtype (0 visible, -inf masked).
+
+    None (implicit causality) -> explicit offset-causal mask: query i sits at cache offset T_k - T_q, so key j
+    is visible iff j <= T_k - T_q + i. Bool masks (sdpa: True = attend) and float masks (eager) are kept exactly.
+    """
+    neg = float("-inf")
+    if attention_mask is None:
+        i = torch.arange(T_q, device=q.device).unsqueeze(1)
+        j = torch.arange(T_k, device=q.device).unsqueeze(0)
+        hidden = j > (T_k - T_q) + i
+        return torch.zeros(T_q, T_k, dtype=q.dtype, device=q.device).masked_fill(hidden, neg).view(1, 1, T_q, T_k)
+    if not torch.is_tensor(attention_mask) or attention_mask.dim() != 4:
+        raise ValueError("joint attention needs a 4D (sdpa/eager) self-attention mask or None; "
+                         "2D flash-attention masks are unsupported")
+    m = attention_mask[..., :T_k].to(q.device)
+    if m.shape[-2] != T_q or m.shape[-1] != T_k:
+        raise ValueError(f"self-attention mask {tuple(attention_mask.shape)} does not cover T_q={T_q}, T_k={T_k}")
+    if m.dtype == torch.bool:
+        return torch.zeros(m.shape, dtype=q.dtype, device=q.device).masked_fill(~m, neg)
+    return m.to(q.dtype)
+
+
+def _joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings: tuple[Tensor, Tensor] | None,
+                     attention_mask: Tensor | None, past_key_values: Any, k_mem: Tensor, v_mem: Tensor,
+                     g_bias: Tensor) -> tuple[Tensor, None]:
+    """Qwen3Attention.forward (transformers 5.12.1) with memory keys prepended inside the same softmax.
+
+    k_mem / v_mem: [B|1, H_kv, M, hd], already placed (rotated or not). The KV cache receives only the prompt
+    (k, v), exactly once. Returns (o_proj(attn), None) like the donor.
+    """
+    if position_embeddings is None:
+        raise ValueError("joint attention needs the donor's position_embeddings")
+    B, T = hidden_states.shape[:2]
+    hd = attn.head_dim
+    shape = (B, T, -1, hd)
+    q = attn.q_norm(attn.q_proj(hidden_states).view(shape)).transpose(1, 2)
+    k = attn.k_norm(attn.k_proj(hidden_states).view(shape)).transpose(1, 2)
+    v = attn.v_proj(hidden_states).view(shape).transpose(1, 2)
+    if past_key_values is not None and not isinstance(past_key_values, DynamicCache):
+        # Also catches caches created inside generate() (e.g. cache_implementation="static"), before update.
+        raise TypeError("joint attention requires DynamicCache (or past_key_values=None); "
+                        "static/in-place caches cannot be rolled back")
+    cos, sin = position_embeddings
+    q, k = apply_rotary_pos_emb(q, k, cos, sin)
+    if past_key_values is not None:
+        k, v = past_key_values.update(k, v, attn.layer_idx)
+    H, T_q, T_k = q.shape[1], q.shape[2], k.shape[2]
+    if k_mem.shape[0] not in (1, B):
+        raise ValueError(f"memory batch {k_mem.shape[0]} != query batch {B}")
+    km = k_mem.to(device=k.device, dtype=k.dtype).expand(B, -1, -1, -1)
+    vm = v_mem.to(device=v.device, dtype=v.dtype).expand(B, -1, -1, -1)
+    M = km.shape[2]
+    n_rep = attn.num_key_value_groups
+    k_cat = _repeat_kv(torch.cat([km, k], dim=-2), n_rep)
+    v_cat = _repeat_kv(torch.cat([vm, v], dim=-2), n_rep)
+    self_mask = _joint_self_mask(attention_mask, q, T_q, T_k).expand(B, H, T_q, T_k)
+    mem_mask = g_bias.to(device=q.device, dtype=q.dtype).view(1, H, 1, 1).expand(B, H, T_q, M)
+    joint_mask = torch.cat([mem_mask, self_mask], dim=-1)
+    o = F.scaled_dot_product_attention(q, k_cat, v_cat, attn_mask=joint_mask, dropout_p=0.0, is_causal=False,
+                                       scale=attn.scaling)
+    o = o.transpose(1, 2).reshape(B, T_q, -1).contiguous()
+    return attn.o_proj(o), None
+
+
+_JOINT_STACK, _JOINT_ORIG = "_atlas_joint_readers", "_atlas_orig_forward"
+
+
+def _push_joint_reader(attn: nn.Module, entry: tuple[object, int, Callable[..., Any]]) -> None:
+    """Push (owner, layer, handler) onto attn's joint-reader stack; the first push installs ONE dispatcher.
+
+    The dispatcher reads the stack at call time and runs the handler of the reader whose memory is active
+    (owner + layer); otherwise the original forward with untouched args, so memory=None stays the donor.
+    """
+    d = vars(attn)
+    if _JOINT_STACK not in d:
+        had, orig = "forward" in d, attn.forward
+
+        def dispatch(*args: Any, **kwargs: Any) -> Any:
+            active = _ACTIVE.get()
+            if active is not None:
+                for owner, layer_idx, handler in vars(attn).get(_JOINT_STACK, ()):
+                    if owner is active[0] and layer_idx in active[1]:
+                        return handler(active[1][layer_idx], args, kwargs)
+            return orig(*args, **kwargs)  # exact donor path
+
+        setattr(attn, _JOINT_STACK, ())
+        setattr(attn, _JOINT_ORIG, (had, orig, dispatch))
+        attn.forward = dispatch  # instance attribute: nn.Module.__call__ dispatches here
+    setattr(attn, _JOINT_STACK, (*getattr(attn, _JOINT_STACK), entry))  # copy-on-write: dispatch never sees a half edit
+
+
+def _pop_joint_reader(attn: nn.Module, entry: tuple[object, int, Callable[..., Any]]) -> None:
+    """Remove `entry` (by identity) in any order; on empty restore the original forward and drop the stack attrs."""
+    d = vars(attn)
+    if _JOINT_STACK not in d:
+        return
+    stack = tuple(e for e in d[_JOINT_STACK] if e is not entry)
+    if stack:
+        setattr(attn, _JOINT_STACK, stack)
+        return
+    had, orig, dispatch = d[_JOINT_ORIG]
+    if d.get("forward") is dispatch:  # never clobber a wrapper installed on top of ours by someone else
+        if had:
+            attn.forward = orig
+        else:
+            del attn.forward
+    delattr(attn, _JOINT_STACK)
+    delattr(attn, _JOINT_ORIG)
+
+
 # --------------------------------------------------------------------------- reader
 
 
 class GatedLatentReader(nn.Module):
-    """Frozen Qwen3ForCausalLM + zero-gated donor cross-attention adapters at `attach_layers`."""
+    """Frozen Qwen3ForCausalLM + zero-gated donor cross-attention adapters at `attach_layers`.
+
+    attachment_mode="additive" (default): gated residual delta (see module docstring). "joint": memory keys join
+    the donor self-attention softmax (shared normalizer) with per-head `g_bias` (init joint_bias_init) and
+    memory_rope_mode "negative" (rotate K_mem to slot_positions - prefix_len) or "none" (unrotated ablation).
+    """
 
     def __init__(self, base_model: nn.Module, d_atlas: int, attach_layers: Sequence[int] | None = None,
-                 use_role_embed: bool = True, use_null_slot: bool = False) -> None:
+                 use_role_embed: bool = True, use_null_slot: bool = False,
+                 attachment_mode: Literal["additive", "joint"] = "additive",
+                 memory_rope_mode: Literal["negative", "none"] = "negative",
+                 joint_bias_init: float = 0.0) -> None:
         super().__init__()
+        if attachment_mode not in ("additive", "joint"):
+            raise ValueError(f"attachment_mode must be 'additive' or 'joint', got {attachment_mode!r}")
+        if memory_rope_mode not in ("negative", "none"):
+            raise ValueError(f"memory_rope_mode must be 'negative' or 'none', got {memory_rope_mode!r}")
+        joint = attachment_mode == "joint"
+        if joint and use_null_slot:
+            raise ValueError("attachment_mode='joint' has no null sink; use_null_slot must be False")
+        if joint and not np.isfinite(float(joint_bias_init)):
+            raise ValueError("joint_bias_init must be finite")
+        self.attachment_mode, self.memory_rope_mode = attachment_mode, memory_rope_mode
         cfg = base_model.config
         self.base_model = base_model
         base_model.requires_grad_(False)
@@ -534,17 +798,31 @@ class GatedLatentReader(nn.Module):
         self.attach_layers = _validate_layers(default_attach_layers(L) if attach_layers is None else attach_layers, L)
         self.d_atlas = int(d_atlas)
         layers = _decoder_layers(base_model)
+        if joint:
+            sliding = [l for l in self.attach_layers if getattr(layers[l].self_attn, "sliding_window", None) is not None]
+            if sliding:
+                raise ValueError(f"attachment_mode='joint' does not support sliding-window layers {sliding}")
         ref = next(base_model.parameters())
         self.adapters = nn.ModuleDict({
             str(l): DonorCrossAttentionAdapter(d_atlas, cfg.hidden_size, cfg.num_attention_heads, use_role_embed,
-                                               use_null_slot)
+                                               use_null_slot, float(joint_bias_init) if joint else None)
             for l in self.attach_layers}).to(device=ref.device)
         self._owner = object()
         # past_key_values cache -> (memory_key, custody_key) it was populated under.
         self._kv_bindings: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._kv_lock = threading.Lock()
-        self._hooks = [layers[l].self_attn.register_forward_hook(self._make_hook(l), with_kwargs=True)
-                       for l in self.attach_layers]
+        self._hooks: list[Any] = []
+        # joint mode: (self_attn, our stack entry) pushed onto that self_attn's shared dispatcher stack
+        self._wrapped: list[tuple[nn.Module, tuple[object, int, Callable[..., Any]]]] = []
+        if not joint:
+            self._hooks = [layers[l].self_attn.register_forward_hook(self._make_hook(l), with_kwargs=True)
+                           for l in self.attach_layers]
+            return
+        for l in self.attach_layers:
+            attn = layers[l].self_attn
+            entry = (self._owner, l, self._make_joint_handler(l, attn))
+            _push_joint_reader(attn, entry)
+            self._wrapped.append((attn, entry))
 
     # -- hook ---------------------------------------------------------------
     def _make_hook(self, layer_idx: int):
@@ -562,10 +840,29 @@ class GatedLatentReader(nn.Module):
 
         return hook
 
+    def _make_joint_handler(self, layer_idx: int, attn: nn.Module):
+        """Joint-attention body for this reader at `layer_idx`; called by the shared dispatcher when active."""
+        key = str(layer_idx)
+        names = ("hidden_states", "position_embeddings", "attention_mask", "past_key_values")
+
+        def handler(kv: tuple[Tensor, Tensor], args: tuple, kwargs: dict) -> Any:
+            got = [kwargs[n] if n in kwargs else (args[i] if i < len(args) else None) for i, n in enumerate(names)]
+            return _joint_attention(attn, *got, *kv, self.adapters[key].g_bias)
+
+        return handler
+
     def remove_hooks(self) -> None:
+        """Remove additive hooks and pop this reader's joint entries (any order; idempotent).
+
+        When a self_attn's reader stack empties, its original forward is restored (instance attribute deleted
+        when there was none) and the stack attributes are removed.
+        """
         for h in self._hooks:
             h.remove()
         self._hooks = []
+        for attn, entry in self._wrapped:
+            _pop_joint_reader(attn, entry)
+        self._wrapped = []
 
     # -- memory -------------------------------------------------------------
     def trainable_parameters(self) -> Iterator[nn.Parameter]:
@@ -574,14 +871,15 @@ class GatedLatentReader(nn.Module):
     def _fingerprint(self, cache: PreparedMemoryCache) -> tuple[Any, ...] | None:
         """No-grad K/V cache key: adapter/slot versions + autocast state; None = uncacheable."""
         vers, nvers = _versions(list(self.adapters.parameters()) + cache._slots), _native_versions(cache.native_kv)
-        if vers is None or nvers is None:
+        pvers = cache._position_versions
+        if vers is None or nvers is None or pvers is None:
             return None
         dev = next(self.base_model.parameters()).device.type
         try:
             autocast = (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev))
         except (RuntimeError, TypeError, ValueError):
             autocast = (torch.is_autocast_enabled(), None)
-        return vers + (nvers, autocast)
+        return vers + (nvers, pvers, autocast)
 
     def gates_all_zero(self) -> bool:
         return all(bool(torch.all(a.gate == 0)) for a in self.adapters.values())
@@ -590,8 +888,8 @@ class GatedLatentReader(nn.Module):
         """Validate custody, then project donor K/V once under no-grad (skipped under the zero-gate shortcut)."""
         if not isinstance(memory, LatentMemoryInput):
             raise TypeError("prepare_memory expects a LatentMemoryInput")
-        g0, w0, n0 = memory.global_slots, memory.witness_slots, memory.native_kv
-        memory._custody_check(lambda: (g0, w0, n0))()
+        g0, w0, n0, p0 = memory.global_slots, memory.witness_slots, memory.native_kv, memory._positions
+        memory._custody_check(lambda: (g0, w0, n0, p0))()
         g, w = _as_batched(g0, "global_slots"), _as_batched(w0, "witness_slots")
         for t, name in ((g, "global_slots"), (w, "witness_slots")):
             if t is not None and t.shape[-1] != self.d_atlas:
@@ -605,38 +903,88 @@ class GatedLatentReader(nn.Module):
                 hkv, hd = int(cfg.num_key_value_heads), int(layers[l].self_attn.head_dim)
                 if k.shape[1] != hkv or k.shape[3] != hd:
                     raise ValueError(f"native_kv[{l}] shape {tuple(k.shape)} needs H_kv={hkv}, head_dim={hd}")
+        pos, plen = _normalize_positions(*p0)
+        if pos is not None:
+            if self.attachment_mode != "joint":
+                raise ValueError("slot_positions / prefix_len only apply to attachment_mode='joint'")
+            self._check_slot_counts(g, w, nkv, pos)
         cache = PreparedMemoryCache(owner=self._owner, global_slots=g, witness_slots=w, validate_custody=lambda: None,
                                     live_custody=memory.artifact is not None, custody_key=memory._custody_key,
                                     slots_sha256=memory._slots_sha256, verify_slots=memory._slots_verifier(),
-                                    native_kv=nkv)
+                                    native_kv=nkv, slot_positions=memory.slot_positions, prefix_len=memory.prefix_len)
         # Later checks hash the cache's current slot fields: the exact tensors _project reads.
         cache.validate_custody = memory._custody_check(lambda: (cache.global_slots, cache.witness_slots,
-                                                                cache.native_kv))
+                                                                cache.native_kv, cache._positions))
         if not self._shortcut(cache) and not torch.is_grad_enabled():
             self._kv_for(cache)
         return cache
 
     def _shortcut(self, cache: PreparedMemoryCache) -> bool:
-        return cache.n_slots == 0 or (not torch.is_grad_enabled() and self.gates_all_zero())
+        """Exact donor shortcut: no slots, or (additive only) all gates zero under no-grad. Joint mode has no gate."""
+        if cache.n_slots == 0:
+            return True
+        return self.attachment_mode == "additive" and not torch.is_grad_enabled() and self.gates_all_zero()
+
+    def _check_slot_counts(self, g: Tensor | None, w: Tensor | None, nkv: Mapping[int, tuple[Tensor, Tensor]] | None,
+                           pos: Tensor) -> None:
+        """Every memory-bearing layer must carry exactly len(slot_positions) slots (bridged + native)."""
+        n_bridged = sum(int(t.shape[1]) for t in (g, w) if t is not None)
+        layers = self.attach_layers if n_bridged else tuple(sorted(nkv or {}))
+        for l in layers:
+            n = n_bridged + (int(nkv[l][0].shape[2]) if nkv and l in nkv else 0)
+            if n != int(pos.shape[-1]):
+                raise ValueError(f"slot_positions has {int(pos.shape[-1])} slots but layer {l} memory has {n}")
+
+    def _place_memory(self, kv: dict[int, tuple[Tensor, Tensor]], pos: Tensor | None, plen: int | None
+                      ) -> dict[int, tuple[Tensor, Tensor]]:
+        """Joint mode: rotate each layer's K_mem to slot_positions - prefix_len (default -M..-1); 'none' keeps it."""
+        if pos is not None:
+            pos, plen = _normalize_positions(pos, plen)  # re-validated on the exact tensor used (fail closed)
+        for l, (k, _v) in kv.items():
+            if pos is not None and int(pos.shape[-1]) != int(k.shape[2]):
+                raise ValueError(f"slot_positions has {int(pos.shape[-1])} slots but layer {l} memory has {k.shape[2]}")
+            if pos is not None and pos.dim() == 2 and pos.shape[0] not in (1, k.shape[0]) and k.shape[0] != 1:
+                raise ValueError(f"slot_positions batch {pos.shape[0]} does not broadcast with memory batch {k.shape[0]}")
+        if self.memory_rope_mode == "none":
+            return kv
+        rot = getattr(self.base_model, "model", self.base_model).rotary_emb
+        out: dict[int, tuple[Tensor, Tensor]] = {}
+        for l, (k, v) in kv.items():
+            M = int(k.shape[2])
+            p = (torch.arange(M, device=k.device) - M if pos is None
+                 else pos.to(device=k.device, dtype=torch.long) - int(plen))
+            p = p.view(1, M) if p.dim() == 1 else p
+            cos, sin = rot(k, p)  # [Bp, M, hd] in k.dtype; negative positions are plain angles
+            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+            out[l] = (k * cos + rotate_half(k) * sin, v)
+        return out
 
     def _project(self, cache: PreparedMemoryCache) -> dict[int, tuple[Tensor, Tensor]]:
         g, w, nkv = cache.global_slots, cache.witness_slots, cache.native_kv
+        pos, plen = cache._positions
         if cache.slots_sha256 is not None:
             # ABA-proof: project only private clones whose bytes are verified against the custody
             # digest, never caller-held tensors that could be edited and reverted around projection.
             g = None if g is None else g.detach().clone()
             w = None if w is None else w.detach().clone()
             nkv = None if nkv is None else {l: (k.detach().clone(), v.detach().clone()) for l, (k, v) in nkv.items()}
-            cache.verify_slots(g, w, nkv)
+            pos = None if pos is None else pos.detach().clone()
+            cache.verify_slots(g, w, nkv, (pos, plen))
+        joint = self.attachment_mode == "joint"
+        rep = {"repeat": False} if joint else {}  # joint keeps native KV heads (repeated after concat)
         layers = _decoder_layers(self.base_model)
         bridged = any(t is not None and t.shape[1] > 0 for t in (g, w))
         out: dict[int, tuple[Tensor, Tensor]] = {}
         if bridged:
             ref = next(iter(self.adapters.values())).bridge.weight  # stage once, not per adapter
             g, w = (None if t is None else t.to(device=ref.device, dtype=ref.dtype) for t in (g, w))
-            out = {l: self.adapters[str(l)].project_memory_kv(layers[l].self_attn, g, w) for l in self.attach_layers}
+            out = {l: self.adapters[str(l)].project_memory_kv(layers[l].self_attn, g, w, **rep)
+                   for l in self.attach_layers}
+        if nkv and not _all_finite([t for pair in nkv.values() for t in pair]):
+            bad = next(l for l, (k, v) in nkv.items() if not _all_finite([k, v]))
+            raise ValueError(f"native_kv[{bad}] must be finite")
         for l, (k_nat, v_nat) in (nkv or {}).items():
-            kn, vn = DonorCrossAttentionAdapter.native_memory_kv(layers[l].self_attn, k_nat, v_nat)
+            kn, vn = DonorCrossAttentionAdapter.native_memory_kv(layers[l].self_attn, k_nat, v_nat, **rep)
             if l not in out:
                 out[l] = (kn, vn)  # standalone: no bridge matmuls
                 continue
@@ -646,7 +994,7 @@ class GatedLatentReader(nn.Module):
                 raise ValueError(f"bridged batch {kb.shape[0]} and native_kv batch {kn.shape[0]} do not broadcast")
             ex = lambda t: t.expand(B, -1, -1, -1)
             out[l] = (torch.cat([ex(kb), ex(kn.to(kb.dtype))], dim=2), torch.cat([ex(vb), ex(vn.to(vb.dtype))], dim=2))
-        return out
+        return self._place_memory(out, pos, plen) if joint else out
 
     def _kv_for(self, cache: PreparedMemoryCache) -> dict[int, tuple[Tensor, Tensor]]:
         """K/V for one request: fresh (never stored) under grad; cached by fingerprint under no-grad."""
@@ -685,15 +1033,23 @@ class GatedLatentReader(nn.Module):
 
     # -- past_key_values binding --------------------------------------------
     def _check_kv_binding(self, past: Any, binding: tuple[str, Any] | None) -> None:
-        """Fail closed when a latent-conditioned cache is reused without the memory/custody it was built under."""
+        """Fail closed when a latent-conditioned cache is reused without the memory/custody it was built under.
+
+        Joint mode with active memory also rejects a nonempty cache this reader never bound (donor-prefilled or
+        another reader's): its prompt K/V were not produced under this memory. Raised before any cache mutation.
+        """
         if past is None:
             return
         with self._kv_lock:
             try:
                 bound = self._kv_bindings.get(past)
             except TypeError:  # not weak-referenceable: never bound
-                return
+                bound = None
         if bound is None:
+            if (binding is not None and self.attachment_mode == "joint"
+                    and int(getattr(past, "get_seq_length", lambda: 0)()) > 0):
+                raise ValueError("past_key_values already holds tokens not prefilled by this joint reader under "
+                                 "memory (donor or another reader's cache); prefill a fresh cache")
             return
         if binding is None:
             raise ValueError("past_key_values was prefilled with latent memory; memory=None needs a fresh prefill")
@@ -712,6 +1068,13 @@ class GatedLatentReader(nn.Module):
                     self._kv_bindings[c] = binding
                 except TypeError:
                     pass
+
+    def _binding_digest(self, cache: PreparedMemoryCache) -> str:
+        """Memory digest for KV-cache binding; joint mode also binds both modes (additive digest unchanged)."""
+        d = cache._memory_digest()
+        if self.attachment_mode == "additive":
+            return d
+        return hashlib.sha256(f"joint:{self.memory_rope_mode}:{d}".encode("utf-8")).hexdigest()
 
     # -- entry points --------------------------------------------------------
     def _needs_binding(self, call: _BoundCall, past: Any, cache: PreparedMemoryCache) -> bool:
@@ -732,11 +1095,12 @@ class GatedLatentReader(nn.Module):
             with self.memory_scope(None):
                 return call(fn)
         with self.memory_scope(memory) as cache:
-            if cache.live_custody and past is not None and not isinstance(past, DynamicCache):
-                raise TypeError("live custody requires DynamicCache (or past_key_values=None); "
-                                "static/in-place caches are unsupported under live custody")
+            if (past is not None and not isinstance(past, DynamicCache)
+                    and (cache.live_custody or self.attachment_mode == "joint")):
+                raise TypeError("live custody and joint mode require DynamicCache (or past_key_values=None); "
+                                "static/in-place caches are unsupported (no exact rollback)")
             # Digest only when a cache is involved: cache-free scoring never hashes slot bytes.
-            binding = (cache._memory_digest(), cache.custody_key) if self._needs_binding(call, past, cache) else None
+            binding = (self._binding_digest(cache), cache.custody_key) if self._needs_binding(call, past, cache) else None
             self._check_kv_binding(past, binding)  # after the type guard: a bound StaticCache still TypeErrors
             streamer, buffered = (call.get("streamer") if buffer_streamer else None), None
             if buffer_streamer and cache.live_custody and streamer is not None:
@@ -751,7 +1115,7 @@ class GatedLatentReader(nn.Module):
                 raise
             new_past = getattr(out, "past_key_values", None)
             if binding is None and new_past is not None:  # callee produced a cache despite use_cache resolving off
-                binding = (cache._memory_digest(), cache.custody_key)
+                binding = (self._binding_digest(cache), cache.custody_key)
         if binding is not None:
             self._bind_kv(binding, past, new_past)
         if buffered is not None:
@@ -799,10 +1163,10 @@ def capture_kv_inputs(reader: GatedLatentReader, input_ids: Tensor, attention_ma
     try:
         with reader.memory_scope(None):
             for s in range(0, input_ids.shape[0], bs):
-                cur[:] = [mask[s:s + bs]]
-                trunk(input_ids=input_ids[s:s + bs], attention_mask=cur[0], use_cache=False)
                 if checkpoint is not None:
                     checkpoint(f"capture_batch_{s}")
+                cur[:] = [mask[s:s + bs]]
+                trunk(input_ids=input_ids[s:s + bs], attention_mask=cur[0], use_cache=False)
     finally:
         for h in handles:
             h.remove()
@@ -851,7 +1215,8 @@ def fit_wsp_bridge(reader: GatedLatentReader, calib_atlas_vecs: Tensor, calib_in
 def extract_attached_prerope_kv(
     reader: GatedLatentReader, input_ids: Tensor, attention_mask: Tensor | None = None, *,
     keep_slots: int | None = 16, sink_tokens: int = 0, pinned_positions: Tensor | Sequence[int] | None = None,
-) -> tuple[dict[int, tuple[Tensor, Tensor]], Tensor]:
+    with_prefix_len: bool = False,
+) -> tuple[dict[int, tuple[Tensor, Tensor]], Tensor] | tuple[dict[int, tuple[Tensor, Tensor]], int, Tensor]:
     """Donor post-k_norm / pre-RoPE K and v_proj V at reader.attach_layers -> ({l: (K, V)}, positions).
 
     K, V are [B, H_kv, S, head_dim] (ready for LatentMemoryInput.native_kv); positions is [B, S] long,
@@ -866,6 +1231,8 @@ def extract_attached_prerope_kv(
         remaining valid positions by mean V-norm across attached layers and KV heads (ascending);
       * else every valid position.
     Every row must select the same count S (true for pinned; otherwise equal-length rows), else ValueError.
+    with_prefix_len=True returns (kv, prefix_len, positions) for joint-mode memory: prefix_len is the full
+    original prefix length M (every row needs the same M valid tokens with no left padding, so column == position).
     """
     layers = _decoder_layers(reader.base_model)
     trunk = getattr(reader.base_model, "model", reader.base_model)
@@ -937,4 +1304,9 @@ def extract_attached_prerope_kv(
     for l, (k, v) in full.items():
         idx = sel.view(B, 1, -1, 1).expand(-1, k.shape[1], -1, k.shape[3])
         out[l] = (k.gather(2, idx).contiguous(), v.gather(2, idx).contiguous())
-    return out, sel
+    if not with_prefix_len:
+        return out, sel
+    m = int(n_valid[0])
+    if bool((n_valid != m).any()) or not bool(valid[:, :m].all()):
+        raise ValueError("with_prefix_len needs equal-length rows without left padding (column index == position)")
+    return out, m, sel

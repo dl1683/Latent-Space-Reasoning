@@ -44,9 +44,24 @@ the GPU by UUID, and requires AC power, <= 70 C and enough free VRAM (5 GB 1.7B 
 donor moves to CUDA. It then runs under GpuThermalGuard bursts with batch_size=1 and a 0.15 s checkpoint
 breather per pair and per ridge-capture item.
 
+Ladder mode (--mode ladder): a joint-attention diagnostic ladder on the same 24 pairs, native KV only (no
+encoder). Each oracle prompt is tokenized once and split token-exactly after the world sentence's newline
+(prefix_ids + suffix_ids == oracle_ids, suffix identical in A and B); memory = donor pre-RoPE K/V of prefix_ids,
+prompt = suffix_ids, all through GatedLatentReader(attachment_mode="joint", g_bias = 0).
+  rung 0 oracle_text                   stock contextual prefix (memory=None) on all 24 pairs
+  rung 1 joint_all_full_rope           all layers, all prefix tokens, K_mem rotated to p - M: HARD equivalence gate vs
+                                       rung 0 (max |logit diff| <= tol and identical delta signs), calib first, then held-out
+  rung 2 joint_all_full_unrotated_mem_k  same with memory_rope_mode="none"
+  rung 3 joint_all_k{k}_rope           nested top-k positions (joint A+B V-norm over all layers, chosen once per pair)
+  rung 4 joint_{half,xi4,mid5,late5}_k{k0}_rope  layer-sparsity sweep at the first k, same positions and prefix_len
+Rungs 2-4 run only if the rung-1 gate passes. Each rung reports flips, paired_acc, mean_margin_shift, p_value_nontie,
+a derived swapped control and kv_compression_ratio = (n_layers * mean M) / (n_attached * mean kept).
+
 Usage:
   python -m atlas.benchmarks.eval_gated_reader_swap --model-dir <Qwen3 snapshot> [--encoder-dir <Qwen3-Embedding-0.6B snapshot>]
   python -m atlas.benchmarks.eval_gated_reader_swap --smoke-tiny
+  python -m atlas.benchmarks.eval_gated_reader_swap --mode ladder [--model-dir <Qwen3 snapshot>] [--device cuda]
+  python -m atlas.benchmarks.eval_gated_reader_swap --mode ladder --smoke-tiny
 """
 from __future__ import annotations
 
@@ -73,6 +88,10 @@ from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_att
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = ROOT / "data_local/gate3_gated_reader_swap.json"
+DEFAULT_LADDER_OUT = ROOT / "data_local/gate3_gated_reader_ladder.json"
+LADDER_KS = (16, 8)  # nested: the k=8 set is the top-8 of the same ranking as k=16
+LADDER_D_ATLAS = 8  # joint ladder uses native KV only; the (unused) bridges stay tiny
+LADDER_TOL = {"float32": 1e-3, "other": 0.25}  # rung-1 max |logit diff| gate by donor dtype (override: --equiv-tol)
 ORACLE_MIN_HELDOUT, ORACLE_N_HELDOUT = 16, 18  # oracle_two_choice_solvability gate: >= 16/18 held-out pairs
 GATE_GRID = (0.1, 0.25, 0.5, 1.0, 3.0)
 NULL_GRID = (-4.0, 0.0, 2.0, 4.0)
@@ -323,6 +342,11 @@ class _Runtime:
             self.guard.checkpoint(label)
             self.guard.pace(duty_sleep_s=PAIR_BREATHER_S, max_wait_s=60.0)
 
+    def checkpoint(self, label: str) -> None:
+        """In-memory watchdog check before submitting a forward (a trip halts before the next launch); CPU no-op."""
+        if self.guard is not None:
+            self.guard.checkpoint(label)
+
 
 def _ids(encode: Callable[[str], list[int]], text: str, device: Any) -> torch.Tensor:
     return torch.tensor([encode(text)], dtype=torch.long, device=device)
@@ -352,7 +376,8 @@ def _rope_shift(reader: GatedLatentReader, K: torch.Tensor, positions: torch.Ten
     return K * cos + rotate_half(K) * sin
 
 
-def native_memories(reader: GatedLatentReader, encode: Callable[[str], list[int]], pair: SwapPair, keep_slots: int
+def native_memories(reader: GatedLatentReader, encode: Callable[[str], list[int]], pair: SwapPair, keep_slots: int,
+                    checkpoint: Callable[[str], None] | None = None
                     ) -> tuple[dict[str, LatentMemoryInput], dict[str, Any]]:
     """Donor pre-RoPE K/V for both worlds at identical positions picked by joint (A+B) V-norm salience.
 
@@ -361,7 +386,11 @@ def native_memories(reader: GatedLatentReader, encode: Callable[[str], list[int]
     """
     dev = next(reader.base_model.parameters()).device
     ids = {w: _ids(encode, pair.world_text(w), dev) for w in ("A", "B")}
-    full = {w: extract_attached_prerope_kv(reader, ids[w], keep_slots=None)[0] for w in ("A", "B")}
+    full = {}
+    for w in ("A", "B"):
+        if checkpoint is not None:
+            checkpoint(f"native_capture_{pair.family}_{w}")
+        full[w] = extract_attached_prerope_kv(reader, ids[w], keep_slots=None)[0]
     T = ids["A"].shape[1]
     if T > keep_slots:
         sal = torch.stack([v.float().norm(dim=-1).mean(1)[0] for w in ("A", "B") for _k, v in full[w].values()])
@@ -466,7 +495,9 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
     with rt.burst():
         solved = {}
         for p in pairs:
+            rt.checkpoint(f"oracle_{p.family}_A")
             dA = _delta(reader, _ids(encode, p.oracle_prompt("A"), dev), None, *tid[p.family])
+            rt.checkpoint(f"oracle_{p.family}_B")
             dB = _delta(reader, _ids(encode, p.oracle_prompt("B"), dev), None, *tid[p.family])
             solved[p.family] = {"delta_a": dA, "delta_b": dB, "solved": dA > 0 > dB}
             rt.breathe()
@@ -486,7 +517,7 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         out["native_positions"] = {}
         for p in pairs:
             mem["native_kv"][p.family], out["native_positions"][p.family] = native_memories(
-                reader, encode, p, keep_slots)
+                reader, encode, p, keep_slots, checkpoint=rt.checkpoint)
             mem["ridge_512d"][p.family] = ridge_memories(encode_vecs, p)
             rt.breathe()
         prompts = {p.family: _ids(encode, p.memory_prompt(), dev) for p in pairs}
@@ -494,7 +525,9 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         def deltas(arm_mem: dict[str, dict[str, LatentMemoryInput]], group: Sequence[SwapPair]):
             dA, dB = [], []
             for p in group:
+                rt.checkpoint(f"deltas_{p.family}_A")
                 dA.append(_delta(reader, prompts[p.family], arm_mem[p.family]["A"], *tid[p.family]))
+                rt.checkpoint(f"deltas_{p.family}_B")
                 dB.append(_delta(reader, prompts[p.family], arm_mem[p.family]["B"], *tid[p.family]))
                 rt.breathe()
             return dA, dB
@@ -518,6 +551,7 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         arms: dict[str, dict[str, Any]] = {}
         d0 = []
         for p in held:
+            rt.checkpoint(f"memory_none_{p.family}")
             d0.append(_delta(reader, prompts[p.family], None, *tid[p.family]))
             rt.breathe()
         arms["memory_none"] = score_arm(d0, d0)
@@ -580,6 +614,331 @@ def run_smoke_tiny() -> dict[str, Any]:
     res = run_protocol(reader, tok.encode, vecs, calib + held, keep_slots=8, gate_grid=(0.5, 2.0),
                        null_grid=(0.0, 4.0), rope_delta=4, check_schema=False)  # subset: schema checked below
     res["validation"] = validate_pairs(PAIRS, tok.encode)
+    res["seconds"] = time.perf_counter() - t0
+    return res
+
+
+# --------------------------------------------------------------------------- joint-attention ladder
+
+
+def split_prefix_suffix(encode: Callable[[str], list[int]], pair: SwapPair, world: str) -> tuple[list[int], list[int]]:
+    """Token-exact split of the oracle prompt after the world sentence: prefix + suffix == oracle_ids.
+
+    The oracle prompt is tokenized once; prefix = encode(world_text + "\n") (else encode(world_text)) only if it is a
+    token-exact head of the oracle ids. The suffix is sliced, never re-tokenized.
+    """
+    full = encode(pair.oracle_prompt(world))
+    for head in (pair.world_text(world) + "\n", pair.world_text(world)):
+        pre = encode(head)
+        if 0 < len(pre) < len(full) and full[:len(pre)] == pre:
+            return pre, full[len(pre):]
+    raise ValueError(f"{pair.family}/{world}: no token-exact world/question boundary in the oracle prompt")
+
+
+def slicing_report(encode: Callable[[str], list[int]], pairs: Sequence[SwapPair]) -> dict[str, Any]:
+    """Split every world of every pair; counts token-exact splits and checks suffix_A == suffix_B, |prefix_A| == |prefix_B|."""
+    ok, problems = 0, []
+    for p in pairs:
+        try:
+            (pa, sa), (pb, sb) = split_prefix_suffix(encode, p, "A"), split_prefix_suffix(encode, p, "B")
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        ok += int(pa + sa == encode(p.oracle_prompt("A"))) + int(pb + sb == encode(p.oracle_prompt("B")))
+        if sa != sb:
+            problems.append(f"{p.family}: suffix_ids differ between worlds")
+        if len(pa) != len(pb):
+            problems.append(f"{p.family}: prefix lengths differ {len(pa)} vs {len(pb)}")
+    return {"n_exact": ok, "n": 2 * len(pairs), "problems": problems}
+
+
+def ladder_layer_sets(n_layers: int) -> dict[str, tuple[int, ...]]:
+    """Layer-sparsity sets (sorted, unique, non-empty): half, xi4, mid5, late5."""
+    L = int(n_layers)
+    mid5 = (7, 11, 15, 19, 23) if L == 28 else tuple(sorted({int(round(x)) for x in np.linspace(L * 0.25, L * 0.82, 5)}))
+    return {"half": tuple(range(0, L, 2)), "xi4": tuple(range(3, L, 4)) or (L - 1,),
+            "mid5": tuple(l for l in mid5 if 0 <= l < L) or (L // 2,), "late5": tuple(range(max(0, L - 5), L))}
+
+
+def _last_logits(reader: GatedLatentReader, ids: torch.Tensor, memory: Any, **kw: Any) -> torch.Tensor:
+    return reader(input_ids=ids, memory=memory, use_cache=False, logits_to_keep=1, **kw).logits[0, -1].float()
+
+
+def _delta_of(logits: torch.Tensor, a_id: int, b_id: int) -> float:
+    lp = logits.log_softmax(-1)
+    return float(lp[a_id] - lp[b_id])
+
+
+def _check_equiv_tol(tol: Any) -> float:
+    """Rung-1 tolerance must be a finite float > 0 (inf / nan / <= 0 would void or invert the gate)."""
+    t = float(tol)
+    if not math.isfinite(t) or t <= 0.0:
+        raise ValueError(f"equiv_tol must be finite and > 0, got {tol!r}")
+    return t
+
+
+def _sign(x: float) -> int:
+    """3-way sign: -1 / 0 / +1 (zero is its own class: 0 vs negative is a mismatch)."""
+    return int(x > 0) - int(x < 0)
+
+
+def _rung1_row(ref: torch.Tensor, got: torch.Tensor, a_id: int, b_id: int) -> dict[str, Any]:
+    """One (oracle, joint) logit pair -> deltas, max |logit diff| and a finiteness flag over both tensors."""
+    d0, d1 = _delta_of(ref, a_id, b_id), _delta_of(got, a_id, b_id)
+    finite = bool((torch.isfinite(ref).all() & torch.isfinite(got).all()).item())
+    return {"d0": d0, "d1": d1, "logit_err": float((got - ref).abs().max()), "finite": finite}
+
+
+def _rung1_gate(rows: Sequence[dict[str, Any]], tol: float, n_pairs: int) -> dict[str, Any]:
+    """Fail-closed Rung-0/1 equivalence: every logit tensor, delta and diff finite, max diff <= tol, 3-way signs equal.
+
+    Maxima use np.max (NaN-propagating), never Python max(), which hides a trailing NaN.
+    """
+    tol = _check_equiv_tol(tol)
+    errs = [r["logit_err"] for r in rows]
+    margins = [abs(r["d1"] - r["d0"]) for r in rows]
+    finite = all(r["finite"] and all(math.isfinite(r[k]) for k in ("d0", "d1", "logit_err")) for r in rows)
+    signs = all(_sign(r["d1"]) == _sign(r["d0"]) for r in rows)
+    mx = float(np.max(errs)) if errs else 0.0
+    mm = float(np.max(margins)) if margins else 0.0
+    return {"n_pairs": int(n_pairs), "max_abs_logit_diff": mx, "max_abs_margin_diff": mm, "all_finite": bool(finite),
+            "delta_signs_identical": bool(signs), "passed": bool(finite and signs and mx <= tol)}
+
+
+def _joint_memory(kv: dict[int, tuple[torch.Tensor, torch.Tensor]], prefix_len: int, layers: Sequence[int],
+                  positions: torch.Tensor | None = None) -> LatentMemoryInput:
+    """Native-KV joint memory on `layers`; positions (sorted long, CPU) select slots, prefix_len stays the full M."""
+    if positions is None:
+        positions = torch.arange(prefix_len, dtype=torch.long)
+        sel = {l: kv[l] for l in layers}
+    else:
+        idx = positions.to(next(iter(kv.values()))[0].device)
+        sel = {l: (kv[l][0][:, :, idx].contiguous(), kv[l][1][:, :, idx].contiguous()) for l in layers}
+    return LatentMemoryInput(native_kv=sel, slot_positions=positions, prefix_len=int(prefix_len))
+
+
+def _rung_report(deltas: dict[str, dict[str, tuple[float, float]]], pairs: Sequence[SwapPair], **extra: Any
+                 ) -> dict[str, Any]:
+    """Per-split score_arm (calib reported, heldout primary) + derived swapped control."""
+    out: dict[str, Any] = dict(extra)
+    for split in ("calib", "heldout"):
+        group = [p for p in pairs if p.split == split and p.family in deltas]
+        if not group:
+            continue
+        dA = [deltas[p.family]["A"] for p in group]
+        dB = [deltas[p.family]["B"] for p in group]
+        s = score_arm(dA, dB)
+        s["meets_swap_rule"] = bool(s["flips"] >= min_significant_flips(s["n"]) and s["mean_margin_shift"] > 0
+                                    and s["paired_acc"] > 0.0)
+        out[split] = s
+        out[f"{split}_swapped"] = {**score_arm(dB, dA), "derived_from": split}
+    return out
+
+
+@torch.no_grad()
+def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs: Sequence[SwapPair], *,
+               ks: Sequence[int] = LADDER_KS, equiv_tol: float | None = None, runtime: _Runtime | None = None,
+               frame_diag_pairs: int = 2) -> dict[str, Any]:
+    """Rungs 0-4 (see module docstring) on a frozen donor; batch_size=1, use_cache=False, native KV only."""
+    rt = runtime or _Runtime("cpu")
+    L = int(base.config.num_hidden_layers)
+    dev = next(base.parameters()).device
+    dtype = next(base.parameters()).dtype
+    tol = _check_equiv_tol(equiv_tol if equiv_tol is not None
+                           else LADDER_TOL["float32" if dtype == torch.float32 else "other"])
+    ks = tuple(int(k) for k in ks)
+    if not ks or any(k < 1 for k in ks) or list(ks) != sorted(set(ks), reverse=True):
+        raise ValueError(f"ks must be distinct, descending and >= 1, got {ks}")
+    pairs = sorted(pairs, key=lambda p: p.split != "calib")  # calibration first, then held-out
+    tid = {p.family: (encode(p.ans_a)[0], encode(p.ans_b)[0]) for p in pairs}
+    split = {p.family: {w: split_prefix_suffix(encode, p, w) for w in ("A", "B")} for p in pairs}
+    ids = {p.family: {w: {"full": torch.tensor([sum(split[p.family][w], [])], dtype=torch.long, device=dev),
+                          "pre": torch.tensor([split[p.family][w][0]], dtype=torch.long, device=dev),
+                          "suf": torch.tensor([split[p.family][w][1]], dtype=torch.long, device=dev)}
+                      for w in ("A", "B")} for p in pairs}
+    out: dict[str, Any] = {"mode": "ladder", "slicing": slicing_report(encode, pairs), "rungs": {}}
+    if out["slicing"]["problems"] or out["slicing"]["n_exact"] != out["slicing"]["n"]:
+        raise ValueError(f"token-exact slicing failed: {out['slicing']}")
+    all_layers = tuple(range(L))
+
+    # All-layer pre-RoPE prefix K/V, captured once per world (reader-independent trunk pass, memory cleared) and
+    # reused by every rung: ~2.3 MB per world on Qwen3-1.7B BF16, so all 48 stay on device.
+    caps: dict[str, dict[str, tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], int]]] = {}
+
+    def capture(reader: GatedLatentReader, fam: str, w: str):
+        if w not in caps.setdefault(fam, {}):
+            kv, M, _sel = extract_attached_prerope_kv(reader, ids[fam][w]["pre"], keep_slots=None, with_prefix_len=True)
+            caps[fam][w] = (kv, M)
+        return caps[fam][w]
+
+    reader = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                               memory_rope_mode="negative").eval()
+    try:
+        # Rungs 0 + 1, calibration pairs first: oracle text vs all-layer full-prefix joint attention.
+        d0: dict[str, dict[str, float]] = {}
+        d1: dict[str, dict[str, float]] = {}
+        eq: dict[str, dict[str, Any]] = {}
+
+        def rungs01(group: Sequence[SwapPair]) -> dict[str, Any]:
+            rows = []
+            with rt.burst():
+                for p in group:
+                    d0[p.family], d1[p.family] = {}, {}
+                    for w in ("A", "B"):
+                        rt.checkpoint(f"rung0_{p.family}_{w}")
+                        ref = _last_logits(reader, ids[p.family][w]["full"], None)
+                        rt.checkpoint(f"capture_{p.family}_{w}")
+                        kv, M = capture(reader, p.family, w)
+                        rt.checkpoint(f"rung1_{p.family}_{w}")
+                        got = _last_logits(reader, ids[p.family][w]["suf"], _joint_memory(kv, M, all_layers))
+                        rows.append(_rung1_row(ref, got, *tid[p.family]))
+                        d0[p.family][w], d1[p.family][w] = rows[-1]["d0"], rows[-1]["d1"]
+                        del ref, got
+                    rt.breathe()
+            return _rung1_gate(rows, tol, len(group))
+
+        calib = [p for p in pairs if p.split == "calib"]
+        held = [p for p in pairs if p.split == "heldout"]
+        eq["calib"] = rungs01(calib)
+        if eq["calib"]["max_abs_logit_diff"] > 0.0 and calib:
+            # Coordinate-frame diagnostic: oracle text re-run at positions [-M .. T-1] (the joint frame).
+            diag = []
+            with rt.burst():
+                for p in calib[:frame_diag_pairs]:
+                    for w in ("A", "B"):
+                        full, M = ids[p.family][w]["full"], len(split[p.family][w][0])
+                        pid = (torch.arange(full.shape[1], device=dev) - M).unsqueeze(0)
+                        rt.checkpoint(f"frame_ref_{p.family}_{w}")
+                        ref = _last_logits(reader, full, None)
+                        rt.checkpoint(f"frame_shifted_{p.family}_{w}")
+                        shifted = _last_logits(reader, full, None, position_ids=pid)
+                        kv, M = capture(reader, p.family, w)  # cached by rungs01: no forward
+                        rt.checkpoint(f"frame_joint_{p.family}_{w}")
+                        got = _last_logits(reader, ids[p.family][w]["suf"], _joint_memory(kv, M, all_layers))
+                        diag.append({"family": p.family, "world": w,
+                                     "shifted_vs_oracle": float((shifted - ref).abs().max()),
+                                     "shifted_vs_joint": float((shifted - got).abs().max()),
+                                     "joint_vs_oracle": float((got - ref).abs().max())})
+                        del ref, shifted, got
+                    rt.breathe()
+            eq["frame_diagnostic"] = diag
+        if held:  # always measured (rung 0 must cover all 24 pairs); the gate only blocks rungs 2-4
+            eq["heldout"] = rungs01(held)
+        gate_ok = eq["calib"]["passed"] and eq.get("heldout", {"passed": True})["passed"]
+        eq["gate"] = {"passed": bool(gate_ok), "tol_max_abs_logit_diff": tol, "dtype": str(dtype),
+                      "rule": "calib and heldout: every logit/delta finite, max |logit diff| <= tol and identical "
+                              "3-way delta signs (-/0/+) vs oracle_text"}
+        out["equivalence"] = eq
+        held_solved = int(sum(d0[p.family]["A"] > 0 > d0[p.family]["B"] for p in held if p.family in d0))
+        n_held0 = sum(p.family in d0 for p in held)
+        out["rungs"]["oracle_text"] = {
+            **_rung_report(d0, pairs),
+            "oracle_two_choice_solvability": {"solved": held_solved, "n": n_held0,
+                                              "required": f"{ORACLE_MIN_HELDOUT}/{ORACLE_N_HELDOUT}",
+                                              "passed": oracle_gate_ok(held_solved, n_held0)},
+            "per_pair": {f: {"delta_a": v["A"], "delta_b": v["B"], "solved": v["A"] > 0 > v["B"]} for f, v in d0.items()}}
+        out["rungs"]["joint_all_full_rope"] = _rung_report(d1, pairs, attach_layers=list(all_layers), k="full",
+                                                           kv_compression_ratio=1.0)
+        if not gate_ok:
+            out["verdict"] = {"overall": "EQUIVALENCE_FAILED", "reason": "rung-1 gate failed; rungs 2-4 not run"}
+            return out
+
+        # Rungs 3 + 4: nested top-k positions chosen once per pair from the all-layer capture.
+        sets = {"all": all_layers, **ladder_layer_sets(L)}
+        rung_names = [(f"joint_all_k{k}_rope", "all", k) for k in ks] + \
+                     [(f"joint_{s}_k{ks[0]}_rope", s, ks[0]) for s in ("half", "xi4", "mid5", "late5")]
+        dk: dict[str, dict[str, dict[str, float]]] = {name: {} for name, _s, _k in rung_names}
+        kept: dict[str, list[int]] = {name: [] for name, _s, _k in rung_names}
+        M_seen: list[int] = []
+        out["positions"] = {}
+        with rt.burst():
+            for p in pairs:
+                kv = {w: capture(reader, p.family, w) for w in ("A", "B")}
+                M = kv["A"][1]
+                if kv["B"][1] != M:
+                    raise ValueError(f"{p.family}: prefix lengths differ between worlds")
+                sal = torch.stack([v.float().norm(dim=-1).mean(1)[0] for w in ("A", "B")
+                                   for _k, v in kv[w][0].values()]).mean(0)  # [M]
+                order = torch.argsort(sal, descending=True, stable=True).cpu()
+                pos = {k: torch.sort(order[:min(k, M)]).values for k in ks}  # nested by construction
+                diff = (ids[p.family]["A"]["pre"][0] != ids[p.family]["B"]["pre"][0]).nonzero().squeeze(1).cpu()
+                out["positions"][p.family] = {"prefix_len": int(M), "diff_positions": diff.tolist(),
+                                              **{f"k{k}": pos[k].tolist() for k in ks},
+                                              **{f"diff_covered_k{k}": bool(torch.isin(diff, pos[k]).all()) for k in ks}}
+                M_seen += [M, M]
+                for name, s, k in rung_names:
+                    dk[name][p.family] = {}
+                    for w in ("A", "B"):
+                        mem = _joint_memory(kv[w][0], M, sets[s], pos[k])
+                        rt.checkpoint(f"{name}_{p.family}_{w}")  # a watchdog trip stops before the next forward
+                        dk[name][p.family][w] = _delta_of(_last_logits(reader, ids[p.family][w]["suf"], mem),
+                                                          *tid[p.family])
+                        kept[name].append(int(pos[k].numel()))
+                del kv
+                rt.breathe()
+        mean_M = float(np.mean(M_seen))
+        for name, s, k in rung_names:
+            n_att = len(sets[s])
+            out["rungs"][name] = _rung_report(dk[name], pairs, attach_layers=list(sets[s]), k=k,
+                                              kv_compression_ratio=(L * mean_M) / (n_att * float(np.mean(kept[name]))))
+        out["heldout_diff_coverage"] = {f"k{k}": float(np.mean([out["positions"][p.family][f"diff_covered_k{k}"]
+                                                                for p in held])) if held else None for k in ks}
+    finally:
+        reader.remove_hooks()
+
+    # Rung 2: unrotated memory keys (ablation), a fresh reader so the rope mode is a constructor constant.
+    reader = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                               memory_rope_mode="none").eval()
+    try:
+        d2: dict[str, dict[str, float]] = {}
+        with rt.burst():
+            for p in pairs:
+                d2[p.family] = {}
+                for w in ("A", "B"):
+                    kv, M = capture(reader, p.family, w)
+                    rt.checkpoint(f"rung2_{p.family}_{w}")
+                    d2[p.family][w] = _delta_of(_last_logits(reader, ids[p.family][w]["suf"],
+                                                             _joint_memory(kv, M, all_layers)), *tid[p.family])
+                rt.breathe()
+        out["rungs"]["joint_all_full_unrotated_mem_k"] = _rung_report(d2, pairs, attach_layers=list(all_layers),
+                                                                      k="full", kv_compression_ratio=1.0)
+    finally:
+        reader.remove_hooks()
+        caps.clear()  # release the captured K/V before the caller frees the donor
+    order = ["oracle_text", "joint_all_full_rope", "joint_all_full_unrotated_mem_k"] + [n for n, _s, _k in rung_names]
+    out["rungs"] = {n: out["rungs"][n] for n in order}
+    out["verdict"] = {"overall": "LADDER_COMPLETE",
+                      "oracle_gate_passed": out["rungs"]["oracle_text"]["oracle_two_choice_solvability"]["passed"],
+                      "rungs_meeting_swap_rule_heldout": [n for n in order[1:]
+                                                          if out["rungs"][n].get("heldout", {}).get("meets_swap_rule")]}
+    return out
+
+
+def _tiny_donor(num_layers: int = 4, vocab: int = 4096):
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    torch.manual_seed(0)
+    cfg = Qwen3Config(hidden_size=64, intermediate_size=128, num_hidden_layers=num_layers, num_attention_heads=4,
+                      num_key_value_heads=2, head_dim=16, vocab_size=vocab, max_position_embeddings=128,
+                      pad_token_id=0, bos_token_id=1, eos_token_id=2, tie_word_embeddings=False)
+    return Qwen3ForCausalLM(cfg).eval()
+
+
+def run_ladder_smoke_tiny(pairs: Sequence[SwapPair] | None = None) -> dict[str, Any]:
+    """Ladder on a tiny synthetic FP32 Qwen3 (CPU) + 48/48 slicing on PAIRS (and the cached Qwen3 tokenizer if present)."""
+    t0 = time.perf_counter()
+    vocab = 4096
+    tok = WordHashTokenizer(vocab)
+    res = run_ladder(_tiny_donor(vocab=vocab), tok.encode, PAIRS if pairs is None else pairs, ks=(8, 4))
+    res["slicing_all_pairs"] = slicing_report(tok.encode, PAIRS)
+    res["qwen_tokenizer_slicing"] = None
+    model_dir = _discover("Qwen--Qwen3-1.7B")
+    if model_dir is not None:
+        try:
+            from transformers import AutoTokenizer
+            qt = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+            res["qwen_tokenizer_slicing"] = slicing_report(lambda t: qt.encode(t, add_special_tokens=False), PAIRS)
+        except Exception as exc:  # tokenizer cache incomplete: report, never fail the CPU smoke on it
+            res["qwen_tokenizer_slicing"] = {"error": f"{type(exc).__name__}: {exc}"}
     res["seconds"] = time.perf_counter() - t0
     return res
 
@@ -792,14 +1151,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--model-dir", type=Path, default=None, help="local Qwen3 snapshot (default: cached Qwen3-1.7B)")
     ap.add_argument("--encoder-dir", type=Path, default=None,
                     help="local Qwen3-Embedding-0.6B snapshot (default: cached; always runs on CPU)")
+    ap.add_argument("--mode", choices=("swap", "ladder"), default="swap",
+                    help="swap: Gate-3 content-swap protocol (default); ladder: joint-attention diagnostic ladder")
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     ap.add_argument("--keep-slots", type=int, default=16)
     ap.add_argument("--ridge-lambda", type=float, default=1e-2)
     ap.add_argument("--diag-rope-delta", type=int, default=None, help="extra diagnostic native arm with RoPE offset")
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--equiv-tol", type=float, default=None,
+                    help="ladder rung-1 max |logit diff| tolerance (default 1e-3 FP32, 0.25 otherwise)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help=f"result JSON (default {DEFAULT_OUT.name} for swap, {DEFAULT_LADDER_OUT.name} for ladder)")
     ap.add_argument("--smoke-tiny", action="store_true", help="tiny synthetic CPU check, no model loads")
     args = ap.parse_args(argv)
+    if args.out is None:
+        args.out = DEFAULT_LADDER_OUT if args.mode == "ladder" else DEFAULT_OUT
 
+    if args.mode == "ladder":
+        return _main_ladder(args)
     if args.smoke_tiny:
         res = run_smoke_tiny()
         print(json.dumps({"seconds": round(res["seconds"], 3), "validation": res["validation"],
@@ -883,6 +1251,78 @@ def main(argv: Sequence[str] | None = None) -> int:
                for k, v in res["arms"].items()}
     print(json.dumps({"oracle_two_choice_solvability": res["oracle_text"]["oracle_two_choice_solvability"],
                       "arms": summary, "verdict": res["verdict"], "out": str(args.out)}, indent=2))
+    return 0
+
+
+def _ladder_summary(res: dict[str, Any]) -> dict[str, Any]:
+    keys = ("flips", "anti_flips", "ties", "n", "p_value_nontie", "paired_acc", "mean_margin_shift", "meets_swap_rule")
+    return {"slicing": res["slicing"], "equivalence": {k: v for k, v in res["equivalence"].items() if k != "frame_diagnostic"},
+            "rungs": {name: {"kv_compression_ratio": r.get("kv_compression_ratio"),
+                             "heldout": {k: r["heldout"][k] for k in keys} if "heldout" in r else None}
+                      for name, r in res["rungs"].items()},
+            "heldout_diff_coverage": res.get("heldout_diff_coverage"), "verdict": res["verdict"]}
+
+
+def _main_ladder(args: argparse.Namespace) -> int:
+    """Ladder mode: native KV only, so no encoder is loaded (one model, cooler and faster)."""
+    if args.equiv_tol is not None:
+        _check_equiv_tol(args.equiv_tol)  # fail closed before any smoke, model load or GPU lease
+    if args.smoke_tiny:
+        res = run_ladder_smoke_tiny()
+        print(json.dumps({"seconds": round(res["seconds"], 3), "slicing_all_pairs": res["slicing_all_pairs"],
+                          "qwen_tokenizer_slicing": res["qwen_tokenizer_slicing"], **_ladder_summary(res)}, indent=2))
+        return 0
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = args.model_dir or _discover("Qwen--Qwen3-1.7B")
+    if model_dir is None:
+        raise SystemExit("--model-dir is required (no cached default found)")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda requested but CUDA is unavailable")
+    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    encode = lambda s: tok.encode(s, add_special_tokens=False)
+    report = validate_pairs(PAIRS, encode)
+    if report["token_problems"]:
+        raise SystemExit("pair tokenization problems:\n  " + "\n  ".join(report["token_problems"]))
+    sl = slicing_report(encode, PAIRS)
+    if sl["problems"] or sl["n_exact"] != sl["n"]:
+        raise SystemExit(f"token-exact prefix/suffix slicing failed: {sl}")
+    session = (gpu_session(f"Gate-3 joint ladder ({Path(model_dir).parent.parent.name})")
+               if args.device == "cuda" else contextlib.nullcontext(None))
+    with session as admit:
+        dtype = torch.bfloat16 if args.device == "cuda" else torch.float32
+
+        def _donor_work() -> dict[str, Any]:
+            base = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype, local_files_only=True).eval()
+            try:
+                n_params = sum(p.numel() for p in base.parameters())
+                runtime = _Runtime(args.device, None if admit is None else admit(n_params))
+                if args.device == "cuda":
+                    with runtime.burst():
+                        base = base.to("cuda")
+                t0 = time.perf_counter()
+                res = run_ladder(base, encode, PAIRS, equiv_tol=args.equiv_tol, runtime=runtime)
+                res["config"] = {"model_dir": str(model_dir), "device": args.device, "dtype": str(dtype),
+                                 "n_params": int(n_params), "ks": list(LADDER_KS), "validation": report,
+                                 "seconds": time.perf_counter() - t0}
+                return res
+            except BaseException as exc:
+                _clear_exc_chain(exc)
+                raise
+            finally:
+                base = None  # readers inside run_ladder already restored self_attn.forward
+
+        try:
+            res = _donor_work()
+        finally:
+            gc.collect()
+            if args.device == "cuda":
+                torch.cuda.empty_cache()  # before the session releases the lease and .gpu_job.lock
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    print(json.dumps({**_ladder_summary(res), "out": str(args.out)}, indent=2))
     return 0
 
 
