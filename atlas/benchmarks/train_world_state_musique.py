@@ -9,9 +9,11 @@ pools share none with any dev pool (train pools may overlap each other). Model i
 `title + "\\n" + text` passages and the question text: answers, decompositions, support flags
 and per-question candidate membership never reach an encoder or model.
 
-Five arms at exact budget B: joint_set (slot_interact, B witnesses), single_mixture,
-pooled_G (no slot interaction), flat_dense (cosine top-B over D), bm25 (Okapi over the same
-pool). The three learned arms start from cloned identical weights and see the same pool order.
+Six arms at exact budget B: joint_set (slot_interact, B witnesses), single_mixture,
+pooled_G (no slot interaction, but still corpus-wide passes), independent_source (per-title
+two-pass G/P with a fixed row-count-weighted slotwise G mean), flat_dense (cosine top-B over D),
+and bm25 (Okapi over the same pool). The four learned arms start from cloned identical weights
+and see the same pool order.
 Primary evaluation disables null selection so every arm returns exactly B unique handles;
 native abstention is reported separately. Causal/serving controls on joint_set: avg_mix,
 swapped_G, zeroed_G, shuffled_pool, fp16_artifact (NumPy route from a persisted
@@ -51,6 +53,7 @@ from atlas.embed import (
     discover_default_qwen_embedding_snapshot,
 )
 from atlas.world_state import (
+    CompiledWorldState,
     FORMAT,
     SetWitnessRouter,
     WorldStateArtifact,
@@ -58,6 +61,7 @@ from atlas.world_state import (
     assign_witnesses,
     export_numpy_router,
     grouped_step_gradients,
+    hungarian_set_loss,
     module_digest,
 )
 
@@ -77,8 +81,8 @@ P_REACH_RULE = "gold handle has nonzero FP16 posting mass (sum_l P_val[i, l] > 0
 REF_RE = re.compile(r"#(\d+)")
 METRICS = ("all_support_hit_at_B", "support_recall_at_B", "depth_ge_2_recall",
            "zero_overlap_recall", "bridge_intersection_recall")
-LEARNED = ("joint_set", "single_mixture", "pooled_G")
-COMPARATORS = ("single_mixture", "pooled_G", "flat_dense", "bm25")
+LEARNED = ("joint_set", "single_mixture", "pooled_G", "independent_source")
+COMPARATORS = ("single_mixture", "pooled_G", "independent_source", "flat_dense", "bm25")
 
 
 def _norm(s: str) -> str:
@@ -247,6 +251,14 @@ class Pool:
     @property
     def bodies(self) -> set[str]:
         return {k[1] for k in self.keys}
+
+
+def _source_rows(pool: Pool) -> list[torch.Tensor]:
+    """Rows grouped by normalized MuSiQue title, the dataset's source identity."""
+    by_title: dict[str, list[int]] = {}
+    for row, (title, _) in enumerate(pool.keys):
+        by_title.setdefault(title, []).append(row)
+    return [torch.as_tensor(by_title[title], dtype=torch.long) for title in sorted(by_title)]
 
 
 def _content_tokens(text: str, stop: set[str]) -> list[str]:
@@ -419,6 +431,7 @@ def _init_arms(dim: int, args: argparse.Namespace) -> dict[str, tuple[WorldState
             "joint_set": (comp, router),
             "single_mixture": (copy.deepcopy(comp), single),
             "pooled_G": (pooled, copy.deepcopy(router)),
+            "independent_source": (copy.deepcopy(comp), copy.deepcopy(router)),
         }
         ref_c, ref_r = comp.state_dict(), router.state_dict()
         for name, (c, r) in arms.items():
@@ -431,8 +444,74 @@ def _init_arms(dim: int, args: argparse.Namespace) -> dict[str, tuple[WorldState
         return arms
 
 
+def _compile_factorized(
+    comp: WorldStateCompiler,
+    D: torch.Tensor,
+    source_rows: Sequence[torch.Tensor],
+    chunk_size: int,
+    *,
+    checkpoint_chunks: bool = False,
+) -> tuple[CompiledWorldState, list[CompiledWorldState], torch.Tensor, list[int], list[float]]:
+    """Compile each title independently; pool G only after each source's G/P is complete.
+
+    The shared compiler weights and slot identities are retained. G uses a fixed
+    row-count-weighted slotwise mean; every P row is still computed from its own source's
+    G, so no other source can alter that row's posting assignment.
+    """
+    groups = [torch.as_tensor(rows, dtype=torch.long, device=D.device).reshape(-1) for rows in source_rows]
+    if not groups or any(rows.numel() == 0 for rows in groups):
+        raise ValueError("factorized compilation needs nonempty source groups")
+    row_cat = torch.cat(groups)
+    expected = torch.arange(D.shape[0], dtype=torch.long, device=D.device)
+    if row_cat.numel() != D.shape[0] or not torch.equal(torch.sort(row_cat).values, expected):
+        raise ValueError("source groups must partition the D rows exactly once")
+
+    parts = [
+        comp.compile(D.index_select(0, rows), chunk_size, checkpoint_chunks=checkpoint_chunks)
+        for rows in groups
+    ]
+    lengths = [int(rows.numel()) for rows in groups]
+    weights = [n / D.shape[0] for n in lengths]
+    G = sum((part.G * weight for part, weight in zip(parts, weights)), torch.zeros_like(parts[0].G))
+    order = torch.argsort(row_cat)
+    P_idx = torch.cat([part.P_idx for part in parts], dim=0).index_select(0, order)
+    P_val = torch.cat([part.P_val for part in parts], dim=0).index_select(0, order)
+    return CompiledWorldState(G, P_idx, P_val), parts, order, lengths, weights
+
+
+def _factorized_grouped_step_gradients(
+    comp: WorldStateCompiler,
+    router: SetWitnessRouter,
+    D: torch.Tensor,
+    source_rows: Sequence[torch.Tensor],
+    questions: Sequence[tuple[torch.Tensor, Sequence[Sequence[int]]]],
+    *,
+    chunk_size: int,
+) -> list[float]:
+    """Train a factorized source compiler with the same shared-pool grouped objective."""
+    compiled, parts, order, lengths, weights = _compile_factorized(comp, D, source_rows, chunk_size)
+    G_leaf = compiled.G.detach().requires_grad_(True)
+    P_val_leaf = compiled.P_val.detach().requires_grad_(True)
+    losses: list[float] = []
+    for q, groups in questions:
+        alpha, null = router(q, G_leaf)
+        loss = hungarian_set_loss(router.handle_logits(alpha, compiled.P_idx, P_val_leaf), null, groups)
+        loss.backward()
+        losses.append(float(loss.detach()))
+
+    G_cot = G_leaf.grad if G_leaf.grad is not None else torch.zeros_like(G_leaf)
+    P_cot = P_val_leaf.grad if P_val_leaf.grad is not None else torch.zeros_like(P_val_leaf)
+    cat_cot = P_cot.index_select(0, torch.argsort(order))
+    P_cots = list(torch.split(cat_cot, lengths, dim=0))
+    outputs = [part.G for part in parts] + [part.P_val for part in parts]
+    cotangents = [G_cot * weight for weight in weights] + P_cots
+    torch.autograd.backward(outputs, cotangents)
+    return losses
+
+
 def _train(
-    comp: WorldStateCompiler, router: SetWitnessRouter, data: Sequence[tuple[torch.Tensor, list]], args: argparse.Namespace,
+    comp: WorldStateCompiler, router: SetWitnessRouter, data: Sequence[tuple[torch.Tensor, list, list[torch.Tensor]]],
+    args: argparse.Namespace, *, factorized: bool = False,
 ) -> list[float]:
     params = list(comp.parameters()) + list(router.parameters())
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
@@ -442,9 +521,14 @@ def _train(
         order = np.random.default_rng(args.seed + epoch).permutation(len(data))  # identical across arms
         losses: list[float] = []
         for i in order:
-            D, questions = data[i]
+            D, questions, source_rows = data[i]
             opt.zero_grad(set_to_none=True)
-            losses += grouped_step_gradients(comp, router, D, questions, chunk_size=args.chunk_size)
+            if factorized:
+                losses += _factorized_grouped_step_gradients(
+                    comp, router, D, source_rows, questions, chunk_size=args.chunk_size
+                )
+            else:
+                losses += grouped_step_gradients(comp, router, D, questions, chunk_size=args.chunk_size)
             torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
             opt.step()
         curve.append(float(np.mean(losses)))
@@ -457,7 +541,7 @@ def _train(
 
 @torch.no_grad()
 def _route(router: SetWitnessRouter, q: torch.Tensor, G: torch.Tensor, Pi: torch.Tensor, Pv: torch.Tensor, B: int,
-           native: bool = False) -> tuple[np.ndarray, Any, np.ndarray]:
+           native: bool = False) -> tuple[np.ndarray, Any, np.ndarray, np.ndarray]:
     alpha, null = router(q, G)
     s = router.handle_logits(alpha, Pi, Pv).cpu().numpy()
     prim = assign_witnesses(s, np.full(B, NULL_DISABLED))
@@ -530,7 +614,7 @@ def _verdict(cis: dict[str, dict[str, Any]], bridge_contributing_pools: int) -> 
         if r["delta"] is None or r["delta"] < ADVANCE_MARGIN or r["ci95"][0] <= 0:
             advance = False
             reasons.append(f"all_support vs {c}: delta={r['delta']}, ci95={r['ci95']} (need >= {ADVANCE_MARGIN} and lower > 0)")
-    for c in ("flat_dense", "bm25"):
+    for c in ("flat_dense", "bm25", "independent_source"):
         r = cis[c]["bridge_intersection_recall"]
         if r["ci95"] is None or r["ci95"][0] <= 0:
             advance = False
@@ -540,7 +624,7 @@ def _verdict(cis: dict[str, dict[str, Any]], bridge_contributing_pools: int) -> 
     no_gain = all(r["delta"] is not None and r["delta"] <= 0 for r in base)
     verdict = "ADVANCE" if advance else ("KILL/DIAGNOSE" if worse or no_gain else "INCONCLUSIVE")
     rule = (f"ADVANCE iff joint_set beats every comparator {list(COMPARATORS)} by >= {ADVANCE_MARGIN} all-support hit@B "
-            "with lower 95% CI > 0 AND bridge_intersection lower 95% CI > 0 vs flat_dense and bm25 AND >= "
+            "with lower 95% CI > 0 AND bridge_intersection lower 95% CI > 0 vs flat_dense, bm25, and independent_source AND >= "
             f"{MIN_BRIDGE_POOLS} dev pools contribute bridge_intersection denominators; KILL/DIAGNOSE iff "
             "all-support upper 95% CI < 0 vs flat_dense or bm25, or point delta <= 0 vs both; else INCONCLUSIVE")
     return {"verdict": verdict, "rule": rule, "failed_conditions": reasons}
@@ -590,6 +674,12 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
     train_qs, train_skips = _load_split(train_path)
     dev_groups = _pack(_ranked_by_hop(dev_qs), args.n_dev_pools, set(), set(), set(), "dev", True)
     dev_pools = [_build_pool(f"dev-{i:03d}", g, stop) for i, g in enumerate(dev_groups)]
+    dev_gold_source_counts = [
+        [len({pool.keys[row][0] for row in gold}) for gold in pool.gold]
+        for pool in dev_pools
+    ]
+    if any(count < 2 for pool_counts in dev_gold_source_counts for count in pool_counts):
+        raise AssertionError("every dev question must require support from at least two distinct normalized titles")
     dev_t = set().union(*(p.titles for p in dev_pools))
     dev_b = set().union(*(p.bodies for p in dev_pools))
     dev_qt = {q.norm_text for g in dev_groups for q in g}
@@ -613,23 +703,23 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
     if hasattr(encoder, "close") and getattr(encoder, "_model", None) is not None:
         encoder.close()
 
-    def tensors(pool: Pool) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    def tensors(pool: Pool) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
         D = torch.from_numpy(np.stack([pvec[_sha256_text(t)] for t in pool.texts]))
-        return D, [torch.from_numpy(qvec[_sha256_text(t)]) for t in pool.qtexts]
+        return D, [torch.from_numpy(qvec[_sha256_text(t)]) for t in pool.qtexts], _source_rows(pool)
 
     train_data = []
     for p in train_pools:
-        D, qs = tensors(p)
-        train_data.append((D, [(q, [[g] for g in gold]) for q, gold in zip(qs, p.gold)]))
+        D, qs, source_rows = tensors(p)
+        train_data.append((D, [(q, [[g] for g in gold]) for q, gold in zip(qs, p.gold)], source_rows))
     dev_tensors = [tensors(p) for p in dev_pools]
 
-    # -- train the three learned arms from identical initial weights
+    # -- train all learned arms from identical initial weights
     arms = _init_arms(dim, args)
     init_digest = {k: (module_digest(c), module_digest(r)) for k, (c, r) in arms.items()}
     curves, train_s = {}, {}
     for name, (comp, router) in arms.items():
         t0 = time.perf_counter()
-        curves[name] = _train(comp, router, train_data, args)
+        curves[name] = _train(comp, router, train_data, args, factorized=name == "independent_source")
         train_s[name] = time.perf_counter() - t0
 
     # -- evaluate
@@ -643,10 +733,13 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
     for name, (comp, router) in arms.items():
         retrieved[name], route_ms[name], compile_ms[name], compiled[name] = [], [], [], []
         n_ret, n_abs = [], []
-        for p, (D, qs) in enumerate(dev_tensors):
+        for p, (D, qs, source_rows) in enumerate(dev_tensors):
             t0 = time.perf_counter()
             with torch.no_grad():
-                cws = comp.compile(D, args.chunk_size)
+                cws = (
+                    _compile_factorized(comp, D, source_rows, args.chunk_size)[0]
+                    if name == "independent_source" else comp.compile(D, args.chunk_size)
+                )
             compile_ms[name].append(time.perf_counter() - t0)
             compiled[name].append(cws)
             rows_p = []
@@ -665,7 +758,7 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
                         "questions_with_any_abstain": float(np.mean(np.asarray(n_abs) > 0))}
     for name in ("flat_dense", "bm25"):
         retrieved[name], route_ms[name] = [], []
-        for pool, (D, qs) in zip(dev_pools, dev_tensors):
+        for pool, (D, qs, _) in zip(dev_pools, dev_tensors):
             Dn = D.numpy()
             Dn = Dn / np.maximum(np.linalg.norm(Dn, axis=1, keepdims=True), 1e-12)
             bm = _BM25(pool.texts, stop) if name == "bm25" else None
@@ -690,7 +783,7 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
     p_reach, slot_reach = [], []
     nrouter = export_numpy_router(router)
     rng = np.random.default_rng(args.seed + 7)
-    for p, (pool, (D, qs)) in enumerate(zip(dev_pools, dev_tensors)):
+    for p, (pool, (D, qs, _)) in enumerate(zip(dev_pools, dev_tensors)):
         G, Pi, Pv = compiled["joint_set"][p]
         G_swap = compiled["joint_set"][(p + 1) % n_dev].G
         perm = rng.permutation(D.shape[0])
@@ -777,6 +870,12 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
             "primary_null": NULL_DISABLED, "bm25": {"k1": BM25_K1, "b": BM25_B, "idf": "log(1 + (N - df + .5)/(df + .5))"},
             "bootstrap": {"unit": "dev pool", "resamples": N_BOOT, "paired": True, "ci": "percentile 95%"},
             "activated_slot_rule": ACTIVATED_SLOT_RULE, "p_reach_rule": P_REACH_RULE,
+            "independent_source_control": {
+                "source_key": "normalized MuSiQue title",
+                "compiler": "run both passes independently per title with shared weights; compute each P row from its own source G",
+                "G_aggregate": "fixed slotwise mean weighted by source handle count, applied only after per-source G/P compilation",
+                "stored_bytes_and_reader_budget": "same K, L, reader, and exact B as joint_set",
+            },
             "model_inputs": "passage retriever inputs + question text only (no answers, decompositions, flags, membership)",
         },
         "args": vars(args),
@@ -786,14 +885,19 @@ def _run_cpu(args: argparse.Namespace) -> dict[str, Any]:
             "parsed": {"train": len(train_qs), "dev": len(dev_qs)}, "skipped": {"train": train_skips, "dev": dev_skips},
             "pool_manifest_sha256": manifest_sha, "overlap_audit": audit, "pack_s": pack_s,
             "pools": [{"pool_id": p.pool_id, "n_handles": len(p.texts), "n_candidates": p.n_candidates,
-                       "qids": p.qids, "gold_rows": p.gold, "depth": p.depth, "zero_overlap": p.zero_overlap}
-                      for p in dev_pools],
+                       "qids": p.qids, "gold_rows": p.gold, "gold_distinct_title_counts": dev_gold_source_counts[i],
+                       "depth": p.depth, "zero_overlap": p.zero_overlap}
+                      for i, p in enumerate(dev_pools)],
             "train_pool_handles": {"mean": float(np.mean([len(p.texts) for p in train_pools])),
                                    "min": min(len(p.texts) for p in train_pools), "max": max(len(p.texts) for p in train_pools)},
         },
         "embedding": {**binding, "encoder": args.encoder, **embed_timing},
         "training": {"init_digests_compiler_router": init_digest, "loss_curves": curves, "train_s": train_s,
-                     "steps_per_arm": args.epochs * len(train_pools)},
+                     "steps_per_arm": args.epochs * len(train_pools),
+                     "independent_source_compile_calls": {
+                         "train": args.epochs * sum(len(groups) for _, _, groups in train_data),
+                         "dev": sum(len(source_rows) for _, _, source_rows in dev_tensors),
+                     }},
         "timing": {"compile_per_pool": {k: _ms(v) for k, v in compile_ms.items()},
                    "warm_route_per_query": {k: _ms(v) for k, v in route_ms.items()}},
         "arms": {k: _summary(tallies[k]) for k in (*LEARNED, "flat_dense", "bm25")},
