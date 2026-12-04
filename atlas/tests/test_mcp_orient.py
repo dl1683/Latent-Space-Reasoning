@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import queue
@@ -41,6 +42,7 @@ class _MockTier1Backend:
         self.used_items = ["block-7"]
         self.raw_source_reads = 0
         self.fallback = False
+        self.force_partial = False
 
     def orient(self, query: str, *, k: int, hop2_quota: int, max_per_source: int):
         self.calls += 1
@@ -50,6 +52,8 @@ class _MockTier1Backend:
             self.reader.read(query)
             reader_invocations = 1
         result = self.atlas.orient(query, k=k, max_per_source=max_per_source)
+        if self.force_partial:
+            result = replace(result, partial=True)
         return result, {
             "actual_backend": "mock_prerope",
             "source_manifest_id": "manifest-sha256:fixture",
@@ -118,6 +122,16 @@ class McpOrientTests(unittest.TestCase):
             self.assertEqual(records[1]["run_totals"]["no_memory_calls"], 1)
             self.assertEqual(records[2]["run_totals"]["raw_source_reads"], 1)
             self.assertNotIn("refund within thirty days", receipt_path.read_text(encoding="utf-8"))
+
+            # A backend result marked partial cannot retain an `ok` memory status or success receipt.
+            backend.raw_source_reads = 0
+            backend.force_partial = True
+            fourth = server.call_orient({"query": "summarize the policy", "k": 2})
+            self.assertEqual(fourth["structuredContent"]["tier1_memory_status"], "partial_memory")
+            self.assertTrue(fourth["structuredContent"]["partial"])
+            record = json.loads(receipt_path.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertFalse(record["native_memory_success"])
+            self.assertEqual(record["memory_status"], "partial_memory")
 
     def test_tier1_mode_requires_a_persistent_receipt(self) -> None:
         atlas = self._atlas()

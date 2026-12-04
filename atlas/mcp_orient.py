@@ -242,6 +242,8 @@ class OrientServer:
                 tier1_memory_status = "no_memory"
             elif tier1_receipt["used_items"] and tier1_receipt["reader_invocations"] == 0:
                 tier1_memory_status = "reader_not_invoked"
+            if result_partial and tier1_memory_status == "ok":
+                tier1_memory_status = "partial_memory"
             if tier1_receipt["fallback"] and tier1_memory_status == "ok":
                 tier1_memory_status = "fallback"
             if tier1_receipt["raw_source_reads"] > 0:
