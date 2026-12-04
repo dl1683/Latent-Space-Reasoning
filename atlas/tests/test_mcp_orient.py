@@ -403,7 +403,6 @@ class EvidenceSetTests(unittest.TestCase):
         return atlas
 
     def test_vectorized_bm25_matches_reference_and_excludes_tombstones(self) -> None:
-        import numpy as np
         from atlas.chunk import tokenize_generic
         from atlas.engine import _BinaryBM25
 

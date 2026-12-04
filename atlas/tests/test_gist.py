@@ -82,10 +82,6 @@ def _gm(seed: int = 0, *, fingerprint: str = FP, n_slots: int = 64, randomize_b:
     return gm
 
 
-def _ids(gm, text):
-    return torch.tensor([gm.sink_ids + gm.token_ids(text)])
-
-
 class LoRAToggleTests(unittest.TestCase):
     def test_lora_off_and_memory_off_are_bit_identical_to_base(self) -> None:
         model = _tiny_model(0)

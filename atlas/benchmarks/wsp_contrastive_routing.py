@@ -184,8 +184,6 @@ def main() -> int:
     # Centered baseline (using train mu_tr for strict zero leakage!)
     Z_ev_c = Z_ev - m_dir.mu[None, :]
     Z_ev_c /= np.maximum(np.linalg.norm(Z_ev_c, axis=1, keepdims=True), 1e-12)
-    Z_ev_w = (Z_ev - m_dir.mu[None, :]) @ m_dir.W0.T
-    Z_ev_rand_s = (Z_ev - m_dir.mu[None, :]) @ W_src_rand.T
 
     # Hard-negative win rate on held-out eval pairs (does h2 beat closest topical distractor?)
     S_ev_base = Z_ev_c @ Z_ev_c.T

@@ -233,7 +233,6 @@ def main() -> int:
 
     B = args.open_budget
     B1 = B // 2
-    B2 = B - B1
 
     # Stage 1 (CPU): Compute exact opened span IDs per arm at matched open budget B=6
     # Harness verifies sha256 itself on every Atlas pointer!

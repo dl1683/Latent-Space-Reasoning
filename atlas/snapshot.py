@@ -936,25 +936,6 @@ class AtlasSnapshot:
             return {}
         return dict(zip(self._adj_dst[uid, :k].tolist(), self._adj_w[uid, :k].tolist()))
 
-    def row_provider(self) -> Mapping[int, Mapping[int, float]]:
-        """Lazy Mapping wrapper compatible with atlas_transport.diffuse()."""
-        snap = self
-
-        class _LazyRows(Mapping[int, Mapping[int, float]]):
-            def __getitem__(self, key: int) -> Mapping[int, float]:
-                return snap.get_row(key)
-
-            def get(self, key: int, default: Any = None) -> Any:
-                return snap.get_row(key)
-
-            def __iter__(self):
-                raise RuntimeError("full-graph iteration is forbidden on lazy row provider")
-
-            def __len__(self) -> int:
-                return snap._n_active
-
-        return _LazyRows()
-
     def _write_base_row(self, uid: int, row: Mapping[int, float]) -> None:
         self._own("_adj_dst", "_adj_w", "_adj_len")
         k = len(row)
@@ -1274,18 +1255,6 @@ class AtlasSnapshot:
     # ------------------------------------------------------------------
     # Continuous Maintenance: maintain() — grow, edit, withdraw, enrich
     # ------------------------------------------------------------------
-
-    def _ensure_writable(self) -> None:
-        """Detach read-only memory maps before the first in-place mutation."""
-        for name in (
-            "_active", "_X", "_Zb", "_p_src", "_p_ver", "_p_b0", "_p_b1", "_p_lstart",
-            "_p_lend", "_p_sha", "_p_epoch", "_p_dv", "_mv_off", "_mvq", "_mvs", "_sig_off",
-            "_sig_tid", "_sig_w", "_tok_off", "_tok_tid", "_adj_dst", "_adj_w", "_adj_len",
-        ):
-            arr = getattr(self, name)
-            if not arr.flags.writeable:
-                setattr(self, name, np.array(arr))
-                self._shared.discard(name)
 
     def maintain(
         self,
@@ -2108,6 +2077,3 @@ class _FrozenSnapshot(AtlasSnapshot):
 
     def _name_table_lens(self) -> tuple[int, int, int]:
         return self._frozen_vocab_len, self._frozen_src_len, self._frozen_ver_len
-
-    def _ensure_writable(self) -> None:
-        raise TypeError("frozen AtlasSnapshot views are read-only")

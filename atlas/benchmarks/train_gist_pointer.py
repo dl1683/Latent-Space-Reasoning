@@ -42,7 +42,6 @@ from atlas.benchmarks.train_gist_memory import (
     BURST_FILL,
     MAX_BURST_S,
     MODELS,
-    RECEIPT_LIMIT,
     RUNS_DIR,
     UNIT_TOKENS,
     _CHAINS,

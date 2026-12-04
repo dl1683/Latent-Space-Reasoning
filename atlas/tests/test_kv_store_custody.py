@@ -8,7 +8,6 @@ import threading
 import unittest
 from unittest import mock
 
-import numpy as np
 import torch
 
 from atlas import kv_reader

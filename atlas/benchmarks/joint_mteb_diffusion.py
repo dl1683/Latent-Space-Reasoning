@@ -28,10 +28,8 @@ import numpy as np
 from atlas.transport import Transport, diffuse, select_candidates
 from atlas.benchmarks.joint_mteb_router import (
     DATASET_REVISIONS,
-    Query,
     VerifiedSourceOpen,
     _load_joint_inputs,
-    _metrics,
     _normalize_rows,
     _paired_comparison,
     _read_jsonl,
@@ -428,7 +426,6 @@ def run(cache_dir: Path, hub_cache: Path, *, seed: int = 481516) -> dict[str, An
         dense_seed_scores = np.zeros(document_count, dtype=np.float32)
         dense_seed_scores[candidate_ids] = centroid_scores
         dense_seed_weights = _seed_weights(seed_ids, dense_seed_scores)
-        seed_set = set(map(int, seed_ids))
         seed_candidate_rows.append(int(candidate_ids.size))
 
         bm25_started = time.perf_counter()

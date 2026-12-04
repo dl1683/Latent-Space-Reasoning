@@ -128,7 +128,6 @@ def main() -> int:
         return float(sum(w * sv.get(t, 0.0) for t, w in su.items()))
 
     feats, labels = [], []
-    rng = np.random.default_rng(20261202)
     for qi, q in enumerate(train_q):
         # Out-of-fold asymmetric projector
         U, s, V = (U2, s2, V2) if (2 * qi) < half else (U1, s1, V1)

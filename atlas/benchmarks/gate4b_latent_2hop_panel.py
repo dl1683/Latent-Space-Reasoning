@@ -59,7 +59,6 @@ from atlas.benchmarks.native_kv_corpus_pilot import _burst
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.benchmarks.wsp_checkpoint_joint_pilot import resolve_snapshot
 from atlas.benchmarks.wsp_retrieval_head_pilot import mcnemar
-from atlas.chunk import tokenize_generic
 from atlas.embed import (
     Encoder,
     HashingEncoder,

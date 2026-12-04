@@ -70,7 +70,6 @@ def _build_sparse_rows(
     index: BM25Index, *, max_postings: int, top_k: int
 ) -> tuple[list[dict[int, float]], list[dict[str, float]], dict[str, int]]:
     """Build normalized rare-IDF signatures and deterministic sparse neighbors."""
-    n_docs = len(index.tokens_by_document)
     row_weights: list[dict[str, float]] = []
     inverted: dict[str, list[tuple[int, float]]] = defaultdict(list)
     eligible_terms = 0
@@ -282,7 +281,6 @@ def _centroid_seeds(
     candidate_scores = vectors[candidate_ids] @ query
     local_seeds = _deterministic_topk(candidate_scores, min(SEED_COUNT, candidate_ids.size))
     seed_ids = candidate_ids[local_seeds]
-    seed_scores = candidate_scores[local_seeds]
     return candidate_ids, candidate_scores, seed_ids, time.perf_counter() - started
 
 def _fit_centroid_index(
