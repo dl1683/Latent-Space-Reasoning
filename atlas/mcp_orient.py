@@ -394,7 +394,7 @@ def serve(server: OrientServer, stdin: Any, out: Any) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m atlas.mcp_orient", description=__doc__)
     ap.add_argument("--index", required=True)
-    ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "hashing", "hash"))
+    ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "hashing", "hash"))
     ap.add_argument("--default-k", type=int, default=10)
     ap.add_argument("--sig-2hop", action="store_true")
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
@@ -413,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     out = os.fdopen(proto_fd, "w", encoding="utf-8", newline="\n")
+    from .__main__ import verify_snapshot_encoder
     from .cli import _encoder
     from .engine import Atlas
 
@@ -421,6 +422,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"No atlas at {index}")
     enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder)
     atlas = Atlas.load(index, enc)
+    try:
+        verify_snapshot_encoder(atlas.snapshot, enc)
+    except ValueError as exc:
+        raise SystemExit(f"Encoder/snapshot mismatch: {exc} (fail-closed)") from exc
     backend = None
     receipt_path = Path(args.receipt_log).resolve() if args.receipt_log else None
     if receipt_path is not None and receipt_path.is_relative_to(index):

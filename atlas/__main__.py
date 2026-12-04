@@ -1,7 +1,7 @@
 """CLI entrypoint for the Latent Atlas — usable directly by Antigravity, Claude Code, Codex, or any harness.
 
 Commands:
-  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge] [--deep --kv-model <snap>]
+  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|auto] [--deep --kv-model <snap>]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
   python -m atlas info     <atlas_dir>  [--deep]
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -28,14 +29,109 @@ from .embed import (
     LocalTransformerEncoder,
     discover_default_bge_snapshot,
     discover_default_nomic_snapshot,
+    discover_default_qwen_embedding_snapshot,
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
 from .snapshot import AtlasSnapshot
 
+# Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
+QWEN_PROFILE_VERSION = "v1"
+QWEN_QUERY_PREFIX = "Instruct: Given a query, retrieve relevant passages that answer the query\nQuery: "
+QWEN_DOC_PREFIX = ""
+QWEN_MAX_LENGTH = 512
+QWEN_MODEL_SLUG = "qwen3-embedding-0.6b"
+QWEN_MAX_DIM = 1024  # native hidden size; Matryoshka truncation only
+_QWEN_ID_RE = re.compile(
+    re.escape(QWEN_MODEL_SLUG) + r":(v[0-9A-Za-z.]+):([A-Za-z0-9._-]+):d(\d+):last_token"
+)
+
+
+class _QwenProfileEncoder(LocalTransformerEncoder):
+    """LocalTransformerEncoder under the versioned Qwen profile; model_id pins profile/revision/dim/pooling."""
+
+    @property
+    def model_id(self) -> str:
+        return f"{QWEN_MODEL_SLUG}:{QWEN_PROFILE_VERSION}:{self._path.name}:d{self.dim}:last_token"
+
+
+def _validate_qwen_dim(dim: int) -> int:
+    if isinstance(dim, bool) or not isinstance(dim, int) or not 1 <= dim <= QWEN_MAX_DIM:
+        raise SystemExit(f"Qwen embedding dim must be an integer in [1, {QWEN_MAX_DIM}], got {dim!r}.")
+    return dim
+
+
+def _qwen_snapshot(revision: str | None = None) -> Path:
+    """Default cached Qwen snapshot, or the exact cached `revision` beside it. Never loads weights."""
+    default = discover_default_qwen_embedding_snapshot()
+    if default is None:
+        raise SystemExit("Local Qwen3-Embedding-0.6B snapshot not found in HF cache.")
+    if revision is None:
+        return default
+    snap = default.parent / revision
+    if revision in (".", "..") or not snap.is_dir():
+        raise SystemExit(
+            f"Qwen snapshot revision {revision!r} required by the atlas manifest is not in the local HF cache "
+            "(fail-closed; refusing to substitute another revision)."
+        )
+    return snap
+
+
+def _make_qwen_encoder(snap: Path, dim: int, device: str | None) -> Encoder:
+    return _QwenProfileEncoder(
+        snap,
+        dim=_validate_qwen_dim(dim),
+        device=device or "cpu",
+        max_length=QWEN_MAX_LENGTH,
+        doc_prefix=QWEN_DOC_PREFIX,
+        query_prefix=QWEN_QUERY_PREFIX,
+        trust_remote_code=False,
+        matryoshka=True,
+        pooling="last_token",
+    )
+
+
+def _qwen_from_manifest(enc_id: str, dim: int, device: str | None) -> Encoder:
+    m = _QWEN_ID_RE.fullmatch(enc_id)
+    if m is None:
+        raise SystemExit(f"Manifest encoder_id {enc_id!r} is not a versioned Qwen profile id (fail-closed).")
+    version, revision, id_dim = m.group(1), m.group(2), int(m.group(3))
+    if version != QWEN_PROFILE_VERSION:
+        raise SystemExit(f"Unknown Qwen profile version {version!r} in manifest (supported: {QWEN_PROFILE_VERSION!r}).")
+    if m.group(3) != str(id_dim) or f"d{m.group(3)}" != f"d{dim}":
+        raise SystemExit(f"Non-canonical or mismatched dim tag d{m.group(3)} for manifest dim={dim} (fail-closed).")
+    if id_dim != dim:
+        raise SystemExit(f"Qwen dim mismatch: manifest dim={dim} but encoder_id says d{id_dim} (fail-closed).")
+    return _make_qwen_encoder(_qwen_snapshot(revision), dim, device)
+
+
+def verify_snapshot_encoder(snap: Any, encoder: Encoder) -> None:
+    """Fail closed unless the loaded snapshot was built by exactly this encoder (id and dim)."""
+    sid, eid = str(snap.encoder_id), str(encoder.model_id)
+    legacy_hash = sid == "hash-v1" and eid.startswith("hash-v1:")
+    if sid != eid and not legacy_hash:
+        raise ValueError(f"Snapshot encoder_id {sid!r} != encoder {eid!r}")
+    if int(snap.dim) != int(encoder.dim):
+        raise ValueError(f"Snapshot dim {snap.dim} != encoder dim {encoder.dim}")
+    for name in ("_X", "_Zb", "_unit_vecs"):
+        arr = getattr(snap, name, None)
+        shape = getattr(arr, "shape", None)
+        if shape is not None and len(shape) == 2 and int(shape[1]) != int(encoder.dim):
+            raise ValueError(f"Persisted {name} width {shape[1]} != encoder dim {encoder.dim}")
+
+
+def _auto_encoder_name() -> str:
+    if discover_default_bge_snapshot() is not None:
+        return "bge"
+    if discover_default_nomic_snapshot() is not None:
+        return "nomic"
+    return "hash"
+
 
 def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> Encoder:
     dev = {} if device is None else {"device": device}
+    if name == "qwen":
+        return _make_qwen_encoder(_qwen_snapshot(), dim, device)
     if name == "hash":
         return HashingEncoder(dim=dim)
     if name == "nomic":
@@ -56,31 +152,38 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
             matryoshka=False,
             **dev,
         )
-    raise SystemExit(f"Unknown encoder '{name}' (use: hash, nomic, bge)")
+    raise SystemExit(f"Unknown encoder '{name}' (use: hash, nomic, bge, qwen)")
+
+
+def _checked(enc: Encoder, enc_id: str, dim: int) -> Encoder:
+    if enc_id and enc.model_id != enc_id:
+        raise SystemExit(f"Encoder mismatch: manifest requires {enc_id!r}, resolved {enc.model_id!r}.")
+    if enc.dim != dim:
+        raise SystemExit(f"Encoder dim mismatch: manifest dim={dim}, resolved {enc.dim}.")
+    return enc
 
 
 def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, device: str | None = None) -> Encoder:
-    import re
-
     meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
-    dim = int(meta["dim"])
+    dim = meta["dim"]
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        raise SystemExit(f"Manifest dim must be an integer, got {dim!r} (fail-closed).")
     enc_id = str(meta.get("encoder_id", ""))
+    if override == "auto":
+        override = None
+    if override == "qwen" or (override is None and "qwen" in enc_id.lower()):
+        return _qwen_from_manifest(enc_id, dim, device)
     if override:
-        enc = _make_encoder(override, dim=dim, device=device)
-        if enc_id and enc.model_id != enc_id:
-            raise SystemExit(
-                f"Encoder mismatch: manifest requires {enc_id!r}, override produced {enc.model_id!r}."
-            )
-        return enc
+        return _checked(_make_encoder(override, dim=dim, device=device), enc_id, dim)
     m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
     if m_hash:
         return HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2)))
     if enc_id == "hash-v1":
         return HashingEncoder(dim=dim)
     if "nomic" in enc_id.lower():
-        return _make_encoder("nomic", dim=dim, device=device)
+        return _checked(_make_encoder("nomic", dim=dim, device=device), enc_id, dim)
     if "bge" in enc_id.lower():
-        return _make_encoder("bge", dim=dim, device=device)
+        return _checked(_make_encoder("bge", dim=dim, device=device), enc_id, dim)
     raise SystemExit(
         f"Cannot restore encoder for manifest encoder_id={enc_id!r} (fail-closed; refusing silent HashingEncoder fallback)."
     )
@@ -218,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser("build", help="Build a fresh Latent Atlas from any directory")
     p_build.add_argument("corpus_dir", type=Path)
     p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge"), default="hash")
+    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default="hash")
     p_build.add_argument("--dim", type=int, default=256)
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
@@ -229,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("--k", type=int, default=12)
     p_orient.add_argument("--steps", type=int, default=3)
     p_orient.add_argument("--quota", type=int, default=4)
-    p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge"), default=None)
+    p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default=None)
     p_orient.add_argument("--json", action="store_true", dest="as_json")
     _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
     p_orient.add_argument("--sig-2hop", action="store_true", dest="sig_2hop",
@@ -243,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     p_maint.add_argument("--withdraw", type=str, action="append", default=[])
     p_maint.add_argument("--enrich", action="store_true")
     p_maint.add_argument("--rotate", action="store_true")
-    p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge"), default=None)
+    p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default=None)
     _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")
@@ -259,7 +362,13 @@ def main(argv: list[str] | None = None) -> int:
     kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
     if args.cmd == "build":
-        enc = _make_encoder(args.encoder, dim=args.dim)
+        if args.encoder == "auto":
+            if (args.out / "manifest.json").exists():
+                enc = _infer_encoder_from_manifest(args.out, None)
+            else:
+                enc = _make_encoder(_auto_encoder_name(), dim=args.dim)
+        else:
+            enc = _make_encoder(args.encoder, dim=args.dim)
         tier1 = args.deep or args.kv_model is not None
         if tier1:
             sources = iter_directory_sources(str(args.corpus_dir))
@@ -309,12 +418,15 @@ def main(argv: list[str] | None = None) -> int:
                 if store.fingerprint != reader.fingerprint:
                     raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
                 atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
+                verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, deep=True, hop2_quota=min(3, args.k))
             elif args.sig_2hop:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, sig_2hop=True, hop2_quota=min(3, args.k))
             else:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, steps=args.steps, transport_quota=args.quota)
         finally:
             _close_kv_reader(reader)

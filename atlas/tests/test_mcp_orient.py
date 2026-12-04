@@ -1,8 +1,11 @@
 """atlas.mcp_orient over stdio, with the raw corpus deleted before the server starts."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +19,8 @@ import threading
 import unittest
 from unittest import mock
 
-from atlas import Atlas, HashingEncoder
+from atlas import Atlas, HashingEncoder, __main__ as atlas_main
+from atlas import mcp_orient
 from atlas.mcp_orient import AtlasBackend, OrientServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -356,6 +360,166 @@ class McpOrientTests(unittest.TestCase):
             self.assertIn("result", r)
             self.assertEqual(send("ping")["result"], {})  # still alive after every error path
             self.assertIsNone(proc.poll())
+
+
+class _FakeQwenHF:
+    """Mocked transformers AutoTokenizer/AutoModel: deterministic bag-of-bytes states, zero real weights."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.model_paths: list[str] = []
+        outer = self
+
+        class Tok:
+            padding_side, pad_token_id, eos_token_id, pad_token = "left", 0, 0, "<pad>"
+
+            def __call__(self, batch, *, padding, truncation, max_length, return_tensors):
+                import torch
+
+                outer.texts.extend(batch)
+                ids = [[b + 1 for b in t.encode("utf-8")][:max_length] for t in batch]
+                width = max(len(i) for i in ids)
+                tensor = torch.tensor([[0] * (width - len(i)) + i for i in ids])
+                mask = torch.tensor([[0] * (width - len(i)) + [1] * len(i) for i in ids])
+
+                class Batch(dict):
+                    def to(self, _device):
+                        return self
+
+                return Batch(input_ids=tensor, attention_mask=mask)
+
+        class Model:
+            config = SimpleNamespace(hidden_size=1024, use_cache=False)
+
+            def to(self, _device):
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, *, input_ids, attention_mask, use_cache=False):
+                import torch
+
+                hot = torch.nn.functional.one_hot(input_ids % 1024, 1024).float() * attention_mask[..., None]
+                vec = hot.sum(dim=1) + 1e-3
+                return SimpleNamespace(last_hidden_state=vec[:, None, :].expand(-1, input_ids.shape[1], -1))
+
+        self._tok, self._model = Tok(), Model()
+
+    def tok_from_pretrained(self, *_a, **_k):
+        return self._tok
+
+    def model_from_pretrained(self, path, **_k):
+        self.model_paths.append(str(path))
+        return self._model
+
+
+class QwenProfileTests(unittest.TestCase):
+    REV_A, REV_B = "a" * 40, "b" * 40
+
+    def setUp(self) -> None:
+        import transformers
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.snaps = self.tmp / "hub" / "models--Qwen--Qwen3-Embedding-0.6B" / "snapshots"
+        for rev in (self.REV_A, self.REV_B):
+            (self.snaps / rev).mkdir(parents=True)
+        self.hf = _FakeQwenHF()
+        for patcher in (
+            mock.patch.dict(os.environ, {}),
+            mock.patch.object(transformers.AutoTokenizer, "from_pretrained", self.hf.tok_from_pretrained),
+            mock.patch.object(transformers.AutoModel, "from_pretrained", self.hf.model_from_pretrained),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.corpus, self.idx = self.tmp / "corpus", self.tmp / "idx"
+        for sid, data in FILES.items():
+            (self.corpus / sid).parent.mkdir(parents=True, exist_ok=True)
+            (self.corpus / sid).write_bytes(data)
+        with mock.patch.object(atlas_main, "discover_default_qwen_embedding_snapshot",
+                               return_value=self.snaps / self.REV_A), contextlib.redirect_stdout(io.StringIO()):
+            atlas_main.main(["build", str(self.corpus), "--out", str(self.idx), "--encoder", "qwen", "--dim", "128"])
+        shutil.rmtree(self.corpus)  # raw corpus gone: orient must never need it
+        self.loads_after_build = len(self.hf.model_paths)
+        self.manifest = json.loads((self.idx / "manifest.json").read_text(encoding="utf-8"))
+
+    def _mcp(self, encoder: str, idx: Path | None = None) -> OrientServer:
+        captured: list[OrientServer] = []
+        fake_os = SimpleNamespace(dup=lambda fd: 3, dup2=lambda a, b: None, fdopen=lambda *a, **k: io.StringIO())
+        with mock.patch.object(atlas_main, "discover_default_qwen_embedding_snapshot",
+                               return_value=self.snaps / self.REV_B), \
+                mock.patch.object(mcp_orient, "os", fake_os), \
+                mock.patch.object(mcp_orient, "serve", lambda server, _in, _out: captured.append(server)), \
+                mock.patch.object(sys, "stdout", sys.stdout), \
+                mock.patch.object(sys, "stdin", SimpleNamespace(buffer=None)):
+            mcp_orient.main(["--index", str(idx or self.idx), "--encoder", encoder])
+        return captured[0]
+
+    def test_build_id_pins_profile_revision_dim_pooling(self) -> None:
+        self.assertEqual(self.manifest["dim"], 128)
+        self.assertEqual(self.manifest["encoder_id"], f"qwen3-embedding-0.6b:v1:{self.REV_A}:d128:last_token")
+        self.assertTrue(all(self.REV_A in p for p in self.hf.model_paths))
+
+    def test_auto_and_qwen_reopen_manifest_revision_with_profile_prefix(self) -> None:
+        for encoder in ("qwen", "auto"):
+            with self.subTest(encoder=encoder):
+                self.hf.texts.clear()
+                server = self._mcp(encoder)
+                self.assertEqual(server.atlas.snapshot.dim, 128)
+                self.assertEqual(server.atlas.snapshot.encoder_id, self.manifest["encoder_id"])
+                out = server.call_orient({"query": "refund within thirty days", "k": 3})["structuredContent"]
+                self.assertTrue(self.hf.texts and all(t.startswith(atlas_main.QWEN_QUERY_PREFIX) for t in self.hf.texts))
+                self.assertTrue(all(self.REV_A in p and self.REV_B not in p for p in self.hf.model_paths))
+                self.assertTrue(out["pointers"])
+                for p in out["pointers"]:
+                    span = FILES[p["source_id"]][p["byte_start"]:p["byte_end"]]
+                    self.assertEqual(hashlib.sha256(span).hexdigest(), p["sha256"])
+
+    def _tampered(self, **changes) -> Path:
+        idx = self.tmp / f"idx-{len(list(self.tmp.glob('idx-*')))}"
+        shutil.copytree(self.idx, idx)
+        meta = {**self.manifest, **changes}
+        (idx / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+        return idx
+
+    def test_fail_closed_before_model_load(self) -> None:
+        good = self.manifest["encoder_id"]
+        cases = {
+            "unknown profile": self._tampered(encoder_id=good.replace(":v1:", ":v9:")),
+            "unversioned": self._tampered(encoder_id=f"hf:Qwen--Qwen3-Embedding-0.6B@{self.REV_A[:12]}:d=128:pool=last_token"),
+            "dim mismatch": self._tampered(dim=64),
+            "missing revision": self._tampered(encoder_id=good.replace(self.REV_A, "c" * 40)),
+        }
+        for name, idx in cases.items():
+            for encoder in ("qwen", "auto"):
+                with self.subTest(case=name, encoder=encoder), self.assertRaises(SystemExit):
+                    self._mcp(encoder, idx)
+        self.assertEqual(len(self.hf.model_paths), self.loads_after_build)
+        self.assertFalse(any(p for p in self.hf.model_paths if "c" * 40 in p))
+
+    def test_strict_dim_tag_width_and_salient_refusal(self) -> None:
+        import numpy as np
+        from atlas import cli
+
+        good = self.manifest["encoder_id"]
+        for name, idx in {
+            "float dim": self._tampered(dim=64.5),
+            "bool dim": self._tampered(dim=True),
+            "leading-zero tag": self._tampered(dim=64, encoder_id=good.replace(":d128:", ":d064:")),
+        }.items():
+            with self.subTest(case=name), self.assertRaises(SystemExit):
+                self._mcp("qwen", idx)
+        self.assertEqual(len(self.hf.model_paths), self.loads_after_build)
+        enc = mock.Mock(model_id="m", dim=32)
+        snap = SimpleNamespace(encoder_id="m", dim=32, _X=np.zeros((2, 64), dtype=np.float32))
+        with self.assertRaises(ValueError):
+            atlas_main.verify_snapshot_encoder(snap, enc)
+        with mock.patch.object(atlas_main, "discover_default_qwen_embedding_snapshot",
+                               return_value=self.snaps / self.REV_A), \
+                self.assertRaises(SystemExit) as cm:
+            cli.main(["orient", "refund", "--index", str(self.idx), "--salient"])
+        self.assertIn("Qwen", str(cm.exception))
 
 
 if __name__ == "__main__":

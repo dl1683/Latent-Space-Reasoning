@@ -1,6 +1,6 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
-  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|hashing] [--salient]
+  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|hashing] [--salient]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
@@ -19,7 +19,10 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .__main__ import _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder
+from .__main__ import (
+    _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
+    verify_snapshot_encoder,
+)
 from .chunk import sha256_bytes
 from .embed import Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
 from .engine import Atlas
@@ -30,7 +33,7 @@ import contextlib
 import threading
 import time
 
-_ENCODERS = {"bge": "bge", "nomic": "nomic", "hashing": "hash"}
+_ENCODERS = {"bge": "bge", "nomic": "nomic", "qwen": "qwen", "hashing": "hash"}
 SALIENT_FILE = "salient.npz"
 _BANK_ERRORS = (OSError, ValueError, KeyError, TypeError)
 _SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "data_local"})
@@ -84,20 +87,19 @@ def _encoder(index: Path, name: str) -> Encoder:
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
-    if name == "auto":
-        if discover_default_bge_snapshot() is not None:
-            name = "bge"
-        elif discover_default_nomic_snapshot() is not None:
-            name = "nomic"
-        else:
-            name = "hashing"
-    return _make_encoder(_ENCODERS[name], device="cpu")
+    return _make_encoder(_auto_encoder_name() if name == "auto" else _ENCODERS[name], device="cpu")
+
+
+def _is_qwen(enc: Encoder) -> bool:
+    return enc.model_id.lower().startswith("qwen3-embedding")
 
 
 def _token_encoder_for(enc: Encoder) -> LocalTokenStateEncoder:
     """Offline token-state encoder from the same local model family as the Tier-0 encoder."""
     mid = enc.model_id.lower()
     common = {"max_length": 512, "batch_size": 16, "device": "cpu", "l0_alpha": 0.25}
+    if _is_qwen(enc):
+        raise SystemExit("--salient does not support the qwen encoder (fail-closed)")
     if "bge" in mid:
         snap, kw = discover_default_bge_snapshot(), {"pooling": "cls", "doc_prefix": "",
                                                      "query_prefix": BGE_QUERY_PREFIX}
@@ -172,7 +174,9 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
     with _cli_maintain_lock(index):
         enc = _encoder(index, args.encoder)
         salient_path = index / SALIENT_FILE
-        existing_bank = _load_bank(salient_path) if salient_path.exists() else None
+        if _is_qwen(enc) and (args.salient or salient_path.exists()):
+            raise SystemExit("Qwen atlases do not support --salient or an existing salient bank (fail-closed).")
+        existing_bank =_load_bank(salient_path) if salient_path.exists() else None
         manifest_exists = (index / "manifest.json").exists()
         linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
@@ -194,6 +198,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         if manifest_exists:
             try:
                 atlas = Atlas.load(index, enc, kv_store=kv_store)
+                verify_snapshot_encoder(atlas.snapshot, enc)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
             snap = atlas.snapshot
@@ -282,12 +287,15 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
     salient_path = index / SALIENT_FILE
+    enc = _encoder(index, args.encoder)
+    if args.salient and _is_qwen(enc):
+        raise SystemExit("Qwen atlases do not support --salient (fail-closed).")
     if args.salient and not salient_path.exists():
         raise SystemExit(f"No {SALIENT_FILE} at {index}; run `maintain <corpus_dir> --index {index} --salient` first")
     bank = _load_bank(salient_path) if args.salient else None
-    enc = _encoder(index, args.encoder)
     try:
         atlas = Atlas.load(index, enc)
+        verify_snapshot_encoder(atlas.snapshot, enc)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
     if bank is None:
@@ -340,7 +348,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m atlas.cli", description="Latent Atlas: maintain + orient")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    enc_kw = {"choices": ("auto", "bge", "nomic", "hashing"), "default": "auto"}
+    enc_kw = {"choices": ("auto", "bge", "nomic", "qwen", "hashing"), "default": "auto"}
     sal_help = f"Keep/use the persistent salient world-state bank ({SALIENT_FILE})"
 
     p_m = sub.add_parser("maintain", help="Build or incrementally update the persistent snapshot")
