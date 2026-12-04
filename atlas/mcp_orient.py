@@ -126,8 +126,50 @@ class OrientServer:
             "partial_calls": 0, "no_memory_calls": 0, "fallback_calls": 0,
             "raw_source_reads": 0, "latent_steps": 0,
         }
+        self._restore_run_receipts()
         snap = atlas.snapshot
         self.folders = folder_counts(sid for sid, u in snap.source_to_units.items() if u)
+
+    def _restore_run_receipts(self) -> None:
+        """Resume this question's aggregate after a server restart; reject a torn JSONL log."""
+        if self.receipt_path is None or not self.receipt_path.exists() or not self.run_id:
+            return
+        with self.receipt_path.open("r", encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"invalid receipt JSON at {self.receipt_path}:{line_no}") from exc
+                if not isinstance(record, dict) or record.get("run_id") != self.run_id:
+                    continue
+                if record.get("schema_version") != 1:
+                    raise ValueError(f"unsupported receipt schema for run {self.run_id!r} at line {line_no}")
+                index = record.get("call_index")
+                if isinstance(index, bool) or not isinstance(index, int) or index < 1:
+                    raise ValueError(f"invalid call_index for run {self.run_id!r} at line {line_no}")
+                self._call_index = max(self._call_index, index)
+                admitted = record.get("admitted_items", [])
+                used = record.get("used_items", [])
+                if (
+                    not isinstance(admitted, list) or not isinstance(used, list)
+                    or any(not isinstance(item, (str, int)) or isinstance(item, bool) for item in admitted + used)
+                ):
+                    raise ValueError(f"invalid item lists for run {self.run_id!r} at line {line_no}")
+                for key in ("reader_invocations", "raw_source_reads", "latent_steps"):
+                    value = record.get(key, 0)
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                        raise ValueError(f"invalid {key} for run {self.run_id!r} at line {line_no}")
+                self._run_totals["calls"] += 1
+                self._run_totals["admitted_item_ids"].update(admitted)
+                self._run_totals["used_item_ids"].update(used)
+                self._run_totals["reader_invocations"] += int(record.get("reader_invocations", 0))
+                self._run_totals["partial_calls"] += int(bool(record.get("partial", False)))
+                self._run_totals["no_memory_calls"] += int(record.get("memory_status") == "no_memory")
+                self._run_totals["fallback_calls"] += int(bool(record.get("fallback", False)))
+                self._run_totals["raw_source_reads"] += int(record.get("raw_source_reads", 0))
+                self._run_totals["latent_steps"] += int(record.get("latent_steps", 0))
 
     def _tier1_receipt(self, value: Any) -> dict[str, Any]:
         if not isinstance(value, Mapping):

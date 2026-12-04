@@ -139,6 +139,28 @@ class McpOrientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt path and run_id"):
             OrientServer(atlas, backend=backend)
 
+    def test_tier1_run_aggregate_resumes_after_server_restart(self) -> None:
+        atlas = self._atlas()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_path = Path(tmp) / "receipts.jsonl"
+            first = OrientServer(
+                atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                receipt_path=receipt_path, run_id="question-restart-1",
+            )
+            first.call_orient({"query": "refund policy", "k": 2})
+
+            restarted = OrientServer(
+                atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                receipt_path=receipt_path, run_id="question-restart-1",
+            )
+            restarted.call_orient({"query": "refund deadline", "k": 2})
+
+            records = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([record["call_index"] for record in records], [1, 2])
+            self.assertEqual(records[-1]["run_totals"]["calls"], 2)
+            self.assertEqual(records[-1]["run_totals"]["reader_invocations"], 2)
+            self.assertEqual(records[-1]["run_totals"]["unique_used_items"], 1)
+
     def test_tier1_factory_starts_stdio_server_and_writes_out_of_prompt_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
