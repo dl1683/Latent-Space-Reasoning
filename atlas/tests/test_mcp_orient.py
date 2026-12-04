@@ -65,6 +65,12 @@ class _MockTier1Backend:
         }
 
 
+def mock_tier1_backend_factory(*, atlas: Atlas, index: Path, encoder: HashingEncoder):
+    """Importable fixture for exercising the real MCP startup factory path in a subprocess."""
+    del index, encoder
+    return _MockTier1Backend(atlas, _MockNativeReader())
+
+
 class McpOrientTests(unittest.TestCase):
     def _atlas(self) -> Atlas:
         atlas = Atlas(encoder=HashingEncoder(dim=64))
@@ -118,6 +124,41 @@ class McpOrientTests(unittest.TestCase):
         backend = _MockTier1Backend(atlas, _MockNativeReader())
         with self.assertRaisesRegex(ValueError, "receipt path and run_id"):
             OrientServer(atlas, backend=backend)
+
+    def test_tier1_factory_starts_stdio_server_and_writes_out_of_prompt_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            idx, receipt_path = root / "idx", root / "receipts.jsonl"
+            atlas = self._atlas()
+            atlas.save(idx)
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(idx),
+                 "--encoder", "hash", "--backend-factory", "atlas.tests.test_mcp_orient:mock_tier1_backend_factory",
+                 "--receipt-log", str(receipt_path), "--run-id", "question-subprocess-1"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=REPO_ROOT, env={**__import__("os").environ, "PYTHONPATH": str(REPO_ROOT)},
+                text=True, encoding="utf-8", bufsize=1,
+            )
+            self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdin.close(), proc.stdout.close(), proc.stderr.close()))
+            replies: queue.Queue = queue.Queue()
+            threading.Thread(target=lambda: [replies.put(line) for line in proc.stdout], daemon=True).start()
+            request = {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "atlas_orient", "arguments": {"query": "refund within thirty days", "k": 2}},
+            }
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.flush()
+            response = json.loads(replies.get(timeout=10))
+            self.assertEqual(response["id"], 1)
+            result = response["result"]
+            self.assertFalse(result["isError"])
+            self.assertEqual(result["structuredContent"]["tier1_memory_status"], "ok")
+            self.assertNotIn("source_manifest_id", result["structuredContent"])
+            record = json.loads(receipt_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(record["run_id"], "question-subprocess-1")
+            self.assertEqual(record["actual_backend"], "mock_prerope")
+            self.assertTrue(record["native_memory_success"])
+            self.assertEqual(record["raw_source_reads"], 0)
 
     def test_builtin_tier0_does_not_enter_native_backend(self) -> None:
         atlas = self._atlas()
