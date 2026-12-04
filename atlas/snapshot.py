@@ -40,7 +40,6 @@ from .embed import Encoder
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .wsp import fit_shrinkage_whitener
 
-FORMAT_V1 = "latent-atlas-v1"
 FORMAT_V2 = "latent-atlas-v2"
 _MMAP_MIN_BYTES = 1 << 16
 # Containers a frozen view shares with the live snapshot that maintain() would

@@ -92,7 +92,6 @@ class MultiQueryWorld:
     `bridge_swap` holds `(u1_idx, u1_swapped_text, hop2_orig_idx, hop2_alt_idx)` for chain 0:
     changing ONLY the bridge entity in `u1` switches which of two unchanged hop-2 units is relevant."""
 
-    world_id: str
     split: str
     units: tuple[str, ...]
     queries: tuple[FrontierQuery, ...]
@@ -202,7 +201,7 @@ def make_multi_query_world(
     if bridge_info is not None:
         bu1, h1_orig, h1_swap, bu2, bdec = bridge_info
         bswap = (bu1, units[bu1].replace(h1_orig, h1_swap, 1), bu2, bdec)
-    return MultiQueryWorld(f"{split}_w{idx:04d}", split, tuple(units), tuple(queries), bridge_swap=bswap)
+    return MultiQueryWorld(split, tuple(units), tuple(queries), bridge_swap=bswap)
 
 
 def pointer_query_suffix(question: str) -> str:
