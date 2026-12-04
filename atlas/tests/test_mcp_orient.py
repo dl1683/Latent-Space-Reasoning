@@ -13,6 +13,7 @@ import threading
 import unittest
 
 from atlas import Atlas, HashingEncoder
+from atlas.mcp_orient import OrientServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FILES = {
@@ -22,7 +23,124 @@ FILES = {
 }
 
 
+class _MockNativeReader:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def read(self, query: str) -> None:
+        self.calls += 1
+
+
+class _MockTier1Backend:
+    kind = "tier1"
+    name = "mock_prerope"
+
+    def __init__(self, atlas: Atlas, reader: _MockNativeReader) -> None:
+        self.atlas, self.reader = atlas, reader
+        self.calls = 0
+        self.used_items = ["block-7"]
+        self.raw_source_reads = 0
+        self.fallback = False
+
+    def orient(self, query: str, *, k: int, hop2_quota: int, max_per_source: int):
+        self.calls += 1
+        used = list(self.used_items)
+        reader_invocations = 0
+        if used:
+            self.reader.read(query)
+            reader_invocations = 1
+        result = self.atlas.orient(query, k=k, max_per_source=max_per_source)
+        return result, {
+            "actual_backend": "mock_prerope",
+            "source_manifest_id": "manifest-sha256:fixture",
+            "pin_identity": f"epoch:{result.epoch_id}:data:{result.data_version}",
+            "admitted_items": ["block-7"],
+            "used_items": used,
+            "reader_invocations": reader_invocations,
+            "status": "ok",
+            "fallback": self.fallback,
+            "raw_source_reads": self.raw_source_reads,
+            "latent_steps": 1 if used else 0,
+            "memory_budget": {"blocks": 1},
+        }
+
+
 class McpOrientTests(unittest.TestCase):
+    def _atlas(self) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
+        return atlas
+
+    def test_tier1_backend_is_called_and_receipt_stays_out_of_tool_response(self) -> None:
+        atlas = self._atlas()
+        reader = _MockNativeReader()
+        backend = _MockTier1Backend(atlas, reader)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_path = Path(tmp) / "receipts.jsonl"
+            server = OrientServer(atlas, backend=backend, receipt_path=receipt_path, run_id="question-17")
+
+            first = server.call_orient({"query": "refund within thirty days", "k": 2})
+            self.assertEqual((backend.calls, reader.calls), (1, 1))
+            self.assertEqual(first["structuredContent"]["tier1_memory_status"], "ok")
+            self.assertFalse(first["structuredContent"]["partial"])
+            self.assertNotIn("source_manifest_id", first["structuredContent"])
+
+            # A requested native call with no admitted/used item is an explicit no-memory result.
+            backend.used_items = []
+            second = server.call_orient({"query": "where is the migration note", "k": 2})
+            self.assertEqual((backend.calls, reader.calls), (2, 1))
+            self.assertEqual(second["structuredContent"]["tier1_memory_status"], "no_memory")
+            self.assertTrue(second["structuredContent"]["partial"])
+
+            # Raw-source access invalidates the Tier-1 success claim even when the adapter used memory.
+            backend.used_items = ["block-7"]
+            backend.raw_source_reads = 1
+            third = server.call_orient({"query": "verify the source revision", "k": 2})
+            self.assertEqual(third["structuredContent"]["tier1_memory_status"], "raw_source_read_violation")
+            self.assertTrue(third["structuredContent"]["partial"])
+
+            records = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["call_index"] for r in records], [1, 2, 3])
+            self.assertEqual([r["run_id"] for r in records], ["question-17"] * 3)
+            self.assertEqual(records[0]["native_memory_success"], True)
+            self.assertEqual(records[1]["native_memory_success"], False)
+            self.assertEqual(records[1]["memory_status"], "no_memory")
+            self.assertEqual(records[2]["native_memory_success"], False)
+            self.assertEqual(records[2]["memory_status"], "raw_source_read_violation")
+            self.assertEqual(records[2]["run_totals"]["calls"], 3)
+            self.assertEqual(records[1]["run_totals"]["unique_used_items"], 1)
+            self.assertEqual(records[1]["run_totals"]["no_memory_calls"], 1)
+            self.assertEqual(records[2]["run_totals"]["raw_source_reads"], 1)
+            self.assertNotIn("refund within thirty days", receipt_path.read_text(encoding="utf-8"))
+
+    def test_tier1_mode_requires_a_persistent_receipt(self) -> None:
+        atlas = self._atlas()
+        backend = _MockTier1Backend(atlas, _MockNativeReader())
+        with self.assertRaisesRegex(ValueError, "receipt path and run_id"):
+            OrientServer(atlas, backend=backend)
+
+    def test_builtin_tier0_does_not_enter_native_backend(self) -> None:
+        atlas = self._atlas()
+
+        class AtlasSpy:
+            def __init__(self, inner: Atlas) -> None:
+                self.inner = inner
+                self.snapshot = inner.snapshot
+                self.reader_calls = 0
+                self.orient_kwargs: list[dict] = []
+
+            def orient(self, query: str, **kwargs):
+                self.orient_kwargs.append(kwargs)
+                if kwargs.get("deep"):
+                    self.reader_calls += 1
+                return self.inner.orient(query, **kwargs)
+
+        spy = AtlasSpy(atlas)
+        response = OrientServer(spy).call_orient({"query": "refund policy", "k": 2})
+        self.assertEqual(spy.reader_calls, 0)
+        self.assertNotIn("deep", spy.orient_kwargs[0])
+        self.assertEqual(response["structuredContent"]["tier1_memory_status"], "not_configured")
+
     def test_stdio_session_with_raw_corpus_deleted(self) -> None:
         if True:
             tmp = tempfile.mkdtemp()
