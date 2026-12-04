@@ -442,6 +442,8 @@ def watchdog_hook(reader: GatedLatentReader, rt: Any, tag: str) -> Any:
     n = [0]
 
     def pre(_m: Any, _a: Any) -> None:
+        if n[0] > 0 and n[0] % 4 == 0 and getattr(rt, "guard", None) is not None:
+            rt.breathe(f"{tag}_pace{n[0]}")
         rt.checkpoint(f"{tag}_fwd{n[0]}")
         n[0] += 1
 
@@ -550,12 +552,16 @@ def parity_item(reader: GatedLatentReader, r: dict[str, Any], cfg: dict[str, Any
     device and NaN propagates (never dropped by a Python max), so a non-finite diff fails the gate."""
     dev, v = _dev(reader), r["variants"]["nb_h1"]
     mem_all = compile_memory(reader, v["prefix"], None, rt, f"{tag}_all")
+    rt.breathe(f"{tag}_all")
     g_ref = _greedy_generate(reader, _as_ids(v["ids"], dev), None, **_gen_kwargs(cfg, rt), tag=f"{tag}_oracle")
+    rt.breathe(f"{tag}_oracle")
     g_kv = _greedy_generate(reader, _as_ids(r["suf"], dev), mem_all, **_gen_kwargs(cfg, rt), tag=f"{tag}_jointkv")
+    rt.breathe(f"{tag}_jointkv")
     tf, n_probe = parity_tf_tokens(g_ref, _stop_ids(cfg))
     k = len(tf)
     rt.checkpoint(f"{tag}_tf_ref")
     ref = _logits_tail(reader, v["ids"] + tf, None, k + 1)
+    rt.breathe(f"{tag}_tf_ref")
     rt.checkpoint(f"{tag}_tf_kv")
     got = _logits_tail(reader, r["suf"] + tf, mem_all, k + 1)
     del mem_all
