@@ -828,6 +828,34 @@ class GatedReaderTest(unittest.TestCase):
         k = kv[r.attach_layers[0]][0]
         self.assertGreater(_maxdiff(k[0], k[1]), 1e-3)  # same positions, different content
 
+    def test_extract_unmasked_passes_no_mask_and_matches_explicit_ones(self):
+        r = self._reader()
+        ids = self._mem_ids(40, B=2, T=9)
+        trunk, seen = r.base_model.model, []
+        real_fwd = trunk.forward
+
+        def spy(*a, **kw):
+            seen.append(kw.get("attention_mask", "absent"))
+            return real_fwd(*a, **kw)
+
+        cases = (dict(keep_slots=4, sink_tokens=1), dict(pinned_positions=[0, 4, 8]),
+                 dict(keep_slots=None, with_prefix_len=True), dict(keep_slots=16))
+        with mock.patch.object(trunk, "forward", spy):
+            for kw in cases:
+                with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                    got = extract_attached_prerope_kv(r, ids, **kw)
+                    self.assertIsNone(seen[-1])  # unmasked: the trunk sees no mask tensor at all
+                    want = extract_attached_prerope_kv(r, ids, torch.ones_like(ids), **kw)
+                    self.assertIsNotNone(seen[-1])
+                    self.assertEqual([x for x in got[1:] if not torch.is_tensor(x)],
+                                     [x for x in want[1:] if not torch.is_tensor(x)])  # prefix_len
+                    self.assertTrue(torch.equal(got[-1], want[-1]))  # positions
+                    for l in r.attach_layers:
+                        for a, b in zip(got[0][l], want[0][l]):
+                            self.assertLess(_maxdiff(a, b), 1e-6)
+        with self.assertRaisesRegex(ValueError, "non-pad"):
+            extract_attached_prerope_kv(r, ids[:, :0])  # T == 0 rejected from the shape alone
+
     def test_native_kv_standalone_and_combined(self):
         r0, r2 = self._reader(gate=0.0), self._reader(gate=2.0)
         kvA, kvB = self._native(r2, 40), self._native(r2, 41, keep=5)
@@ -1263,6 +1291,125 @@ class GatedReaderTest(unittest.TestCase):
             rc.remove_hooks()
             self.assertTrue(all("forward" not in vars(a) and not hasattr(a, "_atlas_joint_readers") for a in attns))
 
+    def test_joint_gqa_fixed_bias_fast_paths_match_donor(self):
+        torch.manual_seed(5)
+        cfg = self.ref.config
+        L, Hq, Hkv = cfg.num_hidden_layers, cfg.num_attention_heads, cfg.num_key_value_heads
+        r = GatedLatentReader(copy.deepcopy(self.ref), D_ATLAS, attach_layers=tuple(range(L)), attachment_mode="joint",
+                              fixed_joint_bias=0.0).eval()
+        self.assertTrue(all(a.g_bias is None for a in r.adapters.values()))  # no dead trainable bias
+        pre, kv, sel, M = self._prefix(r, B=1)
+        ids = self.ids[:1]
+        cat = torch.cat([pre, ids], 1)
+        mem = LatentMemoryInput(native_kv=kv, slot_positions=sel[0], prefix_len=M)
+        real = F.scaled_dot_product_attention
+        calls: list[tuple] = []
+
+        def spy(q, k, v, attn_mask=None, **kw):
+            calls.append((k.shape[1], None if attn_mask is None else tuple(attn_mask.shape), kw.get("enable_gqa")))
+            return real(q, k, v, attn_mask=attn_mask, **kw)
+
+        with torch.no_grad():  # references first: the spy would also see the donor's own SDPA calls
+            want = self.ref(input_ids=cat).logits[:, M:]
+            g_ref = _gen(self.ref, cat)
+            ref_dec = self.ref(input_ids=g_ref).logits
+        cont = g_ref[:, M:]
+        with mock.patch.object(GR.F, "scaled_dot_product_attention", spy), torch.no_grad():
+            # Multi-token prefill: native H_kv keys + head-broadcast [1, 1, T_q, M + T_k] mask, never H_q-expanded.
+            self.assertLess(_maxdiff(r(input_ids=ids, memory=mem).logits, want), 1e-4)
+            self.assertEqual(calls, [(Hkv, (1, 1, PROMPT, M + PROMPT), True)] * L)
+            calls.clear()
+            cache = DynamicCache()
+            got = [r(input_ids=cont[:, :PROMPT], past_key_values=cache, use_cache=True, memory=mem).logits[:, -1]]
+            calls.clear()
+            for t in range(PROMPT, cont.shape[1]):  # multi-step single-token unpadded decode: attn_mask=None
+                got.append(r(input_ids=cont[:, t:t + 1], past_key_values=cache, use_cache=True, memory=mem).logits[:, -1])
+            self.assertEqual(calls, [(Hkv, None, True)] * (L * (cont.shape[1] - PROMPT)))
+            self.assertLess(_maxdiff(torch.stack(got, 1), ref_dec[:, M + PROMPT - 1:]), 1e-4)
+            # Multi-token chunk with the donor's [1, 1, T_q, T_k] bool mask: still head-broadcast.
+            calls.clear()
+            c2 = DynamicCache()
+            r(input_ids=cont[:, :PROMPT], past_key_values=c2, use_cache=True, memory=mem)
+            calls.clear()
+            chunk = r(input_ids=cont[:, PROMPT:PROMPT + 3], past_key_values=c2, use_cache=True, memory=mem).logits
+            self.assertEqual(calls, [(Hkv, (1, 1, 3, M + PROMPT + 3), True)] * L)
+            self.assertLess(_maxdiff(chunk, ref_dec[:, M + PROMPT:M + PROMPT + 3]), 1e-4)
+            # A multi-head donor mask keeps all H_q heads; matches the trainable zero-bias path exactly.
+            attn = r.base_model.model.layers[2].self_attn
+            h = torch.randn(1, 5, cfg.hidden_size, generator=torch.Generator().manual_seed(9))
+            pe = r.base_model.model.rotary_emb(h, torch.arange(M, M + 5).view(1, -1))
+            mh = torch.zeros(1, Hq, 5, 5).masked_fill(~torch.tril(torch.ones(5, 5, dtype=torch.bool)), float("-inf"))
+            km, vm = r.prepare_memory(mem).kv[2]
+            calls.clear()
+            o_fixed = GR._joint_attention(attn, h, pe, mh, None, km, vm, 0.0)[0]
+            self.assertEqual(calls, [(Hkv, (1, Hq, 5, M + 5), True)])
+            o_train = GR._joint_attention(attn, h, pe, mh, None, km, vm, torch.zeros(Hq))[0]
+            self.assertLess(_maxdiff(o_fixed, o_train), 1e-6)
+        r_tr = self._joint_reader()  # same memory, trainable bias: a different cache binding
+        self.assertNotEqual(r._binding_digest(r.prepare_memory(mem)), r_tr._binding_digest(r_tr.prepare_memory(mem)))
+        for bad in (dict(fixed_joint_bias=0.0), dict(attachment_mode="joint", fixed_joint_bias=float("inf")),
+                    dict(attachment_mode="joint", fixed_joint_bias=float("nan")),
+                    dict(attachment_mode="joint", fixed_joint_bias=0.0, joint_bias_init=1.0)):
+            with self.assertRaises(ValueError):
+                GatedLatentReader(copy.deepcopy(self.ref), D_ATLAS, **bad)
+        with self.assertRaises(TypeError):
+            GatedLatentReader(copy.deepcopy(self.ref), D_ATLAS, attachment_mode="joint", fixed_joint_bias=True)
+        # Read-only: attention and the cache-binding digest share one immutable source.
+        d_before = r._binding_digest(r.prepare_memory(mem))
+        with self.assertRaises(AttributeError):
+            r.fixed_joint_bias = 1.0
+        self.assertEqual((r.fixed_joint_bias, r._binding_digest(r.prepare_memory(mem))), (0.0, d_before))
+        # Trainable bias (fixed_joint_bias=None): exact g_bias gradients at zero init vs an explicit repeat_kv reference.
+        def grads(ref_impl: bool) -> list[torch.Tensor]:
+            rt = self._joint_reader()
+            def repeat_ref(q, k, v, attn_mask=None, enable_gqa=False, **kw):
+                n = q.shape[1] // k.shape[1]
+                return real(q, k.repeat_interleave(n, 1), v.repeat_interleave(n, 1), attn_mask=attn_mask, **kw)
+            ctx = mock.patch.object(GR.F, "scaled_dot_product_attention", repeat_ref) if ref_impl else contextlib.nullcontext()
+            with ctx:
+                rt(input_ids=ids, memory=mem).logits.float().pow(2).mean().backward()
+            return [rt.adapters[str(l)].g_bias.grad.clone() for l in rt.attach_layers]
+        g_new, g_ref = grads(False), grads(True)
+        self.assertTrue(all(float(g.abs().max()) > 0 for g in g_new))  # zero init still receives gradient
+        self.assertLess(max(_maxdiff(a, b) for a, b in zip(g_new, g_ref)), 1e-6)
+
+    def test_joint_rope_single_fp32_geometry_and_full_capture_skip(self):
+        r = GatedLatentReader(copy.deepcopy(self.ref), D_ATLAS, attach_layers=(1, 3, 5, 7), attachment_mode="joint").eval()
+        pre, kv, sel, M = self._prefix(r, B=1)
+        rot = r.base_model.model.rotary_emb
+        mem = LatentMemoryInput(native_kv=kv, slot_positions=sel[0], prefix_len=M)
+        with mock.patch.object(rot, "forward", wraps=rot.forward) as fwd, torch.no_grad():
+            cache = r.prepare_memory(mem)
+        self.assertEqual(len(cache.kv), 4)
+        self.assertEqual(fwd.call_count, 1)  # one (cos, sin) for all 4 layers, not 4
+        self.assertEqual(fwd.call_args.args[0].dtype, torch.float32)
+        # BF16 K: rotation runs in FP32 and casts once (exactly the FP32 formula rounded to BF16).
+        k, v = kv[3][0].bfloat16(), kv[3][1].bfloat16()
+        p = (sel[0] - M).view(1, -1)
+        with torch.no_grad():
+            placed = r._place_memory({3: (k, v)}, sel[0], M)[3]
+            cos, sin = rot(torch.empty(1), p)
+            manual = (k.float() * cos.unsqueeze(1) + GR.rotate_half(k.float()) * sin.unsqueeze(1)).bfloat16()
+        self.assertEqual(placed[0].dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(placed[0], manual) and placed[1] is v)
+        # Unmasked full capture skips the salience/gather path but returns the same contiguous K/V and positions.
+        orig_gather, n_gather = torch.Tensor.gather, []
+
+        def gather(t, *a, **kw):
+            n_gather.append(1)
+            return orig_gather(t, *a, **kw)
+
+        with mock.patch.object(torch.Tensor, "gather", gather):
+            kv2, M2, sel2 = extract_attached_prerope_kv(r, pre, keep_slots=None, with_prefix_len=True)
+            self.assertEqual(n_gather, [])  # unmasked, keep everything: no index build, no gather
+            kv3, M3, sel3 = extract_attached_prerope_kv(r, pre, torch.ones_like(pre), keep_slots=None,
+                                                        with_prefix_len=True)  # explicit mask: gather path
+            self.assertTrue(n_gather)
+        self.assertEqual((M2, M3, sel2.tolist(), sel3.tolist()), (M, M, sel.tolist(), sel.tolist()))
+        for l in r.attach_layers:
+            for a, b in zip(kv2[l], kv3[l]):
+                self.assertTrue(a.is_contiguous() and torch.equal(a, b))
+
     def test_joint_ladder_smoke_tiny(self):
         from atlas.benchmarks import eval_gated_reader_swap as S
         tok = S.WordHashTokenizer(4096)
@@ -1273,10 +1420,8 @@ class GatedReaderTest(unittest.TestCase):
             self.assertEqual((sa, len(pa)), (sb, len(pb)))
         with self.assertRaises(ValueError):  # a tokenizer that merges across the boundary has no exact split
             S.split_prefix_suffix(lambda t: [len(t)], S.PAIRS[0], "A")
-        self.assertEqual(S.ladder_layer_sets(28), {"half": tuple(range(0, 28, 2)), "xi4": (3, 7, 11, 15, 19, 23, 27),
-                                                   "mid5": (7, 11, 15, 19, 23), "late5": (23, 24, 25, 26, 27)})
-        for L in (4, 8):
-            for s in S.ladder_layer_sets(L).values():
+        for L in (1, 3, 4, 8, 28, 36):
+            for s in S._layer_bands(L).values():
                 self.assertTrue(s and list(s) == sorted(set(s)) and 0 <= s[0] and s[-1] < L, (L, s))
         res = S.run_ladder_smoke_tiny()
         json.dumps(res)
@@ -1290,9 +1435,10 @@ class GatedReaderTest(unittest.TestCase):
             self.assertLess(eq[split]["max_abs_logit_diff"], 1e-4)
             self.assertLess(eq[split]["max_abs_margin_diff"], 1e-4)
             self.assertTrue(eq[split]["delta_signs_identical"])
-        want = ["oracle_text", "joint_all_full_rope", "joint_all_full_unrotated_mem_k", "joint_all_k8_rope",
-                "joint_all_k4_rope", "joint_half_k8_rope", "joint_xi4_k8_rope", "joint_mid5_k8_rope",
-                "joint_late5_k8_rope"]
+        bands = ["half", "xi4", "mid5", "late5", "late10", "late14"]
+        want = ["oracle_text", "joint_all_full_rope", "joint_all_full_unrotated_mem_k", "joint_all_drop_pos0_only",
+                "joint_all_drop_one_nonsink", "joint_all_k8_sink1_rope", "joint_all_k8_nosink_rope",
+                "joint_all_k8_zeroV_sink_rope", "joint_all_k4_sink1_rope"] + [f"joint_{b}_k8_sink1_rope" for b in bands]
         self.assertEqual(list(res["rungs"]), want)
         r0, r1 = res["rungs"]["oracle_text"], res["rungs"]["joint_all_full_rope"]
         self.assertEqual(r0["oracle_two_choice_solvability"]["n"], 18)
@@ -1303,11 +1449,28 @@ class GatedReaderTest(unittest.TestCase):
             self.assertGreaterEqual(rung["kv_compression_ratio"], 1.0)
             self.assertEqual(rung["heldout_swapped"]["flips"], rung["heldout"]["anti_flips"])
             self.assertIn("p_value_nontie", rung["heldout"])
+        self.assertEqual(res["rungs"]["joint_all_k8_zeroV_sink_rope"]["zero_v_sink"], True)
+        self.assertEqual(res["rungs"]["joint_late14_k8_sink1_rope"]["attach_layers"], [0, 1, 2, 3])  # L = 4
         for fam, pos in res["positions"].items():
-            self.assertTrue(set(pos["k4"]) <= set(pos["k8"]), fam)  # nested
-            self.assertEqual(len(pos["k8"]), min(8, pos["prefix_len"]))
-            self.assertTrue(all(0 <= q < pos["prefix_len"] for q in pos["k8"]))
-        self.assertEqual(set(res["heldout_diff_coverage"]), {"k8", "k4"})
+            M = pos["prefix_len"]
+            for w in ("A", "B"):  # standalone per-world selections + per-world coverage
+                p = pos[w]
+                self.assertEqual(len(p["k8_sink1"]), min(8, M))
+                self.assertEqual(len(p["k8_nosink"]), min(8, M))
+                self.assertEqual(len(p["k4_sink1"]), min(4, M))
+                self.assertEqual((p["k8_sink1"][0], p["k4_sink1"][0]), (0, 0))  # sink kept inside the budget
+                self.assertTrue(all(0 <= q < M for q in p["k8_sink1"] + p["k8_nosink"]))
+                self.assertTrue(1 <= p["drop_one_nonsink_dropped"] < M)
+                self.assertIn("diff_covered_k8_sink1", p)
+        self.assertEqual(set(res["heldout_diff_coverage"]),
+                         {"drop_pos0", "drop_one_nonsink", "k8_sink1", "k8_nosink", "k4_sink1"})
+        self.assertTrue(all(set(v) == {"A", "B"} for v in res["heldout_diff_coverage"].values()))
+        tel = res["telemetry"]
+        self.assertTrue({"active_s", "idle_s", "peak_vram_allocated_mb", "peak_vram_reserved_mb",
+                         "peak_host_ram_used_gb", "guard"} <= set(tel))
+        self.assertGreater(tel["active_s"], 0.0)
+        self.assertGreater(tel["peak_host_ram_used_gb"], 0.0)
+        self.assertIsNone(tel["peak_vram_allocated_mb"])  # CPU: CUDA never touched
         self.assertEqual(res["verdict"]["overall"], "LADDER_COMPLETE")
         # Forced rung-1 failure (positive tol below the ~1e-7 FP32 diff): rungs 0 + 1 still cover both splits,
         # rungs 2-4 are skipped, forwards restored.
@@ -1322,6 +1485,7 @@ class GatedReaderTest(unittest.TestCase):
         self.assertEqual(len(bad["equivalence"]["frame_diagnostic"]), 4)  # 2 calib pairs x 2 worlds
         self.assertEqual((bad["rungs"]["oracle_text"]["heldout"]["n"],
                           bad["rungs"]["oracle_text"]["oracle_two_choice_solvability"]["n"]), (2, 2))
+        self.assertIn("telemetry", bad)
         self.assertTrue(all("forward" not in vars(layer.self_attn) for layer in base.model.layers))
 
     def test_ladder_rung1_gate_fails_closed_on_nonfinite_tol_and_sign(self):
@@ -1363,6 +1527,146 @@ class GatedReaderTest(unittest.TestCase):
         self.assertFalse(g["passed"] or g["delta_signs_identical"])
         with self.assertRaises(ValueError):
             S._rung1_gate([ok()], float("inf"), 1)
+
+    def test_ladder_standalone_world_selection_bands_and_fp32_delta(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        g = torch.Generator().manual_seed(3)
+        world = lambda: {l: (torch.randn(1, 2, 9, 16, generator=g), torch.randn(1, 2, 9, 16, generator=g))
+                         for l in range(4)}
+        A, B = world(), world()
+        pa = S._select_world_positions(A, 9, 4, sink_tokens=1)
+        self.assertEqual((pa.dtype, pa.tolist(), pa.tolist()[0]), (torch.long, sorted(pa.tolist()), 0))
+        self.assertEqual(len(pa), 4)
+        sal = S._world_salience(A)
+        top3 = torch.argsort(sal[1:], descending=True, stable=True)[:3] + 1
+        self.assertEqual(pa.tolist(), sorted([0] + top3.tolist()))  # sink + top non-sink by A's own V-norm
+        self.assertNotEqual(S._select_world_positions(B, 9, 4, sink_tokens=1).tolist(), [])
+        self.assertEqual(len(S._select_world_positions(A, 9, 4, sink_tokens=0)), 4)
+        # Deterministic tie-breaking (earlier wins), budget clamps, sink inside the budget.
+        flat = {l: (torch.ones(1, 2, 9, 16), torch.ones(1, 2, 9, 16)) for l in range(2)}
+        self.assertEqual(S._select_world_positions(flat, 9, 4, sink_tokens=1).tolist(), [0, 1, 2, 3])
+        self.assertEqual(S._select_world_positions(flat, 9, 4, sink_tokens=0).tolist(), [0, 1, 2, 3])
+        self.assertEqual(S._select_world_positions(A, 9, 2, sink_tokens=5).tolist(), [0, 1])
+        self.assertEqual(S._select_world_positions(A, 1, 4, sink_tokens=1).tolist(), [0])
+        self.assertEqual(len(S._select_world_positions(A, 9, 20, sink_tokens=1)), 9)
+        # zeroV_sink: V at the retained pos-0 slot is zero on a private copy; K and the shared capture are intact.
+        v0 = A[2][1][:, :, 0].clone()
+        mem = S._joint_memory(A, 9, (0, 2), pa, zero_v_sink=True)
+        plain = S._joint_memory(A, 9, (0, 2), pa)
+        for l in (0, 2):
+            (k, v), (kp, vp) = mem.native_kv[l], plain.native_kv[l]
+            self.assertTrue(torch.all(v[:, :, 0] == 0) and torch.equal(v[:, :, 1:], vp[:, :, 1:]))
+            self.assertTrue(torch.equal(k, kp) and torch.equal(k[:, :, 0], A[l][0][:, :, 0]))
+        self.assertTrue(torch.equal(A[2][1][:, :, 0], v0))
+        full_zero = S._joint_memory(A, 9, (2,), None, zero_v_sink=True)  # full prefix: shared capture still untouched
+        self.assertTrue(torch.all(full_zero.native_kv[2][1][:, :, 0] == 0) and torch.equal(A[2][1][:, :, 0], v0))
+        with self.assertRaises(ValueError):
+            S._joint_memory(A, 9, (0,), torch.tensor([1, 3]), zero_v_sink=True)  # pos 0 not retained
+        # Layer bands: exact geometry at L = 28 and L = 36.
+        self.assertEqual(S._layer_bands(28), {
+            "half": tuple(range(0, 28, 2)), "xi4": (3, 7, 11, 15, 19, 23, 27), "mid5": (7, 11, 15, 19, 23),
+            "late5": tuple(range(23, 28)), "late10": tuple(range(18, 28)), "late14": tuple(range(14, 28))})
+        self.assertEqual(S._layer_bands(36), {
+            "half": tuple(range(0, 36, 2)), "xi4": (3, 7, 11, 15, 19, 23, 27, 31, 35), "mid5": (9, 14, 19, 24, 29),
+            "late5": tuple(range(31, 36)), "late10": tuple(range(26, 36)), "late14": tuple(range(22, 36))})
+        self.assertEqual(S._layer_bands(3)["xi4"], (0,))
+        # Direct FP32 logit subtraction: exact on a BF16 near tie (no full-vocab log_softmax).
+        logits = torch.zeros(151936, dtype=torch.bfloat16)
+        logits[5], logits[7] = 30.0, 30.125
+        self.assertEqual(S._delta_of(logits, 7, 5), 0.125)
+        self.assertEqual(S._delta_of(logits, 5, 7), -0.125)
+        lp = logits.double().log_softmax(-1)
+        self.assertAlmostEqual(S._delta_of(logits, 7, 5), float(lp[7] - lp[5]), places=9)
+        self.assertEqual(S._sign(S._delta_of(logits, 5, 5)), 0)
+
+    def test_ladder_streams_one_pair_at_a_time_and_restores_hooks(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        import weakref
+        tok = S.WordHashTokenizer(4096)
+        sub = [p for p in S.PAIRS if p.split == "calib"][:2] + [p for p in S.PAIRS if p.split == "heldout"][:2]
+        real = S.extract_attached_prerope_kv
+        refs: list[weakref.ref] = []
+        alive_at_capture: list[int] = []
+
+        def tracked(*a, **kw):
+            alive_at_capture.append(sum(r() is not None for r in refs))
+            out = real(*a, **kw)
+            refs.append(weakref.ref(next(iter(out[0].values()))[1]))
+            return out
+
+        base = S._tiny_donor()
+        with mock.patch.object(S, "extract_attached_prerope_kv", tracked):
+            res = S.run_ladder(base, tok.encode, sub, ks=(8, 4))
+        self.assertEqual(res["verdict"]["overall"], "LADDER_COMPLETE")
+        self.assertEqual(len(refs), 2 * 2 * len(sub))  # Pass 1 + Pass 2 re-capture, both worlds of every pair
+        self.assertLessEqual(max(alive_at_capture), 1)  # only the same pair's other world can still be alive
+        self.assertTrue(all(r() is None for r in refs))
+        # Standalone per-world positions: world A's k_hi selection is reproducible from world A's capture alone.
+        r = GatedLatentReader(base, d_atlas=8, attach_layers=tuple(range(base.config.num_hidden_layers)),
+                              attachment_mode="joint", fixed_joint_bias=0.0).eval()
+        try:
+            for p in sub:
+                pre = torch.tensor([S.split_prefix_suffix(tok.encode, p, "A")[0]])
+                kv, M, _sel = real(r, pre, keep_slots=None, with_prefix_len=True)
+                self.assertEqual(res["positions"][p.family]["A"]["k8_sink1"],
+                                 S._select_world_positions(kv, M, 8, sink_tokens=1).tolist())
+        finally:
+            r.remove_hooks()
+        # Changing ONLY world B's content (its slot word) never moves world A's selected positions in run_ladder.
+        import dataclasses
+        p0 = sub[2]
+        alt = dataclasses.replace(p0, slot_b=" purple")
+        self.assertNotEqual(tok.encode(alt.world_text("B")), tok.encode(p0.world_text("B")))
+        res2 = S.run_ladder(S._tiny_donor(), tok.encode, sub[:2] + [alt] + sub[3:], ks=(8, 4))
+        self.assertEqual(res2["positions"][p0.family]["A"], res["positions"][p0.family]["A"])
+        self.assertNotEqual(res2["rungs"]["joint_all_k8_sink1_rope"]["heldout"]["delta_b"],
+                            res["rungs"]["joint_all_k8_sink1_rope"]["heldout"]["delta_b"])  # B really changed
+        # Every reader's hooks are restored on EQUIVALENCE_FAILED and on a watchdog abort in either pass.
+        class _Trip:
+            def __init__(self, prefix: str) -> None:
+                self.prefix = prefix
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def checkpoint(self, label: str = "", **_kw) -> None:
+                if label.startswith(self.prefix):
+                    raise RuntimeError(f"Watchdog tripped before {label!r}")
+
+            def pace(self, **_kw) -> None:
+                return None
+
+        for prefix in ("rung1_", "joint_all_full_unrotated_mem_k", "joint_late14_k8_sink1_rope"):
+            with self.subTest(trip=prefix):
+                base = S._tiny_donor()
+                rt = S._Runtime("cpu")
+                rt.guard = _Trip(prefix)
+                with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+                    S.run_ladder(base, tok.encode, sub, ks=(8, 4), runtime=rt)
+                self.assertTrue(all("forward" not in vars(layer.self_attn) and
+                                    not hasattr(layer.self_attn, "_atlas_joint_readers") for layer in base.model.layers))
+        base = S._tiny_donor()
+        bad = S.run_ladder(base, tok.encode, sub, ks=(8, 4), equiv_tol=1e-300)
+        self.assertEqual(bad["verdict"]["overall"], "EQUIVALENCE_FAILED")
+        self.assertTrue(all("forward" not in vars(layer.self_attn) for layer in base.model.layers))
+        with self.assertRaises(ValueError):
+            S.run_ladder(base, tok.encode, sub, ks=(8, 8))
+        # Host RAM guard fails closed; the runtime tracks the peak.
+        with mock.patch.object(S, "_host_ram_gb", return_value=(60.0, 3.0)), self.assertRaises(RuntimeError):
+            S._check_host_ram()
+        with mock.patch.object(S, "_host_ram_gb", return_value=(50.0, 30.0)), self.assertRaises(RuntimeError):
+            S._check_host_ram()  # strict: exactly 50.0 GiB used fails closed
+        with mock.patch.object(S, "_host_ram_gb", return_value=(49.99, 30.0)):
+            self.assertEqual(S._check_host_ram(), 49.99)
+        with mock.patch.object(S, "_host_ram_gb", return_value=(10.0, 30.0)):
+            rt = S._Runtime("cpu")
+            self.assertEqual(rt.check_ram(), 10.0)
+            self.assertEqual(rt.telemetry()["peak_host_ram_used_gb"], 10.0)
+        used, avail = S._host_ram_gb()
+        self.assertTrue(used > 0 and avail > 0)
 
     def test_ladder_and_protocol_checkpoint_before_every_forward(self):
         from atlas.benchmarks import eval_gated_reader_swap as S
@@ -1408,9 +1712,9 @@ class GatedReaderTest(unittest.TestCase):
             events.clear()
             base = S._tiny_donor()
             with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
-                S.run_ladder(base, tok.encode, sub, ks=(8, 4), runtime=runtime("joint_all_k4_rope"))
+                S.run_ladder(base, tok.encode, sub, ks=(8, 4), runtime=runtime("joint_all_k4_sink1_rope"))
             self.assertEqual(events[-1][0], "ckpt")
-            self.assertTrue(events[-1][1].startswith("joint_all_k4_rope"))
+            self.assertTrue(events[-1][1].startswith("joint_all_k4_sink1_rope"))
             self.assertTrue(all("forward" not in vars(layer.self_attn) for layer in base.model.layers))
         # Swap protocol: every trunk forward (ridge capture, native_memories capture, oracle/deltas/memory_none)
         # is preceded by a watchdog checkpoint.
@@ -1484,6 +1788,42 @@ class GatedReaderTest(unittest.TestCase):
                 "native_kv_matched": s14, "ridge_512d_matched": s14}
         self.assertEqual(S.verdict(arms, 15, 18)["overall"], "INVALID_PAIRS")
         self.assertEqual(S.verdict(arms, 16, 18)["k_star"], 14)
+        for bad in (float("nan"), float("inf"), float("-inf")):  # NaN would silently count as neither flip nor tie
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                S.score_arm([1.0] * 17 + [bad], [-1.0] * 18)
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                S.score_arm([1.0] * 18, [bad] + [-1.0] * 17)
+
+    def test_ladder_pass2_non_finite_margin_fails_closed(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        tok = S.WordHashTokenizer(4096)
+        sub = [p for p in S.PAIRS if p.split == "calib"][:1] + [p for p in S.PAIRS if p.split == "heldout"][:1]
+        phase = {"pass2": False}
+
+        class _Guard:  # flags Pass 2 by its rung-name checkpoint labels; never trips
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def checkpoint(self, label: str = "", **_kw) -> None:
+                phase["pass2"] = phase["pass2"] or label.startswith("joint_")
+
+            def pace(self, **_kw) -> None:
+                return None
+
+        real_delta = S._delta_of
+        rt = S._Runtime("cpu")
+        rt.guard = _Guard()
+        with mock.patch.object(S, "_delta_of", lambda *a: float("nan") if phase["pass2"] else real_delta(*a)):
+            with self.assertRaisesRegex(RuntimeError, r"non-finite margin in rung=joint_\S+ family=\S+ world=A: nan"):
+                S.run_ladder(S._tiny_donor(), tok.encode, sub, ks=(8, 4), equiv_tol=1e3, runtime=rt)
+        self.assertTrue(phase["pass2"])
+
+    def test_fused_sdpa_preflight_shapes_on_cpu(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        S._fused_sdpa_preflight(S._tiny_donor().config, device="cpu")  # GQA shapes + mask build; math backend
 
     def test_swap_lease_admission_reverifies_and_rolls_back(self):
         import tempfile
@@ -1512,6 +1852,22 @@ class GatedReaderTest(unittest.TestCase):
                 with S._bridge_lease_mutex():  # mutex released after admission, re-acquirable
                     pass
                 peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
+            # The lease is running at session entry (before from_pretrained) and rolls back on any startup failure.
+            from atlas import gpu_guard
+            hot = SimpleNamespace(vram_total_mib=16384, vram_used_mib=0, ac_online=True, temp_c=90.0)
+            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
+                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"), \
+                    mock.patch.object(gpu_guard, "resolve_nvidia_smi_index", return_value=0), \
+                    mock.patch.object(gpu_guard, "query_gpu_telemetry", return_value=hot):
+                for fail in ("from_pretrained", "admission"):
+                    with self.subTest(fail=fail), self.assertRaisesRegex(RuntimeError, "from_pretrained|C > 70"):
+                        with S.gpu_session("t") as admit:
+                            self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "running")
+                            if fail == "from_pretrained":
+                                raise RuntimeError("from_pretrained failed")
+                            admit(1)  # 90 C > 70 C admission limit
+                    self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "idle")
+                    self.assertFalse((leases / ".gpu_job.lock").exists())
                 real_set("running", owner_token="me")
                 S._check_peer_leases(owner_token="me")  # our own running lease passes re-verification
                 with self.assertRaisesRegex(RuntimeError, "is running"):

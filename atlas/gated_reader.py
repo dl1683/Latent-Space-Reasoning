@@ -67,10 +67,12 @@ On an active layer the wrapper
 mirrors Qwen3Attention.forward: q/k/v + q_norm/k_norm + prompt RoPE, `past_key_values.update` exactly once
 with ONLY the prompt (k, v) at native KV-head count, then
 
-    K = [K_mem ; K_self], V = [V_mem ; V_self] (GQA-repeated), logits_mem += g_bias[h]
-    attn = SDPA(Q, K, V, mask = [g_bias columns | donor causal/padding mask], is_causal=False)
+    K = [K_mem ; K_self], V = [V_mem ; V_self] (native H_kv heads), logits_mem += g_bias[h]
+    attn = SDPA(Q, K, V, mask = [g_bias columns | donor causal/padding mask], is_causal=False, enable_gqa)
 
-memory_rope_mode="negative" rotates the stored pre-RoPE K_mem with the donor rotary_emb to
+fixed_joint_bias (a constant float instead of the trainable g_bias) lets the mask be head-broadcast
+[B|1, 1, T_q, M + T_k], or dropped entirely for 0.0 single-token unmasked decode.
+memory_rope_mode="negative" rotates the stored pre-RoPE K_mem (in FP32, one cos/sin per geometry) with the donor rotary_emb to
 `slot_positions - prefix_len` (prefix_len = the FULL original prefix length M, never the retained slot
 count), so a full-prefix all-layer memory with g_bias=0 reproduces the concatenated [prefix, prompt]
 logits; "none" leaves K_mem unrotated (ablation). Joint mode has no gate shortcut and no null sink.
@@ -678,11 +680,15 @@ def _joint_self_mask(attention_mask: Tensor | None, q: Tensor, T_q: int, T_k: in
 
 def _joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings: tuple[Tensor, Tensor] | None,
                      attention_mask: Tensor | None, past_key_values: Any, k_mem: Tensor, v_mem: Tensor,
-                     g_bias: Tensor) -> tuple[Tensor, None]:
+                     g_bias: Tensor | float) -> tuple[Tensor, None]:
     """Qwen3Attention.forward (transformers 5.12.1) with memory keys prepended inside the same softmax.
 
-    k_mem / v_mem: [B|1, H_kv, M, hd], already placed (rotated or not). The KV cache receives only the prompt
-    (k, v), exactly once. Returns (o_proj(attn), None) like the donor.
+    k_mem / v_mem: [B|1, H_kv, M, hd], already placed (rotated or not). K/V stay at the native KV-head count
+    (SDPA enable_gqa; no repeat_kv copy). The KV cache receives only the prompt (k, v), exactly once.
+    g_bias: per-query-head trainable tensor [H] (mask [B, H, T_q, M + T_k]) or a fixed Python float, which
+    never reads tensor values (no sync): 0.0 with T_q == 1 and no donor mask passes attn_mask=None; otherwise a
+    head-broadcast [B|1, 1, T_q, M + T_k] mask unless the donor mask itself carries H_q heads.
+    Returns (o_proj(attn), None) like the donor.
     """
     if position_embeddings is None:
         raise ValueError("joint attention needs the donor's position_embeddings")
@@ -706,14 +712,21 @@ def _joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings
     km = k_mem.to(device=k.device, dtype=k.dtype).expand(B, -1, -1, -1)
     vm = v_mem.to(device=v.device, dtype=v.dtype).expand(B, -1, -1, -1)
     M = km.shape[2]
-    n_rep = attn.num_key_value_groups
-    k_cat = _repeat_kv(torch.cat([km, k], dim=-2), n_rep)
-    v_cat = _repeat_kv(torch.cat([vm, v], dim=-2), n_rep)
-    self_mask = _joint_self_mask(attention_mask, q, T_q, T_k).expand(B, H, T_q, T_k)
-    mem_mask = g_bias.to(device=q.device, dtype=q.dtype).view(1, H, 1, 1).expand(B, H, T_q, M)
-    joint_mask = torch.cat([mem_mask, self_mask], dim=-1)
+    k_cat = torch.cat([km, k], dim=-2)  # native H_kv heads: SDPA enable_gqa maps query heads to KV groups
+    v_cat = torch.cat([vm, v], dim=-2)
+    if isinstance(g_bias, float):
+        if g_bias == 0.0 and T_q == 1 and attention_mask is None:
+            joint_mask = None  # one query at the end of the cache sees every memory and self key
+        else:
+            self_mask = _joint_self_mask(attention_mask, q, T_q, T_k)  # [B|1, 1|H, T_q, T_k]
+            mem_mask = torch.full((*self_mask.shape[:3], M), g_bias, dtype=q.dtype, device=q.device)
+            joint_mask = torch.cat([mem_mask, self_mask], dim=-1)
+    else:
+        self_mask = _joint_self_mask(attention_mask, q, T_q, T_k).expand(B, H, T_q, T_k)
+        mem_mask = g_bias.to(device=q.device, dtype=q.dtype).view(1, H, 1, 1).expand(B, H, T_q, M)
+        joint_mask = torch.cat([mem_mask, self_mask], dim=-1)
     o = F.scaled_dot_product_attention(q, k_cat, v_cat, attn_mask=joint_mask, dropout_p=0.0, is_causal=False,
-                                       scale=attn.scaling)
+                                       scale=attn.scaling, enable_gqa=bool(H != k_cat.shape[1]))
     o = o.transpose(1, 2).reshape(B, T_q, -1).contiguous()
     return attn.o_proj(o), None
 
@@ -773,13 +786,16 @@ class GatedLatentReader(nn.Module):
     attachment_mode="additive" (default): gated residual delta (see module docstring). "joint": memory keys join
     the donor self-attention softmax (shared normalizer) with per-head `g_bias` (init joint_bias_init) and
     memory_rope_mode "negative" (rotate K_mem to slot_positions - prefix_len) or "none" (unrotated ablation).
+    fixed_joint_bias (joint only): a constant memory-logit bias replacing the trainable per-head g_bias (no g_bias
+    parameter is created); enables the mask-free decode / head-broadcast prefill fast paths. None (default)
+    keeps the trainable g_bias untouched.
     """
 
     def __init__(self, base_model: nn.Module, d_atlas: int, attach_layers: Sequence[int] | None = None,
                  use_role_embed: bool = True, use_null_slot: bool = False,
                  attachment_mode: Literal["additive", "joint"] = "additive",
                  memory_rope_mode: Literal["negative", "none"] = "negative",
-                 joint_bias_init: float = 0.0) -> None:
+                 joint_bias_init: float = 0.0, fixed_joint_bias: float | None = None) -> None:
         super().__init__()
         if attachment_mode not in ("additive", "joint"):
             raise ValueError(f"attachment_mode must be 'additive' or 'joint', got {attachment_mode!r}")
@@ -790,6 +806,16 @@ class GatedLatentReader(nn.Module):
             raise ValueError("attachment_mode='joint' has no null sink; use_null_slot must be False")
         if joint and not np.isfinite(float(joint_bias_init)):
             raise ValueError("joint_bias_init must be finite")
+        if fixed_joint_bias is not None:
+            if not joint:
+                raise ValueError("fixed_joint_bias only applies to attachment_mode='joint'")
+            if isinstance(fixed_joint_bias, bool) or not isinstance(fixed_joint_bias, (int, float, np.floating)):
+                raise TypeError(f"fixed_joint_bias must be a float or None, got {type(fixed_joint_bias).__name__}")
+            if not np.isfinite(float(fixed_joint_bias)):
+                raise ValueError("fixed_joint_bias must be finite")
+            if float(joint_bias_init) != 0.0:
+                raise ValueError("fixed_joint_bias replaces the trainable g_bias; leave joint_bias_init at 0.0")
+        self._fixed_joint_bias = None if fixed_joint_bias is None else float(fixed_joint_bias)
         self.attachment_mode, self.memory_rope_mode = attachment_mode, memory_rope_mode
         cfg = base_model.config
         self.base_model = base_model
@@ -805,7 +831,8 @@ class GatedLatentReader(nn.Module):
         ref = next(base_model.parameters())
         self.adapters = nn.ModuleDict({
             str(l): DonorCrossAttentionAdapter(d_atlas, cfg.hidden_size, cfg.num_attention_heads, use_role_embed,
-                                               use_null_slot, float(joint_bias_init) if joint else None)
+                                               use_null_slot,
+                                               float(joint_bias_init) if joint and fixed_joint_bias is None else None)
             for l in self.attach_layers}).to(device=ref.device)
         self._owner = object()
         # past_key_values cache -> (memory_key, custody_key) it was populated under.
@@ -840,14 +867,21 @@ class GatedLatentReader(nn.Module):
 
         return hook
 
+    @property
+    def fixed_joint_bias(self) -> float | None:
+        """Constant joint memory-logit bias (None = trainable g_bias); read-only so attention and the KV-cache
+        binding digest can never disagree."""
+        return self._fixed_joint_bias
+
     def _make_joint_handler(self, layer_idx: int, attn: nn.Module):
         """Joint-attention body for this reader at `layer_idx`; called by the shared dispatcher when active."""
         key = str(layer_idx)
         names = ("hidden_states", "position_embeddings", "attention_mask", "past_key_values")
+        fixed = self.fixed_joint_bias
 
         def handler(kv: tuple[Tensor, Tensor], args: tuple, kwargs: dict) -> Any:
             got = [kwargs[n] if n in kwargs else (args[i] if i < len(args) else None) for i, n in enumerate(names)]
-            return _joint_attention(attn, *got, *kv, self.adapters[key].g_bias)
+            return _joint_attention(attn, *got, *kv, self.adapters[key].g_bias if fixed is None else fixed)
 
         return handler
 
@@ -937,7 +971,11 @@ class GatedLatentReader(nn.Module):
 
     def _place_memory(self, kv: dict[int, tuple[Tensor, Tensor]], pos: Tensor | None, plen: int | None
                       ) -> dict[int, tuple[Tensor, Tensor]]:
-        """Joint mode: rotate each layer's K_mem to slot_positions - prefix_len (default -M..-1); 'none' keeps it."""
+        """Joint mode: rotate each layer's K_mem to slot_positions - prefix_len (default -M..-1); 'none' keeps it.
+
+        One FP32 (cos, sin) per unique (device, M) geometry (positions are fixed for the call), shared by every
+        layer; the rotation runs in FP32 and casts once back to K's dtype.
+        """
         if pos is not None:
             pos, plen = _normalize_positions(pos, plen)  # re-validated on the exact tensor used (fail closed)
         for l, (k, _v) in kv.items():
@@ -949,14 +987,19 @@ class GatedLatentReader(nn.Module):
             return kv
         rot = getattr(self.base_model, "model", self.base_model).rotary_emb
         out: dict[int, tuple[Tensor, Tensor]] = {}
+        geom: dict[tuple[torch.device, int], tuple[Tensor, Tensor]] = {}
         for l, (k, v) in kv.items():
             M = int(k.shape[2])
-            p = (torch.arange(M, device=k.device) - M if pos is None
-                 else pos.to(device=k.device, dtype=torch.long) - int(plen))
-            p = p.view(1, M) if p.dim() == 1 else p
-            cos, sin = rot(k, p)  # [Bp, M, hd] in k.dtype; negative positions are plain angles
-            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-            out[l] = (k * cos + rotate_half(k) * sin, v)
+            cs = geom.get((k.device, M))
+            if cs is None:
+                p = (torch.arange(M, device=k.device) - M if pos is None
+                     else pos.to(device=k.device, dtype=torch.long) - int(plen))
+                p = p.view(1, M) if p.dim() == 1 else p
+                # FP32 dummy x: rotary_emb returns FP32 cos/sin [Bp, M, hd]; negative positions are plain angles.
+                cos, sin = rot(torch.empty(1, dtype=torch.float32, device=k.device), p)
+                cs = geom[(k.device, M)] = (cos.float().unsqueeze(1), sin.float().unsqueeze(1))
+            kf = k.float()
+            out[l] = ((kf * cs[0] + rotate_half(kf) * cs[1]).to(k.dtype), v)
         return out
 
     def _project(self, cache: PreparedMemoryCache) -> dict[int, tuple[Tensor, Tensor]]:
@@ -1070,11 +1113,13 @@ class GatedLatentReader(nn.Module):
                     pass
 
     def _binding_digest(self, cache: PreparedMemoryCache) -> str:
-        """Memory digest for KV-cache binding; joint mode also binds both modes (additive digest unchanged)."""
+        """Memory digest for KV-cache binding; joint mode also binds both modes and any fixed_joint_bias
+        (additive and trainable-bias joint digests unchanged)."""
         d = cache._memory_digest()
         if self.attachment_mode == "additive":
             return d
-        return hashlib.sha256(f"joint:{self.memory_rope_mode}:{d}".encode("utf-8")).hexdigest()
+        tag = "" if self.fixed_joint_bias is None else f"fixed={self.fixed_joint_bias!r}:"
+        return hashlib.sha256(f"joint:{self.memory_rope_mode}:{tag}{d}".encode("utf-8")).hexdigest()
 
     # -- entry points --------------------------------------------------------
     def _needs_binding(self, call: _BoundCall, past: Any, cache: PreparedMemoryCache) -> bool:
@@ -1241,12 +1286,17 @@ def extract_attached_prerope_kv(
     if ids.dim() != 2:
         raise ValueError(f"input_ids must be [T] or [B, T], got {tuple(input_ids.shape)}")
     ids = ids.to(device)
-    mask = torch.ones_like(ids) if attention_mask is None else attention_mask.reshape(ids.shape).to(device)
     B, T = ids.shape
-    valid = mask.bool()
-    n_valid = valid.sum(1)
-    if bool((n_valid == 0).any()):
-        raise ValueError("every row needs at least one non-pad token")
+    if attention_mask is None:  # every column is valid: shape check only, no mask tensor, no device reduction
+        if T == 0:
+            raise ValueError("every row needs at least one non-pad token")
+        mask = valid = n_valid = None
+    else:
+        mask = attention_mask.reshape(ids.shape).to(device)
+        valid = mask.bool()
+        n_valid = valid.sum(1)
+        if bool((n_valid == 0).any()):
+            raise ValueError("every row needs at least one non-pad token")
     if keep_slots is not None and int(keep_slots) < 1:
         raise ValueError("keep_slots must be >= 1 or None")
     if not 0 <= int(sink_tokens) <= (int(keep_slots) if keep_slots is not None else T):
@@ -1277,19 +1327,26 @@ def extract_attached_prerope_kv(
         v = got[l]["v"].view(B, T, -1, hd).transpose(1, 2)                # [B, T, Hkv*hd] -> [B, Hkv, T, hd]
         full[l] = (k, v)
 
+    if pinned_positions is None and attention_mask is None and (keep_slots is None or int(keep_slots) >= T):
+        # Every column is a valid token and every one is kept: no salience ranking, no index build, no gather
+        # (one layout copy keeps the documented contiguous [B, H_kv, T, hd] contract).
+        full = {l: (k.contiguous(), v.contiguous()) for l, (k, v) in full.items()}
+        sel = torch.arange(T, dtype=torch.long, device=device).unsqueeze(0).repeat(B, 1)
+        return (full, sel) if not with_prefix_len else (full, T, sel)
     if pinned_positions is not None:
         pos = torch.as_tensor(pinned_positions, dtype=torch.long, device=device).reshape(-1)
         pos = torch.unique(pos)  # sorted ascending
         if pos.numel() == 0 or int(pos.min()) < 0 or int(pos.max()) >= T:
             raise IndexError(f"pinned_positions must be non-empty and within [0, {T})")
-        if not bool(valid[:, pos].all()):
+        if valid is not None and not bool(valid[:, pos].all()):
             raise ValueError("pinned_positions include padding in at least one row")
         sel = pos.unsqueeze(0).expand(B, -1)
     else:
         sal = torch.stack([v.float().norm(dim=-1).mean(1) for _k, v in full.values()]).mean(0)  # [B, T]
         rows = []
+        all_pos = torch.arange(T, dtype=torch.long, device=device) if valid is None else None
         for b in range(B):
-            vpos = valid[b].nonzero().squeeze(1)
+            vpos = all_pos if valid is None else valid[b].nonzero().squeeze(1)
             if keep_slots is None or int(keep_slots) >= vpos.numel():
                 rows.append(vpos)
                 continue
@@ -1306,6 +1363,8 @@ def extract_attached_prerope_kv(
         out[l] = (k.gather(2, idx).contiguous(), v.gather(2, idx).contiguous())
     if not with_prefix_len:
         return out, sel
+    if n_valid is None:
+        return out, T, sel
     m = int(n_valid[0])
     if bool((n_valid != m).any()) or not bool(valid[:, :m].all()):
         raise ValueError("with_prefix_len needs equal-length rows without left padding (column index == position)")

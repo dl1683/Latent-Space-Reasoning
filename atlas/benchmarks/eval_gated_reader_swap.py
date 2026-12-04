@@ -39,7 +39,8 @@ Protocol
 
 Safety: default --device cpu never touches CUDA or the GPU leases. --device cuda (only after the
 mandatory pre-GPU audit) holds data_local/.gpu_job.lock, fails closed on any running peer lease in
-_agent_bridge/leases, publishes its own lease (reset to idle only after the donor is released), resolves
+_agent_bridge/leases, publishes its own lease before the donor loads (reset to idle only after the donor is
+released, or on any startup failure), resolves
 the GPU by UUID, and requires AC power, <= 70 C and enough free VRAM (5 GB 1.7B / 10 GB 4B) before the
 donor moves to CUDA. It then runs under GpuThermalGuard bursts with batch_size=1 and a 0.15 s checkpoint
 breather per pair and per ridge-capture item.
@@ -47,15 +48,24 @@ breather per pair and per ridge-capture item.
 Ladder mode (--mode ladder): a joint-attention diagnostic ladder on the same 24 pairs, native KV only (no
 encoder). Each oracle prompt is tokenized once and split token-exactly after the world sentence's newline
 (prefix_ids + suffix_ids == oracle_ids, suffix identical in A and B); memory = donor pre-RoPE K/V of prefix_ids,
-prompt = suffix_ids, all through GatedLatentReader(attachment_mode="joint", g_bias = 0).
+prompt = suffix_ids, all through GatedLatentReader(attachment_mode="joint", fixed_joint_bias=0.0). Two streaming
+passes, at most one pair's captures alive at a time:
+  Pass 1 (every pair, calib first)
   rung 0 oracle_text                   stock contextual prefix (memory=None) on all 24 pairs
   rung 1 joint_all_full_rope           all layers, all prefix tokens, K_mem rotated to p - M: HARD equivalence gate vs
-                                       rung 0 (max |logit diff| <= tol and identical delta signs), calib first, then held-out
-  rung 2 joint_all_full_unrotated_mem_k  same with memory_rope_mode="none"
-  rung 3 joint_all_k{k}_rope           nested top-k positions (joint A+B V-norm over all layers, chosen once per pair)
-  rung 4 joint_{half,xi4,mid5,late5}_k{k0}_rope  layer-sparsity sweep at the first k, same positions and prefix_len
-Rungs 2-4 run only if the rung-1 gate passes. Each rung reports flips, paired_acc, mean_margin_shift, p_value_nontie,
-a derived swapped control and kv_compression_ratio = (n_layers * mean M) / (n_attached * mean kept).
+                                       rung 0 (max |logit diff| <= tol and identical delta signs) on calib and held-out;
+                                       frame diagnostic (oracle at positions -M..T-1) on the first 2 calib pairs
+  Pass 2 (only if the gate passes; each pair re-captured). Positions are standalone per world (mean V-norm of that
+  world only, earlier position wins a tie; sink = position 0 kept inside the k budget):
+  rung 2 joint_all_full_unrotated_mem_k        memory_rope_mode="none"
+  sink   joint_all_drop_pos0_only              positions 1..M-1
+         joint_all_drop_one_nonsink            drop only the lowest-salience non-sink position (M-1 slots)
+  rung 3 joint_all_k{hi}_sink1_rope / _nosink_rope / _zeroV_sink_rope (sink1 positions, V[slot 0] = 0, K intact)
+         joint_all_k{lo}_sink1_rope
+  rung 4 joint_{half,xi4,mid5,late5,late10,late14}_k{hi}_sink1_rope   layer bands on the k_hi sink1 positions
+Each rung reports flips, paired_acc, mean_margin_shift, p_value_nontie, a derived swapped control and
+kv_compression_ratio = (n_layers * mean M) / (n_attached * mean kept); "telemetry" records duty, RAM and VRAM peaks.
+CUDA ladder runs inside a fused-only SDPA context (flash / cuDNN / efficient; fails closed if none fits).
 
 Usage:
   python -m atlas.benchmarks.eval_gated_reader_swap --model-dir <Qwen3 snapshot> [--encoder-dir <Qwen3-Embedding-0.6B snapshot>]
@@ -89,13 +99,17 @@ from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_att
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = ROOT / "data_local/gate3_gated_reader_swap.json"
 DEFAULT_LADDER_OUT = ROOT / "data_local/gate3_gated_reader_ladder.json"
-LADDER_KS = (16, 8)  # nested: the k=8 set is the top-8 of the same ranking as k=16
+LADDER_KS = (16, 8)  # (k_hi, k_lo): standalone per-world top-k budgets (sink included)
 LADDER_D_ATLAS = 8  # joint ladder uses native KV only; the (unused) bridges stay tiny
 LADDER_TOL = {"float32": 1e-3, "other": 0.25}  # rung-1 max |logit diff| gate by donor dtype (override: --equiv-tol)
 ORACLE_MIN_HELDOUT, ORACLE_N_HELDOUT = 16, 18  # oracle_two_choice_solvability gate: >= 16/18 held-out pairs
 GATE_GRID = (0.1, 0.25, 0.5, 1.0, 3.0)
 NULL_GRID = (-4.0, 0.0, 2.0, 4.0)
 PAIR_BREATHER_S = 0.15
+MAX_DUTY = 0.70  # sustained GPU duty cap: idle >= active * 3/7 after every active window
+BREATHER_CHUNK_S = 5.0  # longest single breather sleep; the watchdog is checked between chunks
+HOST_RAM_MAX_USED_GB, HOST_RAM_MIN_AVAIL_GB = 50.0, 4.0
+LADDER_SDPA_BACKENDS = ("FLASH_ATTENTION", "CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # fused only (CUDA ladder)
 ENCODER_DIM = 512
 BRIDGE_LEASES = Path(r"C:\Users\devan\Projects\_agent_bridge\leases")
 OUR_LEASE = BRIDGE_LEASES / "latent_space_reasoning_gpu.json"
@@ -268,7 +282,11 @@ def score_arm(delta_a: Sequence[float], delta_b: Sequence[float]) -> dict[str, A
 
     p_value_nontie tests flips among non-ties only (1.0 when every pair ties); p_fixed18 tests flips out of
     the fixed n and is None when ties exist (ties are not coin flips). The advance threshold uses fixed n.
+    Any non-finite margin raises ValueError (NaN compares as neither flip, anti-flip nor tie).
     """
+    bad = [x for x in (*delta_a, *delta_b) if not math.isfinite(float(x))]
+    if bad:
+        raise ValueError(f"non-finite margin(s) {bad[:4]} (fail-closed)")
     a, b = np.asarray(delta_a, np.float64), np.asarray(delta_b, np.float64)
     n = int(a.size)
     flips, anti, ties = int((a > b).sum()), int((a < b).sum()), int((a == b).sum())
@@ -308,12 +326,76 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
 # --------------------------------------------------------------------------- model-side helpers
 
 
+def _host_ram_gb() -> tuple[float, float]:
+    """(used_gb, available_gb) of physical host RAM: Windows GlobalMemoryStatusEx, else /proc/meminfo."""
+    if os.name == "nt":
+        import ctypes
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            raise RuntimeError("GlobalMemoryStatusEx failed (host RAM unknown; fail-closed)")
+        total, avail = int(st.ullTotalPhys), int(st.ullAvailPhys)
+    else:
+        info = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _sep, rest = line.partition(":")
+            info[key] = int(rest.split()[0]) * 1024
+        total, avail = info["MemTotal"], info["MemAvailable"]
+    return (total - avail) / 2 ** 30, avail / 2 ** 30
+
+
+def _fused_sdpa_preflight(cfg: Any, device: str = "cuda") -> None:
+    """One tiny BF16 GQA SDPA call with an additive float mask (memory prefix + causal tail) under the caller's
+    sdpa_kernel backend restriction, so a rejected fused/cuDNN plan fails closed at startup, not mid-run."""
+    hq, hkv = int(cfg.num_attention_heads), int(cfg.num_key_value_heads)
+    hd = int(getattr(cfg, "head_dim", None) or cfg.hidden_size // hq)
+    kw = {"device": device, "dtype": torch.bfloat16}
+    g = torch.Generator(device=device).manual_seed(0)
+    q = torch.randn(1, hq, 16, hd, generator=g, **kw)
+    k = torch.randn(1, hkv, 32, hd, generator=g, **kw)
+    v = torch.randn(1, hkv, 32, hd, generator=g, **kw)
+    mask = torch.zeros(1, 1, 16, 32, **kw)
+    mask[..., 16:] = torch.full((16, 16), float("-inf"), **kw).triu(1)  # 16 memory columns + causal tail
+    try:
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=hq != hkv)
+        ok = bool(torch.isfinite(out).all())  # one startup sync
+    except RuntimeError as exc:
+        raise RuntimeError(f"fused SDPA preflight rejected (H_q={hq}, H_kv={hkv}, hd={hd}; fail-closed): {exc}") from exc
+    if not ok:
+        raise RuntimeError("fused SDPA preflight produced non-finite output (fail-closed)")
+
+
+def _check_host_ram(max_used_gb: float = HOST_RAM_MAX_USED_GB, min_avail_gb: float = HOST_RAM_MIN_AVAIL_GB) -> float:
+    """Fail closed unless host RAM use is strictly < max_used_gb and availability >= min_avail_gb; -> used GB."""
+    used, avail = _host_ram_gb()
+    if used >= float(max_used_gb) or avail < float(min_avail_gb):
+        raise RuntimeError(f"host RAM {used:.1f} GB used / {avail:.1f} GB available exceeds the safety limit "
+                           f"(< {max_used_gb:.0f} GB used, >= {min_avail_gb:.0f} GB available)")
+    return used
+
+
 class _Runtime:
-    """Device + optional GPU thermal guard; CPU path never imports or touches CUDA."""
+    """Device + optional GPU thermal guard + duty/RAM/VRAM telemetry; CPU path never imports or touches CUDA.
+
+    breathe() closes an active window (CUDA-synchronized on cuda), then on cuda idles max(PAIR_BREATHER_S,
+    active * (1 - MAX_DUTY) / MAX_DUTY) through guard.pace in <= BREATHER_CHUNK_S chunks (watchdog checked
+    between chunks), so sustained GPU duty stays <= MAX_DUTY.
+    """
 
     def __init__(self, device: str, gpu_index: int | None = None) -> None:
         self.device = device
         self.guard = None
+        self.active_s = self.idle_s = 0.0
+        self.peak_host_ram_used_gb = 0.0
+        self._mark = time.perf_counter()
         if device == "cuda":
             if gpu_index is None:
                 raise ValueError("cuda runtime needs the UUID-resolved nvidia-smi gpu_index")
@@ -338,14 +420,48 @@ class _Runtime:
                 torch.cuda.empty_cache()
 
     def breathe(self, label: str = "pair") -> None:
+        if self.device == "cuda":
+            torch.cuda.synchronize()  # the active window ends when the queued kernels finish
+        start = time.perf_counter()
+        active = start - self._mark
+        self.active_s += active
         if self.guard is not None:
             self.guard.checkpoint(label)
-            self.guard.pace(duty_sleep_s=PAIR_BREATHER_S, max_wait_s=60.0)
+            left = max(PAIR_BREATHER_S, active * (1.0 - MAX_DUTY) / MAX_DUTY) if self.device == "cuda" else 0.0
+            while True:
+                step = min(left, BREATHER_CHUNK_S)
+                self.guard.pace(duty_sleep_s=step, max_wait_s=60.0)  # sleep, then watchdog + thermal check
+                left -= step
+                if left <= 0.0:
+                    break
+        self._mark = time.perf_counter()
+        self.idle_s += self._mark - start
 
     def checkpoint(self, label: str) -> None:
         """In-memory watchdog check before submitting a forward (a trip halts before the next launch); CPU no-op."""
         if self.guard is not None:
             self.guard.checkpoint(label)
+
+    def check_ram(self) -> float:
+        """Host RAM safety check (fail closed); tracks the peak used GB."""
+        used = _check_host_ram()
+        self.peak_host_ram_used_gb = max(self.peak_host_ram_used_gb, used)
+        return used
+
+    def telemetry(self) -> dict[str, Any]:
+        busy = self.active_s + self.idle_s
+        t: dict[str, Any] = {"active_s": self.active_s, "idle_s": self.idle_s,
+                             "duty": self.active_s / busy if busy > 0 else None,
+                             "max_duty": MAX_DUTY if self.device == "cuda" else None,  # enforced on GPU only
+                             "peak_host_ram_used_gb": self.peak_host_ram_used_gb,
+                             "peak_vram_allocated_mb": None, "peak_vram_reserved_mb": None, "guard": None}
+        if self.device == "cuda":
+            t["peak_vram_allocated_mb"] = torch.cuda.max_memory_allocated() / 2 ** 20
+            t["peak_vram_reserved_mb"] = torch.cuda.max_memory_reserved() / 2 ** 20
+        summary = getattr(self.guard, "summary", None)
+        if callable(summary):
+            t["guard"] = summary()
+        return t
 
 
 def _ids(encode: Callable[[str], list[int]], text: str, device: Any) -> torch.Tensor:
@@ -354,9 +470,8 @@ def _ids(encode: Callable[[str], list[int]], text: str, device: Any) -> torch.Te
 
 @torch.no_grad()
 def _delta(reader: GatedLatentReader, prompt_ids: torch.Tensor, memory: Any, a_id: int, b_id: int) -> float:
-    lp = reader(input_ids=prompt_ids, memory=memory, use_cache=False, logits_to_keep=1).logits[0, -1].float()
-    lp = lp.log_softmax(-1)
-    return float(lp[a_id] - lp[b_id])
+    return _delta_of(reader(input_ids=prompt_ids, memory=memory, use_cache=False, logits_to_keep=1).logits[0, -1],
+                     a_id, b_id)
 
 
 def _set_scalars(reader: GatedLatentReader, gate: float, null_logit: float) -> None:
@@ -652,21 +767,29 @@ def slicing_report(encode: Callable[[str], list[int]], pairs: Sequence[SwapPair]
     return {"n_exact": ok, "n": 2 * len(pairs), "problems": problems}
 
 
-def ladder_layer_sets(n_layers: int) -> dict[str, tuple[int, ...]]:
-    """Layer-sparsity sets (sorted, unique, non-empty): half, xi4, mid5, late5."""
+_MID5 = {28: (7, 11, 15, 19, 23), 36: (9, 14, 19, 24, 29)}
+LADDER_BANDS = ("half", "xi4", "mid5", "late5", "late10", "late14")
+
+
+def _layer_bands(n_layers: int) -> dict[str, tuple[int, ...]]:
+    """Deterministic layer bands (sorted, unique, non-empty): half, xi4, spaced mid5, late5, late10, late14."""
     L = int(n_layers)
-    mid5 = (7, 11, 15, 19, 23) if L == 28 else tuple(sorted({int(round(x)) for x in np.linspace(L * 0.25, L * 0.82, 5)}))
-    return {"half": tuple(range(0, L, 2)), "xi4": tuple(range(3, L, 4)) or (L - 1,),
-            "mid5": tuple(l for l in mid5 if 0 <= l < L) or (L // 2,), "late5": tuple(range(max(0, L - 5), L))}
+    if L < 1:
+        raise ValueError(f"n_layers must be >= 1, got {L}")
+    mid5 = _MID5.get(L) or tuple(sorted({min(L - 1, max(0, int(round(x)))) for x in np.linspace(L * 0.25, L * 0.82, 5)}))
+    late = lambda n: tuple(range(max(0, L - n), L))
+    return {"half": tuple(range(0, L, 2)), "xi4": tuple(range(3, L, 4)) if L >= 4 else (0,), "mid5": mid5,
+            "late5": late(5), "late10": late(10), "late14": late(14)}
 
 
 def _last_logits(reader: GatedLatentReader, ids: torch.Tensor, memory: Any, **kw: Any) -> torch.Tensor:
-    return reader(input_ids=ids, memory=memory, use_cache=False, logits_to_keep=1, **kw).logits[0, -1].float()
+    """Last-position logits row in the donor dtype (no full-vocab FP32 copy); the ladder's only forward entry."""
+    return reader(input_ids=ids, memory=memory, use_cache=False, logits_to_keep=1, **kw).logits[0, -1]
 
 
 def _delta_of(logits: torch.Tensor, a_id: int, b_id: int) -> float:
-    lp = logits.log_softmax(-1)
-    return float(lp[a_id] - lp[b_id])
+    """logit[a] - logit[b] in FP32 (== log P(a) - log P(b); no full-vocab log_softmax)."""
+    return float(logits[a_id].float() - logits[b_id].float())
 
 
 def _check_equiv_tol(tol: Any) -> float:
@@ -683,7 +806,8 @@ def _sign(x: float) -> int:
 
 
 def _rung1_row(ref: torch.Tensor, got: torch.Tensor, a_id: int, b_id: int) -> dict[str, Any]:
-    """One (oracle, joint) logit pair -> deltas, max |logit diff| and a finiteness flag over both tensors."""
+    """One (oracle, joint) logit pair -> deltas, max |logit diff| (FP32) and a finiteness flag over both tensors."""
+    ref, got = ref.float(), got.float()
     d0, d1 = _delta_of(ref, a_id, b_id), _delta_of(got, a_id, b_id)
     finite = bool((torch.isfinite(ref).all() & torch.isfinite(got).all()).item())
     return {"d0": d0, "d1": d1, "logit_err": float((got - ref).abs().max()), "finite": finite}
@@ -705,15 +829,52 @@ def _rung1_gate(rows: Sequence[dict[str, Any]], tol: float, n_pairs: int) -> dic
             "delta_signs_identical": bool(signs), "passed": bool(finite and signs and mx <= tol)}
 
 
+def _world_salience(full_kv_world: dict[int, tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+    """[T] CPU FP32 mean V-norm over the world's captured layers and KV heads (batch 1; one host copy)."""
+    vs = [v for _k, v in full_kv_world.values()]
+    if not vs or any(v.shape[0] != 1 for v in vs):
+        raise ValueError("salience needs a non-empty batch-1 capture {layer: (K, V)}")
+    return torch.stack([v.float().norm(dim=-1).mean(1)[0] for v in vs]).mean(0).cpu()
+
+
+def _select_world_positions(full_kv_world: dict[int, tuple[torch.Tensor, torch.Tensor]], n_tokens: int, k: int, *,
+                            sink_tokens: int, salience: torch.Tensor | None = None) -> torch.Tensor:
+    """Standalone per-world top-k positions (depend ONLY on this world's K/V): sorted ascending CPU long [min(k, n)].
+
+    Positions [0, sink_tokens) are always kept inside the k budget; the remaining k - sink slots are the
+    non-sink positions [sink_tokens, n_tokens) with the highest mean V-norm (stable: earlier wins an exact tie).
+    `salience` may pass a precomputed _world_salience(full_kv_world).
+    """
+    n, k, s = int(n_tokens), int(k), int(sink_tokens)
+    if n < 1 or k < 1 or s < 0:
+        raise ValueError(f"need n_tokens >= 1, k >= 1, sink_tokens >= 0; got {n}, {k}, {s}")
+    k = min(k, n)
+    s = min(s, k)
+    sal = (_world_salience(full_kv_world) if salience is None else salience.float().cpu())[:n]
+    if sal.numel() != n:
+        raise ValueError(f"salience covers {sal.numel()} positions, need {n}")
+    rest = torch.argsort(sal[s:], descending=True, stable=True)[:k - s] + s
+    return torch.sort(torch.cat([torch.arange(s, dtype=torch.long), rest.long()])).values
+
+
 def _joint_memory(kv: dict[int, tuple[torch.Tensor, torch.Tensor]], prefix_len: int, layers: Sequence[int],
-                  positions: torch.Tensor | None = None) -> LatentMemoryInput:
-    """Native-KV joint memory on `layers`; positions (sorted long, CPU) select slots, prefix_len stays the full M."""
+                  positions: torch.Tensor | None = None, *, zero_v_sink: bool = False) -> LatentMemoryInput:
+    """Native-KV joint memory on `layers`; positions (sorted long, CPU) select slots, prefix_len stays the full M.
+
+    zero_v_sink zeroes V at the retained position-0 slot (slot 0) on a private copy while K stays intact.
+    """
     if positions is None:
         positions = torch.arange(prefix_len, dtype=torch.long)
         sel = {l: kv[l] for l in layers}
     else:
         idx = positions.to(next(iter(kv.values()))[0].device)
         sel = {l: (kv[l][0][:, :, idx].contiguous(), kv[l][1][:, :, idx].contiguous()) for l in layers}
+    if zero_v_sink:
+        if int(positions[0]) != 0:
+            raise ValueError("zero_v_sink needs position 0 retained as slot 0")
+        sel = {l: (k, v.clone()) for l, (k, v) in sel.items()}  # never mutate a shared capture
+        for _k, v in sel.values():
+            v[:, :, 0, :] = 0.0
     return LatentMemoryInput(native_kv=sel, slot_positions=positions, prefix_len=int(prefix_len))
 
 
@@ -735,11 +896,28 @@ def _rung_report(deltas: dict[str, dict[str, tuple[float, float]]], pairs: Seque
     return out
 
 
+def _ladder_plan(k_hi: int, k_lo: int) -> list[tuple[str, str, str, str, bool]]:
+    """Pass-2 rungs: (name, reader 'rot'|'none', layer set, selection, zero_v_sink)."""
+    return ([("joint_all_full_unrotated_mem_k", "none", "all", "full", False),
+             ("joint_all_drop_pos0_only", "rot", "all", "drop_pos0", False),
+             ("joint_all_drop_one_nonsink", "rot", "all", "drop_one_nonsink", False),
+             (f"joint_all_k{k_hi}_sink1_rope", "rot", "all", f"k{k_hi}_sink1", False),
+             (f"joint_all_k{k_hi}_nosink_rope", "rot", "all", f"k{k_hi}_nosink", False),
+             (f"joint_all_k{k_hi}_zeroV_sink_rope", "rot", "all", f"k{k_hi}_sink1", True),
+             (f"joint_all_k{k_lo}_sink1_rope", "rot", "all", f"k{k_lo}_sink1", False)]
+            + [(f"joint_{b}_k{k_hi}_sink1_rope", "rot", b, f"k{k_hi}_sink1", False) for b in LADDER_BANDS])
+
+
 @torch.no_grad()
 def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs: Sequence[SwapPair], *,
                ks: Sequence[int] = LADDER_KS, equiv_tol: float | None = None, runtime: _Runtime | None = None,
                frame_diag_pairs: int = 2) -> dict[str, Any]:
-    """Rungs 0-4 (see module docstring) on a frozen donor; batch_size=1, use_cache=False, native KV only."""
+    """Two-pass streaming ladder (see module docstring) on a frozen donor; batch_size=1, use_cache=False, native KV.
+
+    At most ONE pair's captures are alive at a time: each pair runs in a scoped helper that returns only floats /
+    lists and drops its K/V before the next pair. Pass 1 (rungs 0 + 1 + frame diagnostic) gates Pass 2 (rungs 2-4),
+    which re-captures each pair. Every reader's hooks are removed on any exit (ExitStack), watchdog aborts included.
+    """
     rt = runtime or _Runtime("cpu")
     L = int(base.config.num_hidden_layers)
     dev = next(base.parameters()).device
@@ -747,170 +925,164 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
     tol = _check_equiv_tol(equiv_tol if equiv_tol is not None
                            else LADDER_TOL["float32" if dtype == torch.float32 else "other"])
     ks = tuple(int(k) for k in ks)
-    if not ks or any(k < 1 for k in ks) or list(ks) != sorted(set(ks), reverse=True):
-        raise ValueError(f"ks must be distinct, descending and >= 1, got {ks}")
+    if len(ks) != 2 or ks[1] < 1 or ks[0] <= ks[1]:
+        raise ValueError(f"ks must be (k_hi, k_lo) with k_hi > k_lo >= 1, got {ks}")
+    k_hi, k_lo = ks
     pairs = sorted(pairs, key=lambda p: p.split != "calib")  # calibration first, then held-out
     tid = {p.family: (encode(p.ans_a)[0], encode(p.ans_b)[0]) for p in pairs}
     split = {p.family: {w: split_prefix_suffix(encode, p, w) for w in ("A", "B")} for p in pairs}
-    ids = {p.family: {w: {"full": torch.tensor([sum(split[p.family][w], [])], dtype=torch.long, device=dev),
-                          "pre": torch.tensor([split[p.family][w][0]], dtype=torch.long, device=dev),
-                          "suf": torch.tensor([split[p.family][w][1]], dtype=torch.long, device=dev)}
-                      for w in ("A", "B")} for p in pairs}
     out: dict[str, Any] = {"mode": "ladder", "slicing": slicing_report(encode, pairs), "rungs": {}}
     if out["slicing"]["problems"] or out["slicing"]["n_exact"] != out["slicing"]["n"]:
         raise ValueError(f"token-exact slicing failed: {out['slicing']}")
     all_layers = tuple(range(L))
+    sets = {"all": all_layers, **_layer_bands(L)}
+    as_ids = lambda toks: torch.tensor([toks], dtype=torch.long, device=dev)
 
-    # All-layer pre-RoPE prefix K/V, captured once per world (reader-independent trunk pass, memory cleared) and
-    # reused by every rung: ~2.3 MB per world on Qwen3-1.7B BF16, so all 48 stay on device.
-    caps: dict[str, dict[str, tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], int]]] = {}
+    def capture(reader: GatedLatentReader, fam: str, w: str) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], int]:
+        rt.checkpoint(f"capture_{fam}_{w}")
+        kv, M, _sel = extract_attached_prerope_kv(reader, as_ids(split[fam][w][0]), keep_slots=None, with_prefix_len=True)
+        return kv, M
 
-    def capture(reader: GatedLatentReader, fam: str, w: str):
-        if w not in caps.setdefault(fam, {}):
-            kv, M, _sel = extract_attached_prerope_kv(reader, ids[fam][w]["pre"], keep_slots=None, with_prefix_len=True)
-            caps[fam][w] = (kv, M)
-        return caps[fam][w]
+    calib = [p for p in pairs if p.split == "calib"]
+    held = [p for p in pairs if p.split == "heldout"]
+    diag_fams = {p.family for p in calib[:max(0, int(frame_diag_pairs))]}
 
-    reader = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
-                               memory_rope_mode="negative").eval()
-    try:
-        # Rungs 0 + 1, calibration pairs first: oracle text vs all-layer full-prefix joint attention.
+    with contextlib.ExitStack() as installed:
+        rot = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                                memory_rope_mode="negative", fixed_joint_bias=0.0).eval()
+        installed.callback(rot.remove_hooks)
+
+        # ---- Pass 1: rungs 0 + 1 (+ frame diagnostic on the first calib pairs), one pair alive at a time.
+        def pass1_pair(p: SwapPair) -> dict[str, Any]:
+            fam, res = p.family, {"rows": [], "frame": []}
+            for w in ("A", "B"):
+                pre, suf = split[fam][w]
+                full = as_ids(pre + suf)
+                rt.checkpoint(f"rung0_{fam}_{w}")
+                ref = _last_logits(rot, full, None)
+                kv, M = capture(rot, fam, w)
+                mem = _joint_memory(kv, M, all_layers)
+                rt.checkpoint(f"rung1_{fam}_{w}")
+                got = _last_logits(rot, as_ids(suf), mem)
+                res["rows"].append(_rung1_row(ref, got, *tid[fam]))
+                if fam in diag_fams:  # coordinate frame: oracle text re-run at positions [-M .. T-1]
+                    pid = (torch.arange(full.shape[1], device=dev) - M).unsqueeze(0)
+                    rt.checkpoint(f"frame_shifted_{fam}_{w}")
+                    shifted = _last_logits(rot, full, None, position_ids=pid).float()
+                    res["frame"].append({"family": fam, "world": w,
+                                         "shifted_vs_oracle": float((shifted - ref.float()).abs().max()),
+                                         "shifted_vs_joint": float((shifted - got.float()).abs().max()),
+                                         "joint_vs_oracle": float((got.float() - ref.float()).abs().max())})
+            return res  # kv / mem / logits die with this frame
+
         d0: dict[str, dict[str, float]] = {}
         d1: dict[str, dict[str, float]] = {}
-        eq: dict[str, dict[str, Any]] = {}
-
-        def rungs01(group: Sequence[SwapPair]) -> dict[str, Any]:
-            rows = []
+        rows: dict[str, list[dict[str, Any]]] = {"calib": [], "heldout": []}
+        frame: list[dict[str, Any]] = []
+        for p in pairs:
+            rt.check_ram()
             with rt.burst():
-                for p in group:
-                    d0[p.family], d1[p.family] = {}, {}
-                    for w in ("A", "B"):
-                        rt.checkpoint(f"rung0_{p.family}_{w}")
-                        ref = _last_logits(reader, ids[p.family][w]["full"], None)
-                        rt.checkpoint(f"capture_{p.family}_{w}")
-                        kv, M = capture(reader, p.family, w)
-                        rt.checkpoint(f"rung1_{p.family}_{w}")
-                        got = _last_logits(reader, ids[p.family][w]["suf"], _joint_memory(kv, M, all_layers))
-                        rows.append(_rung1_row(ref, got, *tid[p.family]))
-                        d0[p.family][w], d1[p.family][w] = rows[-1]["d0"], rows[-1]["d1"]
-                        del ref, got
-                    rt.breathe()
-            return _rung1_gate(rows, tol, len(group))
-
-        calib = [p for p in pairs if p.split == "calib"]
-        held = [p for p in pairs if p.split == "heldout"]
-        eq["calib"] = rungs01(calib)
-        if eq["calib"]["max_abs_logit_diff"] > 0.0 and calib:
-            # Coordinate-frame diagnostic: oracle text re-run at positions [-M .. T-1] (the joint frame).
-            diag = []
-            with rt.burst():
-                for p in calib[:frame_diag_pairs]:
-                    for w in ("A", "B"):
-                        full, M = ids[p.family][w]["full"], len(split[p.family][w][0])
-                        pid = (torch.arange(full.shape[1], device=dev) - M).unsqueeze(0)
-                        rt.checkpoint(f"frame_ref_{p.family}_{w}")
-                        ref = _last_logits(reader, full, None)
-                        rt.checkpoint(f"frame_shifted_{p.family}_{w}")
-                        shifted = _last_logits(reader, full, None, position_ids=pid)
-                        kv, M = capture(reader, p.family, w)  # cached by rungs01: no forward
-                        rt.checkpoint(f"frame_joint_{p.family}_{w}")
-                        got = _last_logits(reader, ids[p.family][w]["suf"], _joint_memory(kv, M, all_layers))
-                        diag.append({"family": p.family, "world": w,
-                                     "shifted_vs_oracle": float((shifted - ref).abs().max()),
-                                     "shifted_vs_joint": float((shifted - got).abs().max()),
-                                     "joint_vs_oracle": float((got - ref).abs().max())})
-                        del ref, shifted, got
-                    rt.breathe()
-            eq["frame_diagnostic"] = diag
-        if held:  # always measured (rung 0 must cover all 24 pairs); the gate only blocks rungs 2-4
-            eq["heldout"] = rungs01(held)
+                r = pass1_pair(p)
+                rt.breathe(f"pass1_{p.family}")
+            rows[p.split] += r["rows"]
+            frame += r["frame"]
+            d0[p.family] = {w: r["rows"][i]["d0"] for i, w in enumerate(("A", "B"))}
+            d1[p.family] = {w: r["rows"][i]["d1"] for i, w in enumerate(("A", "B"))}
+        eq: dict[str, Any] = {"calib": _rung1_gate(rows["calib"], tol, len(calib))}
+        if frame:
+            eq["frame_diagnostic"] = frame
+        if held:  # always measured (rung 0 covers every pair); the gate only blocks Pass 2
+            eq["heldout"] = _rung1_gate(rows["heldout"], tol, len(held))
         gate_ok = eq["calib"]["passed"] and eq.get("heldout", {"passed": True})["passed"]
         eq["gate"] = {"passed": bool(gate_ok), "tol_max_abs_logit_diff": tol, "dtype": str(dtype),
                       "rule": "calib and heldout: every logit/delta finite, max |logit diff| <= tol and identical "
                               "3-way delta signs (-/0/+) vs oracle_text"}
         out["equivalence"] = eq
-        held_solved = int(sum(d0[p.family]["A"] > 0 > d0[p.family]["B"] for p in held if p.family in d0))
-        n_held0 = sum(p.family in d0 for p in held)
+        held_solved = int(sum(d0[p.family]["A"] > 0 > d0[p.family]["B"] for p in held))
         out["rungs"]["oracle_text"] = {
             **_rung_report(d0, pairs),
-            "oracle_two_choice_solvability": {"solved": held_solved, "n": n_held0,
+            "oracle_two_choice_solvability": {"solved": held_solved, "n": len(held),
                                               "required": f"{ORACLE_MIN_HELDOUT}/{ORACLE_N_HELDOUT}",
-                                              "passed": oracle_gate_ok(held_solved, n_held0)},
+                                              "passed": oracle_gate_ok(held_solved, len(held))},
             "per_pair": {f: {"delta_a": v["A"], "delta_b": v["B"], "solved": v["A"] > 0 > v["B"]} for f, v in d0.items()}}
         out["rungs"]["joint_all_full_rope"] = _rung_report(d1, pairs, attach_layers=list(all_layers), k="full",
                                                            kv_compression_ratio=1.0)
         if not gate_ok:
-            out["verdict"] = {"overall": "EQUIVALENCE_FAILED", "reason": "rung-1 gate failed; rungs 2-4 not run"}
+            out["verdict"] = {"overall": "EQUIVALENCE_FAILED", "reason": "rung-1 gate failed; Pass 2 (rungs 2-4) not run"}
+            out["telemetry"] = rt.telemetry()
             return out
 
-        # Rungs 3 + 4: nested top-k positions chosen once per pair from the all-layer capture.
-        sets = {"all": all_layers, **ladder_layer_sets(L)}
-        rung_names = [(f"joint_all_k{k}_rope", "all", k) for k in ks] + \
-                     [(f"joint_{s}_k{ks[0]}_rope", s, ks[0]) for s in ("half", "xi4", "mid5", "late5")]
-        dk: dict[str, dict[str, dict[str, float]]] = {name: {} for name, _s, _k in rung_names}
-        kept: dict[str, list[int]] = {name: [] for name, _s, _k in rung_names}
+        # ---- Pass 2: rungs 2-4, re-capturing one pair at a time.
+        none = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                                 memory_rope_mode="none", fixed_joint_bias=0.0).eval()
+        installed.callback(none.remove_hooks)
+        readers = {"rot": rot, "none": none}
+        plan = _ladder_plan(k_hi, k_lo)
+
+        def pass2_pair(p: SwapPair) -> dict[str, Any]:
+            fam = p.family
+            pre_a, pre_b = split[fam]["A"][0], split[fam]["B"][0]
+            diff = [i for i, (a, b) in enumerate(zip(pre_a, pre_b)) if a != b]
+            res: dict[str, Any] = {"deltas": {n: {} for n, *_ in plan}, "kept": {n: [] for n, *_ in plan},
+                                   "positions": {"prefix_len": len(pre_a), "diff_positions": diff}}
+            for w in ("A", "B"):
+                kv, M = capture(rot, fam, w)
+                if M < 2:
+                    raise ValueError(f"{fam}/{w}: prefix of {M} token(s) leaves no non-sink position")
+                sal = _world_salience(kv)  # world w only: never peeks at the other world
+                pick = lambda k, s: _select_world_positions(kv, M, k, sink_tokens=s, salience=sal)
+                sel = {"full": None, "drop_pos0": torch.arange(1, M, dtype=torch.long),
+                       "drop_one_nonsink": pick(M - 1, 1), f"k{k_hi}_sink1": pick(k_hi, 1),
+                       f"k{k_hi}_nosink": pick(k_hi, 0), f"k{k_lo}_sink1": pick(k_lo, 1)}
+                dropped = sorted(set(range(M)) - set(sel["drop_one_nonsink"].tolist()))
+                res["positions"][w] = {"drop_one_nonsink_dropped": dropped[0],
+                                       **{s: v.tolist() for s, v in sel.items() if s.startswith("k")},
+                                       **{f"diff_covered_{s}": bool(set(diff) <= set(v.tolist()))
+                                          for s, v in sel.items() if v is not None}}
+                for name, rd, layers, s, zero_v in plan:
+                    mem = _joint_memory(kv, M, sets[layers], sel[s], zero_v_sink=zero_v)
+                    rt.checkpoint(f"{name}_{fam}_{w}")  # a watchdog trip stops before the next forward
+                    d = _delta_of(_last_logits(readers[rd], as_ids(split[fam][w][1]), mem), *tid[fam])
+                    if not math.isfinite(d):
+                        raise RuntimeError(f"non-finite margin in rung={name} family={p.family} world={w}: {d}")
+                    res["deltas"][name][w] = d
+                    res["kept"][name].append(M if sel[s] is None else int(sel[s].numel()))
+                    res["prefix_len"] = M
+                    del mem
+            return res  # this pair's captures die with this frame
+
+        dk: dict[str, dict[str, dict[str, float]]] = {n: {} for n, *_ in plan}
+        kept: dict[str, list[int]] = {n: [] for n, *_ in plan}
         M_seen: list[int] = []
         out["positions"] = {}
-        with rt.burst():
-            for p in pairs:
-                kv = {w: capture(reader, p.family, w) for w in ("A", "B")}
-                M = kv["A"][1]
-                if kv["B"][1] != M:
-                    raise ValueError(f"{p.family}: prefix lengths differ between worlds")
-                sal = torch.stack([v.float().norm(dim=-1).mean(1)[0] for w in ("A", "B")
-                                   for _k, v in kv[w][0].values()]).mean(0)  # [M]
-                order = torch.argsort(sal, descending=True, stable=True).cpu()
-                pos = {k: torch.sort(order[:min(k, M)]).values for k in ks}  # nested by construction
-                diff = (ids[p.family]["A"]["pre"][0] != ids[p.family]["B"]["pre"][0]).nonzero().squeeze(1).cpu()
-                out["positions"][p.family] = {"prefix_len": int(M), "diff_positions": diff.tolist(),
-                                              **{f"k{k}": pos[k].tolist() for k in ks},
-                                              **{f"diff_covered_k{k}": bool(torch.isin(diff, pos[k]).all()) for k in ks}}
-                M_seen += [M, M]
-                for name, s, k in rung_names:
-                    dk[name][p.family] = {}
-                    for w in ("A", "B"):
-                        mem = _joint_memory(kv[w][0], M, sets[s], pos[k])
-                        rt.checkpoint(f"{name}_{p.family}_{w}")  # a watchdog trip stops before the next forward
-                        dk[name][p.family][w] = _delta_of(_last_logits(reader, ids[p.family][w]["suf"], mem),
-                                                          *tid[p.family])
-                        kept[name].append(int(pos[k].numel()))
-                del kv
-                rt.breathe()
-        mean_M = float(np.mean(M_seen))
-        for name, s, k in rung_names:
-            n_att = len(sets[s])
-            out["rungs"][name] = _rung_report(dk[name], pairs, attach_layers=list(sets[s]), k=k,
-                                              kv_compression_ratio=(L * mean_M) / (n_att * float(np.mean(kept[name]))))
-        out["heldout_diff_coverage"] = {f"k{k}": float(np.mean([out["positions"][p.family][f"diff_covered_k{k}"]
-                                                                for p in held])) if held else None for k in ks}
-    finally:
-        reader.remove_hooks()
-
-    # Rung 2: unrotated memory keys (ablation), a fresh reader so the rope mode is a constructor constant.
-    reader = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
-                               memory_rope_mode="none").eval()
-    try:
-        d2: dict[str, dict[str, float]] = {}
-        with rt.burst():
-            for p in pairs:
-                d2[p.family] = {}
-                for w in ("A", "B"):
-                    kv, M = capture(reader, p.family, w)
-                    rt.checkpoint(f"rung2_{p.family}_{w}")
-                    d2[p.family][w] = _delta_of(_last_logits(reader, ids[p.family][w]["suf"],
-                                                             _joint_memory(kv, M, all_layers)), *tid[p.family])
-                rt.breathe()
-        out["rungs"]["joint_all_full_unrotated_mem_k"] = _rung_report(d2, pairs, attach_layers=list(all_layers),
-                                                                      k="full", kv_compression_ratio=1.0)
-    finally:
-        reader.remove_hooks()
-        caps.clear()  # release the captured K/V before the caller frees the donor
-    order = ["oracle_text", "joint_all_full_rope", "joint_all_full_unrotated_mem_k"] + [n for n, _s, _k in rung_names]
+        for p in pairs:
+            rt.check_ram()
+            with rt.burst():
+                r = pass2_pair(p)
+                rt.breathe(f"pass2_{p.family}")
+            out["positions"][p.family] = r["positions"]
+            M_seen += [r["prefix_len"]] * 2
+            for name in dk:
+                dk[name][p.family] = r["deltas"][name]
+                kept[name] += r["kept"][name]
+    mean_M = float(np.mean(M_seen))
+    for name, _reader, layers, selection, zero_v in plan:
+        mean_kept = float(np.mean(kept[name]))
+        out["rungs"][name] = _rung_report(dk[name], pairs, attach_layers=list(sets[layers]), selection=selection,
+                                          zero_v_sink=zero_v, mean_kept=mean_kept,
+                                          kv_compression_ratio=(L * mean_M) / (len(sets[layers]) * mean_kept))
+    cov_keys = [k for k in out["positions"][pairs[0].family]["A"] if k.startswith("diff_covered_")]
+    out["heldout_diff_coverage"] = {k[len("diff_covered_"):]: {w: float(np.mean([out["positions"][p.family][w][k]
+                                                                                   for p in held]))
+                                                               for w in ("A", "B")} if held else None
+                                    for k in cov_keys}
+    order = ["oracle_text", "joint_all_full_rope"] + [n for n, *_ in plan]
     out["rungs"] = {n: out["rungs"][n] for n in order}
     out["verdict"] = {"overall": "LADDER_COMPLETE",
                       "oracle_gate_passed": out["rungs"]["oracle_text"]["oracle_two_choice_solvability"]["passed"],
                       "rungs_meeting_swap_rule_heldout": [n for n in order[1:]
                                                           if out["rungs"][n].get("heldout", {}).get("meets_swap_rule")]}
+    out["telemetry"] = rt.telemetry()
     return out
 
 
@@ -1071,12 +1243,15 @@ def min_free_vram_gb(n_params: int) -> float:
 
 @contextlib.contextmanager
 def gpu_session(task: str) -> Any:
-    """Lock + early peer-lease check first (before any CPU-heavy work); yields `admit(n_params) -> gpu_index`.
+    """Local lock + shared bridge lease claimed at entry (before any CPU-heavy work or from_pretrained);
+    yields `admit(n_params) -> gpu_index`.
 
-    admit() re-checks peer leases, publishes our running lease, resolves the GPU by UUID and requires AC,
-    <= 70 C and enough free VRAM; call it immediately before the donor moves to CUDA. The caller releases
-    every CUDA reference (gc + empty_cache) inside the block; the lease is reset to idle and the lock
-    released only after the block exits.
+    Entry atomically checks peer leases, publishes our running lease (reserving the largest admitted VRAM
+    class until the donor size is known) and re-verifies, all under the shared .gpu_lease.lock mutex.
+    admit() refreshes the lease with the exact VRAM need, resolves the GPU by UUID and requires AC, <= 70 C
+    and enough free VRAM; call it immediately before the donor moves to CUDA. The caller releases every CUDA
+    reference (gc + empty_cache) inside the block; any failure in the block (from_pretrained, admission, the
+    run) and normal exit reset the lease to idle and release the lock only after the block exits.
     """
     owner = f"{os.getpid()}:{secrets.token_hex(8)}"
     lease = [False]
@@ -1085,16 +1260,7 @@ def gpu_session(task: str) -> Any:
         from atlas.gpu_guard import query_gpu_telemetry, resolve_nvidia_smi_index
 
         need_gb = min_free_vram_gb(n_params)
-        with _bridge_lease_mutex():  # atomic check -> publish -> re-verify; released before any GPU work
-            _check_peer_leases()
-            _set_our_lease("running", owner_token=owner, vram_gb=need_gb, task=task)
-            lease[0] = True
-            try:
-                _check_peer_leases(owner_token=owner)  # a peer that ignores the mutex may have raced us
-            except BaseException:
-                _set_our_lease("idle", owner_token=owner)
-                lease[0] = False
-                raise
+        _set_our_lease("running", owner_token=owner, vram_gb=need_gb, task=task)  # our own lease: exact need
         idx = resolve_nvidia_smi_index(0)
         t = query_gpu_telemetry(gpu_index=idx)
         free_gb = (t.vram_total_mib - t.vram_used_mib) / 1024.0
@@ -1108,7 +1274,16 @@ def gpu_session(task: str) -> Any:
 
     _acquire_local_gpu_lock(owner)
     try:
-        _check_peer_leases()  # early: fail before the encoder precompute / donor CPU load
+        with _bridge_lease_mutex():  # atomic check -> publish -> re-verify; mutex released before any work
+            _check_peer_leases()
+            _set_our_lease("running", owner_token=owner, vram_gb=min_free_vram_gb(int(4.5e9)), task=task)
+            lease[0] = True
+            try:
+                _check_peer_leases(owner_token=owner)  # a peer that ignores the mutex may have raced us
+            except BaseException:
+                _set_our_lease("idle", owner_token=owner)
+                lease[0] = False
+                raise
         yield admit
     finally:
         try:
@@ -1260,7 +1435,8 @@ def _ladder_summary(res: dict[str, Any]) -> dict[str, Any]:
             "rungs": {name: {"kv_compression_ratio": r.get("kv_compression_ratio"),
                              "heldout": {k: r["heldout"][k] for k in keys} if "heldout" in r else None}
                       for name, r in res["rungs"].items()},
-            "heldout_diff_coverage": res.get("heldout_diff_coverage"), "verdict": res["verdict"]}
+            "heldout_diff_coverage": res.get("heldout_diff_coverage"), "verdict": res["verdict"],
+            "telemetry": {k: v for k, v in res.get("telemetry", {}).items() if k != "guard"}}
 
 
 def _main_ladder(args: argparse.Namespace) -> int:
@@ -1295,18 +1471,32 @@ def _main_ladder(args: argparse.Namespace) -> int:
         dtype = torch.bfloat16 if args.device == "cuda" else torch.float32
 
         def _donor_work() -> dict[str, Any]:
+            ram0 = _check_host_ram()  # fail closed before the donor loads
             base = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype, local_files_only=True).eval()
             try:
                 n_params = sum(p.numel() for p in base.parameters())
                 runtime = _Runtime(args.device, None if admit is None else admit(n_params))
+                runtime.peak_host_ram_used_gb = ram0
+                runtime.check_ram()
+                backends = LADDER_SDPA_BACKENDS if args.device == "cuda" else None
                 if args.device == "cuda":
+                    torch.cuda.reset_peak_memory_stats()  # receipt peaks include the startup transfer
                     with runtime.burst():
                         base = base.to("cuda")
+                    from torch.nn.attention import SDPBackend, sdpa_kernel
+                    sdpa = sdpa_kernel([getattr(SDPBackend, b) for b in backends])  # no math fallback: fail closed
+                else:
+                    sdpa = contextlib.nullcontext()
                 t0 = time.perf_counter()
-                res = run_ladder(base, encode, PAIRS, equiv_tol=args.equiv_tol, runtime=runtime)
+                with sdpa:
+                    if args.device == "cuda":
+                        with runtime.burst():
+                            _fused_sdpa_preflight(base.config)  # reject an unsupported fused plan before the suite
+                    res = run_ladder(base, encode, PAIRS, equiv_tol=args.equiv_tol, runtime=runtime)
                 res["config"] = {"model_dir": str(model_dir), "device": args.device, "dtype": str(dtype),
                                  "n_params": int(n_params), "ks": list(LADDER_KS), "validation": report,
-                                 "seconds": time.perf_counter() - t0}
+                                 "sdpa_backends": None if backends is None else list(backends),
+                                 "fixed_joint_bias": 0.0, "seconds": time.perf_counter() - t0}
                 return res
             except BaseException as exc:
                 _clear_exc_chain(exc)
