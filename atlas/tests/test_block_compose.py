@@ -245,7 +245,7 @@ class TestBlockCompose(unittest.TestCase):
         bank_b, _, s_b = r.exact_block_bank(UNITS[2:], max_total_tokens=512)
         blk_a = r.compress_block_prerope_int8(bank_a, None, s_a, mean_keep_slots=10**6, int8=False)
         blk_b = r.compress_block_prerope_int8(bank_b, None, s_b, mean_keep_slots=10**6, int8=False)
-        (k2, v2, pad2), vis2, _, uid2 = r.compose_prerope_blocks([blk_a, blk_b])
+        (k2, v2, pad2), _, _, uid2 = r.compose_prerope_blocks([blk_a, blk_b])
         len_a, len_b = bank_a[2] - sink, bank_b[2] - sink
         self.assertEqual(pad2, sink + len_a + len_b)
         back = _rope_inv(r, k2[:, :, sink + len_a :], sink + len_a)

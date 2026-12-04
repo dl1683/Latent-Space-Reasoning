@@ -1139,7 +1139,6 @@ def run_on_inputs(
             "centroids_routed_per_query": ROUTE_CENTROIDS,
             "centroid_seed_count": SEED_COUNT,
             "centroid_seed_arm": "top 10 of the 32 top-ranked documents across four routed centroid clusters",
-            "centroid_seed_arm": "top 10 of the 32 top-ranked documents across four routed centroid clusters",
             "graph_degree": GRAPH_DEGREE,
             "graph_steps": GRAPH_STEPS,
             "graph_frontier_cap": FRONTIER_CAP,

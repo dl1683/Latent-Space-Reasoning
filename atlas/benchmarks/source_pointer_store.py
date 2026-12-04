@@ -66,7 +66,6 @@ class SourcePointerStore:
         self.entries = dict(entries)
         self.manifest = dict(manifest)
         self.manifest_sha256 = manifest_sha256
-        self._row_by_id = {document_id: row for row, document_id in enumerate(self.document_ids)}
 
     @classmethod
     def freeze(

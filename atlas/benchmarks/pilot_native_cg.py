@@ -49,7 +49,7 @@ WRITER_PROMPT = (
 REPLAY_REL_TOL = 2e-2  # soft (24 single steps) vs replay (one batched prefill): bf16, not bit-exact
 COOLDOWN_S = 10.0
 DUTY_REST_FRAC = 0.45  # rest >= 0.45 * active  =>  duty <= 1 / 1.45 = 69% (in-burst and between bursts)
-PACE_MIN_SLEEP_S, PACE_MAX_SLEEP_S = 0.02, 1.0
+PACE_MIN_SLEEP_S = 0.02
 PACE_EVERY_LAYERS = 6
 CHECKSUM_REL_TOL = 1e-2
 GEN = {"max_new_tokens": 24, "latent_steps": 0, "stop_at_newline": True}

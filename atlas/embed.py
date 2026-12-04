@@ -158,7 +158,6 @@ class LocalTransformerEncoder:
         self._torch: Any = None
         self._tok: Any = None
         self._model: Any = None
-        self._native_dim: int | None = None
         self._proj: np.ndarray | None = None
 
     def _ensure_loaded(self) -> None:
@@ -191,7 +190,6 @@ class LocalTransformerEncoder:
         if self._pooling == "last_token" and hasattr(self._model, "config"):
             self._model.config.use_cache = False
         native_dim = int(getattr(self._model.config, "hidden_size", self._dim))
-        self._native_dim = native_dim
         if not self._matryoshka and native_dim != self._dim:
             rng = np.random.default_rng(20261202)
             mat = rng.standard_normal((native_dim, self._dim)).astype(np.float32)
