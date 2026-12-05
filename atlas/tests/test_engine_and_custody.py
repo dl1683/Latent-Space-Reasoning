@@ -805,6 +805,33 @@ class TestSaveReloadParity(unittest.TestCase):
         self.assertEqual(_view_digest(snap), before)
         _assert_moment_state(self, snap, moments_before)
 
+    def test_read_only_active_z_view_is_zero_copy_and_old_pins_stay_stable(self) -> None:
+        enc = HashingEncoder(dim=32, seed=19)
+        snap = AtlasSnapshot.build_from_sources(
+            [("a.txt", b"alpha routing evidence"), ("b.txt", b"beta routing evidence")], enc
+        )
+        snap._Zb.setflags(write=False)
+        snap._zcache = None  # discard the mutable-build cache so capture exercises the frozen-view path
+        atlas = Atlas(snap, enc)
+        old_pin = atlas.head().payload
+        old_backing = snap._Zb
+        old_z = old_pin.z_matrix.copy()
+
+        self.assertTrue(np.shares_memory(old_pin.z_matrix, old_backing))
+        self.assertFalse(old_pin.z_matrix.flags.writeable)
+
+        atlas.maintain(withdraw_sources=["b.txt"])
+        filtered = atlas.head().payload
+        self.assertEqual(filtered.active_ids.tolist(), [0])
+        self.assertFalse(np.shares_memory(filtered.z_matrix, atlas.snapshot._Zb))
+        np.testing.assert_array_equal(old_pin.z_matrix, old_z)
+
+        atlas.maintain(add_or_edit_sources=[("c.txt", b"gamma new evidence")])
+        np.testing.assert_array_equal(old_pin.z_matrix, old_z)
+        atlas.maintain(rotate_epoch=True)
+        np.testing.assert_array_equal(old_pin.z_matrix, old_z)
+        self.assertEqual(old_pin.active_ids.tolist(), [0, 1])
+
     def test_mutable_candidate_shares_columns_until_first_write(self) -> None:
         enc = HashingEncoder(dim=32, seed=13)
         snap = AtlasSnapshot.build_from_sources(
@@ -1164,6 +1191,187 @@ class TestSourceCappedSeeding(unittest.TestCase):
         self.assertEqual(len(set(srcs)), 8)  # distinct evidence refills after canonical-source charging
         self.assertEqual(srcs.count("z/shared.txt"), 1)
         self.assertTrue(any(s.startswith("b") for s in srcs))
+
+    def test_bm25_canonical_sha_map_is_cached_read_only_and_supports_hand_built_pins(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=32, seed=23)
+        same = b"identical refund policy evidence"
+        atlas = Atlas(AtlasSnapshot.build_from_sources([
+            ("a/copy.txt", same), ("z/copy.txt", same), ("m/other.txt", b"different routing evidence"),
+        ], enc), enc)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        self.assertIs(atlas._bm25_for(state), bm25)
+        self.assertEqual(bm25.sha_canonical_pos.dtype, np.dtype(np.int64))
+        self.assertFalse(bm25.sha_canonical_pos.flags.writeable)
+
+        expected = np.arange(state.n_active, dtype=np.int64)
+        for g in range(len(bm25.sha_size)):
+            members = bm25.sha_members(g)
+            rep = max(
+                (int(state.active_ids[int(p)]) for p in members),
+                key=lambda uid: (state.pointers[uid].source_id, -uid),
+            )
+            expected[members] = int(state.id_to_pos[rep])
+        np.testing.assert_array_equal(bm25.sha_canonical_pos, expected)
+
+        fallback = engine._BinaryBM25(replace(state, p_src=None, src_names=()))
+        np.testing.assert_array_equal(fallback.sha_canonical_pos, expected)
+
+    def test_candidate_tail_preserves_top_k_excludes_sha_groups_and_reserves_dense_slots(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=64, seed=29)
+        same = b"refund policy thirty days purchase receipt"
+        files = {"a/policy.txt": same, "z/copy.txt": same}
+        files.update({
+            f"note{i:02d}.txt": f"refund policy note {i} unique_{i} routing evidence".encode()
+            for i in range(48)
+        })
+        files["zz/dense.txt"] = b"refund policy dense reserve target evidence"
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc, max_degree=0), enc)
+        query = "refund policy thirty days purchase"
+        kw = dict(k=2, n_seeds=8, steps=0, evidence_set=True, max_per_source=1)
+        base = atlas.orient(query, tail_sources=0, **kw)
+        tailed = atlas.orient(query, tail_sources=24, **kw)
+
+        self.assertEqual(base.candidate_tail, ())
+        self.assertEqual(
+            (tailed.pointers, tailed.pointer_roles, tailed.pointer_scores),
+            (base.pointers, base.pointer_roles, base.pointer_scores),
+        )
+        self.assertGreater(len(tailed.candidate_tail), 0)
+        self.assertLessEqual(len(tailed.candidate_tail), 24)
+        self.assertEqual(len(set(tailed.candidate_tail)), len(tailed.candidate_tail))
+        self.assertTrue({p.source_id for p in tailed.pointers}.isdisjoint(tailed.candidate_tail))
+        self.assertTrue({"a/policy.txt", "z/copy.txt"}.isdisjoint(tailed.candidate_tail))
+        self.assertEqual(atlas.orient(query, k=2, tail_sources=24).candidate_tail, ())
+
+        state = atlas.head().payload
+        target_uid = int(state.active_ids[-1])
+        target_source = state.pointers[target_uid].source_id
+        real = engine._source_capped_dense_positions
+
+        def reserve_target(dense, src_pos, n_src, top_m, per_source_cap):
+            if top_m == 64:
+                return np.asarray([state.n_active - 1], dtype=np.int64)
+            return real(dense, src_pos, n_src, top_m, per_source_cap)
+
+        with patch.object(engine, "_source_capped_dense_positions", side_effect=reserve_target):
+            reserved = atlas.orient(query, tail_sources=4, **kw)
+        self.assertEqual(len(reserved.candidate_tail), 4)
+        self.assertIn(target_source, reserved.candidate_tail)
+
+        abstained = atlas.orient(query, empty_seed_floor=float("inf"), tail_sources=24, **kw)
+        self.assertFalse(abstained.pointers)
+        self.assertEqual(abstained.candidate_tail, ())
+        with self.assertRaisesRegex(ValueError, "tail_sources >= 0"):
+            atlas.orient(query, tail_sources=-1, **kw)
+
+    def test_candidate_tail_maps_dense_active_positions_after_withdrawal(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=64, seed=30)
+        sources = [
+            (f"doc_{i}.txt", f"record {i} unique_token_{i} routing evidence".encode())
+            for i in range(6)
+        ]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, max_degree=0), enc)
+        atlas.maintain(withdraw_sources=["doc_1.txt"])
+        state = atlas.head().payload
+        self.assertEqual(state.max_degree, 0)
+        self.assertEqual(state.active_ids.tolist(), [0, 2, 3, 4, 5])
+        self.assertEqual(int(state.id_to_pos[1]), -1)
+        target_pos = 1
+        target_uid = int(state.active_ids[target_pos])
+        real = engine._source_capped_dense_positions
+
+        def reserve_target(dense, src_pos, n_src, top_m, per_source_cap):
+            if top_m == 64:
+                return np.asarray([target_pos], dtype=np.int64)
+            return real(dense, src_pos, n_src, top_m, per_source_cap)
+
+        with patch.object(engine, "_source_capped_dense_positions", side_effect=reserve_target):
+            result = atlas.orient(
+                "unique_token_0", k=1, n_seeds=2, steps=0, evidence_set=True,
+                max_per_source=1, tail_sources=1,
+            )
+        self.assertEqual(result.candidate_tail, (state.pointers[target_uid].source_id,))
+        self.assertEqual(result.candidate_tail, ("doc_2.txt",))
+
+    def test_encode_and_route_timing_are_disjoint_including_hop2(self) -> None:
+        import atlas.engine as engine
+
+        now = [0.0]
+
+        class TimedEncoder(HashingEncoder):
+            def encode_queries(self, queries):
+                now[0] += 0.010
+                return super().encode_queries(queries)
+
+        enc = TimedEncoder(dim=32, seed=31)
+        atlas = Atlas(AtlasSnapshot.build_from_sources([
+            ("a.txt", b"refund policy alpha clue"),
+            ("b.txt", b"refund routing beta clue"),
+        ], enc), enc)
+        with (
+            patch.object(engine.time, "perf_counter", side_effect=lambda: now[0]),
+            patch.object(engine, "signature_clue", return_value="alpha beta"),
+        ):
+            two_hop = atlas.orient(
+                "refund policy", k=2, evidence_set=True, sig_2hop=True, hop2_quota=1,
+            )
+            self.assertAlmostEqual(two_hop.encode_ms, 20.0, places=6)
+            self.assertAlmostEqual(two_hop.funnel.route_ms, 0.0, places=6)
+
+            now[0] = 0.0
+            one_hop = atlas.orient("refund policy", k=2)
+            self.assertAlmostEqual(one_hop.encode_ms, 10.0, places=6)
+            self.assertAlmostEqual(one_hop.funnel.route_ms, 0.0, places=6)
+
+    def test_publication_churn_accumulates_all_hop2_encoding(self) -> None:
+        import atlas.engine as engine
+
+        for abort in (False, True):
+            with self.subTest(abort=abort):
+                now = [0.0]
+
+                class TimedEncoder(HashingEncoder):
+                    def encode_queries(self, queries):
+                        now[0] += 0.010
+                        return super().encode_queries(queries)
+
+                enc = TimedEncoder(dim=32, seed=32)
+                atlas = Atlas(AtlasSnapshot.build_from_sources([
+                    ("a.txt", b"refund policy alpha clue"),
+                    ("b.txt", b"refund routing beta clue"),
+                ], enc), enc)
+                original = atlas._evidence_once
+                attempts = 0
+
+                def churn_after_attempt(*args, **kwargs):
+                    nonlocal attempts
+                    result = original(*args, **kwargs)
+                    attempts += 1
+                    if abort or attempts == 1:
+                        atlas.maintain(add_or_edit_sources=[(
+                            f"churn_{attempts}.txt", f"revision {attempts} routing evidence".encode(),
+                        )])
+                    return result
+
+                atlas._evidence_once = churn_after_attempt  # type: ignore[method-assign]
+                with (
+                    patch.object(engine.time, "perf_counter", side_effect=lambda: now[0]),
+                    patch.object(engine, "signature_clue", return_value="alpha beta"),
+                ):
+                    result = atlas.orient(
+                        "refund policy", k=2, evidence_set=True, sig_2hop=True, hop2_quota=1,
+                    )
+                self.assertEqual(attempts, 2)
+                self.assertEqual(result.partial, abort)
+                self.assertAlmostEqual(result.encode_ms, 30.0, places=6)
+                self.assertAlmostEqual(result.funnel.route_ms, 0.0, places=6)
 
     def test_center_rows_borderline_norm_matches_center_vector_bitwise(self) -> None:
         enc = HashingEncoder(dim=8, seed=3)

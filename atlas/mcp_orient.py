@@ -98,12 +98,15 @@ class AtlasBackend:
 
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
-        evidence_set: bool = False,
+        evidence_set: bool = False, tail_sources: int = 0,
     ) -> None:
         self.atlas = atlas
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop)
         self.evidence_set = evidence_set
+        self.tail_sources = int(tail_sources)
+        if self.tail_sources < 0:
+            raise ValueError("tail_sources must be >= 0")
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
@@ -117,6 +120,8 @@ class AtlasBackend:
             extra["evidence_set"] = True
         if subqueries:
             extra["subqueries"] = subqueries
+        if self.tail_sources:
+            extra["tail_sources"] = self.tail_sources
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
             query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
@@ -170,12 +175,6 @@ def _route_ms(funnel: Any) -> float | None:
     return None
 
 
-def _orient_ms(funnel: Any, elapsed_ms: float) -> float:
-    """Backend-reported route_ms when valid, else the measured wall time."""
-    v = _route_ms(funnel)
-    return float(elapsed_ms) if v is None else v
-
-
 class OrientServer:
     def __init__(
         self,
@@ -190,6 +189,7 @@ class OrientServer:
         hybrid_bm25: bool = False,
         folder_diversity: bool = False,
         evidence_set: bool = False,
+        tail_sources: int = 0,
         orient_wait_s: float = 15.0,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
@@ -201,7 +201,7 @@ class OrientServer:
         self.orient_wait_s = max(0.0, float(orient_wait_s))
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
-            evidence_set=evidence_set,
+            evidence_set=evidence_set, tail_sources=tail_sources,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -417,6 +417,7 @@ class OrientServer:
             "raw_source_read_violation",
         )
         route_ms = _route_ms(funnel)
+        encode_ms = float(getattr(res, "encode_ms", 0.0))
         self._write_receipt(q, res, memory_status=tier1_memory_status, partial=partial,
                             tier1_receipt=tier1_receipt, native_success=native_success,
                             backend_wall_ms=elapsed_ms, route_ms=route_ms)
@@ -448,11 +449,15 @@ class OrientServer:
             payload["pointer_terms"] = terms
         if census:
             payload["path_census"] = census
+        candidate_tail = getattr(res, "candidate_tail", ())
+        if candidate_tail:
+            payload["additional_sources"] = list(candidate_tail)
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
             "backend": getattr(self.backend, "name", "tier0"),
-            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": _orient_ms(funnel, elapsed_ms),
+            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
+            "encode_ms": encode_ms,
             "epoch_id": d["epoch_id"], "data_version": d["data_version"],
             "n_active_units": int(self.atlas.snapshot._n_active), "folder_counts": self.folders,
             "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
@@ -778,6 +783,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")
     ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
     ap.add_argument("--evidence-set", action="store_true", help="multi-facet evidence-set selector (Tier-0 only)")
+    ap.add_argument("--tail-sources", type=int, default=0, help="ranked additional sources (Tier-0 evidence-set only)")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
@@ -797,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--default-k must be in [1, {MAX_K}]")
     if args.max_per_source < 0:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
+    if args.tail_sources < 0:
+        ap.error("--tail-sources must be >= 0")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
     if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set):
@@ -837,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
         atlas, args.default_k, args.sig_2hop, max_per_source=args.max_per_source, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
-        evidence_set=args.evidence_set,
+        evidence_set=args.evidence_set, tail_sources=args.tail_sources,
     )
     if args.serve_tcp:
         enc.encode_queries(["warmup"])  # pre-warm the encoder

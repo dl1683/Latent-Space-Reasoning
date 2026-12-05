@@ -894,8 +894,13 @@ class AtlasSnapshot:
             return c
         n = self._n
         ids = np.flatnonzero(self._active[:n]).astype(np.int32)
-        if ids.size:
-            Z = np.ascontiguousarray(self._Zb[ids], dtype=np.float32)
+        backing = self._Zb
+        if ids.size == n and not backing.flags.writeable:
+            # flatnonzero proves the active ids are contiguous 0..n-1 here. A frozen,
+            # already-read-only backing can be exposed as a view without enabling writes.
+            Z = backing[:n]
+        elif ids.size:
+            Z = np.ascontiguousarray(backing[ids], dtype=np.float32)
         else:
             Z = np.zeros((0, self.dim), dtype=np.float32)
         id_to_pos = np.full(n, -1, dtype=np.int32)

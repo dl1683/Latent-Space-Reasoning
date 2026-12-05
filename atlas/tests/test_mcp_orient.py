@@ -205,7 +205,7 @@ class McpOrientTests(unittest.TestCase):
             self.assertTrue(record["native_memory_success"])
             self.assertEqual(record["raw_source_reads"], 0)
 
-    def test_orient_ms_prefers_valid_route_ms_else_measured_elapsed(self) -> None:
+    def test_orient_ms_is_measured_backend_wall_time(self) -> None:
         atlas = self._atlas()
 
         class FunnelBackend(AtlasBackend):
@@ -238,11 +238,15 @@ class McpOrientTests(unittest.TestCase):
             out = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]["orient_ms"]
         self.assertIsInstance(out, float)
         self.assertAlmostEqual(out, 12.5, places=6)
-        for route, expected in ((0.0, 0.0), (7, 7.0), (3.5, 3.5)):
+        for route in (0.0, 7, 3.5):
             backend.has_route_ms, backend.route_ms = True, route
-            out = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]["orient_ms"]
-            self.assertIsInstance(out, float)
-            self.assertEqual(out, expected)
+            ticks = iter([5.0, 5.002])
+            with mock.patch("atlas.mcp_orient.time", SimpleNamespace(perf_counter=lambda: next(ticks))):
+                sc = server.call_orient({"query": "refund policy", "k": 2})["structuredContent"]
+            self.assertIsInstance(sc["orient_ms"], float)
+            self.assertAlmostEqual(sc["orient_ms"], 2.0, places=6)
+            self.assertEqual(sc["route_ms"], float(route))
+            self.assertGreaterEqual(sc["encode_ms"], 0.0)
         for bad in (None, float("nan"), float("inf"), -1.0, True, "5"):
             backend.has_route_ms, backend.route_ms = True, bad
             ticks = iter([5.0, 5.002])
@@ -272,6 +276,48 @@ class McpOrientTests(unittest.TestCase):
         self.assertEqual(spy.reader_calls, 0)
         self.assertNotIn("deep", spy.orient_kwargs[0])
         self.assertEqual(response["structuredContent"]["tier1_memory_status"], "not_configured")
+
+    def test_tail_sources_are_opt_in_and_leave_top_k_bit_exact(self) -> None:
+        atlas = self._atlas()
+        args = {"query": "refund policy thirty days", "k": 1}
+        plain = OrientServer(atlas, evidence_set=True).call_orient(args)["structuredContent"]
+        tailed = OrientServer(atlas, evidence_set=True, tail_sources=2).call_orient(args)["structuredContent"]
+
+        self.assertNotIn("additional_sources", plain)
+        self.assertEqual(tailed["pointers"], plain["pointers"])
+        self.assertEqual(tailed["pointer_roles"], plain["pointer_roles"])
+        self.assertEqual(tailed["pointer_scores"], plain["pointer_scores"])
+        self.assertTrue(tailed["additional_sources"])
+        self.assertLessEqual(len(tailed["additional_sources"]), 2)
+        self.assertTrue({p["source_id"] for p in tailed["pointers"]}.isdisjoint(tailed["additional_sources"]))
+
+    def test_legacy_backend_without_encode_ms_reports_zero(self) -> None:
+        atlas = self._atlas()
+
+        class LegacyBackend(AtlasBackend):
+            def orient(self, query, **kwargs):
+                res, receipt = super().orient(query, **kwargs)
+
+                class Proxy:
+                    def __getattr__(self, name):
+                        if name == "encode_ms":
+                            raise AttributeError(name)
+                        return getattr(res, name)
+
+                    def to_dict(self):
+                        return res.to_dict()
+
+                return Proxy(), receipt
+
+        sc = OrientServer(atlas, backend=LegacyBackend(atlas)).call_orient(
+            {"query": "refund policy", "k": 2}
+        )["structuredContent"]
+        self.assertEqual(sc["encode_ms"], 0.0)
+        self.assertGreaterEqual(sc["orient_ms"], 0.0)
+
+    def test_tail_sources_cli_rejects_negative_values(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mcp_orient.main(["--index", "unused", "--tail-sources", "-1"])
 
     def _orient_files(self, files: dict[str, bytes], query: str, k: int, **kw):
         atlas = Atlas(encoder=HashingEncoder(dim=64))
@@ -835,7 +881,8 @@ class Tier1TimingTests(unittest.TestCase):
                 self.assertAlmostEqual(rec["backend_wall_ms"], 900.0, places=3, msg=label)
                 self.assertEqual(sc["route_ms"], route, label)
                 self.assertEqual(rec["route_ms"], route, label)
-                self.assertAlmostEqual(sc["orient_ms"], 900.0 if route is None else route, places=6, msg=label)
+                self.assertAlmostEqual(sc["orient_ms"], 900.0, places=6, msg=label)
+                self.assertGreaterEqual(sc["encode_ms"], 0.0, label)
 
 
 def _proxy_result(res, **overrides):
@@ -1342,7 +1389,8 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertLess(keys.index("pointers"), keys.index("path_census"))
         self.assertNotIn("sufficiency_score", sc)  # uncalibrated score is not exposed to the planner
         for key in ("partial", "partial_flag", "atlas_version", "backend", "backend_wall_ms",
-                    "route_ms", "orient_ms", "epoch_id", "data_version", "pointer_scores", "tier1_memory_status"):
+                    "route_ms", "orient_ms", "encode_ms", "epoch_id", "data_version", "pointer_scores",
+                    "tier1_memory_status"):
             self.assertIn(key, sc)
         self.assertLess(keys.index("path_census"), keys.index("partial"))
         self.assertEqual(sc["atlas_version"], f"e{sc['epoch_id']}.v{sc['data_version']}")

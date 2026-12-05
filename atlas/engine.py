@@ -122,6 +122,8 @@ class OrientationResult:
     sibling_sources: tuple[tuple[str, ...], ...] = ()  # per pointer: exact-sha / near-dup sibling sources
     unlisted_siblings: tuple[str, ...] = ()  # active sources under matched prefixes, not in pointers
     warnings: tuple[str, ...] = ()  # UNCOVERED_FACET | LOW_CONFIDENCE | PARTIAL_FRONTIER
+    candidate_tail: tuple[str, ...] = ()  # opt-in ranked sources beyond the final pointer budget
+    encode_ms: float = 0.0  # initial query encoding plus any hop-2 query encoding
 
     def to_dict(self) -> dict[str, Any]:
         out = self._base_dict()
@@ -137,6 +139,8 @@ class OrientationResult:
             out["unlisted_siblings"] = list(self.unlisted_siblings)
         if self.warnings:
             out["warnings"] = list(self.warnings)
+        if self.candidate_tail:
+            out["candidate_tail"] = list(self.candidate_tail)
         return out
 
     def _base_dict(self) -> dict[str, Any]:
@@ -400,6 +404,21 @@ class _BinaryBM25:
             self.sha_group, self.sha_size = np.arange(act.size), np.ones(act.size, dtype=np.int64)
         self._sha_order = np.argsort(self.sha_group, kind="stable")
         self._sha_off = np.concatenate(([0], np.cumsum(self.sha_size)))
+        # Singleton groups already map to themselves. Resolve only real duplicate groups once per pin.
+        self.sha_canonical_pos = np.arange(act.size, dtype=np.int64)
+        use_interned_sources = state.p_src is not None and bool(state.src_names)
+        for g in np.flatnonzero(self.sha_size > 1).tolist():
+            members = self.sha_members(g)
+
+            def source_at(pos: int) -> str:
+                uid = int(act[int(pos)])
+                if use_interned_sources:
+                    return str(state.src_names[int(state.p_src[uid])])
+                return state.pointers[uid].source_id
+
+            rep = max((int(p) for p in members), key=lambda p: (source_at(p), -int(act[p])))
+            self.sha_canonical_pos[members] = rep
+        self.sha_canonical_pos.setflags(write=False)
 
     def sha_members(self, g: int) -> np.ndarray:
         """ALL active positions of exact-sha256 group `g` (never truncated)."""
@@ -1945,9 +1964,13 @@ class Atlas:
         seeds = hop1.pointers[: int(hop1_seeds)]
         clue = clean_clue(signature_clue(state, seeds, query, n_terms=sig_terms))
         hop2: OrientationResult | None = None
+        hop2_encode_ms = 0.0
         if clue:
             q2 = hop2_query(query, clue)
-            hop2 = self._orient_once(q2, self.encoder.encode_queries([q2])[0], state, **lookup2)
+            encode_t0 = time.perf_counter()
+            q2_raw = self.encoder.encode_queries([q2])[0]
+            hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+            hop2 = self._orient_once(q2, q2_raw, state, **lookup2)
         ptrs, roles, scores, added = merge_two_hop(
             hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
         )
@@ -1976,12 +1999,13 @@ class Atlas:
             selected_total=len(ptrs),
             selected_direct_seeds=direct_n,
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
-            route_ms=(time.perf_counter() - t0) * 1000.0,
+            route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
             latent_clue=clue,
             hop2_added=added,
         )
         return replace(
             hop1,
+            encode_ms=hop2_encode_ms,
             orientation_text=" ".join(parts),
             pointers=ptrs,
             pointer_roles=roles,
@@ -2032,9 +2056,13 @@ class Atlas:
         if status in ("ok", "partial_memory"):
             clue = clean_clue(meta.get("clue", ""))
         hop2: OrientationResult | None = None
+        hop2_encode_ms = 0.0
         if clue:
             q2 = hop2_query(query, clue)
-            hop2 = self._orient_once(q2, self.encoder.encode_queries([q2])[0], state, **lookup2)
+            encode_t0 = time.perf_counter()
+            q2_raw = self.encoder.encode_queries([q2])[0]
+            hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+            hop2 = self._orient_once(q2, q2_raw, state, **lookup2)
         if clue:
             # Final fence: a clue whose memory was revoked while hop 2 ran is not released.
             used = set(meta.get("unit_keys_used", ()))
@@ -2088,7 +2116,7 @@ class Atlas:
             selected_total=len(ptrs),
             selected_direct_seeds=sum(r == "direct" for r in roles),
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
-            route_ms=(time.perf_counter() - t0) * 1000.0,
+            route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
             latent_clue=clue,
             hop2_added=added,
             deep_meta=meta,
@@ -2101,6 +2129,7 @@ class Atlas:
             pointer_scores=scores,
             partial=bool(hop1.partial or status not in ("ok", "hop1_empty")),
             funnel=funnel,
+            encode_ms=hop2_encode_ms,
         )
 
     def _bm25_for(self, state: _EnginePinState) -> _BinaryBM25:
@@ -2248,6 +2277,7 @@ class Atlas:
         hop1_seeds: int = 2,
         hop2_quota: int = 3,
         sig_terms: int = 8,
+        tail_sources: int = 0,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -2272,23 +2302,12 @@ class Atlas:
         def grp(u: int) -> int:
             return int(bm25.sha_group[int(state.id_to_pos[u])])
 
-        group_best: dict[int, int] = {}
-
         def group_rep(u: int) -> int:
-            g = grp(u)
-            if g not in group_best:
-                full = [int(state.active_ids[p]) for p in bm25.sha_members(g)]
-                group_best[g] = max(full, key=lambda x: (state.pointers[x].source_id, -x))
-            return group_best[g]
+            pos = int(bm25.sha_canonical_pos[int(state.id_to_pos[u])])
+            return int(state.active_ids[pos])
 
-        # Resolve each canonical SHA representative once and share it between every seed pass and final collapse.
-        sha_canonical_pos: np.ndarray | None = None
-        if max_per_source is not None:
-            sha_canonical_pos = np.empty(state.n_active, dtype=np.int64)
-            for g in range(len(bm25.sha_size)):
-                members = bm25.sha_members(g)
-                rep = group_rep(int(state.active_ids[int(members[0])]))
-                sha_canonical_pos[members] = int(state.id_to_pos[rep])
+        # Share the pin-cached canonical map between every seed pass and the final collapse.
+        sha_canonical_pos = bm25.sha_canonical_pos if max_per_source is not None else None
         bases = [
             self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_group=bm25.sha_group,
                               sha_canonical_pos=sha_canonical_pos, **orient_kw)
@@ -2478,6 +2497,7 @@ class Atlas:
                 take(u)
         n_cand = len(cand)  # hop-2 admissions below extend `cand` but never the census
         clue, seeds, hop2_ids, h2_score, ranked2 = None, [], [], {}, []
+        hop2_encode_ms = 0.0
         # hop2_quota_eff: never more than k - 1 (hop-1 keeps a slot) nor more than the spare slots left
         q2 = min(int(hop2_quota), max(0, k - 1), max(0, k - len(selected))) if sig_2hop else 0
         if q2 > 0 and hop1_seeds > 0 and sig_terms > 0:
@@ -2496,7 +2516,10 @@ class Atlas:
                     k=k, n_seeds=int(orient_kw["n_seeds"]), hop2_quota=q2,
                     **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
                 )
-                hop2 = self._orient_once(text2, self.encoder.encode_queries([text2])[0], state,
+                encode_t0 = time.perf_counter()
+                text2_vec = self.encoder.encode_queries([text2])[0]
+                hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+                hop2 = self._orient_once(text2, text2_vec, state,
                                          max_per_source=max_per_source, sha_group=bm25.sha_group,
                                          sha_canonical_pos=sha_canonical_pos, **lookup2)
                 for p in hop2.pointers:
@@ -2540,6 +2563,49 @@ class Atlas:
         base_roles.update((u, "hop2") for u in hop2_ids)
         roles = tuple(base_roles.get(u, "direct") for u in final)
         ptrs = tuple(state.pointers[u] for u in final)
+        candidate_tail: tuple[str, ...] = ()
+        if tail_sources > 0 and ptrs:
+            excluded_sources = {p.source_id for p in ptrs}
+            excluded_groups = {grp(p.unit_id) for p in ptrs}
+            tail: list[str] = []
+            tail_seen: set[str] = set()
+
+            def append_tail(units: Iterable[int], limit: int) -> None:
+                for unit in units:
+                    if len(tail) >= limit:
+                        break
+                    canonical = group_rep(int(unit))
+                    if grp(canonical) in excluded_groups:
+                        continue
+                    source_id = state.pointers[canonical].source_id
+                    if source_id in excluded_sources or source_id in tail_seen:
+                        continue
+                    tail.append(source_id)
+                    tail_seen.add(source_id)
+
+            dense_tail: np.ndarray | None = None
+
+            def src_max_64() -> np.ndarray:
+                nonlocal dense_tail
+                if dense_tail is None:
+                    anchor = vecs[0] if q_anchor is None else q_anchor
+                    dense = state.z_matrix @ state.center_vector(anchor)
+                    src_pos, n_src = _active_source_index(state)
+                    positions = _source_capped_dense_positions(dense, src_pos, n_src, 64, 1)
+                    dense_tail = state.active_ids[positions]
+                return dense_tail
+
+            if state.max_degree == 0:
+                # Keep a bounded dense-only lane even when graph-free candidates fill the tail.
+                reserved = min(8, max(1, tail_sources // 3))
+                append_tail(cand, max(0, tail_sources - reserved))
+                append_tail(src_max_64(), tail_sources)
+                append_tail(cand, tail_sources)
+            else:
+                append_tail(cand, tail_sources)
+            if len(tail) < tail_sources:
+                append_tail(src_max_64(), tail_sources)
+            candidate_tail = tuple(tail)
         src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
         collapsed = sum(dup_counts.values())
         def facet_best(fi: int, f: Mapping[int, float]) -> int | None:
@@ -2590,11 +2656,13 @@ class Atlas:
                 selected_total=len(final),
                 selected_direct_seeds=sum(r == "direct" for r in roles),
                 selected_diffused_bridges=sum(r == "bridge" for r in roles),
-                route_ms=(time.perf_counter() - t0) * 1000.0,
+                route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
                 **sig_kw,
             ),
+            encode_ms=hop2_encode_ms,
             pointer_terms=tuple(self._signature_terms(state, bm25, u) for u in final),
             pointer_dup_counts=tuple(dup_counts.get(u, 0) for u in final),
+            candidate_tail=candidate_tail,
         )
 
     def orient(
@@ -2625,6 +2693,7 @@ class Atlas:
         evidence_set: bool = False,
         subqueries: Sequence[str] | None = None,
         center_multivec: bool = False,
+        tail_sources: int = 0,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -2684,6 +2753,8 @@ class Atlas:
         centered (and, when fitted, whitened) space on both sides instead of raw multivector . raw query.
         """
         started = time.perf_counter()
+        if tail_sources < 0:
+            raise ValueError(f"need tail_sources >= 0 (got {tail_sources})")
         if max_per_source is not None and max_per_source < 1:
             max_per_source = None  # 0 / negative = uncapped
         explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `query`
@@ -2708,6 +2779,7 @@ class Atlas:
         fuse = (hybrid_bm25 or folder_diversity) and not evidence
         k_eff = max(k * 4, 40) if fuse else k
         auto = _split_auto_facets(query) if evidence and not explicit_subs else []  # explicit subqueries win
+        encode_t0 = time.perf_counter()
         if evidence:
             # ONE encode; row 0 is always the WHOLE query (the residual anchor), never only an auto-split clause
             all_vecs = np.asarray(self.encoder.encode_queries([query, *auto] if auto else [query, *subs]),
@@ -2716,6 +2788,7 @@ class Atlas:
             vecs = all_vecs[1:] if auto else all_vecs
         else:
             q_raw = self.encoder.encode_queries([query])[0]
+        initial_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
         if evidence:
             orient_kw = dict(
                 n_seeds=n_seeds, steps=steps, alpha=alpha, frontier_cap=frontier_cap, edge_budget=edge_budget,
@@ -2727,6 +2800,7 @@ class Atlas:
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
                 residual=True, orient_kw=orient_kw, facets=auto or None, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds, hop2_quota=hop2_quota, sig_terms=sig_terms,
+                tail_sources=tail_sources,
             )
         elif deep:
             store = self._tier1_store()
@@ -2796,11 +2870,20 @@ class Atlas:
                 query, pin.payload, inner(pin), k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
             )
-        routed = callback
+        attempt = callback
+        extra_encode_ms = 0.0
+
+        def routed(pin: Pin[_EnginePinState]) -> OrientationResult:
+            nonlocal extra_encode_ms
+            result = attempt(pin)
+            extra_encode_ms += result.encode_ms
+            return result
+
         callback = lambda pin: self._with_unlisted(pin.payload, routed(pin))  # noqa: E731
         read = self._publication.read(callback)
         if read.partial or read.value is None:
             state = read.pin.payload
+            encode_ms = initial_encode_ms + extra_encode_ms
             return _coverage_honest(OrientationResult(
                 query=query,
                 orientation_text=(
@@ -2816,11 +2899,13 @@ class Atlas:
                 data_version=state.data_version,
                 funnel=FunnelTelemetry(
                     state.n_active, 0, 0, 0, 0.0, 0, 0, 0,
-                    (time.perf_counter() - started) * 1000.0,
+                    max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
                 ),
+                encode_ms=encode_ms,
             ))  # churn: no cartography (nothing from an unaccepted pin is released)
+        result = replace(read.value, encode_ms=initial_encode_ms + extra_encode_ms)
         return _coverage_honest(
-            self._finalize_result(read.value, session_id=session_id, pin_version=read.pin.version)
+            self._finalize_result(result, session_id=session_id, pin_version=read.pin.version)
         )
 
     def _finalize_result(
