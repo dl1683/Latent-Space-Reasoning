@@ -1,6 +1,7 @@
 """Stdio MCP server exposing ONE tool, `atlas_orient`, over one trusted local Atlas snapshot.
 
-  python -B -P -m atlas.mcp_orient --index <atlas_dir> [--encoder auto] [--default-k 10] [--sig-2hop]
+  python -B -P -m atlas.mcp_orient --index <atlas_dir> [--encoder auto] [--default-k 12] [--max-per-source 1]
+      [--sig-2hop]
       [--backend-factory module:callable --receipt-log <jsonl> --run-id <question-id>]
 
 Stdlib-only JSON-RPC 2.0 over newline-delimited UTF-8. The protocol owns a private dup of the
@@ -116,9 +117,11 @@ class AtlasBackend:
             extra["evidence_set"] = True
         if subqueries:
             extra["subqueries"] = subqueries
+        # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
-            query, k=k, sig_2hop=self.sig_2hop, hop2_quota=hop2_quota, max_per_source=max_per_source,
-            hybrid_bm25=self.hybrid_bm25, folder_diversity=self.folder_diversity, **extra,
+            query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
+            max_per_source=max_per_source, hybrid_bm25=self.hybrid_bm25, folder_diversity=self.folder_diversity,
+            **extra,
         )
         return result, {}
 
@@ -177,9 +180,10 @@ class OrientServer:
     def __init__(
         self,
         atlas: Any,
-        default_k: int = 10,
+        default_k: int = 12,
         sig_2hop: bool = False,
         *,
+        max_per_source: int = 1,
         backend: Any | None = None,
         receipt_path: str | Path | None = None,
         run_id: str | None = None,
@@ -189,6 +193,7 @@ class OrientServer:
         orient_wait_s: float = 15.0,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
+        self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
         self._receipt_lock = threading.Lock()
         # Serializes backend inference only (warm daemon: one CPU orient at a time); never held
         # across receipt writing or socket I/O. Waiters give up after orient_wait_s.
@@ -376,7 +381,7 @@ class OrientServer:
             return {"content": [{"type": "text", "text": BUSY_TEXT}], "isError": True}
         try:
             t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
-            call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=2, **extra)
+            call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         finally:
             self._orient_lock.release()
@@ -444,7 +449,7 @@ class OrientServer:
         if census:
             payload["path_census"] = census
         payload.update({
-            "sufficiency_score": d.get("sufficiency_score"), "partial": partial, "partial_flag": partial,
+            "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
             "backend": getattr(self.backend, "name", "tier0"),
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": _orient_ms(funnel, elapsed_ms),
@@ -763,15 +768,12 @@ def snapshot_content_digest(snap: Any) -> str:
     return h.hexdigest()
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else list(argv)
-    if "--connect-tcp" in argv:  # stdlib-only proxy: branch before any atlas/numpy/torch import
-        return _proxy_main(argv)
-    startup_t0 = time.perf_counter()
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m atlas.mcp_orient", description=__doc__)
     ap.add_argument("--index", required=True)
     ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "harrier", "hashing", "hash"))
-    ap.add_argument("--default-k", type=int, default=10)
+    ap.add_argument("--default-k", type=int, default=12)
+    ap.add_argument("--max-per-source", type=int, default=1, help="soft per-source pointer cap (0 = uncapped)")
     ap.add_argument("--sig-2hop", action="store_true")
     ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")
     ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
@@ -781,9 +783,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
     ap.add_argument("--receipt-log", help="out-of-prompt JSONL receipt path (required for Tier-1)")
     ap.add_argument("--run-id", help="question/run identifier used to aggregate multiple tool calls")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--connect-tcp" in argv:  # stdlib-only proxy: branch before any atlas/numpy/torch import
+        return _proxy_main(argv)
+    startup_t0 = time.perf_counter()
+    ap = _build_parser()
     args = ap.parse_args(argv)
     if not 1 <= args.default_k <= MAX_K:
         ap.error(f"--default-k must be in [1, {MAX_K}]")
+    if args.max_per_source < 0:
+        ap.error("--max-per-source must be >= 0 (0 = uncapped)")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
     if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set):
@@ -821,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             raise SystemExit(f"Could not initialize Tier-1 backend: {exc}") from exc
     server = OrientServer(
-        atlas, args.default_k, args.sig_2hop, backend=backend,
+        atlas, args.default_k, args.sig_2hop, max_per_source=args.max_per_source, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
         evidence_set=args.evidence_set,

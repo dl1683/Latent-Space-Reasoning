@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 
@@ -936,6 +937,297 @@ class TestSaveReloadParity(unittest.TestCase):
             )
             with self.assertRaises(SystemExit):
                 _infer_encoder_from_manifest(d, None)
+
+
+def _capped_reference(dense: np.ndarray, src: np.ndarray, top_m: int, cap: int) -> list[int]:
+    """Independent loop form of the source-capped dense window definition."""
+    by_src: dict[int, list[int]] = {}
+    for p in range(len(dense)):
+        if dense[p] > 0:
+            by_src.setdefault(int(src[p]), []).append(p)
+    pool: list[int] = []
+    for ps in by_src.values():
+        pool += sorted(ps, key=lambda p: (-float(dense[p]), p))[:cap]
+    return sorted(pool, key=lambda p: (-float(dense[p]), p))[:top_m]
+
+
+_WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar "
+          "papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu").split()
+
+
+class TestSourceCappedSeeding(unittest.TestCase):
+    """Exact source-capped dense seeding, uncapped bit-identity, and opt-in centered multivector MaxSim."""
+
+    def test_capped_positions_match_brute_force(self) -> None:
+        from atlas.engine import _source_capped_dense_positions as capped
+
+        rng = np.random.default_rng(7)
+        for trial in range(300):
+            n = int(rng.integers(1, 80))
+            n_src = int(rng.integers(1, 20))
+            # coarse levels force exact ties within sources and at the top_m cutoff; <= 0 never picked
+            dense = (rng.integers(-3, 6, size=n) / 4.0).astype(np.float32)
+            src = rng.integers(0, n_src, size=n)  # some source indices never occur (retired sources)
+            for cap in (1, 2, 3):
+                for top_m in (1, 3, 7, 200):
+                    got = capped(dense, src, n_src + 2, top_m, cap).tolist()
+                    self.assertEqual(got, _capped_reference(dense, src, top_m, cap),
+                                     (trial, cap, top_m))
+        # hand-checked ties: source 0 owns the three best (tied) units; cap=2 is never starved to one
+        dense = np.array([0.9, 0.9, 0.9, 0.5, 0.5, 0.0, -0.2], dtype=np.float32)
+        src = np.array([0, 0, 0, 1, 2, 3, 4])
+        self.assertEqual(capped(dense, src, 5, 3, 1).tolist(), [0, 3, 4])
+        self.assertEqual(capped(dense, src, 5, 3, 2).tolist(), [0, 1, 3])  # tie at the cutoff -> lower position
+        self.assertEqual(capped(dense, src, 5, 10, 2).tolist(), [0, 1, 3, 4])  # zero / negative excluded
+        self.assertEqual(capped(dense, src, 5, 0, 2).size, 0)
+        self.assertEqual(capped(np.zeros(4, np.float32), np.arange(4), 4, 4, 1).size, 0)
+
+    def test_capped_positions_large_ties_are_bounded_and_match_brute_force(self) -> None:
+        from atlas.engine import _source_capped_dense_positions as capped
+
+        dense = np.ones(100_000, dtype=np.float32)
+        cases = (
+            ("single_row_sources", np.arange(100_000, dtype=np.int64), 1),
+            ("two_sources_large_cap", np.arange(100_000, dtype=np.int64) % 2, 500),
+        )
+        for name, src, cap in cases:
+            with self.subTest(case=name):
+                top_m = 32
+                expected = _capped_reference(dense, src, top_m, cap)
+                real_lexsort = np.lexsort
+                lexsort_sizes: list[int] = []
+
+                def checked_lexsort(keys):
+                    lexsort_sizes.append(len(keys[0]))
+                    return real_lexsort(keys)
+
+                started = perf_counter()
+                with patch.object(np, "lexsort", new=checked_lexsort):
+                    got = capped(dense, src, int(src.max()) + 1, top_m, cap).tolist()
+                elapsed = perf_counter() - started
+                self.assertEqual(got, expected)
+                self.assertTrue(lexsort_sizes)
+                self.assertLessEqual(max(lexsort_sizes), top_m)
+                self.assertLess(elapsed, 5.0, f"{name} took {elapsed:.3f}s")
+
+    def test_pin_src_pos_is_lazy_and_tracks_active_sources_after_retirement(self) -> None:
+        enc = HashingEncoder(dim=64, seed=11)
+        atlas = Atlas(encoder=enc)
+        files = {f"d{i}/f{i}.txt": f"ledger vault routing record {i} {_WORDS[i]}\n".encode() for i in range(8)}
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        atlas.maintain(add_or_edit_sources=[], withdraw_sources=["d3/f3.txt", "d5/f5.txt"])
+        st = atlas.head().payload
+        self.assertIsNone(st.src_pos)  # capture itself must not allocate p_src[active_ids]
+        atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=0)
+        self.assertIsNone(st.src_pos)  # uncapped queries keep it unallocated
+        atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=0, max_per_source=1)
+        src_pos = st.src_pos
+        self.assertIsNotNone(src_pos)
+        self.assertFalse(src_pos.flags.writeable)
+        self.assertEqual(len(src_pos), st.n_active)
+        for i, uid in enumerate(st.active_ids):
+            self.assertEqual(st.src_names[int(src_pos[i])], st.pointers[int(uid)].source_id)
+        for steps in (0, 3):
+            res = atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=steps, max_per_source=1)
+            self.assertIs(st.src_pos, src_pos)  # later capped calls reuse the cached array
+            srcs = [p.source_id for p in res.pointers]
+            self.assertEqual(len(srcs), 6)
+            self.assertEqual(len(set(srcs)), 6)
+            self.assertFalse({"d3/f3.txt", "d5/f5.txt"} & set(srcs))
+
+    def _flood_atlas(self, background: bool = True) -> Atlas:
+        """One source of 200 near-identical query-matching chunks and 15 single-chunk sources. The unrelated
+        background source keeps the epoch mean from being the flood itself; without it, centering already
+        demotes the flood and the uncapped dense window is not flooded."""
+        enc = HashingEncoder(dim=64, seed=5)
+        width = 64
+        flood = "".join(f"vendor invoice reconciliation payment r{i:03d}".ljust(width - 1) + "\n" for i in range(200))
+        singles = [(f"s/n{j:02d}.txt", f"vendor invoice note {_WORDS[j]} {_WORDS[j + 5]}\n".encode())
+                   for j in range(15)]
+        rng = np.random.default_rng(0)
+        bg = "".join((" ".join(rng.choice(_WORDS, 6)) + f" b{i}").ljust(width - 1) + "\n" for i in range(200))
+        sources = [("flood/big.txt", flood.encode()), *singles] + ([("bg/other.txt", bg.encode())] if background else [])
+        snap = AtlasSnapshot.build_from_sources(sources, enc, min_bytes=1, max_bytes=width, max_subspans=1)
+        return Atlas(snap, enc)
+
+    def test_flood_source_cannot_crowd_out_other_sources(self) -> None:
+        import atlas.engine as engine
+
+        atlas = self._flood_atlas()
+        q = "vendor invoice reconciliation payment"
+        for steps in (0, 3):
+            with self.subTest(steps=steps):
+                # n_seeds=max(8, k), as the MCP Tier-0 backend sends
+                res = atlas.orient(q, k=12, n_seeds=12, steps=steps, max_per_source=1)
+                srcs = [p.source_id for p in res.pointers]
+                self.assertEqual(len(srcs), 12)
+                self.assertEqual(len(set(srcs)), 12)
+                self.assertIn("flood/big.txt", srcs)
+                # control: without the source-capped window the flood owns every seed
+                with patch.object(engine, "_source_capped_dense_positions",
+                                  return_value=np.zeros(0, dtype=np.int64)):
+                    ctrl = atlas.orient(q, k=12, n_seeds=12, steps=steps, max_per_source=1)
+                self.assertLess(len({p.source_id for p in ctrl.pointers}), 12)
+        # literal 200 + 15 fixture, and the real MCP default path (k=12, n_seeds=max(8, k), max_per_source=1)
+        from atlas.mcp_orient import OrientServer
+
+        for background in (False, True):
+            atl = self._flood_atlas(background=background)
+            for steps in (0, 3):
+                res = atl.orient(q, k=12, n_seeds=12, steps=steps, max_per_source=1)
+                self.assertEqual(len({p.source_id for p in res.pointers}), 12, (background, steps))
+            out = OrientServer(atl).call_orient({"query": q})["structuredContent"]
+            self.assertEqual(len({p["source_id"] for p in out["pointers"]}), 12, background)
+
+    def test_center_multivec_runs_on_every_orient_path(self) -> None:
+        atlas = self._flood_atlas()
+        q = "vendor invoice reconciliation payment; invoice note schedule"
+        for kw in ({"steps": 0}, {}, {"sig_2hop": True, "hop2_quota": 2}, {"evidence_set": True},
+                   {"evidence_set": True, "sig_2hop": True}, {"hybrid_bm25": True, "folder_diversity": True},
+                   {"subqueries": ["vendor invoice"], "max_per_source": 1}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                res = atlas.orient(q, k=6, center_multivec=True, **kw)
+                self.assertTrue(res.pointers)
+
+    def test_uncapped_never_runs_capped_window(self) -> None:
+        import atlas.engine as engine
+
+        atlas = self._flood_atlas()
+        q = "vendor invoice reconciliation payment"
+        paths = ({"steps": 0}, {}, {"sig_2hop": True, "hop2_quota": 2}, {"evidence_set": True},
+                 {"hybrid_bm25": True, "folder_diversity": True})
+        before = {i: atlas.orient(q, k=6, **kw).to_dict() for i, kw in enumerate(paths)}
+        with patch.object(engine, "_source_capped_dense_positions", side_effect=AssertionError("capped ran")):
+            for i, kw in enumerate(paths):
+                for cap in (None, 0):
+                    after = atlas.orient(q, k=6, max_per_source=cap, center_multivec=False, **kw).to_dict()
+                    for d in (before[i], after):
+                        d["funnel"].pop("route_ms", None)
+                    self.assertEqual(after, before[i], (kw, cap))
+
+    def test_sha_collapse_refills_capped_seeds(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=64, seed=13)
+        same = b"refund policy thirty days purchase receipt window\n"
+        files = {f"copy{i:02d}/policy.txt": same for i in range(12)}
+        files.update({f"other{j:02d}/note.txt": f"refund policy note {_WORDS[j]} {_WORDS[j + 3]}\n".encode()
+                      for j in range(12)})
+        files.update({f"bg{j:02d}/x.txt": f"{' '.join(_WORDS[j:j + 5])} unrelated\n".encode() for j in range(20)})
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc), enc)
+        st = atlas.head().payload
+        bm25 = atlas._bm25_for(st)
+        picks: list[np.ndarray] = []
+        real = engine._source_capped_dense_positions
+
+        def spy(*a, **kw):
+            out = real(*a, **kw)
+            picks.append(out)
+            return out
+
+        q = "refund policy thirty days purchase"
+        okw = dict(steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384, transport_quota=0,
+                   empty_seed_floor=0.05, drop_warn_threshold=0.35)
+        with patch.object(engine, "_source_capped_dense_positions", side_effect=spy):
+            res = atlas._orient_once(q, enc.encode_queries([q])[0], st, k=8, n_seeds=8, max_per_source=1,
+                                     sha_group=bm25.sha_group, **okw)
+        self.assertEqual(res.funnel.n_seeds, 8)  # the 12 exact copies collapse to one seed, others refill
+        groups = [int(bm25.sha_group[int(p)]) for p in picks[0]]
+        self.assertEqual(len(groups), len(set(groups)))  # capped picks are already sha-distinct
+        shas = [p.sha256 for p in res.pointers]
+        self.assertEqual(len(shas), len(set(shas)))
+        self.assertEqual(len({p.source_id for p in res.pointers}), 8)
+
+    def test_evidence_seed_caps_use_canonical_sha_source(self) -> None:
+        enc = HashingEncoder(dim=64, seed=13)
+        q = "refund policy thirty days purchase receipt window"
+        width = 112
+        scoring_copies: list[tuple[str, bytes]] = []
+        canonical_chunks: list[str] = []
+        for i in range(40):  # > top_d=32: scoring-copy diversity used to crowd out every other source
+            text = (q + f" distinct evidence token{i:02d} "
+                    + " ".join(_WORDS[i % 26:(i % 26) + 3])).ljust(width - 1) + "\n"
+            scoring_copies.append((f"a{i:02d}/score.txt", text.encode()))
+            canonical_chunks.append(text)
+        sources = sorted(scoring_copies + [("z/shared.txt", "".join(canonical_chunks).encode())])
+        sources += [
+            (f"b{j:02d}/note.txt", (f"refund policy note {_WORDS[j]} {_WORDS[j + 3]}")
+             .ljust(width - 1).encode() + b"\n")
+            for j in range(16)
+        ]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(
+            sources, enc, min_bytes=1, max_bytes=width, max_subspans=1), enc)
+        res = atlas.orient(q, k=8, n_seeds=8, steps=0, max_per_source=1,
+                           evidence_set=True, transport_quota=0)
+        srcs = [p.source_id for p in res.pointers]
+        self.assertEqual(len(srcs), 8)
+        self.assertEqual(len(set(srcs)), 8)  # distinct evidence refills after canonical-source charging
+        self.assertEqual(srcs.count("z/shared.txt"), 1)
+        self.assertTrue(any(s.startswith("b") for s in srcs))
+
+    def test_center_rows_borderline_norm_matches_center_vector_bitwise(self) -> None:
+        enc = HashingEncoder(dim=8, seed=3)
+        st = Atlas(AtlasSnapshot.build_from_sources(_corpus(6), enc), enc).head().payload
+        cutoff = np.float32(1e-8)
+        rows = np.zeros((4, 8), dtype=np.float32)
+        rows[:, 0] = [cutoff, np.nextafter(cutoff, np.float32(0)),
+                      np.nextafter(cutoff, np.float32(1)), np.float32(0)]
+        whiten = np.diag(np.full(8, 2.0, dtype=np.float32))
+        whiten[0, 0] = 1.0  # non-identity W, while preserving the exact borderline first-axis norm
+        for w in (None, whiten):
+            with self.subTest(whiten=w is not None):
+                state = replace(st, center=np.zeros(8, dtype=np.float32), whiten_w0=w)
+                batched = state.center_rows(rows)
+                single = np.stack([state.center_vector(row) for row in rows])
+                np.testing.assert_array_equal(batched, single)
+                # float32(1e-8) is below Python-float 1e-8: scalar semantics require raw fallback.
+                np.testing.assert_array_equal(batched[0], rows[0])
+        # Dense (non-diagonal) whitening matrix must ALSO match repeated center_vector bitwise
+        rng = np.random.default_rng(17)
+        dense_w = rng.standard_normal((64, 64)).astype(np.float32) * np.float32(0.15)
+        dense_c = rng.standard_normal(64).astype(np.float32) * np.float32(0.2)
+        dense_x = rng.standard_normal((8, 64)).astype(np.float32)
+        dense_x[0] = dense_c  # exact zero post-center row
+        st_dense = replace(st, center=dense_c, whiten_w0=dense_w)
+        np.testing.assert_array_equal(
+            st_dense.center_rows(dense_x),
+            np.stack([st_dense.center_vector(r) for r in dense_x]),
+        )
+
+    def test_center_multivec_matches_dense_for_single_subspan(self) -> None:
+        for whiten in (False, True):
+            with self.subTest(whiten=whiten):
+                enc = HashingEncoder(dim=64, seed=3)
+                snap = AtlasSnapshot.build_from_sources(_corpus(30), enc, max_subspans=1, whiten=whiten)
+                atlas = Atlas(snap, enc)
+                st = atlas.head().payload
+                self.assertEqual(st.whiten_w0 is not None, whiten)
+                q = "ledger subsystem beta_1 token"
+                q_raw = enc.encode_queries([q])[0]
+                q_cent = st.center_vector(q_raw)
+                for uid in st.active_ids[:10]:
+                    mv = st.multivec(int(uid))
+                    self.assertEqual(mv.shape[0], 1)
+                    dense = float(st.z_for(int(uid)) @ q_cent)
+                    self.assertAlmostEqual(float(st.center_rows(mv)[0] @ q_cent), dense, delta=0.03)
+                    np.testing.assert_allclose(st.center_rows(mv)[0], st.center_vector(mv[0]), atol=1e-5)
+                # near-zero guard: a row at the epoch center falls back to the raw row, like center_vector
+                M = np.stack([st.center, q_raw]).astype(np.float32)
+                out = st.center_rows(M)
+                np.testing.assert_array_equal(out[0], st.center_vector(st.center))
+                np.testing.assert_allclose(out[1], q_cent, atol=1e-6)
+                # orient(center_multivec=True) changes only the 0.20 * MaxSim term (steps=0 scores)
+                raw = atlas.orient(q, k=6, steps=0)
+                cen = atlas.orient(q, k=6, steps=0, center_multivec=True)
+                s_raw = dict(zip((p.unit_id for p in raw.pointers), raw.pointer_scores))
+                s_cen = dict(zip((p.unit_id for p in cen.pointers), cen.pointer_scores))
+                common = set(s_raw) & set(s_cen)
+                self.assertTrue(common)
+                for uid in common:
+                    mv = st.multivec(uid)
+                    delta = 0.20 * (max(float(np.max(st.center_rows(mv) @ q_cent)), 0.0)
+                                    - max(float(np.max(mv @ q_raw)), 0.0))
+                    self.assertAlmostEqual(s_cen[uid] - s_raw[uid], delta, places=5)
 
 
 if __name__ == "__main__":

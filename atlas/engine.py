@@ -215,19 +215,33 @@ class _EnginePinState:
     p_sha: np.ndarray | None = None  # per-unit-id sha256 column (S64), read-only
     p_src: np.ndarray | None = None  # per-unit-id interned source index, read-only
     src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
+    src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
 
     @property
     def n_active(self) -> int:
         return len(self.active_ids)
 
     def center_vector(self, x: np.ndarray) -> np.ndarray:
-        diff = np.asarray(x, dtype=np.float32) - self.center
+        return self.center_rows(np.asarray(x, dtype=np.float32)[None, :])[0]
+
+    def center_rows(self, X: np.ndarray) -> np.ndarray:
+        """Row-wise `center_vector`: the same pinned mean subtraction, optional whitening (`W.T`), unit
+        normalization, and raw-row fallback for near-zero (< 1e-8) centered rows."""
+        X = np.asarray(X, dtype=np.float32)
+        diff = X - self.center
         if self.whiten_w0 is not None:
-            diff = diff @ self.whiten_w0.T
-        norm = float(np.linalg.norm(diff))
-        if norm < 1e-8:
-            return np.asarray(x, dtype=np.float32).copy()
-        return (diff / norm).astype(np.float32, copy=False)
+            wt = self.whiten_w0.T
+            if diff.shape[0] <= 1:
+                diff = diff @ wt
+            else:
+                diff = np.vstack([diff[i : i + 1] @ wt for i in range(diff.shape[0])])
+        norms = np.linalg.norm(diff, axis=1)
+        # center_vector promotes its float32 norm to Python float BEFORE comparing to 1e-8.
+        # Compare in float64 here too: float32(1e-8) is just below the exact Python-float cutoff.
+        ok = norms.astype(np.float64) >= 1e-8
+        out = X.copy()
+        out[ok] = diff[ok] / norms[ok][:, None]
+        return out
 
     def compute_sparse_sig(self, tokens: Sequence[str]) -> dict[str, float]:
         if not tokens:
@@ -572,6 +586,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         z_matrix = _ro_view(z_view)
         id_to_pos = _ro_view(id_to_pos_view)
         active_set = frozen.active_frozenset()
+        p_src = _ro_view(frozen._p_src[:n])
 
         sparse_signatures = _FrozenSparseSigs(frozen, active_set)
         postings = _FrozenPostings(frozen, active_set)
@@ -626,7 +641,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             vocab=frozen._vocab,
             vocab_len=int(frozen._frozen_vocab_len),
             p_sha=_ro_view(frozen._p_sha[:n]),
-            p_src=_ro_view(frozen._p_src[:n]),
+            p_src=p_src,
             src_names=frozen._src_names,
         )
 
@@ -732,6 +747,97 @@ def _cap_per_source(sources: Iterable[str], limit: int, max_per_source: int) -> 
             skipped.append(i)
     picked += skipped[: limit - len(picked)]
     return sorted(picked)
+
+
+def _source_capped_dense_positions(
+    dense: np.ndarray, src_pos: np.ndarray, n_src: int, top_m: int, per_source_cap: int
+) -> np.ndarray:
+    """Exact source-capped dense positions without sorting the full active corpus.
+
+    Within a source, ties choose the lowest active position; the final cutoff orders by (-score, position).
+    The top_m-th per-source maximum T is a safe positive-score prefilter. Linear partitions retain at most
+    min(cap, top_m) winners per source, and the final lexsort sees at most top_m rows."""
+    dense = np.asarray(dense)
+    top_m, cap = int(top_m), int(per_source_cap)
+    if top_m <= 0 or cap <= 0 or not dense.size:
+        return np.zeros(0, dtype=np.int64)
+
+    def top_by_score_position(candidates: np.ndarray, values: np.ndarray, limit: int) -> np.ndarray:
+        if candidates.size <= limit:
+            return candidates
+        idx = candidates.size - limit
+        cutoff = np.partition(values, idx)[idx]
+        strict = candidates[values > cutoff]
+        tied = candidates[values == cutoff]
+        need = limit - strict.size
+        smallest_ties = np.partition(tied, need - 1)[:need]
+        return np.concatenate((strict, smallest_ties))
+
+    pos = np.flatnonzero(dense > 0)
+    if not pos.size:
+        return pos.astype(np.int64)
+    src = np.asarray(src_pos, dtype=np.int64)[pos]
+    scores = dense[pos].astype(np.float64)
+    best = np.full(max(int(n_src), int(src.max()) + 1), -np.inf, dtype=np.float64)
+    np.maximum.at(best, src, scores)
+    present = best[np.isfinite(best)]
+    if present.size > top_m:
+        thresh = np.partition(present, present.size - top_m)[present.size - top_m]
+        keep = scores >= thresh
+        pos, src, scores = pos[keep], src[keep], scores[keep]
+
+    eff_cap = min(cap, top_m)
+    no_pos = np.iinfo(np.int64).max
+    if eff_cap == 1:
+        # One exact O(n) reduction: source max, then lowest position attaining that max (and >= T).
+        tied = scores == best[src]
+        winners = np.full(best.size, no_pos, dtype=np.int64)
+        np.minimum.at(winners, src[tied], pos[tied])
+        cand = winners[np.isfinite(best) & (winners != no_pos)]
+    else:
+        # Group once, then partition each source directly to its best eff_cap by (-score, position).
+        groups: dict[int, list[int]] = {}
+        for p, s in zip(pos, src):
+            groups.setdefault(int(s), []).append(int(p))
+        chunks = []
+        for members in groups.values():
+            group = np.asarray(members, dtype=np.int64)
+            group_scores = dense[group].astype(np.float64)
+            chunks.append(top_by_score_position(group, group_scores, eff_cap))
+        cand = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int64)
+    cand = top_by_score_position(cand, dense[cand].astype(np.float64), top_m)
+    return cand[np.lexsort((cand, -dense[cand]))].astype(np.int64)
+
+
+def _canonical_sha_positions(state: _EnginePinState, sha_group: np.ndarray) -> np.ndarray:
+    """Map every active position to its exact-SHA group's canonical position (greatest source, lowest uid)."""
+    members: dict[int, list[int]] = {}
+    for pos, group in enumerate(sha_group):
+        members.setdefault(int(group), []).append(pos)
+    canonical = np.arange(state.n_active, dtype=np.int64)
+    for group_pos in members.values():
+        rep = max(group_pos, key=lambda p: (
+            state.pointers[int(state.active_ids[p])].source_id, -int(state.active_ids[p])
+        ))
+        canonical[group_pos] = rep
+    return canonical
+
+
+def _active_source_index(state: _EnginePinState) -> tuple[np.ndarray, int]:
+    """Lazily cache the per-active-position source index on the pin; uncapped queries never allocate it."""
+    if state.src_pos is None:
+        if state.p_src is not None:
+            idx = np.asarray(state.p_src[state.active_ids], dtype=np.int64)  # owned fancy-index copy
+        else:  # hand-built pins without interned source columns
+            lookup: dict[str, int] = {}
+            idx = np.fromiter(
+                (lookup.setdefault(state.pointers[int(u)].source_id, len(lookup)) for u in state.active_ids),
+                dtype=np.int64, count=state.n_active,
+            )
+            object.__setattr__(state, "src_names", tuple(lookup))
+        idx.setflags(write=False)
+        object.__setattr__(state, "src_pos", idx)
+    return state.src_pos, len(state.src_names)
 
 
 def merge_two_hop(
@@ -1406,9 +1512,19 @@ class Atlas:
         drop_warn_threshold: float,
         max_per_source: int | None = None,
         sha_group: np.ndarray | None = None,
+        sha_canonical_pos: np.ndarray | None = None,
+        center_multivec: bool = False,
     ) -> OrientationResult:
         """`sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
-        dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds."""
+        dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds.
+
+        With `max_per_source`, the dense window is unioned with the source-capped window
+        (`_source_capped_dense_positions`: best `max_per_source` positive positions per active source,
+        over exact-sha group representatives when `sha_group` is set), so one flooding source cannot
+        crowd every other source out of the seeds. Uncapped calls skip it entirely.
+
+        `center_multivec` applies the pinned epoch transform (`center_rows` / `center_vector`) to both
+        sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query."""
         t0 = time.perf_counter()
         pinned_epoch = state.epoch_id
         pinned_ver = state.data_version
@@ -1462,12 +1578,28 @@ class Atlas:
         # rare-term hit has raw dot product ~1/sqrt(L); scale by sqrt(L)/2 (capped at 1.0)
         # to restore [0, 1] scale parity with centered dense cosine across prose, code, and logs.
         top_d = min(max(n_seeds * 4, 32), n_act)
+        sha_reps: np.ndarray | None = None
         if sha_group is not None:
-            d_idx = _distinct_first(np.argsort(-dense_scores, kind="stable"), sha_group, top_d)
+            dense_order = np.argsort(-dense_scores, kind="stable")
+            # Compute the full representative stream once; the initial and capped windows share its prefix.
+            sha_reps = _distinct_first(dense_order, sha_group, n_act)
+            d_idx = sha_reps[:top_d]
         elif top_d < n_act:
             d_idx = np.argpartition(-dense_scores, top_d - 1)[:top_d]
         else:
             d_idx = np.arange(n_act)
+        if max_per_source is not None:
+            src_pos, n_src = _active_source_index(state)
+            capped_scores = dense_scores
+            capped_src_pos = src_pos
+            if sha_group is not None:  # only each exact-sha group's representative may be a diversity pick
+                if sha_canonical_pos is None:
+                    sha_canonical_pos = _canonical_sha_positions(state, sha_group)
+                capped_src_pos = src_pos[sha_canonical_pos]
+                capped_scores = np.zeros_like(dense_scores)
+                capped_scores[sha_reps] = dense_scores[sha_reps]
+            d_idx = np.concatenate([d_idx, _source_capped_dense_positions(
+                capped_scores, capped_src_pos, n_src, top_d, max_per_source)])
 
         lex_scale = 0.5 * math.sqrt(max(int(state.sparse_top_l), 1))
         lex_cal: dict[int, float] = {
@@ -1515,9 +1647,15 @@ class Atlas:
         if max_per_source is None:
             chosen_seeds = ranked_seeds[: min(n_seeds, frontier_cap)]
         else:
-            # Source-diverse seeding so graph-free (steps=0) frontiers span sources too
+            # Charge seeds to the source that final exact-SHA canonicalization will actually return.
+            def seed_source(uid: int) -> str:
+                if sha_canonical_pos is not None:
+                    pos = int(sha_canonical_pos[int(id_to_pos[uid])])
+                    uid = int(active_ids_arr[pos])
+                return state.pointers[uid].source_id
+
             chosen_seeds = [ranked_seeds[i] for i in _cap_per_source(
-                (state.pointers[uid].source_id for uid, _ in ranked_seeds),
+                (seed_source(uid) for uid, _ in ranked_seeds),
                 min(n_seeds, frontier_cap), max_per_source,
             )]
         # Sharp softmax temperature on seed weights to preserve top anchors cleanly
@@ -1573,9 +1711,12 @@ class Atlas:
 
         direct_scores: dict[int, float] = {}
         rank_scores: dict[int, float] = {}
+        q_mv = q_cent if center_multivec else q_raw
         for uid in frontier_ids:
             mv = state.multivec(uid)
-            mv_max = float(np.max(mv @ q_raw))
+            if center_multivec:
+                mv = state.center_rows(mv)
+            mv_max = float(np.max(mv @ q_mv))
             pos = int(id_to_pos[uid])
             d_cent = float(dense_scores[pos]) if pos >= 0 else 0.0
             l_val = lex_cal.get(uid, 0.0)
@@ -1790,6 +1931,7 @@ class Atlas:
         hop2_quota: int,
         sig_terms: int,
         max_per_source: int | None = None,
+        center_multivec: bool = False,
     ) -> OrientationResult:
         """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
         t0 = time.perf_counter()
@@ -1797,6 +1939,7 @@ class Atlas:
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
             edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
+            center_multivec=center_multivec,
         )
         hop1 = self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
@@ -1865,6 +2008,7 @@ class Atlas:
         max_composed_tokens: int,
         checkpoint_fn: Callable[[str], None] | None,
         max_per_source: int | None = None,
+        center_multivec: bool = False,
     ) -> OrientationResult:
         """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
         t0 = time.perf_counter()
@@ -1872,6 +2016,7 @@ class Atlas:
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
             edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
+            center_multivec=center_multivec,
         )
         hop1 =self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
@@ -2123,14 +2268,33 @@ class Atlas:
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         texts = list(facets) if facets else [query, *subqueries]
+
+        def grp(u: int) -> int:
+            return int(bm25.sha_group[int(state.id_to_pos[u])])
+
+        group_best: dict[int, int] = {}
+
+        def group_rep(u: int) -> int:
+            g = grp(u)
+            if g not in group_best:
+                full = [int(state.active_ids[p]) for p in bm25.sha_members(g)]
+                group_best[g] = max(full, key=lambda x: (state.pointers[x].source_id, -x))
+            return group_best[g]
+
+        # Resolve each canonical SHA representative once and share it between every seed pass and final collapse.
+        sha_canonical_pos: np.ndarray | None = None
+        if max_per_source is not None:
+            sha_canonical_pos = np.empty(state.n_active, dtype=np.int64)
+            for g in range(len(bm25.sha_size)):
+                members = bm25.sha_members(g)
+                rep = group_rep(int(state.active_ids[int(members[0])]))
+                sha_canonical_pos[members] = int(state.id_to_pos[rep])
         bases = [
             self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_group=bm25.sha_group,
-                              **orient_kw)
+                              sha_canonical_pos=sha_canonical_pos, **orient_kw)
             for i, t in enumerate(texts)
         ]
         lanes: list[tuple[int | None, dict[int, float]]] = []  # (facet text index | None=residual, scores)
-        def grp(u: int) -> int:
-            return int(bm25.sha_group[int(state.id_to_pos[u])])
 
         for i, (text, base) in enumerate(zip(texts, bases)):
             dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
@@ -2177,15 +2341,7 @@ class Atlas:
             for u, sc_ in f.items():
                 raw_total[u] += sc_
         canon: dict[int, int] = {}  # scored unit -> its group's canonical unit
-        group_best: dict[int, int] = {}
         dup_counts: dict[int, int] = {}  # exact: full active sha256 group size - 1, not lane survivors
-
-        def group_rep(u: int) -> int:
-            g = grp(u)
-            if g not in group_best:
-                full = [int(state.active_ids[p]) for p in bm25.sha_members(g)]
-                group_best[g] = max(full, key=lambda x: (state.pointers[x].source_id, -x))
-            return group_best[g]
 
         def canon_of(u: int) -> int:  # records a scored/returned unit's canonical copy and exact-dup count
             if u not in canon:
@@ -2341,7 +2497,8 @@ class Atlas:
                     **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
                 )
                 hop2 = self._orient_once(text2, self.encoder.encode_queries([text2])[0], state,
-                                         max_per_source=max_per_source, sha_group=bm25.sha_group, **lookup2)
+                                         max_per_source=max_per_source, sha_group=bm25.sha_group,
+                                         sha_canonical_pos=sha_canonical_pos, **lookup2)
                 for p in hop2.pointers:
                     if (c := group_rep(p.unit_id)) not in ranked2:
                         ranked2.append(c)
@@ -2467,6 +2624,7 @@ class Atlas:
         folder_diversity: bool = False,
         evidence_set: bool = False,
         subqueries: Sequence[str] | None = None,
+        center_multivec: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -2519,7 +2677,11 @@ class Atlas:
 
         `max_per_source` (>= 1; None / 0 = uncapped) is a soft source-diversity cap for seeds and
         returned pointers. Under-cap candidates are preferred; if fewer than `k` exist, over-cap
-        candidates can fill the remaining slots, so the result may exceed the cap.
+        candidates can fill the remaining slots, so the result may exceed the cap. Capped calls also
+        widen the dense seed window with each active source's best `max_per_source` positive units.
+
+        `center_multivec` (opt-in, default off) scores frontier multivector MaxSim in the pinned epoch-
+        centered (and, when fitted, whitened) space on both sides instead of raw multivector . raw query.
         """
         started = time.perf_counter()
         if max_per_source is not None and max_per_source < 1:
@@ -2558,7 +2720,7 @@ class Atlas:
             orient_kw = dict(
                 n_seeds=n_seeds, steps=steps, alpha=alpha, frontier_cap=frontier_cap, edge_budget=edge_budget,
                 transport_quota=transport_quota, empty_seed_floor=empty_seed_floor,
-                drop_warn_threshold=drop_warn_threshold,
+                drop_warn_threshold=drop_warn_threshold, center_multivec=center_multivec,
             )
             callback = lambda pin: self._evidence_once(  # noqa: E731
                 query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
@@ -2590,6 +2752,7 @@ class Atlas:
                     max_composed_tokens=max_composed_tokens,
                     checkpoint_fn=checkpoint_fn,
                     max_per_source=max_per_source,
+                    center_multivec=center_multivec,
                 )
             )
         elif sig_2hop:
@@ -2608,6 +2771,7 @@ class Atlas:
                 hop2_quota=hop2_quota,
                 sig_terms=sig_terms,
                 max_per_source=max_per_source,
+                center_multivec=center_multivec,
             )
         else:
             callback = lambda pin: self._orient_once(  # noqa: E731
@@ -2624,6 +2788,7 @@ class Atlas:
                 empty_seed_floor=empty_seed_floor,
                 drop_warn_threshold=drop_warn_threshold,
                 max_per_source=max_per_source,
+                center_multivec=center_multivec,
             )
         if fuse:
             inner = callback

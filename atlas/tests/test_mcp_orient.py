@@ -1335,15 +1335,16 @@ class CartographerV2Tests(unittest.TestCase):
         keys = list(sc)
         self.assertEqual(keys[:4], ["warnings", "unlisted_siblings", "orientation_text", "pointers"])
         self.assertEqual(sc["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
-        res = atlas.orient("refund policy thirty days purchase", k=2, evidence_set=True, max_per_source=2,
-                           hop2_quota=2).to_dict()
+        res = atlas.orient("refund policy thirty days purchase", k=2, evidence_set=True, max_per_source=1,
+                           hop2_quota=2, n_seeds=8).to_dict()
         self.assertEqual(sc["orientation_text"], res["orientation_text"])  # backward compatible, not renamed
         self.assertNotIn("orientation", sc)
         self.assertLess(keys.index("pointers"), keys.index("path_census"))
-        for key in ("sufficiency_score", "partial", "partial_flag", "atlas_version", "backend", "backend_wall_ms",
+        self.assertNotIn("sufficiency_score", sc)  # uncalibrated score is not exposed to the planner
+        for key in ("partial", "partial_flag", "atlas_version", "backend", "backend_wall_ms",
                     "route_ms", "orient_ms", "epoch_id", "data_version", "pointer_scores", "tier1_memory_status"):
             self.assertIn(key, sc)
-        self.assertLess(keys.index("path_census"), keys.index("sufficiency_score"))
+        self.assertLess(keys.index("path_census"), keys.index("partial"))
         self.assertEqual(sc["atlas_version"], f"e{sc['epoch_id']}.v{sc['data_version']}")
         self.assertEqual(sc["backend"], "tier0_structural")
         self.assertEqual(sc["path_census"], res["path_census"])  # list of [prefix, count] pairs
@@ -1368,7 +1369,7 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertEqual(text.count(mcp_orient.ABSENCE_CLAUSE), 1)
         # plain Tier-0 pointers stay byte-identical to Pointer.to_dict() (no optional clutter)
         plain = OrientServer(atlas).call_orient({"query": "acme annual report", "k": 2})["structuredContent"]
-        expect = atlas.orient("acme annual report", k=2, max_per_source=2, hop2_quota=2).to_dict()["pointers"]
+        expect = atlas.orient("acme annual report", k=2, max_per_source=1, hop2_quota=2, n_seeds=8).to_dict()["pointers"]
         self.assertEqual(plain["pointers"], expect)
         self.assertEqual(plain["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
         listed = lambda srv: srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[  # noqa: E731
@@ -1781,6 +1782,79 @@ class QwenProfileTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as cm:
             cli.main(["orient", "refund", "--index", str(self.idx), "--salient"])
         self.assertIn("Qwen", str(cm.exception))
+
+
+class McpDefaultsTests(unittest.TestCase):
+    """Tier-0 MCP defaults: k=12, max_per_source=1, n_seeds=max(8, k), no sufficiency_score in the payload."""
+
+    def _atlas(self) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
+        return atlas
+
+    def test_cli_defaults_and_explicit_overrides(self) -> None:
+        args = mcp_orient._build_parser().parse_args(["--index", "x"])
+        self.assertEqual((args.default_k, args.max_per_source), (12, 1))
+        args = mcp_orient._build_parser().parse_args(["--index", "x", "--default-k", "5", "--max-per-source", "3"])
+        self.assertEqual((args.default_k, args.max_per_source), (5, 3))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mcp_orient.main(["--index", "x", "--max-per-source", "-1"])
+
+    def test_backend_receives_new_defaults_and_seed_floor(self) -> None:
+        atlas = self._atlas()
+        calls: list[dict] = []
+        real = atlas.orient
+
+        def spy(query, **kw):
+            calls.append(kw)
+            return real(query, **kw)
+
+        with mock.patch.object(atlas, "orient", side_effect=spy):
+            server = OrientServer(atlas)
+            self.assertEqual((server.default_k, server.max_per_source), (12, 1))
+            server.call_orient({"query": "refund policy"})
+            server.call_orient({"query": "refund policy", "k": 2})
+            OrientServer(atlas, 20, max_per_source=0).call_orient({"query": "refund policy"})
+        got = [(c["k"], c["n_seeds"], c["max_per_source"]) for c in calls]
+        self.assertEqual(got, [(12, 12, 1), (2, 8, 1), (20, 20, 0)])
+
+    def test_tier1_signature_unchanged(self) -> None:
+        atlas = self._atlas()
+        seen: list[dict] = []
+
+        class Strict(_MockTier1Backend):  # rejects any kwarg beyond the 4-kwarg Tier-1 contract
+            def orient(self, query, *, k, hop2_quota, max_per_source):
+                seen.append({"k": k, "hop2_quota": hop2_quota, "max_per_source": max_per_source})
+                return super().orient(query, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = OrientServer(atlas, backend=Strict(atlas, _MockNativeReader()),
+                                  receipt_path=Path(tmp) / "r.jsonl", run_id="defaults")
+            out = server.call_orient({"query": "refund policy"})
+        self.assertFalse(out["isError"])
+        self.assertEqual(seen, [{"k": 12, "hop2_quota": 3, "max_per_source": 1}])
+
+    def test_payload_drops_sufficiency_score_and_keeps_contract(self) -> None:
+        atlas = self._atlas()
+        server = OrientServer(atlas)
+        out = server.call_orient({"query": "refund policy thirty days", "k": 2})
+        sc, text = out["structuredContent"], out["content"][0]["text"]
+        self.assertNotIn("sufficiency_score", sc)
+        self.assertNotIn("sufficiency", text)
+        for key in ("warnings", "orientation_text", "pointers", "partial", "partial_flag", "atlas_version",
+                    "epoch_id", "data_version", "pointer_roles", "pointer_scores", "tier1_memory_status"):
+            self.assertIn(key, sc)
+        self.assertEqual(sc["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
+        self.assertEqual(sc["partial"], sc["partial_flag"])
+        custody = {"source_id", "byte_start", "byte_end", "line_start", "line_end", "sha256", "epoch_id",
+                   "data_version"}
+        for p in sc["pointers"]:
+            self.assertTrue(custody <= set(p))
+        tool = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
+        self.assertEqual(tool["name"], mcp_orient.TOOL)
+        self.assertEqual(tool["inputSchema"], mcp_orient.SCHEMA)
+        self.assertEqual(sorted(tool["inputSchema"]["properties"]), ["k", "query", "subqueries"])
+        self.assertEqual(tool["inputSchema"]["required"], ["query"])
 
 
 if __name__ == "__main__":
