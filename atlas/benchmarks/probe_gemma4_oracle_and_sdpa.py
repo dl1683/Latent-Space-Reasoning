@@ -41,18 +41,27 @@ recomputed with run_oracle on N16. Check 1: reader(ids, memory=None) vs the unto
 Check 2: stock [prefix + suffix] with every SLIDING layer's suffix-to-prefix edges blocked (global layers and all other
 sliding edges stock, no spacer) vs suffix-only injection of the full-corpus producer pre-RoPE KV (prefix_len = full
 prefix), AND the hybrid-cache masked stock (stock prefix prefill forked, suffix + decodes through the hook) vs the
-cache-free masked stock: every suffix position + 4 decodes (FP32 <= 1e-4, BF16 <= 1.5, exact greedy match). Check 3:
+cache-free masked stock: max |logit diff| over every suffix position + 4 decodes (FP32 <= 1e-4, BF16 <= 1.5) and exact
+greedy match on the answer-decode positions (decode_greedy_match gates; all_positions_greedy_match over every suffix
+position is reported, since a near-tied prompt-internal BF16 argmax can flip within tolerance). Check 3:
 all 32 held-out 2-hop probes under global_only_injected, masked_stock_sliding_blocked (the Check-2-verified hybrid-cache
 arm) and wrong_bank_control (B_corpus_only bank, identical suffix IDs); x/16 pairs, x/|qualifying| pairs and probe EM
 per arm; PASS needs Checks 1-2 and >= 10/16 pairs (both templates) for global_only_injected. CUDA pins SDPA to
 EFFICIENT_ATTENTION only and exits non-zero on any verdict but PASS; --smoke-tiny exits 0 on completion + Checks 1-2 (a
 random tiny donor cannot pass the recall floor).
 
+--model-variant {E2B,E4B} (default E2B) picks the CUDA donor: E4B discovers google--gemma-4-E4B-it unless --model-dir is
+given, reads the E2B config (--e2b-config-dir, else cached) for the preflight, labels the lease / receipt with the variant
+and repo, writes a *_e4b.json default receipt, and fails closed (before the lease) on a --canary-receipt whose model repo
+is not the active one. Both variants share the tokenizer, so the pinned N16 world hash and 942-token prefix still apply.
+
 Usage:
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --smoke-tiny [--out data_local/probe_gemma4_smoke.json]
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --device cuda [--max-seconds 240]
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --stage0-global-gate --smoke-tiny [--out ...]
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --stage0-global-gate --device cuda [--canary-receipt R.json]
+  python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --stage0-global-gate --device cuda --model-variant E4B
+      [--canary-receipt E4B_R.json | --max-seconds 900]
 """
 from __future__ import annotations
 
@@ -86,6 +95,7 @@ from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer, check_load_hea
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_REPO, E4B_REPO = "google--gemma-4-E2B-it", "google--gemma-4-E4B-it"
+VARIANT_REPOS = {"E2B": MODEL_REPO, "E4B": E4B_REPO}  # --model-variant -> HF cache repo (E2B is the default donor)
 DEFAULT_OUT = ROOT / "data_local/probe_gemma4_oracle_and_sdpa.json"
 DEFAULT_STAGE0_OUT = ROOT / "data_local/probe_gemma4_stage0_global_gate.json"
 EXPECTED_ATTN = {"E2B": {"H_q": 8, "H_kv": 1, "head_dim": 512, "scale": 1.0},
@@ -908,7 +918,7 @@ def run_oracle(c: Canary, worlds: Mapping[int, Mapping[str, Any]], plan: Mapping
 
 STAGE0_SCHEMA = "gemma4_stage0_global_gate/v1"
 STAGE0_WORLD_SHA256 = "20214f15e44e586b9be9984921124f8f5a0ad2d69a8a79ed0a9c593a15711a70"  # canary N16 world (seed 99)
-STAGE0_PREFIX_TOKENS = 942  # canary N16 full-corpus prefix under the real E2B chat template
+STAGE0_PREFIX_TOKENS = 942  # canary N16 full-corpus prefix under the real chat template (E2B and E4B share it)
 STAGE0_PARITY_TOL = {"float32": 1e-4, "bfloat16": 1.5}
 STAGE0_ARMS = ("global_only_injected", "masked_stock_sliding_blocked", "wrong_bank_control")
 FULL_KEY, BANK_B_KEY = "N16/full_corpus_oracle", "N16/B_corpus_only"
@@ -952,9 +962,13 @@ class MaskedStockCanary(Canary):
             return self.model(input_ids=x, use_cache=False, logits_to_keep=keep).logits
 
 
-def load_canary_qualifying(path: Path) -> dict[str, Any]:
-    """Qualifying N16 pairs from a canary receipt; `completed` is not required, the N16 world hash is."""
+def load_canary_qualifying(path: Path, expected_repo: str | None = None) -> dict[str, Any]:
+    """Qualifying N16 pairs from a canary receipt; `completed` is not required, the N16 world hash is, and (CUDA) so is
+    a canary model repo equal to `expected_repo` (an E2B canary never qualifies pairs for an E4B gate)."""
     r = json.loads(Path(path).read_text(encoding="utf-8"))
+    repo = (r.get("model") or {}).get("repo")
+    if expected_repo is not None and repo != expected_repo:
+        raise CanaryIncomplete(f"canary receipt model repo {repo!r} != active model repo {expected_repo!r} ({path})")
     sha = ((r.get("world") or {}).get("N16") or {}).get("world_sha256")
     if sha != STAGE0_WORLD_SHA256:
         raise CanaryIncomplete(f"canary receipt N16 world_sha256 {sha!r} != pinned {STAGE0_WORLD_SHA256}")
@@ -962,7 +976,37 @@ def load_canary_qualifying(path: Path) -> dict[str, Any]:
     if not per_pair or len(per_pair) != N_SCORED:
         raise CanaryIncomplete(f"canary receipt has no complete N16 per_pair scores ({path})")
     return {"source": f"canary_receipt:{path}", "pairs": sorted(int(k) for k, v in per_pair.items() if v),
-            "canary_completed": bool(r.get("completed")), "canary_verdict": r.get("verdict")}
+            "canary_completed": bool(r.get("completed")), "canary_verdict": r.get("verdict"), "canary_repo": repo}
+
+
+def check2_parity_report(li: torch.Tensor, ti: torch.Tensor, la: torch.Tensor, lm: torch.Tensor, lc: torch.Tensor,
+                         S: int, tol: float) -> dict[str, Any]:
+    """Check 2 numbers against the cache-free masked stock `lm` [S + steps, V]: cached injection `li` [steps + 1, V]
+    with its own greedy tokens `ti`, cache-free injection `la` and hybrid-cache masked stock `lc` (both [S + steps, V]).
+    max |logit diff| <= tol over ALL positions. decode_greedy_match: exact argmax on the answer-decode positions
+    (S - 1 onward); all_positions_greedy_match additionally covers the prompt-internal suffix positions. The gate needs
+    finite + tol + decode_greedy_match: under BF16 a near-tied prompt-internal argmax can flip within tolerance without
+    changing a generated token, so the all-positions match is reported, not gated."""
+    ref_dec, ref_all = lm[S - 1:].argmax(-1), lm.argmax(-1)
+    d_dec, d_all, d_cache = (float((li - lm[S - 1:]).abs().max()), float((la - lm).abs().max()),
+                             float((lc - lm).abs().max()))
+    own = bool(torch.equal(ti, ref_dec))
+    dec_inj = own and bool(torch.equal(la[S - 1:].argmax(-1), ref_dec))
+    dec_cache = bool(torch.equal(lc[S - 1:].argmax(-1), ref_dec))
+    all_inj = own and bool(torch.equal(la.argmax(-1), ref_all))
+    all_cache = bool(torch.equal(lc.argmax(-1), ref_all))
+    rep = {"tol": tol, "max_abs_logit_diff": max(d_dec, d_all, d_cache), "max_abs_logit_diff_cached_decode": d_dec,
+           "max_abs_logit_diff_all_positions": d_all,
+           "injection_vs_uncached_masked": {"max_abs_logit_diff": max(d_dec, d_all), "decode_greedy_match": dec_inj,
+                                            "all_positions_greedy_match": all_inj},
+           "cached_masked_vs_uncached_masked": {"positions": int(lm.shape[0]), "max_abs_logit_diff": d_cache,
+                                                "decode_greedy_match": dec_cache,
+                                                "all_positions_greedy_match": all_cache},
+           "decode_greedy_match": dec_inj and dec_cache, "all_positions_greedy_match": all_inj and all_cache,
+           "finite": bool(torch.isfinite(li).all() and torch.isfinite(la).all() and torch.isfinite(lm).all()
+                          and torch.isfinite(lc).all())}
+    rep["passed"] = bool(rep["finite"] and rep["max_abs_logit_diff"] <= tol and rep["decode_greedy_match"])
+    return rep
 
 
 def compute_canary_qualifying(c: Canary, w16: Mapping[str, Any], plan: Mapping[str, Mapping[str, Any]],
@@ -1005,7 +1049,7 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
                receipt: dict[str, Any], save: Callable[[], None], *, rt: Any, deadline: Deadline, stop_ids: set[int],
                thought_ids: set[int], max_new_tokens: int, infer_backends: Sequence[str] | None, parity_tol: float,
                canary_parity_tol: float, canary_receipt: Path | None = None, pin_prefix_tokens: bool = False,
-               per_burst: int = PER_BURST, steps: int = PARITY_DECODE_STEPS) -> None:
+               per_burst: int = PER_BURST, steps: int = PARITY_DECODE_STEPS, expected_repo: str | None = None) -> None:
     """Stage 0 on the pinned N=16 world (shared by --smoke-tiny and CUDA): qualifying set, Check 1 (memory=None bit
     identity), Check 2 (masked-stock sliding-blocked [prefix + suffix] vs suffix-only global-KV injection: suffix logits
     + `steps` greedy decodes), Check 3 (2-hop recall: global_only_injected / masked_stock_sliding_blocked /
@@ -1026,7 +1070,7 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
     kw = dict(rt=rt, deadline=deadline, stop_ids=stop_ids, thought_ids=thought_ids, max_new_tokens=max_new_tokens,
               infer_backends=infer_backends)
     stock = Canary(model, pr, **kw)
-    receipt["qualifying"] = (load_canary_qualifying(canary_receipt) if canary_receipt is not None
+    receipt["qualifying"] = (load_canary_qualifying(canary_receipt, expected_repo) if canary_receipt is not None
                              else compute_canary_qualifying(stock, w16, plan, parity_tol=canary_parity_tol))
     save()
 
@@ -1098,30 +1142,16 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
                 lc.append(masked.fwd(ti[s_].view(1, 1), fork).float())
             lc = torch.cat(lc, 0)
             del fork
-        d_dec = float((li - lm[S - 1:]).abs().max())
-        d_all = float((la - lm).abs().max())
-        d_cache = float((lc - lm).abs().max())
-        greedy_inj = bool(torch.equal(ti, lm[S - 1:].argmax(-1)) and torch.equal(la.argmax(-1), lm.argmax(-1)))
-        greedy_cache = bool(torch.equal(lc.argmax(-1), lm.argmax(-1)))
         receipt["check2_masked_parity"] = {
             "probe": probes[0]["id"], "prefix_len": len(prefix), "suffix_len": S, "decode_steps": steps,
             "compared": {"cached_decode": "last suffix position + every decode step (DynamicCache(config))",
                          "all_positions": f"all {S} suffix positions + {steps} decode steps (cache-free)",
                          "cached_masked_vs_uncached_masked": f"all {S} suffix positions + {steps} forced decode steps "
                                                              "(hybrid-cache masked stock vs cache-free masked stock)"},
-            "sliding_window": int(stock.text_config.sliding_window), "tol": parity_tol,
-            "max_abs_logit_diff": max(d_dec, d_all, d_cache), "max_abs_logit_diff_cached_decode": d_dec,
-            "max_abs_logit_diff_all_positions": d_all,
-            "injection_vs_uncached_masked": {"max_abs_logit_diff": max(d_dec, d_all), "greedy_match": greedy_inj},
-            "cached_masked_vs_uncached_masked": {"positions": n_all, "max_abs_logit_diff": d_cache,
-                                                 "greedy_match": greedy_cache},
-            "greedy_match": greedy_inj and greedy_cache,
-            "finite": bool(torch.isfinite(li).all() and torch.isfinite(la).all() and torch.isfinite(lm).all()
-                           and torch.isfinite(lc).all()),
+            "sliding_window": int(stock.text_config.sliding_window),
+            **check2_parity_report(li, ti, la, lm, lc, S, parity_tol),
             "controls": {"unmasked_stock_max_abs_diff": float((lu - lm).abs().max()),
                          "suffix_only_no_memory_max_abs_diff": float((ln - lm).abs().max())}}
-        c2 = receipt["check2_masked_parity"]
-        c2["passed"] = bool(c2["finite"] and c2["max_abs_logit_diff"] <= parity_tol and c2["greedy_match"])
         del li, la, lm, lu, ln, lc
         save()
 
@@ -1460,6 +1490,22 @@ def register_sdpa_repeat_kv() -> str:
     return name
 
 
+def resolve_variant(args: argparse.Namespace) -> dict[str, Any]:
+    """--model-variant -> active repo, model dir (--model-dir, else the cached snapshot) and the E2B / E4B config dirs
+    for the SDPA preflight: the inactive variant's dir comes from --e4b-config-dir (E2B) / --e2b-config-dir (E4B), else
+    its cached snapshot. E2B reproduces the pre-variant behavior exactly."""
+    variant = getattr(args, "model_variant", "E2B")
+    repo = VARIANT_REPOS[variant]
+    model_dir = args.model_dir or _discover(repo)
+    if variant == "E2B":
+        other = ("E4B", getattr(args, "e4b_config_dir", None) or _discover(E4B_REPO))
+    else:
+        other = ("E2B", getattr(args, "e2b_config_dir", None) or _discover(MODEL_REPO))
+    dirs = {variant: Path(model_dir) if model_dir is not None else None, other[0]: other[1]}
+    return {"variant": variant, "repo": repo, "model_dir": model_dir,
+            "config_dirs": {k: dirs[k] for k in EXPECTED_ATTN}}
+
+
 def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
@@ -1467,24 +1513,37 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
 
     from atlas.gpu_guard import query_gpu_telemetry
 
-    model_dir = args.model_dir or _discover(MODEL_REPO)
-    e4b_dir = args.e4b_config_dir or _discover(E4B_REPO)
+    v = resolve_variant(args)
+    variant, active_repo, model_dir = v["variant"], v["repo"], v["model_dir"]
     if model_dir is None:
-        raise SystemExit("--model-dir is required (no cached gemma-4-E2B-it snapshot)")
+        raise SystemExit(f"--model-dir is required (no cached gemma-4-{variant}-it snapshot)")
     stage0 = bool(getattr(args, "stage0_global_gate", False))
+    canary_receipt = getattr(args, "canary_receipt", None)
     out = args.out or (DEFAULT_STAGE0_OUT if stage0 else DEFAULT_OUT)
+    if args.out is None and variant != "E2B":  # never overwrite the default E2B receipt
+        out = out.with_name(f"{out.stem}_{variant.lower()}{out.suffix}")
     out.parent.mkdir(parents=True, exist_ok=True)
     receipt = (new_stage0_receipt if stage0 else new_receipt)(
         "stage0_cuda" if stage0 else "cuda", max_seconds=args.max_seconds, per_burst=args.per_burst,
         max_new_tokens=args.max_new_tokens)
     save = lambda: _atomic_write_text(out, json.dumps(receipt, indent=2))
     save()
+    receipt["model"] = {"variant": variant, "repo": active_repo, "dir": str(model_dir)}
+    if stage0 and canary_receipt is not None:
+        try:  # fail closed before the lease: a canary from another variant never qualifies pairs
+            load_canary_qualifying(canary_receipt, active_repo)
+        except CanaryIncomplete as exc:
+            receipt["incomplete_reason"] = f"{type(exc).__name__}: {str(exc)[:600]}"
+            _finish(receipt, None, deadline, save)
+            return receipt
     weight_bytes = sum(p.stat().st_size for p in Path(model_dir).glob("*.safetensors"))
     # Account for weights + hybrid cache + one-shot 3.5k-tok workspace (~4.5 GiB headroom)
     req_vram_mb = max(MIN_FREE_VRAM_MB, (weight_bytes / 2 ** 20) + 4608.0)
-    receipt["model"] = {"repo": MODEL_REPO, "dir": str(model_dir), "identity": model_identity(model_dir),
-                        "weight_file_bytes": weight_bytes, "dtype": "bfloat16", "cpu_ple_offload": False}
-    with gpu_session("Gemma-4 E2B Stage 0 global gate" if stage0 else "Gemma-4 E2B pre-port canary") as admit:
+    receipt["model"].update({"identity": model_identity(model_dir), "weight_file_bytes": weight_bytes,
+                             "dtype": "bfloat16", "cpu_ple_offload": False})
+    task = f"Gemma-4 {variant} Stage 0 global gate" if stage0 else f"Gemma-4 {variant} pre-port canary"
+    receipt["model"]["lease_task"] = task
+    with gpu_session(task) as admit:
         model = None
         holder = {"rt": None}
 
@@ -1509,7 +1568,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             rt_ = _Runtime("cuda", idx)
             rt_.guard.soft_temp_c, rt_.guard.resume_temp_c, rt_.guard.max_temp_c = 72.0, 68.0, 76.0
             holder["rt"] = rt_
-            configs = resolve_attn_configs({"E2B": Path(model_dir), "E4B": e4b_dir}, require_local=True)
+            configs = resolve_attn_configs(v["config_dirs"], require_local=True)
             receipt["sdpa_preflight"] = run_sdpa_preflight(configs, device="cuda", dtype=torch.bfloat16,
                                                            backends=CUDA_SDPA_BACKENDS, rt=rt_, deadline=deadline)
             save()
@@ -1556,7 +1615,8 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
                            thought_ids=thought, max_new_tokens=args.max_new_tokens,
                            infer_backends=stage0_sdpa_backends(receipt["sdpa_preflight"]),
                            parity_tol=STAGE0_PARITY_TOL["bfloat16"], canary_parity_tol=PARITY_TOL["bfloat16"],
-                           canary_receipt=args.canary_receipt, pin_prefix_tokens=True, per_burst=args.per_burst)
+                           canary_receipt=canary_receipt, pin_prefix_tokens=True, per_burst=args.per_burst,
+                           expected_repo=active_repo)
                 return
             c = Canary(model, pr, rt=rt_, deadline=deadline, stop_ids=stop, thought_ids=thought,
                        max_new_tokens=args.max_new_tokens,
@@ -1588,10 +1648,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=" ".join(__doc__.split("\n\n")[0].split()))
     ap.add_argument("--smoke-tiny", action="store_true", help="tiny synthetic CPU end-to-end check (never CUDA)")
     ap.add_argument("--device", choices=("cuda",), default=None, help="real canary on the GPU")
-    ap.add_argument("--model-dir", type=Path, default=None, help="local gemma-4-E2B-it snapshot")
-    ap.add_argument("--e4b-config-dir", type=Path, default=None, help="local gemma-4-E4B-it snapshot (config only)")
+    ap.add_argument("--model-variant", choices=tuple(VARIANT_REPOS), default="E2B",
+                    help="donor variant run on CUDA (default E2B); the other variant is read for its config only")
+    ap.add_argument("--model-dir", type=Path, default=None,
+                    help="local gemma-4-<variant>-it snapshot (default: the cached snapshot of --model-variant)")
+    ap.add_argument("--e4b-config-dir", type=Path, default=None,
+                    help="E2B runs: local gemma-4-E4B-it snapshot (config only)")
+    ap.add_argument("--e2b-config-dir", type=Path, default=None,
+                    help="E4B runs: local gemma-4-E2B-it snapshot (config only)")
     ap.add_argument("--out", type=Path, default=None, help="atomic JSON receipt")
-    ap.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
+    ap.add_argument("--max-seconds", type=float, default=MAX_SECONDS,
+                    help="wall deadline from launch (Stage 0 without --canary-receipt recomputes N16: e.g. 900)")
     ap.add_argument("--per-burst", type=int, default=PER_BURST)
     ap.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
     ap.add_argument("--stage0-global-gate", action="store_true",
@@ -1599,6 +1666,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--canary-receipt", type=Path, default=None,
                     help="Stage 0: canary receipt holding the qualifying N16 pairs (else recomputed on N16)")
     args = ap.parse_args(argv)
+    own_flag = "e2b_config_dir" if args.model_variant == "E2B" else "e4b_config_dir"
+    if getattr(args, own_flag) is not None:  # the active variant's dir is --model-dir, never a config-only flag
+        raise SystemExit(f"--{own_flag.replace('_', '-')} names the active variant: pass --model-dir with "
+                         f"--model-variant {args.model_variant}")
     if args.per_burst < 1 or args.max_new_tokens < 1 or args.max_seconds <= 0:
         raise SystemExit("--per-burst, --max-new-tokens and --max-seconds must be positive")
     deadline = Deadline(args.max_seconds)
@@ -1618,8 +1689,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"completed": r["completed"], "incomplete_reason": r["incomplete_reason"],
                           "verdict": r["verdict"],
                           "check1_max_abs_logit_diff": (r["check1_memory_none"] or {}).get("max_abs_logit_diff"),
+                          "model_variant": (r.get("model") or {}).get("variant"),  # None on --smoke-tiny
                           "check2": {k: (r["check2_masked_parity"] or {}).get(k)
-                                     for k in ("max_abs_logit_diff", "greedy_match", "tol", "passed")},
+                                     for k in ("max_abs_logit_diff", "decode_greedy_match",
+                                               "all_positions_greedy_match", "tol", "passed")},
                           "qualifying_source": (r["qualifying"] or {}).get("source"),
                           "recall": {a: {k: v[k] for k in ("pairs_x16", "pairs_x_qualifying", "probe_em")}
                                      for a, v in (summ.get("arms") or {}).items()},

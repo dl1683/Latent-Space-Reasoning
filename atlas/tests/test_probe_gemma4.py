@@ -373,11 +373,14 @@ def test_stage0_smoke_tiny_end_to_end(stage0):
     assert r["banks"]["full"]["prefix_len"] == r["config"]["prefix_len"] > r["check2_masked_parity"]["sliding_window"]
     c1, c2 = r["check1_memory_none"], r["check2_masked_parity"]
     assert c1["passed"] and c1["max_abs_logit_diff"] == 0.0
-    assert c2["passed"] and c2["greedy_match"] and c2["max_abs_logit_diff"] <= 1e-4 == c2["tol"]
+    assert c2["passed"] and c2["max_abs_logit_diff"] <= 1e-4 == c2["tol"]
+    assert c2["decode_greedy_match"] and c2["all_positions_greedy_match"]  # FP32: every position, not just decodes
     assert c2["decode_steps"] >= 4 and min(c2["controls"].values()) > 1e-3  # the intervention and memory both matter
     cm = c2["cached_masked_vs_uncached_masked"]  # the Check 3 hybrid-cache arm is verified against the cache-free one
-    assert cm["greedy_match"] and cm["max_abs_logit_diff"] <= 1e-4 and cm["positions"] == c2["suffix_len"] + 4
-    assert c2["injection_vs_uncached_masked"]["greedy_match"]
+    assert cm["decode_greedy_match"] and cm["all_positions_greedy_match"] and cm["max_abs_logit_diff"] <= 1e-4
+    assert cm["positions"] == c2["suffix_len"] + 4
+    iv = c2["injection_vs_uncached_masked"]
+    assert iv["decode_greedy_match"] and iv["all_positions_greedy_match"]
     assert r["config"]["pinned_sdpa_backend"] is None  # CPU smoke: default dispatch
     assert r["qualifying"]["source"] == "computed_run_oracle_N16" and r["qualifying"]["cache_fork_passed"]
     rec = r["check3_recall"]
@@ -414,6 +417,151 @@ def test_stage0_canary_receipt_qualifying_and_spent_deadline(tmp_path):
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == P.STAGE0_SCHEMA
     with pytest.raises(SystemExit):
         P.main(["--stage0-global-gate"])  # neither --smoke-tiny nor --device cuda
+
+
+def _fake_cache(monkeypatch, tmp_path):
+    """_discover -> a per-repo tmp snapshot dir; HF offline env scoped to the test."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    snaps = {r: tmp_path / r for r in (P.MODEL_REPO, P.E4B_REPO)}
+    for d in snaps.values():
+        d.mkdir()
+    monkeypatch.setattr(P, "_discover", lambda repo: snaps.get(repo))
+    return snaps
+
+
+def _cli_args(monkeypatch, argv):
+    """Parse `argv` through P.main with run_cuda stubbed; returns the parsed Namespace."""
+    seen = {}
+
+    def fake_run_cuda(args, deadline):
+        seen["args"] = args
+        r = P.new_stage0_receipt("stage0_cuda", max_seconds=60.0, per_burst=8, max_new_tokens=16)
+        r.update({"incomplete_reason": "stub", "telemetry": {"wall_time_s": 0.0}})
+        return r
+
+    monkeypatch.setattr(P, "run_cuda", fake_run_cuda)
+    assert P.main(["--stage0-global-gate", "--device", "cuda", *argv]) == 1  # the stub is INCOMPLETE
+    return seen["args"]
+
+
+def test_model_variant_cli_parsing_and_repo_selection(monkeypatch, tmp_path):
+    snaps = _fake_cache(monkeypatch, tmp_path)
+    a = _cli_args(monkeypatch, [])  # default: exact pre-variant E2B behavior
+    v = P.resolve_variant(a)
+    assert a.model_variant == "E2B" and v["repo"] == P.MODEL_REPO and v["model_dir"] == snaps[P.MODEL_REPO]
+    assert v["config_dirs"] == {"E2B": snaps[P.MODEL_REPO], "E4B": snaps[P.E4B_REPO]}
+    a = _cli_args(monkeypatch, ["--model-variant", "E4B", "--max-seconds", "900"])
+    v = P.resolve_variant(a)
+    assert a.model_variant == "E4B" and a.max_seconds == 900.0
+    assert v["variant"] == "E4B" and v["repo"] == P.E4B_REPO == "google--gemma-4-E4B-it"
+    assert v["model_dir"] == snaps[P.E4B_REPO]
+    assert v["config_dirs"] == {"E2B": snaps[P.MODEL_REPO], "E4B": snaps[P.E4B_REPO]}
+    m, e2b = tmp_path / "m4", tmp_path / "c2"
+    v = P.resolve_variant(_cli_args(monkeypatch, ["--model-variant", "E4B", "--model-dir", str(m),
+                                                  "--e2b-config-dir", str(e2b)]))
+    assert v["model_dir"] == m and v["config_dirs"] == {"E2B": e2b, "E4B": m}
+    v = P.resolve_variant(_cli_args(monkeypatch, ["--model-dir", str(m), "--e4b-config-dir", str(e2b)]))
+    assert v["repo"] == P.MODEL_REPO and v["config_dirs"] == {"E2B": m, "E4B": e2b}
+    for bad in (["--model-variant", "E9B"], ["--model-variant", "E4B", "--e4b-config-dir", str(m)],
+                ["--e2b-config-dir", str(m)]):  # unknown variant / the active variant named by a config-only flag
+        with pytest.raises(SystemExit):
+            _cli_args(monkeypatch, bad)
+
+
+def _canary_json(path, repo):
+    per_pair = {str(i): i % 2 == 0 for i in range(16)}
+    r = {"completed": True, "verdict": "PASS", "world": {"N16": {"world_sha256": P.STAGE0_WORLD_SHA256}},
+         "accuracy": {"N16": {"per_pair": per_pair}}}
+    if repo is not None:
+        r["model"] = {"repo": repo}
+    path.write_text(json.dumps(r), encoding="utf-8")
+    return path
+
+
+def test_canary_receipt_repo_must_match_active_variant(tmp_path):
+    e2b, e4b = _canary_json(tmp_path / "e2b.json", P.MODEL_REPO), _canary_json(tmp_path / "e4b.json", P.E4B_REPO)
+    bare = _canary_json(tmp_path / "bare.json", None)
+    assert P.load_canary_qualifying(e4b, P.E4B_REPO)["canary_repo"] == P.E4B_REPO
+    assert P.load_canary_qualifying(e2b, P.MODEL_REPO)["pairs"] == list(range(0, 16, 2))
+    assert P.load_canary_qualifying(bare)["canary_repo"] is None  # smoke: no repo pin
+    for path, repo in ((e2b, P.E4B_REPO), (e4b, P.MODEL_REPO), (bare, P.E4B_REPO)):
+        with pytest.raises(P.CanaryIncomplete, match="model repo"):
+            P.load_canary_qualifying(path, repo)
+
+
+def test_e4b_stage0_fails_closed_on_e2b_canary_receipt_before_the_lease(monkeypatch, tmp_path):
+    _fake_cache(monkeypatch, tmp_path)
+    tasks = []
+
+    class _Leased(Exception):
+        pass
+
+    def fake_session(task):
+        tasks.append(task)
+        raise _Leased(task)
+
+    monkeypatch.setattr(P, "gpu_session", fake_session)
+    e2b, e4b = _canary_json(tmp_path / "e2b.json", P.MODEL_REPO), _canary_json(tmp_path / "e4b.json", P.E4B_REPO)
+    out = tmp_path / "r.json"
+    assert P.main(["--stage0-global-gate", "--device", "cuda", "--model-variant", "E4B", "--canary-receipt", str(e2b),
+                   "--out", str(out)]) == 1
+    r = json.loads(out.read_text(encoding="utf-8"))
+    assert not tasks  # rejected before the GPU lease / model load
+    assert r["completed"] is False and r["verdict"] == "INCOMPLETE"
+    assert r["incomplete_reason"].startswith("CanaryIncomplete") and P.MODEL_REPO in r["incomplete_reason"]
+    assert r["model"]["variant"] == "E4B" and r["model"]["repo"] == P.E4B_REPO
+    for argv, task in ((["--model-variant", "E4B", "--canary-receipt", str(e4b)], "Gemma-4 E4B Stage 0 global gate"),
+                       (["--canary-receipt", str(e2b)], "Gemma-4 E2B Stage 0 global gate"),
+                       (["--model-variant", "E4B"], "Gemma-4 E4B Stage 0 global gate")):
+        with pytest.raises(_Leased):  # a matching (or absent) canary receipt reaches the lease with the variant label
+            P.main(["--stage0-global-gate", "--device", "cuda", "--out", str(out), *argv])
+        assert tasks[-1] == task
+    with pytest.raises(_Leased):
+        P.main(["--device", "cuda", "--model-variant", "E4B", "--out", str(out)])
+    assert tasks[-1] == "Gemma-4 E4B pre-port canary"
+
+
+def _parity_logits(S=3, steps=2, V=6):
+    """Cache-free masked-stock logits [S + steps, V] with a 1.0 argmax margin at every position."""
+    lm = torch.zeros(S + steps, V)
+    lm[torch.arange(S + steps), torch.arange(S + steps) % V] = 1.0
+    li = lm[S - 1:].clone()
+    return li, li.argmax(-1), lm.clone(), lm, lm.clone(), S
+
+
+def test_check2_parity_report_gates_on_decode_greedy_and_reports_all_positions():
+    li, ti, la, lm, lc, S = _parity_logits()
+    rep = P.check2_parity_report(li, ti, la, lm, lc, S, 1.5)
+    assert rep["passed"] and rep["decode_greedy_match"] and rep["all_positions_greedy_match"] and rep["finite"]
+    assert rep["max_abs_logit_diff"] == 0.0 and rep["tol"] == 1.5
+    assert rep["cached_masked_vs_uncached_masked"]["positions"] == 5
+    # BF16-style near-tie flip at a prompt-internal suffix position (0 < S - 1), within tolerance: reported, not gated.
+    for t in (la, lc):
+        t[0, 1] = 1.44
+        rep = P.check2_parity_report(li, ti, la, lm, lc, S, 1.5)
+        assert rep["passed"] and rep["decode_greedy_match"] and not rep["all_positions_greedy_match"]
+        assert rep["max_abs_logit_diff"] == pytest.approx(1.44)
+        t[0, 1] = 0.0
+    # A flip on any answer-decode position fails the gate even with max |logit diff| <= tol.
+    for name in ("la", "lc", "ti"):
+        li2, ti2, la2, lm2, lc2, _ = _parity_logits()
+        if name == "ti":
+            ti2 = ti2.clone()
+            ti2[1] = (ti2[1] + 1) % lm2.shape[1]
+        else:
+            ({"la": la2, "lc": lc2}[name])[S, 0] = 1.2  # position S = first generated decode step
+        rep = P.check2_parity_report(li2, ti2, la2, lm2, lc2, S, 1.5)
+        assert rep["max_abs_logit_diff"] <= 1.5 and not rep["decode_greedy_match"] and not rep["passed"], name
+        assert not rep["all_positions_greedy_match"], name
+    # Exact greedy match but a logit gap above tol, or a non-finite logit, still fails.
+    li3, ti3, la3, lm3, lc3, _ = _parity_logits()
+    la3[0, 0] = 1.0 + 2.0
+    rep = P.check2_parity_report(li3, ti3, la3, lm3, lc3, S, 1.5)
+    assert rep["decode_greedy_match"] and rep["all_positions_greedy_match"] and not rep["passed"]
+    lc3[0, 0], la3[0, 0] = float("nan"), 1.0
+    rep = P.check2_parity_report(li3, ti3, la3, lm3, lc3, S, 1.5)
+    assert not rep["finite"] and not rep["passed"]
 
 
 def test_score_stage0_gate_counts_pairs_within_qualifying_set():
