@@ -605,6 +605,49 @@ class RuntimePathsTest(unittest.TestCase):
             self.assertTrue(layer.keys is k and layer.values is v)
             self.assertTrue(torch.equal(k, k0) and torch.equal(v, v0))
 
+    def test_chunked_prefill_matches_unchunked_and_paces_each_chunk_without_nesting(self):
+        r = _joint()
+        pre = _ids(1, 40, seed=5)[0].tolist()  # 40 = 3 * 13 + 1: exercises a 1-token tail chunk
+        x = torch.tensor([pre])
+        ref_kv, _sel = GR.extract_attached_prerope_kv(r, x, keep_slots=None)
+        ref_cache = DynamicCache()
+        r(input_ids=x, past_key_values=ref_cache, use_cache=True, memory=None, logits_to_keep=1)
+
+        class _DepthRT(_FakeRT):
+            depth = max_depth = n_bursts = 0
+
+            @contextlib.contextmanager
+            def burst(self):
+                self.depth += 1
+                self.n_bursts += 1
+                self.max_depth = max(self.max_depth, self.depth)
+                try:
+                    yield
+                finally:
+                    self.depth -= 1
+
+        rt = _DepthRT()
+        kv, cache = B.prefill(r, pre, rt, "t", chunk_size=13)
+        self.assertEqual(set(kv), set(ref_kv))
+        for l, (k, v) in kv.items():
+            self.assertEqual((k.shape, v.shape), (ref_kv[l][0].shape, ref_kv[l][1].shape))
+            self.assertTrue(k.is_contiguous() and v.is_contiguous())
+            self.assertLess(max(_maxdiff(k, ref_kv[l][0]), _maxdiff(v, ref_kv[l][1])), 1e-5)
+        self.assertEqual(cache.get_seq_length(), len(pre))
+        for got, ref in zip(cache.layers, ref_cache.layers, strict=True):
+            self.assertLess(max(_maxdiff(got.keys, ref.keys), _maxdiff(got.values, ref.values)), 1e-5)
+        # One un-nested burst per chunk plus one for the final K/V concat, each breathing on exit; hooks removed.
+        self.assertEqual((rt.max_depth, rt.n_bursts), (1, 5))
+        self.assertEqual(rt.breaths, ["t_c0", "t_c13", "t_c26", "t_c39", "t_cat"])
+        layers = r.base_model.model.layers
+        self.assertTrue(all(not layers[l].self_attn.k_norm._forward_hooks and not layers[l].self_attn.v_proj._forward_hooks
+                            for l in r.attach_layers))
+        rt2 = _DepthRT()
+        kv2, none = B.prefill(r, pre, rt2, "u", chunk_size=13, need_cache=False)
+        self.assertIsNone(none)
+        self.assertEqual((rt2.max_depth, rt2.breaths), (1, ["u_c0", "u_c13", "u_c26", "u_c39", "u_cat"]))
+        self.assertTrue(all(torch.equal(kv2[l][0], kv[l][0]) and torch.equal(kv2[l][1], kv[l][1]) for l in kv))
+
     def test_sdpa_preflight_body_on_cpu_and_fail_closed_entry(self):
         r = _joint(base=tiny_donor(num_layers=2, vocab=V, max_pos=512))
         rep = B.sdpa_backward_check(r, None)  # default M in {64, 256}
@@ -1071,7 +1114,7 @@ class WithdrawEditQualifyingTest(unittest.TestCase):
         d_all = {q["id"]: 1.0 for q in two_hop}
         prefills, trains, teachers = [], [], []
 
-        def fake_prefill(_r, prefix, _rt, tag):
+        def fake_prefill(_r, prefix, _rt, tag, **_kw):
             prefills.append((tag, list(prefix)))
             return {"tag": tag}, None
 

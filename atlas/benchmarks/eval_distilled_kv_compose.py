@@ -74,7 +74,7 @@ from atlas.benchmarks.eval_gated_reader_swap import (_atomic_write_text, _clear_
                                                      gpu_session)
 from atlas.benchmarks.eval_neighbor_ctx_kv import (PromptTokenizer, SmokeTokenizer, check_load_headroom,
                                                    model_identity, normalize_answer, parity_tf_tokens, tiny_donor)
-from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_attached_prerope_kv
+from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_REPO = "Qwen--Qwen3-1.7B"
@@ -101,6 +101,7 @@ COOL_MAX_WAIT_S = 300.0
 COOL_POLL_S, COOL_POLL_IN_BURST_S = 2.0, 0.5  # in-burst: the watchdog's own sampling period
 POWER_HIGH_W, POWER_RESUME_W = 140.0, 110.0  # board-power hysteresis: above HIGH, idle until <= RESUME
 DECODE_BREATHE_EVERY = 4  # greedy decode breathes (duty + thermal + power) every 4 steps
+PREFILL_CHUNK = 512  # corpus prefill tokens per micro-burst (cooldown before, breathe after each chunk)
 STOP_WORDS = frozenset({"office", "site", "port", "lab", "captain", "codename", "of"})
 RECIPE = {"lr": 5e-3, "steps": 300, "accum": 4, "warmup": 10, "clip": 1.0, "edit_steps": 100, "seed": 0}
 THRESH = {"advance_em": 0.50, "advance_margin": 0.10, "a_only_max": 0.05, "old_max": 0.05, "new_frac": 0.80,
@@ -712,16 +713,70 @@ def answer_logits(reader: GatedLatentReader, ids: Sequence[int], memory: Any, n:
 
 
 @torch.no_grad()
-def prefill(reader: GatedLatentReader, prefix: Sequence[int], rt: Any, tag: str
-            ) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], DynamicCache]:
-    """Corpus prefix -> (all-layer pre-RoPE native K/V [1, H_kv, N, hd], immutable donor DynamicCache)."""
-    _check(rt, f"{tag}_kv")
-    kv, n, _sel = extract_attached_prerope_kv(reader, _ids(prefix, _dev(reader)), keep_slots=None, with_prefix_len=True)
-    if int(n) != len(prefix):
-        raise AssertionError(f"{tag}: prefix_len {n} != {len(prefix)}")
-    _check(rt, f"{tag}_cache")
+def prefill(reader: GatedLatentReader, prefix: Sequence[int], rt: Any, tag: str, *, chunk_size: int = PREFILL_CHUNK,
+            need_cache: bool = True) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], DynamicCache | None]:
+    """Corpus prefix -> (all-layer pre-RoPE native K/V [1, H_kv, N, hd], immutable donor DynamicCache or None).
+
+    ONE chunked pass of the decoder trunk (never lm_head, memory cleared) over a DynamicCache: temporary hooks on
+    self_attn.k_norm / v_proj capture the same post-k_norm pre-RoPE K and v_proj V as extract_attached_prerope_kv,
+    and the cache equals an unchunked memory=None prefill. Each chunk of <= chunk_size tokens is its own _burst
+    (cooldown before admission, breathe after), so callers must NOT wrap prefill() in a burst. need_cache=False
+    still uses the cache for cross-chunk causal attention, then drops it and returns (kv, None)."""
+    n, cs = len(prefix), int(chunk_size)
+    if n == 0 or cs < 1:
+        raise ValueError(f"{tag}: prefill needs a non-empty prefix and chunk_size >= 1 (got {n}, {cs})")
+    trunk = getattr(reader.base_model, "model", reader.base_model)
+    layers = trunk.layers
+    attach = tuple(reader.attach_layers)
+    ids = _ids(prefix, _dev(reader))
+    got: dict[int, dict[str, torch.Tensor]] = {l: {} for l in attach}
+    parts: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] = {l: ([], []) for l in attach}
+
+    def make(l: int, kind: str) -> Callable[..., None]:
+        def hook(_m: Any, _a: Any, out: torch.Tensor) -> None:
+            got[l][kind] = out.detach()
+        return hook
+
     cache = DynamicCache()
-    reader(input_ids=_ids(prefix, _dev(reader)), past_key_values=cache, use_cache=True, memory=None, logits_to_keep=1)
+    handles = []
+    try:
+        for l in attach:
+            attn = layers[l].self_attn
+            handles.append(attn.k_norm.register_forward_hook(make(l, "k")))
+            handles.append(attn.v_proj.register_forward_hook(make(l, "v")))
+        for start in range(0, n, cs):
+            with _burst(rt, f"{tag}_c{start}"):
+                _check(rt, f"{tag}_c{start}_fwd")
+                x = ids[:, start:start + cs]
+                with reader.memory_scope(None):
+                    trunk(input_ids=x, past_key_values=cache, use_cache=True)
+                T = x.shape[1]
+                for l in attach:
+                    hd = layers[l].self_attn.head_dim
+                    parts[l][0].append(got[l].pop("k").transpose(1, 2))                  # [1,T,Hkv,hd]->[1,Hkv,T,hd]
+                    parts[l][1].append(got[l].pop("v").view(1, T, -1, hd).transpose(1, 2))  # [1,T,Hkv*hd]->same
+    finally:
+        for h in handles:
+            h.remove()
+    bad = {l: int(cache.get_seq_length(l)) for l in attach if int(cache.get_seq_length(l)) != n}
+    if bad:
+        raise AssertionError(f"{tag}: chunked prefill cache length {bad} != {n}")
+    if not need_cache:  # drop the donor cache BEFORE the concat so its K/V never coexist with the merged copies
+        del cache
+        cache = None
+    kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    with _burst(rt, f"{tag}_cat"):  # the concat is GPU work too: paced like every chunk, chunk lists freed per layer
+        for l in attach:
+            ks, vs = parts.pop(l)
+            k = torch.cat(ks, 2).contiguous()
+            ks.clear()
+            v = torch.cat(vs, 2).contiguous()
+            vs.clear()
+            kv[l] = (k, v)
+    del parts
+    bad_kv = {l: (int(k.shape[2]), int(v.shape[2])) for l, (k, v) in kv.items() if k.shape[2] != n or v.shape[2] != n}
+    if bad_kv:
+        raise AssertionError(f"{tag}: chunked prefill K/V length {bad_kv} != {n}")
     return kv, cache
 
 
@@ -1267,11 +1322,11 @@ def run_world(reader: GatedLatentReader, ptok: PromptTokenizer, seed: int, *, mo
     if len(prefix) > CORPUS_TOKEN_CAP:
         raise ValueError(f"corpus {len(prefix)} tokens > {CORPUS_TOKEN_CAP} (workload bound)")
     two_hop = _by_hop(world, "2hop")
-    with _burst(rt, f"w{seed}_prefill"):
+    with _burst(rt, f"w{seed}_gate"):
         state["memory_none_gate"] = memory_none_gate(reader, P.pre + P.suffix(two_hop[0]["question"]))
-        if not state["memory_none_gate"]["passed"]:
-            raise RuntimeError(f"memory=None is not bit-identical to the base model: {state['memory_none_gate']}")
-        kv, pcache = prefill(reader, prefix, rt, f"w{seed}_base")
+    if not state["memory_none_gate"]["passed"]:
+        raise RuntimeError(f"memory=None is not bit-identical to the base model: {state['memory_none_gate']}")
+    kv, pcache = prefill(reader, prefix, rt, f"w{seed}_base")  # paces itself: one burst per chunk
     screen = _stage(state, "screen", lambda: screen_pairs(ev, world, pcache), save)
     state.update(oracle_valid=screen["oracle_valid"], n_qualified=screen["n_qualified"], n_pairs=world["n_pairs"])
     dkey = "float32" if next(reader.base_model.parameters()).dtype == torch.float32 else "other"
@@ -1351,8 +1406,7 @@ def run_world(reader: GatedLatentReader, ptok: PromptTokenizer, seed: int, *, mo
             text["memory_none"] = ems(ev.run(two_q, tag="none"), two_q)
             text["full_text_oracle"] = ems(ev.run(two_q, tag="oracle", pcache=pcache), two_q)
             save()
-        with _burst(rt, f"w{seed}_aonly_prefill"):
-            kv_a, _ = prefill(reader, P.corpus("a_only"), rt, f"w{seed}_aonly")
+        kv_a, _ = prefill(reader, P.corpus("a_only"), rt, f"w{seed}_aonly", need_cache=False)
     for M in todo:
         res: dict[str, Any] = {}
         with _burst(rt, f"w{seed}_M{M}_compress"):
@@ -1417,8 +1471,8 @@ def edit_and_withdraw(reader: GatedLatentReader, P: Prompts, ev: Evaluator, worl
     prep = reader.prepare_memory
     gold = lambda var: {q["id"]: expected_answer(world, q, var) for q in two_hop}
     all_train = [p["id"] for p in world["train_probes"]]
-    with _burst(rt, f"w{seed}_edit_prefill"):
-        kv_e, _ = prefill(reader, P.corpus("edit"), rt, f"w{seed}_edit")
+    kv_e, _ = prefill(reader, P.corpus("edit"), rt, f"w{seed}_edit", need_cache=False)
+    with _burst(rt, f"w{seed}_edit_compress"):
         comp_e = compress_kv_normed_logr(kv_e, M)
         del kv_e
     edit_probes = [p for p in world["train_probes"] if p["hop"] == "B" and p["pair"] in E_all]
@@ -1443,8 +1497,8 @@ def edit_and_withdraw(reader: GatedLatentReader, P: Prompts, ev: Evaluator, worl
             "warm_steps": edit_steps, "warm_train": warm_log, "fresh_train": fresh_log}
     del comp_e, fresh, warm
     prefix_w, wd_ids = withdraw_rebuild_inputs(P, world)
-    with _burst(rt, f"w{seed}_withdraw_prefill"):
-        kv_w, _ = prefill(reader, prefix_w, rt, f"w{seed}_withdraw")
+    kv_w, _ = prefill(reader, prefix_w, rt, f"w{seed}_withdraw", need_cache=False)
+    with _burst(rt, f"w{seed}_withdraw_compress"):
         comp_w = compress_kv_normed_logr(kv_w, M)
         del kv_w
     # Surviving owning docs are byte-identical to the base corpus, so their base targets are reused (filtered).
@@ -1460,8 +1514,8 @@ def edit_and_withdraw(reader: GatedLatentReader, P: Prompts, ev: Evaluator, worl
     reassign: dict[str, Any] = {"n_pairs": 0}
     R = {i for pr in man["reassign"] for i in pr}
     if R:
-        with _burst(rt, f"w{seed}_reassign_prefill"):
-            kv_r, pc_r = prefill(reader, P.corpus("reassign"), rt, f"w{seed}_reassign")
+        kv_r, pc_r = prefill(reader, P.corpus("reassign"), rt, f"w{seed}_reassign")
+        with _burst(rt, f"w{seed}_reassign_compress"):
             comp_r = compress_kv_normed_logr(kv_r, M)
             del kv_r
         rq = [q for q in two_hop if q["pair"] in R]
