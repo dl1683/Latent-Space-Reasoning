@@ -2144,18 +2144,31 @@ class Gemma4JointTest(unittest.TestCase):
             with self.assertRaises(StaleWorldStateError):
                 r(input_ids=tok, past_key_values=c2, use_cache=True, memory=mem_a)
         self.assertEqual(c2.get_seq_length(), self.SUF)
-        # Offloaded / static caches and active gradient checkpointing fail closed.
+        # Offloaded / static caches fail closed.
         off = self._cache(r)
         off.offloading = True
         with self.assertRaises(TypeError), torch.no_grad():
             r(input_ids=self.suf, past_key_values=off, use_cache=True, memory=mem)
+
+    def test_gradient_checkpointing_guard_rejects_only_active_training_checkpointing(self):
+        """GradientCheckpointingLayer checkpoints only when `gradient_checkpointing and training`: a grad-enabled
+        memory forward with checkpointing enabled succeeds in .eval() and raises in .train()."""
+        r = self._reader()
+        _kv, mem = self._mem(r)
         r.base_model.gradient_checkpointing_enable()
         self.assertTrue(any(getattr(m_, "gradient_checkpointing", False) for m_ in r.base_model.modules()))
+        self.assertTrue(torch.is_grad_enabled() and not r.base_model.training)
+        out = r(input_ids=self.suf, use_cache=False, memory=mem)  # eval: no backward recompute replay
+        self.assertTrue(torch.isfinite(out.logits).all())
+        r.train()
+        self.assertTrue(r.base_model.training)
         with self.assertRaises(ValueError):
             r(input_ids=self.suf, use_cache=False, memory=mem)
-        with torch.no_grad():  # no backward replay possible: allowed
+        with torch.no_grad():  # no backward replay possible: allowed even in training mode
             r(input_ids=self.suf, use_cache=False, memory=mem)
         r(input_ids=self.suf, use_cache=False, memory=None)  # donor path unaffected
+        r.eval()
+        r.base_model.gradient_checkpointing_disable()
 
 
 if __name__ == "__main__":

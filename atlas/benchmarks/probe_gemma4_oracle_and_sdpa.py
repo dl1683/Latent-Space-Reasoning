@@ -27,9 +27,12 @@ both templates hit in A_plus_B_only and full_corpus_oracle and are clean in both
 Safety: --smoke-tiny never touches CUDA. --device cuda takes gpu_session (local .gpu_job.lock + bridge lease), admits on
 AC / <= 70 C / free VRAM >= 13000 MB (byte-based; the Qwen parameter-class cap is bypassed and the lease advertises the
 10 GB class), < 50 GiB host RAM before from_pretrained, 72 / 68 / 76 C thermal + 140 W -> 110 W power hysteresis before
-every burst, bursts of 8 probes, a watchdog check before every forward, breathe every 4 decode steps (duty <= 70%), and a
---max-seconds wall deadline (clock starts at launch, model load included) enforced through deadline-aware cooldowns.
-The receipt is an atomic JSON written per stage with completed / incomplete_reason kept apart from accuracy.
+every burst, bursts of 8 probes, a full admission (deadline + watchdog + AC / thermal / power hysteresis) before every
+forward, a stop check after every decoded token, breathe every 4 decode steps (duty <= 70%: rest owed = active * 3/7
+minus duty sleep and cooldown waits, active = in-burst compute only, cooldown waits never active), a CUDA drain before
+the watchdog stops on a failed burst, and a --max-seconds wall deadline (clock starts at launch, model load included)
+enforced through deadline-aware cooldowns. The receipt is an atomic JSON written per stage with completed /
+incomplete_reason kept apart from accuracy.
 
 Stage 0 (--stage0-global-gate, same pinned N=16 world / chat template / stop IDs / hybrid cache / guards): joint-mode
 GatedLatentReader on every global layer of the stock donor (native producer KV only, fixed_joint_bias=0.0,
@@ -37,11 +40,13 @@ memory_rope_mode="negative"). Qualifying pairs come from --canary-receipt (N16 w
 recomputed with run_oracle on N16. Check 1: reader(ids, memory=None) vs the untouched donor, max |logit diff| == 0.0.
 Check 2: stock [prefix + suffix] with every SLIDING layer's suffix-to-prefix edges blocked (global layers and all other
 sliding edges stock, no spacer) vs suffix-only injection of the full-corpus producer pre-RoPE KV (prefix_len = full
-prefix): suffix logits + 4 greedy decodes (FP32 <= 1e-4, BF16 <= 1.5, exact greedy match). Check 3: all 32 held-out
-2-hop probes under global_only_injected, masked_stock_sliding_blocked (cache-free cross-check) and wrong_bank_control
-(B_corpus_only bank, identical suffix IDs); x/16 pairs, x/|qualifying| pairs and probe EM per arm; PASS needs Checks 1-2
-and >= 10/16 pairs (both templates) for global_only_injected. --smoke-tiny exits 0 on completion + Checks 1-2 (a random
-tiny donor cannot pass the recall floor).
+prefix), AND the hybrid-cache masked stock (stock prefix prefill forked, suffix + decodes through the hook) vs the
+cache-free masked stock: every suffix position + 4 decodes (FP32 <= 1e-4, BF16 <= 1.5, exact greedy match). Check 3:
+all 32 held-out 2-hop probes under global_only_injected, masked_stock_sliding_blocked (the Check-2-verified hybrid-cache
+arm) and wrong_bank_control (B_corpus_only bank, identical suffix IDs); x/16 pairs, x/|qualifying| pairs and probe EM
+per arm; PASS needs Checks 1-2 and >= 10/16 pairs (both templates) for global_only_injected. CUDA pins SDPA to
+EFFICIENT_ATTENTION only and exits non-zero on any verdict but PASS; --smoke-tiny exits 0 on completion + Checks 1-2 (a
+random tiny donor cannot pass the recall floor).
 
 Usage:
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --smoke-tiny [--out data_local/probe_gemma4_smoke.json]
@@ -71,7 +76,7 @@ from transformers import DynamicCache
 
 from atlas.benchmarks.eval_distilled_kv_compose import (COOL_MAX_WAIT_S, COOL_POLL_S, DECODE_BREATHE_EVERY,
                                                         PACE_MAX_WAIT_S, POWER_HIGH_W, POWER_RESUME_W, PREFILL_CHUNK,
-                                                        SYSTEM_PROMPT, ThermalAbortError, _check, _close_window, _cut,
+                                                        SYSTEM_PROMPT, ThermalAbortError, _check, _cut,
                                                         _guard_errors, _hard_check, _release, _sample, _sdpa_ctx,
                                                         answer_em, build_world, doc_block, doc_text, fork_cache,
                                                         leakage_report, world_sha256)
@@ -89,6 +94,7 @@ SDPA_SHAPES = ((64, 17, 0), (256, 17, 0), (256, 1, 8), (256, 512, 0))  # (M, T_q
 SDPA_OUT_TOL, SDPA_GRAD_TOL = 0.5, 0.15
 SDPA_GATED_GRADS = ("dQ", "dK_mem", "dV_mem")
 CUDA_SDPA_BACKENDS = ("CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # never MATH on CUDA
+STAGE0_SDPA_BACKEND = "EFFICIENT_ATTENTION"  # Gemma-4 CUDA Stage 0: pinned alone (never CUDNN_ATTENTION or MATH)
 CPU_BACKEND = "cpu_default"
 RMS_EPS = 1e-6
 SEED, N_SCORED, SHARDS, PASS_FLOOR = 99, 16, (16, 64), 10
@@ -166,6 +172,46 @@ def _deadline_sleep(seconds: float, deadline: Deadline, label: str) -> None:
         time.sleep(min(left, 1.0, max(0.0, deadline.remaining())))
 
 
+def _cool_wait(rt: Any, g: Any, t: Any, label: str, deadline: Deadline, *, in_burst: bool, poll_s: float,
+               max_wait_s: float) -> Any:
+    """Shared thermal (soft -> resume C) + board-power (POWER_HIGH_W -> POWER_RESUME_W) hysteresis wait; returns the
+    releasing sample. Every wait episode increments guard.cooldown_pauses and rt.thermal_/power_cooldown_pauses (by
+    cause). The waited wall time goes to rt.thermal_wait_s and is NEVER active: rt._mark (the open active window) is
+    shifted past it, so neither the next breathe nor a failed-burst close charges it."""
+    hot, surge = t.temp_c >= g.soft_temp_c, t.power_w > POWER_HIGH_W
+    if not (hot or surge):
+        return t
+    g.cooldown_pauses = int(getattr(g, "cooldown_pauses", 0)) + 1
+    rt.thermal_cooldown_pauses = int(getattr(rt, "thermal_cooldown_pauses", 0)) + int(hot)
+    rt.power_cooldown_pauses = int(getattr(rt, "power_cooldown_pauses", 0)) + int(surge)
+    stop = time.monotonic() + max_wait_s
+    t0 = time.perf_counter()
+    try:
+        while not (t.temp_c <= g.resume_temp_c and t.power_w <= POWER_RESUME_W):
+            deadline.check(f"{label}_cool")
+            if time.monotonic() > stop:
+                raise ThermalAbortError(f"{label}: GPU did not cool ({t.temp_c:.1f} C, {t.power_w:.0f} W)")
+            _deadline_sleep(poll_s, deadline, f"{label}_cool")
+            with _guard_errors(label):
+                t = _sample(g, in_burst)
+                _hard_check(g, t, label)
+                _validate_power(t, label)
+    finally:
+        waited = time.perf_counter() - t0
+        rt.thermal_wait_s = float(getattr(rt, "thermal_wait_s", 0.0)) + waited
+        if getattr(rt, "_mark", None) is not None:
+            rt._mark += waited
+    return t
+
+
+def _sampled(g: Any, label: str, in_burst: bool) -> Any:
+    with _guard_errors(label):
+        t = _sample(g, in_burst)
+        _hard_check(g, t, label)
+        _validate_power(t, label)
+    return t
+
+
 def deadline_cooldown(rt: Any, label: str, deadline: Deadline) -> None:
     """Thermal (soft 72 -> resume 68 C) + board-power (140 -> 110 W) hysteresis before a burst admission, waiting no
     longer than the wall deadline (DeadlineExceeded) or COOL_MAX_WAIT_S (ThermalAbortError). CPU: deadline only."""
@@ -173,88 +219,89 @@ def deadline_cooldown(rt: Any, label: str, deadline: Deadline) -> None:
     g = getattr(rt, "guard", None)
     if g is None:
         return
-    with _guard_errors(label):
-        t = _sample(g, False)
-        _hard_check(g, t, label)
-        _validate_power(t, label)
-    if not (t.temp_c >= g.soft_temp_c or t.power_w > POWER_HIGH_W):
+    _cool_wait(rt, g, _sampled(g, label, False), label, deadline, in_burst=False, poll_s=COOL_POLL_S,
+               max_wait_s=COOL_MAX_WAIT_S)
+
+
+def _open_window(rt: Any) -> None:
+    """Start an active (compute) window: only time inside guarded bursts, minus cooldown waits, is ever active."""
+    if hasattr(rt, "_mark") and hasattr(rt, "active_s"):
+        rt._mark = time.perf_counter()
+
+
+def _charge_active(rt: Any) -> None:
+    """Close the open active window into rt.active_s (cooldown waits were already shifted out of it)."""
+    mark = getattr(rt, "_mark", None)
+    if mark is None or not hasattr(rt, "active_s"):
         return
-    stop = time.monotonic() + COOL_MAX_WAIT_S
-    while not (t.temp_c <= g.resume_temp_c and t.power_w <= POWER_RESUME_W):
-        deadline.check(f"{label}_cooldown")
-        if time.monotonic() > stop:
-            raise ThermalAbortError(f"{label}: GPU did not cool ({t.temp_c:.1f} C, {t.power_w:.0f} W)")
-        _deadline_sleep(COOL_POLL_S, deadline, f"{label}_cooldown")
-        with _guard_errors(label):
-            t = _sample(g, False)
-            _hard_check(g, t, label)
-            _validate_power(t, label)
+    now = time.perf_counter()
+    rt.active_s += max(0.0, now - mark)
+    rt._mark = now
+
+
+def _duty_credit(rt: Any) -> float:
+    """GPU rest already taken: duty sleep (idle_s) plus cooldown waits (thermal_wait_s), each counted once."""
+    return float(getattr(rt, "idle_s", 0.0)) + float(getattr(rt, "thermal_wait_s", 0.0))
 
 
 def deadline_breathe(rt: Any, label: str, deadline: Deadline) -> None:
-    """In-burst power/thermal validation + deadline-bounded duty/cooldown check."""
+    """In-burst power/thermal validation + deadline-bounded duty/cooldown check. Duty: rest owed = active * 3/7 (<= 70%
+    duty) minus rest already taken (idle_s + thermal_wait_s), so a cooldown wait is never double-charged as duty."""
     deadline.check(label)
     g = getattr(rt, "guard", None)
     if g is None:
         return
-    with _guard_errors(label):
-        t = _sample(g, True)
-        _hard_check(g, t, label)
-        _validate_power(t, label)
-    if t.temp_c >= g.soft_temp_c or t.power_w > POWER_HIGH_W:
-        stop = time.monotonic() + min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining()))
-        while not (t.temp_c <= g.resume_temp_c and t.power_w <= POWER_RESUME_W):
-            deadline.check(f"{label}_pace")
-            if time.monotonic() > stop:
-                raise ThermalAbortError(f"{label}: GPU did not cool ({t.temp_c:.1f} C, {t.power_w:.0f} W)")
-            _deadline_sleep(0.5, deadline, f"{label}_pace")
-            with _guard_errors(label):
-                t = _sample(g, True)
-                _hard_check(g, t, label)
-                _validate_power(t, label)
-    # Duty recovery bounded by deadline (idle >= active * 3/7 for <= 70% duty)
-    mark = getattr(rt, "_mark", None)
-    if mark is not None and hasattr(rt, "active_s") and hasattr(rt, "idle_s"):
-        now = time.perf_counter()
-        rt.active_s += now - mark
-        need = rt.active_s * (3.0 / 7.0) - rt.idle_s
+    if _is_cuda(rt):
+        torch.cuda.synchronize()  # the active window ends when the queued kernels finish
+    _cool_wait(rt, g, _sampled(g, label, True), f"{label}_pace", deadline, in_burst=True, poll_s=0.5,
+               max_wait_s=min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining())))
+    if hasattr(rt, "active_s") and hasattr(rt, "idle_s") and getattr(rt, "_mark", None) is not None:
+        _charge_active(rt)
+        need = rt.active_s * (3.0 / 7.0) - _duty_credit(rt)
         if need > 0.0:
             t0 = time.perf_counter()
-            _deadline_sleep(need, deadline, f"{label}_duty")
-            rt.idle_s += time.perf_counter() - t0
+            try:
+                _deadline_sleep(need, deadline, f"{label}_duty")
+            finally:
+                rt.idle_s += time.perf_counter() - t0
         rt._mark = time.perf_counter()
     deadline.check(label)
 
 
 def deadline_admit(rt: Any, label: str, deadline: Deadline) -> None:
-    """In-burst pre-forward admission: deadline + watchdog + power/thermal hysteresis (all deadline-capped)."""
+    """Pre-forward admission (before EVERY forward submission): deadline + watchdog + AC / hard-limit check + thermal /
+    power hysteresis, all deadline-capped; the cooldown wait is excluded from active time."""
     deadline.check(label)
     _check(rt, label)
     g = getattr(rt, "guard", None)
     if g is None:
         return
-    with _guard_errors(label):
-        t = _sample(g, True)
-        _hard_check(g, t, label)
-        _validate_power(t, label)
-    if t.temp_c >= g.soft_temp_c or t.power_w > POWER_HIGH_W:
-        stop = time.monotonic() + min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining()))
-        while not (t.temp_c <= g.resume_temp_c and t.power_w <= POWER_RESUME_W):
-            deadline.check(f"{label}_admit_cool")
-            if time.monotonic() > stop:
-                raise ThermalAbortError(f"{label}: GPU did not cool ({t.temp_c:.1f} C, {t.power_w:.0f} W)")
-            _deadline_sleep(0.5, deadline, f"{label}_admit_cool")
-            with _guard_errors(label):
-                t = _sample(g, True)
-                _hard_check(g, t, label)
-                _validate_power(t, label)
+    _cool_wait(rt, g, _sampled(g, label, True), f"{label}_admit", deadline, in_burst=True, poll_s=0.5,
+               max_wait_s=min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining())))
     deadline.check(label)
+
+
+def _is_cuda(rt: Any) -> bool:
+    return getattr(rt, "device", None) == "cuda" and torch.cuda.is_available()
+
+
+def _drain_cuda(rt: Any) -> BaseException | None:
+    """torch.cuda.synchronize() on a CUDA runtime so no queued kernel outlives the watchdog; returns (never raises)
+    the sync error so a failed burst still releases its guard."""
+    if not _is_cuda(rt):
+        return None
+    try:
+        torch.cuda.synchronize()
+    except Exception as exc:  # a sticky CUDA fault: surfaced by guarded_burst after the guard is released
+        return exc
+    return None
 
 
 @contextlib.contextmanager
 def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
     """Self-contained deadline-aware burst: RAM + thermal/power admission, live watchdog, post-sync power audit
-    across every watchdog sample, deadline-capped duty pacing, and bounded duty recovery on ANY exit failure."""
+    across every watchdog sample, deadline-capped duty pacing, and bounded duty recovery on ANY exit failure. Active
+    time is measured from burst entry (cooldown waits excluded); a failed burst drains CUDA BEFORE the watchdog stops."""
     with _guard_errors(label):
         rt.check_ram()
     deadline_cooldown(rt, label, deadline)
@@ -263,17 +310,17 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
         cm = rt.burst()
         cm.__enter__()
     start_idx = len(g.samples) if g is not None else 0
-    t_enter = time.perf_counter()
+    _open_window(rt)
+    a0, c0 = float(getattr(rt, "active_s", 0.0)), _duty_credit(rt)
     failed = True
     body_done = False
     cm_closed = False
     try:
         if g is not None:
-            with _guard_errors(f"{label}_entry"):
-                _validate_power(_sample(g, True), f"{label}_entry")
+            _sampled(g, f"{label}_entry", True)
         yield
         body_done = True
-        if g is not None and torch.cuda.is_available():
+        if _is_cuda(rt):
             torch.cuda.synchronize()
         deadline_breathe(rt, f"{label}_exit", deadline)
         with _guard_errors(f"{label}_stop"):
@@ -288,11 +335,15 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
             exc = sys.exc_info()[1]
             power_err: ThermalAbortError | None = None
             try:
+                drain_err = None
                 if not cm_closed:
+                    drain_err = _drain_cuda(rt)  # before the watchdog stops: no async CUDA work outlives it
                     _release(cm, exc)
                 if g is not None:
                     for s in g.samples[start_idx:]:
                         _validate_power(s, f"{label}_wd_sample")
+                if drain_err is not None:
+                    raise ThermalAbortError(f"{label}: CUDA drain failed in a failed burst: {drain_err}") from drain_err
             except ThermalAbortError as pe:
                 power_err = pe
                 raise
@@ -302,10 +353,9 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
                 else:
                     raise ThermalAbortError(f"{label}: guard halt releasing failed burst: {guard_exc}") from guard_exc
             finally:
-                _close_window(rt)
+                _charge_active(rt)
                 if g is not None:
-                    elapsed = max(0.0, time.perf_counter() - t_enter)
-                    need = elapsed * (3.0 / 7.0)
+                    need = (float(getattr(rt, "active_s", 0.0)) - a0) * (3.0 / 7.0) - (_duty_credit(rt) - c0)
                     if need > 0.0 and deadline.remaining() > 0.0:
                         t0 = time.perf_counter()
                         try:
@@ -631,8 +681,9 @@ def classify_generation(toks: Sequence[int], stop: set[int], thought_ids: set[in
 
 
 class Canary:
-    """Plain-model runner: DynamicCache(config=text_config) everywhere, fused-only SDPA on CUDA, a watchdog check
-    before every forward, breathe + one stop check every DECODE_BREATHE_EVERY decode steps."""
+    """Plain-model runner: DynamicCache(config=text_config) everywhere, fused-only SDPA on CUDA, a full deadline_admit
+    (deadline + watchdog + AC / thermal / power hysteresis) before EVERY forward, a stop check after every decoded token
+    (no forward after a stop ID) and a breathe every DECODE_BREATHE_EVERY decode steps (pacing only)."""
 
     def __init__(self, model: Any, prompter: ChatPrompter, *, rt: Any, deadline: Deadline, stop_ids: set[int],
                  thought_ids: set[int], max_new_tokens: int, infer_backends: Sequence[str] | None) -> None:
@@ -641,7 +692,6 @@ class Canary:
         self.stop, self.thought, self.max_new = set(stop_ids), set(thought_ids), int(max_new_tokens)
         self.backends = list(infer_backends) if infer_backends else None
         self.dev = next(model.parameters()).device
-        self._stop_t = torch.tensor(sorted(self.stop), device=self.dev)
 
     def new_cache(self) -> DynamicCache:
         return DynamicCache(config=self.text_config)
@@ -668,23 +718,18 @@ class Canary:
 
     @torch.no_grad()
     def decode(self, ids: Sequence[int], cache: DynamicCache, tag: str) -> list[int]:
-        """Greedy decode (call inside a burst); the stop check syncs once per breathe, never per token."""
+        """Greedy decode (call inside a burst): admission before every forward, one host read of each token (the stop
+        check) so no forward is ever submitted after a stop ID; the next input stays on device."""
         x, out = self._ids(ids), []
         for t in range(self.max_new):
-            self.deadline.check(f"{tag}_fwd{t}")
-            if t > 0 and t % DECODE_BREATHE_EVERY == 0:
-                if self.rt.guard is not None:
-                    deadline_breathe(self.rt, f"{tag}_pace{t}", self.deadline)
-                if bool(torch.isin(torch.cat(out, 1), self._stop_t).any()):
-                    break
-            if t == 0:
-                deadline_admit(self.rt, f"{tag}_prompt", self.deadline)
-            else:
-                _check(self.rt, f"{tag}_fwd{t}")
-            self.deadline.check(f"{tag}_prefwd{t}")
+            if t > 0 and t % DECODE_BREATHE_EVERY == 0 and self.rt.guard is not None:
+                deadline_breathe(self.rt, f"{tag}_pace{t}", self.deadline)
+            deadline_admit(self.rt, f"{tag}_fwd{t}", self.deadline)
             x = self.fwd(x, cache).argmax(-1, keepdim=True)
-            out.append(x)
-        return torch.cat(out, 1)[0].tolist()
+            out.append(int(x))
+            if out[-1] in self.stop:
+                break
+        return out
 
     def generate(self, ids: Sequence[int], cache: DynamicCache, tag: str) -> dict[str, Any]:
         rec = classify_generation(self.decode(ids, cache, tag), self.stop, self.thought, self.max_new)
@@ -697,8 +742,7 @@ class Canary:
         """Logits [steps + 1, V] (FP32) for the suffix then `steps` single-token decodes (own greedy or `forced`)."""
         x, logits, toks = self._ids(ids), [], []
         for s in range(steps + 1):
-            self.deadline.check(f"{tag}_tf{s}")
-            _check(self.rt, f"{tag}_tf{s}")
+            deadline_admit(self.rt, f"{tag}_tf{s}", self.deadline)
             lg = self.fwd(x, cache).float()
             logits.append(lg[0])
             toks.append(lg[0].argmax())
@@ -873,35 +917,27 @@ class ReaderCanary(Canary):
 
 
 class MaskedStockCanary(Canary):
-    """Stock [prefix + suffix] with sliding suffix-to-prefix edges blocked (sliding_suffix_blocked). Cache-free: every
-    step is one full forward over the growing sequence, kept on device (no per-token host sync)."""
+    """Stock model with every SLIDING layer's suffix-to-prefix edges blocked (sliding_suffix_blocked). Cached (Check 3):
+    a STOCK prefix prefill in DynamicCache(config=text_config) (global + sliding layers; the block never touches rows
+    q < prefix_len) forked per probe, then suffix + decode through the hook with each key column mapped to its absolute
+    position from the cache's past_seen_tokens. full_logits is the cache-free reference Check 2 verifies it against."""
 
-    def __init__(self, model: Any, prefix: Sequence[int], prompter: ChatPrompter, **kw: Any) -> None:
+    def __init__(self, model: Any, prefix_len: int, prompter: ChatPrompter, **kw: Any) -> None:
         super().__init__(model, prompter, **kw)
-        self.prefix = list(prefix)
+        self.prefix_len = int(prefix_len)
+
+    def cached_logits(self, x: torch.Tensor, cache: DynamicCache, keep: int) -> torch.Tensor:
+        """[1, keep, V] logits of a cached forward over `x` (past_seen_tokens read before the call)."""
+        with _sdpa_ctx(self.backends), sliding_suffix_blocked(self.model, self.prefix_len,
+                                                              past_seen=cache.get_seq_length()):
+            return self.model(input_ids=x, past_key_values=cache, use_cache=True, logits_to_keep=keep).logits
+
+    def fwd(self, x: torch.Tensor, cache: DynamicCache) -> torch.Tensor:
+        return self.cached_logits(x, cache, 1)[:, -1]
 
     def full_logits(self, x: torch.Tensor, keep: int) -> torch.Tensor:
-        with _sdpa_ctx(self.backends), sliding_suffix_blocked(self.model, len(self.prefix)):
+        with _sdpa_ctx(self.backends), sliding_suffix_blocked(self.model, self.prefix_len):
             return self.model(input_ids=x, use_cache=False, logits_to_keep=keep).logits
-
-    @torch.no_grad()
-    def decode(self, ids: Sequence[int], cache: Any, tag: str) -> list[int]:
-        x, out = self._ids(self.prefix + list(ids)), []
-        for t in range(self.max_new):
-            self.deadline.check(f"{tag}_fwd{t}")
-            if t > 0 and t % DECODE_BREATHE_EVERY == 0:
-                if self.rt.guard is not None:
-                    deadline_breathe(self.rt, f"{tag}_pace{t}", self.deadline)
-                if bool(torch.isin(torch.cat(out, 1), self._stop_t).any()):
-                    break
-            if t == 0:
-                deadline_admit(self.rt, f"{tag}_prompt", self.deadline)
-            else:
-                _check(self.rt, f"{tag}_fwd{t}")
-            nxt = self.full_logits(x, 1)[:, -1].argmax(-1, keepdim=True)
-            out.append(nxt)
-            x = torch.cat([x, nxt], 1)
-        return torch.cat(out, 1)[0].tolist()
 
 
 def load_canary_qualifying(path: Path) -> dict[str, Any]:
@@ -1022,38 +1058,59 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
         save()
 
         inj = ReaderCanary(model, reader, banks["full"], pr, **kw)
-        masked = MaskedStockCanary(model, prefix, pr, **kw)
+        masked = MaskedStockCanary(model, len(prefix), pr, **kw)
+        masked_prefix = stock.prefill(prefix, "prefill_masked_stock")  # stock: the block never touches rows < P
         n_all = S + steps  # every suffix position + every decode step
-        with guarded_burst(rt, "check2_parity", deadline):
+        with torch.no_grad(), guarded_burst(rt, "check2_parity", deadline):
             # (a) suffix prefill + `steps` single-token decodes through DynamicCache(config=text_config)
             li, ti = inj.teacher_forced(p0["suffix"], inj.new_cache(), steps, "check2_inj")
             tail = list(p0["suffix"]) + ti[:steps].tolist()
             x = stock._ids(list(prefix) + tail)
             deadline_admit(rt, "check2_masked_fwd", deadline)
-            with torch.no_grad():
-                lm = masked.full_logits(x, n_all)[0].float()  # masked stock at every suffix + decode position
-                with _sdpa_ctx(stock.backends):
-                    # (b) cache-free injected forward over the same suffix + decode tokens (all positions)
-                    la = reader(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all,
-                                memory=banks["full"]).logits[0].float()
-                    lu = model(input_ids=x, use_cache=False, logits_to_keep=n_all).logits[0].float()
-                    ln = model(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all).logits[0].float()
+            lm = masked.full_logits(x, n_all)[0].float()  # uncached masked stock: every suffix + decode position
+            with _sdpa_ctx(stock.backends):
+                # cache-free injected forward over the same suffix + decode tokens (all positions)
+                deadline_admit(rt, "check2_inj_all_fwd", deadline)
+                la = reader(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all,
+                            memory=banks["full"]).logits[0].float()
+                deadline_admit(rt, "check2_unmasked_fwd", deadline)
+                lu = model(input_ids=x, use_cache=False, logits_to_keep=n_all).logits[0].float()
+                deadline_admit(rt, "check2_no_memory_fwd", deadline)
+                ln = model(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all).logits[0].float()
+            # (b) cached hybrid-cache masked stock (the Check 3 arm) on the SAME tokens: suffix then forced decodes
+            fork = fork_cache(masked_prefix)
+            deadline_admit(rt, "check2_cached_suffix_fwd", deadline)
+            lc = [masked.cached_logits(stock._ids(p0["suffix"]), fork, S)[0].float()]
+            for s_ in range(steps):
+                deadline_admit(rt, f"check2_cached_dec{s_}", deadline)
+                lc.append(masked.fwd(ti[s_].view(1, 1), fork).float())
+            lc = torch.cat(lc, 0)
+            del fork
         d_dec = float((li - lm[S - 1:]).abs().max())
         d_all = float((la - lm).abs().max())
+        d_cache = float((lc - lm).abs().max())
+        greedy_inj = bool(torch.equal(ti, lm[S - 1:].argmax(-1)) and torch.equal(la.argmax(-1), lm.argmax(-1)))
+        greedy_cache = bool(torch.equal(lc.argmax(-1), lm.argmax(-1)))
         receipt["check2_masked_parity"] = {
             "probe": probes[0]["id"], "prefix_len": len(prefix), "suffix_len": S, "decode_steps": steps,
             "compared": {"cached_decode": "last suffix position + every decode step (DynamicCache(config))",
-                         "all_positions": f"all {S} suffix positions + {steps} decode steps (cache-free)"},
+                         "all_positions": f"all {S} suffix positions + {steps} decode steps (cache-free)",
+                         "cached_masked_vs_uncached_masked": f"all {S} suffix positions + {steps} forced decode steps "
+                                                             "(hybrid-cache masked stock vs cache-free masked stock)"},
             "sliding_window": int(stock.text_config.sliding_window), "tol": parity_tol,
-            "max_abs_logit_diff": max(d_dec, d_all), "max_abs_logit_diff_cached_decode": d_dec,
+            "max_abs_logit_diff": max(d_dec, d_all, d_cache), "max_abs_logit_diff_cached_decode": d_dec,
             "max_abs_logit_diff_all_positions": d_all,
-            "greedy_match": bool(torch.equal(ti, lm[S - 1:].argmax(-1)) and torch.equal(la.argmax(-1), lm.argmax(-1))),
-            "finite": bool(torch.isfinite(li).all() and torch.isfinite(la).all() and torch.isfinite(lm).all()),
+            "injection_vs_uncached_masked": {"max_abs_logit_diff": max(d_dec, d_all), "greedy_match": greedy_inj},
+            "cached_masked_vs_uncached_masked": {"positions": n_all, "max_abs_logit_diff": d_cache,
+                                                 "greedy_match": greedy_cache},
+            "greedy_match": greedy_inj and greedy_cache,
+            "finite": bool(torch.isfinite(li).all() and torch.isfinite(la).all() and torch.isfinite(lm).all()
+                           and torch.isfinite(lc).all()),
             "controls": {"unmasked_stock_max_abs_diff": float((lu - lm).abs().max()),
                          "suffix_only_no_memory_max_abs_diff": float((ln - lm).abs().max())}}
         c2 = receipt["check2_masked_parity"]
         c2["passed"] = bool(c2["finite"] and c2["max_abs_logit_diff"] <= parity_tol and c2["greedy_match"])
-        del li, la, lm, lu, ln
+        del li, la, lm, lu, ln, lc
         save()
 
         recs: dict[str, dict[str, Any]] = {a: {} for a in STAGE0_ARMS}
@@ -1065,7 +1122,7 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
                 with guarded_burst(rt, f"{arm}_{chunk[0]['id']}", deadline):
                     for q in chunk:
                         deadline.check(f"{arm}_{q['id']}")
-                        cache = None if c is masked else c.new_cache()
+                        cache = fork_cache(masked_prefix) if c is masked else c.new_cache()
                         rec = c.generate(plan[FULL_KEY]["prompts"][q["id"]]["suffix"], cache, f"{arm}_{q['id']}")
                         recs[arm][q["id"]] = {"pair": q["pair"], "template": q["phrasing"], "gold": q["answer"], **rec}
             save()
@@ -1076,6 +1133,7 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
                                        for q in probes) for a in ("masked_stock_sliding_blocked", "wrong_bank_control")}}
         receipt["check3_recall"]["summary"] = summ
         save()
+        del masked_prefix
     finally:
         reader.remove_hooks()
 
@@ -1097,9 +1155,17 @@ def new_stage0_receipt(mode: str, *, max_seconds: float, per_burst: int, max_new
     r["config"].update({"shards": [N_SCORED], "arms": list(STAGE0_ARMS), "world_sha256": STAGE0_WORLD_SHA256,
                         "pinned_prefix_tokens": STAGE0_PREFIX_TOKENS, "enable_thinking": False,
                         "pass_gate": f">= {PASS_FLOOR}/16 pairs (both held-out 2-hop templates) in global_only_injected"})
+    r["config"]["pinned_sdpa_backend"] = None  # CPU smoke: default dispatch; CUDA: STAGE0_SDPA_BACKEND
     r.update({"qualifying": None, "check1_memory_none": None, "banks": None, "check2_masked_parity": None,
               "check3_recall": None})
     return r
+
+
+def stage0_sdpa_backends(preflight: Mapping[str, Any] | None) -> list[str]:
+    """Gemma-4 CUDA Stage 0 inference backends: exactly [EFFICIENT_ATTENTION], which must have passed the preflight."""
+    if STAGE0_SDPA_BACKEND not in ((preflight or {}).get("passing_backends") or []):
+        raise SdpaPreflightError(f"{STAGE0_SDPA_BACKEND} did not pass the SDPA preflight (Stage 0 pins it alone)")
+    return [STAGE0_SDPA_BACKEND]
 
 
 def run_stage0_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_SECONDS, max_new_tokens: int = 6,
@@ -1162,10 +1228,21 @@ def _world_summary(worlds: Mapping[int, Mapping[str, Any]], plan: Mapping[str, M
                       "b_corpus_prefix_tokens": len(plan[f"N{n}/B_corpus_only"]["prefix"])} for n, w in worlds.items()}
 
 
+def pacing_telemetry(rt: Any) -> dict[str, Any]:
+    """Cooldown accounting kept on the runtime by _cool_wait (thermal / power waits are never active time)."""
+    th, pw = int(getattr(rt, "thermal_cooldown_pauses", 0)), int(getattr(rt, "power_cooldown_pauses", 0))
+    return {"thermal_wait_s": float(getattr(rt, "thermal_wait_s", 0.0)), "thermal_cooldown_pauses": th,
+            "power_cooldown_pauses": pw}
+
+
 def _finish(receipt: dict[str, Any], rt: Any, deadline: Deadline, save: Callable[[], None]) -> None:
     tel = rt.telemetry() if rt is not None else {}
-    receipt["telemetry"] = {**tel, "wall_time_s": deadline.elapsed(), "active_time_s": tel.get("active_s"),
-                            "duty_cycle": tel.get("duty"), "peak_vram_mb": tel.get("peak_vram_allocated_mb")}
+    pace = pacing_telemetry(rt)
+    active, idle = tel.get("active_s"), tel.get("idle_s")
+    busy = (active or 0.0) + (idle or 0.0) + pace["thermal_wait_s"]
+    receipt["telemetry"] = {**tel, **pace, "wall_time_s": deadline.elapsed(), "active_time_s": active,
+                            "duty_cycle": (active / busy) if active is not None and busy > 0 else tel.get("duty"),
+                            "peak_vram_mb": tel.get("peak_vram_allocated_mb")}
     receipt["verdict"] = (decide_stage0_verdict(receipt) if receipt.get("schema") == STAGE0_SCHEMA
                           else decide_verdict(receipt["completed"], receipt["accuracy"]))
     save()
@@ -1233,29 +1310,46 @@ def global_layers(model: Any) -> tuple[int, ...]:
 
 
 @contextlib.contextmanager
-def sliding_suffix_blocked(model: Any, prefix_len: int) -> Iterator[None]:
-    """Masked stock: on a cache-free forward over [prefix + suffix], every SLIDING-window layer (producers and KV-shared
-    consumers) loses ONLY its suffix-to-prefix edges (q >= prefix_len, k < prefix_len). Prefix-to-prefix and
-    suffix-to-suffix sliding attention and every global (full_attention) layer stay exactly stock. The donor's own
-    4D bool / float mask is kept and narrowed; a None mask (unmasked sdpa) becomes the explicit causal sliding mask."""
+def sliding_suffix_blocked(model: Any, prefix_len: int, *, past_seen: int | None = None) -> Iterator[None]:
+    """Masked stock: every SLIDING-window layer (producers and KV-shared consumers) loses ONLY its suffix-to-prefix edges
+    (query abs position >= prefix_len, key abs position < prefix_len). Prefix-to-prefix and suffix-to-suffix sliding
+    attention and every global (full_attention) layer stay exactly stock. The donor's own 4D bool / float mask is kept
+    and narrowed; a None mask (unmasked sdpa) becomes the explicit causal sliding mask.
+
+    past_seen=None: cache-free forward over [prefix + suffix] (a cache is rejected). past_seen=int: a cached forward on
+    a DynamicCache that already holds `past_seen` tokens (read with cache.get_seq_length() BEFORE the call: KV-shared
+    consumers have no cache layer and the producers' cumulative_length advances mid-forward). DynamicSlidingWindowLayer
+    (transformers 5.12.1) attends over cat(cached last min(past_seen, sw - 1) keys, T_q new keys), so key column `col`
+    sits at absolute position max(0, past_seen - (sw - 1)) + col == total_k_len - k_window_len + col; a supplied mask
+    must be exactly [T_q, min(past_seen, sw - 1) + T_q] wide (fail closed otherwise)."""
     from atlas.gated_reader import _decoder_layers
 
     P = int(prefix_len)
+    seen = None if past_seen is None else int(past_seen)
+    memo: dict[str, Any] = {}
 
     def pre(mod: torch.nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-        if kwargs.get("past_key_values") is not None:
-            raise RuntimeError("sliding_suffix_blocked is cache-free only (pass use_cache=False)")
+        if seen is None and kwargs.get("past_key_values") is not None:
+            raise RuntimeError("sliding_suffix_blocked is cache-free only without past_seen (pass use_cache=False)")
         hs = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
-        T, dev = hs.shape[1], hs.device
-        i, j = torch.arange(T, device=dev)[:, None], torch.arange(T, device=dev)[None, :]
-        block = (i >= P) & (j < P)
+        T, dev, sw = hs.shape[1], hs.device, int(mod.sliding_window)
+        past = 0 if seen is None else seen
+        K = T if seen is None else min(past, sw - 1) + T
         m = kwargs.get("attention_mask")
+        hit = memo.get("key")
+        if hit is not None and hit[0] is m and hit[1:] == (T, K, sw, dev):  # one mask object shared by all sliding layers
+            return args, {**kwargs, "attention_mask": memo["new"]}
+        q_abs = past + torch.arange(T, device=dev)[:, None]
+        k_abs = (past + T - K) + torch.arange(K, device=dev)[None, :]
+        block = (q_abs >= P) & (k_abs < P)
         if m is None:
-            new = ((j <= i) & (j > i - int(mod.sliding_window)) & ~block).view(1, 1, T, T)
+            new = ((k_abs <= q_abs) & (k_abs > q_abs - sw) & ~block).view(1, 1, T, K)
         else:
-            if tuple(m.shape[-2:]) != (T, T):
-                raise RuntimeError(f"sliding mask {tuple(m.shape)} does not cover a cache-free T={T} forward")
+            if tuple(m.shape[-2:]) != (T, K):
+                raise RuntimeError(f"sliding mask {tuple(m.shape)} does not cover T_q={T} x K={K} "
+                                   f"(past_seen={seen}, sliding_window={sw})")
             new = (m & ~block) if m.dtype == torch.bool else m.masked_fill(block, torch.finfo(m.dtype).min)
+        memo["key"], memo["new"] = (m, T, K, sw, dev), new
         return args, {**kwargs, "attention_mask": new}
 
     handles = [l.self_attn.register_forward_pre_hook(pre, with_kwargs=True) for l in _decoder_layers(model)
@@ -1265,6 +1359,7 @@ def sliding_suffix_blocked(model: Any, prefix_len: int) -> Iterator[None]:
     finally:
         for h in handles:
             h.remove()
+        memo.clear()
 
 
 def run_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_SECONDS, max_new_tokens: int = 6,
@@ -1405,6 +1500,8 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             save()
             if not receipt["sdpa_preflight"]["passed"]:
                 raise SdpaPreflightError("no fused backend passed forward+backward on all shapes for E2B and E4B")
+            if stage0:
+                stage0_sdpa_backends(receipt["sdpa_preflight"])  # fail closed before the model load
             tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
             pr = ChatPrompter(tok)
             thought = {int(tok.convert_tokens_to_ids(s)) for s in THOUGHT_TOKENS}
@@ -1439,9 +1536,10 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             stop = set(STOP_IDS) | {int(tok.eos_token_id)}
             receipt["config"]["stop_ids"] = sorted(stop)
             if stage0:
+                receipt["config"]["pinned_sdpa_backend"] = STAGE0_SDPA_BACKEND
                 run_stage0(model, pr, worlds[N_SCORED], plan, receipt, save, rt=rt_, deadline=deadline, stop_ids=stop,
                            thought_ids=thought, max_new_tokens=args.max_new_tokens,
-                           infer_backends=list(receipt["sdpa_preflight"]["passing_backends"]),
+                           infer_backends=stage0_sdpa_backends(receipt["sdpa_preflight"]),
                            parity_tol=STAGE0_PARITY_TOL["bfloat16"], canary_parity_tol=PARITY_TOL["bfloat16"],
                            canary_receipt=args.canary_receipt, pin_prefix_tokens=True, per_burst=args.per_burst)
                 return
@@ -1450,9 +1548,14 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
                        infer_backends=list(receipt["sdpa_preflight"]["passing_backends"]))
             run_oracle(c, worlds, plan, receipt, save, per_burst=args.per_burst, parity_tol=PARITY_TOL["bfloat16"])
 
-        class _RtProxy:  # telemetry from the runtime once it exists
+        class _RtProxy:  # telemetry + pacing counters from the runtime once it exists
             def telemetry(self) -> dict[str, Any]:
                 return holder["rt"].telemetry() if holder["rt"] is not None else {}
+
+            def __getattr__(self, name: str) -> Any:
+                if holder["rt"] is None:
+                    raise AttributeError(name)
+                return getattr(holder["rt"], name)
 
         try:
             execute(receipt, save, _RtProxy(), deadline, body)
@@ -1493,7 +1596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       and (r["check2_masked_parity"] or {}).get("passed"))
         elif args.device == "cuda":
             r = run_cuda(args, deadline)
-            ok = r["completed"]
+            ok = bool(r["completed"] and r["verdict"] == "PASS")  # FAIL_* / INCOMPLETE exit non-zero
         else:
             raise SystemExit("pass --smoke-tiny or --device cuda")
         summ = (r["check3_recall"] or {}).get("summary") or {}

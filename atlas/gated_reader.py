@@ -1417,7 +1417,8 @@ class GatedLatentReader(nn.Module):
             self._check_kv_binding(past, None)
             with self.memory_scope(None):
                 return call(fn)
-        if torch.is_grad_enabled() and any(getattr(m, "gradient_checkpointing", False) is True
+        # GradientCheckpointingLayer.__call__ only checkpoints when `self.gradient_checkpointing and self.training`.
+        if torch.is_grad_enabled() and any(getattr(m, "gradient_checkpointing", False) is True and m.training
                                            for m in self.base_model.modules()):
             raise ValueError("gradient checkpointing is active on the donor: its backward recompute can replay "
                              "attention after the memory scope resets; disable it to train under memory")

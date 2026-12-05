@@ -375,6 +375,10 @@ def test_stage0_smoke_tiny_end_to_end(stage0):
     assert c1["passed"] and c1["max_abs_logit_diff"] == 0.0
     assert c2["passed"] and c2["greedy_match"] and c2["max_abs_logit_diff"] <= 1e-4 == c2["tol"]
     assert c2["decode_steps"] >= 4 and min(c2["controls"].values()) > 1e-3  # the intervention and memory both matter
+    cm = c2["cached_masked_vs_uncached_masked"]  # the Check 3 hybrid-cache arm is verified against the cache-free one
+    assert cm["greedy_match"] and cm["max_abs_logit_diff"] <= 1e-4 and cm["positions"] == c2["suffix_len"] + 4
+    assert c2["injection_vs_uncached_masked"]["greedy_match"]
+    assert r["config"]["pinned_sdpa_backend"] is None  # CPU smoke: default dispatch
     assert r["qualifying"]["source"] == "computed_run_oracle_N16" and r["qualifying"]["cache_fork_passed"]
     rec = r["check3_recall"]
     assert set(rec["arms"]) == set(P.STAGE0_ARMS) and all(len(v) == 32 for v in rec["arms"].values())
@@ -387,7 +391,8 @@ def test_stage0_smoke_tiny_end_to_end(stage0):
     assert s["token_agreement"]["global_only_vs_masked_stock_sliding_blocked"] == 32
     assert s["token_agreement"]["global_only_vs_wrong_bank_control"] < 32
     tel = r["telemetry"]
-    assert {"wall_time_s", "active_time_s", "duty_cycle", "peak_vram_mb"} <= set(tel) and tel["wall_time_s"] > 0
+    assert {"wall_time_s", "active_time_s", "duty_cycle", "peak_vram_mb", "thermal_wait_s", "thermal_cooldown_pauses",
+            "power_cooldown_pauses"} <= set(tel) and tel["wall_time_s"] > 0
     assert r["config"]["max_seconds"] == P.MAX_SECONDS and r["config"]["clock_includes_model_load"]
 
 
@@ -502,3 +507,169 @@ def test_uncached_arm_receives_full_prompt_ids_including_docs() -> None:
         P.verify_cache_fork = orig_vcf
     assert seen["A_plus_B_only_2h0.0"] == p0["ids"]
     assert seen["N16/full_corpus_oracle_2h0.0"] == plan["N16/full_corpus_oracle"]["prompts"]["2h0.0"]["suffix"]
+
+
+# --------------------------------------------------------------------------- audit fixes: cache, stop, guards, exit
+
+
+@pytest.mark.parametrize("prefix_len,suffix_len", [(10, 3), (20, 3), (20, 22), (40, 5)])
+def test_cached_masked_stock_matches_cache_free_masked_stock(prefix_len, suffix_len):
+    """Hybrid-cache masked stock (stock prefix prefill + fork, suffix + forced decodes through the hook) == the
+    cache-free masked stock at every suffix + decode position: prefix < / > sliding_window (16), suffix < / > sw - 1
+    (prefix keys still inside the evicting window during decode exercise the key-column mapping)."""
+    m = P.tiny_gemma4_stage0()
+    g = torch.Generator().manual_seed(prefix_len * 100 + suffix_len)
+    prefix = torch.randint(3, 4096, (prefix_len,), generator=g).tolist()
+    suffix = torch.randint(3, 4096, (suffix_len,), generator=g).tolist()
+    dec = torch.randint(3, 4096, (20,), generator=g)  # 20 forced decodes walk the window past the prefix
+    pr = P.ChatPrompter(SmokeTokenizer(), allow_fallback=True)
+    kw = dict(rt=_Runtime("cpu"), deadline=P.Deadline(600), stop_ids={2}, thought_ids=set(), max_new_tokens=6,
+              infer_backends=None)
+    masked = P.MaskedStockCanary(m, prefix_len, pr, **kw)
+    n_all = suffix_len + len(dec)
+    with torch.no_grad():
+        ref = masked.full_logits(torch.tensor([prefix + suffix + dec.tolist()]), n_all)[0]
+        stock_ref = m(input_ids=torch.tensor([prefix + suffix + dec.tolist()]), use_cache=False,
+                      logits_to_keep=n_all).logits[0]
+        pre = P.Canary(m, pr, **kw).prefill(prefix, "pre")
+        fork = P.fork_cache(pre)
+        got = [masked.cached_logits(torch.tensor([suffix]), fork, suffix_len)[0]]
+        got += [masked.fwd(t.view(1, 1), fork) for t in dec]
+        got = torch.cat(got, 0)
+    assert fork.get_seq_length() == prefix_len + n_all and pre.get_seq_length() == prefix_len
+    assert float((got - ref).abs().max()) <= 1e-4 and torch.equal(got.argmax(-1), ref.argmax(-1))
+    assert float((ref - stock_ref).abs().max()) > 1e-3  # the block is live (not a no-op)
+
+
+def test_sliding_mask_width_mismatch_fails_closed():
+    m = P.tiny_gemma4_stage0()
+    pre = P.Canary(m, P.ChatPrompter(SmokeTokenizer(), allow_fallback=True), rt=_Runtime("cpu"), deadline=P.Deadline(60),
+                   stop_ids={2}, thought_ids=set(), max_new_tokens=2, infer_backends=None).prefill(list(range(3, 23)), "p")
+    with pytest.raises(RuntimeError, match="does not cover"), torch.no_grad():
+        with P.sliding_suffix_blocked(m, 20, past_seen=7):  # wrong past_seen: the mask width disagrees
+            m(input_ids=torch.tensor([[5, 6]]), past_key_values=pre, use_cache=True)
+
+
+def test_decode_stops_at_every_token_and_admits_every_forward(monkeypatch):
+    """A stop ID at token 2 ends decoding after exactly 2 forwards (never a forward after EOS); every forward is
+    preceded by a full deadline_admit."""
+    c = _canary(P.tiny_gemma4())  # stop_ids={2}, max_new_tokens=6
+    script, calls, admits = [7, 2, 9, 9, 9, 9], [], []
+
+    def fake_fwd(x, cache):
+        calls.append(int(x.reshape(-1)[-1]))
+        lg = torch.full((1, 4096), -1e9)
+        lg[0, script[len(calls) - 1]] = 0.0
+        return lg
+
+    c.fwd = fake_fwd
+    monkeypatch.setattr(P, "deadline_admit", lambda rt, label, dl: admits.append(label))
+    rec = c.generate([5, 6], c.new_cache(), "g")
+    assert len(calls) == 2 and len(admits) == 2 and rec["stopped"] and rec["tokens"] == [7]
+    script[1], calls[:], admits[:] = 9, [], []
+    rec = c.generate([5, 6], c.new_cache(), "g")
+    assert len(calls) == 6 == len(admits) and rec["truncated"]  # no stop: max_new forwards, each admitted
+    calls.clear()
+    admits.clear()
+    c.teacher_forced([5, 6], c.new_cache(), 3, "tf")
+    assert len(admits) == 4  # suffix + 3 decodes: one admission per forward
+
+
+class _FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += max(0.0, float(s))
+
+
+def test_cooldown_wait_is_never_active_time_and_counts_pauses(monkeypatch):
+    """2.0 s of work + a 0.5 s in-burst thermal wait: active_s == 2.0 (the wait is thermal_wait_s, never active), the
+    guard and runtime count the pause, and the duty rest owed is reduced by the wait (never double-charged)."""
+    clk = _FakeClock()
+    monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=clk.sleep))
+    cool, hot = (SimpleNamespace(temp_c=60.0, power_w=50.0, ac_online=True),
+                 SimpleNamespace(temp_c=73.0, power_w=50.0, ac_online=True))
+    seq = {"hot": 0, "bad": hot}
+
+    def sample():
+        if seq["hot"] > 0:
+            seq["hot"] -= 1
+            return seq["bad"]
+        return cool
+
+    guard = SimpleNamespace(sample=sample, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+                            require_ac=True, cooldown_pauses=0)
+    rt = SimpleNamespace(guard=guard, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
+                         check_ram=lambda: 0.0, burst=contextlib.nullcontext, checkpoint=lambda label: None)
+    dl = P.Deadline(10_000, clock=clk.now)
+    with P.guarded_burst(rt, "b", dl):
+        seq["hot"] = 1  # the next admission sees 73 C, then cools after one 0.5 s poll
+        P.deadline_admit(rt, "b_fwd", dl)
+        clk.t += 2.0  # the forward
+    assert rt.active_s == pytest.approx(2.0, abs=0.05)
+    assert rt.thermal_wait_s == pytest.approx(0.5, abs=0.05)
+    assert guard.cooldown_pauses >= 1 and rt.thermal_cooldown_pauses == 1 and rt.power_cooldown_pauses == 0
+    assert rt.idle_s == pytest.approx(2.0 * 3 / 7 - 0.5, abs=0.05)  # rest owed minus the cooldown already taken
+    tel = P.pacing_telemetry(rt)
+    assert tel["thermal_wait_s"] == pytest.approx(0.5, abs=0.05) and tel["thermal_cooldown_pauses"] == 1
+    # A power surge in a failed burst: still excluded from active, counted as a power pause.
+    seq["bad"] = SimpleNamespace(temp_c=60.0, power_w=150.0, ac_online=True)  # > POWER_HIGH_W, not hot
+    a0 = rt.active_s
+    with pytest.raises(ValueError), P.guarded_burst(rt, "f", dl):
+        seq["hot"] = 1
+        P.deadline_admit(rt, "f_fwd", dl)
+        clk.t += 1.0
+        raise ValueError("body failure")
+    assert rt.active_s - a0 == pytest.approx(1.0, abs=0.05) and rt.power_cooldown_pauses == 1
+    assert guard.cooldown_pauses == 2
+
+
+def test_failed_burst_drains_cuda_before_watchdog_release(monkeypatch):
+    order: list[str] = []
+
+    class _Cm:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            order.append("watchdog_stop")
+
+    monkeypatch.setattr(P.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(P.torch.cuda, "synchronize", lambda *a: order.append("sync"))
+    rt = SimpleNamespace(guard=None, device="cuda", check_ram=lambda: 0.0, burst=_Cm, checkpoint=lambda label: None)
+    with pytest.raises(ValueError), P.guarded_burst(rt, "b", P.Deadline(60)):
+        raise ValueError("body failure")
+    assert order == ["sync", "watchdog_stop"]
+    order.clear()
+
+    def bad_sync(*a):
+        order.append("sync")
+        raise RuntimeError("CUDA error: illegal memory access")
+
+    monkeypatch.setattr(P.torch.cuda, "synchronize", bad_sync)
+    with pytest.raises(P.ThermalAbortError, match="drain"), P.guarded_burst(rt, "b", P.Deadline(60)):
+        raise ValueError("body failure")
+    assert order == ["sync", "watchdog_stop"]  # a failing drain still releases the watchdog
+
+
+def test_stage0_pins_efficient_attention_only():
+    assert P.stage0_sdpa_backends({"passing_backends": ["CUDNN_ATTENTION", "EFFICIENT_ATTENTION"]}) == \
+        ["EFFICIENT_ATTENTION"]
+    for bad in ({"passing_backends": ["CUDNN_ATTENTION"]}, {"passing_backends": []}, None):
+        with pytest.raises(P.SdpaPreflightError):
+            P.stage0_sdpa_backends(bad)
+
+
+@pytest.mark.parametrize("verdict,completed,code", [("FAIL_PARITY", True, 1), ("FAIL_RECALL_GATE", True, 1),
+                                                    ("INCOMPLETE", False, 1), ("PASS", True, 0)])
+def test_stage0_cuda_exit_code_nonzero_unless_pass(monkeypatch, verdict, completed, code):
+    r = P.new_stage0_receipt("stage0_cuda", max_seconds=60.0, per_burst=8, max_new_tokens=16)
+    r.update({"completed": completed, "verdict": verdict, "incomplete_reason": None if completed else "x",
+              "telemetry": {"wall_time_s": 1.0}, "check1_memory_none": {"passed": True},
+              "check2_masked_parity": {"passed": verdict != "FAIL_PARITY"}})
+    monkeypatch.setattr(P, "run_cuda", lambda args, deadline: r)
+    assert P.main(["--stage0-global-gate", "--device", "cuda"]) == code
