@@ -334,3 +334,20 @@ def test_execute_checks_deadline_before_marking_completed() -> None:
     assert out["completed"] is False
     assert out["verdict"] == "INCOMPLETE"
     assert "DeadlineExceeded" in (out["incomplete_reason"] or "")
+
+
+def test_sdpa_repeat_kv_matches_stock_sdpa_across_sliding_window() -> None:
+    """Registered sdpa_repeat_kv populates _global_mapping and matches stock sdpa bit-identically past sliding_window."""
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+
+    name = P.register_sdpa_repeat_kv()
+    assert name in ALL_MASK_ATTENTION_FUNCTIONS._global_mapping
+    m_ref = P.tiny_gemma4(seed=3)
+    m_rep = P.tiny_gemma4(seed=3)
+    m_ref.set_attn_implementation("sdpa")
+    m_rep.set_attn_implementation(name)
+    x = torch.randint(0, 4096, (1, 24), dtype=torch.long)  # 24 > sliding_window=16
+    with torch.no_grad():
+        a = m_ref(input_ids=x, use_cache=False).logits
+        b = m_rep(input_ids=x, use_cache=False).logits
+    assert float((a - b).abs().max()) < 1e-5

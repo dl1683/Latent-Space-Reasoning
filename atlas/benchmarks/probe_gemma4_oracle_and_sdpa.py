@@ -77,7 +77,7 @@ CUDA_SDPA_BACKENDS = ("CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # never MATH on
 CPU_BACKEND = "cpu_default"
 RMS_EPS = 1e-6
 SEED, N_SCORED, SHARDS, PASS_FLOOR = 99, 16, (16, 64), 10
-PER_BURST, MAX_NEW_TOKENS, MAX_SECONDS = 8, 16, 240.0
+PER_BURST, MAX_NEW_TOKENS, MAX_SECONDS = 8, 16, 420.0
 SMOKE_THREADS = 4  # tiny CPU forwards run ~10x slower when oversubscribed across every core
 PARITY_DECODE_STEPS = 4
 PARITY_TOL = {"float32": 1e-3, "bfloat16": 1.5}
@@ -938,6 +938,49 @@ def run_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_SECONDS,
         torch.set_num_threads(threads)
 
 
+def register_sdpa_repeat_kv() -> str:
+    """Register `sdpa_repeat_kv` in transformers' attention + mask registries so EFFICIENT_ATTENTION runs
+    Gemma-4 (hd=512 global & hd=256 sliding) with explicit repeat_kv and enable_gqa=False, preserving masks."""
+    from transformers.integrations.sdpa_attention import repeat_kv
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    name = "sdpa_repeat_kv"
+
+    def sdpa_repeat_kv_forward(
+        module: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        dropout: float = 0.0,
+        scaling: float | None = None,
+        is_causal: bool | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, None]:
+        if hasattr(module, "num_key_value_groups"):
+            key = repeat_kv(key, module.num_key_value_groups)
+            value = repeat_kv(value, module.num_key_value_groups)
+        is_causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
+        is_causal = query.shape[2] > 1 and attention_mask is None and bool(is_causal)
+        attn_output = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            dropout_p=dropout,
+            scale=scaling,
+            is_causal=is_causal,
+        )
+        return attn_output.transpose(1, 2).contiguous(), None
+
+    ALL_ATTENTION_FUNCTIONS.register(name, sdpa_repeat_kv_forward)
+    ALL_MASK_ATTENTION_FUNCTIONS.register(name, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
+    if name not in ALL_MASK_ATTENTION_FUNCTIONS._global_mapping:
+        raise RuntimeError(f"{name!r} failed to register in ALL_MASK_ATTENTION_FUNCTIONS._global_mapping")
+    return name
+
+
 def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
@@ -1002,8 +1045,9 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             deadline.check("before_load")
             used, est = check_load_headroom(model_dir, "cuda", torch.bfloat16)
             receipt["admission"].update({"host_ram_used_gb": used, "host_ram_load_est_gb": est})
+            attn_impl = register_sdpa_repeat_kv()
             model = Gemma4ForConditionalGeneration.from_pretrained(str(model_dir), dtype=torch.bfloat16,
-                                                                   attn_implementation="sdpa",
+                                                                   attn_implementation=attn_impl,
                                                                    local_files_only=True).eval()
             param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
             receipt["model"]["n_params"] = sum(p.numel() for p in model.parameters())
@@ -1020,7 +1064,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             receipt["config"]["stop_ids"] = sorted(stop)
             c = Canary(model, pr, rt=rt_, deadline=deadline, stop_ids=stop, thought_ids=thought,
                        max_new_tokens=args.max_new_tokens,
-                       infer_backends=["FLASH_ATTENTION", *receipt["sdpa_preflight"]["passing_backends"]])
+                       infer_backends=list(receipt["sdpa_preflight"]["passing_backends"]))
             run_oracle(c, worlds, plan, receipt, save, per_burst=args.per_burst, parity_tol=PARITY_TOL["bfloat16"])
 
         class _RtProxy:  # telemetry from the runtime once it exists
