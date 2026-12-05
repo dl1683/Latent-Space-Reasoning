@@ -1,7 +1,7 @@
 """CLI entrypoint for the Latent Atlas — usable directly by Antigravity, Claude Code, Codex, or any harness.
 
 Commands:
-  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|auto] [--deep --kv-model <snap>]
+  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto] [--deep --kv-model <snap>]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
   python -m atlas info     <atlas_dir>  [--deep]
@@ -28,8 +28,10 @@ from .embed import (
     HashingEncoder,
     LocalTransformerEncoder,
     discover_default_bge_snapshot,
+    discover_default_harrier_snapshot,
     discover_default_nomic_snapshot,
     discover_default_qwen_embedding_snapshot,
+    make_harrier_encoder,
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
@@ -130,6 +132,15 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
     dev = {} if device is None else {"device": device}
     if name == "qwen":
         return _make_qwen_encoder(_qwen_snapshot(), dim, device)
+    if name == "harrier":
+        snap = discover_default_harrier_snapshot()
+        if snap is None:
+            raise SystemExit("Local microsoft/harrier-oss-v1-0.6b snapshot not found in HF cache.")
+        try:
+            # Pin CPU when device is omitted so CLI never auto-launches unguarded CUDA at batch_size=32.
+            return make_harrier_encoder(snap, dim=dim, device="cpu" if device is None else device)
+        except ValueError as exc:
+            raise SystemExit(f"Harrier encoder: {exc} (pass --dim 1024)") from exc
     if name == "hash":
         return HashingEncoder(dim=dim)
     if name == "nomic":
@@ -150,7 +161,7 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
             matryoshka=False,
             **dev,
         )
-    raise SystemExit(f"Unknown encoder '{name}' (use: hash, nomic, bge, qwen)")
+    raise SystemExit(f"Unknown encoder '{name}' (use: hash, nomic, bge, qwen, harrier)")
 
 
 def _checked(enc: Encoder, enc_id: str, dim: int) -> Encoder:
@@ -169,6 +180,19 @@ def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, devic
     enc_id = str(meta.get("encoder_id", ""))
     if override == "auto":
         override = None
+    if override == "harrier" or (override is None and "harrier" in enc_id.lower()):
+        m_rev = re.search(r"@([0-9a-f]{7,40}):", enc_id)
+        rev = m_rev.group(1) if m_rev else None
+        snap = discover_default_harrier_snapshot(revision_prefix=rev)
+        if snap is None and rev is not None:
+            snap = discover_default_harrier_snapshot()
+        if snap is None:
+            raise SystemExit("Local microsoft/harrier-oss-v1-0.6b snapshot not found in HF cache.")
+        try:
+            enc = make_harrier_encoder(snap, dim=dim, device="cpu" if device is None else device)
+        except ValueError as exc:
+            raise SystemExit(f"Harrier encoder: {exc} (pass --dim 1024)") from exc
+        return _checked(enc, enc_id, dim)
     if override == "qwen" or (override is None and "qwen" in enc_id.lower()):
         return _qwen_from_manifest(enc_id, dim, device)
     if override:
@@ -319,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser("build", help="Build a fresh Latent Atlas from any directory")
     p_build.add_argument("corpus_dir", type=Path)
     p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default="hash")
+    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default="hash")
     p_build.add_argument("--dim", type=int, default=256)
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
@@ -330,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("--k", type=int, default=12)
     p_orient.add_argument("--steps", type=int, default=3)
     p_orient.add_argument("--quota", type=int, default=4)
-    p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default=None)
+    p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
     p_orient.add_argument("--json", action="store_true", dest="as_json")
     _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
     p_orient.add_argument("--sig-2hop", action="store_true", dest="sig_2hop",
@@ -344,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     p_maint.add_argument("--withdraw", type=str, action="append", default=[])
     p_maint.add_argument("--enrich", action="store_true")
     p_maint.add_argument("--rotate", action="store_true")
-    p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "auto"), default=None)
+    p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
     _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")

@@ -770,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
     startup_t0 = time.perf_counter()
     ap = argparse.ArgumentParser(prog="python -m atlas.mcp_orient", description=__doc__)
     ap.add_argument("--index", required=True)
-    ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "hashing", "hash"))
+    ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "harrier", "hashing", "hash"))
     ap.add_argument("--default-k", type=int, default=10)
     ap.add_argument("--sig-2hop", action="store_true")
     ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")

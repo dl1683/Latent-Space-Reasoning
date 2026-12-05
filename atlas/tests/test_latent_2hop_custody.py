@@ -1427,6 +1427,20 @@ class RefreshTests(unittest.TestCase):
         reader.maintain(withdraw_sources=["misc/astronomy.txt"])  # adopted lineage keeps saving
         reader.save(self.dir)
 
+    def test_refresh_reuses_load_mmap_mode(self) -> None:
+        real_load = AtlasSnapshot.load
+        for mmap_mode in (True, False):
+            reader = Atlas.load(self.dir, self.enc, mmap=mmap_mode)
+            self.writer.maintain(rotate_epoch=True)  # strictly newer generation on disk
+            self.writer.save(self.dir)
+            with mock.patch.object(AtlasSnapshot, "load", side_effect=real_load) as spy:
+                self.assertTrue(reader.refresh(self.dir))
+            spy.assert_called_once()
+            self.assertIs(spy.call_args.kwargs.get("mmap"), mmap_mode)
+            self.assertEqual(reader.head().payload.epoch_id, self.writer.snapshot.epoch_id)
+            del reader
+            gc.collect()  # drop mmapped handles before the next save (Windows)
+
     def test_rejects_encoder_mismatch_and_regression(self) -> None:
         other = Atlas.load(self.dir, HashingEncoder(dim=64, seed=8))
         with self.assertRaisesRegex(ValueError, "encoder_id"):

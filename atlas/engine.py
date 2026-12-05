@@ -34,7 +34,7 @@ from .transport import Transport, diffuse, select_candidates
 
 from .chunk import iter_directory_sources, tokenize_generic
 from .custody import Pin, Publication
-from .embed import Encoder, HashingEncoder
+from .embed import Encoder, HashingEncoder, is_versioned_encoder_id
 from .kv_reader import (
     BankConflict,
     BankIntegrityError,
@@ -1113,6 +1113,7 @@ class Atlas:
         kv_store: KvBankStore | None = None,
         kv_reader: NativeKvReader | None = None,
         kv_dir: str | Path | None = None,
+        mmap: bool = False,
     ) -> None:
         if snapshot is None:
             # Fresh empty atlas; grow it with maintain(add_or_edit_sources=...).
@@ -1131,6 +1132,8 @@ class Atlas:
         self.kv_store = kv_store
         self.kv_reader = kv_reader
         self.kv_dir = Path(kv_dir) if kv_dir is not None else None
+        # Load mode for this reader's snapshots; refresh() reloads newer generations the same way.
+        self._mmap = bool(mmap)
         self.last_tier1_revocation: dict[str, Any] | None = None
         # Ephemeral session scratchpad keyed by session_id -> (pin_version, epoch_id, data_version, seen_uids)
         self._sessions: dict[str, tuple[int, int, int, set[int]]] = {}
@@ -1215,7 +1218,14 @@ class Atlas:
         mmap: bool = False,
     ) -> "Atlas":
         snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap)
-        return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir)
+        if getattr(encoder, "profile", None) is not None or is_versioned_encoder_id(str(snap.encoder_id)):
+            # Versioned-profile encoders and snapshots fail closed on both sides on any id/dim drift.
+            enc_id = str(encoder.model_id)
+            if str(snap.encoder_id) != enc_id:
+                raise ValueError(f"Snapshot encoder_id {snap.encoder_id!r} != profile encoder {enc_id!r}")
+            if int(snap.dim) != int(encoder.dim):
+                raise ValueError(f"Snapshot dim {snap.dim} != profile encoder dim {encoder.dim}")
+        return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
 
     def save(self, atlas_dir: str | Path) -> Path:
         with self._maintenance_lock:
@@ -1336,11 +1346,15 @@ class Atlas:
             expected = self._publication.head()
             current = (expected.payload.epoch_id, expected.payload.data_version)
             enc_id = str(self.encoder.model_id)
+            enc_dim = int(self.encoder.dim)
+            versioned = getattr(self.encoder, "profile", None) is not None
             dkey = _disk_key(Path(atlas_dir))
             cur_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dkey)
 
             def _check(epoch_id: int, data_version: int, disk_encoder: str, disk_arrays: str) -> bool:
-                if disk_encoder and disk_encoder != enc_id:
+                # Versioned profiles (encoder or snapshot) require an exact id; legacy ids may be blank.
+                strict_id = versioned or is_versioned_encoder_id(disk_encoder)
+                if disk_encoder != enc_id and (strict_id or disk_encoder):
                     raise ValueError(
                         f"refresh: {atlas_dir} encoder_id {disk_encoder!r} != attached encoder {enc_id!r}"
                     )
@@ -1356,7 +1370,9 @@ class Atlas:
 
             if not _check(*_manifest_identity(atlas_dir)):
                 return False
-            fresh = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer)
+            fresh = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=self._mmap)
+            if int(fresh.dim) != enc_dim:
+                raise ValueError(f"refresh: {atlas_dir} dim={fresh.dim} != attached encoder dim={enc_dim} (fail-closed)")
             fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
             # A save may land between the manifest read and the load: re-check what was loaded.
             if not _check(int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base):

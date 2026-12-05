@@ -1,6 +1,6 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
-  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|hashing] [--salient]
+  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
@@ -24,7 +24,7 @@ from .__main__ import (
     verify_snapshot_encoder,
 )
 from .chunk import sha256_bytes
-from .embed import Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
+from .embed import HARRIER_NATIVE_DIM, Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
 from .engine import Atlas
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
@@ -33,7 +33,7 @@ import contextlib
 import threading
 import time
 
-_ENCODERS = {"bge": "bge", "nomic": "nomic", "qwen": "qwen", "hashing": "hash"}
+_ENCODERS = {"bge": "bge", "nomic": "nomic", "qwen": "qwen", "harrier": "harrier", "hashing": "hash"}
 SALIENT_FILE = "salient.npz"
 _BANK_ERRORS = (OSError, ValueError, KeyError, TypeError)
 _SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "data_local"})
@@ -69,7 +69,7 @@ def _cli_maintain_lock(index: Path, timeout_s: float = 120.0):
 
 
 def _encoder(index: Path, name: str) -> Encoder:
-    """Existing index: restore and strictly verify its exact encoder_id. New index: bge, nomic or hashing."""
+    """Existing index: restore and strictly verify its exact encoder_id. New index: bge, nomic, qwen, harrier or hashing."""
     manifest = index / "manifest.json"
     if manifest.exists():
         try:
@@ -87,11 +87,23 @@ def _encoder(index: Path, name: str) -> Encoder:
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
-    return _make_encoder(_auto_encoder_name() if name == "auto" else _ENCODERS[name], device="cpu")
+    resolved = _auto_encoder_name() if name == "auto" else _ENCODERS[name]
+    if resolved == "harrier":  # pinned to its native width; never the 256-d default
+        return _make_encoder(resolved, dim=HARRIER_NATIVE_DIM, device="cpu")
+    return _make_encoder(resolved, device="cpu")
 
 
 def _is_qwen(enc: Encoder) -> bool:
     return enc.model_id.lower().startswith("qwen3-embedding")
+
+
+def _check_salient_encoder_supported(enc: Encoder) -> None:
+    """Reject transformer encoders unsupported by --salient before mutating or saving the Atlas."""
+    mid = enc.model_id.lower()
+    if _is_qwen(enc):
+        raise SystemExit("--salient does not support the qwen encoder (fail-closed)")
+    if "harrier" in mid:
+        raise SystemExit("--salient does not support the harrier encoder (fail-closed)")
 
 
 def _token_encoder_for(enc: Encoder) -> LocalTokenStateEncoder:
@@ -208,6 +220,9 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             }
         else:
             atlas, indexed = Atlas(encoder=enc), {}
+        if args.salient or existing_bank is not None:
+            # Fail closed before mutating or saving the Atlas if the encoder does not support --salient.
+            _check_salient_encoder_supported(enc)
         seen_ids = {sid for sid, _ in sources}
         changed = [(sid, data) for sid, data in sources if indexed.get(sid) != sha256_bytes(data)[:16]]
         gone = sorted(set(indexed) - seen_ids)  # safe: read_errors already aborted fail-closed
@@ -348,7 +363,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m atlas.cli", description="Latent Atlas: maintain + orient")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    enc_kw = {"choices": ("auto", "bge", "nomic", "qwen", "hashing"), "default": "auto"}
+    enc_kw = {"choices": ("auto", *_ENCODERS), "default": "auto"}
     sal_help = f"Keep/use the persistent salient world-state bank ({SALIENT_FILE})"
 
     p_m = sub.add_parser("maintain", help="Build or incrementally update the persistent snapshot")
