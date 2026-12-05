@@ -974,7 +974,7 @@ class CoverageHonestyTests(unittest.TestCase):
                                   receipt_path=Path(tmp) / "r.jsonl", run_id="honest")
             out = server.call_orient({"query": "refund policy", "k": 2})
         text = self._text(out)
-        self.assertTrue(text.startswith("tier1 custom orientation"))
+        self.assertIn("sha256=", text.splitlines()[0])
         self.assertIn("hash-pinned candidate span(s)", text)
         self.assertEqual(text.count(self.CLAUSE), 1)
         sc = out["structuredContent"]
@@ -1371,6 +1371,77 @@ class CartographerV2Tests(unittest.TestCase):
             toks = {int(t) for t in state.tok_tid[int(state.tok_off[uid]): int(state.tok_off[uid + 1])]}
             self.assertEqual(bm.overlaps(i, tids), bool(toks & tids), sid)
 
+    def test_pointer_first_layout_line_spans_and_legacy_byte_fallback(self) -> None:
+        atlas = self._atlas(FILES)
+        out = OrientServer(atlas, evidence_set=True, tail_sources=2).call_orient(
+            {"query": "refund policy thirty days", "k": 1}
+        )
+        sc = out["structuredContent"]
+        keys = list(sc)
+        self.assertEqual(keys[:2], ["pointers", "additional_sources"])
+        self.assertLess(keys.index("additional_sources"), keys.index("warnings"))
+        pointer = sc["pointers"][0]
+        self.assertGreater(pointer["line_start"], 0)
+        self.assertGreaterEqual(pointer["line_end"], pointer["line_start"])
+        lines = out["content"][0]["text"].splitlines()
+        self.assertIn(
+            f"{pointer['source_id']}:{pointer['line_start']}-{pointer['line_end']}", lines[0]
+        )
+        self.assertTrue(lines[1].startswith("additional_sources=["))
+        self.assertGreater(
+            next(i for i, line in enumerate(lines) if "hash-pinned candidate span(s) above" in line), 1
+        )
+
+        for line_start, line_end in ((0, 0), (5, 2)):
+            with self.subTest(line_start=line_start, line_end=line_end):
+                legacy = self._atlas(FILES)
+                legacy.snapshot._p_lstart[:] = line_start
+                legacy.snapshot._p_lend[:] = line_end
+                legacy_out = OrientServer(legacy).call_orient({"query": "refund policy", "k": 2})
+                self.assertTrue(legacy_out["structuredContent"]["pointers"])
+                for p in legacy_out["structuredContent"]["pointers"]:
+                    self.assertNotIn("line_start", p)
+                    self.assertNotIn("line_end", p)
+                    self.assertIn("byte_start", p)
+                    self.assertIn("sha256", p)
+                self.assertIn(":bytes=[", legacy_out["content"][0]["text"].splitlines()[0])
+
+    def test_fresh_and_edited_line_spans_survive_corpus_directory_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            fresh = b"Fresh quasarbridge orientation note.\nSecond fresh line with details.\n"
+            edited_v1 = b"Old zephyrlink policy line.\n"
+            edited_v2 = b"New zephyrlink policy line.\nReplacement second line.\nReplacement third line.\n"
+            (corpus / "fresh.txt").write_bytes(fresh)
+            (corpus / "edited.txt").write_bytes(edited_v1)
+            enc = HashingEncoder(dim=64, seed=11116)
+            atlas = Atlas(encoder=enc)
+            atlas.maintain(
+                add_or_edit_sources=[("fresh.txt", fresh), ("edited.txt", edited_v1)],
+                rotate_epoch=True,
+            )
+            old_version = atlas.snapshot._pointer_at(atlas.snapshot.source_to_units["edited.txt"][0]).source_version
+            (corpus / "edited.txt").write_bytes(edited_v2)
+            atlas.maintain(add_or_edit_sources=[("edited.txt", edited_v2)])
+            index = root / "index"
+            atlas.save(index)
+
+            shutil.rmtree(corpus)
+            loaded = Atlas.load(index, encoder=enc)
+            for query, source_id, expected_span in (
+                ("fresh quasarbridge orientation", "fresh.txt", (1, 2)),
+                ("new zephyrlink policy", "edited.txt", (1, 3)),
+            ):
+                with self.subTest(source_id=source_id):
+                    out = OrientServer(loaded).call_orient({"query": query, "k": 2})
+                    p = next(p for p in out["structuredContent"]["pointers"] if p["source_id"] == source_id)
+                    self.assertEqual((p["line_start"], p["line_end"]), expected_span)
+                    self.assertIn(f"{source_id}:1-{expected_span[1]}", out["content"][0]["text"])
+                    if source_id == "edited.txt":
+                        self.assertNotEqual(p["source_version"], old_version)
+
     def test_structured_content_puts_navigation_first_and_keeps_custody(self) -> None:
         same = b"Refund policy: customers may request a refund within thirty days of purchase.\n"
         files = {f"copy{i}/policy.txt": same for i in range(4)}
@@ -1380,7 +1451,7 @@ class CartographerV2Tests(unittest.TestCase):
         out = OrientServer(atlas, evidence_set=True).call_orient({"query": "refund policy thirty days purchase", "k": 2})
         sc = out["structuredContent"]
         keys = list(sc)
-        self.assertEqual(keys[:4], ["warnings", "unlisted_siblings", "orientation_text", "pointers"])
+        self.assertEqual(keys[:4], ["pointers", "orientation_text", "warnings", "unlisted_siblings"])
         self.assertEqual(sc["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
         res = atlas.orient("refund policy thirty days purchase", k=2, evidence_set=True, max_per_source=1,
                            hop2_quota=2, n_seeds=8).to_dict()

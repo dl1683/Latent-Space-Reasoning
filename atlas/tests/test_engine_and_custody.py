@@ -25,6 +25,7 @@ from atlas import (
 from atlas.__main__ import main as cli_main
 from atlas.moments import MomentForest
 from atlas.snapshot import dequantize_multivec, effective_df_cap
+from atlas.wsp import fit_shrinkage_whitener
 
 
 def _corpus(n: int = 30) -> list[tuple[str, bytes]]:
@@ -620,6 +621,88 @@ class TestSaveReloadParity(unittest.TestCase):
                 self.assertIsNotNone(re.whiten_w0)
                 del re
                 gc.collect()
+
+    def test_median_ridge_whitening_single_unit(self) -> None:
+        enc = HashingEncoder(dim=16, seed=11116)
+        snap = AtlasSnapshot.build_from_sources(_corpus(1), enc)
+        self.assertEqual(len(snap.active_ids), 1)
+
+        snap.apply_whitening(shrinkage="median_ridge")
+
+        self.assertIsNotNone(snap.whiten_w0)
+        self.assertEqual(snap.whiten_lambda, 1e-6)
+
+    def test_atlas_apply_whitening_publishes_fresh_orient_pin(self) -> None:
+        enc = HashingEncoder(dim=32, seed=11117)
+        snap = AtlasSnapshot.build_from_sources(_corpus(2), enc)
+        atlas = Atlas(snap, enc)
+        before = atlas.orient("ledger beta_1", k=1)
+
+        atlas.apply_whitening("median_ridge")
+        after = atlas.orient("ledger beta_1", k=1)
+
+        self.assertEqual(atlas.snapshot.epoch_id, before.epoch_id + 1)
+        self.assertEqual(atlas.snapshot.data_version, before.data_version + 1)
+        self.assertEqual(
+            (after.epoch_id, after.data_version),
+            (atlas.snapshot.epoch_id, atlas.snapshot.data_version),
+        )
+
+    def test_median_ridge_rank_deficient_zero_variance_fit(self) -> None:
+        rng = np.random.default_rng(11116)
+        X = np.zeros((4, 12), dtype=np.float32)
+        X[:, :3] = rng.standard_normal((4, 3))
+        X[:, 3] = X[:, 0]  # N < d, a duplicate column, and eight zero-variance dimensions
+
+        mu, W, lam = fit_shrinkage_whitener(X, shrinkage="median_ridge", chunk_size=2)
+
+        cov = (X.astype(np.float64) - mu).T @ (X.astype(np.float64) - mu) / 3
+        ev, U = np.linalg.eigh(cov)
+        ev = np.maximum(ev, 0.0)
+        expected_lam = max(float(np.median(ev)), 1e-6)
+        expected_W = (U * ((ev + expected_lam) ** -0.5) @ U.T).astype(np.float32)
+        self.assertEqual(lam, 1e-6)
+        self.assertEqual(W.dtype, np.float32)
+        np.testing.assert_array_equal(W, expected_W)
+        np.testing.assert_allclose(mu, X.astype(np.float64).mean(axis=0), rtol=0.0, atol=1e-15)
+        self.assertTrue(np.isfinite(W).all())
+        np.testing.assert_allclose(W, W.T, rtol=1e-6, atol=1e-5)
+
+    def test_median_ridge_apply_save_reload_preserves_pointer_bindings(self) -> None:
+        enc = HashingEncoder(dim=64, seed=11116)
+        snap = AtlasSnapshot.build_from_sources(_corpus(8), enc, moment_features=8)
+        self.assertFalse(snap.whiten)
+        self.assertIsNone(snap.whiten_lambda)
+        snap.maintain(withdraw_sources=["doc_00.txt"])  # include retired IDs in the parity check
+        old_epoch, old_version = snap.epoch_id, snap.data_version
+        raw_before = snap._X[: snap._n].copy()
+        fields = ("unit_id", "source_id", "source_version", "byte_start", "byte_end",
+                  "line_start", "line_end", "sha256")
+        bindings_before = [tuple(getattr(p, key) for key in fields) for p in snap.pointers]
+
+        snap.apply_whitening()
+
+        self.assertTrue(snap.whiten)
+        self.assertEqual(snap.whiten_shrinkage, "median_ridge")
+        self.assertEqual((snap.epoch_id, snap.data_version), (old_epoch + 1, old_version + 1))
+        self.assertIsNone(snap.whiten_alpha)
+        self.assertIsNotNone(snap.whiten_lambda)
+        self.assertIsNotNone(snap.whiten_w0)
+        self.assertIsNotNone(snap.moments)
+        np.testing.assert_array_equal(snap._X[: snap._n], raw_before)
+        self.assertEqual([tuple(getattr(p, key) for key in fields) for p in snap.pointers], bindings_before)
+
+        with tempfile.TemporaryDirectory() as td:
+            snap.save(td)
+            meta = json.loads((Path(td) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(meta["whiten_alpha"])
+            self.assertEqual(meta["whiten_lambda"], snap.whiten_lambda)
+            loaded = AtlasSnapshot.load(td)
+        self.assertEqual(loaded.whiten_shrinkage, "median_ridge")
+        self.assertIsNone(loaded.whiten_alpha)
+        self.assertEqual(loaded.whiten_lambda, snap.whiten_lambda)
+        np.testing.assert_array_equal(loaded.whiten_w0, snap.whiten_w0)
+        self.assertEqual([tuple(getattr(p, key) for key in fields) for p in loaded.pointers], bindings_before)
 
     def test_steps_zero_is_strictly_graph_free(self) -> None:
         enc = HashingEncoder(dim=64, seed=42)

@@ -61,10 +61,13 @@ SCHEMA = {
     "required": ["query"],
 }
 DESCRIPTION = (
-    "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns free-form "
-    "orientation plus hash-pinned candidate pointers (source_id, line/byte span, sha256, epoch_id, "
-    "data_version). Open and verify the cited spans yourself with your own file tools. Read `warnings` "
-    "and `unlisted_siblings` first; call atlas_orient again with new terms that surface in opened files."
+    "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns ranked "
+    "hash-pinned pointers first (source_id, line/byte span, sha256, epoch_id, data_version), followed "
+    "by orientation and coverage notes. Open and verify cited spans yourself with bounded targeted "
+    "reads, not full-file reads. In Claude Code, when line_start/line_end are present, Read source_id "
+    "with offset=line_start and limit=line_end-line_start+1; otherwise use the byte span with a "
+    "byte-aware tool. Preserve pointer order and roles, call atlas_orient again with new terms from "
+    "opened files, and reserve Grep for facets not covered by the returned pointers and notes."
     " For multi-part questions pass each part in `subqueries`."
 )
 SUBQUERIES_HINT = " For multi-part questions pass each part in `subqueries`."  # stripped when not offered
@@ -427,31 +430,37 @@ class OrientServer:
         listed = {p.get("source_id") for p in d["pointers"]}  # Tier-1 adapters may append pointers late
         unlisted = [s for s in d.get("unlisted_siblings") or [] if s not in listed]
         warnings = list(d.get("warnings") or [])
-        # Installed Claude Code serializes structuredContent (not content[0].text) to the model, so the
-        # navigation signals come FIRST: warnings (+ the absence clause), unlisted siblings, then the
-        # backward-compatible orientation_text / pointers (full custody dicts; non-empty sibling_sources / why
-        # only) / pointer_terms / list-of-pairs path_census, then telemetry.
+        # Installed Claude Code serializes structuredContent (not content[0].text) to the model.
+        # Ranked actionable pointers and the optional source-only tail come first; orientation,
+        # warnings, sibling/coverage notes, and telemetry stay below them.
         flags = warnings + (["PARTIAL_RESULT"] if partial and "PARTIAL_FRONTIER" not in warnings else [])
-        payload: dict[str, Any] = {"warnings": [*flags, ABSENCE_CLAUSE]}
-        if unlisted:
-            payload["unlisted_siblings"] = unlisted
-        payload["orientation_text"] = d["orientation_text"]
         pointers = []
         for i, p in enumerate(d["pointers"]):
             p = dict(p)
+            line_start = int(p.get("line_start", 0) or 0)
+            line_end = int(p.get("line_end", 0) or 0)
+            if line_start > 0 and line_end >= line_start:
+                p["line_start"], p["line_end"] = line_start, line_end
+            else:
+                p.pop("line_start", None)
+                p.pop("line_end", None)
             if i < len(sibs) and sibs[i]:
                 p["sibling_sources"] = list(sibs[i])
             if i < len(terms) and terms[i]:
                 p["why"] = list(terms[i])
             pointers.append(p)
-        payload["pointers"] = pointers
+        payload: dict[str, Any] = {"pointers": pointers}
+        candidate_tail = getattr(res, "candidate_tail", ())
+        if candidate_tail:
+            payload["additional_sources"] = list(candidate_tail)
+        payload["orientation_text"] = d["orientation_text"]
+        payload["warnings"] = [*flags, ABSENCE_CLAUSE]
+        if unlisted:
+            payload["unlisted_siblings"] = unlisted
         if terms:
             payload["pointer_terms"] = terms
         if census:
             payload["path_census"] = census
-        candidate_tail = getattr(res, "candidate_tail", ())
-        if candidate_tail:
-            payload["additional_sources"] = list(candidate_tail)
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
@@ -470,8 +479,30 @@ class OrientServer:
         if subs:
             payload["subqueries_applied"] = use_subs
         text = d["orientation_text"]
-        lines = [text, f"{len(d['pointers'])} hash-pinned candidate span(s) below; open and verify each yourself.",
-                 f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}"]
+        lines = []
+        for i, (p, role, sc) in enumerate(zip(pointers, d["pointer_roles"], d["pointer_scores"])):
+            source = _shown(p["source_id"])
+            if "line_start" in p:
+                location = f"{source}:{p['line_start']}-{p['line_end']}"
+                custody = f" bytes=[{p['byte_start']}:{p['byte_end']}]"
+            else:
+                location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
+                custody = ""
+            line = f"[{role}] {sc:.3f} {location}{custody} sha256={p['sha256']}"
+            if i < len(terms) and terms[i]:
+                line += f" terms=[{', '.join(terms[i])}]"
+            if i < len(dups) and dups[i]:
+                line += f" (+{dups[i]} identical copies)"
+            if i < len(sibs) and sibs[i]:
+                line += f" siblings=[{', '.join(_shown(s) for s in sibs[i])}]"
+            lines.append(line)
+        if candidate_tail:
+            lines.append(f"additional_sources=[{', '.join(_shown(s) for s in candidate_tail)}]")
+        lines.extend([
+            f"{len(pointers)} hash-pinned candidate span(s) above; open and verify each yourself.",
+            text,
+            f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}",
+        ])
         if flags:
             lines.append(f"warnings={','.join(_shown(w) for w in flags)}")
         if census:
@@ -480,16 +511,6 @@ class OrientServer:
             lines.append(f"path_census (distinct sources in top candidates): {shown}{more}")
         if unlisted:
             lines.append(f"unlisted_siblings (not opened above): {', '.join(_shown(s) for s in unlisted)}")
-        for i, (p, role, sc) in enumerate(zip(d["pointers"], d["pointer_roles"], d["pointer_scores"])):
-            line = (f"[{role}] {sc:.3f} {_shown(p['source_id'])}:L{p['line_start']}-L{p['line_end']} "
-                    f"bytes=[{p['byte_start']}:{p['byte_end']}] sha256={p['sha256']}")
-            if i < len(terms) and terms[i]:
-                line += f" terms=[{', '.join(terms[i])}]"
-            if i < len(dups) and dups[i]:
-                line += f" (+{dups[i]} identical copies)"
-            if i < len(sibs) and sibs[i]:
-                line += f" siblings=[{', '.join(_shown(s) for s in sibs[i])}]"
-            lines.append(line)
         lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
         if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
             lines.append(ABSENCE_CLAUSE)

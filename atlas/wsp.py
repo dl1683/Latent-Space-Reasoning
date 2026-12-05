@@ -28,14 +28,16 @@ def fit_shrinkage_whitener(
     eig_floor: float = 1e-3,
     chunk_size: int = 8192,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Fit a symmetric shrinkage whitener W = C_shrunk^{-1/2}; returns (mu, W, alpha).
+    """Fit a symmetric shrinkage whitener W = C_shrunk^{-1/2}; returns (mu, W, strength).
 
     Covariance is accumulated in two fp64 passes over row chunks (mean, then centered
     scatter), so mmapped or fp16/fp32 inputs never materialize a full fp64 copy.
     C = scatter / (n - 1); C_shrunk = (1 - alpha) C + alpha (tr(C)/d) I.
     ``shrinkage='oas'`` uses the Oracle Approximating Shrinkage closed form
     (Chen et al. 2010, computed on the MLE covariance); a float in [0, 1] is used as is.
-    Eigenvalues are floored at ``eig_floor * tr(C)/d`` before the inverse square root.
+    ``shrinkage='median_ridge'`` instead adds the median covariance eigenvalue (floored
+    at 1e-6) to every eigenvalue and returns that lambda as ``strength``.
+    OAS/float eigenvalues are floored at ``eig_floor * tr(C)/d`` before inversion.
     """
     n, d = X.shape
     if n < 1:
@@ -52,9 +54,18 @@ def fit_shrinkage_whitener(
     cov = scatter / max(n - 1, 1)
     tr_avg = float(np.trace(cov)) / d
 
+    if isinstance(shrinkage, str) and shrinkage.lower() == "median_ridge":
+        ev, U = np.linalg.eigh(cov)
+        ev = np.maximum(ev, 0.0)
+        lam = max(float(np.median(ev)), 1e-6)
+        W = (U * ((ev + lam) ** -0.5) @ U.T).astype(np.float32)
+        return mu, W, lam
+
     if isinstance(shrinkage, str):
         if shrinkage.lower() != "oas":
-            raise ValueError(f"unknown shrinkage {shrinkage!r}; use 'oas' or a float in [0, 1]")
+            raise ValueError(
+                f"unknown shrinkage {shrinkage!r}; use 'oas', 'median_ridge', or a float in [0, 1]"
+            )
         emp = scatter / n
         mu_tr = float(np.trace(emp)) / d
         alpha_sq = float(np.mean(emp * emp))

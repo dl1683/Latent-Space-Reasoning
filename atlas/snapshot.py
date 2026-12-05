@@ -449,6 +449,7 @@ class AtlasSnapshot:
         self.whiten_shrinkage: str | float = whiten_shrinkage
         self.whiten_w0: np.ndarray | None = None  # [d, d] fp32 symmetric, frozen per epoch
         self.whiten_alpha: float | None = None
+        self.whiten_lambda: float | None = None
 
         self._lock = threading.RLock()
         # Copy-on-write bookkeeping for containers shared with frozen views
@@ -845,11 +846,21 @@ class AtlasSnapshot:
     def _fit_epoch_center(self, X: np.ndarray) -> None:
         """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X."""
         self.mu_epoch = X.mean(axis=0).astype(np.float32)
-        self.whiten_w0, self.whiten_alpha = None, None
-        if self.whiten and X.shape[0] >= 2:
-            _, W, alpha = fit_shrinkage_whitener(X, shrinkage=self.whiten_shrinkage)
+        self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
+        if self.whiten and (
+            X.shape[0] >= 2
+            or (
+                X.shape[0] >= 1
+                and isinstance(self.whiten_shrinkage, str)
+                and self.whiten_shrinkage.lower() == "median_ridge"
+            )
+        ):
+            _, W, strength = fit_shrinkage_whitener(X, shrinkage=self.whiten_shrinkage)
             self.whiten_w0 = W.astype(np.float32)
-            self.whiten_alpha = alpha
+            if isinstance(self.whiten_shrinkage, str) and self.whiten_shrinkage.lower() == "median_ridge":
+                self.whiten_lambda = strength
+            else:
+                self.whiten_alpha = strength
 
     def _compute_sparse_sig(
         self, tokens: Sequence[str], *, allow_novel: bool = True
@@ -1408,6 +1419,24 @@ class AtlasSnapshot:
     # Continuous Maintenance: maintain() — grow, edit, withdraw, enrich
     # ------------------------------------------------------------------
 
+    def apply_whitening(
+        self, shrinkage: str | float = "median_ridge", *, rebuild_graph: bool = True
+    ) -> None:
+        """Transactionally rotate the epoch with whitened active routing vectors.
+
+        Live Atlas instances should use atlas.apply_whitening(...) to refresh the serving pin.
+        """
+        if self.frozen:
+            raise TypeError("frozen AtlasSnapshot views are read-only")
+        with self._lock:
+            candidate = self._fork_mutable()
+            candidate.whiten = True
+            candidate.whiten_shrinkage = shrinkage
+            candidate._rotate_epoch_locked(
+                rebuild_graph=rebuild_graph and candidate.max_degree > 0
+            )
+            self._adopt_mutable(candidate)
+
     def maintain(
         self,
         *,
@@ -1623,7 +1652,9 @@ class AtlasSnapshot:
                 added_units=len(added_uids), retired_units=len(retired_uids)
             )
 
-    def _rotate_epoch_locked(self, *, bump_version: bool = True) -> None:
+    def _rotate_epoch_locked(
+        self, *, bump_version: bool = True, rebuild_graph: bool = True
+    ) -> None:
         """Rebuild frozen epoch parameters Theta_{e+1} cleanly from surviving active units.
 
         Shared containers are rebound (never cleared in place) so frozen views of the
@@ -1656,7 +1687,7 @@ class AtlasSnapshot:
 
         if n == 0:
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
-            self.whiten_w0, self.whiten_alpha = None, None
+            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
             self.idf_epoch = {}
             self.moments = None
             self.moment_map = None
@@ -1721,7 +1752,8 @@ class AtlasSnapshot:
             for u in active:
                 self._moment_add(u)
 
-        self._build_edges_for_units(active, to_base=True)
+        if rebuild_graph:
+            self._build_edges_for_units(active, to_base=True)
 
     def drift_report(
         self, *, added_units: int = 0, retired_units: int = 0
@@ -1886,6 +1918,7 @@ class AtlasSnapshot:
                 "n_active": self._n_active,
                 "has_moments": self._has_moments(),
                 "whiten_alpha": self.whiten_alpha,
+                "whiten_lambda": self.whiten_lambda,
                 "vocab": vocab,
                 "src_names": self._src_names[:n_src],
                 "ver_names": self._ver_names[:n_ver],
@@ -2049,6 +2082,8 @@ class AtlasSnapshot:
             self.whiten_w0 = np.array(col("whiten_w0"), dtype=np.float32)
             alpha = meta.get("whiten_alpha")
             self.whiten_alpha = None if alpha is None else float(alpha)
+            lam = meta.get("whiten_lambda")
+            self.whiten_lambda = None if lam is None else float(lam)
         self._active = np.array(col("active"), dtype=np.bool_)
         self._n_active = int(self._active.sum())
         self._X = col("raw_x")

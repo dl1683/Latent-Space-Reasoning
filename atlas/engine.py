@@ -1366,6 +1366,27 @@ class Atlas:
     # Job 1: maintain() — grow, update, enrich, withdraw, rotate
     # ------------------------------------------------------------------
 
+    def apply_whitening(
+        self, shrinkage: str | float = "median_ridge", *, rebuild_graph: bool = True
+    ) -> None:
+        """Whiten the snapshot and atomically publish a fresh orientation pin."""
+        with self._maintenance_lock:
+            expected = self._publication.head()
+            with self.snapshot._lock:
+                previous_state = self.snapshot.__dict__
+                replacement: Pin[_EnginePinState] | None = None
+                try:
+                    self.snapshot.apply_whitening(shrinkage, rebuild_graph=rebuild_graph)
+                    state = _capture_engine_pin(self.snapshot)
+                    replacement = Pin(state.epoch_id, expected.version + 1, state)
+                    if not self._publication.publish(expected, replacement):
+                        raise RuntimeError("Atlas publication head changed during serialized maintenance")
+                except BaseException:
+                    if replacement is None or self._publication.head() is not replacement:
+                        self.snapshot.__dict__ = previous_state
+                    raise
+            self._prune_sessions(self._publication.head().version)
+
     def maintain(
         self,
         *,
