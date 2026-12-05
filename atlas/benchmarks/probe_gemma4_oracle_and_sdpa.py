@@ -26,13 +26,13 @@ both templates hit in A_plus_B_only and full_corpus_oracle and are clean in both
 
 Safety: --smoke-tiny never touches CUDA. --device cuda takes gpu_session (local .gpu_job.lock + bridge lease), admits on
 AC / <= 70 C / free VRAM >= 13000 MB (byte-based; the Qwen parameter-class cap is bypassed and the lease advertises the
-10 GB class), < 50 GB SI (46.566 GiB) host RAM at admission, before from_pretrained and before every burst,
-72 / 68 / 76 C thermal + 140 W -> 110 W power hysteresis before every burst, bursts of 8 probes, a full admission (deadline + watchdog + AC / thermal / power hysteresis) before every
-forward, a stop check after every decoded token, breathe every 4 decode steps (duty <= 70%: rest owed = active * 3/7
-minus duty sleep and cooldown waits, active = in-burst compute only, cooldown waits never active), a CUDA drain before
-the watchdog stops on a failed burst, and a --max-seconds wall deadline (clock starts at launch, model load included)
-enforced through deadline-aware cooldowns. The receipt is an atomic JSON written per stage with completed /
-incomplete_reason kept apart from accuracy.
+10 GB class), < 50 GB SI (46.566 GiB) host RAM at admission, before from_pretrained and before every burst, 72 / 68 / 76
+C thermal + 140 W -> 110 W power hysteresis before every burst, bursts of 8 probes, a full admission (deadline +
+watchdog + AC / thermal / power hysteresis) before every forward, a stop check after every decoded token, breathe every
+4 decode steps (duty <= 70%: rest owed = active * 3/7 minus duty sleep and cooldown waits, active = in-burst compute
+only, cooldown waits never active), a CUDA drain before the watchdog stops on a failed burst, and a --max-seconds wall
+deadline (clock starts at launch, model load included) enforced through deadline-aware cooldowns. The receipt is an
+atomic JSON written per stage with completed / incomplete_reason kept apart from accuracy.
 
 Stage 0 (--stage0-global-gate, same pinned N=16 world / chat template / stop IDs / hybrid cache / guards): joint-mode
 GatedLatentReader on every global layer of the stock donor (native producer KV only, fixed_joint_bias=0.0,
