@@ -77,7 +77,7 @@ CUDA_SDPA_BACKENDS = ("CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # never MATH on
 CPU_BACKEND = "cpu_default"
 RMS_EPS = 1e-6
 SEED, N_SCORED, SHARDS, PASS_FLOOR = 99, 16, (16, 64), 10
-PER_BURST, MAX_NEW_TOKENS, MAX_SECONDS = 8, 16, 420.0
+PER_BURST, MAX_NEW_TOKENS, MAX_SECONDS = 8, 16, 780.0
 SMOKE_THREADS = 4  # tiny CPU forwards run ~10x slower when oversubscribed across every core
 PARITY_DECODE_STEPS = 4
 PARITY_TOL = {"float32": 1e-3, "bfloat16": 1.5}
@@ -811,7 +811,8 @@ def run_oracle(c: Canary, worlds: Mapping[int, Mapping[str, Any]], plan: Mapping
                 for q in chunk:
                     c.deadline.check(f"{key}_{q['id']}")
                     p = plan[key]["prompts"][q["id"]]
-                    rec = c.generate(p["suffix"], fork_cache(cache) if cache is not None else c.new_cache(),
+                    inp = p["suffix"] if cache is not None else p["ids"]
+                    rec = c.generate(inp, fork_cache(cache) if cache is not None else c.new_cache(),
                                      f"{key}_{q['id']}")
                     recs[q["id"]] = {"pair": q["pair"], "template": q["phrasing"], "gold": q["answer"], **rec}
         save()

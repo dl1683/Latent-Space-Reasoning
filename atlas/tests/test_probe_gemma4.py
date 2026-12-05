@@ -351,3 +351,41 @@ def test_sdpa_repeat_kv_matches_stock_sdpa_across_sliding_window() -> None:
         a = m_ref(input_ids=x, use_cache=False).logits
         b = m_rep(input_ids=x, use_cache=False).logits
     assert float((a - b).abs().max()) < 1e-5
+
+
+def test_uncached_arm_receives_full_prompt_ids_including_docs() -> None:
+    """When cache is None (e.g. A_plus_B_only), run_oracle must feed p['ids'] (with A_i + B_i), never p['suffix']."""
+    tok = P.SmokeTokenizer(4096)
+    pr = P.ChatPrompter(tok, allow_fallback=True)
+    worlds = P.pinned_shards()
+    plan = P.plan_prompts(pr, worlds)
+    p0 = plan["A_plus_B_only"]["prompts"]["2h0.0"]
+    assert len(p0["prefix"]) > 0 and len(p0["ids"]) > len(p0["suffix"])
+    seen: dict[str, list[int]] = {}
+
+    class _SpyCanary:
+        def __init__(self) -> None:
+            self.rt = P._Runtime("cpu")
+            self.deadline = P.Deadline(60.0)
+            self.text_config = P.tiny_gemma4().config
+
+        def prefill(self, ids, _tag):
+            return P.DynamicCache(config=self.text_config)
+
+        def new_cache(self):
+            return P.DynamicCache(config=self.text_config)
+
+        def generate(self, ids, _cache, tag):
+            seen[tag] = list(ids)
+            return {"tokens": [], "stopped": True, "thought": False, "truncated": False, "text": "x"}
+
+    spy = _SpyCanary()
+    orig_vcf = P.verify_cache_fork
+    P.verify_cache_fork = lambda *_a, **_kw: {"passed": True}
+    try:
+        rec = P.new_receipt("smoke_tiny", max_seconds=60.0, per_burst=8, max_new_tokens=6)
+        P.run_oracle(spy, worlds, plan, rec, lambda: None, parity_tol=1e-3)
+    finally:
+        P.verify_cache_fork = orig_vcf
+    assert seen["A_plus_B_only_2h0.0"] == p0["ids"]
+    assert seen["N16/full_corpus_oracle_2h0.0"] == plan["N16/full_corpus_oracle"]["prompts"]["2h0.0"]["suffix"]
