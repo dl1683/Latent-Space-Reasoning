@@ -86,6 +86,17 @@ fingerprint. Attention never reads a cached copy: every request derives its bias
 requests a private clone verified against the custody digest, on the cache-hit path too), so an in-place edit is caught by
 custody (pinned) or the binding digest (unpinned). A finite bias that overflows the query dtype raises ValueError.
 None leaves every digest byte-identical.
+
+Gemma-4 (Gemma4ForCausalLM / Gemma4ForConditionalGeneration text trunk; joint mode, native KV only, finite
+fixed_joint_bias): attached layers must be global (full_attention). Non-shared attached layers are KV *producers*;
+each KV-shared attached layer is a *consumer* of the last non-shared global layer with store_full_length_kv, which must
+also be attached (`kv_producers`, `kv_producer_for`). native_kv is keyed by producers only and validated against
+producer geometry; each producer bank is rotated once (FP32, full_attention RoPE incl. partial/proportional) and the
+SAME (K_mem, V_mem) tensors are aliased to its consumers, so consumer gradients flow back into the producer leaves.
+On an active layer the Gemma wrapper mirrors Gemma4TextAttention.forward: producers update the cache with prompt-only
+(k, v) and publish them to shared_kv_states BEFORE memory is prepended; consumers read prompt-only (k, v) from
+shared_kv_states and never touch the cache; SDPA runs with explicit KV repetition (enable_gqa=False). Active gradient
+checkpointing under memory is rejected (backward replay can run after the request scope resets).
 """
 from __future__ import annotations
 
@@ -94,6 +105,7 @@ import contextvars
 import hashlib
 import inspect
 import threading
+import types
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -150,12 +162,48 @@ def _repeat_kv(x: Tensor, n_rep: int) -> Tensor:
     return x if n_rep == 1 else x.repeat_interleave(n_rep, dim=1)
 
 
-def _decoder_layers(base_model: nn.Module) -> nn.ModuleList:
+def _text_trunk(base_model: nn.Module) -> nn.Module:
+    """Decoder trunk: .model (Qwen3ForCausalLM, Gemma4ForCausalLM), .model.language_model
+    (Gemma4ForConditionalGeneration) or the model itself (Qwen3Model)."""
     inner = getattr(base_model, "model", base_model)
-    layers = getattr(inner, "layers", None)
+    lm = getattr(inner, "language_model", None)
+    return inner if lm is None else lm
+
+
+def _text_config(base_model: nn.Module) -> Any:
+    """Text decoder config (config.text_config for multimodal wrappers, else config itself)."""
+    cfg = base_model.config
+    get = getattr(cfg, "get_text_config", None)
+    return get() if callable(get) else cfg
+
+
+def _decoder_layers(base_model: nn.Module) -> nn.ModuleList:
+    layers = getattr(_text_trunk(base_model), "layers", None)
     if layers is None:
-        raise TypeError("base_model must expose .model.layers (Qwen3ForCausalLM) or .layers (Qwen3Model)")
+        raise TypeError("base_model must expose .model.layers (Qwen3/Gemma4ForCausalLM), "
+                        ".model.language_model.layers (Gemma4ForConditionalGeneration) or .layers (Qwen3Model)")
     return layers
+
+
+def _params(fn: Callable[..., Any]) -> tuple[str, ...]:
+    try:
+        return tuple(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return ()
+
+
+def _is_gemma4_attn(attn: nn.Module) -> bool:
+    """Gemma4TextAttention contract: KV-sharing attributes + shared_kv_states in the CLASS forward signature
+    (the instance forward may be our (*args, **kwargs) dispatcher)."""
+    return (hasattr(attn, "is_kv_shared_layer") and hasattr(attn, "store_full_length_kv")
+            and "shared_kv_states" in _params(type(attn).forward))
+
+
+def _require_rollbackable(past: Any) -> None:
+    if past is not None and (not isinstance(past, DynamicCache) or bool(getattr(past, "offloading", False))):
+        # Also catches caches created inside generate() (e.g. cache_implementation="static"), before update.
+        raise TypeError("joint attention requires a non-offloaded DynamicCache (or past_key_values=None); "
+                        "static/in-place/offloaded caches cannot be rolled back")
 
 
 def _as_batched_kv(x: Any, name: str) -> Tensor:
@@ -766,14 +814,65 @@ def _joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings
     q = attn.q_norm(attn.q_proj(hidden_states).view(shape)).transpose(1, 2)
     k = attn.k_norm(attn.k_proj(hidden_states).view(shape)).transpose(1, 2)
     v = attn.v_proj(hidden_states).view(shape).transpose(1, 2)
-    if past_key_values is not None and not isinstance(past_key_values, DynamicCache):
-        # Also catches caches created inside generate() (e.g. cache_implementation="static"), before update.
-        raise TypeError("joint attention requires DynamicCache (or past_key_values=None); "
-                        "static/in-place caches cannot be rolled back")
+    _require_rollbackable(past_key_values)
     cos, sin = position_embeddings
     q, k = apply_rotary_pos_emb(q, k, cos, sin)
     if past_key_values is not None:
         k, v = past_key_values.update(k, v, attn.layer_idx)
+    return _joint_tail(attn, q, k, v, attention_mask, k_mem, v_mem, g_bias, slot_bias)
+
+
+def _rope_bthd(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """Gemma-4 apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2) on [B, T, H, hd] (same op order)."""
+    return (x * cos.unsqueeze(2)) + (rotate_half(x) * sin.unsqueeze(2))
+
+
+def _gemma4_joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings: tuple[Tensor, Tensor] | None,
+                            attention_mask: Tensor | None, shared_kv_states: Any, past_key_values: Any,
+                            k_mem: Tensor, v_mem: Tensor, g_bias: Tensor | float,
+                            slot_bias: Tensor | None = None) -> tuple[Tensor, None]:
+    """Gemma4TextAttention.forward (transformers 5.12.1) with memory keys prepended inside the same softmax.
+
+    Producers (not is_kv_shared_layer): k_norm + RoPE / v_norm on v_proj(x) (or the raw K when v_proj is None), the
+    cache is updated with the prompt-only (k, v) exactly once, and store_full_length_kv layers publish that prompt-only
+    (k, v) to shared_kv_states BEFORE memory is prepended. Consumers (is_kv_shared_layer) read the prompt-only (k, v)
+    from shared_kv_states[layer_type] and never touch the cache. SDPA uses explicit KV repetition.
+    """
+    if position_embeddings is None:
+        raise ValueError("joint attention needs the donor's position_embeddings")
+    _require_rollbackable(past_key_values)
+    B, T = hidden_states.shape[:2]
+    hd = attn.head_dim
+    cos, sin = position_embeddings
+    q = _rope_bthd(attn.q_norm(attn.q_proj(hidden_states).view(B, T, -1, hd)), cos, sin).transpose(1, 2)
+    if attn.is_kv_shared_layer:
+        if shared_kv_states is None or attn.layer_type not in shared_kv_states:
+            raise ValueError(f"KV-shared layer {attn.layer_idx} found no shared_kv_states[{attn.layer_type!r}]")
+        k, v = shared_kv_states[attn.layer_type]
+        k, v = k.to(q.device), v.to(q.device)
+    else:
+        k_raw = attn.k_proj(hidden_states).view(B, T, -1, hd)
+        v_raw = attn.v_proj(hidden_states).view(B, T, -1, hd) if attn.v_proj is not None else k_raw
+        k = _rope_bthd(attn.k_norm(k_raw), cos, sin).transpose(1, 2)
+        v = attn.v_norm(v_raw).transpose(1, 2)
+        if past_key_values is not None:
+            k, v = past_key_values.update(k, v, attn.layer_idx)
+        if attn.store_full_length_kv:
+            if shared_kv_states is None:
+                raise ValueError(f"KV producer layer {attn.layer_idx} got shared_kv_states=None")
+            shared_kv_states[attn.layer_type] = (k, v)  # prompt-only: memory is never shared through the donor dict
+    return _joint_tail(attn, q, k, v, attention_mask, k_mem, v_mem, g_bias, slot_bias, explicit_repeat=True)
+
+
+def _joint_tail(attn: nn.Module, q: Tensor, k: Tensor, v: Tensor, attention_mask: Tensor | None, k_mem: Tensor,
+                v_mem: Tensor, g_bias: Tensor | float, slot_bias: Tensor | None = None,
+                explicit_repeat: bool = False) -> tuple[Tensor, None]:
+    """Shared joint softmax over [K_mem ; K_self] given rotated q [B, H, T_q, hd] and prompt (k, v) [B, H_kv, T_k, hd].
+
+    explicit_repeat (Gemma-4, or any head_dim > 128 GQA layer): repeat KV to H heads and call SDPA with
+    enable_gqa=False (fused backends reject native GQA at head_dim 512); otherwise SDPA enable_gqa.
+    """
+    B = q.shape[0]
     H, T_q, T_k = q.shape[1], q.shape[2], k.shape[2]
     if k_mem.shape[0] not in (1, B):
         raise ValueError(f"memory batch {k_mem.shape[0]} != query batch {B}")
@@ -808,8 +907,14 @@ def _joint_attention(attn: nn.Module, hidden_states: Tensor, position_embeddings
         self_mask = _joint_self_mask(attention_mask, q, T_q, T_k).expand(B, H, T_q, T_k)
         mem_mask = g_bias.to(device=q.device, dtype=q.dtype).view(1, H, 1, 1).expand(B, H, T_q, M)
         joint_mask = torch.cat([mem_mask, self_mask], dim=-1)
-    o = F.scaled_dot_product_attention(q, k_cat, v_cat, attn_mask=joint_mask, dropout_p=0.0, is_causal=False,
-                                       scale=attn.scaling, enable_gqa=bool(H != k_cat.shape[1]))
+    if explicit_repeat or (int(attn.head_dim) > 128 and H != k_cat.shape[1]):
+        n_rep = H // k_cat.shape[1]
+        k_cat, v_cat = _repeat_kv(k_cat, n_rep), _repeat_kv(v_cat, n_rep)
+        o = F.scaled_dot_product_attention(q, k_cat, v_cat, attn_mask=joint_mask, dropout_p=0.0, is_causal=False,
+                                           scale=attn.scaling, enable_gqa=False)
+    else:
+        o = F.scaled_dot_product_attention(q, k_cat, v_cat, attn_mask=joint_mask, dropout_p=0.0, is_causal=False,
+                                           scale=attn.scaling, enable_gqa=bool(H != k_cat.shape[1]))
     o = o.transpose(1, 2).reshape(B, T_q, -1).contiguous()
     return attn.o_proj(o), None
 
@@ -900,17 +1005,28 @@ class GatedLatentReader(nn.Module):
                 raise ValueError("fixed_joint_bias replaces the trainable g_bias; leave joint_bias_init at 0.0")
         self._fixed_joint_bias = None if fixed_joint_bias is None else float(fixed_joint_bias)
         self.attachment_mode, self.memory_rope_mode = attachment_mode, memory_rope_mode
-        cfg = base_model.config
+        cfg = _text_config(base_model)
         self.base_model = base_model
         base_model.requires_grad_(False)
         L = int(cfg.num_hidden_layers)
         self.attach_layers = _validate_layers(default_attach_layers(L) if attach_layers is None else attach_layers, L)
         self.d_atlas = int(d_atlas)
         layers = _decoder_layers(base_model)
+        self._gemma4 = any(_is_gemma4_attn(layers[l].self_attn) for l in self.attach_layers)
+        if self._gemma4:
+            if not joint:
+                raise ValueError("Gemma-4 support is attachment_mode='joint' only (native KV)")
+            if fixed_joint_bias is None:
+                raise ValueError("Gemma-4 joint mode needs a finite fixed_joint_bias (e.g. 0.0); "
+                                 "a trainable g_bias is out of scope for this port")
         if joint:
-            sliding = [l for l in self.attach_layers if getattr(layers[l].self_attn, "sliding_window", None) is not None]
+            sliding = [l for l in self.attach_layers
+                       if getattr(layers[l].self_attn, "sliding_window", None) is not None
+                       or getattr(layers[l].self_attn, "layer_type", None) == "sliding_attention"]
             if sliding:
                 raise ValueError(f"attachment_mode='joint' does not support sliding-window layers {sliding}")
+        self._kv_producer_for = self._producer_map(layers)
+        self._kv_producers = tuple(sorted(set(self._kv_producer_for.values())))
         ref = next(base_model.parameters())
         self.adapters = nn.ModuleDict({
             str(l): DonorCrossAttentionAdapter(d_atlas, cfg.hidden_size, cfg.num_attention_heads, use_role_embed,
@@ -933,6 +1049,37 @@ class GatedLatentReader(nn.Module):
             entry = (self._owner, l, self._make_joint_handler(l, attn))
             _push_joint_reader(attn, entry)
             self._wrapped.append((attn, entry))
+
+    def _producer_map(self, layers: nn.ModuleList) -> dict[int, int]:
+        """{attached layer: the layer whose K/V it reads}; identity except Gemma-4 KV-shared consumers, which map to the
+        last non-shared layer of their type with store_full_length_kv (it must be attached too: fail closed)."""
+        out: dict[int, int] = {}
+        for l in self.attach_layers:
+            attn = layers[l].self_attn
+            if not (_is_gemma4_attn(attn) and attn.is_kv_shared_layer):
+                out[l] = l
+                continue
+            src = [j for j in range(l) if _is_gemma4_attn(layers[j].self_attn)
+                   and not layers[j].self_attn.is_kv_shared_layer and layers[j].self_attn.store_full_length_kv
+                   and layers[j].self_attn.layer_type == attn.layer_type]
+            if not src:
+                raise ValueError(f"KV-shared layer {l} has no store_full_length_kv producer of type {attn.layer_type!r}")
+            if src[-1] not in self.attach_layers:
+                raise ValueError(f"KV-shared layer {l} reads producer layer {src[-1]}, which is not attached; "
+                                 f"attach it too (attach_layers={self.attach_layers})")
+            out[l] = src[-1]
+        return out
+
+    @property
+    def kv_producers(self) -> tuple[int, ...]:
+        """Sorted attached layers that own K/V (native_kv keys); every attached layer for Qwen3."""
+        return self._kv_producers
+
+    @property
+    def kv_producer_for(self) -> Mapping[int, int]:
+        """Read-only {attached layer: producer layer} (identity for producers; Gemma-4 KV-shared consumers map to
+        their store_full_length_kv producer)."""
+        return types.MappingProxyType(self._kv_producer_for)
 
     # -- hook ---------------------------------------------------------------
     def _make_hook(self, layer_idx: int):
@@ -959,12 +1106,16 @@ class GatedLatentReader(nn.Module):
     def _make_joint_handler(self, layer_idx: int, attn: nn.Module):
         """Joint-attention body for this reader at `layer_idx`; called by the shared dispatcher when active."""
         key = str(layer_idx)
-        names = ("hidden_states", "position_embeddings", "attention_mask", "past_key_values")
+        gemma4 = _is_gemma4_attn(attn)
+        # Gemma-4's 4th positional argument is shared_kv_states (past_key_values is 5th).
+        names = (("hidden_states", "position_embeddings", "attention_mask", "shared_kv_states", "past_key_values")
+                 if gemma4 else ("hidden_states", "position_embeddings", "attention_mask", "past_key_values"))
+        body = _gemma4_joint_attention if gemma4 else _joint_attention
         fixed = self.fixed_joint_bias
 
         def handler(kv: tuple[Tensor, Tensor], args: tuple, kwargs: dict, slot_bias: Tensor | None = None) -> Any:
             got = [kwargs[n] if n in kwargs else (args[i] if i < len(args) else None) for i, n in enumerate(names)]
-            return _joint_attention(attn, *got, *kv, self.adapters[key].g_bias if fixed is None else fixed, slot_bias)
+            return body(attn, *got, *kv, self.adapters[key].g_bias if fixed is None else fixed, slot_bias)
 
         return handler
 
@@ -1012,13 +1163,23 @@ class GatedLatentReader(nn.Module):
         for t, name in ((g, "global_slots"), (w, "witness_slots")):
             if t is not None and t.shape[-1] != self.d_atlas:
                 raise ValueError(f"{name} last dim {t.shape[-1]} != d_atlas {self.d_atlas}")
+        if self._gemma4 and (g is not None or w is not None):
+            raise ValueError("Gemma-4 joint support is native-KV-only: bridged global_slots / witness_slots are "
+                             "out of scope for this port")
         nkv = _normalize_native_kv(n0)
         if nkv is not None:
-            cfg, layers = self.base_model.config, _decoder_layers(self.base_model)
+            cfg, layers = _text_config(self.base_model), _decoder_layers(self.base_model)
             for l, (k, _v) in nkv.items():
                 if l not in self.attach_layers:
                     raise ValueError(f"native_kv layer {l} not in attach_layers {self.attach_layers}")
-                hkv, hd = int(cfg.num_key_value_heads), int(layers[l].self_attn.head_dim)
+                if l not in self._kv_producers:
+                    raise ValueError(f"native_kv layer {l} is a KV-shared consumer of producer "
+                                     f"{self._kv_producer_for[l]}; key native_kv by producers {self._kv_producers}")
+                attn = layers[l].self_attn
+                hd = int(attn.head_dim)
+                # Gemma-4: producer geometry from the module itself (k_proj rows), which follows the donor's own
+                # attention_k_eq_v / num_global_key_value_heads rule exactly.
+                hkv = int(attn.k_proj.out_features) // hd if _is_gemma4_attn(attn) else int(cfg.num_key_value_heads)
                 if k.shape[1] != hkv or k.shape[3] != hd:
                     raise ValueError(f"native_kv[{l}] shape {tuple(k.shape)} needs H_kv={hkv}, head_dim={hd}")
         pos, plen = _normalize_positions(*p0)
@@ -1061,10 +1222,12 @@ class GatedLatentReader(nn.Module):
 
     def _place_memory(self, kv: dict[int, tuple[Tensor, Tensor]], pos: Tensor | None, plen: int | None
                       ) -> dict[int, tuple[Tensor, Tensor]]:
-        """Joint mode: rotate each layer's K_mem to slot_positions - prefix_len (default -M..-1); 'none' keeps it.
+        """Joint mode: rotate each producer's K_mem to slot_positions - prefix_len (default -M..-1); 'none' keeps it.
 
-        One FP32 (cos, sin) per unique (device, M) geometry (positions are fixed for the call), shared by every
-        layer; the rotation runs in FP32 and casts once back to K's dtype.
+        One FP32 (cos, sin) per unique (device, M, layer_type) geometry (positions are fixed for the call), shared by
+        every layer; the rotation runs in FP32 and casts once back to K's dtype. When the rotary embedding takes a
+        layer_type (Gemma-4) the producer's own layer_type selects its RoPE (full_attention: proportional / partial).
+        Each KV-shared consumer then receives the SAME rotated (K_mem, V_mem) tensors as its producer (no copy).
         """
         if pos is not None:
             pos, plen = _normalize_positions(pos, plen)  # re-validated on the exact tensor used (fail closed)
@@ -1074,23 +1237,32 @@ class GatedLatentReader(nn.Module):
             if pos is not None and pos.dim() == 2 and pos.shape[0] not in (1, k.shape[0]) and k.shape[0] != 1:
                 raise ValueError(f"slot_positions batch {pos.shape[0]} does not broadcast with memory batch {k.shape[0]}")
         if self.memory_rope_mode == "none":
-            return kv
-        rot = getattr(self.base_model, "model", self.base_model).rotary_emb
+            return self._alias_consumers(kv)
+        rot = _text_trunk(self.base_model).rotary_emb
+        typed = "layer_type" in _params(type(rot).forward)
+        layers = _decoder_layers(self.base_model) if typed else None
         out: dict[int, tuple[Tensor, Tensor]] = {}
-        geom: dict[tuple[torch.device, int], tuple[Tensor, Tensor]] = {}
+        geom: dict[tuple[torch.device, int, str | None], tuple[Tensor, Tensor]] = {}
         for l, (k, v) in kv.items():
             M = int(k.shape[2])
-            cs = geom.get((k.device, M))
+            lt = getattr(layers[l].self_attn, "layer_type", None) if typed else None
+            cs = geom.get((k.device, M, lt))
             if cs is None:
                 p = (torch.arange(M, device=k.device) - M if pos is None
                      else pos.to(device=k.device, dtype=torch.long) - int(plen))
                 p = p.view(1, M) if p.dim() == 1 else p
                 # FP32 dummy x: rotary_emb returns FP32 cos/sin [Bp, M, hd]; negative positions are plain angles.
-                cos, sin = rot(torch.empty(1, dtype=torch.float32, device=k.device), p)
-                cs = geom[(k.device, M)] = (cos.float().unsqueeze(1), sin.float().unsqueeze(1))
+                dummy = torch.empty(1, dtype=torch.float32, device=k.device)
+                cos, sin = rot(dummy, p) if lt is None else rot(dummy, p, layer_type=lt)
+                cs = geom[(k.device, M, lt)] = (cos.float().unsqueeze(1), sin.float().unsqueeze(1))
             kf = k.float()
             out[l] = ((kf * cs[0] + rotate_half(kf) * cs[1]).to(k.dtype), v)
-        return out
+        return self._alias_consumers(out)
+
+    def _alias_consumers(self, kv: dict[int, tuple[Tensor, Tensor]]) -> dict[int, tuple[Tensor, Tensor]]:
+        """Give every attached KV-shared consumer its producer's exact (K_mem, V_mem) tensors (identity for Qwen3)."""
+        extra = {c: kv[p] for c, p in self._kv_producer_for.items() if c != p and p in kv and c not in kv}
+        return {**kv, **extra} if extra else kv
 
     def _verified_bias(self, cache: PreparedMemoryCache) -> Tensor | None:
         """This request's attention bias, derived from `cache.slot_bias` itself (never a cached copy): a private clone,
@@ -1245,11 +1417,16 @@ class GatedLatentReader(nn.Module):
             self._check_kv_binding(past, None)
             with self.memory_scope(None):
                 return call(fn)
+        if torch.is_grad_enabled() and any(getattr(m, "gradient_checkpointing", False) is True
+                                           for m in self.base_model.modules()):
+            raise ValueError("gradient checkpointing is active on the donor: its backward recompute can replay "
+                             "attention after the memory scope resets; disable it to train under memory")
         with self.memory_scope(memory) as cache:
-            if (past is not None and not isinstance(past, DynamicCache)
+            if (past is not None and (not isinstance(past, DynamicCache) or bool(getattr(past, "offloading", False)))
                     and (cache.live_custody or self.attachment_mode == "joint")):
-                raise TypeError("live custody and joint mode require DynamicCache (or past_key_values=None); "
-                                "static/in-place caches are unsupported (no exact rollback)")
+                raise TypeError("live custody and joint mode require a non-offloaded DynamicCache (or "
+                                "past_key_values=None); static/in-place/offloaded caches are unsupported "
+                                "(no exact rollback)")
             # Digest only when a cache is involved: cache-free scoring never hashes slot bytes.
             binding = (self._binding_digest(cache), cache.custody_key) if self._needs_binding(call, past, cache) else None
             self._check_kv_binding(past, binding)  # after the type guard: a bound StaticCache still TypeErrors
@@ -1295,7 +1472,7 @@ def capture_kv_inputs(reader: GatedLatentReader, input_ids: Tensor, attention_ma
     thermal guard check + breather) runs after every batch.
     """
     layers = _decoder_layers(reader.base_model)
-    trunk = getattr(reader.base_model, "model", reader.base_model)
+    trunk = _text_trunk(reader.base_model)
     device = next(reader.base_model.parameters()).device
     input_ids = input_ids.to(device)
     mask = torch.ones_like(input_ids) if attention_mask is None else attention_mask.to(device)
@@ -1363,16 +1540,69 @@ def fit_wsp_bridge(reader: GatedLatentReader, calib_atlas_vecs: Tensor, calib_in
 
 
 @torch.no_grad()
+def _capture_producer_prerope_kv(reader: GatedLatentReader, ids: Tensor, mask: Tensor | None,
+                                 chunk_size: int | None = None) -> dict[int, tuple[Tensor, Tensor]]:
+    """The ONE producer capture path: post-k_norm pre-RoPE K and the donor's V ({l: ([B, H_kv, T, hd]) x 2}) at
+    reader.kv_producers, from temporary hooks on self_attn.k_norm and v_proj (Qwen3) / v_norm (Gemma-4: its input is
+    v_proj(x), or the raw K when v_proj is None, so tied K/V is covered). Runs the text trunk on input_ids (Gemma-4
+    per-layer inputs are built exactly as in a stock forward) with memory cleared, never lm_head. chunk_size runs a
+    chunked prefill into DynamicCache(config=text_config) (unpadded rows only); hooks capture each chunk."""
+    layers, trunk = _decoder_layers(reader.base_model), _text_trunk(reader.base_model)
+    B, T = ids.shape
+    got: dict[int, dict[str, list[Tensor]]] = {l: {"k": [], "v": []} for l in reader.kv_producers}
+
+    def make(l: int, kind: str):
+        def hook(_m: nn.Module, _a: tuple, out: Tensor) -> None:
+            got[l][kind].append(out.detach())
+        return hook
+
+    handles = []
+    try:
+        for l in reader.kv_producers:
+            attn = layers[l].self_attn
+            handles.append(attn.k_norm.register_forward_hook(make(l, "k")))
+            v_mod = attn.v_norm if _is_gemma4_attn(attn) else attn.v_proj
+            handles.append(v_mod.register_forward_hook(make(l, "v")))
+        with reader.memory_scope(None):
+            if chunk_size is None:
+                trunk(input_ids=ids, attention_mask=mask, use_cache=False)
+            else:
+                if int(chunk_size) < 1:
+                    raise ValueError("chunk_size must be >= 1 or None")
+                if mask is not None and not bool(mask.bool().all()):
+                    raise ValueError("chunked capture supports unpadded rows only")
+                cache = DynamicCache(config=_text_config(reader.base_model))
+                for s in range(0, T, int(chunk_size)):
+                    trunk(input_ids=ids[:, s:s + int(chunk_size)], past_key_values=cache, use_cache=True)
+                if cache.get_seq_length() != T:
+                    raise RuntimeError(f"chunked prefill logical length {cache.get_seq_length()} != {T}")
+    finally:
+        for h in handles:
+            h.remove()
+    full: dict[int, tuple[Tensor, Tensor]] = {}
+    for l in reader.kv_producers:
+        hd = layers[l].self_attn.head_dim
+        k = torch.cat(got[l]["k"], 1) if len(got[l]["k"]) > 1 else got[l]["k"][0]  # [B, T, Hkv, hd]
+        v = torch.cat(got[l]["v"], 1) if len(got[l]["v"]) > 1 else got[l]["v"][0]  # [B, T, Hkv(*hd)]
+        if k.shape[1] != T or v.shape[1] != T:
+            raise RuntimeError(f"layer {l}: captured {k.shape[1]} / {v.shape[1]} tokens, expected {T}")
+        full[l] = (k.transpose(1, 2), v.view(B, T, -1, hd).transpose(1, 2))  # -> [B, Hkv, T, hd]
+    return full
+
+
+@torch.no_grad()
 def extract_attached_prerope_kv(
     reader: GatedLatentReader, input_ids: Tensor, attention_mask: Tensor | None = None, *,
     keep_slots: int | None = 16, sink_tokens: int = 0, pinned_positions: Tensor | Sequence[int] | None = None,
-    with_prefix_len: bool = False,
+    with_prefix_len: bool = False, chunk_size: int | None = None,
 ) -> tuple[dict[int, tuple[Tensor, Tensor]], Tensor] | tuple[dict[int, tuple[Tensor, Tensor]], int, Tensor]:
-    """Donor post-k_norm / pre-RoPE K and v_proj V at reader.attach_layers -> ({l: (K, V)}, positions).
+    """Donor post-k_norm / pre-RoPE K and V (v_proj on Qwen3, v_norm on Gemma-4) at reader.kv_producers
+    -> ({l: (K, V)}, positions).
 
     K, V are [B, H_kv, S, head_dim] (ready for LatentMemoryInput.native_kv); positions is [B, S] long,
     ascending column indices into input_ids. Runs only the decoder trunk (never lm_head, use_cache=False,
-    no RoPE round trip) with memory cleared, via temporary hooks on self_attn.k_norm / v_proj.
+    no RoPE round trip) with memory cleared, via _capture_producer_prerope_kv (chunk_size: chunked hybrid-cache
+    prefill through the same hooks). Gemma-4 KV-shared consumers are never keyed (they alias their producer).
 
     Positions are column indices of input_ids ([T] or [B, T]); padding (attention_mask == 0) is never kept.
     Selection, per row:
@@ -1385,8 +1615,6 @@ def extract_attached_prerope_kv(
     with_prefix_len=True returns (kv, prefix_len, positions) for joint-mode memory: prefix_len is the full
     original prefix length M (every row needs the same M valid tokens with no left padding, so column == position).
     """
-    layers = _decoder_layers(reader.base_model)
-    trunk = getattr(reader.base_model, "model", reader.base_model)
     device = next(reader.base_model.parameters()).device
     ids = input_ids.unsqueeze(0) if input_ids.dim() == 1 else input_ids
     if ids.dim() != 2:
@@ -1408,30 +1636,11 @@ def extract_attached_prerope_kv(
     if not 0 <= int(sink_tokens) <= (int(keep_slots) if keep_slots is not None else T):
         raise ValueError("sink_tokens must be in [0, keep_slots]")
 
-    got: dict[int, dict[str, Tensor]] = {l: {} for l in reader.attach_layers}
-
-    def make(l: int, kind: str):
-        def hook(_m: nn.Module, _a: tuple, out: Tensor) -> None:
-            got[l][kind] = out.detach()
-        return hook
-
-    handles = []
-    try:
-        for l in reader.attach_layers:
-            attn = layers[l].self_attn
-            handles.append(attn.k_norm.register_forward_hook(make(l, "k")))
-            handles.append(attn.v_proj.register_forward_hook(make(l, "v")))
-        with reader.memory_scope(None):
-            trunk(input_ids=ids, attention_mask=mask, use_cache=False)
-    finally:
-        for h in handles:
-            h.remove()
-    full: dict[int, tuple[Tensor, Tensor]] = {}
-    for l in reader.attach_layers:
-        hd = layers[l].self_attn.head_dim
-        k = got[l]["k"].transpose(1, 2)                                   # [B, T, Hkv, hd] -> [B, Hkv, T, hd]
-        v = got[l]["v"].view(B, T, -1, hd).transpose(1, 2)                # [B, T, Hkv*hd] -> [B, Hkv, T, hd]
-        full[l] = (k, v)
+    if reader._gemma4 and pinned_positions is None and keep_slots is not None and int(keep_slots) < T:
+        # v_norm is an unscaled RMSNorm: every token's V-norm is identical, so V-norm salience ranking is arbitrary.
+        raise ValueError("Gemma-4 extraction needs keep_slots=None (or >= T) or pinned_positions: "
+                         "V-norm salience is constant after v_norm")
+    full = _capture_producer_prerope_kv(reader, ids, mask, chunk_size)
 
     if pinned_positions is None and attention_mask is None and (keep_slots is None or int(keep_slots) >= T):
         # Every column is a valid token and every one is kept: no salience ranking, no index build, no gather

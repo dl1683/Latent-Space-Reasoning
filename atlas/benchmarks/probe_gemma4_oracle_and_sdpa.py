@@ -31,9 +31,23 @@ every burst, bursts of 8 probes, a watchdog check before every forward, breathe 
 --max-seconds wall deadline (clock starts at launch, model load included) enforced through deadline-aware cooldowns.
 The receipt is an atomic JSON written per stage with completed / incomplete_reason kept apart from accuracy.
 
+Stage 0 (--stage0-global-gate, same pinned N=16 world / chat template / stop IDs / hybrid cache / guards): joint-mode
+GatedLatentReader on every global layer of the stock donor (native producer KV only, fixed_joint_bias=0.0,
+memory_rope_mode="negative"). Qualifying pairs come from --canary-receipt (N16 world hash must match the pin) or are
+recomputed with run_oracle on N16. Check 1: reader(ids, memory=None) vs the untouched donor, max |logit diff| == 0.0.
+Check 2: stock [prefix + suffix] with every SLIDING layer's suffix-to-prefix edges blocked (global layers and all other
+sliding edges stock, no spacer) vs suffix-only injection of the full-corpus producer pre-RoPE KV (prefix_len = full
+prefix): suffix logits + 4 greedy decodes (FP32 <= 1e-4, BF16 <= 1.5, exact greedy match). Check 3: all 32 held-out
+2-hop probes under global_only_injected, masked_stock_sliding_blocked (cache-free cross-check) and wrong_bank_control
+(B_corpus_only bank, identical suffix IDs); x/16 pairs, x/|qualifying| pairs and probe EM per arm; PASS needs Checks 1-2
+and >= 10/16 pairs (both templates) for global_only_injected. --smoke-tiny exits 0 on completion + Checks 1-2 (a random
+tiny donor cannot pass the recall floor).
+
 Usage:
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --smoke-tiny [--out data_local/probe_gemma4_smoke.json]
   python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --device cuda [--max-seconds 240]
+  python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --stage0-global-gate --smoke-tiny [--out ...]
+  python -m atlas.benchmarks.probe_gemma4_oracle_and_sdpa --stage0-global-gate --device cuda [--canary-receipt R.json]
 """
 from __future__ import annotations
 
@@ -68,6 +82,7 @@ from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer, check_load_hea
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_REPO, E4B_REPO = "google--gemma-4-E2B-it", "google--gemma-4-E4B-it"
 DEFAULT_OUT = ROOT / "data_local/probe_gemma4_oracle_and_sdpa.json"
+DEFAULT_STAGE0_OUT = ROOT / "data_local/probe_gemma4_stage0_global_gate.json"
 EXPECTED_ATTN = {"E2B": {"H_q": 8, "H_kv": 1, "head_dim": 512, "scale": 1.0},
                  "E4B": {"H_q": 8, "H_kv": 2, "head_dim": 512, "scale": 1.0}}
 SDPA_SHAPES = ((64, 17, 0), (256, 17, 0), (256, 1, 8), (256, 512, 0))  # (M, T_q, decode_cache_tokens)
@@ -832,6 +847,288 @@ def run_oracle(c: Canary, worlds: Mapping[int, Mapping[str, Any]], plan: Mapping
         save()
 
 
+# --------------------------------------------------------------------------- Stage 0: masked-stock global-only gate
+
+
+STAGE0_SCHEMA = "gemma4_stage0_global_gate/v1"
+STAGE0_WORLD_SHA256 = "20214f15e44e586b9be9984921124f8f5a0ad2d69a8a79ed0a9c593a15711a70"  # canary N16 world (seed 99)
+STAGE0_PREFIX_TOKENS = 942  # canary N16 full-corpus prefix under the real E2B chat template
+STAGE0_PARITY_TOL = {"float32": 1e-4, "bfloat16": 1.5}
+STAGE0_ARMS = ("global_only_injected", "masked_stock_sliding_blocked", "wrong_bank_control")
+FULL_KEY, BANK_B_KEY = "N16/full_corpus_oracle", "N16/B_corpus_only"
+
+
+class ReaderCanary(Canary):
+    """Canary whose forward runs suffix-only through a GatedLatentReader with `memory` (a PreparedMemoryCache) and
+    DynamicCache(config=text_config); generate / teacher_forced / guards are inherited unchanged."""
+
+    def __init__(self, model: Any, reader: Any, memory: Any, prompter: ChatPrompter, **kw: Any) -> None:
+        super().__init__(model, prompter, **kw)
+        self.reader, self.memory = reader, memory
+
+    def fwd(self, x: torch.Tensor, cache: DynamicCache) -> torch.Tensor:
+        with _sdpa_ctx(self.backends):
+            return self.reader(input_ids=x, past_key_values=cache, use_cache=True, logits_to_keep=1,
+                               memory=self.memory).logits[:, -1]
+
+
+class MaskedStockCanary(Canary):
+    """Stock [prefix + suffix] with sliding suffix-to-prefix edges blocked (sliding_suffix_blocked). Cache-free: every
+    step is one full forward over the growing sequence, kept on device (no per-token host sync)."""
+
+    def __init__(self, model: Any, prefix: Sequence[int], prompter: ChatPrompter, **kw: Any) -> None:
+        super().__init__(model, prompter, **kw)
+        self.prefix = list(prefix)
+
+    def full_logits(self, x: torch.Tensor, keep: int) -> torch.Tensor:
+        with _sdpa_ctx(self.backends), sliding_suffix_blocked(self.model, len(self.prefix)):
+            return self.model(input_ids=x, use_cache=False, logits_to_keep=keep).logits
+
+    @torch.no_grad()
+    def decode(self, ids: Sequence[int], cache: Any, tag: str) -> list[int]:
+        x, out = self._ids(self.prefix + list(ids)), []
+        for t in range(self.max_new):
+            self.deadline.check(f"{tag}_fwd{t}")
+            if t > 0 and t % DECODE_BREATHE_EVERY == 0:
+                if self.rt.guard is not None:
+                    deadline_breathe(self.rt, f"{tag}_pace{t}", self.deadline)
+                if bool(torch.isin(torch.cat(out, 1), self._stop_t).any()):
+                    break
+            if t == 0:
+                deadline_admit(self.rt, f"{tag}_prompt", self.deadline)
+            else:
+                _check(self.rt, f"{tag}_fwd{t}")
+            nxt = self.full_logits(x, 1)[:, -1].argmax(-1, keepdim=True)
+            out.append(nxt)
+            x = torch.cat([x, nxt], 1)
+        return torch.cat(out, 1)[0].tolist()
+
+
+def load_canary_qualifying(path: Path) -> dict[str, Any]:
+    """Qualifying N16 pairs from a canary receipt; `completed` is not required, the N16 world hash is."""
+    r = json.loads(Path(path).read_text(encoding="utf-8"))
+    sha = ((r.get("world") or {}).get("N16") or {}).get("world_sha256")
+    if sha != STAGE0_WORLD_SHA256:
+        raise CanaryIncomplete(f"canary receipt N16 world_sha256 {sha!r} != pinned {STAGE0_WORLD_SHA256}")
+    per_pair = ((r.get("accuracy") or {}).get("N16") or {}).get("per_pair")
+    if not per_pair or len(per_pair) != N_SCORED:
+        raise CanaryIncomplete(f"canary receipt has no complete N16 per_pair scores ({path})")
+    return {"source": f"canary_receipt:{path}", "pairs": sorted(int(k) for k, v in per_pair.items() if v),
+            "canary_completed": bool(r.get("completed")), "canary_verdict": r.get("verdict")}
+
+
+def compute_canary_qualifying(c: Canary, w16: Mapping[str, Any], plan: Mapping[str, Mapping[str, Any]],
+                              *, parity_tol: float) -> dict[str, Any]:
+    """Qualifying N16 pairs by re-running the canary oracle (run_oracle) on the N16 shard only."""
+    sub = new_receipt("stage0_qualifying", max_seconds=c.deadline.max_seconds, per_burst=PER_BURST,
+                      max_new_tokens=c.max_new)
+    run_oracle(c, {N_SCORED: w16}, plan, sub, lambda: None, parity_tol=parity_tol)
+    acc = sub["accuracy"][f"N{N_SCORED}"]
+    return {"source": "computed_run_oracle_N16", "pairs": sorted(int(k) for k, v in acc["per_pair"].items() if v),
+            "canary_qualifying": acc["qualifying"], "cache_fork_passed": sub["cache_fork"]["passed"],
+            "arms": acc["arms"]}
+
+
+def score_stage0(probes: Sequence[Mapping[str, Any]], arm_recs: Mapping[str, Mapping[str, Any]],
+                 qualifying: Sequence[int], floor: int = PASS_FLOOR) -> dict[str, Any]:
+    """Per arm: pairs with BOTH held-out 2-hop templates hit (EM 1, no thought/truncation flag) as x/16 and within the
+    pinned qualifying set as x/|Q|, plus 32-probe EM (raw answer_em) and hit counts. Gate: global_only >= floor/16."""
+    qual = set(int(p) for p in qualifying)
+    out: dict[str, Any] = {"n_qualifying": len(qual), "pass_floor": floor, "arms": {}}
+    for arm, recs in arm_recs.items():
+        by_pair: dict[int, list[bool]] = {}
+        done = [(recs.get(q["id"]), q) for q in probes]
+        for rec, q in done:
+            by_pair.setdefault(q["pair"], []).append(positive_hit(rec, q["answer"]))
+        pairs = sorted(p for p, hits in by_pair.items() if all(hits))
+        scored = [(r, q) for r, q in done if r is not None]
+        out["arms"][arm] = {"pairs_x16": len(pairs), "pairs_x_qualifying": len(qual & set(pairs)), "pairs": pairs,
+                            "n_probes": len(scored), "probe_hits": sum(positive_hit(r, q["answer"]) for r, q in scored),
+                            "probe_em": (sum(answer_em(r["text"], q["answer"]) for r, q in scored) / len(scored))
+                            if scored else None,
+                            "thought": sum(r["thought"] for r, _ in scored),
+                            "truncated": sum(r["truncated"] for r, _ in scored)}
+    g = out["arms"].get("global_only_injected")
+    out["passed"] = bool(g is not None and g["n_probes"] == len(probes) and g["pairs_x16"] >= floor)
+    return out
+
+
+def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mapping[str, Mapping[str, Any]],
+               receipt: dict[str, Any], save: Callable[[], None], *, rt: Any, deadline: Deadline, stop_ids: set[int],
+               thought_ids: set[int], max_new_tokens: int, infer_backends: Sequence[str] | None, parity_tol: float,
+               canary_parity_tol: float, canary_receipt: Path | None = None, pin_prefix_tokens: bool = False,
+               per_burst: int = PER_BURST, steps: int = PARITY_DECODE_STEPS) -> None:
+    """Stage 0 on the pinned N=16 world (shared by --smoke-tiny and CUDA): qualifying set, Check 1 (memory=None bit
+    identity), Check 2 (masked-stock sliding-blocked [prefix + suffix] vs suffix-only global-KV injection: suffix logits
+    + `steps` greedy decodes), Check 3 (2-hop recall: global_only_injected / masked_stock_sliding_blocked /
+    wrong_bank_control). Receipt saved after every stage."""
+    from atlas.benchmarks.eval_distilled_kv_compose import world_sha256 as _wsha
+    from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_attached_prerope_kv
+
+    sha = _wsha(w16)
+    if sha != STAGE0_WORLD_SHA256:
+        raise CanaryIncomplete(f"N16 world_sha256 {sha} != pinned {STAGE0_WORLD_SHA256}")
+    probes = scored_probes(w16)
+    prefix, prefix_b = plan[FULL_KEY]["prefix"], plan[BANK_B_KEY]["prefix"]
+    if pin_prefix_tokens and len(prefix) != STAGE0_PREFIX_TOKENS:
+        raise PrefixAlignmentError(f"N16 full-corpus prefix {len(prefix)} tokens != pinned {STAGE0_PREFIX_TOKENS}")
+    for q in probes:  # wrong-bank control: identical suffix IDs, only the memory differs
+        if plan[BANK_B_KEY]["prompts"][q["id"]]["suffix"] != plan[FULL_KEY]["prompts"][q["id"]]["suffix"]:
+            raise PrefixAlignmentError(f"{q['id']}: B_corpus_only suffix IDs differ from the full-corpus suffix")
+    kw = dict(rt=rt, deadline=deadline, stop_ids=stop_ids, thought_ids=thought_ids, max_new_tokens=max_new_tokens,
+              infer_backends=infer_backends)
+    stock = Canary(model, pr, **kw)
+    receipt["qualifying"] = (load_canary_qualifying(canary_receipt) if canary_receipt is not None
+                             else compute_canary_qualifying(stock, w16, plan, parity_tol=canary_parity_tol))
+    save()
+
+    p0 = plan[FULL_KEY]["prompts"][probes[0]["id"]]
+    S = len(p0["suffix"])
+    with torch.no_grad(), guarded_burst(rt, "check1_stock", deadline):
+        deadline_admit(rt, "check1_stock_fwd", deadline)
+        with _sdpa_ctx(stock.backends):
+            base = model(input_ids=stock._ids(p0["ids"]), use_cache=False, logits_to_keep=S).logits.float()
+    layers = global_layers(model)
+    reader = GatedLatentReader(model, 1, attach_layers=layers, attachment_mode="joint", memory_rope_mode="negative",
+                               fixed_joint_bias=0.0).eval()
+    try:
+        with torch.no_grad(), guarded_burst(rt, "check1_reader", deadline):
+            deadline_admit(rt, "check1_reader_fwd", deadline)
+            with _sdpa_ctx(stock.backends):
+                got = reader(input_ids=stock._ids(p0["ids"]), use_cache=False, logits_to_keep=S,
+                             memory=None).logits.float()
+        d1 = float((got - base).abs().max())
+        receipt["check1_memory_none"] = {"positions": S, "max_abs_logit_diff": d1, "passed": d1 == 0.0}
+        receipt["config"].update({"attach_layers": list(layers), "kv_producers": list(reader.kv_producers),
+                                  "kv_producer_for": {str(k): v for k, v in reader.kv_producer_for.items()},
+                                  "memory_rope_mode": "negative", "fixed_joint_bias": 0.0,
+                                  "prefix_len": len(prefix), "wrong_bank_prefix_len": len(prefix_b)})
+        del base, got
+        save()
+
+        banks = {}
+        for name, ids in (("full", prefix), ("wrong_bank_B_corpus_only", prefix_b)):
+            with guarded_burst(rt, f"extract_{name}", deadline):
+                deadline_admit(rt, f"extract_{name}_fwd", deadline)
+                with _sdpa_ctx(stock.backends):
+                    kv, M, sel = extract_attached_prerope_kv(reader, stock._ids(ids), keep_slots=None,
+                                                             with_prefix_len=True)
+                with torch.no_grad():
+                    banks[name] = reader.prepare_memory(LatentMemoryInput(native_kv=kv, slot_positions=sel[0],
+                                                                          prefix_len=M))
+            del kv
+        receipt["banks"] = {k: {"prefix_len": v.prefix_len, "producer_layers": sorted(v.native_kv),
+                                "aliased_layers": sorted(v.kv)} for k, v in banks.items()}
+        save()
+
+        inj = ReaderCanary(model, reader, banks["full"], pr, **kw)
+        masked = MaskedStockCanary(model, prefix, pr, **kw)
+        with guarded_burst(rt, "check2_parity", deadline):
+            li, ti = inj.teacher_forced(p0["suffix"], inj.new_cache(), steps, "check2_inj")
+            x = stock._ids(list(prefix) + list(p0["suffix"]) + ti[:steps].tolist())
+            deadline_admit(rt, "check2_masked_fwd", deadline)
+            with torch.no_grad():
+                lm = masked.full_logits(x, steps + 1)[0].float()
+                with _sdpa_ctx(stock.backends):
+                    lu = model(input_ids=x, use_cache=False, logits_to_keep=steps + 1).logits[0].float()
+                    ln = model(input_ids=stock._ids(list(p0["suffix"]) + ti[:steps].tolist()), use_cache=False,
+                               logits_to_keep=steps + 1).logits[0].float()
+        d2 = float((li - lm).abs().max())
+        receipt["check2_masked_parity"] = {
+            "probe": probes[0]["id"], "prefix_len": len(prefix), "suffix_len": S, "decode_steps": steps,
+            "sliding_window": int(stock.text_config.sliding_window), "tol": parity_tol, "max_abs_logit_diff": d2,
+            "greedy_match": bool(torch.equal(ti, lm.argmax(-1))),
+            "finite": bool(torch.isfinite(li).all() and torch.isfinite(lm).all()),
+            "controls": {"unmasked_stock_max_abs_diff": float((lu - lm).abs().max()),
+                         "suffix_only_no_memory_max_abs_diff": float((ln - lm).abs().max())}}
+        c2 = receipt["check2_masked_parity"]
+        c2["passed"] = bool(c2["finite"] and d2 <= parity_tol and c2["greedy_match"])
+        del li, lm, lu, ln
+        save()
+
+        recs: dict[str, dict[str, Any]] = {a: {} for a in STAGE0_ARMS}
+        receipt["check3_recall"] = {"arms": recs, "summary": None}
+        runners = {"global_only_injected": inj, "masked_stock_sliding_blocked": masked,
+                   "wrong_bank_control": ReaderCanary(model, reader, banks["wrong_bank_B_corpus_only"], pr, **kw)}
+        for arm, c in runners.items():
+            for chunk in _batches(probes, per_burst):
+                with guarded_burst(rt, f"{arm}_{chunk[0]['id']}", deadline):
+                    for q in chunk:
+                        deadline.check(f"{arm}_{q['id']}")
+                        cache = None if c is masked else c.new_cache()
+                        rec = c.generate(plan[FULL_KEY]["prompts"][q["id"]]["suffix"], cache, f"{arm}_{q['id']}")
+                        recs[arm][q["id"]] = {"pair": q["pair"], "template": q["phrasing"], "gold": q["answer"], **rec}
+            save()
+        summ = score_stage0(probes, recs, receipt["qualifying"]["pairs"])
+        g = recs["global_only_injected"]
+        summ["token_agreement"] = {"n_probes": len(probes), **{
+            f"global_only_vs_{a}": sum(q["id"] in g and q["id"] in recs[a] and g[q["id"]]["tokens"] == recs[a][q["id"]]["tokens"]
+                                       for q in probes) for a in ("masked_stock_sliding_blocked", "wrong_bank_control")}}
+        receipt["check3_recall"]["summary"] = summ
+        save()
+    finally:
+        reader.remove_hooks()
+
+
+def decide_stage0_verdict(receipt: Mapping[str, Any]) -> str:
+    if not receipt.get("completed"):
+        return "INCOMPLETE"
+    c1, c2 = receipt.get("check1_memory_none") or {}, receipt.get("check2_masked_parity") or {}
+    if not (c1.get("passed") and c2.get("passed")):
+        return "FAIL_PARITY"
+    return "PASS" if ((receipt.get("check3_recall") or {}).get("summary") or {}).get("passed") else "FAIL_RECALL_GATE"
+
+
+def new_stage0_receipt(mode: str, *, max_seconds: float, per_burst: int, max_new_tokens: int) -> dict[str, Any]:
+    r = new_receipt(mode, max_seconds=max_seconds, per_burst=per_burst, max_new_tokens=max_new_tokens)
+    for k in ("cache_fork", "arms", "accuracy"):
+        del r[k]
+    r["schema"] = STAGE0_SCHEMA
+    r["config"].update({"shards": [N_SCORED], "arms": list(STAGE0_ARMS), "world_sha256": STAGE0_WORLD_SHA256,
+                        "pinned_prefix_tokens": STAGE0_PREFIX_TOKENS, "enable_thinking": False,
+                        "pass_gate": f">= {PASS_FLOOR}/16 pairs (both held-out 2-hop templates) in global_only_injected"})
+    r.update({"qualifying": None, "check1_memory_none": None, "banks": None, "check2_masked_parity": None,
+              "check3_recall": None})
+    return r
+
+
+def run_stage0_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_SECONDS, max_new_tokens: int = 6,
+                          deadline: Deadline | None = None, canary_receipt: Path | None = None) -> dict[str, Any]:
+    """CPU-only Stage 0 (never touches CUDA) in FP32 on tiny_gemma4_stage0 (PLE, partial RoPE, hybrid sliding/global
+    layers, KV sharing): every Stage 0 check on the pinned N=16 world with the smoke tokenizer."""
+    deadline = deadline or Deadline(max_seconds)
+    receipt = new_stage0_receipt("stage0_smoke_tiny", max_seconds=deadline.max_seconds, per_burst=PER_BURST,
+                                 max_new_tokens=max_new_tokens)
+    save = (lambda: _atomic_write_text(out, json.dumps(receipt, indent=2))) if out is not None else (lambda: None)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    save()
+    rt = _Runtime("cpu")
+
+    def body() -> None:
+        tok = SmokeTokenizer(4096)
+        pr = ChatPrompter(tok, allow_fallback=True)
+        w16 = pinned_shards()[N_SCORED]
+        plan = plan_prompts(pr, {N_SCORED: w16})
+        receipt["world"] = _world_summary({N_SCORED: w16}, plan)
+        receipt["prefix_alignment"] = {"checked_prompts": sum(len(v["prompts"]) for v in plan.values()), "ok": True}
+        model = tiny_gemma4_stage0()
+        receipt["model"] = {"name": "tiny_gemma4_stage0_smoke", "dtype": "float32",
+                            "n_params": sum(p.numel() for p in model.parameters())}
+        save()
+        run_stage0(model, pr, w16, plan, receipt, save, rt=rt, deadline=deadline,
+                   stop_ids=set(STOP_IDS) | {tok.eos_token_id}, thought_ids=set(), max_new_tokens=max_new_tokens,
+                   infer_backends=None, parity_tol=STAGE0_PARITY_TOL["float32"], canary_parity_tol=PARITY_TOL["float32"],
+                   canary_receipt=canary_receipt)
+
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(threads, SMOKE_THREADS))
+    try:
+        return execute(receipt, save, rt, deadline, body)
+    finally:
+        torch.set_num_threads(threads)
+
+
 # --------------------------------------------------------------------------- receipt + drivers
 
 
@@ -857,7 +1154,8 @@ def _finish(receipt: dict[str, Any], rt: Any, deadline: Deadline, save: Callable
     tel = rt.telemetry() if rt is not None else {}
     receipt["telemetry"] = {**tel, "wall_time_s": deadline.elapsed(), "active_time_s": tel.get("active_s"),
                             "duty_cycle": tel.get("duty"), "peak_vram_mb": tel.get("peak_vram_allocated_mb")}
-    receipt["verdict"] = decide_verdict(receipt["completed"], receipt["accuracy"])
+    receipt["verdict"] = (decide_stage0_verdict(receipt) if receipt.get("schema") == STAGE0_SCHEMA
+                          else decide_verdict(receipt["completed"], receipt["accuracy"]))
     save()
 
 
@@ -881,19 +1179,80 @@ def execute(receipt: dict[str, Any], save: Callable[[], None], rt: Any, deadline
     return receipt
 
 
-def tiny_gemma4(seed: int = 0) -> Any:
-    """Tiny random Gemma-4-style text model: sliding + full layers (global head_dim 2x), KV-shared tail layers and
-    per-layer inputs, so the hybrid DynamicCache path matches the real model's structure."""
-    from transformers.models.gemma4 import Gemma4ForCausalLM, Gemma4TextConfig
+TINY_STAGE0_LAYERS = ("sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "full_attention",
+                      "sliding_attention", "full_attention", "sliding_attention", "full_attention")
+
+
+def tiny_gemma4_config(*, layer_types: Sequence[str] | None = None, num_kv_shared_layers: int = 2,
+                       attention_k_eq_v: bool = False, num_global_key_value_heads: int | None = None,
+                       sliding_window: int = 16) -> Any:
+    """Tiny Gemma-4-style text config: sliding + full layers (global head_dim 2x, proportional partial RoPE 0.25 by
+    default), KV-shared tail layers and per-layer inputs (PLE)."""
+    from transformers.models.gemma4 import Gemma4TextConfig
 
     s, f = "sliding_attention", "full_attention"
-    cfg = Gemma4TextConfig(vocab_size=4096, hidden_size=64, intermediate_size=128, num_hidden_layers=6,
-                           num_attention_heads=4, num_key_value_heads=1, head_dim=16, global_head_dim=32,
-                           sliding_window=16, layer_types=[s, s, f, s, s, f], num_kv_shared_layers=2,
-                           hidden_size_per_layer_input=8, vocab_size_per_layer_input=4096,
-                           max_position_embeddings=8192, final_logit_softcapping=30.0)
+    lt = list(layer_types) if layer_types is not None else [s, s, f, s, s, f]
+    return Gemma4TextConfig(vocab_size=4096, hidden_size=64, intermediate_size=128, num_hidden_layers=len(lt),
+                            num_attention_heads=4, num_key_value_heads=1, head_dim=16, global_head_dim=32,
+                            sliding_window=sliding_window, layer_types=lt, num_kv_shared_layers=num_kv_shared_layers,
+                            attention_k_eq_v=attention_k_eq_v, num_global_key_value_heads=num_global_key_value_heads,
+                            hidden_size_per_layer_input=8, vocab_size_per_layer_input=4096,
+                            max_position_embeddings=8192, final_logit_softcapping=30.0)
+
+
+def tiny_gemma4(seed: int = 0, **cfg_kw: Any) -> Any:
+    """Tiny random Gemma4ForCausalLM (see tiny_gemma4_config; defaults: 6 layers, globals [2, 5], 2 KV-shared), so
+    the hybrid DynamicCache path matches the real model's structure."""
+    from transformers.models.gemma4 import Gemma4ForCausalLM
+
     torch.manual_seed(seed)
-    return Gemma4ForCausalLM(cfg).eval()
+    return Gemma4ForCausalLM(tiny_gemma4_config(**cfg_kw)).eval()
+
+
+def tiny_gemma4_stage0(seed: int = 0) -> Any:
+    """Stage 0 smoke donor: globals [1, 4, 6, 8] with 4 KV-shared tail layers -> producers [1, 4] (only 4 stores
+    full-length KV, like E2B's 4/9 vs 14) and consumers [6, 8] -> 4; sliding producers / consumers too."""
+    return tiny_gemma4(seed, layer_types=TINY_STAGE0_LAYERS, num_kv_shared_layers=4)
+
+
+def global_layers(model: Any) -> tuple[int, ...]:
+    from atlas.gated_reader import _decoder_layers
+    return tuple(i for i, l in enumerate(_decoder_layers(model)) if l.self_attn.layer_type == "full_attention")
+
+
+@contextlib.contextmanager
+def sliding_suffix_blocked(model: Any, prefix_len: int) -> Iterator[None]:
+    """Masked stock: on a cache-free forward over [prefix + suffix], every SLIDING-window layer (producers and KV-shared
+    consumers) loses ONLY its suffix-to-prefix edges (q >= prefix_len, k < prefix_len). Prefix-to-prefix and
+    suffix-to-suffix sliding attention and every global (full_attention) layer stay exactly stock. The donor's own
+    4D bool / float mask is kept and narrowed; a None mask (unmasked sdpa) becomes the explicit causal sliding mask."""
+    from atlas.gated_reader import _decoder_layers
+
+    P = int(prefix_len)
+
+    def pre(mod: torch.nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        if kwargs.get("past_key_values") is not None:
+            raise RuntimeError("sliding_suffix_blocked is cache-free only (pass use_cache=False)")
+        hs = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
+        T, dev = hs.shape[1], hs.device
+        i, j = torch.arange(T, device=dev)[:, None], torch.arange(T, device=dev)[None, :]
+        block = (i >= P) & (j < P)
+        m = kwargs.get("attention_mask")
+        if m is None:
+            new = ((j <= i) & (j > i - int(mod.sliding_window)) & ~block).view(1, 1, T, T)
+        else:
+            if tuple(m.shape[-2:]) != (T, T):
+                raise RuntimeError(f"sliding mask {tuple(m.shape)} does not cover a cache-free T={T} forward")
+            new = (m & ~block) if m.dtype == torch.bool else m.masked_fill(block, torch.finfo(m.dtype).min)
+        return args, {**kwargs, "attention_mask": new}
+
+    handles = [l.self_attn.register_forward_pre_hook(pre, with_kwargs=True) for l in _decoder_layers(model)
+               if l.self_attn.layer_type == "sliding_attention"]
+    try:
+        yield
+    finally:
+        for h in handles:
+            h.remove()
 
 
 def run_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_SECONDS, max_new_tokens: int = 6,
@@ -993,10 +1352,12 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
     e4b_dir = args.e4b_config_dir or _discover(E4B_REPO)
     if model_dir is None:
         raise SystemExit("--model-dir is required (no cached gemma-4-E2B-it snapshot)")
-    out = args.out or DEFAULT_OUT
+    stage0 = bool(getattr(args, "stage0_global_gate", False))
+    out = args.out or (DEFAULT_STAGE0_OUT if stage0 else DEFAULT_OUT)
     out.parent.mkdir(parents=True, exist_ok=True)
-    receipt = new_receipt("cuda", max_seconds=args.max_seconds, per_burst=args.per_burst,
-                          max_new_tokens=args.max_new_tokens)
+    receipt = (new_stage0_receipt if stage0 else new_receipt)(
+        "stage0_cuda" if stage0 else "cuda", max_seconds=args.max_seconds, per_burst=args.per_burst,
+        max_new_tokens=args.max_new_tokens)
     save = lambda: _atomic_write_text(out, json.dumps(receipt, indent=2))
     save()
     weight_bytes = sum(p.stat().st_size for p in Path(model_dir).glob("*.safetensors"))
@@ -1004,7 +1365,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
     req_vram_mb = max(MIN_FREE_VRAM_MB, (weight_bytes / 2 ** 20) + 4608.0)
     receipt["model"] = {"repo": MODEL_REPO, "dir": str(model_dir), "identity": model_identity(model_dir),
                         "weight_file_bytes": weight_bytes, "dtype": "bfloat16", "cpu_ple_offload": False}
-    with gpu_session("Gemma-4 E2B pre-port canary") as admit:
+    with gpu_session("Gemma-4 E2B Stage 0 global gate" if stage0 else "Gemma-4 E2B pre-port canary") as admit:
         model = None
         holder = {"rt": None}
 
@@ -1038,6 +1399,8 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             if tok.unk_token_id in thought:
                 raise PrefixAlignmentError(f"thought-channel tokens missing from the vocabulary: {THOUGHT_TOKENS}")
             worlds = pinned_shards()
+            if stage0:
+                worlds = {N_SCORED: worlds[N_SCORED]}
             plan = plan_prompts(pr, worlds)
             receipt["world"] = _world_summary(worlds, plan)
             receipt["prefix_alignment"] = {"checked_prompts": sum(len(v["prompts"]) for v in plan.values()), "ok": True,
@@ -1063,6 +1426,13 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
                 model = model.to("cuda")
             stop = set(STOP_IDS) | {int(tok.eos_token_id)}
             receipt["config"]["stop_ids"] = sorted(stop)
+            if stage0:
+                run_stage0(model, pr, worlds[N_SCORED], plan, receipt, save, rt=rt_, deadline=deadline, stop_ids=stop,
+                           thought_ids=thought, max_new_tokens=args.max_new_tokens,
+                           infer_backends=list(receipt["sdpa_preflight"]["passing_backends"]),
+                           parity_tol=STAGE0_PARITY_TOL["bfloat16"], canary_parity_tol=PARITY_TOL["bfloat16"],
+                           canary_receipt=args.canary_receipt, pin_prefix_tokens=True, per_burst=args.per_burst)
+                return
             c = Canary(model, pr, rt=rt_, deadline=deadline, stop_ids=stop, thought_ids=thought,
                        max_new_tokens=args.max_new_tokens,
                        infer_backends=list(receipt["sdpa_preflight"]["passing_backends"]))
@@ -1094,11 +1464,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     ap.add_argument("--per-burst", type=int, default=PER_BURST)
     ap.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
+    ap.add_argument("--stage0-global-gate", action="store_true",
+                    help="Stage 0: memory=None identity, masked-stock sliding-blocked parity, global-only N=16 recall gate")
+    ap.add_argument("--canary-receipt", type=Path, default=None,
+                    help="Stage 0: canary receipt holding the qualifying N16 pairs (else recomputed on N16)")
     args = ap.parse_args(argv)
     if args.per_burst < 1 or args.max_new_tokens < 1 or args.max_seconds <= 0:
         raise SystemExit("--per-burst, --max-new-tokens and --max-seconds must be positive")
     deadline = Deadline(args.max_seconds)
     deadline.t0 = deadline_t0  # the wall clock starts at launch
+    if args.stage0_global_gate:
+        if args.smoke_tiny:
+            r = run_stage0_smoke_tiny(args.out, deadline=deadline, canary_receipt=args.canary_receipt)
+            # A random tiny donor cannot pass the recall floor: smoke gates on completion + Checks 1 and 2 only.
+            ok = bool(r["completed"] and (r["check1_memory_none"] or {}).get("passed")
+                      and (r["check2_masked_parity"] or {}).get("passed"))
+        elif args.device == "cuda":
+            r = run_cuda(args, deadline)
+            ok = r["completed"]
+        else:
+            raise SystemExit("pass --smoke-tiny or --device cuda")
+        summ = (r["check3_recall"] or {}).get("summary") or {}
+        print(json.dumps({"completed": r["completed"], "incomplete_reason": r["incomplete_reason"],
+                          "verdict": r["verdict"],
+                          "check1_max_abs_logit_diff": (r["check1_memory_none"] or {}).get("max_abs_logit_diff"),
+                          "check2": {k: (r["check2_masked_parity"] or {}).get(k)
+                                     for k in ("max_abs_logit_diff", "greedy_match", "tol", "passed")},
+                          "qualifying_source": (r["qualifying"] or {}).get("source"),
+                          "recall": {a: {k: v[k] for k in ("pairs_x16", "pairs_x_qualifying", "probe_em")}
+                                     for a, v in (summ.get("arms") or {}).items()},
+                          "n_qualifying": summ.get("n_qualifying"),
+                          "wall_time_s": round(r["telemetry"]["wall_time_s"], 1), "out": str(args.out or "")}, indent=2))
+        return 0 if ok else 1
     if args.smoke_tiny:
         r = run_smoke_tiny(args.out, deadline=deadline)
         ok = r["completed"] and r["sdpa_preflight"]["passed"] and r["cache_fork"]["passed"]

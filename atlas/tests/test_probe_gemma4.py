@@ -353,6 +353,119 @@ def test_sdpa_repeat_kv_matches_stock_sdpa_across_sliding_window() -> None:
     assert float((a - b).abs().max()) < 1e-5
 
 
+# --------------------------------------------------------------------------- Stage 0 global gate
+
+
+@pytest.fixture(scope="module")
+def stage0(tmp_path_factory):
+    out = tmp_path_factory.mktemp("stage0") / "receipt.json"
+    return out, P.run_stage0_smoke_tiny(out)
+
+
+def test_stage0_smoke_tiny_end_to_end(stage0):
+    out, r = stage0
+    assert json.loads(out.read_text(encoding="utf-8")) == json.loads(json.dumps(r))
+    assert r["schema"] == P.STAGE0_SCHEMA and r["completed"] and r["incomplete_reason"] is None
+    assert r["verdict"] in ("PASS", "FAIL_RECALL_GATE")  # a random tiny donor cannot pass the recall floor
+    assert r["world"]["N16"]["world_sha256"] == P.STAGE0_WORLD_SHA256
+    assert r["config"]["kv_producers"] == [1, 4] and r["config"]["kv_producer_for"] == {"1": 1, "4": 4, "6": 4, "8": 4}
+    assert r["banks"]["full"]["aliased_layers"] == [1, 4, 6, 8] and r["banks"]["full"]["producer_layers"] == [1, 4]
+    assert r["banks"]["full"]["prefix_len"] == r["config"]["prefix_len"] > r["check2_masked_parity"]["sliding_window"]
+    c1, c2 = r["check1_memory_none"], r["check2_masked_parity"]
+    assert c1["passed"] and c1["max_abs_logit_diff"] == 0.0
+    assert c2["passed"] and c2["greedy_match"] and c2["max_abs_logit_diff"] <= 1e-4 == c2["tol"]
+    assert c2["decode_steps"] >= 4 and min(c2["controls"].values()) > 1e-3  # the intervention and memory both matter
+    assert r["qualifying"]["source"] == "computed_run_oracle_N16" and r["qualifying"]["cache_fork_passed"]
+    rec = r["check3_recall"]
+    assert set(rec["arms"]) == set(P.STAGE0_ARMS) and all(len(v) == 32 for v in rec["arms"].values())
+    s = rec["summary"]
+    assert s["pass_floor"] == 10 and s["n_qualifying"] == len(r["qualifying"]["pairs"])
+    for a in P.STAGE0_ARMS:
+        assert {"pairs_x16", "pairs_x_qualifying", "probe_em", "probe_hits", "n_probes"} <= set(s["arms"][a])
+        assert s["arms"][a]["n_probes"] == 32
+    # The cache-free masked-stock arm independently reproduces every injected greedy continuation.
+    assert s["token_agreement"]["global_only_vs_masked_stock_sliding_blocked"] == 32
+    assert s["token_agreement"]["global_only_vs_wrong_bank_control"] < 32
+    tel = r["telemetry"]
+    assert {"wall_time_s", "active_time_s", "duty_cycle", "peak_vram_mb"} <= set(tel) and tel["wall_time_s"] > 0
+    assert r["config"]["max_seconds"] == P.MAX_SECONDS and r["config"]["clock_includes_model_load"]
+
+
+def test_stage0_canary_receipt_qualifying_and_spent_deadline(tmp_path):
+    per_pair = {str(i): i in (0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 14, 15) for i in range(16)}
+    good = {"completed": False, "verdict": "INCOMPLETE", "world": {"N16": {"world_sha256": P.STAGE0_WORLD_SHA256}},
+            "accuracy": {"N16": {"per_pair": per_pair}}}
+    path = tmp_path / "canary.json"
+    path.write_text(json.dumps(good), encoding="utf-8")
+    q = P.load_canary_qualifying(path)  # an INCOMPLETE canary still carries complete N16 scores
+    assert q["pairs"] == [0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 14, 15] and q["source"].startswith("canary_receipt:")
+    for bad in ({**good, "world": {"N16": {"world_sha256": "0" * 64}}}, {**good, "accuracy": {}}):
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(P.CanaryIncomplete):
+            P.load_canary_qualifying(path)
+    out = tmp_path / "r.json"
+    r = P.run_stage0_smoke_tiny(out, deadline=P.Deadline(0.0))
+    assert r["completed"] is False and r["verdict"] == "INCOMPLETE" and r["incomplete_reason"].startswith("Deadline")
+    assert json.loads(out.read_text(encoding="utf-8"))["schema"] == P.STAGE0_SCHEMA
+    with pytest.raises(SystemExit):
+        P.main(["--stage0-global-gate"])  # neither --smoke-tiny nor --device cuda
+
+
+def test_score_stage0_gate_counts_pairs_within_qualifying_set():
+    probes = P.scored_probes(P.pinned_shards()[16])
+    arms = _arms(probes, 10)
+    recs = {"global_only_injected": arms["A_plus_B_only"], "wrong_bank_control": arms["closed_book"]}
+    s = P.score_stage0(probes, recs, qualifying=[0, 1, 2, 11, 12])
+    g = s["arms"]["global_only_injected"]
+    assert s["passed"] and g["pairs_x16"] == 10 and g["pairs_x_qualifying"] == 3 and g["probe_em"] == 20 / 32
+    assert s["arms"]["wrong_bank_control"]["pairs_x16"] == 0
+    assert not P.score_stage0(probes, {"global_only_injected": _arms(probes, 9)["A_plus_B_only"]}, [])["passed"]
+    del recs["global_only_injected"][probes[0]["id"]]
+    assert not P.score_stage0(probes, recs, [])["passed"]  # a missing probe never passes the gate
+    rec = {"completed": True, "check1_memory_none": {"passed": True}, "check2_masked_parity": {"passed": False},
+           "check3_recall": {"summary": {"passed": True}}}
+    assert P.decide_stage0_verdict(rec) == "FAIL_PARITY"
+    rec["check2_masked_parity"]["passed"] = True
+    assert P.decide_stage0_verdict(rec) == "PASS"
+    assert P.decide_stage0_verdict({**rec, "completed": False}) == "INCOMPLETE"
+
+
+def test_sliding_suffix_blocked_narrows_only_sliding_suffix_to_prefix_edges():
+    m = P.tiny_gemma4_stage0()
+    seen: dict[int, torch.Tensor | None] = {}
+    layers = m.model.layers
+    T, Pn, sw = 30, 20, 16
+    x = torch.randint(3, 4096, (1, T), generator=torch.Generator().manual_seed(0))
+
+    def rec(i):
+        def hook(_mod, _a, kw):
+            seen[i] = kw.get("attention_mask")
+        return hook
+
+    with torch.no_grad():
+        with P.sliding_suffix_blocked(m, Pn):  # recorders registered after: they see the narrowed masks
+            hs = [l.self_attn.register_forward_pre_hook(rec(i), with_kwargs=True) for i, l in enumerate(layers)]
+            m(input_ids=x, use_cache=False)
+        for h in hs:
+            h.remove()
+        stock: dict[int, torch.Tensor | None] = {}
+        hs = [l.self_attn.register_forward_pre_hook(
+            (lambda i: lambda _m, _a, kw: stock.__setitem__(i, kw.get("attention_mask")))(i), with_kwargs=True)
+            for i, l in enumerate(layers)]
+        m(input_ids=x, use_cache=False)
+        for h in hs:
+            h.remove()
+    i, j = torch.arange(T)[:, None], torch.arange(T)[None, :]
+    want = (j <= i) & (j > i - sw) & ~((i >= Pn) & (j < Pn))
+    for idx, l in enumerate(layers):
+        if l.self_attn.layer_type == "sliding_attention":
+            assert torch.equal(seen[idx][0, 0].bool(), want)  # prefix/suffix sliding edges stock, suffix->prefix cut
+        else:
+            assert (seen[idx] is None and stock[idx] is None) or torch.equal(seen[idx], stock[idx])  # globals stock
+    with pytest.raises(RuntimeError, match="cache-free"), torch.no_grad(), P.sliding_suffix_blocked(m, Pn):
+        m(input_ids=x, use_cache=True, past_key_values=P.DynamicCache(config=m.config))
+
+
 def test_uncached_arm_receives_full_prompt_ids_including_docs() -> None:
     """When cache is None (e.g. A_plus_B_only), run_oracle must feed p['ids'] (with A_i + B_i), never p['suffix']."""
     tok = P.SmokeTokenizer(4096)

@@ -1904,5 +1904,252 @@ class GatedReaderTest(unittest.TestCase):
         self.assertEqual([r() for r in refs], [None, None])
 
 
+class Gemma4JointTest(unittest.TestCase):
+    """Tiny Gemma-4 donors (PLE, proportional partial RoPE 0.25, sliding_window 16, KV sharing): globals [1, 4, 6, 8],
+    producers [1, 4] (only 4 stores full-length KV) and KV-shared consumers 6, 8 -> 4."""
+
+    PRE, SUF = 40, 7  # prefix > sliding_window
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import atlas.benchmarks.probe_gemma4_oracle_and_sdpa as P4
+
+        cls.P4 = P4
+        cls.lm = P4.tiny_gemma4_stage0()
+        g = torch.Generator().manual_seed(1)
+        cls.pre = torch.randint(3, 4096, (1, cls.PRE), generator=g)
+        cls.suf = torch.randint(3, 4096, (1, cls.SUF), generator=g)
+
+    def _reader(self, model=None, layers=None, **kw):
+        m = copy.deepcopy(self.lm) if model is None else model
+        kw.setdefault("attachment_mode", "joint")
+        kw.setdefault("fixed_joint_bias", 0.0)
+        return GatedLatentReader(m, D_ATLAS, attach_layers=layers or self.P4.global_layers(m), **kw).eval()
+
+    def _mem(self, r, pre=None, **kw):
+        kv, M, sel = extract_attached_prerope_kv(r, self.pre if pre is None else pre, keep_slots=None,
+                                                 with_prefix_len=True)
+        return kv, LatentMemoryInput(native_kv=kv, slot_positions=sel[0], prefix_len=M, **kw)
+
+    def _cache(self, r):
+        return DynamicCache(config=GR._text_config(r.base_model))
+
+    def _parity(self, r, mem, steps=4):
+        """Suffix-only injection (DynamicCache(config) decode) vs masked stock [prefix + suffix] teacher-forced on the
+        injected greedy tokens -> (max |logit diff|, greedy match)."""
+        cache, x, got, toks = self._cache(r), self.suf, [], []
+        with torch.no_grad():
+            for _ in range(steps + 1):
+                lg = r(input_ids=x, past_key_values=cache, use_cache=True, memory=mem).logits[0, -1]
+                got.append(lg)
+                toks.append(lg.argmax())
+                x = toks[-1].view(1, 1)
+            seq = torch.cat([self.pre, self.suf, torch.stack(toks[:steps]).view(1, -1)], 1)
+            with self.P4.sliding_suffix_blocked(r.base_model, self.PRE):
+                ref = r.base_model(input_ids=seq, use_cache=False, logits_to_keep=steps + 1).logits[0]
+        return _maxdiff(torch.stack(got), ref), bool(torch.equal(torch.stack(toks), ref.argmax(-1)))
+
+    def test_gemma4_wrappers_attach_memory_none_exact_and_scope_guards(self):
+        from transformers.models.gemma4 import Gemma4Config, Gemma4ForConditionalGeneration
+
+        tc = self.P4.tiny_gemma4_config(layer_types=self.P4.TINY_STAGE0_LAYERS, num_kv_shared_layers=4)
+        torch.manual_seed(0)
+        cg = Gemma4ForConditionalGeneration(Gemma4Config(text_config=tc.to_dict(), vision_config=None,
+                                                         audio_config=None)).eval()
+        cat = torch.cat([self.pre, self.suf], 1)
+        for model in (copy.deepcopy(self.lm), cg):
+            with torch.no_grad():
+                want = model(input_ids=cat, use_cache=False).logits  # untouched donor
+            r = self._reader(model)
+            self.assertIs(GR._decoder_layers(model), GR._text_trunk(model).layers)
+            self.assertEqual((r.attach_layers, r.kv_producers), ((1, 4, 6, 8), (1, 4)))
+            self.assertEqual(dict(r.kv_producer_for), {1: 1, 4: 4, 6: 4, 8: 4})
+            with self.assertRaises(TypeError):
+                r.kv_producer_for[6] = 6  # read-only
+            with torch.no_grad():
+                self.assertEqual(_maxdiff(r(input_ids=cat, memory=None, use_cache=False).logits, want), 0.0)
+                cache = self._cache(r)
+                self.assertEqual(_maxdiff(r(input_ids=cat, past_key_values=cache, use_cache=True).logits, want), 0.0)
+            d, greedy = self._parity(r, self._mem(r)[1])
+            self.assertLessEqual(d, 1e-4)
+            self.assertTrue(greedy)
+        self.assertIs(GR._text_trunk(cg), cg.model.language_model)
+        # Scope guards (fail closed).
+        for kw in (dict(attachment_mode="additive", fixed_joint_bias=None), dict(fixed_joint_bias=None),
+                   dict(layers=(6, 8)), dict(layers=(0, 1, 4))):  # additive, trainable bias, orphan consumer, sliding
+            with self.assertRaises(ValueError):
+                self._reader(**kw)
+        r = self._reader()
+        kv, _ = self._mem(r)
+        bad = (LatentMemoryInput(global_slots=torch.randn(3, D_ATLAS)),                   # bridged slots
+               LatentMemoryInput(native_kv={6: kv[4]}),                                    # consumer key
+               LatentMemoryInput(native_kv={4: (kv[4][0][..., :16], kv[4][1][..., :16])}))  # wrong head_dim
+        for mem in bad:
+            with self.assertRaises(ValueError):
+                r.prepare_memory(mem)
+        q = GatedLatentReader(Qwen3ForCausalLM(_config()).eval(), D_ATLAS, attach_layers=(2, 4), attachment_mode="joint")
+        self.assertEqual((q.kv_producers, dict(q.kv_producer_for)), ((2, 4), {2: 2, 4: 4}))  # Qwen3: identity
+
+    def test_gemma4_masked_stock_parity_controls_and_consumer_aliasing(self):
+        r = self._reader()
+        kv, mem = self._mem(r)
+        d, greedy = self._parity(r, mem)
+        self.assertLessEqual(d, 1e-4)
+        self.assertTrue(greedy)
+        cat = torch.cat([self.pre, self.suf], 1)
+        with torch.no_grad():
+            with self.P4.sliding_suffix_blocked(r.base_model, self.PRE):
+                masked = r.base_model(input_ids=cat, use_cache=False).logits[:, self.PRE:]
+            stock = r.base_model(input_ids=cat, use_cache=False).logits[:, self.PRE:]
+            self.assertGreater(_maxdiff(masked, stock), 1e-3)  # the intervention is not a no-op
+            self.assertGreater(_maxdiff(r(input_ids=self.suf, use_cache=False).logits, masked), 1e-3)
+        # Would-fail controls: producers-only attach (consumers skip memory) and unrotated memory break parity.
+        rp = self._reader(layers=(1, 4))
+        self.assertGreater(self._parity(rp, self._mem(rp)[1])[0], 1e-3)
+        rn = self._reader(memory_rope_mode="none")
+        self.assertGreater(self._parity(rn, self._mem(rn)[1])[0], 1e-3)
+        # One rotation per geometry with the producer's layer_type; consumers alias the SAME rotated tensors.
+        rot = GR._text_trunk(r.base_model).rotary_emb
+        with mock.patch.object(rot, "forward", wraps=rot.forward) as fwd, torch.no_grad():
+            cache = r.prepare_memory(mem)
+        self.assertEqual(fwd.call_count, 1)
+        self.assertEqual(fwd.call_args.kwargs, {"layer_type": "full_attention"})
+        self.assertEqual(sorted(cache.kv), [1, 4, 6, 8])
+        self.assertIs(cache.kv[6], cache.kv[4])
+        self.assertTrue(cache.kv[8][0] is cache.kv[4][0] and cache.kv[8][1] is cache.kv[4][1])
+        self.assertIsNot(cache.kv[4][0], cache.kv[1][0])
+
+    def test_gemma4_gradient_flows_through_shared_consumers_into_producer_leaves(self):
+        def grads(layers):
+            r = self._reader(layers=layers)
+            kv, mem = self._mem(r)
+            leaves = {l: (k.clone().requires_grad_(True), v.clone().requires_grad_(True)) for l, (k, v) in kv.items()}
+            m = LatentMemoryInput(native_kv=leaves, slot_positions=mem.slot_positions, prefix_len=mem.prefix_len)
+            loss = r(input_ids=self.suf, memory=m, use_cache=False).logits.float().pow(2).mean()
+            loss.backward()
+            return {l: (k.grad, v.grad) for l, (k, v) in leaves.items()}
+
+        full, prod_only = grads(None), grads((1, 4))
+        for l in (1, 4):
+            for g in full[l]:
+                self.assertTrue(g is not None and bool(torch.isfinite(g).all()) and float(g.abs().max()) > 0)
+        # Layer 4's leaves also receive consumer (6, 8) gradient; layer 1 has no consumers but sees their downstream.
+        self.assertGreater(_maxdiff(full[4][0], prod_only[4][0]), 1e-6)
+        self.assertGreater(_maxdiff(full[4][1], prod_only[4][1]), 1e-6)
+
+    def test_gemma4_tied_kv_extraction_and_joint_parity(self):
+        m = self.P4.tiny_gemma4(0, layer_types=self.P4.TINY_STAGE0_LAYERS, num_kv_shared_layers=4,
+                                attention_k_eq_v=True, num_global_key_value_heads=2)
+        attn = m.model.layers[4].self_attn
+        self.assertIsNone(attn.v_proj)
+        raw = {}
+        h = attn.k_proj.register_forward_hook(lambda _m, _a, out: raw.__setitem__("k", out.detach()))
+        with torch.no_grad():
+            m(input_ids=self.pre, use_cache=False)
+        h.remove()
+        r = self._reader(m)
+        kv, mem = self._mem(r)
+        k_raw = raw["k"].view(1, self.PRE, -1, attn.head_dim)
+        self.assertEqual(tuple(kv[4][0].shape), (1, 2, self.PRE, 32))  # H_kv = num_global_key_value_heads
+        with torch.no_grad():
+            self.assertEqual(_maxdiff(kv[4][0], attn.k_norm(k_raw).transpose(1, 2)), 0.0)
+            self.assertEqual(_maxdiff(kv[4][1], attn.v_norm(k_raw).transpose(1, 2)), 0.0)  # V = v_norm(raw K)
+        d, greedy = self._parity(r, mem)
+        self.assertLessEqual(d, 1e-4)
+        self.assertTrue(greedy)
+
+    def test_gemma4_chunked_vs_one_shot_extraction(self):
+        r = self._reader()
+        one, sel = extract_attached_prerope_kv(r, self.pre, keep_slots=None)
+        self.assertEqual(sorted(one), [1, 4])  # producers only, never consumers
+        for cs in (7, 16, 17):  # chunk boundaries below / at / above sliding_window
+            chunk, sel2 = extract_attached_prerope_kv(r, self.pre, keep_slots=None, chunk_size=cs)
+            self.assertTrue(torch.equal(sel, sel2))
+            for l in one:
+                for a, b in zip(one[l], chunk[l]):
+                    self.assertEqual(a.shape, b.shape)
+                    self.assertLessEqual(_maxdiff(a, b), 1e-4)  # same capture path; SDPA blocking differs (~1e-5)
+        with self.assertRaises(ValueError):
+            extract_attached_prerope_kv(r, self.pre, keep_slots=8)  # v_norm makes V-norm salience constant
+        with self.assertRaises(ValueError):
+            extract_attached_prerope_kv(r, self.pre, torch.cat([torch.zeros(1, 2), torch.ones(1, self.PRE - 2)], 1)
+                                        .long(), keep_slots=None, chunk_size=7)  # padded rows: one-shot only
+        kv7, _ = extract_attached_prerope_kv(r, self.pre, keep_slots=None, chunk_size=7)
+        mem = LatentMemoryInput(native_kv=kv7, slot_positions=sel[0], prefix_len=self.PRE)
+        d, greedy = self._parity(r, mem)
+        self.assertLessEqual(d, 1e-4)
+        self.assertTrue(greedy)
+
+    def test_gemma4_hybrid_cache_rollback_after_eviction_binding_and_guards(self):
+        r = self._reader()
+        kv, mem = self._mem(r)
+        g = torch.Generator().manual_seed(5)
+        long, tok = torch.randint(3, 4096, (1, 20), generator=g), torch.randint(3, 4096, (1, 1), generator=g)
+        with torch.no_grad():
+            ref_cache = self._cache(r)
+            r(input_ids=long, past_key_values=ref_cache, use_cache=True, memory=mem)
+            want = r(input_ids=tok, past_key_values=ref_cache, use_cache=True, memory=mem).logits
+            cache = self._cache(r)
+            r(input_ids=long, past_key_values=cache, use_cache=True, memory=mem)
+        sw = int(GR._text_config(r.base_model).sliding_window)
+        sliding = [l for l in cache.layers if type(l).__name__ == "DynamicSlidingWindowLayer"]
+        self.assertTrue(sliding and all(l.keys.shape[-2] == sw - 1 for l in sliding))  # evicted past the window
+        self.assertEqual(cache.get_seq_length(), 20)  # logical length survives eviction
+        snap = [(l, l.keys, l.values, getattr(l, "cumulative_length", None), l.get_mask_sizes(1)) for l in cache.layers]
+
+        def boom(*_a):
+            raise RuntimeError("late failure")
+
+        h = r.base_model.model.layers[8].register_forward_hook(boom)  # after every producer updated the cache
+        with self.assertRaises(RuntimeError), torch.no_grad():
+            r(input_ids=tok, past_key_values=cache, use_cache=True, memory=mem)
+        h.remove()
+        for l, k, v, cum, sizes in snap:
+            self.assertTrue(l.keys is k and l.values is v)
+            self.assertEqual((getattr(l, "cumulative_length", None), l.get_mask_sizes(1)), (cum, sizes))
+        self.assertEqual(cache.get_seq_length(), 20)
+        with torch.no_grad():
+            self.assertEqual(_maxdiff(r(input_ids=tok, past_key_values=cache, use_cache=True, memory=mem).logits,
+                                      want), 0.0)  # retry parity
+        # Binding: memory=None, different memory, and a donor-prefilled cache past the window all fail closed.
+        other = self._mem(r, pre=torch.randint(3, 4096, (1, self.PRE), generator=g))[1]
+        donor = self._cache(r)
+        with torch.no_grad():
+            r(input_ids=long, past_key_values=donor, use_cache=True)
+        self.assertEqual(donor.get_seq_length(), 20)
+        for kw in (dict(past_key_values=cache, memory=None), dict(past_key_values=cache, memory=other),
+                   dict(past_key_values=donor, memory=mem)):
+            with self.assertRaises(ValueError), torch.no_grad():
+                r(input_ids=tok, use_cache=True, **kw)
+        # Stale custody: a cache bound under one custody generation rejects another.
+        snap_a, art_a, _ = _custody(0)
+        _snap_b, art_b, _ = _custody(1)
+        mem_a = LatentMemoryInput(native_kv=kv, artifact=art_a, snapshot=snap_a,
+                                  slot_positions=mem.slot_positions, prefix_len=mem.prefix_len)
+        mem_b = LatentMemoryInput(native_kv=kv, artifact=art_b, slot_positions=mem.slot_positions,
+                                  prefix_len=mem.prefix_len)
+        c2 = self._cache(r)
+        with torch.no_grad():
+            r(input_ids=self.suf, past_key_values=c2, use_cache=True, memory=mem_a)
+            with self.assertRaises(StaleWorldStateError):
+                r(input_ids=tok, past_key_values=c2, use_cache=True, memory=mem_b)
+            _publish(snap_a, drop=0)
+            with self.assertRaises(StaleWorldStateError):
+                r(input_ids=tok, past_key_values=c2, use_cache=True, memory=mem_a)
+        self.assertEqual(c2.get_seq_length(), self.SUF)
+        # Offloaded / static caches and active gradient checkpointing fail closed.
+        off = self._cache(r)
+        off.offloading = True
+        with self.assertRaises(TypeError), torch.no_grad():
+            r(input_ids=self.suf, past_key_values=off, use_cache=True, memory=mem)
+        r.base_model.gradient_checkpointing_enable()
+        self.assertTrue(any(getattr(m_, "gradient_checkpointing", False) for m_ in r.base_model.modules()))
+        with self.assertRaises(ValueError):
+            r(input_ids=self.suf, use_cache=False, memory=mem)
+        with torch.no_grad():  # no backward replay possible: allowed
+            r(input_ids=self.suf, use_cache=False, memory=mem)
+        r(input_ids=self.suf, use_cache=False, memory=None)  # donor path unaffected
+
+
 if __name__ == "__main__":
     unittest.main()
