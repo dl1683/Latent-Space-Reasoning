@@ -1110,11 +1110,11 @@ class GatedLatentReader(nn.Module):
         # Gemma-4's 4th positional argument is shared_kv_states (past_key_values is 5th).
         names = (("hidden_states", "position_embeddings", "attention_mask", "shared_kv_states", "past_key_values")
                  if gemma4 else ("hidden_states", "position_embeddings", "attention_mask", "past_key_values"))
-        body = _gemma4_joint_attention if gemma4 else _joint_attention
         fixed = self.fixed_joint_bias
 
         def handler(kv: tuple[Tensor, Tensor], args: tuple, kwargs: dict, slot_bias: Tensor | None = None) -> Any:
             got = [kwargs[n] if n in kwargs else (args[i] if i < len(args) else None) for i, n in enumerate(names)]
+            body = _gemma4_joint_attention if gemma4 else _joint_attention  # module globals, resolved per call
             return body(attn, *got, *kv, self.adapters[key].g_bias if fixed is None else fixed, slot_bias)
 
         return handler

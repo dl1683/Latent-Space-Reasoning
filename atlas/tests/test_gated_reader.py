@@ -1905,17 +1905,17 @@ class GatedReaderTest(unittest.TestCase):
 
 
 class Gemma4JointTest(unittest.TestCase):
-    """Tiny Gemma-4 donors (PLE, proportional partial RoPE 0.25, sliding_window 16, KV sharing): globals [1, 4, 6, 8],
+    """Tiny Gemma-4 donors (PLE, proportional partial RoPE 0.25, sliding_window 8, KV sharing): globals [1, 4, 6, 8],
     producers [1, 4] (only 4 stores full-length KV) and KV-shared consumers 6, 8 -> 4."""
 
-    PRE, SUF = 40, 7  # prefix > sliding_window
+    PRE, SUF, SW = 40, 10, 8  # prefix and suffix both longer than sliding_window
 
     @classmethod
     def setUpClass(cls) -> None:
         import atlas.benchmarks.probe_gemma4_oracle_and_sdpa as P4
 
         cls.P4 = P4
-        cls.lm = P4.tiny_gemma4_stage0()
+        cls.lm = P4.tiny_gemma4_stage0(sliding_window=cls.SW)
         g = torch.Generator().manual_seed(1)
         cls.pre = torch.randint(3, 4096, (1, cls.PRE), generator=g)
         cls.suf = torch.randint(3, 4096, (1, cls.SUF), generator=g)
@@ -1935,24 +1935,31 @@ class Gemma4JointTest(unittest.TestCase):
         return DynamicCache(config=GR._text_config(r.base_model))
 
     def _parity(self, r, mem, steps=4):
-        """Suffix-only injection (DynamicCache(config) decode) vs masked stock [prefix + suffix] teacher-forced on the
-        injected greedy tokens -> (max |logit diff|, greedy match)."""
+        """Suffix-only injection vs masked stock [prefix + suffix] teacher-forced on the injected greedy tokens, at
+        (a) the last suffix position + `steps` DynamicCache(config) decodes and (b) every suffix + decode position
+        (cache-free) -> (max |logit diff| over both, greedy match on both)."""
         cache, x, got, toks = self._cache(r), self.suf, [], []
+        n_all = self.SUF + steps
         with torch.no_grad():
             for _ in range(steps + 1):
                 lg = r(input_ids=x, past_key_values=cache, use_cache=True, memory=mem).logits[0, -1]
                 got.append(lg)
                 toks.append(lg.argmax())
                 x = toks[-1].view(1, 1)
-            seq = torch.cat([self.pre, self.suf, torch.stack(toks[:steps]).view(1, -1)], 1)
+            tail = torch.cat([self.suf, torch.stack(toks[:steps]).view(1, -1)], 1)
+            seq = torch.cat([self.pre, tail], 1)
             with self.P4.sliding_suffix_blocked(r.base_model, self.PRE):
-                ref = r.base_model(input_ids=seq, use_cache=False, logits_to_keep=steps + 1).logits[0]
-        return _maxdiff(torch.stack(got), ref), bool(torch.equal(torch.stack(toks), ref.argmax(-1)))
+                ref = r.base_model(input_ids=seq, use_cache=False, logits_to_keep=n_all).logits[0]
+            every = r(input_ids=tail, use_cache=False, logits_to_keep=n_all, memory=mem).logits[0]
+        dec = ref[self.SUF - 1:]
+        d = max(_maxdiff(torch.stack(got), dec), _maxdiff(every, ref))
+        return d, bool(torch.equal(torch.stack(toks), dec.argmax(-1)) and torch.equal(every.argmax(-1), ref.argmax(-1)))
 
     def test_gemma4_wrappers_attach_memory_none_exact_and_scope_guards(self):
         from transformers.models.gemma4 import Gemma4Config, Gemma4ForConditionalGeneration
 
-        tc = self.P4.tiny_gemma4_config(layer_types=self.P4.TINY_STAGE0_LAYERS, num_kv_shared_layers=4)
+        tc = self.P4.tiny_gemma4_config(layer_types=self.P4.TINY_STAGE0_LAYERS, num_kv_shared_layers=4,
+                                        sliding_window=self.SW)
         torch.manual_seed(0)
         cg = Gemma4ForConditionalGeneration(Gemma4Config(text_config=tc.to_dict(), vision_config=None,
                                                          audio_config=None)).eval()
@@ -2039,7 +2046,7 @@ class Gemma4JointTest(unittest.TestCase):
 
     def test_gemma4_tied_kv_extraction_and_joint_parity(self):
         m = self.P4.tiny_gemma4(0, layer_types=self.P4.TINY_STAGE0_LAYERS, num_kv_shared_layers=4,
-                                attention_k_eq_v=True, num_global_key_value_heads=2)
+                                attention_k_eq_v=True, num_global_key_value_heads=2, sliding_window=self.SW)
         attn = m.model.layers[4].self_attn
         self.assertIsNone(attn.v_proj)
         raw = {}
@@ -2062,7 +2069,7 @@ class Gemma4JointTest(unittest.TestCase):
         r = self._reader()
         one, sel = extract_attached_prerope_kv(r, self.pre, keep_slots=None)
         self.assertEqual(sorted(one), [1, 4])  # producers only, never consumers
-        for cs in (7, 16, 17):  # chunk boundaries below / at / above sliding_window
+        for cs in (7, 8, 9):  # chunk boundaries below / at / above sliding_window
             chunk, sel2 = extract_attached_prerope_kv(r, self.pre, keep_slots=None, chunk_size=cs)
             self.assertTrue(torch.equal(sel, sel2))
             for l in one:

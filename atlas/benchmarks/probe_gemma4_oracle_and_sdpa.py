@@ -1023,27 +1023,37 @@ def run_stage0(model: Any, pr: ChatPrompter, w16: Mapping[str, Any], plan: Mappi
 
         inj = ReaderCanary(model, reader, banks["full"], pr, **kw)
         masked = MaskedStockCanary(model, prefix, pr, **kw)
+        n_all = S + steps  # every suffix position + every decode step
         with guarded_burst(rt, "check2_parity", deadline):
+            # (a) suffix prefill + `steps` single-token decodes through DynamicCache(config=text_config)
             li, ti = inj.teacher_forced(p0["suffix"], inj.new_cache(), steps, "check2_inj")
-            x = stock._ids(list(prefix) + list(p0["suffix"]) + ti[:steps].tolist())
+            tail = list(p0["suffix"]) + ti[:steps].tolist()
+            x = stock._ids(list(prefix) + tail)
             deadline_admit(rt, "check2_masked_fwd", deadline)
             with torch.no_grad():
-                lm = masked.full_logits(x, steps + 1)[0].float()
+                lm = masked.full_logits(x, n_all)[0].float()  # masked stock at every suffix + decode position
                 with _sdpa_ctx(stock.backends):
-                    lu = model(input_ids=x, use_cache=False, logits_to_keep=steps + 1).logits[0].float()
-                    ln = model(input_ids=stock._ids(list(p0["suffix"]) + ti[:steps].tolist()), use_cache=False,
-                               logits_to_keep=steps + 1).logits[0].float()
-        d2 = float((li - lm).abs().max())
+                    # (b) cache-free injected forward over the same suffix + decode tokens (all positions)
+                    la = reader(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all,
+                                memory=banks["full"]).logits[0].float()
+                    lu = model(input_ids=x, use_cache=False, logits_to_keep=n_all).logits[0].float()
+                    ln = model(input_ids=stock._ids(tail), use_cache=False, logits_to_keep=n_all).logits[0].float()
+        d_dec = float((li - lm[S - 1:]).abs().max())
+        d_all = float((la - lm).abs().max())
         receipt["check2_masked_parity"] = {
             "probe": probes[0]["id"], "prefix_len": len(prefix), "suffix_len": S, "decode_steps": steps,
-            "sliding_window": int(stock.text_config.sliding_window), "tol": parity_tol, "max_abs_logit_diff": d2,
-            "greedy_match": bool(torch.equal(ti, lm.argmax(-1))),
-            "finite": bool(torch.isfinite(li).all() and torch.isfinite(lm).all()),
+            "compared": {"cached_decode": "last suffix position + every decode step (DynamicCache(config))",
+                         "all_positions": f"all {S} suffix positions + {steps} decode steps (cache-free)"},
+            "sliding_window": int(stock.text_config.sliding_window), "tol": parity_tol,
+            "max_abs_logit_diff": max(d_dec, d_all), "max_abs_logit_diff_cached_decode": d_dec,
+            "max_abs_logit_diff_all_positions": d_all,
+            "greedy_match": bool(torch.equal(ti, lm[S - 1:].argmax(-1)) and torch.equal(la.argmax(-1), lm.argmax(-1))),
+            "finite": bool(torch.isfinite(li).all() and torch.isfinite(la).all() and torch.isfinite(lm).all()),
             "controls": {"unmasked_stock_max_abs_diff": float((lu - lm).abs().max()),
                          "suffix_only_no_memory_max_abs_diff": float((ln - lm).abs().max())}}
         c2 = receipt["check2_masked_parity"]
-        c2["passed"] = bool(c2["finite"] and d2 <= parity_tol and c2["greedy_match"])
-        del li, lm, lu, ln
+        c2["passed"] = bool(c2["finite"] and c2["max_abs_logit_diff"] <= parity_tol and c2["greedy_match"])
+        del li, la, lm, lu, ln
         save()
 
         recs: dict[str, dict[str, Any]] = {a: {} for a in STAGE0_ARMS}
@@ -1113,7 +1123,9 @@ def run_stage0_smoke_tiny(out: Path | None = None, *, max_seconds: float = MAX_S
         receipt["world"] = _world_summary({N_SCORED: w16}, plan)
         receipt["prefix_alignment"] = {"checked_prompts": sum(len(v["prompts"]) for v in plan.values()), "ok": True}
         model = tiny_gemma4_stage0()
-        receipt["model"] = {"name": "tiny_gemma4_stage0_smoke", "dtype": "float32",
+        attn_impl = register_sdpa_repeat_kv()  # same registered interface + mask hook as the CUDA run
+        model.set_attn_implementation(attn_impl)
+        receipt["model"] = {"name": "tiny_gemma4_stage0_smoke", "dtype": "float32", "attn_implementation": attn_impl,
                             "n_params": sum(p.numel() for p in model.parameters())}
         save()
         run_stage0(model, pr, w16, plan, receipt, save, rt=rt, deadline=deadline,
@@ -1209,10 +1221,10 @@ def tiny_gemma4(seed: int = 0, **cfg_kw: Any) -> Any:
     return Gemma4ForCausalLM(tiny_gemma4_config(**cfg_kw)).eval()
 
 
-def tiny_gemma4_stage0(seed: int = 0) -> Any:
+def tiny_gemma4_stage0(seed: int = 0, **cfg_kw: Any) -> Any:
     """Stage 0 smoke donor: globals [1, 4, 6, 8] with 4 KV-shared tail layers -> producers [1, 4] (only 4 stores
     full-length KV, like E2B's 4/9 vs 14) and consumers [6, 8] -> 4; sliding producers / consumers too."""
-    return tiny_gemma4(seed, layer_types=TINY_STAGE0_LAYERS, num_kv_shared_layers=4)
+    return tiny_gemma4(seed, layer_types=TINY_STAGE0_LAYERS, num_kv_shared_layers=4, **cfg_kw)
 
 
 def global_layers(model: Any) -> tuple[int, ...]:
