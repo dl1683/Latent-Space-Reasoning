@@ -26,8 +26,8 @@ both templates hit in A_plus_B_only and full_corpus_oracle and are clean in both
 
 Safety: --smoke-tiny never touches CUDA. --device cuda takes gpu_session (local .gpu_job.lock + bridge lease), admits on
 AC / <= 70 C / free VRAM >= 13000 MB (byte-based; the Qwen parameter-class cap is bypassed and the lease advertises the
-10 GB class), < 50 GiB host RAM before from_pretrained, 72 / 68 / 76 C thermal + 140 W -> 110 W power hysteresis before
-every burst, bursts of 8 probes, a full admission (deadline + watchdog + AC / thermal / power hysteresis) before every
+10 GB class), < 50 GB SI (46.566 GiB) host RAM at admission, before from_pretrained and before every burst,
+72 / 68 / 76 C thermal + 140 W -> 110 W power hysteresis before every burst, bursts of 8 probes, a full admission (deadline + watchdog + AC / thermal / power hysteresis) before every
 forward, a stop check after every decoded token, breathe every 4 decode steps (duty <= 70%: rest owed = active * 3/7
 minus duty sleep and cooldown waits, active = in-burst compute only, cooldown waits never active), a CUDA drain before
 the watchdog stops on a failed burst, and a --max-seconds wall deadline (clock starts at launch, model load included)
@@ -80,8 +80,8 @@ from atlas.benchmarks.eval_distilled_kv_compose import (COOL_MAX_WAIT_S, COOL_PO
                                                         _guard_errors, _hard_check, _release, _sample, _sdpa_ctx,
                                                         answer_em, build_world, doc_block, doc_text, fork_cache,
                                                         leakage_report, world_sha256)
-from atlas.benchmarks.eval_gated_reader_swap import (GPU_MAX_START_TEMP_C, _atomic_write_text, _clear_exc_chain,
-                                                     _discover, _Runtime, gpu_session)
+from atlas.benchmarks.eval_gated_reader_swap import (GPU_MAX_START_TEMP_C, _atomic_write_text, _check_host_ram,
+                                                     _clear_exc_chain, _discover, _Runtime, gpu_session)
 from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer, check_load_headroom, model_identity
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,6 +105,7 @@ PARITY_TOL = {"float32": 1e-3, "bfloat16": 1.5}
 STOP_IDS = (1, 106, 50)  # <eos>, <turn|>, <|tool_response> (generation_config.json)
 THOUGHT_TOKENS = ("<|think|>", "<|channel>", "<channel|>")
 MIN_FREE_VRAM_MB = 13000.0
+MAX_HOST_RAM_GIB = 50.0 * (1000 ** 3) / (1024 ** 3)  # host RAM ceiling < 50.000 GB SI (~46.566 GiB), strict
 ADMIT_PARAM_CAP = int(4.5e9)  # gpu_session admit() class cap: lease refresh + AC / temperature only (10 GB class)
 ARMS = ("closed_book", "A_plus_B_only", "B_corpus_only", "full_corpus_oracle")
 POSITIVE_ARMS, CONTROL_ARMS = ("A_plus_B_only", "full_corpus_oracle"), ("closed_book", "B_corpus_only")
@@ -223,6 +224,14 @@ def deadline_cooldown(rt: Any, label: str, deadline: Deadline) -> None:
                max_wait_s=COOL_MAX_WAIT_S)
 
 
+def check_host_ram_ceiling(used_gib: float, label: str) -> float:
+    """Fail closed (AdmissionError) unless host RAM used (GiB) < MAX_HOST_RAM_GIB (50 GB SI); -> used_gib."""
+    if not float(used_gib) < MAX_HOST_RAM_GIB:
+        raise AdmissionError(f"{label}: host RAM {used_gib:.2f} GiB used >= {MAX_HOST_RAM_GIB:.3f} GiB "
+                             "(50 GB SI ceiling; fail-closed)")
+    return float(used_gib)
+
+
 def _open_window(rt: Any) -> None:
     """Start an active (compute) window: only time inside guarded bursts, minus cooldown waits, is ever active."""
     if hasattr(rt, "_mark") and hasattr(rt, "active_s"):
@@ -264,6 +273,7 @@ def deadline_breathe(rt: Any, label: str, deadline: Deadline) -> None:
                 _deadline_sleep(need, deadline, f"{label}_duty")
             finally:
                 rt.idle_s += time.perf_counter() - t0
+                rt._mark = time.perf_counter()  # a deadline raise mid-sleep: the failed-burst close never charges it
         rt._mark = time.perf_counter()
     deadline.check(label)
 
@@ -276,6 +286,8 @@ def deadline_admit(rt: Any, label: str, deadline: Deadline) -> None:
     g = getattr(rt, "guard", None)
     if g is None:
         return
+    if _is_cuda(rt):
+        torch.cuda.synchronize()  # drain the prior async forward before sampling telemetry or crediting a cooldown
     _cool_wait(rt, g, _sampled(g, label, True), f"{label}_admit", deadline, in_burst=True, poll_s=0.5,
                max_wait_s=min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining())))
     deadline.check(label)
@@ -303,7 +315,7 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
     across every watchdog sample, deadline-capped duty pacing, and bounded duty recovery on ANY exit failure. Active
     time is measured from burst entry (cooldown waits excluded); a failed burst drains CUDA BEFORE the watchdog stops."""
     with _guard_errors(label):
-        rt.check_ram()
+        check_host_ram_ceiling(rt.check_ram(), label)
     deadline_cooldown(rt, label, deadline)
     g = getattr(rt, "guard", None)
     with _guard_errors(label):
@@ -1480,6 +1492,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             nonlocal model
             if not torch.cuda.is_available():
                 raise AdmissionError("--device cuda requested but CUDA is unavailable")
+            ram_used = check_host_ram_ceiling(_check_host_ram(), "admission")  # gpu_session has no RAM knob
             idx = admit(ADMIT_PARAM_CAP)  # lease refresh (10 GB class) + AC + <= 70 C + class floor
             t = query_gpu_telemetry(gpu_index=idx)
             _validate_power(t, "admission")
@@ -1487,6 +1500,8 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             receipt["admission"] = {"gpu_index": idx, "free_vram_mb": free_mb, "min_free_vram_mb": req_vram_mb,
                                     "temp_c": t.temp_c, "max_start_temp_c": GPU_MAX_START_TEMP_C,
                                     "power_w": t.power_w, "ac_online": t.ac_online, "lease_vram_gb_published": 10.0,
+                                    "host_ram_used_gib_at_admit": ram_used, "max_host_ram_gib": MAX_HOST_RAM_GIB,
+                                    "max_host_ram_gb_si": 50.0,
                                     "note": "byte-based admission (weights + 4.5 GiB cache/workspace margin)"}
             save()
             if free_mb < req_vram_mb:
@@ -1516,7 +1531,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
                                            "bos_id": pr.bos_id, "thought_ids": sorted(thought)}
             save()
             deadline.check("before_load")
-            used, est = check_load_headroom(model_dir, "cuda", torch.bfloat16)
+            used, est = check_load_headroom(model_dir, "cuda", torch.bfloat16, max_used_gb=MAX_HOST_RAM_GIB)
             receipt["admission"].update({"host_ram_used_gb": used, "host_ram_load_est_gb": est})
             attn_impl = register_sdpa_repeat_kv()
             model = Gemma4ForConditionalGeneration.from_pretrained(str(model_dir), dtype=torch.bfloat16,

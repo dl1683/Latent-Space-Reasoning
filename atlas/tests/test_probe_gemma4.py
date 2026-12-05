@@ -673,3 +673,78 @@ def test_stage0_cuda_exit_code_nonzero_unless_pass(monkeypatch, verdict, complet
               "check2_masked_parity": {"passed": verdict != "FAIL_PARITY"}})
     monkeypatch.setattr(P, "run_cuda", lambda args, deadline: r)
     assert P.main(["--stage0-global-gate", "--device", "cuda"]) == code
+
+
+def test_duty_sleep_is_not_double_charged_when_the_deadline_expires(monkeypatch):
+    """2.0 s of work, then the exit breathe owes ~0.857 s of duty sleep but the deadline expires after 0.5 s: the
+    0.5 s duty sleep is idle_s only, never charged again as active by the failed-burst close."""
+    clk = _FakeClock()
+    monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=clk.sleep))
+    cool = SimpleNamespace(temp_c=60.0, power_w=50.0, ac_online=True)
+    guard = SimpleNamespace(sample=lambda: cool, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+                            require_ac=True, cooldown_pauses=0)
+    rt = SimpleNamespace(guard=guard, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
+                         check_ram=lambda: 0.0, burst=contextlib.nullcontext, checkpoint=lambda label: None)
+    dl = P.Deadline(2.5, clock=clk.now)
+    with pytest.raises(P.DeadlineExceeded), P.guarded_burst(rt, "b", dl):
+        clk.t += 2.0  # the forward
+    assert rt.active_s == pytest.approx(2.0, abs=0.05)
+    assert rt.idle_s == pytest.approx(0.5, abs=0.05)
+
+
+def test_admit_drains_cuda_before_sampling_and_cooldown_sleep(monkeypatch):
+    order: list[str] = []
+    clk = _FakeClock()
+
+    def sleep(s):
+        order.append("sleep")
+        clk.sleep(s)
+
+    monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=sleep))
+    monkeypatch.setattr(P.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(P.torch.cuda, "synchronize", lambda *a: order.append("sync"))
+    temps = [73.0, 60.0]
+
+    def sample():
+        order.append("sample")
+        return SimpleNamespace(temp_c=temps.pop(0) if temps else 60.0, power_w=50.0, ac_online=True)
+
+    guard = SimpleNamespace(sample=sample, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+                            require_ac=True, cooldown_pauses=0)
+    rt = SimpleNamespace(guard=guard, device="cuda", active_s=0.0, idle_s=0.0, _mark=clk.now(),
+                         checkpoint=lambda label: None)
+    P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+    assert "sleep" in order and order[0] == "sync"
+    assert order.index("sync") < order.index("sample") < order.index("sleep")
+    assert rt.thermal_wait_s == pytest.approx(0.5, abs=0.05)
+
+
+def test_host_ram_ceiling_is_50_si_gb_and_fails_closed(monkeypatch):
+    assert P.MAX_HOST_RAM_GIB * (1024 ** 3) <= 50e9 + 1
+    assert P.MAX_HOST_RAM_GIB == pytest.approx(46.566, abs=1e-3)
+    entered: list[bool] = []
+
+    @contextlib.contextmanager
+    def burst():
+        entered.append(True)
+        yield
+
+    rt = SimpleNamespace(guard=None, device="cpu", check_ram=lambda: 47.0, burst=burst, checkpoint=lambda label: None)
+    with pytest.raises(P.ThermalAbortError, match="host RAM"), P.guarded_burst(rt, "b", P.Deadline(60)):
+        pass
+    assert entered == []  # rejected before the burst is entered
+    rt.check_ram = lambda: 46.5  # admitted under the SI ceiling (and would be under 50 GiB too)
+    with P.guarded_burst(rt, "b", P.Deadline(60)):
+        pass
+    assert entered == [True]
+    with pytest.raises(P.AdmissionError, match="host RAM"):
+        P.check_host_ram_ceiling(47.0, "admission")
+    assert P.check_host_ram_ceiling(46.5, "admission") == 46.5
+    # Pre-load headroom at the probe's ceiling: 47.0 GiB used passes the old 50 GiB limit, fails the SI one.
+    import atlas.benchmarks.eval_gated_reader_swap as S
+    import atlas.benchmarks.eval_neighbor_ctx_kv as N
+    monkeypatch.setattr(S, "_host_ram_gb", lambda: (47.0, 10.0))
+    monkeypatch.setattr(N, "est_cpu_load_gb", lambda *a: 0.0)
+    assert N.check_load_headroom("x", "cuda", torch.bfloat16) == (47.0, 0.0)
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        N.check_load_headroom("x", "cuda", torch.bfloat16, max_used_gb=P.MAX_HOST_RAM_GIB)
