@@ -616,6 +616,131 @@ class EvidenceSetTests(unittest.TestCase):
         # facet slot takes b/dup; the folder-a slot is re-scored with the x0.72 near-duplicate penalty
         self.assertEqual([p.source_id for p in res.pointers], ["b/dup.txt", "a/other.txt"])
 
+    _RESIDUAL_FILES = {
+        **{f"main/refund{i}.txt": f"refund policy section {i} refund policy clause\n".encode() for i in range(8)},
+        "ops/gateway.txt": b"zephyrlink gateway migration\n",
+        "ops/rollback.txt": b"zephyrlink rollback window\n",
+        "dev/handshake.txt": b"quasarbridge handshake protocol\n",
+        "dev/retry.txt": b"quasarbridge retry budget\n",
+    }
+
+    def _residual_run(self, atlas: Atlas, query: str, subs: list[str], k: int, residual: bool):
+        import inspect
+        import numpy as np
+
+        params = inspect.signature(Atlas.orient).parameters
+        kw = {n: params[n].default for n in ("n_seeds", "steps", "alpha", "frontier_cap", "edge_budget",
+                                             "transport_quota", "empty_seed_floor", "drop_warn_threshold")}
+        vecs = np.asarray(atlas.encoder.encode_queries([query, *subs]), dtype=np.float32)
+        return atlas._evidence_once(query, subs, vecs, atlas.head().payload, k=k, hybrid_bm25=False,
+                                    folder_diversity=False, max_per_source=None, residual=residual, orient_kw=kw,
+                                    q_anchor=vecs[0])
+
+    def test_residual_runs_with_subqueries_but_never_takes_a_requested_facet_slot(self) -> None:
+        atlas = self._atlas(self._RESIDUAL_FILES)
+        query = "refund policy zephyrlink"
+        # (1) primary + 1 subquery, k=3: the facets win "zephyrlink" + "quasarbridge"; only the residual (anchored
+        # on the whole query, orthogonal to its top unit) recovers the secondary "refund policy" fact.
+        subs = ["quasarbridge handshake protocol"]
+        on = atlas.orient(query, k=3, subqueries=subs)  # public path: residual always on
+        off = self._residual_run(atlas, query, subs, 3, residual=False)
+        self.assertTrue(any(p.source_id.startswith("main/refund") for p in on.pointers))
+        self.assertFalse(any(p.source_id.startswith("main/refund") for p in off.pointers))
+        self.assertEqual({"ops/gateway.txt", "dev/handshake.txt"} - {p.source_id for p in on.pointers}, set())
+        self.assertIn("facets=2", on.orientation_text)  # the residual lane is never counted as a facet
+        self.assertNotIn("UNCOVERED_FACET", on.warnings)
+        # (2) primary + 2 subqueries, k=3 == requested facets: every reserved slot stays with its facet
+        subs = ["quasarbridge handshake protocol", "quasarbridge retry budget"]
+        full = atlas.orient(query, k=3, subqueries=subs)
+        winners = [p.source_id for p in self._residual_run(atlas, query, subs, 3, residual=False).pointers]
+        self.assertEqual(sorted(p.source_id for p in full.pointers), sorted(winners))
+        self.assertEqual(sorted(winners), ["dev/handshake.txt", "dev/retry.txt", "ops/gateway.txt"])
+        self.assertIn("facets=3", full.orientation_text)
+        self.assertNotIn("UNCOVERED_FACET", full.warnings)
+        # ...yet the residual lane is live: with one spare slot (k=4) it takes it with the refund fact that plain
+        # fill would not choose
+        spare = {p.source_id for p in atlas.orient(query, k=4, subqueries=subs).pointers} - set(winners)
+        fill = {p.source_id for p in self._residual_run(atlas, query, subs, 4, residual=False).pointers} - set(winners)
+        self.assertEqual(len(spare), 1)
+        self.assertTrue(next(iter(spare)).startswith("main/refund"))
+        self.assertNotEqual(spare, fill)
+
+    def test_residual_anchors_on_whole_query_for_auto_split_facets(self) -> None:
+        import numpy as np
+
+        atlas = self._atlas(self._RESIDUAL_FILES)
+        query = "refund policy zephyrlink; quasarbridge handshake protocol"
+        clauses = ["refund policy zephyrlink", "quasarbridge handshake protocol"]
+        seen: list[dict] = []
+        encodes: list[list[str]] = []
+        real_once, real_enc = atlas._evidence_once, atlas.encoder.encode_queries
+
+        def spy(q, subs, vecs, state, **kw):
+            seen.append({"vecs": np.array(vecs), **kw})
+            return real_once(q, subs, vecs, state, **kw)
+
+        def enc(texts):
+            encodes.append(list(texts))
+            return real_enc(texts)
+
+        with mock.patch.object(atlas, "_evidence_once", side_effect=spy), \
+                mock.patch.object(atlas.encoder, "encode_queries", side_effect=enc):
+            res = atlas.orient(query, k=3, evidence_set=True)
+        self.assertEqual(encodes, [[query, *clauses]])  # ONE batched encode: whole query + clauses
+        (call,) = seen
+        self.assertEqual(call["facets"], clauses)
+        self.assertTrue(call["residual"])
+        whole, first = (np.asarray(real_enc([t])[0], dtype=np.float32) for t in (query, clauses[0]))
+        np.testing.assert_allclose(call["q_anchor"], whole, rtol=1e-5, atol=1e-6)
+        self.assertFalse(np.allclose(call["q_anchor"], first))  # never only the first clause
+        np.testing.assert_allclose(call["vecs"], np.asarray(real_enc(clauses), dtype=np.float32), rtol=1e-5, atol=1e-6)
+        self.assertIn("facets=2", res.orientation_text)
+
+    def test_evidence_sig_2hop_admits_units_no_facet_lane_scored(self) -> None:
+        import numpy as np
+        from atlas import engine
+
+        words = "lunar harbor crane river forest violin quartz meadow copper falcon glacier orchid canyon pixel".split()
+        files = {f"{'abcd'[i % 4]}/doc{i:03d}.txt": f"payment gateway {words[i % 14]} {words[i * 5 % 14]} item{i}\n"
+                 .encode() for i in range(160)}
+        files.update({f"far/x{i:02d}.txt": (" ".join(words[(i + j) % 14] for j in range(6)) + f" note{i}\n").encode()
+                      for i in range(40)})
+        files["far/twin1.txt"] = files["far/twin2.txt"] = b"orchid canyon pixel quartz meadow\n"
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        query = "payment gateway charges"
+        dense = state.z_matrix @ state.center_vector(atlas.encoder.encode_queries([query])[0])
+        far = [int(state.active_ids[p]) for p in np.argsort(dense)[:4]]  # outside every facet / residual lane
+        twins = [int(u) for sid in ("far/twin1.txt", "far/twin2.txt") for u in atlas.snapshot.source_to_units[sid]]
+        real = atlas._orient_once
+
+        def forced_hop2(text, *a, **kw):  # the hop-2 lookup (query\nclue) returns lane-unscored units
+            out = real(text, *a, **kw)
+            if "\n" not in text:
+                return out
+            ps = tuple(state.pointers[u] for u in [*twins, *far])
+            return replace(out, pointers=ps, pointer_roles=("direct",) * len(ps), pointer_scores=(1.0,) * len(ps))
+
+        stacked = []
+        real_vstack = engine.np.vstack
+        for kw in ({}, {"hybrid_bm25": True, "folder_diversity": True, "max_per_source": 2}):
+            with mock.patch.object(atlas, "_orient_once", side_effect=forced_hop2), \
+                    mock.patch.object(engine.np, "vstack", side_effect=lambda *a, **k: stacked.append(1)
+                                      or real_vstack(*a, **k)):
+                res = atlas.orient(query, k=6, evidence_set=True, sig_2hop=True, empty_seed_floor=0.0, **kw)
+            self.assertTrue(stacked, kw)  # the new-unit admission branch really ran
+            n = len(res.pointers)
+            self.assertEqual(n, 6)
+            for field in ("pointer_roles", "pointer_scores", "pointer_terms", "pointer_dup_counts", "sibling_sources"):
+                self.assertEqual(len(getattr(res, field)), n, field)
+            hop2 = [p.source_id for p, r in zip(res.pointers, res.pointer_roles) if r == "hop2"]
+            self.assertEqual(res.funnel.hop2_added, len(hop2))
+            self.assertEqual(hop2[0], "far/twin2.txt")  # exact-sha collapse onto the greatest source_id
+            self.assertNotIn("far/twin1.txt", [p.source_id for p in res.pointers])
+            self.assertEqual(res.pointer_dup_counts[[p.source_id for p in res.pointers].index("far/twin2.txt")], 1)
+            self.assertIn("far/twin1.txt", res.sibling_sources[[p.source_id for p in res.pointers].index("far/twin2.txt")])
+            stacked.clear()
+
     def test_sig_2hop_omits_subqueries_from_schema_and_never_errors(self) -> None:
         atlas = self._atlas(FILES)
         listed = lambda srv: srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[  # noqa: E731
@@ -629,6 +754,32 @@ class EvidenceSetTests(unittest.TestCase):
             "name": "atlas_orient", "arguments": {"query": "refund policy", "k": 2, "subqueries": ["zephyrlink"]}}})
         self.assertFalse(reply["result"]["isError"])
         self.assertFalse(reply["result"]["structuredContent"]["subqueries_applied"])
+
+    def test_evidence_set_with_sig_2hop_keeps_subqueries_and_forwards_both(self) -> None:
+        atlas = self._atlas(self._RESIDUAL_FILES)
+        server = OrientServer(atlas, evidence_set=True, sig_2hop=True)
+        self.assertTrue(server.backend.supports_subqueries)
+        tools = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        self.assertIn("subqueries", tools[0]["inputSchema"]["properties"])
+        calls: list[dict] = []
+        real = atlas.orient
+
+        def spy(query, **kw):
+            calls.append(kw)
+            return real(query, **kw)
+
+        with mock.patch.object(atlas, "orient", side_effect=spy):
+            for k in (1, 2, 4):  # small k with the server's hop2_quota=min(3, k): never a validation error
+                reply = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "atlas_orient",
+                    "arguments": {"query": "refund policy zephyrlink", "k": k, "subqueries": ["quasarbridge"]}}})
+                self.assertFalse(reply["result"]["isError"], k)
+                self.assertTrue(reply["result"]["structuredContent"]["subqueries_applied"])
+                self.assertLessEqual(len(reply["result"]["structuredContent"]["pointers"]), k)
+        self.assertTrue(all(c["sig_2hop"] and c["evidence_set"] and c["subqueries"] == ["quasarbridge"]
+                            for c in calls))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # other guards still hold
+            mcp_orient.main(["--index", "x", "--sig-2hop", "--backend-factory", "m:f"])
 
 
 class Tier1TimingTests(unittest.TestCase):
@@ -1073,7 +1224,7 @@ class CartographerV2Tests(unittest.TestCase):
 
         return atlas, state, query, run
 
-    def test_zero_overlap_bridge_slot_admits_strong_and_rejects_weak(self) -> None:
+    def test_zero_overlap_bridge_slot_gates_by_role_and_floor(self) -> None:
         atlas, state, query, run = self._bridge_world({"bridge/manual.txt": b"automobile engine repair\n"})
         bm = atlas._bm25_for(state)
         pos = {state.pointers[int(u)].source_id: i for i, u in enumerate(state.active_ids)}
@@ -1091,36 +1242,67 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertNotIn("bridge/manual.txt", [p.source_id for p in run(3, steps=0).pointers])  # graph-free: unused
         (one,) = run(1).pointers  # k=1: the facet winner first, no bridge slot, no crash
         self.assertTrue(one.source_id.startswith("kw/"))
-        # weak noise: zero overlap, graph-reached, clears the seed floor, but < 0.75 of the facet's top support
+        # Role-split gate on one zero-overlap, graph-reached unit whose dense cosine clears the seed floor but
+        # sits below 0.75 of the facet's top dense cosine.
         weak = b"automobile engine lunar harbor crane river forest violin\n"
         atlas2, state2, _, run2 = self._bridge_world({"noise/weak.txt": weak, "other/far.txt": b"motor bulletin\n"})
         bm2 = atlas2._bm25_for(state2)
         p2 = {state2.pointers[int(u)].source_id: i for i, u in enumerate(state2.active_ids)}
         self.assertFalse(bm2.overlaps(p2["noise/weak.txt"], bm2.query_tids(query)))
-        d2 = state2.z_matrix @ state2.center_vector(atlas2.encoder.encode_queries([query])[0])
-        self.assertGreaterEqual(float(d2[p2["noise/weak.txt"]]), self._orient_kw()["empty_seed_floor"])
-        self.assertLess(float(d2[p2["noise/weak.txt"]]), 0.75 * float(d2.max()))
+        vq = atlas2.encoder.encode_queries([query])[0]
+        d2 = state2.z_matrix @ state2.center_vector(vq)
+        d_weak = float(d2[p2["noise/weak.txt"]])
+        self.assertGreaterEqual(d_weak, self._orient_kw()["empty_seed_floor"])
+        self.assertLess(d_weak, 0.75 * float(d2.max()))
+
+        def lane_entry(**okw):
+            b = atlas2._orient_once(query, vq, state2, k=40, max_per_source=None, sha_group=bm2.sha_group,
+                                    **{**self._orient_kw(), **okw})
+            return next((r, s_ / max(b.pointer_scores)) for p, r, s_ in zip(b.pointers, b.pointer_roles,
+                                                                           b.pointer_scores)
+                        if p.source_id == "noise/weak.txt")
+
+        def roles_of(res):
+            return dict(zip((p.source_id for p in res.pointers), res.pointer_roles))
+
+        # (1) a diffused non-seed bridge (role "bridge", rank >= 0.50 * top, dense >= floor) is admitted
+        role, rel_rank = lane_entry()
+        self.assertEqual(role, "bridge")
+        self.assertGreaterEqual(rel_rank, 0.50)
         res = run2(3)
-        self.assertEqual(len(res.pointers), 3)  # quota left unused: filled normally
-        self.assertTrue(all(p.source_id.startswith("kw/") for p in res.pointers))
-        with mock.patch.object(engine, "_BRIDGE_REL", 0.0):  # counterfactual: only the 0.75 gate rejects it
-            self.assertIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
-        # the dense floor is independent of graph rank: a top graph rank score never rescues dense < 0.75 * top_d
+        self.assertEqual(len(res.pointers), 3)
+        self.assertEqual(roles_of(res).get("noise/weak.txt"), "bridge")
+        with mock.patch.object(engine, "_BRIDGE_SLOTS", 0):  # it arrives through the bridge slot, not fill
+            self.assertNotIn("noise/weak.txt", roles_of(run2(3)))
+        with mock.patch.object(engine, "_BRIDGE_DIFFUSED_REL", rel_rank + 0.01):  # the rank gate is live
+            self.assertNotIn("noise/weak.txt", roles_of(run2(3)))
+        # (2) the same unit as a DIRECT non-bridge with a top graph rank score is still rejected: the dense
+        # 0.75 * top_d gate is independent of graph rank
         real2 = atlas2._orient_once
         boosted_seen: list[bool] = []
 
-        def boosted(text, *a, **kw):
+        def boosted_direct(text, *a, **kw):
             out = real2(text, *a, **kw)
             top = max(out.pointer_scores)
-            boosted_seen.append(any(p.source_id == "noise/weak.txt" for p in out.pointers))
-            return replace(out, pointer_scores=tuple(top if p.source_id == "noise/weak.txt" else s_
-                                                     for p, s_ in zip(out.pointers, out.pointer_scores)))
+            is_weak = [p.source_id == "noise/weak.txt" for p in out.pointers]
+            boosted_seen.append(any(is_weak))
+            return replace(out, pointer_roles=tuple("direct" if w else r for w, r in zip(is_weak, out.pointer_roles)),
+                           pointer_scores=tuple(top if w else s_ for w, s_ in zip(is_weak, out.pointer_scores)))
 
-        with mock.patch.object(atlas2, "_orient_once", boosted):
-            self.assertNotIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
-            self.assertTrue(boosted_seen[-1])  # it was in the lane with graph rank == the facet's top
-            with mock.patch.object(engine, "_BRIDGE_REL", 0.0):
-                self.assertIn("noise/weak.txt", [p.source_id for p in run2(3).pointers])
+        with mock.patch.object(atlas2, "_orient_once", boosted_direct):
+            out = run2(3)
+            self.assertNotIn("noise/weak.txt", roles_of(out))
+            self.assertTrue(boosted_seen[-1])  # it was in the lane with role "direct" and graph rank == top
+            self.assertTrue(all(p.source_id.startswith("kw/") for p in out.pointers))
+            with mock.patch.object(engine, "_BRIDGE_REL", 0.0):  # counterfactual: only the 0.75 gate rejects it
+                self.assertEqual(roles_of(run2(3)).get("noise/weak.txt"), "direct")
+        # (3) a role "bridge" unit whose dense cosine is below the seed floor is rejected (noise below floor)
+        hi, lo = d_weak + 0.005, d_weak - 0.005
+        role_hi, rel_hi = lane_entry(empty_seed_floor=hi)
+        self.assertEqual(role_hi, "bridge")
+        self.assertGreaterEqual(rel_hi, 0.50)  # only the floor separates it from case (1)
+        self.assertNotIn("noise/weak.txt", roles_of(run2(3, empty_seed_floor=hi)))
+        self.assertEqual(roles_of(run2(3, empty_seed_floor=lo)).get("noise/weak.txt"), "bridge")
 
     def test_bridge_overlap_uses_full_postings_not_truncated_bm25(self) -> None:
         files = {f"kw/doc{i:02d}.txt": f"car motor fix bulletin item{i}\n".encode() for i in range(45)}
@@ -1280,8 +1462,11 @@ class OrientLockTests(unittest.TestCase):
         self.assertFalse(server.call_orient({"query": "refund policy", "k": 2})["isError"])
 
 
-class TcpDaemonTests(unittest.TestCase):
+class _TcpDaemonBase(unittest.TestCase):
+    """Starts one warm `--serve-tcp` daemon per test with the subclass's startup FLAGS."""
+
     TOKEN = "t0ken-" + "x" * 24
+    FLAGS: tuple[str, ...] = ("--evidence-set",)
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -1293,7 +1478,7 @@ class TcpDaemonTests(unittest.TestCase):
         self.errlog = open(self.tmp / "daemon.err", "wb")
         self.daemon = subprocess.Popen(
             [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(self.tmp / "idx"), "--encoder", "hash",
-             "--evidence-set", "--serve-tcp", "127.0.0.1:0"],
+             *self.FLAGS, "--serve-tcp", "127.0.0.1:0"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errlog, cwd=REPO_ROOT, env=self.env,
             text=True, encoding="utf-8",
         )
@@ -1329,17 +1514,22 @@ class TcpDaemonTests(unittest.TestCase):
         self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdin.close(), proc.stdout.close(), proc.stderr.close()))
         return proc
 
-    def _session(self, proc: subprocess.Popen) -> tuple[dict, dict]:
-        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                    "name": "atlas_orient", "arguments": {"query": "refund within thirty days", "k": 2}}}]
+    def _session(self, proc: subprocess.Popen, *calls: dict) -> list[dict]:
+        """initialize + one tools/call per argument dict (default: one k=2 call), then a clean EOF."""
+        calls = calls or ({"query": "refund within thirty days", "k": 2},)
+        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}]
+        reqs += [{"jsonrpc": "2.0", "id": 2 + i, "method": "tools/call",
+                  "params": {"name": "atlas_orient", "arguments": args}} for i, args in enumerate(calls)]
         replies = []
         for r in reqs:
             proc.stdin.write(json.dumps(r) + "\n")
             proc.stdin.flush()
             replies.append(json.loads(proc.stdout.readline()))
         proc.stdin.close()  # clean EOF
-        return replies[0], replies[1]
+        return replies
+
+
+class TcpDaemonTests(_TcpDaemonBase):
 
     def test_two_sessions_wrong_token_and_clean_eof(self) -> None:
         # wrong token: handshake refused and no RPC frame is ever served
@@ -1410,6 +1600,27 @@ class TcpDaemonTests(unittest.TestCase):
         proc.stdin.close()
         self.assertEqual(proc.wait(timeout=20), 0)
         self.assertIn("MODS:|", proc.stderr.read())
+
+
+class TcpEvidenceSig2HopDaemonTests(_TcpDaemonBase):
+    FLAGS = ("--evidence-set", "--sig-2hop")  # formerly an argparse error; now a live serving mode
+
+    def test_evidence_set_with_sig_2hop_starts_and_serves(self) -> None:
+        proc = self._proxy(self.TOKEN)
+        init, *calls = self._session(
+            proc, {"query": "refund within thirty days", "k": 1},
+            {"query": "refund within thirty days", "k": 2, "subqueries": ["zephyrlink gateway"]},
+            {"query": "zephyrlink gateway handshake", "k": 3})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        for call, k in zip(calls, (1, 2, 3)):
+            self.assertFalse(call["result"]["isError"], call)
+            sc = call["result"]["structuredContent"]
+            self.assertTrue(sc["pointers"])
+            self.assertLessEqual(len(sc["pointers"]), k)
+        self.assertTrue(calls[1]["result"]["structuredContent"]["subqueries_applied"])
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.daemon.stdin.close()
+        self.assertEqual(self.daemon.wait(timeout=20), 0)
 
 
 class _FakeQwenHF:

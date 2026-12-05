@@ -1341,6 +1341,118 @@ class SigTwoHopTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=kw):
                 self._sig(atlas, **kw)
 
+    def _ev(self, atlas: Atlas, **kw):
+        args = dict(k=self.K, n_seeds=self.K, empty_seed_floor=0.0, evidence_set=True, sig_2hop=True, hop1_seeds=2)
+        args.update(kw)
+        return atlas.orient(QUERY, **args)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _hop2_encodes(atlas: Atlas, on_hop2=None):
+        """Record the hop-2 encode texts (they carry the `query\\nclue` newline); optional mid-call hook."""
+        seen: list[str] = []
+        real = atlas.encoder.encode_queries
+
+        def enc(texts):
+            for t in texts:
+                if "\n" in t:
+                    seen.append(t)
+                    if on_hop2 is not None:
+                        on_hop2(len(seen))
+            return real(texts)
+
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=enc):
+            yield seen
+
+    def test_evidence_set_sig_2hop_is_a_bounded_supplemental_pass(self) -> None:
+        atlas = _atlas()
+        plain = atlas.orient(QUERY, k=self.K, n_seeds=self.K, empty_seed_floor=0.0, evidence_set=True)
+        real_read = atlas._publication.read
+        with mock.patch.object(atlas._publication, "read", side_effect=real_read) as read, _track_opens() as opened, \
+                self._hop2_encodes(atlas) as hop2_texts:
+            res = self._ev(atlas)
+        self.assertEqual((read.call_count, opened), (1, []))  # one pin, zero raw file opens
+        roles = dict(zip((p.unit_id for p in res.pointers), res.pointer_roles))
+        hop1 = [p for p in res.pointers if roles[p.unit_id] != "hop2"]
+        hop2 = [u for u, r in roles.items() if r == "hop2"]
+        # facet slot + the single residual spare first; hop-2 fills at most min(hop2_quota, k - 1, spare) slots
+        self.assertEqual((len(res.pointers), len(hop1), len(hop2), res.funnel.hop2_added), (self.K, 2, 2, 2))
+        self.assertEqual(res.pointer_roles[-len(hop2):], ("hop2",) * len(hop2))
+        self.assertEqual(len({p.sha256 for p in res.pointers}), len(res.pointers))  # exact-sha collapsed
+        # the clue is the snapshot signature of the selected hop-1 units; ONE hop-2 encode on query\nclue
+        clue = signature_clue(atlas.head().payload, hop1, QUERY, n_terms=12)
+        self.assertTrue(clue)
+        self.assertEqual(res.funnel.latent_clue, clue)
+        self.assertEqual(hop2_texts, [hop2_query(QUERY, clue)])
+        self.assertIsNone(res.funnel.deep_meta)
+        # requested-facet scores never change: hop-1 picks score exactly as in the plain evidence set
+        plain_score = {p.unit_id: s for p, s in zip(plain.pointers, plain.pointer_scores)}
+        for p, s in zip(res.pointers, res.pointer_scores):
+            if roles[p.unit_id] != "hop2" and p.unit_id in plain_score:
+                self.assertEqual(s, plain_score[p.unit_id])
+        self.assertIn("Signature 2-hop", res.orientation_text)
+        self.assertFalse(res.partial)
+        self.assertEqual(self._ev(atlas).to_dict()["pointers"], res.to_dict()["pointers"])  # deterministic
+        big = self._ev(atlas, hop2_quota=10)  # quota above k is clamped to the spare slots, never an error
+        self.assertEqual([p.unit_id for p in big.pointers], [p.unit_id for p in res.pointers])
+
+    def test_evidence_set_sig_2hop_small_k_and_no_budget_skip_the_encode(self) -> None:
+        atlas = _atlas()
+        for k in (1, 2):  # default hop2_quota=3 > k: no ValueError; facet (+ residual) fill every slot
+            with self._hop2_encodes(atlas) as texts, _track_opens() as opened:
+                res = atlas.orient(QUERY, k=k, n_seeds=k, empty_seed_floor=0.0, evidence_set=True, sig_2hop=True)
+            self.assertEqual((texts, opened), ([], []), k)
+            self.assertEqual(len(res.pointers), k)
+            self.assertNotIn("hop2", res.pointer_roles)
+            self.assertIsNone(res.funnel.latent_clue)
+        for kw in ({"hop2_quota": 0}, {"hop1_seeds": 0}, {"sig_terms": 0}):  # nothing to look up: no encode
+            with self._hop2_encodes(atlas) as texts:
+                res = self._ev(atlas, **kw)
+            self.assertEqual(texts, [], kw)
+            self.assertNotIn("hop2", res.pointer_roles)
+        for kw in ({"deep": True}, {"hop2_quota": -1}, {"hop1_seeds": -1}, {"sig_terms": -1}):
+            with self.assertRaises(ValueError, msg=kw):
+                self._ev(atlas, **kw)
+
+    def test_evidence_set_sig_2hop_retry_recomputes_clue_after_seed_withdrawal(self) -> None:
+        atlas = _atlas()
+        first = self._ev(atlas)
+        seed_src = "billing/invoices.py"
+        seeds = [p.source_id for p, r in zip(first.pointers, first.pointer_roles) if r != "hop2"]
+        self.assertIn(seed_src, seeds)  # precondition: a hop-1 clue seed on the first pin
+        target = next(p.source_id for p, r in zip(first.pointers, first.pointer_roles) if r == "hop2")
+        reads: list = []
+        real_read = atlas._publication.read
+
+        def read(cb):
+            out = real_read(cb)
+            reads.append(out)
+            return out
+
+        def withdraw(n: int) -> None:  # mid-call, after the first pin's clue was computed and encoded
+            if n == 1:
+                atlas.maintain(withdraw_sources=[seed_src])
+
+        with mock.patch.object(atlas._publication, "read", side_effect=read), _track_opens() as opened, \
+                self._hop2_encodes(atlas, withdraw) as hop2_texts:
+            res = self._ev(atlas)
+        self.assertEqual(opened, [])
+        (r,) = reads
+        self.assertEqual((r.attempts, r.partial), (2, False))  # the stale pin was discarded and recomputed
+        self.assertFalse(res.partial)
+        self.assertEqual((res.epoch_id, res.data_version), (atlas.snapshot.epoch_id, atlas.snapshot.data_version))
+        srcs = [p.source_id for p in res.pointers]
+        self.assertNotIn(seed_src, srcs)
+        self.assertIn(target, atlas.snapshot.source_to_units)  # the hop-2 target stayed live...
+        self.assertIn(target, srcs)  # ...and is still surfaced
+        # the clue was recomputed from the NEW pin's seeds, not reused from the first attempt
+        fresh = self._ev(atlas)
+        self.assertEqual(res.to_dict()["pointers"], fresh.to_dict()["pointers"])
+        self.assertEqual(res.funnel.latent_clue, fresh.funnel.latent_clue)
+        self.assertNotEqual(res.funnel.latent_clue, first.funnel.latent_clue)
+        self.assertEqual(hop2_texts, [hop2_query(QUERY, first.funnel.latent_clue),
+                                      hop2_query(QUERY, res.funnel.latent_clue)])
+
     def test_cli_sig_2hop_flag(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             corpus, atl = Path(d) / "corpus", Path(d) / "atl"

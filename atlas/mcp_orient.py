@@ -100,7 +100,7 @@ class AtlasBackend:
         evidence_set: bool = False,
     ) -> None:
         self.atlas = atlas
-        # sig_2hop cannot combine with facets; Tier-1 factories keep the 4-kwarg contract and never receive them
+        # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop)
         self.evidence_set = evidence_set
         self.sig_2hop = sig_2hop
@@ -788,8 +788,6 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
     if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set):
         ap.error("--hybrid-bm25/--folder-diversity/--evidence-set apply to the built-in Tier-0 backend only")
-    if args.evidence_set and args.sig_2hop:
-        ap.error("--evidence-set and --sig-2hop are mutually exclusive")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:

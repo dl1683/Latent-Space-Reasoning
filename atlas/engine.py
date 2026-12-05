@@ -469,7 +469,7 @@ def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray
 
 
 _TIE_BAND = 0.98  # near-tie: within 2% of the best score
-_BRIDGE_SLOTS, _BRIDGE_REL = 2, 0.75
+_BRIDGE_SLOTS, _BRIDGE_REL, _BRIDGE_DIFFUSED_REL = 2, 0.75, 0.50
 _CLAUSE_SPLIT = re.compile(r"[;\n]")
 _CLAUSE_WORD = re.compile(r"[^\W_]{2,}")
 
@@ -2098,14 +2098,27 @@ class Atlas:
         residual: bool,
         orient_kw: dict[str, Any],
         facets: Sequence[str] | None = None,
+        q_anchor: np.ndarray | None = None,
+        sig_2hop: bool = False,
+        hop1_seeds: int = 2,
+        hop2_quota: int = 3,
+        sig_terms: int = 8,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
-        selection, optional zero-overlap bridge slots, then fill with a soft near-duplicate penalty.
+        selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
+        optional bounded signature two-hop slots, then fill with a soft near-duplicate penalty.
 
         `facets` (auto-split clauses) replaces `[query, *subqueries]` as the requested facets; `vecs`
-        rows always align with the facet texts. Near-ties (`_tie_pick`) prefer reverse-lexicographic
-        source_id. Facet winners never take the x0.72 near-duplicate penalty (distinct-sha revisions
-        stay eligible); only bridge / folder / fill slots do."""
+        rows always align with the facet texts. The residual is anchored on `q_anchor` (the whole-query
+        vector; defaults to `vecs[0]`) and never takes a requested facet's slot. Near-ties (`_tie_pick`)
+        prefer reverse-lexicographic source_id. Facet winners and the residual spare never take the
+        x0.72 near-duplicate penalty (distinct-sha revisions stay eligible); only bridge / folder / fill
+        slots do.
+
+        `sig_2hop` adds up to `min(hop2_quota, k - selected)` NEW canonical pointers (role "hop2") from ONE
+        graph-free lookup on `query + signature_clue(top hop1_seeds selected units)`, inside the same pin;
+        it never changes the requested facets' RRF scores, and runs no encode/lookup without spare slots
+        or clue terms."""
         t0 = time.perf_counter()
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
@@ -2131,7 +2144,7 @@ class Atlas:
             lanes.append((i, sc))
         floor = float(orient_kw.get("empty_seed_floor", 0.0))
         if residual and state.n_active and bases[0].pointers:  # never after a primary abstention
-            q_cent = state.center_vector(vecs[0])
+            q_cent = state.center_vector(vecs[0] if q_anchor is None else q_anchor)  # whole query, never a clause
             dense = state.z_matrix @ q_cent
             v_top = state.z_matrix[int(np.argmax(dense))]
             r = q_cent - float(q_cent @ v_top) * v_top
@@ -2163,17 +2176,26 @@ class Atlas:
         for _, f in lanes:
             for u, sc_ in f.items():
                 raw_total[u] += sc_
-        groups: dict[int, list[int]] = defaultdict(list)
-        for u in raw_total:
-            groups[grp(u)].append(u)
-        canon: dict[int, int] = {}
+        canon: dict[int, int] = {}  # scored unit -> its group's canonical unit
+        group_best: dict[int, int] = {}
         dup_counts: dict[int, int] = {}  # exact: full active sha256 group size - 1, not lane survivors
-        for g, members in groups.items():
-            full = [int(state.active_ids[p]) for p in bm25.sha_members(g)]
-            best_u = max(full, key=lambda u: (state.pointers[u].source_id, -u))
-            canon.update((u, best_u) for u in members)
-            if int(bm25.sha_size[g]) > 1:
-                dup_counts[best_u] = int(bm25.sha_size[g]) - 1
+
+        def group_rep(u: int) -> int:
+            g = grp(u)
+            if g not in group_best:
+                full = [int(state.active_ids[p]) for p in bm25.sha_members(g)]
+                group_best[g] = max(full, key=lambda x: (state.pointers[x].source_id, -x))
+            return group_best[g]
+
+        def canon_of(u: int) -> int:  # records a scored/returned unit's canonical copy and exact-dup count
+            if u not in canon:
+                c = canon[u] = group_rep(u)
+                if int(bm25.sha_size[grp(u)]) > 1:
+                    dup_counts[c] = int(bm25.sha_size[grp(u)]) - 1
+            return canon[u]
+
+        for u in raw_total:
+            canon_of(u)
         merged: list[tuple[int | None, dict[int, float]]] = []
         for fi, f in lanes:
             m: dict[int, float] = {}
@@ -2206,6 +2228,17 @@ class Atlas:
             src_count[srcs[u]] += 1
             max_cos = np.maximum(max_cos, zc @ zc[idx[u]])
 
+        def admit(u: int) -> None:
+            """take() for a unit no lane scored (hop-2): extend the cosine bookkeeping first."""
+            nonlocal zc, max_cos
+            if u not in idx:
+                idx[u] = len(cand)
+                cand.append(u)
+                z = state.z_for(u)
+                max_cos = np.append(max_cos, max((float(zc[idx[s]] @ z) for s in chosen), default=-1.0))
+                zc = np.vstack([zc, z[None, :]])
+            take(u)
+
         def under_cap(u: int) -> bool:
             return max_per_source is None or src_count[srcs[u]] < max_per_source
 
@@ -2217,17 +2250,29 @@ class Atlas:
             }
             return _tie_pick(elig, srcs, mags)
 
-        for fi, m in merged[: min(k, len(merged))]:  # one reserved slot per supported facet, priority order
-            u = best(m, capped=True, penalize=False, mags=mag_all if fi is None else mag_f[fi])
+        explicit_merged = [(fi, m) for fi, m in merged if fi is not None]
+        # General-fill total excludes residual-only units so residual gets at most ONE spare slot total.
+        explicit_total: dict[int, float] = defaultdict(float)
+        for _, m in explicit_merged:
+            for u, sc_ in m.items():
+                explicit_total[u] += sc_
+        for fi, m in explicit_merged[: min(k, len(explicit_merged))]:  # one reserved slot per requested facet
+            u = best(m, capped=True, penalize=False, mags=mag_f[fi])
+            if u is None:
+                u = best(m, capped=False, penalize=False, mags=mag_f[fi])
             if u is not None:
+                take(u)
+        for fi, m in merged:  # the orthogonal residual: at most ONE spare slot, never a requested facet's
+            if fi is None and len(selected) < k and (u := best(m, capped=True, penalize=False)) is not None:
                 take(u)
         if hybrid_bm25 and k >= 2 and int(orient_kw.get("steps", 0)) > 0:
             # Zero-overlap bridge slots: candidates of a facet's dense+graph lane with NO facet term in the full
             # BM25 postings (keyword fusion buries them). dense_or_graph_score = max(centered dense cosine / the
-            # facet's top dense cosine, orient rank score / the facet's top rank score); the dense cosine itself
-            # must reach max(seed floor, 0.75 * top dense cosine) regardless of graph rank, and the unit needs
-            # graph support (a diffused non-seed bridge, or a positive pinned edge, either direction, to another
-            # unit of the facet's lane).
+            # facet's top dense cosine, orient rank score / the facet's top rank score). Every unit's dense
+            # cosine must clear the seed floor (and be positive). A direct (non-bridge) unit additionally needs
+            # dense >= 0.75 * top dense cosine regardless of graph rank, plus a positive pinned edge (either
+            # direction) to another unit of the facet's lane; a diffused non-seed bridge (role "bridge")
+            # instead needs orient rank score >= 0.50 * the facet's top rank score.
             quota = min(_BRIDGE_SLOTS, max(0, k - len(selected)))
             bridge: dict[int, float] = {}
             for i, (text, base) in enumerate(zip(texts, bases)):
@@ -2242,9 +2287,14 @@ class Atlas:
                 for p, role, s_ in zip(base.pointers, base.pointer_roles, base.pointer_scores):
                     u = p.unit_id
                     c, pos = canon.get(u), int(state.id_to_pos[u])
-                    if c is None or c in chosen or float(dense_i[pos]) < max(floor, _BRIDGE_REL * top_d):
+                    d = float(dense_i[pos])
+                    if c is None or c in chosen or d < floor or (role != "bridge" and d <= 0.0):
                         continue
-                    rel = max(float(dense_i[pos]) / top_d, s_ / top_s)
+                    if role == "bridge" and s_ / top_s < _BRIDGE_DIFFUSED_REL:
+                        continue
+                    if role != "bridge" and d < _BRIDGE_REL * top_d:
+                        continue
+                    rel = max(d / top_d, s_ / top_s)
                     row = state.rows.get(u, {})
                     if role != "bridge" and not any(
                             d != u and (row.get(d, 0.0) > 0.0 or state.rows.get(d, {}).get(u, 0.0) > 0.0)
@@ -2258,28 +2308,79 @@ class Atlas:
                 quota -= 1
         if folder_diversity:
             qualified = {
-                _folder_of(srcs[u]) for _, m in merged for u in sorted(m, key=lambda x: (-m[x], x))[:k]
+                _folder_of(srcs[u]) for _, m in explicit_merged for u in sorted(m, key=lambda x: (-m[x], x))[:k]
             }
             seen = {_folder_of(srcs[u]) for u in selected}
             max_reserved = min(k, max(2, k // 2))
             while len(selected) < k and len(seen) < max_reserved:
                 # re-scored each round with the same soft near-duplicate penalty (max_cos moves on take)
                 open_folders = qualified - seen
-                u = best({c: total[c] for c in cand if _folder_of(srcs[c]) in open_folders}, capped=True)
+                u = best({c: explicit_total[c] for c in cand if c in explicit_total and _folder_of(srcs[c]) in open_folders}, capped=True)
                 if u is None:
                     break
                 seen.add(_folder_of(srcs[u]))
                 take(u)
-        while len(selected) < k and (u := best(total, capped=True)) is not None:
+        n_cand = len(cand)  # hop-2 admissions below extend `cand` but never the census
+        clue, seeds, hop2_ids, h2_score, ranked2 = None, [], [], {}, []
+        # hop2_quota_eff: never more than k - 1 (hop-1 keeps a slot) nor more than the spare slots left
+        q2 = min(int(hop2_quota), max(0, k - 1), max(0, k - len(selected))) if sig_2hop else 0
+        if q2 > 0 and hop1_seeds > 0 and sig_terms > 0:
+            # Bounded signature two-hop inside the SAME pin: hop-1 = the selected units in priority order (then
+            # the primary facet's base ranking); zero raw reads, requested-facet RRF scores never change.
+            seeds = list(selected[: int(hop1_seeds)])
+            for p in bases[0].pointers:
+                if len(seeds) >= int(hop1_seeds):
+                    break
+                if (c := group_rep(p.unit_id)) not in seeds:
+                    seeds.append(c)
+            clue = clean_clue(signature_clue(state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms))
+            if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
+                text2 = hop2_query(query, clue)
+                _, lookup2 = self._two_hop_lookups(
+                    k=k, n_seeds=int(orient_kw["n_seeds"]), hop2_quota=q2,
+                    **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
+                )
+                hop2 = self._orient_once(text2, self.encoder.encode_queries([text2])[0], state,
+                                         max_per_source=max_per_source, sha_group=bm25.sha_group, **lookup2)
+                for p in hop2.pointers:
+                    if (c := group_rep(p.unit_id)) not in ranked2:
+                        ranked2.append(c)
+                seed_set = set(seeds)
+                ranked2 = [c for c in ranked2 if c not in chosen and c not in seed_set]
+                # Under-cap hop-2 candidates first; over-cap hop-2 waits until AFTER ordinary in-cap fill.
+                for rank, c in enumerate(ranked2, start=1):
+                    if len(hop2_ids) >= q2:
+                        break
+                    srcs.setdefault(c, state.pointers[c].source_id)
+                    if c in chosen or not under_cap(c):
+                        continue
+                    canon_of(c)
+                    admit(c)
+                    hop2_ids.append(c)
+                    h2_score[c] = 1.0 / (_RRF_K + rank)
+        while len(selected) < k and (u := best(explicit_total, capped=True)) is not None:
             take(u)
-        while len(selected) < k and (u := best(total, capped=False)) is not None:
+        if ranked2 and len(hop2_ids) < q2 and len(selected) < k:
+            for rank, c in enumerate(ranked2, start=1):
+                if len(hop2_ids) >= q2 or len(selected) >= k:
+                    break
+                srcs.setdefault(c, state.pointers[c].source_id)
+                if c in chosen:
+                    continue
+                canon_of(c)
+                admit(c)
+                hop2_ids.append(c)
+                h2_score[c] = 1.0 / (_RRF_K + rank)
+        while len(selected) < k and (u := best(explicit_total, capped=False)) is not None:
             take(u)  # soft cap: over-cap candidates only fill leftover slots
 
-        final = sorted(selected, key=lambda u: (-total[u], u))
+        h2_set = set(hop2_ids)
+        final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
         base_roles: dict[int, str] = {}
         for base in reversed(bases):
             # keyed by canonical id: a canonical exact copy no lane scored keeps its scored copy's role
             base_roles.update({canon.get(p.unit_id, p.unit_id): r for p, r in zip(base.pointers, base.pointer_roles)})
+        base_roles.update((u, "hop2") for u in hop2_ids)
         roles = tuple(base_roles.get(u, "direct") for u in final)
         ptrs = tuple(state.pointers[u] for u in final)
         src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
@@ -2306,20 +2407,25 @@ class Atlas:
 
         text = (
             f"Surfaced {len(ptrs)} hash-pinned candidate span(s) across {len({p.source_id for p in ptrs})} "
-            f"source(s) (evidence_set facets={len(merged)}, identical_copies_collapsed={collapsed}, "
+            f"source(s) (evidence_set facets={len(explicit)}, identical_copies_collapsed={collapsed}, "
             f"hybrid_bm25={hybrid_bm25}, folder_diversity={folder_diversity}): {src_summary}."
         )
+        sig_kw: dict[str, Any] = {}
+        if clue is not None:  # the bounded two-hop pass ran (a clue may still be empty)
+            sig_kw = {"latent_clue": clue, "hop2_added": len(hop2_ids)}
+            text += (f" Signature 2-hop ({len(seeds)} hop-1 units): added {len(hop2_ids)} new hop-2 span(s)."
+                     if clue else " SIG_2HOP_NO_CLUE: no hop-2 lookup ran.")
         return replace(
             bases[0],
             query=query,
             orientation_text=text,
             pointers=ptrs,
             pointer_roles=roles,
-            pointer_scores=tuple(total[u] for u in final),
+            pointer_scores=tuple(h2_score[u] if u in h2_set else total[u] for u in final),
             # weakest requested facet (abstentions included): never the optimistic max
             sufficiency_score=min(b.sufficiency_score for b in bases),
             partial=any(b.partial for b in bases),
-            path_census=_path_census(state, cand),
+            path_census=_path_census(state, cand[:n_cand]),
             sibling_sources=tuple(siblings(u) for u in final),
             warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=replace(
@@ -2328,6 +2434,7 @@ class Atlas:
                 selected_direct_seeds=sum(r == "direct" for r in roles),
                 selected_diffused_bridges=sum(r == "bridge" for r in roles),
                 route_ms=(time.perf_counter() - t0) * 1000.0,
+                **sig_kw,
             ),
             pointer_terms=tuple(self._signature_terms(state, bm25, u) for u in final),
             pointer_dup_counts=tuple(dup_counts.get(u, 0) for u in final),
@@ -2370,10 +2477,15 @@ class Atlas:
         cos >= 0.93 near-duplicates on the remaining slots, near-ties (2%) broken toward the
         reverse-lexicographic source_id, and snapshot-only high-IDF `pointer_terms`. With `evidence_set`
         and no subqueries, a query of 2..6 `;`/newline clauses (>= 2 of them with >= 2 words) is
-        auto-split and the clauses become the facets (no extra unsplit facet); otherwise one
-        orthogonal-residual facet is added when ||residual|| >= 0.20. With `hybrid_bm25` (and
-        `steps > 0`) up to 2 slots after the facet winners go to strong graph-supported candidates
-        with zero lexical overlap against the full BM25 postings (unused when none qualify).
+        auto-split and the clauses become the facets (no extra unsplit facet). An orthogonal-residual lane
+        anchored on the whole query (||residual|| >= 0.20) always runs alongside the requested facets
+        but only ever takes ONE spare slot after them; `facets=` and UNCOVERED_FACET count requested
+        facets only. With `hybrid_bm25` (and `steps > 0`) up to 2 further slots go to zero-lexical-overlap
+        graph candidates: direct units need dense >= 0.75 * the facet's top dense cosine; diffused bridges
+        need dense >= the seed floor and rank score >= 0.50 * the facet's top (unused when none qualify).
+        `evidence_set` + `sig_2hop` adds a bounded signature two-hop inside the same pin: up to
+        min(hop2_quota, spare slots) NEW pointers (role "hop2") from one lookup on query + the
+        `signature_clue` of the top `hop1_seeds` selected units, without changing facet scores.
 
         Opt-in `hybrid_bm25` RRF-fuses the orient candidates (up to max(4k, 40)) with snapshot
         binary-BM25; `folder_diversity` reserves at most one slot per qualified top-level
@@ -2401,7 +2513,7 @@ class Atlas:
         baseline. Zero raw file opens; custody failures return hop-1 pointers with
         `partial=True` and the reason in `funnel.deep_meta["status"]`.
 
-        `sig_2hop=True` (mutually exclusive with `deep`) runs the same pinned two-hop with a
+        `sig_2hop=True` (mutually exclusive with `deep`; without `evidence_set`) runs the same pinned two-hop with a
         zero-LLM clue: the top `sig_terms` sparse-signature terms of the top `hop1_seeds` hop-1
         units (`signature_clue`). Tier-0 only; `funnel.deep_meta` stays None.
 
@@ -2412,12 +2524,6 @@ class Atlas:
         started = time.perf_counter()
         if max_per_source is not None and max_per_source < 1:
             max_per_source = None  # 0 / negative = uncapped
-        if deep and sig_2hop:
-            raise ValueError("orient: deep=True and sig_2hop=True are mutually exclusive")
-        if (deep or sig_2hop) and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
-            raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
-        if sig_2hop and sig_terms < 0:
-            raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
         explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `query`
         subs: list[str] = []
         for sq in subqueries or ():
@@ -2426,14 +2532,26 @@ class Atlas:
                 subs.append(sq)
         subs = subs[:6]
         evidence = bool(evidence_set or subs)
-        if evidence and (deep or sig_2hop):
-            raise ValueError("orient: evidence_set/subqueries cannot combine with deep or sig_2hop")
+        if deep and sig_2hop:
+            raise ValueError("orient: deep=True and sig_2hop=True are mutually exclusive")
+        if evidence and deep:
+            raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
+        if evidence and sig_2hop:  # bounded supplemental pass: the quota is clamped to the spare slots
+            if hop1_seeds < 0 or hop2_quota < 0:
+                raise ValueError(f"need hop1_seeds >= 0 and hop2_quota >= 0 (got {hop1_seeds}, {hop2_quota})")
+        elif (deep or sig_2hop) and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
+            raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
+        if sig_2hop and sig_terms < 0:
+            raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
         fuse = (hybrid_bm25 or folder_diversity) and not evidence
         k_eff = max(k * 4, 40) if fuse else k
         auto = _split_auto_facets(query) if evidence and not explicit_subs else []  # explicit subqueries win
         if evidence:
-            vecs = np.asarray(self.encoder.encode_queries(auto or [query, *subs]), dtype=np.float32)
-            q_raw = vecs[0]
+            # ONE encode; row 0 is always the WHOLE query (the residual anchor), never only an auto-split clause
+            all_vecs = np.asarray(self.encoder.encode_queries([query, *auto] if auto else [query, *subs]),
+                                  dtype=np.float32)
+            q_raw = all_vecs[0]
+            vecs = all_vecs[1:] if auto else all_vecs
         else:
             q_raw = self.encoder.encode_queries([query])[0]
         if evidence:
@@ -2445,7 +2563,8 @@ class Atlas:
             callback = lambda pin: self._evidence_once(  # noqa: E731
                 query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
-                residual=not subs and not auto, orient_kw=orient_kw, facets=auto or None,
+                residual=True, orient_kw=orient_kw, facets=auto or None, q_anchor=q_raw,
+                sig_2hop=sig_2hop, hop1_seeds=hop1_seeds, hop2_quota=hop2_quota, sig_terms=sig_terms,
             )
         elif deep:
             store = self._tier1_store()
