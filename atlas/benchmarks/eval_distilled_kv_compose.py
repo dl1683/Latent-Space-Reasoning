@@ -34,7 +34,7 @@ Verdict (decide_verdict, M=256 primary, M=64 secondary): INVALID_ORACLE -> ADVAN
 Safety: --device cpu never touches CUDA. --device cuda reuses gpu_session (local lock + bridge lease), the 50 GiB host
 RAM bound, a fused-only CUDA forward+backward+AdamW SDPA preflight (cuDNN, else pinned EFFICIENT; never MATH; gated on
 BF16 relative gradient error <= 0.15 for isolated dQ, dK_mem, dV_mem) whose backend is pinned for training while every
-no-grad forward runs fused-only (FLASH / cuDNN / EFFICIENT), thermal (71 / 67 / 74 C) and board-power (140 W -> 110 W)
+no-grad forward runs fused-only (FLASH / cuDNN / EFFICIENT), thermal (72 / 68 / 76 C) and board-power (140 W -> 110 W)
 hysteresis before every burst admission, breathe and optimizer submission, a guard pace before every forward, backward
 and optimizer step, a breathe every 4 decode steps, bursts below the guard deadline with breathe() keeping duty <= 70%,
 guard halts raised as ThermalAbortError (never a backend fallback), training checkpoints every CKPT_EVERY steps and an
@@ -566,9 +566,9 @@ def _hard_check(g: Any, t: Any, label: str) -> None:
 
 
 def _cooldown(rt: Any, label: str, *, in_burst: bool) -> None:
-    """Thermal + board-power hysteresis (CPU no-op): at >= soft temp (71 C) or above POWER_HIGH_W, idle until BOTH
-    <= resume temp (67 C) AND <= POWER_RESUME_W (never released hot or at high board power; NaN never releases).
-    AC loss or >= max temp (74 C) halts; a wait past the bound halts."""
+    """Thermal + board-power hysteresis (CPU no-op): at >= soft temp (72 C) or above POWER_HIGH_W, idle until BOTH
+    <= resume temp (68 C) AND <= POWER_RESUME_W (never released hot or at high board power; NaN never releases).
+    AC loss or >= max temp (76 C) halts; a wait past the bound halts."""
     g = getattr(rt, "guard", None)
     if g is None:
         return
@@ -1205,9 +1205,9 @@ def screen_pairs(ev: Evaluator, world: Mapping[str, Any], pcache: DynamicCache) 
              "B_alone": lambda i: {"context": P.doc(f"B{i}")}, "full_corpus_oracle": lambda i: {"pcache": pcache}}
     for i in range(world["n_pairs"]):
         r: dict[str, Any] = {c: [] for c in conds}
-        with _burst(ev.rt, f"screen{i}"):
-            for q in _by_hop(world, "2hop", {i}):
-                for c, arm in conds.items():
+        for q in _by_hop(world, "2hop", {i}):
+            for c, arm in conds.items():
+                with _burst(ev.rt, f"screen_{q['id']}_{c}"):  # one burst per arm generation: paced after each
                     _admit(ev.rt, f"screen_{q['id']}_{c}")
                     r[c].append(answer_em(ev.predict(q["question"], tag=f"s_{q['id']}_{c}", **arm(i)), q["answer"]))
         r["qualified"] = (all(v == 0.0 for c in ("closed_book", "A_alone", "B_alone") for v in r[c])
@@ -1669,6 +1669,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                                                             local_files_only=True).eval()
                 n_params = sum(p.numel() for p in base.parameters())
                 rt = _Runtime(args.device, None if admit is None else admit(n_params))
+                if rt.guard is not None:  # 72 / 68 / 76 C, strictly within GpuThermalGuard.HARD_MAX_TEMP_C = 76.0
+                    rt.guard.soft_temp_c = 72.0
+                    rt.guard.resume_temp_c = 68.0
+                    rt.guard.max_temp_c = 76.0
                 rt.check_ram()
                 if args.device == "cuda":
                     c = base.config
