@@ -31,7 +31,6 @@ from atlas.embed import (
 )
 from atlas import cli, mcp_orient
 from atlas.engine import Atlas
-from atlas.snapshot import AtlasSnapshot
 
 HARRIER_PROMPTS = {
     "web_search_query": HARRIER_DEFAULT_QUERY_PREFIX,
