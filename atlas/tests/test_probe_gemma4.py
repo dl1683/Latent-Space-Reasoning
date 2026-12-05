@@ -1,0 +1,336 @@
+"""CPU-only tests for the Gemma-4 pre-port canary (atlas/benchmarks/probe_gemma4_oracle_and_sdpa.py)."""
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import atlas.benchmarks.probe_gemma4_oracle_and_sdpa as P
+from atlas.benchmarks.eval_distilled_kv_compose import build_world, leakage_report
+from atlas.benchmarks.eval_gated_reader_swap import _Runtime
+from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer
+
+SMALL = {"H_q": 4, "H_kv": 2, "head_dim": 16, "scale": 1.0}
+
+
+@pytest.fixture(scope="module")
+def smoke(tmp_path_factory):
+    out = tmp_path_factory.mktemp("smoke") / "receipt.json"
+    return out, P.run_smoke_tiny(out)
+
+
+# --------------------------------------------------------------------------- Part 1
+
+
+def _write_cfg(d, hkv, gdim=512, k_eq_v=False, n_glob=None):
+    d.mkdir(parents=True, exist_ok=True)
+    t = {"num_attention_heads": 8, "num_key_value_heads": hkv, "head_dim": 256, "global_head_dim": gdim,
+         "attention_k_eq_v": k_eq_v, "num_global_key_value_heads": n_glob,
+         "layer_types": ["sliding_attention"] * 4 + ["full_attention"]}
+    (d / "config.json").write_text(json.dumps({"text_config": t}), encoding="utf-8")
+    return d
+
+
+def test_attn_config_reads_global_geometry_and_fails_closed_on_drift(tmp_path):
+    e2b, e4b = _write_cfg(tmp_path / "e2b", 1), _write_cfg(tmp_path / "e4b", 2)
+    got = P.resolve_attn_configs({"E2B": e2b, "E4B": e4b}, require_local=True)
+    assert (got["E2B"]["H_q"], got["E2B"]["H_kv"], got["E2B"]["head_dim"], got["E2B"]["scale"]) == (8, 1, 512, 1.0)
+    assert got["E4B"]["H_kv"] == 2 and got["E4B"]["n_global_layers"] == 1
+    alt = P.attn_config(_write_cfg(tmp_path / "alt", 1, k_eq_v=True, n_glob=4) / "config.json")
+    assert alt["H_kv"] == 4  # attention_k_eq_v global layers use num_global_key_value_heads
+    with pytest.raises(P.SdpaPreflightError, match="drift"):
+        P.resolve_attn_configs({"E2B": e2b, "E4B": _write_cfg(tmp_path / "bad", 4)}, require_local=True)
+    with pytest.raises(P.SdpaPreflightError, match="required"):
+        P.resolve_attn_configs({"E2B": e2b}, require_local=True)
+    assert P.resolve_attn_configs({}, require_local=False)["E4B"]["source"] == "pinned"
+
+
+def test_joint_mask_slot_bias_and_cached_causal_offset():
+    sb = torch.log(torch.arange(1, 5, dtype=torch.float32))
+    m = P.joint_mask(4, 3, 2, sb, torch.float32)
+    assert m.shape == (1, 1, 3, 4 + 2 + 3)
+    assert torch.equal(m[0, 0, :, :4], sb.expand(3, 4))
+    vis = m[0, 0, :, 4:] == 0
+    assert vis.tolist() == [[True, True, True, False, False], [True, True, True, True, False], [True] * 5]
+    dec = P.joint_mask(4, 1, 8, sb, torch.bfloat16)
+    assert dec.dtype == torch.bfloat16 and bool((dec[0, 0, :, 4:] == 0).all())  # T_q=1 sees every cached token
+
+
+def test_sdpa_case_explicit_kv_repeat_gradients_on_leaves():
+    x = P.sdpa_inputs(SMALL, 8, 5, 3, dtype=torch.bfloat16, seed=0)
+    o, g = P._sdpa_fwd_bwd(x, SMALL, 8, 5, 3, device="cpu", dtype=torch.float32, ctx=contextlib.nullcontext())
+    assert o.shape == (1, 4, 5, 16)
+    assert g["dQ"].shape == (1, 4, 5, 16) and g["dK_mem"].shape == (1, 2, 8, 16) and g["dV_prompt"].shape == (1, 2, 8, 16)
+    case = P.sdpa_case(SMALL, 8, 5, 3, device="cpu", dtype=torch.bfloat16, backend=None)
+    assert case["passed"] and case["finite"] and case["kv_len"] == 16
+    assert set(case["rel_grad_err"]) >= set(P.SDPA_GATED_GRADS)
+
+
+def test_preflight_never_admits_math_on_cuda():
+    for backends in (("MATH",), (None,), ()):
+        with pytest.raises(ValueError):
+            P.run_sdpa_preflight({"E2B": SMALL}, device="cuda", dtype=torch.bfloat16, backends=backends,
+                                 rt=_Runtime("cpu"), deadline=P.Deadline(60))
+
+
+def test_preflight_records_dispatch_rejection_as_unsupported():
+    rep = P.run_sdpa_preflight({"E2B": SMALL, "E4B": {**SMALL, "H_kv": 1}}, device="cpu", dtype=torch.float32,
+                               backends=("CUDNN_ATTENTION", None), rt=_Runtime("cpu"), deadline=P.Deadline(60),
+                               shapes=((8, 5, 0), (8, 1, 3)))
+    assert rep["backends"]["CUDNN_ATTENTION"]["E2B"]["status"] == "unsupported"  # no cuDNN kernel on CPU
+    assert rep["backends"][P.CPU_BACKEND]["E4B"]["status"] == "passed"
+    assert rep["backends"][P.CPU_BACKEND]["E4B"]["gqa_probe"]["passed"]
+    assert rep["passing_backends"] == [P.CPU_BACKEND] and rep["passed"]
+
+
+# --------------------------------------------------------------------------- world
+
+
+def test_pinned_world_same_pairs_and_probes_across_shards():
+    worlds = P.pinned_shards()
+    full, sub = worlds[64], worlds[16]
+    assert full["n_pairs"] == 64 and sub["n_pairs"] == 16 and len(sub["doc_order"]) == 32
+    for i in range(16):
+        assert all(sub["pairs"][i][k] == full["pairs"][i][k] for k in ("X", "Y", "Z", "family"))
+    a, b = P.scored_probes(full), P.scored_probes(sub)
+    assert len(a) == 32 and [(q["id"], q["question"], q["answer"]) for q in a] == \
+        [(q["id"], q["question"], q["answer"]) for q in b]
+    assert set(sub["doc_order"]) == {f"{h}{i}" for i in range(16) for h in "AB"}
+    assert P.arm_doc_ids(sub, "B_corpus_only") == [d for d in sub["doc_order"] if d[0] == "B"]
+    assert P.arm_doc_ids(full, "A_plus_B_only", 3) == ["A3", "B3"] and P.arm_doc_ids(full, "closed_book") == []
+
+
+def test_build_world_16_pairs_runs_cleanly_with_identical_names():
+    w = build_world(99, n_pairs=16, n_edit=0, n_withdraw=0, n_reassign=0, n_bridge=0)
+    assert leakage_report(w)["ok"] and w["n_pairs"] == 16 and len(P.scored_probes(w)) == 32
+    full = build_world(99)
+    assert [(p["X"], p["Y"], p["Z"]) for p in w["pairs"]] == [(p["X"], p["Y"], p["Z"]) for p in full["pairs"][:16]]
+
+
+def test_subworld_reshuffles_deterministically_when_filtering_makes_adjacent_docs():
+    full = build_world(99)
+    order = [d for d in full["doc_order"] if int(d[1:]) >= 4]
+    full = {**full, "doc_order": ["A0", "A1", "B1", "B0", "A2", "B3", "A3", "B2", *order]}  # A1/B1 adjacent after filter
+    s1, s2 = P.subworld(full, 4), P.subworld(full, 4)
+    assert s1["reshuffled"] and s1["doc_order"] == s2["doc_order"]
+    assert not any(a[1:] == b[1:] for a, b in zip(s1["doc_order"], s1["doc_order"][1:]))
+
+
+# --------------------------------------------------------------------------- prompts
+
+
+class _TemplTok:
+    """Templated tokenizer stand-in: char-level ids, optional BOS, optional '\\n\\nQ' merge across the boundary."""
+
+    chat_template, bos_token_id = "jinja", 1
+
+    def __init__(self, bos=True, merge=False):
+        self.bos, self.merge = bos, merge
+
+    def apply_chat_template(self, msgs, tokenize, add_generation_prompt, enable_thinking):
+        assert tokenize is False and add_generation_prompt and enable_thinking is False
+        return ("<bos>" if self.bos else "") + "".join(f"<{m['role']}>{m['content'].strip()}" for m in msgs) + "<model>"
+
+    def encode(self, text, add_special_tokens=False):
+        parts = re.findall(r"<bos>|\n\nQ|.", text, flags=re.S) if self.merge else re.findall(r"<bos>|.", text, flags=re.S)
+        return [1 if p == "<bos>" else 2 if p == "\n\nQ" else 10 + ord(p[0]) for p in parts]
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(i - 10) for i in ids if i >= 10)
+
+
+def test_build_prompt_prefix_alignment_and_fail_closed_drift():
+    docs = "[Doc]\nA fact.\n\n"
+    ok = P.build_prompt(P.ChatPrompter(_TemplTok()), docs, "Who?")
+    assert ok["ids"][:len(ok["prefix"])] == ok["prefix"] and ok["ids"].count(1) == 1
+    assert ok["prefix"] + ok["suffix"] == ok["ids"] and len(ok["suffix"]) > 1
+    closed = P.build_prompt(P.ChatPrompter(_TemplTok()), "", "Who?")
+    assert closed["prefix"] == [] and closed["suffix"] == closed["ids"]
+    with pytest.raises(P.PrefixAlignmentError, match="BOS"):
+        P.build_prompt(P.ChatPrompter(_TemplTok(bos=False)), docs, "Who?")
+    with pytest.raises(P.PrefixAlignmentError, match="not a prefix"):
+        P.build_prompt(P.ChatPrompter(_TemplTok(merge=True)), docs, "Who?")
+    with pytest.raises(RuntimeError, match="chat template"):
+        P.ChatPrompter(SmokeTokenizer())  # the plain fallback is smoke-only
+    smoke = P.ChatPrompter(SmokeTokenizer(), allow_fallback=True)
+    plan = P.plan_prompts(smoke, P.pinned_shards())
+    assert set(plan) == {"closed_book", "A_plus_B_only", "N16/B_corpus_only", "N16/full_corpus_oracle",
+                         "N64/B_corpus_only", "N64/full_corpus_oracle"}
+    assert len(plan["N64/full_corpus_oracle"]["prefix"]) > len(plan["N16/full_corpus_oracle"]["prefix"])
+    assert all(len(v["prompts"]) == 32 for v in plan.values())
+
+
+# --------------------------------------------------------------------------- flags, scoring, verdict
+
+
+def test_classify_generation_flags_thought_and_truncation_before_em():
+    stop, thought = {1, 106, 50}, {98, 100, 101}
+    r = P.classify_generation([5, 6, 106, 9], stop, thought, 4)
+    assert r == {"tokens": [5, 6], "stopped": True, "thought": False, "truncated": False}
+    assert P.classify_generation([100, 5, 1], stop, thought, 8)["thought"]
+    t = P.classify_generation([5, 6, 7, 8], stop, thought, 4)
+    assert t["truncated"] and not t["stopped"]
+    assert not P.classify_generation([5, 6, 101], {101}, thought, 3)["thought"]  # only tokens before the stop count
+
+
+def _rec(text, thought=False, truncated=False):
+    return {"text": text, "thought": thought, "truncated": truncated, "stopped": not truncated, "tokens": []}
+
+
+def _arms(probes, n_good, *, flag_positive=False, thought_control=False):
+    arms = {a: {} for a in P.ARMS}
+    for q in probes:
+        good = q["pair"] < n_good
+        for a in P.POSITIVE_ARMS:
+            arms[a][q["id"]] = _rec(q["answer"] if good else "Nobody", truncated=flag_positive and good)
+        for a in P.CONTROL_ARMS:
+            arms[a][q["id"]] = _rec("I do not know", thought=thought_control)
+    return arms
+
+
+def test_score_shard_pass_floor_and_flag_policy():
+    probes = P.scored_probes(P.pinned_shards()[16])
+    s10 = P.score_shard(probes, _arms(probes, 10))
+    assert s10["qualifying"] == 10 and s10["passed"] and s10["pass_floor"] == 10 and s10["n_pairs"] == 16
+    assert not P.score_shard(probes, _arms(probes, 9))["passed"]
+    assert P.score_shard(probes, _arms(probes, 16, flag_positive=True))["qualifying"] == 0  # truncated hit != EM 1
+    assert P.score_shard(probes, _arms(probes, 16, thought_control=True))["qualifying"] == 0
+    leak = _arms(probes, 16)
+    leak["B_corpus_only"][probes[0]["id"]] = _rec(probes[0]["answer"])  # B-only shortcut answers pair 0
+    st = P.score_shard(probes, leak)
+    assert st["qualifying"] == 15 and st["arms"]["B_corpus_only"]["em"] == 1 / 32
+    partial = _arms(probes, 16)
+    del partial["full_corpus_oracle"][probes[-1]["id"]]
+    assert P.score_shard(probes, partial)["qualifying"] == 15  # a missing record never qualifies
+    assert P.decide_verdict(True, {"N16": s10, "N64": s10}) == "PASS"
+    assert P.decide_verdict(True, {"N16": s10, "N64": {"passed": False}}) == "FAIL_ORACLE_FLOOR"
+    assert P.decide_verdict(False, {"N16": s10}) == "INCOMPLETE" and P.decide_verdict(True, {}) == "INCOMPLETE"
+
+
+# --------------------------------------------------------------------------- hybrid cache fork
+
+
+def _canary(model, deadline=None):
+    return P.Canary(model, P.ChatPrompter(SmokeTokenizer(), allow_fallback=True), rt=_Runtime("cpu"),
+                    deadline=deadline or P.Deadline(600), stop_ids={2}, thought_ids=set(), max_new_tokens=6,
+                    infer_backends=None)
+
+
+def test_hybrid_cache_fork_isolation_and_cached_vs_one_shot_parity(monkeypatch):
+    c = _canary(P.tiny_gemma4())
+    g = torch.Generator().manual_seed(0)
+    prefix = torch.randint(3, 4096, (40,), generator=g).tolist()  # > sliding_window (16)
+    sa, sb = torch.randint(3, 4096, (5,), generator=g).tolist(), torch.randint(3, 4096, (3,), generator=g).tolist()
+    cache = c.prefill(prefix, "t")
+    rep = P.verify_cache_fork(c, cache, prefix, sa, sb, tol=P.PARITY_TOL["float32"])
+    assert rep["passed"] and rep["greedy_match"] and rep["max_abs_logit_diff"] <= 1e-3
+    assert rep["layer_classes"] == {"DynamicSlidingWindowLayer": 3, "DynamicLayer": 1}  # 2 KV-shared layers: no cache
+    assert rep["isolation_after_a"]["fork1_len"] == 40 + 5 + P.PARITY_DECODE_STEPS
+    with pytest.raises(P.CacheForkError):
+        P.verify_cache_fork(c, c.prefill(prefix[:10], "short"), prefix[:10], sa, sb, tol=1e-3)  # <= sliding_window
+    monkeypatch.setattr(P, "fork_cache", lambda prefix_cache: prefix_cache)  # a non-isolating "fork"
+    bad = P.verify_cache_fork(c, c.prefill(prefix, "t2"), prefix, sa, sb, tol=1e-3)
+    assert not bad["passed"] and not bad["isolation_after_a"]["prefix_unchanged"]
+
+
+def test_generate_stops_early_and_records_flags():
+    c = _canary(P.tiny_gemma4())
+    rec = c.generate([5, 6, 7], c.new_cache(), "g")
+    assert set(rec) >= {"tokens", "text", "stopped", "thought", "truncated"}
+    assert len(rec["tokens"]) <= 6 and (rec["stopped"] or rec["truncated"])
+
+
+# --------------------------------------------------------------------------- deadline + receipts
+
+
+def test_deadline_cooldown_bounded_by_wall_deadline(monkeypatch):
+    hot = SimpleNamespace(temp_c=73.0, power_w=50.0, ac_online=True)
+    guard = SimpleNamespace(sample=lambda: hot, soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0, require_ac=True)
+    ticks = iter(range(10_000))
+    dl = P.Deadline(3.0, clock=lambda: float(next(ticks)))
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    with pytest.raises(P.DeadlineExceeded):
+        P.deadline_cooldown(SimpleNamespace(guard=guard), "burst", dl)  # never waits the 300 s cooldown bound
+    over = SimpleNamespace(**{**guard.__dict__, "sample": lambda: SimpleNamespace(temp_c=77.0, power_w=50.0,
+                                                                                  ac_online=True)})
+    with pytest.raises(P.ThermalAbortError):
+        P.deadline_cooldown(SimpleNamespace(guard=over), "burst", P.Deadline(60))  # >= 76 C hard limit halts
+
+
+def test_spent_deadline_gives_incomplete_atomic_receipt(tmp_path):
+    out = tmp_path / "r.json"
+    r = P.run_smoke_tiny(out, deadline=P.Deadline(0.0))
+    disk = json.loads(out.read_text(encoding="utf-8"))
+    assert r["completed"] is False and r["verdict"] == "INCOMPLETE" and disk == json.loads(json.dumps(r))
+    assert r["incomplete_reason"].startswith("DeadlineExceeded") and r["accuracy"] == {}
+    assert disk["telemetry"]["wall_time_s"] >= 0 and not list(tmp_path.glob(".*.tmp"))
+
+
+def test_smoke_tiny_end_to_end(smoke):
+    out, r = smoke
+    assert json.loads(out.read_text(encoding="utf-8")) == json.loads(json.dumps(r))
+    assert r["completed"] and r["incomplete_reason"] is None and r["verdict"] in ("PASS", "FAIL_ORACLE_FLOOR")
+    sd = r["sdpa_preflight"]
+    assert sd["passed"] and sd["dtype"] == "torch.bfloat16"
+    for cname in ("E2B", "E4B"):
+        ent = sd["backends"][P.CPU_BACKEND][cname]
+        assert ent["status"] == "passed" and [(c["M"], c["T_q"], c["decode_cache_tokens"]) for c in ent["cases"]] == \
+            [tuple(s) for s in P.SDPA_SHAPES]
+    assert (sd["configs"]["E2B"]["H_kv"], sd["configs"]["E4B"]["H_kv"]) == (1, 2)
+    cf = r["cache_fork"]
+    assert cf["passed"] and cf["prefix_len"] > cf["sliding_window"] and cf["suffix_a_len"] > 1
+    assert set(r["arms"]) == {"closed_book", "A_plus_B_only", "N16/B_corpus_only", "N16/full_corpus_oracle",
+                              "N64/B_corpus_only", "N64/full_corpus_oracle"}
+    assert all(len(v) == 32 for v in r["arms"].values())
+    for n in ("N16", "N64"):
+        acc = r["accuracy"][n]
+        assert acc["n_pairs"] == 16 and acc["pass_floor"] == 10 and set(acc["arms"]) == set(P.ARMS)
+        assert all(acc["arms"][a]["n"] == 32 for a in P.ARMS)
+    assert r["world"]["N64"]["full_corpus_prefix_tokens"] > r["world"]["N16"]["full_corpus_prefix_tokens"]
+    tel = r["telemetry"]
+    assert {"wall_time_s", "active_time_s", "duty_cycle", "peak_vram_mb"} <= set(tel)
+
+
+def test_sdpa_preflight_passes_when_native_gqa_unsupported(monkeypatch) -> None:
+    """EFFICIENT_ATTENTION rejects enable_gqa=True; explicit KV-repeat cases must still pass."""
+    configs = {"E2B": {"H_q": 4, "H_kv": 1, "head_dim": 16, "scale": 1.0}}
+    monkeypatch.setattr(
+        P,
+        "gqa_dispatch_probe",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("No available kernel for enable_gqa=True")),
+    )
+    rep = P.run_sdpa_preflight(
+        configs, device="cpu", dtype=torch.bfloat16, backends=(None,), rt=P._Runtime("cpu"),
+        deadline=P.Deadline(60.0), shapes=((8, 4, 0),),
+    )
+    assert rep["passed"] is True
+    ent = rep["backends"][P.CPU_BACKEND]["E2B"]
+    assert ent["status"] == "passed"
+    assert ent["gqa_probe"]["status"] == "unsupported"
+
+
+def test_validate_power_rejects_zero_and_nan() -> None:
+    from types import SimpleNamespace
+
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(P.ThermalAbortError):
+            P._validate_power(SimpleNamespace(power_w=bad), "test")
+    P._validate_power(SimpleNamespace(power_w=42.5), "test")
+
+
+def test_execute_checks_deadline_before_marking_completed() -> None:
+    t = [0.0]
+    dl = P.Deadline(10.0, clock=lambda: t[0])
+    rec = P.new_receipt("smoke_tiny", max_seconds=10.0, per_burst=8, max_new_tokens=6)
+
+    def body() -> None:
+        t[0] = 12.0  # wall budget spent right as body returns
+
+    out = P.execute(rec, lambda: None, P._Runtime("cpu"), dl, body)
+    assert out["completed"] is False
+    assert out["verdict"] == "INCOMPLETE"
+    assert "DeadlineExceeded" in (out["incomplete_reason"] or "")
