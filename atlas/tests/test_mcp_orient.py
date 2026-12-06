@@ -23,7 +23,7 @@ from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, __main__ as atlas_main
 from atlas import mcp_orient
-from atlas.mcp_orient import AtlasBackend, OrientServer
+from atlas.mcp_orient import AtlasBackend, OrientServer, _NoEncoder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FILES = {
@@ -832,6 +832,252 @@ class EvidenceSetTests(unittest.TestCase):
                             for c in calls))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # other guards still hold
             mcp_orient.main(["--index", "x", "--sig-2hop", "--backend-factory", "m:f"])
+
+
+class LexicalOnlyTests(unittest.TestCase):
+    """Prompt-matched binary-BM25 control: identical evidence cards without an encoder."""
+
+    def _atlas(self, files: dict[str, bytes] = FILES) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        return atlas
+
+    def test_no_encoder_single_multi_no_hit_and_lexical_tail(self) -> None:
+        atlas = self._atlas()
+        atlas.encoder = _NoEncoder()
+        single = atlas.orient(
+            "refund policy gateway", k=1, evidence_set=True, lexical_only=True, tail_sources=2,
+        )
+        self.assertEqual(len(single.pointers), 1)
+        self.assertTrue(single.candidate_tail)
+        self.assertNotIn(single.pointers[0].source_id, single.candidate_tail)
+        self.assertEqual(single.encode_ms, 0.0)
+        self.assertEqual(single.funnel.selected_diffused_bridges, 0)
+
+        multi = atlas.orient(
+            "refund policy", k=3, evidence_set=True, lexical_only=True,
+            subqueries=["zephyrlink gateway"],
+        )
+        self.assertIn("alpha/policy.txt", {p.source_id for p in multi.pointers})
+        self.assertTrue(any(p.source_id in {"alpha/notes.txt", "beta/code.py"} for p in multi.pointers))
+        self.assertNotIn("UNCOVERED_FACET", multi.warnings)
+
+        for query in ("no_such_token_anywhere", "missing first facet; absent second facet"):
+            empty = atlas.orient(query, k=2, evidence_set=True, lexical_only=True)
+            self.assertEqual(empty.pointers, ())
+            self.assertEqual(empty.candidate_tail, ())
+            self.assertIn("UNCOVERED_FACET", empty.warnings)
+            self.assertIn("LOW_CONFIDENCE", empty.warnings)
+
+    def test_lexical_only_rejects_dense_graph_and_non_evidence_modes(self) -> None:
+        atlas = self._atlas()
+        atlas.encoder = _NoEncoder()
+        for kw in (
+            {"lexical_only": True},
+            {"evidence_set": True, "lexical_only": True, "deep": True},
+            {"evidence_set": True, "lexical_only": True, "sig_2hop": True},
+            {"evidence_set": True, "lexical_only": True, "csr_tail": True, "tail_sources": 1},
+        ):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                atlas.orient("refund policy", k=1, **kw)
+
+    def test_bm25_score_outranks_reverse_path_tie_break(self) -> None:
+        files = {
+            "z_path/weak.txt": b"refund policy " + b" ".join(f"filler{i}".encode() for i in range(40)),
+            "a_path/strong.txt": b"refund policy",
+        }
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        ranked = atlas._bm25_for(state).top("refund policy", 2, distinct=True)
+        self.assertEqual(state.pointers[ranked[0]].source_id, "a_path/strong.txt")
+        atlas.encoder = _NoEncoder()
+        out = atlas.orient("refund policy", k=1, evidence_set=True, lexical_only=True)
+        self.assertEqual([p.source_id for p in out.pointers], ["a_path/strong.txt"])
+
+    def test_token_revision_cluster_and_lexical_siblings(self) -> None:
+        files = {
+            "docs/policy_2025.txt": b"refund policy customers purchase thirty days account rules",
+            "docs/policy_2026.txt": b"refund policy customers purchase thirty days account rules revised",
+            "docs/other.txt": b"refund policy gateway migration notes",
+        }
+        atlas = self._atlas(files)
+        atlas.encoder = _NoEncoder()
+        newest = atlas.orient(
+            "refund policy customers purchase", k=1, evidence_set=True, lexical_only=True, dedup_revisions=True,
+        )
+        self.assertEqual(newest.pointers[0].source_id, "docs/policy_2026.txt")
+        self.assertIn("docs/policy_2025.txt", newest.sibling_sources[0])
+
+        siblings = atlas.orient("refund policy customers purchase", k=1, evidence_set=True, lexical_only=True)
+        self.assertEqual(len(siblings.pointers), 1)
+        self.assertTrue(any(s.startswith("docs/policy_") for s in siblings.sibling_sources[0]))
+
+    def test_lexical_revision_complete_linkage_veto_and_missing_tokens(self) -> None:
+        a, b, c = "filings/PRE_2024.txt", "filings/DEF_2025.txt", "filings/10-K_2026.txt"
+        atlas = self._atlas({
+            a: b"current filing alpha1 alpha2 alpha3 alpha4",
+            b: b"current filing alpha1 alpha2 alpha3 alpha4 beta1 beta2 beta3 beta4",
+            c: b"current filing beta1 beta2 beta3 beta4",
+        })
+        state = atlas.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+
+        def overlap(left: str, right: str) -> float:
+            lt = set(state.token_ids_for(uid[left]).tolist())
+            rt = set(state.token_ids_for(uid[right]).tolist())
+            return len(lt & rt) / len(lt | rt)
+
+        self.assertGreaterEqual(overlap(a, b), 0.50)
+        self.assertGreaterEqual(overlap(b, c), 0.50)
+        self.assertLess(overlap(a, c), 0.50)
+        atlas.encoder = _NoEncoder()
+        kw = dict(k=1, evidence_set=True, lexical_only=True, tail_sources=3, dedup_revisions=True)
+        # Query matches 4 terms in bridge `b` and only 3 in `a`/`c`, ranking `b` strictly first as anchor.
+        # Anchor-only clustering would merge all three into 1 cluster; complete linkage must keep 2 clusters.
+        ranked = atlas._bm25_for(state).top("current filing alpha1 beta1", 3)
+        self.assertEqual(state.pointers[int(ranked[0])].source_id, b)
+        deduped = atlas.orient("current filing alpha1 beta1", **kw)
+        surviving = {p.source_id for p in deduped.pointers} | set(deduped.candidate_tail)
+        self.assertEqual(len(surviving), 2)
+        self.assertIn(c, surviving)  # A~B and B~C with A!~C must leave 2 clusters even when B anchors
+
+        vetoed = atlas.orient("compare current filing alpha1 beta1", **kw)
+        vetoed_sources = {p.source_id for p in vetoed.pointers} | set(vetoed.candidate_tail)
+        self.assertEqual(vetoed_sources, {a, b, c})
+
+        # Missing token CSR evidence means zero overlap, never permission to use dense similarity.
+        lexical_index = atlas._bm25_for(state)
+        without_tokens = replace(state, tok_off=None, tok_tid=None)
+        with mock.patch.object(atlas, "_bm25_for", return_value=lexical_index):
+            missing = atlas._evidence_once(
+                "current filing", [], None, without_tokens, k=1,
+                hybrid_bm25=False, folder_diversity=False, max_per_source=None,
+                residual=False, orient_kw={"empty_seed_floor": 0.0}, tail_sources=3,
+                dedup_revisions=True, lexical_only=True,
+            )
+        missing_sources = {p.source_id for p in missing.pointers} | set(missing.candidate_tail)
+        self.assertEqual(missing_sources, {a, b, c})
+
+    def test_lexical_tail_undersubscription_never_falls_back_to_dense(self) -> None:
+        atlas = self._atlas({
+            "docs/hit.txt": b"refund policy",
+            "docs/tail.txt": b"refund policy account",
+            "docs/unrelated.txt": b"gateway migration",
+        })
+        atlas.encoder = _NoEncoder()
+        state = atlas.head().payload
+        with mock.patch.object(type(state), "center_vector", side_effect=AssertionError("dense fallback")):
+            result = atlas.orient(
+                "refund policy", k=1, evidence_set=True, lexical_only=True, tail_sources=8,
+            )
+        self.assertEqual([p.source_id for p in result.pointers], ["docs/hit.txt"])
+        self.assertEqual(result.candidate_tail, ("docs/tail.txt",))
+
+    def test_prompt_blind_mcp_payloads_and_direct_csr_guard(self) -> None:
+        atlas = self._atlas()
+        atlas.encoder = _NoEncoder()
+        for compact in (False, True):
+            server = OrientServer(atlas, evidence_set=True, lexical_only=True, compact=compact)
+            for query in ("refund policy gateway", "no_such_token_anywhere"):
+                with self.subTest(compact=compact, query=query):
+                    response = server.call_orient({"query": query, "k": 1})
+                    serialized = json.dumps(response, ensure_ascii=True).lower()
+                    self.assertNotIn("bm25", serialized)
+                    self.assertNotIn("tier0_lexical", serialized)
+                    if query == "no_such_token_anywhere":
+                        self.assertTrue(response["structuredContent"]["orientation_text"].startswith(
+                            "INSUFFICIENT_SIGNAL: No active Atlas units cleared the seed threshold"
+                        ))
+
+        with self.assertRaisesRegex(ValueError, "^csr_tail is not supported in lexical_only mode$"):
+            atlas._evidence_once(
+                "refund policy", [], None, atlas.head().payload, k=1,
+                hybrid_bm25=False, folder_diversity=False, max_per_source=None,
+                residual=False, orient_kw={"empty_seed_floor": 0.0}, tail_sources=1,
+                csr_tail=True, lexical_only=True,
+            )
+
+    def test_mcp_tool_metadata_and_compact_structure_match_standard_atlas(self) -> None:
+        atlas = self._atlas()
+        kw = {"evidence_set": True, "compact": True, "tail_sources": 2}
+        standard = OrientServer(atlas, **kw)
+        lexical = OrientServer(atlas, lexical_only=True, **kw)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        standard_listing = json.dumps(standard.handle(request), ensure_ascii=True, separators=(",", ":"))
+        lexical_listing = json.dumps(lexical.handle(request), ensure_ascii=True, separators=(",", ":"))
+        self.assertEqual(lexical_listing.encode(), standard_listing.encode())
+        self.assertTrue(lexical.backend.supports_subqueries)
+        self.assertEqual(lexical.backend.name, "tier0_lexical")
+
+        call = {"query": "refund policy gateway", "k": 1}
+        reference = standard.call_orient(call)["structuredContent"]
+        atlas.encoder = _NoEncoder()
+        compact = lexical.call_orient(call)["structuredContent"]
+        self.assertEqual(set(compact), set(reference))
+        self.assertEqual(set(compact["pointers"][0]), set(reference["pointers"][0]))
+        self.assertTrue(compact["additional_sources"])
+        self.assertNotIn("backend", compact)  # timing/backend metadata stays outside the compact prompt contract
+
+        full = OrientServer(atlas, evidence_set=True, lexical_only=True).call_orient(call)["structuredContent"]
+        self.assertEqual(full["backend"], "tier0_structural")
+
+    def test_bm25_only_cli_rejects_incompatible_flags_and_proxy(self) -> None:
+        cases = [
+            ["--index", "x", "--bm25-only"],
+            ["--index", "x", "--bm25-only", "--evidence-set", "--sig-2hop"],
+            ["--index", "x", "--bm25-only", "--evidence-set", "--csr-tail", "--tail-sources", "1"],
+            ["--index", "x", "--bm25-only", "--evidence-set", "--backend-factory", "m:f"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    mcp_orient.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--bm25-only", stderr.getvalue())
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                mock.patch.object(mcp_orient.socket, "create_connection") as connect:
+            with self.assertRaises(SystemExit) as raised:
+                mcp_orient.main(["--connect-tcp", "127.0.0.1:12345", "--bm25-only"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("daemon startup option", stderr.getvalue())
+        connect.assert_not_called()
+
+    def test_bm25_only_stdio_skips_requested_model_and_serves_compact_tail(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        atlas = self._atlas()
+        atlas.save(tmp / "idx")
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "atlas_orient", "arguments": {"query": "refund policy gateway", "k": 1},
+            }},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "atlas_orient", "arguments": {"query": "no_such_token_anywhere", "k": 1},
+            }},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(tmp / "idx"),
+             "--encoder", "qwen", "--bm25-only", "--evidence-set", "--compact", "--tail-sources", "2"],
+            input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True,
+            text=True, encoding="utf-8", cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(len(replies), 4)
+        self.assertEqual(replies[0]["result"]["serverInfo"]["backend"], "tier0_lexical")
+        self.assertIn("subqueries", replies[1]["result"]["tools"][0]["inputSchema"]["properties"])
+        hit = replies[2]["result"]
+        self.assertFalse(hit["isError"], hit)
+        self.assertTrue(hit["structuredContent"]["pointers"])
+        self.assertTrue(hit["structuredContent"]["additional_sources"])
+        empty = replies[3]["result"]
+        self.assertFalse(empty["isError"], empty)
+        self.assertEqual(empty["structuredContent"]["pointers"], [])
+        self.assertIn("orientation_text", empty["structuredContent"])
 
 
 class Tier1TimingTests(unittest.TestCase):
@@ -1810,6 +2056,7 @@ class _TcpDaemonBase(unittest.TestCase):
         lines: queue.Queue = queue.Queue()
         threading.Thread(target=lambda: [lines.put(ln) for ln in self.daemon.stdout], daemon=True).start()
         ready = json.loads(lines.get(timeout=90))
+        self.ready = ready
         self.assertTrue(ready["ready"])
         self.assertEqual(ready["host"], "127.0.0.1")
         self.assertGreater(ready["warm_startup_ms"], 0)
@@ -1941,6 +2188,34 @@ class TcpEvidenceSig2HopDaemonTests(_TcpDaemonBase):
             self.assertTrue(sc["pointers"])
             self.assertLessEqual(len(sc["pointers"]), k)
         self.assertTrue(calls[1]["result"]["structuredContent"]["subqueries_applied"])
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.daemon.stdin.close()
+        self.assertEqual(self.daemon.wait(timeout=20), 0)
+
+
+class TcpLexicalOnlyDaemonTests(_TcpDaemonBase):
+    FLAGS = ("--evidence-set", "--bm25-only", "--compact", "--tail-sources", "2")
+
+    def test_warm_bm25_only_daemon_serves_without_encoder_warmup(self) -> None:
+        self.assertEqual(self.ready["backend"], "tier0_lexical")
+        proc = self._proxy(self.TOKEN)
+        init, hit, faceted, empty = self._session(
+            proc,
+            {"query": "refund policy gateway", "k": 1},
+            {"query": "refund policy", "subqueries": ["zephyrlink gateway"], "k": 3},
+            {"query": "no_such_token_anywhere", "k": 1},
+        )
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0_lexical")
+        for reply in (hit, faceted, empty):
+            self.assertFalse(reply["result"]["isError"], reply)
+        self.assertTrue(hit["result"]["structuredContent"]["pointers"])
+        self.assertTrue(hit["result"]["structuredContent"]["additional_sources"])
+        faceted_sources = {p["source_id"] for p in faceted["result"]["structuredContent"]["pointers"]}
+        self.assertIn("alpha/policy.txt", faceted_sources)
+        self.assertTrue(faceted_sources & {"alpha/notes.txt", "beta/code.py"})
+        self.assertEqual(empty["result"]["structuredContent"]["pointers"], [])
+        self.assertIn("orientation_text", empty["result"]["structuredContent"])
         self.assertEqual(proc.wait(timeout=20), 0)
         self.daemon.stdin.close()
         self.assertEqual(self.daemon.wait(timeout=20), 0)

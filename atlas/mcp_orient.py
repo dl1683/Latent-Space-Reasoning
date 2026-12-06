@@ -97,6 +97,14 @@ class RpcError(Exception):
         self.code, self.message = code, message
 
 
+class _NoEncoder:
+    """Fail-closed encoder stub for the prompt-matched BM25-only startup mode."""
+
+    def encode_queries(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise RuntimeError("encoder called in --bm25-only mode")
+
+
 class AtlasBackend:
     """The built-in Tier-0 Atlas path; Tier-1 adapters are selected at process startup."""
 
@@ -105,7 +113,7 @@ class AtlasBackend:
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
         evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
-        csr_tail: bool = False,
+        csr_tail: bool = False, lexical_only: bool = False,
     ) -> None:
         self.atlas = atlas
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
@@ -113,13 +121,14 @@ class AtlasBackend:
         self.evidence_set = evidence_set
         self.dedup_revisions = bool(dedup_revisions)
         self.csr_tail = bool(csr_tail)
+        self.lexical_only = bool(lexical_only)
         self.tail_sources = int(tail_sources)
         if self.tail_sources < 0:
             raise ValueError("tail_sources must be >= 0")
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
-        self.name = "tier0_signature" if sig_2hop else "tier0_structural"
+        self.name = "tier0_lexical" if self.lexical_only else "tier0_signature" if sig_2hop else "tier0_structural"
 
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
@@ -135,6 +144,8 @@ class AtlasBackend:
             extra["dedup_revisions"] = True
         if self.csr_tail:
             extra["csr_tail"] = True
+        if self.lexical_only:
+            extra["lexical_only"] = True
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
             query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
@@ -207,6 +218,7 @@ class OrientServer:
         dedup_revisions: bool = False,
         compact: bool = False,
         csr_tail: bool = False,
+        lexical_only: bool = False,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
@@ -219,7 +231,7 @@ class OrientServer:
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
-            csr_tail=csr_tail,
+            csr_tail=csr_tail, lexical_only=lexical_only,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -479,7 +491,10 @@ class OrientServer:
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
-            "backend": getattr(self.backend, "name", "tier0"),
+            "backend": (
+                "tier0_structural" if getattr(self.backend, "lexical_only", False)
+                else getattr(self.backend, "name", "tier0")
+            ),
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
             "encode_ms": encode_ms,
             "epoch_id": d["epoch_id"], "data_version": d["data_version"],
@@ -587,7 +602,10 @@ class OrientServer:
                 result: dict[str, Any] = {
                     "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "atlas-orient", "version": "1.0"},
+                    "serverInfo": {
+                        "name": "atlas-orient", "version": "1.0",
+                        "backend": getattr(self.backend, "name", "tier0"),
+                    },
                 }
             elif method == "ping":
                 result = {}
@@ -690,8 +708,11 @@ def _proxy_main(argv: list[str]) -> int:
     ap.add_argument("--dedup-revisions", action="store_true")
     ap.add_argument("--csr-tail", action="store_true")
     ap.add_argument("--evidence-set", action="store_true")
+    ap.add_argument("--bm25-only", action="store_true")
     ap.add_argument("--backend-factory")
     args, _ = ap.parse_known_args(argv)
+    if args.bm25_only:
+        ap.error("--bm25-only is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.csr_tail:
         ap.error("--csr-tail is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.dedup_revisions and (args.backend_factory is not None or not args.evidence_set):
@@ -875,6 +896,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hybrid-bm25", action="store_true", help="RRF-fuse snapshot binary BM25 (Tier-0 only)")
     ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
     ap.add_argument("--evidence-set", action="store_true", help="multi-facet evidence-set selector (Tier-0 only)")
+    ap.add_argument("--bm25-only", action="store_true", help="prompt-matched binary-BM25 evidence-set control")
     ap.add_argument("--tail-sources", type=int, default=0, help="ranked additional sources (Tier-0 evidence-set only)")
     ap.add_argument("--dedup-revisions", action="store_true", help="collapse revision clusters and balance facets (Tier-0 only)")
     ap.add_argument("--csr-tail", action="store_true", help="blend a one-hop token-CSR frontier into the source tail")
@@ -900,6 +922,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
     if args.tail_sources < 0:
         ap.error("--tail-sources must be >= 0")
+    if args.bm25_only and not args.evidence_set:
+        ap.error("--bm25-only requires --evidence-set")
+    if args.bm25_only and (args.sig_2hop or args.csr_tail or args.backend_factory):
+        ap.error("--bm25-only cannot combine with --sig-2hop, --csr-tail, or --backend-factory")
     if args.dedup_revisions and not args.evidence_set:
         ap.error("--dedup-revisions requires --evidence-set")
     if args.csr_tail and (not args.evidence_set or args.tail_sources <= 0 or args.backend_factory is not None):
@@ -916,19 +942,27 @@ def main(argv: list[str] | None = None) -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     out = os.fdopen(proto_fd, "w", encoding="utf-8", newline="\n")
-    from .__main__ import verify_snapshot_encoder
-    from .cli import _encoder
     from .engine import Atlas
 
     index = Path(args.index).resolve()
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}")
-    enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder)
-    atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp))
-    try:
-        verify_snapshot_encoder(atlas.snapshot, enc)
-    except ValueError as exc:
-        raise SystemExit(f"Encoder/snapshot mismatch: {exc} (fail-closed)") from exc
+    if args.bm25_only:
+        from .snapshot import AtlasSnapshot
+
+        enc = _NoEncoder()
+        snapshot = AtlasSnapshot.load(index, mmap=bool(args.serve_tcp))
+        atlas = Atlas(snapshot, enc, mmap=bool(args.serve_tcp))
+    else:
+        from .__main__ import verify_snapshot_encoder
+        from .cli import _encoder
+
+        enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder)
+        atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp))
+        try:
+            verify_snapshot_encoder(atlas.snapshot, enc)
+        except ValueError as exc:
+            raise SystemExit(f"Encoder/snapshot mismatch: {exc} (fail-closed)") from exc
     backend = None
     receipt_path = Path(args.receipt_log).resolve() if args.receipt_log else None
     if receipt_path is not None and receipt_path.is_relative_to(index):
@@ -946,14 +980,17 @@ def main(argv: list[str] | None = None) -> int:
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
         evidence_set=args.evidence_set, tail_sources=args.tail_sources,
         dedup_revisions=args.dedup_revisions, compact=args.compact, csr_tail=args.csr_tail,
+        lexical_only=args.bm25_only,
     )
     if args.serve_tcp:
-        enc.encode_queries(["warmup"])  # pre-warm the encoder
+        if not args.bm25_only:
+            enc.encode_queries(["warmup"])  # pre-warm the encoder
         if args.hybrid_bm25 or args.evidence_set:
             atlas._bm25_for(atlas.head().payload)  # pre-build the binary BM25 once
         snap = atlas.snapshot
         ident = {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
-                 "snapshot_sha256": snapshot_content_digest(snap)}
+                 "snapshot_sha256": snapshot_content_digest(snap),
+                 "backend": getattr(server.backend, "name", "tier0")}
         _serve_tcp(server, args.serve_tcp, out, startup_t0, args.idle_timeout_s, ready_extra=ident)
         return 0
     serve(server, sys.stdin.buffer, out)
