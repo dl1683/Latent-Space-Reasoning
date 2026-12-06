@@ -1753,12 +1753,12 @@ class Atlas:
         rank_scores: dict[int, float] = {}
         q_mv = q_cent if center_multivec else q_raw
         for uid in frontier_ids:
-            mv = state.multivec(uid)
-            if center_multivec:
-                mv = state.center_rows(mv)
-            mv_max = float(np.max(mv @ q_mv))
             pos = int(id_to_pos[uid])
             d_cent = float(dense_scores[pos]) if pos >= 0 else 0.0
+            mv = state.multivec(uid)
+            if center_multivec and mv.shape[0] > 0:
+                mv = state.center_rows(mv)
+            mv_max = d_cent if mv.shape[0] == 0 else float(np.max(mv @ q_mv))
             l_val = lex_cal.get(uid, 0.0)
             norm_lmass = log_masses[uid] / max(max_lmass, 1e-12)
             ab_val = anchor_bridge.get(uid, 0.0)

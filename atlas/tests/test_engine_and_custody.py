@@ -1199,6 +1199,20 @@ class TestSourceCappedSeeding(unittest.TestCase):
                 res = atlas.orient(q, k=6, center_multivec=True, **kw)
                 self.assertTrue(res.pointers)
 
+    def test_empty_multivec_orient_uses_dense_fallback(self) -> None:
+        enc = HashingEncoder(dim=64, seed=5)
+        units = [u for source_id, data in _corpus(8) for u in chunk_bytes(source_id, data)]
+        routing, _ = enc.encode_units([u.text for u in units], max_subspans=0)
+        empty = [np.empty((0, routing.shape[1]), dtype=np.float32) for _ in units]
+        snap = AtlasSnapshot.build_from_precomputed(
+            units, routing, empty, encoder_id=enc.model_id, enable_moments=False)
+        atlas = Atlas(snap, enc)
+        for center_multivec in (False, True):
+            with self.subTest(center_multivec=center_multivec):
+                res = atlas.orient("ledger subsystem", k=4, evidence_set=True, tail_sources=4,
+                                   center_multivec=center_multivec)
+                self.assertTrue(res.pointers)
+
     def test_uncapped_never_runs_capped_window(self) -> None:
         import atlas.engine as engine
 
