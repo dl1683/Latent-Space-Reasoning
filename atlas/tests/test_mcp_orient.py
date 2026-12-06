@@ -21,7 +21,7 @@ import threading
 import unittest
 from unittest import mock
 
-from atlas import Atlas, HashingEncoder, __main__ as atlas_main
+from atlas import Atlas, AtlasSnapshot, HashingEncoder, __main__ as atlas_main
 from atlas import mcp_orient
 from atlas.mcp_orient import AtlasBackend, OrientServer
 
@@ -1623,6 +1623,81 @@ class CartographerV2Tests(unittest.TestCase):
             ):
                 mcp_orient.main(argv)
             connect.assert_not_called()
+
+    def test_csr_tail_plumbing_is_opt_in_and_omitted_when_disabled(self) -> None:
+        atlas = self._atlas({"doc.txt": b"refund policy thirty days purchase\n"})
+        calls: list[dict] = []
+        real = atlas.orient
+
+        def spy(query, **kw):
+            calls.append(kw)
+            return real(query, **kw)
+
+        with mock.patch.object(atlas, "orient", side_effect=spy):
+            OrientServer(atlas, evidence_set=True, tail_sources=2).call_orient(
+                {"query": "refund policy", "k": 1}
+            )
+            OrientServer(atlas, evidence_set=True, tail_sources=2, csr_tail=True).call_orient(
+                {"query": "refund policy", "k": 1}
+            )
+        self.assertNotIn("csr_tail", calls[0])
+        self.assertIs(calls[1]["csr_tail"], True)
+        parser = mcp_orient._build_parser()
+        self.assertFalse(parser.parse_args(["--index", "x"]).csr_tail)
+        self.assertTrue(parser.parse_args([
+            "--index", "x", "--evidence-set", "--tail-sources", "2", "--csr-tail",
+        ]).csr_tail)
+
+    def test_csr_tail_cli_rejects_invalid_combinations_with_exit_two(self) -> None:
+        for argv in (
+            ["--index", "x", "--csr-tail", "--tail-sources", "2"],
+            ["--index", "x", "--csr-tail", "--evidence-set"],
+            ["--index", "x", "--csr-tail", "--evidence-set", "--tail-sources", "0"],
+            ["--index", "x", "--csr-tail", "--evidence-set", "--tail-sources", "2",
+             "--backend-factory", "m:f"],
+        ):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(stderr) as _:
+                with self.assertRaises(SystemExit) as raised:
+                    mcp_orient.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--csr-tail requires", stderr.getvalue())
+
+    def test_proxy_rejects_csr_tail_before_transport(self) -> None:
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            mock.patch.object(mcp_orient.socket, "create_connection") as connect,
+            self.assertRaises(SystemExit) as raised,
+        ):
+            mcp_orient.main(["--connect-tcp", "127.0.0.1:12345", "--csr-tail"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--csr-tail is a daemon startup option", stderr.getvalue())
+        connect.assert_not_called()
+
+    def test_csr_tail_reaches_engine_and_changes_additional_sources(self) -> None:
+        enc = HashingEncoder(dim=64, seed=29)
+        files = {"u00_anchor.txt": b"anchor_only bridge_token"}
+        files.update({
+            f"u{i:02d}.txt": f"background_{i} distinct filler record".encode()
+            for i in range(1, 49)
+        })
+        files["u49_target.txt"] = b"bridge_token target_only"
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc, max_degree=0), enc)
+        atlas.maintain(
+            add_or_edit_sources=[("u50_added.txt", b"bridge_token added_only")],
+            withdraw_sources=["u01.txt", "u02.txt"],
+        )
+        args = {"query": "anchor_only", "k": 1}
+        plain = OrientServer(atlas, evidence_set=True, tail_sources=4).call_orient(args)
+        csr = OrientServer(atlas, evidence_set=True, tail_sources=4, csr_tail=True).call_orient(args)
+        self.assertFalse(plain["isError"])
+        self.assertFalse(csr["isError"])
+        plain_tail = plain["structuredContent"]["additional_sources"]
+        csr_tail = csr["structuredContent"]["additional_sources"]
+        self.assertEqual(plain_tail, ["u44.txt", "u49_target.txt", "u27.txt", "u50_added.txt"])
+        self.assertEqual(csr_tail, ["u44.txt", "u49_target.txt", "u50_added.txt", "u27.txt"])
+        self.assertNotEqual(csr_tail, plain_tail)
 
 
 class OrientLockTests(unittest.TestCase):

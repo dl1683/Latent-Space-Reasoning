@@ -660,9 +660,12 @@ class TestSaveReloadParity(unittest.TestCase):
         cov = (X.astype(np.float64) - mu).T @ (X.astype(np.float64) - mu) / 3
         ev, U = np.linalg.eigh(cov)
         ev = np.maximum(ev, 0.0)
-        expected_lam = max(float(np.median(ev)), 1e-6)
+        tr_avg = float(np.trace(cov)) / X.shape[1]
+        ev_pos = ev[ev > 1e-12 * max(tr_avg, 1.0)]
+        med = float(np.median(ev_pos)) if ev_pos.size else float(tr_avg)
+        expected_lam = max(med, 1e-3 * tr_avg, 1e-6)
         expected_W = (U * ((ev + expected_lam) ** -0.5) @ U.T).astype(np.float32)
-        self.assertEqual(lam, 1e-6)
+        self.assertEqual(lam, expected_lam)
         self.assertEqual(W.dtype, np.float32)
         np.testing.assert_array_equal(W, expected_W)
         np.testing.assert_allclose(mu, X.astype(np.float64).mean(axis=0), rtol=0.0, atol=1e-15)
@@ -1669,7 +1672,8 @@ class TrackASelectionTests(unittest.TestCase):
         self.assertEqual(promoted.pointers[0].source_id, final)
         self.assertNotIn(pre, promoted.candidate_tail)
         self.assertIn(pre, promoted.sibling_sources[0])
-        self.assertNotIn("UNCOVERED_FACET", promoted.warnings)
+        # The newer representative did not itself match the pre-only facet.
+        self.assertIn("UNCOVERED_FACET", promoted.warnings)
 
         penalty_kw = dict(k=2, evidence_set=True, steps=0, empty_seed_floor=0.0, dedup_revisions=True)
         penalized = atlas.orient("compare current filing", **penalty_kw)
@@ -1852,6 +1856,37 @@ class TrackASelectionTests(unittest.TestCase):
         self.assertEqual(result.pointers[0].source_id, readme)
         self.assertIn(roadmap, result.candidate_tail)
 
+    def test_empty_token_set_fails_closed_instead_of_collapsing_revisions(self) -> None:
+        old, new = "docs/PRE_2024.txt", "docs/DEF_2025.txt"
+        atlas = _track_a_atlas(
+            raw={old: [1.0, 0.0], new: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
+            z={old: [1.0, 0.0], new: [0.9, 0.1]}, default=[1.0, 0.1],
+            contents={old: b"the and of in to", new: b"controlled revision evidence"},
+        )
+        state = atlas.head().payload
+        self.assertEqual(state.token_ids_for(0).size, 0)
+        result = atlas.orient(
+            "current documentation", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            tail_sources=2, dedup_revisions=True,
+        )
+        self.assertEqual(result.pointers[0].source_id, old)
+        self.assertIn(new, result.candidate_tail)
+
+    def test_revision_representative_does_not_cover_a_facet_it_never_matched(self) -> None:
+        old, new = "docs/PRE_2024.txt", "docs/DEF_2025.txt"
+        atlas = _track_a_atlas(
+            raw={old: [1.0, 0.0], new: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
+            z={old: [0.0, 1.0], new: [1.0, 0.0]},
+            queries={"facet new": [1.0, 0.0], "facet old": [0.0, 1.0]},
+            contents={
+                old: b"shared controlled revision evidence old",
+                new: b"shared controlled revision evidence new",
+            },
+        )
+        result = self._evidence(atlas, ["facet new", "facet old"], 1)
+        self.assertEqual([p.source_id for p in result.pointers], [new])
+        self.assertIn("UNCOVERED_FACET", result.warnings)
+
     def test_undated_revision_cluster_preserves_highest_scoring_anchor(self) -> None:
         anchor, other = "docs/a_anchor.txt", "docs/z_other.txt"
         atlas = _track_a_atlas(
@@ -1888,6 +1923,23 @@ class TrackASelectionTests(unittest.TestCase):
         self.assertEqual(sum(s.startswith("a/") for s in sources), 3)
         self.assertEqual(sum(s.startswith("b/") for s in sources), 3)
         self.assertNotIn("UNCOVERED_FACET", result.warnings)
+
+    def test_multi_facet_final_order_preserves_facet_two_reserved_pick(self) -> None:
+        raw: dict[str, list[float]] = {}
+        for facet in ("a", "b"):
+            for i in range(6):
+                vector = [0.0] * 14
+                vector[0 if facet == "a" else 1] = 0.9
+                vector[2 + i + (0 if facet == "a" else 6)] = 0.1
+                raw[f"{facet}/{facet}{i}/doc.txt"] = vector
+        atlas = _track_a_atlas(
+            raw=raw, z=raw,
+            queries={"facet a": [1.0] + [0.0] * 13, "facet b": [0.0, 1.0] + [0.0] * 12},
+        )
+        result = self._evidence(atlas, ["facet a", "facet b"], 6)
+        sources = [p.source_id for p in result.pointers]
+        self.assertEqual(sources[:2], ["a/a1/doc.txt", "b/b1/doc.txt"])
+        self.assertEqual(sources[1], "b/b1/doc.txt")  # legacy global RRF re-sort buried this at #7
 
     def test_multi_facet_round_robin_skips_capped_candidate_within_lane(self) -> None:
         keys = ("a0_first", "a0_capped", "a1_eligible", "b0_first", "b1_eligible", "b2_later")
@@ -1942,6 +1994,252 @@ class TrackASelectionTests(unittest.TestCase):
         limited = self._evidence(atlas, ["facet a", "facet b", "empty facet"], 1)
         self.assertEqual(len(limited.pointers), 1)
         self.assertIn("UNCOVERED_FACET", limited.warnings)
+
+class CsrTailTests(unittest.TestCase):
+    @staticmethod
+    def _controlled(
+        contents: dict[str, bytes], *, source_ids: dict[str, str] | None = None,
+        scores: dict[str, float] | None = None,
+    ) -> Atlas:
+        raw, z = {}, {}
+        for i, name in enumerate(contents):
+            score = (scores or {}).get(name, 1.0 if i == 0 else 0.1)
+            vector = [0.0] * 65
+            vector[0] = score
+            vector[i + 1] = math.sqrt(max(0.0, 1.0 - score * score))
+            raw[name] = vector
+            z[name] = vector
+        return _track_a_atlas(
+            raw=raw, z=z, queries={"anchor query": [1.0] + [0.0] * 64},
+            contents=contents, source_ids=source_ids,
+        )
+
+    @staticmethod
+    def _kw(tail_sources: int = 4) -> dict:
+        return dict(
+            k=1, n_seeds=8, steps=0, evidence_set=True, tail_sources=tail_sources,
+            empty_seed_floor=0.0,
+        )
+
+    def _orient(self, atlas: Atlas, tail_sources: int = 4, **kw):
+        return atlas.orient("anchor query", csr_tail=True, **self._kw(tail_sources), **kw)
+
+    @staticmethod
+    def _normalized(result) -> dict:
+        value = result.to_dict()
+        value["encode_ms"] = 0.0
+        value["funnel"]["route_ms"] = 0.0
+        return value
+
+    def test_default_off_bit_identity_graph_free_and_graph_mode(self) -> None:
+        for graph_free in (True, False):
+            with self.subTest(graph_free=graph_free):
+                enc = HashingEncoder(dim=64, seed=29)
+                snap = AtlasSnapshot.build_from_sources(
+                    _corpus(14), enc, **({"max_degree": 0} if graph_free else {}),
+                )
+                atlas = Atlas(snap, enc)
+                self.assertEqual(atlas.head().payload.max_degree == 0, graph_free)
+                kw = dict(k=2, evidence_set=True, tail_sources=4)
+                omitted = atlas.orient("ledger subsystem", **kw)
+                disabled = atlas.orient("ledger subsystem", csr_tail=False, **kw)
+                self.assertEqual(self._normalized(disabled), self._normalized(omitted))
+                for bad in (
+                    dict(k=1, tail_sources=1, csr_tail=True),
+                    dict(k=1, evidence_set=True, tail_sources=0, csr_tail=True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "csr_tail requires"):
+                        atlas.orient("ledger subsystem", **bad)
+
+    def test_odd_even_blend_determinism_overlap_and_underfill(self) -> None:
+        contents = {
+            f"u{i:02d}.txt": (
+                b"seed bridge_token" if i == 0 else b"bridge_token target" if i == 49
+                else f"background_{i}".encode()
+            )
+            for i in range(50)
+        }
+        atlas = self._controlled(contents)
+        expected = {
+            1: ("u01.txt",),
+            3: ("u01.txt", "u02.txt", "u49.txt"),
+            4: ("u01.txt", "u02.txt", "u49.txt", "u03.txt"),
+        }
+        for tail_sources, wanted in expected.items():
+            with self.subTest(tail_sources=tail_sources):
+                first = self._orient(atlas, tail_sources)
+                second = self._orient(atlas, tail_sources)
+                self.assertEqual(first.candidate_tail, wanted)
+                self.assertEqual(second.candidate_tail, wanted)
+                self.assertEqual(len(set(first.candidate_tail)), len(first.candidate_tail))
+
+        overlap = self._controlled({
+            "u00.txt": b"seed bridge_token", "u01.txt": b"bridge_token overlap",
+            "u02.txt": b"background_2", "u03.txt": b"background_3",
+        })
+        overlapped = self._orient(overlap, 3).candidate_tail
+        self.assertEqual(overlapped, ("u01.txt", "u02.txt", "u03.txt"))
+        self.assertEqual(len(set(overlapped)), 3)
+        underfilled = self._orient(self._controlled({
+            "u00.txt": b"seed bridge_token", "u01.txt": b"bridge_token overlap",
+        }), 4)
+        self.assertEqual(underfilled.candidate_tail, ("u01.txt",))
+
+    def test_sha_df_cutoff_and_withdraw_rebuild_parity(self) -> None:
+        contents = {
+            f"u{i:02d}.txt": (
+                b"seed bridge_token" if i == 0 else f"bridge_token target_{i}".encode()
+                if i >= 28 else f"background_{i}".encode()
+            )
+            for i in range(50)
+        }
+        atlas = self._controlled(contents)
+
+        def sha_df(atlas: Atlas) -> int:
+            state = atlas.head().payload
+            bm25 = atlas._bm25_for(state)
+            tid = bm25.lookup["bridge_token"]
+            return int(np.unique(
+                bm25.sha_group[bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]]
+            ).size)
+
+        self.assertEqual(sha_df(atlas), 23)
+        plain = atlas.orient("anchor query", **self._kw())
+        self.assertEqual(self._orient(atlas).candidate_tail, plain.candidate_tail)
+        atlas.maintain(withdraw_sources=["u28.txt", "u29.txt", "u30.txt"])
+        self.assertEqual(sha_df(atlas), 20)
+        self.assertEqual(
+            self._orient(atlas).candidate_tail,
+            ("u01.txt", "u02.txt", "u31.txt", "u32.txt"),
+        )
+        remaining = {name: data for name, data in contents.items() if name not in {
+            "u28.txt", "u29.txt", "u30.txt",
+        }}
+        rebuilt = self._controlled(remaining)
+        self.assertEqual(self._orient(atlas).candidate_tail, self._orient(rebuilt).candidate_tail)
+
+    def test_sha_df_counts_exact_groups_and_add_withdraw_rebuild_parity(self) -> None:
+        enc = HashingEncoder(dim=64, seed=29)
+        files = {"u00_anchor.txt": b"anchor_only bridge_token"}
+        files.update({f"u{i:02d}.txt": f"background_{i} distinct filler record".encode()
+                      for i in range(1, 49)})
+        files["u49_target.txt"] = b"bridge_token target_only"
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc, max_degree=0), enc)
+        atlas.maintain(
+            add_or_edit_sources=[
+                ("u50_added.txt", b"bridge_token added_only"),
+                ("u51_exact_copy.txt", b"bridge_token added_only"),
+            ],
+            withdraw_sources=["u01.txt", "u02.txt"],
+        )
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        tid = bm25.lookup["bridge_token"]
+        a, b = int(bm25.off[tid]), int(bm25.off[tid + 1])
+        self.assertEqual(int(bm25.df[tid]), 4)
+        self.assertEqual(int(np.unique(bm25.sha_group[bm25.post_pos[a:b]]).size), 3)
+        current = {name: data for name, data in files.items() if name not in {"u01.txt", "u02.txt"}}
+        current.update({
+            "u50_added.txt": b"bridge_token added_only",
+            "u51_exact_copy.txt": b"bridge_token added_only",
+        })
+        rebuilt = Atlas(AtlasSnapshot.build_from_sources(sorted(current.items()), enc, max_degree=0), enc)
+        for csr_tail in (False, True):
+            maintained = atlas.orient("anchor_only", csr_tail=csr_tail, **self._kw())
+            fresh = rebuilt.orient("anchor_only", csr_tail=csr_tail, **self._kw())
+            self.assertEqual(maintained.candidate_tail, fresh.candidate_tail)
+
+    def test_csr_custody_selected_sha_same_source_second_row_and_cross_source_copy(self) -> None:
+        contents = {
+            f"u{i:02d}.txt": (
+                b"seed bridge_token" if i in (0, 48) else b"bridge_token eligible" if i == 49
+                else f"background_{i}".encode()
+            )
+            for i in range(50)
+        }
+        atlas = self._controlled(
+            contents, source_ids={"u48.txt": "frontier.txt", "u49.txt": "frontier.txt"},
+            scores={"u48.txt": 0.9},
+        )
+        result = self._orient(atlas)
+        self.assertEqual(result.pointers[0].source_id, "u00.txt")
+        self.assertNotIn("u00.txt", result.candidate_tail)
+        self.assertNotIn("u48.txt", result.candidate_tail)
+        self.assertIn("frontier.txt", result.candidate_tail)
+
+        cross_contents = dict(contents)
+        cross_contents["u48.txt"] = b"bridge_token shared"
+        cross_contents["u49.txt"] = b"bridge_token shared"
+        # z/copy.txt is already selected (via u00), yet a/copy.txt shares an exact-SHA
+        # non-selected unit with z/copy.txt; local source attribution must keep a/copy.txt alive.
+        cross = self._controlled(
+            cross_contents,
+            source_ids={"u00.txt": "z/copy.txt", "u48.txt": "a/copy.txt", "u49.txt": "z/copy.txt"},
+        )
+        tail = self._orient(cross).candidate_tail
+        self.assertNotIn("z/copy.txt", tail)
+        self.assertIn("a/copy.txt", tail)
+
+    def test_csr_custody_collapsed_exact_copy_and_tombstone(self) -> None:
+        contents = {
+            "u00.txt": b"seed bridge_token",
+            "u01.txt": b"seed bridge_token old revision",
+            "u02.txt": b"seed bridge_token new revision",
+            "u03.txt": b"seed bridge_token old revision",
+            "u04.txt": b"bridge_token target",
+            **{f"u{i:02d}.txt": f"background_{i}".encode() for i in range(5, 12)},
+        }
+        atlas = self._controlled(
+            contents,
+            source_ids={
+                "u01.txt": "rev/policy_2024.txt", "u03.txt": "rev/policy_2024.txt",
+                "u02.txt": "rev/policy_2025.txt",
+            },
+            scores={"u01.txt": 0.9, "u02.txt": 0.89, "u03.txt": 0.85},
+        )
+        tail = self._orient(atlas, dedup_revisions=True).candidate_tail
+        self.assertNotIn("rev/policy_2024.txt", tail)
+        self.assertIn("rev/policy_2025.txt", tail)
+
+        tombstone_contents = {
+            f"u{i:02d}.txt": (
+                b"seed bridge_token" if i == 0 else b"bridge_token target" if i == 9
+                else f"background_{i}".encode()
+            )
+            for i in range(12)
+        }
+        tombstoned = self._controlled(tombstone_contents)
+        tombstoned.maintain(withdraw_sources=["u09.txt"])
+        plain = tombstoned.orient("anchor query", **self._kw())
+        result = self._orient(tombstoned)
+        self.assertNotIn("u09.txt", result.candidate_tail)
+        self.assertEqual(result.candidate_tail, plain.candidate_tail)
+
+    def test_missing_token_csr_falls_back_to_full_incumbent(self) -> None:
+        contents = {
+            f"u{i:02d}.txt": (
+                b"seed bridge_token" if i == 0 else b"bridge_token target" if i == 49
+                else f"background_{i}".encode()
+            )
+            for i in range(50)
+        }
+        atlas = self._controlled(contents)
+
+        def direct(state, csr_tail: bool):
+            return atlas._evidence_once(
+                "anchor query", (), atlas.encoder.encode_queries(["anchor query"]), state,
+                k=1, hybrid_bm25=False, folder_diversity=False, max_per_source=None,
+                residual=False, orient_kw=dict(
+                    n_seeds=8, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384,
+                    transport_quota=6, empty_seed_floor=0.0, drop_warn_threshold=0.35,
+                    center_multivec=False,
+                ), tail_sources=4, csr_tail=csr_tail,
+            )
+
+        state = atlas.head().payload
+        incumbent = direct(state, False)
+        fallback = direct(replace(state, tok_tid=None), True)
+        self.assertEqual(fallback.candidate_tail, incumbent.candidate_tail)
 
 if __name__ == "__main__":
     unittest.main()

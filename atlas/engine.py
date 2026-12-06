@@ -1644,7 +1644,7 @@ class Atlas:
         active_ids_arr = state.active_ids
         Z = state.z_matrix
         excluded = frozenset(exclude_units or ())
-        active_set = state.active_set - excluded
+        active_set = state.active_set if not excluded else state.active_set - excluded
         id_to_pos = state.id_to_pos
 
         n_act = state.n_active
@@ -2380,6 +2380,7 @@ class Atlas:
         sig_terms: int = 8,
         tail_sources: int = 0,
         dedup_revisions: bool = False,
+        csr_tail: bool = False,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -2495,7 +2496,6 @@ class Atlas:
         max_cos = np.full(len(cand), -1.0)
         srcs = {u: state.pointers[u].source_id for u in cand}
         collapsed_members: set[int] = set()
-        revision_rep: dict[int, int] = {}
         revision_siblings: dict[int, tuple[str, ...]] = {}
         use_raw = dedup_revisions and state.raw_x is not None
         if use_raw:
@@ -2505,9 +2505,11 @@ class Atlas:
 
         def token_gate(u1: int, u2: int) -> bool:
             """Encoder-invariant near-duplicate check; vector-only hand-built pins fall back to cosine."""
+            if state.tok_tid is None or state.tok_off is None:
+                return True
             t1, t2 = state.token_ids_for(u1), state.token_ids_for(u2)
             if t1 is None or t2 is None or not t1.size or not t2.size:
-                return True
+                return False
             intersection = int(np.intersect1d(t1, t2, assume_unique=True).size)
             union = int(t1.size + t2.size - intersection)
             return intersection / union >= 0.50
@@ -2529,10 +2531,11 @@ class Atlas:
                         j for j in range(anchor_i + 1, len(bucket)) if j not in assigned
                     ], dtype=np.int64)
                     while candidates.size:
-                        close = np.all(sim[np.ix_(candidates, cluster_i)] >= 0.78, axis=1)
+                        last = cluster_i[-1]
+                        close = sim[candidates, last] >= 0.78
                         for candidate_i in np.flatnonzero(close).tolist():
                             u = bucket[int(candidates[candidate_i])]
-                            if not all(token_gate(u, bucket[member]) for member in cluster_i):
+                            if not token_gate(u, bucket[last]):
                                 close[candidate_i] = False
                         passing = np.flatnonzero(close)
                         if not passing.size:
@@ -2550,12 +2553,12 @@ class Atlas:
                 rep = max(cluster, key=lambda u: _revision_key(srcs[u])) if dated else cluster[0]
                 older = [u for u in cluster if u != rep]
                 collapsed_members.update(older)
-                revision_rep.update({u: rep for u in older})
                 revision_siblings[rep] = tuple(sorted((srcs[u] for u in older), reverse=True)[:_MAX_SIBLINGS])
                 for _, m in merged:
                     present = [u for u in cluster if u in m]
                     if present:
-                        m[rep] = max(m[u] for u in present)
+                        if rep in m:
+                            m[rep] = max(m[u] for u in present)
                         for u in older:
                             m.pop(u, None)
                 total[rep] = max(total[u] for u in cluster)
@@ -2775,7 +2778,10 @@ class Atlas:
             take(u)  # soft cap: over-cap candidates only fill leftover slots
 
         h2_set = set(hop2_ids)
-        final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
+        if dedup_revisions and len(explicit_merged) >= 2:
+            final = [u for u in selected if u not in h2_set] + hop2_ids
+        else:
+            final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
         base_roles: dict[int, str] = {}
         for base in reversed(bases):
             # keyed by canonical id: a canonical exact copy no lane scored keeps its scored copy's role
@@ -2789,31 +2795,43 @@ class Atlas:
             excluded_groups = {grp(p.unit_id) for p in ptrs}
             tail: list[str] = []
             tail_seen: set[str] = set()
-            def append_tail(units: Iterable[int], limit: int) -> None:
+
+            def append_tail(
+                units: Iterable[int], limit: int, *, out: list[str] | None = None,
+                seen: set[str] | None = None,
+            ) -> None:
+                target = tail if out is None else out
+                source_seen = tail_seen if seen is None else seen
                 for unit in units:
-                    if len(tail) >= limit:
+                    if len(target) >= limit:
                         break
                     canonical = group_rep(int(unit))
                     if canonical in collapsed_members or grp(canonical) in excluded_groups:
                         continue
                     source_id = state.pointers[canonical].source_id
-                    if source_id in excluded_sources or source_id in tail_seen:
+                    if source_id in excluded_sources or source_id in source_seen:
                         continue
-                    tail.append(source_id)
-                    tail_seen.add(source_id)
+                    target.append(source_id)
+                    source_seen.add(source_id)
 
+            dense_scores_tail: np.ndarray | None = None
             dense_tail: np.ndarray | None = None
+
+            def dense_masked() -> np.ndarray:
+                nonlocal dense_scores_tail
+                if dense_scores_tail is None:
+                    anchor = vecs[0] if q_anchor is None else q_anchor
+                    dense_scores_tail = np.array(state.z_matrix @ state.center_vector(anchor), copy=True)
+                    if collapsed_members:
+                        collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
+                        dense_scores_tail[np.isin(bm25.sha_group, collapsed_groups)] = -np.inf
+                return dense_scores_tail
 
             def src_max_64() -> np.ndarray:
                 nonlocal dense_tail
                 if dense_tail is None:
-                    anchor = vecs[0] if q_anchor is None else q_anchor
-                    dense_for_tail = np.array(state.z_matrix @ state.center_vector(anchor), copy=True)
-                    if collapsed_members:
-                        collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
-                        dense_for_tail[np.isin(bm25.sha_group, collapsed_groups)] = -np.inf
                     src_pos, n_src = _active_source_index(state)
-                    positions = _source_capped_dense_positions(dense_for_tail, src_pos, n_src, 64, 1)
+                    positions = _source_capped_dense_positions(dense_masked(), src_pos, n_src, 64, 1)
                     dense_tail = state.active_ids[positions]
                 return dense_tail
 
@@ -2827,13 +2845,121 @@ class Atlas:
                 append_tail(cand, tail_sources)
             if len(tail) < tail_sources:
                 append_tail(src_max_64(), tail_sources)
-            candidate_tail = tuple(tail)
+            inc_tail = tail
+            candidate_tail = tuple(inc_tail)
+            inc_quota = (tail_sources + 1) // 2
+
+            if (csr_tail and (inc_quota < tail_sources or len(inc_tail) < tail_sources)
+                    and state.tok_tid is not None and state.tok_off is not None
+                    and bm25.sha_size.size > 0):
+                src_pos, n_src = _active_source_index(state)
+                collapsed_groups = {grp(u) for u in collapsed_members}
+                masked_groups = excluded_groups | collapsed_groups
+                csr_elig = ~np.isin(
+                    bm25.sha_group,
+                    np.fromiter(masked_groups, dtype=bm25.sha_group.dtype, count=len(masked_groups)),
+                )
+                excluded_src_pos = np.fromiter(
+                    (i for i, name in enumerate(state.src_names) if name in excluded_sources),
+                    dtype=np.int64,
+                )
+                if excluded_src_pos.size:
+                    csr_elig &= ~np.isin(src_pos, excluded_src_pos)
+
+                max_sha_size = int(bm25.sha_size.max())
+                seed_postings: dict[int, tuple[int, int] | None] = {}
+
+                def qualifying_postings(tid: int) -> tuple[int, int] | None:
+                    if tid not in seed_postings:
+                        a, b = int(bm25.off[tid]), int(bm25.off[tid + 1])
+                        df = int(bm25.df[tid])
+                        if 2 <= df <= 20 * max_sha_size:
+                            sha_df = np.unique(bm25.sha_group[bm25.post_pos[a:b]]).size
+                            if 2 <= sha_df <= 20:
+                                seed_postings[tid] = (a, b)
+                            else:
+                                seed_postings[tid] = None
+                        else:
+                            seed_postings[tid] = None
+                    return seed_postings[tid]
+
+                anchor_sets: dict[int, set[int]] = {}
+                for s_idx, seed_uid in enumerate(final[:6]):
+                    tids = state.token_ids_for(seed_uid)
+                    if tids is None:
+                        continue
+                    for tid_value in tids:
+                        postings = qualifying_postings(int(tid_value))
+                        if postings is None:
+                            continue
+                        a, b = postings
+                        for p_value in bm25.post_pos[a:b]:
+                            p = int(p_value)
+                            if csr_elig[p]:
+                                anchor_sets.setdefault(int(src_pos[p]), set()).add(s_idx)
+
+                csr_list: list[str] = []
+                if anchor_sets:
+                    csr_dense = np.where(csr_elig, dense_masked(), -np.inf)
+                    frontier_sources = np.fromiter(anchor_sets, dtype=np.int64, count=len(anchor_sets))
+                    frontier_pos = np.flatnonzero(
+                        csr_elig & np.isin(src_pos, frontier_sources) & np.isfinite(csr_dense)
+                    )
+                    best_by_source: dict[int, int] = {}
+                    if frontier_pos.size:
+                        best_scores = np.full(n_src, -np.inf, dtype=np.float64)
+                        np.maximum.at(best_scores, src_pos[frontier_pos], csr_dense[frontier_pos])
+                        best_pos = frontier_pos[
+                            csr_dense[frontier_pos] == best_scores[src_pos[frontier_pos]]
+                        ]
+                        best_pos = best_pos[np.lexsort((best_pos, src_pos[best_pos]))]
+                        _, first = np.unique(src_pos[best_pos], return_index=True)
+                        best_by_source = {
+                            int(src_pos[best_pos[i]]): int(best_pos[i]) for i in first
+                        }
+                    ranked_sources = []
+                    for src_idx, anchors in anchor_sets.items():
+                        best_p = best_by_source.get(src_idx)
+                        if best_p is None:
+                            continue
+                        score = float(csr_dense[best_p]) + 0.06 * len(anchors)
+                        ranked_sources.append((score, str(state.src_names[src_idx]), best_p))
+                    ranked_sources.sort(key=lambda item: (-item[0], item[1]))
+                    csr_seen_sources: set[str] = set()
+                    csr_seen_groups: set[int] = set()
+                    for _, source_id, best_p in ranked_sources:
+                        if len(csr_list) >= tail_sources:
+                            break
+                        g = int(bm25.sha_group[best_p])
+                        if (source_id in excluded_sources or source_id in csr_seen_sources
+                                or g in masked_groups or g in csr_seen_groups):
+                            continue
+                        csr_list.append(source_id)
+                        csr_seen_sources.add(source_id)
+                        csr_seen_groups.add(g)
+
+                if csr_list:
+                    mixed = inc_tail[:inc_quota]
+                    mixed_seen = set(mixed)
+                    for source_id in csr_list:
+                        if len(mixed) >= tail_sources:
+                            break
+                        if source_id not in mixed_seen:
+                            mixed.append(source_id)
+                            mixed_seen.add(source_id)
+                    for source_id in inc_tail[inc_quota:]:
+                        if len(mixed) >= tail_sources:
+                            break
+                        if source_id not in mixed_seen:
+                            mixed.append(source_id)
+                            mixed_seen.add(source_id)
+                    candidate_tail = tuple(mixed)
         src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
         collapsed = sum(dup_counts.values())
         def facet_best(fi: int, f: Mapping[int, float]) -> int | None:
             m: dict[int, float] = {}
             for u, sc_ in f.items():
-                c = revision_rep.get(canon[u], canon[u])
+                c = canon[u]
                 m[c] = max(m.get(c, 0.0), sc_)
             return _tie_pick(m, srcs, mag_f[fi])  # same rule as the facet's reserved slot
 
@@ -2919,6 +3045,7 @@ class Atlas:
         center_multivec: bool = False,
         tail_sources: int = 0,
         dedup_revisions: bool = False,
+        csr_tail: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -2980,6 +3107,8 @@ class Atlas:
         started = time.perf_counter()
         if tail_sources < 0:
             raise ValueError(f"need tail_sources >= 0 (got {tail_sources})")
+        if csr_tail and (not evidence_set or tail_sources <= 0):
+            raise ValueError("csr_tail requires evidence_set=True and tail_sources > 0")
         if max_per_source is not None and max_per_source < 1:
             max_per_source = None  # 0 / negative = uncapped
         explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `query`
@@ -3025,7 +3154,7 @@ class Atlas:
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
                 residual=True, orient_kw=orient_kw, facets=auto or None, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds, hop2_quota=hop2_quota, sig_terms=sig_terms,
-                tail_sources=tail_sources, dedup_revisions=dedup_revisions,
+                tail_sources=tail_sources, dedup_revisions=dedup_revisions, csr_tail=csr_tail,
             )
         elif deep:
             store = self._tier1_store()
