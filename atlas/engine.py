@@ -2779,7 +2779,7 @@ class Atlas:
 
         h2_set = set(hop2_ids)
         if dedup_revisions and len(explicit_merged) >= 2:
-            final = [u for u in selected if u not in h2_set] + hop2_ids
+            final = list(selected)
         else:
             final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
         base_roles: dict[int, str] = {}
@@ -2794,24 +2794,29 @@ class Atlas:
             excluded_sources = {p.source_id for p in ptrs}
             excluded_groups = {grp(p.unit_id) for p in ptrs}
             tail: list[str] = []
+            tail_groups: list[int] = []
             tail_seen: set[str] = set()
 
             def append_tail(
                 units: Iterable[int], limit: int, *, out: list[str] | None = None,
-                seen: set[str] | None = None,
+                seen: set[str] | None = None, out_groups: list[int] | None = None,
             ) -> None:
                 target = tail if out is None else out
+                target_groups = tail_groups if out_groups is None and out is None else out_groups
                 source_seen = tail_seen if seen is None else seen
                 for unit in units:
                     if len(target) >= limit:
                         break
                     canonical = group_rep(int(unit))
-                    if canonical in collapsed_members or grp(canonical) in excluded_groups:
+                    g = grp(canonical)
+                    if canonical in collapsed_members or g in excluded_groups:
                         continue
                     source_id = state.pointers[canonical].source_id
                     if source_id in excluded_sources or source_id in source_seen:
                         continue
                     target.append(source_id)
+                    if target_groups is not None:
+                        target_groups.append(g)
                     source_seen.add(source_id)
 
             dense_scores_tail: np.ndarray | None = None
@@ -2898,7 +2903,7 @@ class Atlas:
                             if csr_elig[p]:
                                 anchor_sets.setdefault(int(src_pos[p]), set()).add(s_idx)
 
-                csr_list: list[str] = []
+                csr_entries: list[tuple[str, int]] = []
                 if anchor_sets:
                     csr_dense = np.where(csr_elig, dense_masked(), -np.inf)
                     frontier_sources = np.fromiter(anchor_sets, dtype=np.int64, count=len(anchor_sets))
@@ -2928,31 +2933,30 @@ class Atlas:
                     csr_seen_sources: set[str] = set()
                     csr_seen_groups: set[int] = set()
                     for _, source_id, best_p in ranked_sources:
-                        if len(csr_list) >= tail_sources:
+                        if len(csr_entries) >= tail_sources:
                             break
                         g = int(bm25.sha_group[best_p])
                         if (source_id in excluded_sources or source_id in csr_seen_sources
                                 or g in masked_groups or g in csr_seen_groups):
                             continue
-                        csr_list.append(source_id)
+                        csr_entries.append((source_id, g))
                         csr_seen_sources.add(source_id)
                         csr_seen_groups.add(g)
 
-                if csr_list:
-                    mixed = inc_tail[:inc_quota]
-                    mixed_seen = set(mixed)
-                    for source_id in csr_list:
-                        if len(mixed) >= tail_sources:
-                            break
-                        if source_id not in mixed_seen:
+                if csr_entries:
+                    inc_entries = list(zip(inc_tail, tail_groups))
+                    mixed: list[str] = []
+                    mixed_seen: set[str] = set()
+                    mixed_groups: set[int] = set()
+                    for lane in (inc_entries[:inc_quota], csr_entries, inc_entries[inc_quota:]):
+                        for source_id, g in lane:
+                            if len(mixed) >= tail_sources:
+                                break
+                            if source_id in mixed_seen or g in mixed_groups:
+                                continue
                             mixed.append(source_id)
                             mixed_seen.add(source_id)
-                    for source_id in inc_tail[inc_quota:]:
-                        if len(mixed) >= tail_sources:
-                            break
-                        if source_id not in mixed_seen:
-                            mixed.append(source_id)
-                            mixed_seen.add(source_id)
+                            mixed_groups.add(g)
                     candidate_tail = tuple(mixed)
         src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
         collapsed = sum(dup_counts.values())

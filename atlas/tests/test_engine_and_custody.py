@@ -2180,6 +2180,16 @@ class CsrTailTests(unittest.TestCase):
         self.assertNotIn("z/copy.txt", tail)
         self.assertIn("a/copy.txt", tail)
 
+        # Neither z/copy.txt nor a/copy.txt is selected; exact-SHA copies across incumbent and CSR
+        # lanes must deduplicate so both never appear together in candidate_tail.
+        cross_unselected = self._controlled(
+            cross_contents,
+            source_ids={"u48.txt": "a/copy.txt", "u49.txt": "z/copy.txt"},
+            scores={"u49.txt": 0.85, "u48.txt": 0.85},
+        )
+        tail_dedup = self._orient(cross_unselected, tail_sources=4).candidate_tail
+        self.assertEqual(sum(s in tail_dedup for s in ("a/copy.txt", "z/copy.txt")), 1)
+
     def test_csr_custody_collapsed_exact_copy_and_tombstone(self) -> None:
         contents = {
             "u00.txt": b"seed bridge_token",

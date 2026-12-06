@@ -57,9 +57,12 @@ def fit_shrinkage_whitener(
     if isinstance(shrinkage, str) and shrinkage.lower() == "median_ridge":
         ev, U = np.linalg.eigh(cov)
         ev = np.maximum(ev, 0.0)
-        ev_pos = ev[ev > 1e-12 * max(tr_avg, 1.0)]
-        med = float(np.median(ev_pos)) if ev_pos.size else float(tr_avg)
-        lam = max(med, 1e-3 * tr_avg, 1e-6)
+        if n - 1 < d:
+            ev_pos = ev[ev > 1e-12 * max(tr_avg, 1.0)]
+            med = float(np.median(ev_pos)) if ev_pos.size else float(tr_avg)
+            lam = max(med, 1e-3 * tr_avg, 1e-6)
+        else:
+            lam = max(float(np.median(ev)), 1e-6)
         W = (U * ((ev + lam) ** -0.5) @ U.T).astype(np.float32)
         return mu, W, lam
 
