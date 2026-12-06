@@ -1695,7 +1695,7 @@ class AtlasSnapshot:
 
         X_act = np.asarray(self._X[active_arr], dtype=np.float32)
         self._fit_epoch_center(X_act)
-        self._live_x_sum = X_act.astype(np.float64).sum(axis=0)
+        self._live_x_sum = X_act.sum(axis=0, dtype=np.float64)
 
         # Recompute epoch IDF on surviving units only (vectorized df over token CSR)
         idf: dict[str, float] = {}

@@ -35,8 +35,8 @@ def fit_shrinkage_whitener(
     C = scatter / (n - 1); C_shrunk = (1 - alpha) C + alpha (tr(C)/d) I.
     ``shrinkage='oas'`` uses the Oracle Approximating Shrinkage closed form
     (Chen et al. 2010, computed on the MLE covariance); a float in [0, 1] is used as is.
-    ``shrinkage='median_ridge'`` instead adds the median covariance eigenvalue (floored
-    at 1e-6) to every eigenvalue and returns that lambda as ``strength``.
+    ``shrinkage='median_ridge'`` instead adds the median positive covariance eigenvalue
+    (floored at 1e-3 * tr(C)/d and 1e-6) and returns that lambda as ``strength``.
     OAS/float eigenvalues are floored at ``eig_floor * tr(C)/d`` before inversion.
     """
     n, d = X.shape
@@ -57,7 +57,9 @@ def fit_shrinkage_whitener(
     if isinstance(shrinkage, str) and shrinkage.lower() == "median_ridge":
         ev, U = np.linalg.eigh(cov)
         ev = np.maximum(ev, 0.0)
-        lam = max(float(np.median(ev)), 1e-6)
+        ev_pos = ev[ev > 1e-12 * max(tr_avg, 1.0)]
+        med = float(np.median(ev_pos)) if ev_pos.size else float(tr_avg)
+        lam = max(med, 1e-3 * tr_avg, 1e-6)
         W = (U * ((ev + lam) ** -0.5) @ U.T).astype(np.float32)
         return mu, W, lam
 

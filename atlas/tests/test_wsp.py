@@ -50,6 +50,17 @@ class TestShrinkageWhitener(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit_shrinkage_whitener(X, shrinkage="ledoit")
 
+    def test_median_ridge_small_corpus_ignores_zero_eigenvalues(self) -> None:
+        X = self._data(8, 64, seed=81)
+        _, W, lam = fit_shrinkage_whitener(X, shrinkage="median_ridge")
+        X64 = X.astype(np.float64)
+        centered = X64 - X64.mean(axis=0)
+        tr_avg = float(np.trace(centered.T @ centered / (len(X64) - 1))) / X.shape[1]
+        condition = float(np.linalg.cond(W))
+        self.assertGreaterEqual(lam, 1e-3 * tr_avg)
+        self.assertTrue(np.isfinite(condition))
+        self.assertLess(condition, 1000.0)
+
     def test_contrastive_metric_whitening_matches_legacy_inline_formula(self) -> None:
         Z = self._data(120, 32, seed=2026).astype(np.float64)
         idx = np.arange(40)
