@@ -130,6 +130,13 @@ def _unpack_int8(q: Any, scale: Any, dtype: Any) -> Any:
     return (q.float() * scale.float()).to(dtype)
 
 
+def _copy_exact(src: Any, dst: Any) -> None:
+    """Copy only between identical shapes; never allow implicit singleton broadcasting."""
+    if src.shape != dst.shape:
+        raise ValueError(f"copy shape mismatch: source {tuple(src.shape)} != destination {tuple(dst.shape)}")
+    dst.copy_(src)
+
+
 def value_norm_salience(v_stack: Any) -> Any:
     """Default slot salience: mean V-norm over the middle third of layers. v_stack [L, H, T, D].
 
@@ -1092,37 +1099,48 @@ class NativeKvReader:
             caps = [max_slots_per_unit] * len(units)
 
         with torch.inference_mode():
-            k_parts = []
-            v_parts = []
-            for u, cap in zip(units, caps):
-                idx = u.select_indices(cap)
+            selections = [u.select_indices(cap) for u, cap in zip(units, caps)]
+            m_u = sum(u.n_slots if idx is None else int(idx.numel()) for u, idx in zip(units, selections))
+            mem_len = self.sink_len + m_u
+            shape = (self.n_layers, self.n_kv_heads, mem_len, self.head_dim)
+            out_k = torch.empty(shape, dtype=self.dtype, device=self.device)
+            out_v = torch.empty(shape, dtype=self.dtype, device=self.device)
+            _copy_exact(self._sink_k, out_k[:, :, : self.sink_len])
+            _copy_exact(self._sink_v, out_v[:, :, : self.sink_len])
+
+            start = self.sink_len
+            for u, idx in zip(units, selections):
+                n_slots = u.n_slots if idx is None else int(idx.numel())
+                stop = start + n_slots
+                k_dst = out_k[:, :, start:stop]
+                v_dst = out_v[:, :, start:stop]
                 if use_packed_int8:
                     kq = u.k_q[:, :, idx, :] if idx is not None else u.k_q
                     ks = u.k_s[:, :, idx, :] if idx is not None else u.k_s
                     vq = u.v_q[:, :, idx, :] if idx is not None else u.v_q
                     vs = u.v_s[:, :, idx, :] if idx is not None else u.v_s
-                    k_parts.append(_unpack_int8(kq, ks, self.dtype))
-                    v_parts.append(_unpack_int8(vq, vs, self.dtype))
+                    k_src = _unpack_int8(kq, ks, self.dtype)
+                    v_src = _unpack_int8(vq, vs, self.dtype)
                 else:
                     if u.k_bf16 is None or u.v_bf16 is None:
                         raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
-                    k_parts.append(u.k_bf16[:, :, idx, :] if idx is not None else u.k_bf16)
-                    v_parts.append(u.v_bf16[:, :, idx, :] if idx is not None else u.v_bf16)
+                    k_src = u.k_bf16[:, :, idx, :] if idx is not None else u.k_bf16
+                    v_src = u.v_bf16[:, :, idx, :] if idx is not None else u.v_bf16
+                _copy_exact(k_src, k_dst)
+                _copy_exact(v_src, v_dst)
+                start = stop
+            del k_src, v_src, k_dst, v_dst
 
-            k_pre = torch.cat(k_parts, dim=2)  # [L, H, M_u, D]
-            v_u = torch.cat(v_parts, dim=2)
-            m_u = int(k_pre.shape[2])
-            new_pos = torch.arange(self.sink_len, self.sink_len + m_u, dtype=torch.long, device=self.device).unsqueeze(0)
-            cos_n, sin_n = self.model.model.rotary_emb(k_pre[0:1], new_pos)
-            # Vectorized forward RoPE over all layers in one shot.
-            kf = k_pre.float()
-            c = cos_n.float()  # [1, M_u, D] -> broadcast over [L, H, M_u, D]
-            s = sin_n.float()
-            k_rot = ((kf * c.unsqueeze(1)) + (_rotate_half(kf) * s.unsqueeze(1))).to(self.dtype)
-
-            out_k = torch.cat([self._sink_k, k_rot], dim=2).contiguous()
-            out_v = torch.cat([self._sink_v, v_u], dim=2).contiguous()
-        return out_k, out_v, int(out_k.shape[2])
+            new_pos = torch.arange(self.sink_len, mem_len, dtype=torch.long, device=self.device).unsqueeze(0)
+            cos_n, sin_n = self.model.model.rotary_emb(out_k[0:1, :, self.sink_len :], new_pos)
+            cos_f = cos_n.float().unsqueeze(1)
+            sin_f = sin_n.float().unsqueeze(1)
+            for j in range(self.n_layers):
+                slice_j = out_k[j : j + 1, :, self.sink_len :]
+                xf = slice_j.float()
+                rotated = ((xf * cos_f) + (_rotate_half(xf) * sin_f)).to(slice_j.dtype)
+                _copy_exact(rotated, slice_j)
+        return out_k, out_v, mem_len
 
     def strict_exact_prefix_ids(self, texts: Sequence[str], *, max_total_tokens: int) -> Any:
         """Tokenize the declared full-corpus serialization once, without truncation.
@@ -2093,36 +2111,51 @@ class NativeKvReader:
         pace_every = max(1, int(pace_every_layers))
 
         with torch.inference_mode():
-            k_parts, v_parts = [], []
-            for u in units:
-                if use_packed_int8:
-                    k_parts.append(_unpack_int8(u.k_q[:l0], u.k_s[:l0], self.dtype))
-                    v_parts.append(_unpack_int8(u.v_q[:l0], u.v_s[:l0], self.dtype))
-                else:
+            if use_packed_int8:
+                m_u = sum(int(u.k_q.shape[2]) for u in units)
+            else:
+                for u in units:
                     if u.k_bf16 is None or u.v_bf16 is None:
                         raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
-                    k_parts.append(u.k_bf16[:l0])
-                    v_parts.append(u.v_bf16[:l0])
-            k_pre = torch.cat(k_parts, dim=2).to(self.device)  # [l0, H, M_u, D] Pre-RoPE
-            v_low = torch.cat(v_parts, dim=2).to(self.device)
-            m_u = int(k_pre.shape[2])
+                m_u = sum(int(u.k_bf16.shape[2]) for u in units)
             mem_len = sink + m_u
             if mem_len != planned:
                 raise ValueError(f"stored K/V slots {m_u} != declared unit slots {planned - sink}")
-            pos = torch.arange(sink, mem_len, dtype=torch.long, device=self.device)
-            # One RoPE table for every layer: _qkv's own call would use the same bf16 dtype/positions.
-            cos_n, sin_n = self.model.model.rotary_emb(k_pre[0:1], pos.unsqueeze(0))
-            kf = k_pre.float()
-            c, s = cos_n.float().unsqueeze(1), sin_n.float().unsqueeze(1)
-            k_rot = ((kf * c) + (_rotate_half(kf) * s)).to(self.dtype)
 
             shape = (self.n_layers, self.n_kv_heads, mem_len, self.head_dim)
             k_out = torch.empty(shape, dtype=self.dtype, device=self.device)
             v_out = torch.empty(shape, dtype=self.dtype, device=self.device)
-            k_out[:, :, :sink] = self._sink_k
-            v_out[:, :, :sink] = self._sink_v
-            k_out[:l0, :, sink:] = k_rot
-            v_out[:l0, :, sink:] = v_low
+            _copy_exact(self._sink_k, k_out[:, :, :sink])
+            _copy_exact(self._sink_v, v_out[:, :, :sink])
+
+            start = sink
+            for u in units:
+                if use_packed_int8:
+                    k_src = _unpack_int8(u.k_q[:l0], u.k_s[:l0], self.dtype)
+                    v_src = _unpack_int8(u.v_q[:l0], u.v_s[:l0], self.dtype)
+                else:
+                    k_src = u.k_bf16[:l0]
+                    v_src = u.v_bf16[:l0]
+                stop = start + int(k_src.shape[2])
+                k_dst = k_out[:l0, :, start:stop]
+                v_dst = v_out[:l0, :, start:stop]
+                _copy_exact(k_src, k_dst)
+                _copy_exact(v_src, v_dst)
+                start = stop
+            del k_src, v_src, k_dst, v_dst
+
+            pos = torch.arange(sink, mem_len, dtype=torch.long, device=self.device)
+            # One RoPE table for every layer: _qkv's own call would use the same bf16 dtype/positions.
+            cos_n, sin_n = self.model.model.rotary_emb(k_out[0:1, :, sink:], pos.unsqueeze(0))
+            cos_f = cos_n.float().unsqueeze(1)
+            sin_f = sin_n.float().unsqueeze(1)
+            for j in range(l0):
+                slice_j = k_out[j : j + 1, :, sink:]
+                xf = slice_j.float()
+                rotated = ((xf * cos_f) + (_rotate_half(xf) * sin_f)).to(slice_j.dtype)
+                _copy_exact(rotated, slice_j)
+            # FP32 RoPE temporaries must be released before upper-layer recompute.
+            del xf, rotated, cos_f, sin_f, slice_j
 
             key_pos = torch.arange(mem_len, device=self.device)
             causal = key_pos.unsqueeze(0) <= pos.unsqueeze(1)  # [m_u, mem_len]
@@ -2144,8 +2177,8 @@ class NativeKvReader:
                 if checkpoint_fn is not None and (j - l0) % pace_every == 0:
                     checkpoint_fn(f"ckpt_compose_l{j}")
                 q, k_new, v_new = self._qkv(layers[j], h, pos, cos_sin=cos_sin, need_q=j < self.n_layers - 1)
-                k_out[j, :, sink:] = k_new
-                v_out[j, :, sink:] = v_new
+                _copy_exact(k_new, k_out[j, :, sink:])
+                _copy_exact(v_new, v_out[j, :, sink:])
                 if j < self.n_layers - 1:
                     h = self._attend_mlp(layers[j], h, q, pos, k_out[j], v_out[j], mask=attn_mask)
         info = {"l0": l0, "block_local": bool(block_local), "n_units": len(units), "n_slots": m_u,

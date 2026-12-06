@@ -16,6 +16,7 @@ import gc
 import hashlib
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -114,6 +115,153 @@ def _reset_calls() -> None:
 
 def _encode(texts=TEXTS, **kw) -> list[PackedUnitKV]:
     return [READER.encode_unit(t, unit_key=f"u{i}", **kw) for i, t in enumerate(texts)]
+
+
+def _reference_compose_bank(reader, units, *, max_slots_per_unit=None, use_packed_int8=True):
+    """Exact pre-change implementation: per-unit lists, torch.cat, and vectorized RoPE."""
+    if not units:
+        return reader._sink_k.clone(), reader._sink_v.clone(), reader.sink_len
+    partial = [u.unit_key for u in units if u.checkpoint_l0 is not None or int(u.k_q.shape[0]) != reader.n_layers]
+    if partial:
+        raise ValueError(
+            f"compose_bank needs full-depth units; {partial[:5]} are checkpoint-only "
+            "(use compose_bank_from_checkpoint)"
+        )
+
+    if isinstance(max_slots_per_unit, (list, tuple)):
+        if len(max_slots_per_unit) != len(units):
+            raise ValueError("max_slots_per_unit sequence length must match units length")
+        caps = list(max_slots_per_unit)
+    else:
+        caps = [max_slots_per_unit] * len(units)
+
+    with torch.inference_mode():
+        k_parts = []
+        v_parts = []
+        for u, cap in zip(units, caps):
+            idx = u.select_indices(cap)
+            if use_packed_int8:
+                kq = u.k_q[:, :, idx, :] if idx is not None else u.k_q
+                ks = u.k_s[:, :, idx, :] if idx is not None else u.k_s
+                vq = u.v_q[:, :, idx, :] if idx is not None else u.v_q
+                vs = u.v_s[:, :, idx, :] if idx is not None else u.v_s
+                k_parts.append(kv_reader._unpack_int8(kq, ks, reader.dtype))
+                v_parts.append(kv_reader._unpack_int8(vq, vs, reader.dtype))
+            else:
+                if u.k_bf16 is None or u.v_bf16 is None:
+                    raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
+                k_parts.append(u.k_bf16[:, :, idx, :] if idx is not None else u.k_bf16)
+                v_parts.append(u.v_bf16[:, :, idx, :] if idx is not None else u.v_bf16)
+
+        k_pre = torch.cat(k_parts, dim=2)
+        v_u = torch.cat(v_parts, dim=2)
+        m_u = int(k_pre.shape[2])
+        new_pos = torch.arange(reader.sink_len, reader.sink_len + m_u, dtype=torch.long, device=reader.device).unsqueeze(0)
+        cos_n, sin_n = reader.model.model.rotary_emb(k_pre[0:1], new_pos)
+        kf = k_pre.float()
+        c = cos_n.float()
+        s = sin_n.float()
+        k_rot = ((kf * c.unsqueeze(1)) + (kv_reader._rotate_half(kf) * s.unsqueeze(1))).to(reader.dtype)
+        out_k = torch.cat([reader._sink_k, k_rot], dim=2).contiguous()
+        out_v = torch.cat([reader._sink_v, v_u], dim=2).contiguous()
+    return out_k, out_v, int(out_k.shape[2])
+
+
+def _reference_compose_bank_from_checkpoint(
+    reader, units, *, l0=None, block_local=False, use_packed_int8=True, max_composed_tokens=2048,
+    checkpoint_fn=None, pace_every_layers=6,
+):
+    """Exact pre-change checkpoint composition, including its original BF16 trig-table path."""
+    t0 = time.perf_counter()
+    if not units:
+        info = {"l0": None if l0 is None else int(l0), "block_local": bool(block_local), "n_units": 0, "n_slots": 0,
+                "seconds": round(time.perf_counter() - t0, 4)}
+        return (reader._sink_k.clone(), reader._sink_v.clone(), reader.sink_len), info
+    if l0 is None:
+        found = {u.checkpoint_l0 for u in units}
+        if len(found) != 1 or None in found:
+            raise ValueError(f"cannot infer l0 from unit checkpoint_l0 values {sorted(map(str, found))}")
+        l0 = found.pop()
+    l0 = int(l0)
+    if not 1 <= l0 <= reader.n_layers - 2:
+        raise ValueError(f"l0 must be in [1, {reader.n_layers - 2}], got {l0}")
+    reader._check_refresh_arch()
+    for u in units:
+        if u.checkpoint_l0 is not None and int(u.checkpoint_l0) != l0:
+            raise ValueError(f"unit {u.unit_key!r} is a layer-{u.checkpoint_l0} checkpoint, not layer {l0}")
+        if u.full_n_layers is not None and int(u.full_n_layers) != reader.n_layers:
+            raise ValueError(f"unit {u.unit_key!r} was encoded for {u.full_n_layers} layers, reader has {reader.n_layers}")
+        if l0 not in u.hidden:
+            raise ValueError(f"unit {u.unit_key!r} lacks layer-{l0} hidden capture")
+        if int(u.k_q.shape[0]) < l0:
+            raise ValueError(f"unit {u.unit_key!r} stores {int(u.k_q.shape[0])} K/V layers < l0={l0}")
+        if int(u.hidden[l0].shape[0]) != u.n_slots:
+            raise ValueError(f"unit {u.unit_key!r} hidden rows {int(u.hidden[l0].shape[0])} != n_slots {u.n_slots}")
+    layers = reader.model.model.layers
+    sink = reader.sink_len
+    planned = sink + sum(int(u.n_slots) for u in units)
+    if planned > int(max_composed_tokens):
+        raise ValueError(f"composed bank of {planned} tokens exceeds max_composed_tokens={int(max_composed_tokens)}")
+    pace_every = max(1, int(pace_every_layers))
+
+    with torch.inference_mode():
+        k_parts, v_parts = [], []
+        for u in units:
+            if use_packed_int8:
+                k_parts.append(kv_reader._unpack_int8(u.k_q[:l0], u.k_s[:l0], reader.dtype))
+                v_parts.append(kv_reader._unpack_int8(u.v_q[:l0], u.v_s[:l0], reader.dtype))
+            else:
+                if u.k_bf16 is None or u.v_bf16 is None:
+                    raise ValueError(f"unit {u.unit_key!r} has no BF16 reference K/V")
+                k_parts.append(u.k_bf16[:l0])
+                v_parts.append(u.v_bf16[:l0])
+        k_pre = torch.cat(k_parts, dim=2).to(reader.device)
+        v_low = torch.cat(v_parts, dim=2).to(reader.device)
+        m_u = int(k_pre.shape[2])
+        mem_len = sink + m_u
+        if mem_len != planned:
+            raise ValueError(f"stored K/V slots {m_u} != declared unit slots {planned - sink}")
+        pos = torch.arange(sink, mem_len, dtype=torch.long, device=reader.device)
+        cos_n, sin_n = reader.model.model.rotary_emb(k_pre[0:1], pos.unsqueeze(0))
+        kf = k_pre.float()
+        c, s = cos_n.float().unsqueeze(1), sin_n.float().unsqueeze(1)
+        k_rot = ((kf * c) + (kv_reader._rotate_half(kf) * s)).to(reader.dtype)
+
+        shape = (reader.n_layers, reader.n_kv_heads, mem_len, reader.head_dim)
+        k_out = torch.empty(shape, dtype=reader.dtype, device=reader.device)
+        v_out = torch.empty(shape, dtype=reader.dtype, device=reader.device)
+        k_out[:, :, :sink] = reader._sink_k
+        v_out[:, :, :sink] = reader._sink_v
+        k_out[:l0, :, sink:] = k_rot
+        v_out[:l0, :, sink:] = v_low
+
+        key_pos = torch.arange(mem_len, device=reader.device)
+        causal = key_pos.unsqueeze(0) <= pos.unsqueeze(1)
+        if block_local:
+            q_uid = torch.cat(
+                [torch.full((u.n_slots,), i, dtype=torch.long, device=reader.device) for i, u in enumerate(units)]
+            )
+            k_uid = torch.cat([torch.full((sink,), -1, dtype=torch.long, device=reader.device), q_uid])
+            key_is_sink = key_pos < sink
+            attn_mask = (causal & (key_is_sink.unsqueeze(0) | (k_uid.unsqueeze(0) == q_uid.unsqueeze(1)))).view(
+                1, 1, m_u, -1
+            )
+        else:
+            attn_mask = causal.view(1, 1, m_u, -1)
+
+        h = torch.cat([u.hidden[l0] for u in units], dim=0).to(reader.device, reader.dtype).unsqueeze(0)
+        cos_sin = (cos_n, sin_n)
+        for j in range(l0, reader.n_layers):
+            if checkpoint_fn is not None and (j - l0) % pace_every == 0:
+                checkpoint_fn(f"ckpt_compose_l{j}")
+            q, k_new, v_new = reader._qkv(layers[j], h, pos, cos_sin=cos_sin, need_q=j < reader.n_layers - 1)
+            k_out[j, :, sink:] = k_new
+            v_out[j, :, sink:] = v_new
+            if j < reader.n_layers - 1:
+                h = reader._attend_mlp(layers[j], h, q, pos, k_out[j], v_out[j], mask=attn_mask)
+    info = {"l0": l0, "block_local": bool(block_local), "n_units": len(units), "n_slots": m_u,
+            "seconds": round(time.perf_counter() - t0, 4)}
+    return (k_out.contiguous(), v_out.contiguous(), mem_len), info
 
 
 def _perturb_unit0(units: list[PackedUnitKV]) -> list[PackedUnitKV]:
@@ -251,6 +399,127 @@ class CheckpointComposeTests(unittest.TestCase):
         self.assertTrue(res["all_finite"])
         with self.assertRaises(ValueError):
             READER.verify_checkpoint_parity(TEXTS[:1], "where?")
+
+
+class ComposeReferenceParityTests(unittest.TestCase):
+    """The in-place implementation must be bit-identical to the embedded pre-change references."""
+
+    def _assert_bank_bit_exact(self, got, expected) -> None:
+        self.assertEqual(got[2], expected[2])
+        self.assertTrue(torch.equal(got[0], expected[0]), "K differs from pre-change reference")
+        self.assertTrue(torch.equal(got[1], expected[1]), "V differs from pre-change reference")
+
+    def _assert_checkpoint_bit_exact(self, units, **kwargs) -> None:
+        # Fix both timers so even the informational metadata is compared identically.
+        with mock.patch.object(kv_reader.time, "perf_counter", side_effect=[1.0, 1.25, 2.0, 2.25]):
+            got, got_info = READER.compose_bank_from_checkpoint(units, **kwargs)
+            expected, expected_info = _reference_compose_bank_from_checkpoint(READER, units, **kwargs)
+        self._assert_bank_bit_exact(got, expected)
+        self.assertEqual(got_info, expected_info)
+
+    def test_compose_bank_packed_bf16_and_slot_caps_are_bit_exact(self) -> None:
+        units = _encode(keep_bf16=True)
+        cap_cases = (
+            ("uncapped", None),
+            ("scalar_cap", 1),
+            ("zero_cap", 0),
+            ("per_unit_zero_cap", [0, 1, None]),
+        )
+        for packed in (True, False):
+            for label, caps in cap_cases:
+                with self.subTest(packed=packed, cap=label):
+                    got = READER.compose_bank(units, max_slots_per_unit=caps, use_packed_int8=packed)
+                    expected = _reference_compose_bank(
+                        READER, units, max_slots_per_unit=caps, use_packed_int8=packed
+                    )
+                    self._assert_bank_bit_exact(got, expected)
+        for packed in (True, False):
+            with self.subTest(packed=packed, empty=True):
+                self._assert_bank_bit_exact(
+                    READER.compose_bank([], use_packed_int8=packed),
+                    _reference_compose_bank(READER, [], use_packed_int8=packed),
+                )
+
+    def test_checkpoint_all_legal_l0_dtypes_and_attention_modes_are_bit_exact(self) -> None:
+        for l0 in sorted({1, N_LAYERS // 2, N_LAYERS - 2}):
+            units = _encode(checkpoint_l0=l0, keep_bf16=True)
+            for u in units:
+                self.assertTrue(all(
+                    t.device.type == "cpu"
+                    for t in (u.k_q, u.k_s, u.v_q, u.v_s, u.k_bf16, u.v_bf16, u.hidden[l0])
+                ))
+            for packed in (True, False):
+                for block_local in (False, True):
+                    with self.subTest(l0=l0, packed=packed, block_local=block_local):
+                        self._assert_checkpoint_bit_exact(
+                            units, l0=l0, block_local=block_local, use_packed_int8=packed
+                        )
+
+    def test_checkpoint_inferred_l0_and_empty_input_are_bit_exact(self) -> None:
+        units = _encode(checkpoint_l0=L0, keep_bf16=True)
+        for packed in (True, False):
+            for block_local in (False, True):
+                with self.subTest(packed=packed, block_local=block_local, inferred=True):
+                    self._assert_checkpoint_bit_exact(
+                        units, l0=None, block_local=block_local, use_packed_int8=packed
+                    )
+                with self.subTest(packed=packed, block_local=block_local, empty=True):
+                    self._assert_checkpoint_bit_exact(
+                        [], l0=None, block_local=block_local, use_packed_int8=packed
+                    )
+
+    def test_checkpoint_cap_fails_before_allocation_in_both_implementations(self) -> None:
+        units = _encode(checkpoint_l0=L0)
+        planned = READER.sink_len + sum(u.n_slots for u in units)
+        calls = (
+            ("in_place", lambda: READER.compose_bank_from_checkpoint(units, max_composed_tokens=planned - 1)),
+            ("reference", lambda: _reference_compose_bank_from_checkpoint(
+                READER, units, max_composed_tokens=planned - 1
+            )),
+        )
+        from atlas import kv_reader as _kr
+
+        _reset_calls()
+        with (
+            mock.patch.object(torch, "empty", side_effect=AssertionError("allocated")),
+            mock.patch.object(torch, "cat", side_effect=AssertionError("allocated")),
+            mock.patch.object(_kr, "_unpack_int8", side_effect=AssertionError("unpacked")),
+        ):
+            for label, call in calls:
+                with self.subTest(implementation=label):
+                    with self.assertRaisesRegex(ValueError, "max_composed_tokens"):
+                        call()
+        self.assertEqual(CALLS, [0] * N_LAYERS)
+
+    def test_copy_shape_guard_rejects_singleton_value_broadcast(self) -> None:
+        for checkpoint in (False, True):
+            units = _encode(keep_bf16=True, checkpoint_l0=L0 if checkpoint else None)[:1]
+            u = units[0]
+            for packed in (True, False):
+                if packed:
+                    bad = dataclasses.replace(u, v_q=u.v_q[:, :, :1], v_s=u.v_s[:, :, :1])
+                else:
+                    bad = dataclasses.replace(u, v_bf16=u.v_bf16[:, :, :1])
+                with self.subTest(checkpoint=checkpoint, packed=packed):
+                    with self.assertRaisesRegex(ValueError, "copy shape mismatch"):
+                        if checkpoint:
+                            READER.compose_bank_from_checkpoint([bad], use_packed_int8=packed)
+                        else:
+                            READER.compose_bank([bad], use_packed_int8=packed)
+
+        ckpt_units = _encode(keep_bf16=True, checkpoint_l0=L0)[:1]
+        real_qkv = READER._qkv
+        for bad_target in ("k", "v"):
+            def _bad_qkv(*args, _bad=bad_target, **kwargs):
+                q, k_new, v_new = real_qkv(*args, **kwargs)
+                if _bad == "k":
+                    return q, k_new[:1], v_new
+                return q, k_new, v_new[:1]
+
+            with self.subTest(recomputed_target=bad_target):
+                with mock.patch.object(READER, "_qkv", side_effect=_bad_qkv):
+                    with self.assertRaisesRegex(ValueError, "copy shape mismatch"):
+                        READER.compose_bank_from_checkpoint(ckpt_units, use_packed_int8=True)
 
 
 # --------------------------------------------------------------------------- store custody
