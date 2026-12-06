@@ -1504,6 +1504,127 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertIn("atlas_orient again", listed(OrientServer(atlas)))
 
 
+    def test_compact_payload_shrinks_and_preserves_custody(self) -> None:
+        same = b"Refund policy: customers may request a refund within thirty days of purchase.\n"
+        files = {f"copy{i}/policy.txt": same for i in range(4)}
+        for year in (2023, 2024, 2025, 2026):
+            files[f"acme/sec/10-K/{year}.txt"] = f"acme annual report refund reserves fiscal {year}\n".encode()
+        atlas = self._atlas(files)
+        kw = dict(evidence_set=True, tail_sources=2)
+        call = {"query": "refund policy thirty days purchase", "k": 2}
+        full_response = OrientServer(atlas, **kw).call_orient(call)
+        compact_response = OrientServer(atlas, compact=True, **kw).call_orient(call)
+        full = full_response["structuredContent"]
+        compact = compact_response["structuredContent"]
+
+        encoded = lambda value: len(json.dumps(value, separators=(",", ":")).encode("utf-8"))  # noqa: E731
+        self.assertLessEqual(encoded(compact_response) * 2, encoded(full_response))
+        self.assertLess(encoded(compact), encoded(full) * 0.75)
+        self.assertEqual(set(compact), {
+            "pointers", "additional_sources", "warnings", "atlas_version", "epoch_id", "data_version",
+            "partial", "orient_ms",
+        })
+        for key in ("orientation_text", "sibling_sources", "pointer_terms", "pointer_roles", "pointer_scores",
+                    "pointer_dup_counts", "partial_flag", "path_census", "folder_counts", "unlisted_siblings",
+                    "backend_wall_ms", "tier1_memory_status"):
+            self.assertNotIn(key, compact)
+        self.assertEqual(compact["warnings"][-1], mcp_orient.ABSENCE_CLAUSE)
+        self.assertTrue(compact["additional_sources"])
+        card_lines = compact_response["content"][0]["text"].splitlines()
+        self.assertEqual(len(card_lines), len(compact["pointers"]) + 1)
+        self.assertEqual(card_lines[-1], mcp_orient.ABSENCE_CLAUSE)
+        self.assertNotIn(full["orientation_text"], compact_response["content"][0]["text"])
+        for i, (line, pointer) in enumerate(zip(card_lines, compact["pointers"]), start=1):
+            self.assertTrue(line.startswith(f"[{i}] {pointer['source_id']}:"))
+            self.assertIn(f"sha={pointer['sha256'][:12]}...", line)
+            if pointer.get("sibling_sources"):
+                self.assertIn("(sibs: ", line)
+        full_by_sha = {p["sha256"]: p for p in full["pointers"]}
+        for pointer in compact["pointers"]:
+            reference = full_by_sha[pointer["sha256"]]
+            self.assertLessEqual(set(pointer), {
+                "unit_id", "source_id", "source_version", "line_start", "line_end",
+                "byte_start", "byte_end", "sha256", "epoch_id", "data_version", "why", "sibling_sources",
+            })
+            for key in ("unit_id", "source_id", "source_version", "byte_start", "byte_end",
+                        "sha256", "epoch_id", "data_version"):
+                self.assertEqual(pointer[key], reference[key])
+            if "line_start" in reference:
+                self.assertEqual((pointer["line_start"], pointer["line_end"]),
+                                 (reference["line_start"], reference["line_end"]))
+            if pointer.get("sibling_sources"):
+                self.assertLessEqual(len(pointer["sibling_sources"]), 3)
+        default = OrientServer(atlas, **kw).call_orient(call)["structuredContent"]
+        self.assertEqual(set(default), set(full))
+        self.assertEqual(default["pointers"], full["pointers"])
+        self.assertIn("pointer_terms", default)
+
+
+    def test_compact_empty_and_churn_payloads_keep_orientation_and_absence(self) -> None:
+        empty = Atlas(encoder=HashingEncoder(dim=64))
+        empty_response = OrientServer(empty, compact=True).call_orient({"query": "anything", "k": 2})
+        abstained = empty_response["structuredContent"]
+        self.assertEqual(abstained["pointers"], [])
+        self.assertIn(abstained["orientation_text"], empty_response["content"][0]["text"])
+        self.assertEqual(empty_response["content"][0]["text"].count(mcp_orient.ABSENCE_CLAUSE), 1)
+        self.assertIn("orientation_text", abstained)
+        self.assertIn(mcp_orient.ABSENCE_CLAUSE, abstained["warnings"])
+        self.assertIn(mcp_orient.ABSENCE_CLAUSE, abstained["orientation_text"])
+
+        atlas = self._atlas({"doc.txt": b"refund policy thirty days purchase\n"})
+        churn = SimpleNamespace(partial=True, value=None, pin=atlas.head())
+        with mock.patch.object(atlas._publication, "read", return_value=churn):
+            aborted = OrientServer(atlas, compact=True).call_orient(
+                {"query": "refund policy", "k": 2}
+            )["structuredContent"]
+        self.assertEqual(aborted["pointers"], [])
+        self.assertTrue(aborted["partial"])
+        self.assertIn("ORIENTATION_ABORTED", aborted["orientation_text"])
+        self.assertIn("retry", aborted["orientation_text"])
+        self.assertIn(mcp_orient.ABSENCE_CLAUSE, aborted["warnings"])
+
+    def test_dedup_revisions_plumbing_and_tier1_rejection(self) -> None:
+        atlas = self._atlas({"doc.txt": b"refund policy thirty days purchase\n"})
+        calls: list[dict] = []
+        real = atlas.orient
+
+        def spy(query, **kw):
+            calls.append(kw)
+            return real(query, **kw)
+
+        with mock.patch.object(atlas, "orient", side_effect=spy):
+            OrientServer(atlas, dedup_revisions=True).call_orient({"query": "refund policy", "k": 1})
+        self.assertTrue(calls[0]["dedup_revisions"])
+
+        parser = mcp_orient._build_parser()
+        defaults = parser.parse_args(["--index", "x"])
+        self.assertFalse(defaults.dedup_revisions)
+        self.assertFalse(defaults.compact)
+        enabled = parser.parse_args(["--index", "x", "--dedup-revisions", "--compact"])
+        self.assertTrue(enabled.dedup_revisions)
+        self.assertTrue(enabled.compact)
+        for argv in (
+            ["--index", "x", "--dedup-revisions"],
+            ["--index", "x", "--dedup-revisions", "--backend-factory", "m:f"],
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mcp_orient.main(argv)
+
+    def test_proxy_rejects_dedup_revisions_before_transport(self) -> None:
+        for extra in (
+            ["--dedup-revisions"],
+            ["--dedup-revisions", "--evidence-set", "--backend-factory", "m:f"],
+        ):
+            argv = ["--connect-tcp", "127.0.0.1:12345", *extra]
+            with (
+                self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(mcp_orient.socket, "create_connection") as connect,
+                self.assertRaises(SystemExit),
+            ):
+                mcp_orient.main(argv)
+            connect.assert_not_called()
+
+
 class OrientLockTests(unittest.TestCase):
     """Warm-daemon CPU inference serialization: one backend.orient at a time, bounded queue wait."""
 

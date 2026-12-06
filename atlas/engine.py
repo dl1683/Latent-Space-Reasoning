@@ -220,6 +220,7 @@ class _EnginePinState:
     p_src: np.ndarray | None = None  # per-unit-id interned source index, read-only
     src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
     src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
+    raw_x: np.ndarray | None = None
 
     @property
     def n_active(self) -> int:
@@ -272,10 +273,36 @@ class _EnginePinState:
         return dequantize_multivec(self.mv_q[start:end], self.mv_s[start:end])
 
     def z_for(self, uid: int) -> np.ndarray:
+        uid = int(uid)
+        if uid < 0 or uid >= len(self.id_to_pos):
+            raise IndexError(uid)
         pos = int(self.id_to_pos[uid])
-        if pos < 0:
+        if pos < 0 or pos >= len(self.z_matrix):
             raise KeyError(uid)
-        return self.z_matrix[pos]
+        z = self.z_matrix[pos]
+        z.setflags(write=False)
+        return z
+
+    def raw_for(self, uid: int) -> np.ndarray:
+        z = self.z_for(uid)
+        if self.raw_x is None:
+            return z
+        raw = np.array(self.raw_x[int(uid)], dtype=np.float32, copy=True)
+        norm = float(np.linalg.norm(raw))
+        if norm < 1e-8:
+            return z
+        raw /= norm
+        raw.setflags(write=False)
+        return raw
+
+    def token_ids_for(self, uid: int) -> np.ndarray | None:
+        """Sorted unique token ids for an active unit, or None outside the active pin / without token CSR."""
+        uid = int(uid)
+        if (self.tok_off is None or self.tok_tid is None
+                or not 0 <= uid < len(self.id_to_pos) or self.id_to_pos[uid] < 0):
+            return None
+        a, b = int(self.tok_off[uid]), int(self.tok_off[uid + 1])
+        return _ro_view(self.tok_tid[a:b])
 
 
 @dataclass(frozen=True, slots=True)
@@ -537,6 +564,43 @@ def _folder_of(source_id: str) -> str:
     return source_id.split("/", 1)[0] if "/" in source_id else "."
 
 
+def _parent_dir(source_id: str) -> str:
+    return source_id.rsplit("/", 1)[0] if "/" in source_id else ""
+
+
+_REVISION_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_REVISION_COMPARISON = re.compile(
+    r"(?i)(?:\bvs\.?(?=\W|$)"
+    r"|\b(?:compare|comparison|versus|year[ -]over[ -]year|yoy|prior|previous|"
+    r"differ(?:s|ed|ent|ence|ences)?|trend|historical|evolve[ds]?|evolution)\b"
+    r"|\bchang(?:e|es|ed)\s+(?:from|between)\b"
+    r"|\bbetween\s+(?:editions|versions|years)\b"
+    r"|\bover\s+time\b|\bacross\s+years\b)"
+)
+_REVISION_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?:[-_](\d{2})[-_](\d{2}))?(?!\d)")
+_REVISION_YEAR_IN_NAME = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_PRELIMINARY = re.compile(r"(?i)(?:^|[/_.-])pre(?:liminary)?(?:[/_.-]|$)")
+
+
+def _revision_veto(query: str, subqueries: Sequence[str]) -> bool:
+    return any(
+        _REVISION_YEAR.search(text) or _REVISION_COMPARISON.search(text)
+        for text in [query, *subqueries]
+    )
+
+
+def _revision_key(source_id: str) -> tuple[int, int, int, int, str]:
+    date = _REVISION_DATE.search(source_id)
+    year_in_name = _REVISION_YEAR_IN_NAME.search(source_id)
+    return (
+        int(date.group(1)) if date else int(year_in_name.group(1)) if year_in_name else 0,
+        0 if _PRELIMINARY.search(source_id) else 1,
+        int(date.group(2)) if date and date.group(2) else 0,
+        int(date.group(3)) if date and date.group(3) else 0,
+        source_id,
+    )
+
+
 def _path_prefix(source_id: str) -> str:
     """Up to `_CENSUS_DEPTH` leading directory segments of a source_id ("." for root files)."""
     dirs = source_id.split("/")[:-1]
@@ -594,15 +658,16 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     """Capture the exact latent providers used by orient as a CoW immutable pin.
 
     Backed by `snapshot.freeze()`, which marks every mutable column/posting container
-    copy-on-write on the live snapshot; avoids O(N) deep copies of column arrays and
-    full-corpus pointer/signature/posting dict rebuilds on pin capture and maintenance.
+    copy-on-write on the live snapshot. Raw routing vectors are detached so even a caller
+    that makes the pin array writable cannot mutate the live snapshot.
     """
     with snapshot._lock:
         frozen = snapshot.freeze()
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
         active_ids = _ro_view(active_view)
-        z_matrix = _ro_view(z_view)
+        z_matrix = np.array(z_view, dtype=np.float32, copy=True)
+        z_matrix.setflags(write=False)
         id_to_pos = _ro_view(id_to_pos_view)
         active_set = frozen.active_frozenset()
         p_src = _ro_view(frozen._p_src[:n])
@@ -633,6 +698,12 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         if frozen.whiten_w0 is not None:
             whiten_w0 = np.array(frozen.whiten_w0, dtype=np.float32, copy=True)
             whiten_w0.setflags(write=False)
+        raw_x = np.array(frozen._X[:n], dtype=np.float32, copy=True)
+        raw_x.setflags(write=False)
+        tok_off = np.array(frozen._tok_off[: n + 1], dtype=np.int64, copy=True)
+        tok_off.setflags(write=False)
+        tok_tid = np.array(frozen._tok_tid[: int(frozen._tok_off[n])], dtype=np.int32, copy=True)
+        tok_tid.setflags(write=False)
 
         return _EnginePinState(
             epoch_id=int(frozen.epoch_id),
@@ -655,13 +726,14 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             mv_s=mv_s,
             pointers=pointers,
             whiten_w0=whiten_w0,
-            tok_off=_ro_view(frozen._tok_off[: n + 1]),
-            tok_tid=_ro_view(frozen._tok_tid[: int(frozen._tok_off[n])]),
+            tok_off=tok_off,
+            tok_tid=tok_tid,
             vocab=frozen._vocab,
             vocab_len=int(frozen._frozen_vocab_len),
             p_sha=_ro_view(frozen._p_sha[:n]),
             p_src=p_src,
             src_names=frozen._src_names,
+            raw_x=raw_x,
         )
 
 
@@ -1554,6 +1626,7 @@ class Atlas:
         sha_group: np.ndarray | None = None,
         sha_canonical_pos: np.ndarray | None = None,
         center_multivec: bool = False,
+        exclude_units: set[int] | None = None,
     ) -> OrientationResult:
         """`sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
         dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds.
@@ -1570,7 +1643,8 @@ class Atlas:
         pinned_ver = state.data_version
         active_ids_arr = state.active_ids
         Z = state.z_matrix
-        active_set = state.active_set
+        excluded = frozenset(exclude_units or ())
+        active_set = state.active_set - excluded
         id_to_pos = state.id_to_pos
 
         n_act = state.n_active
@@ -1593,6 +1667,10 @@ class Atlas:
         # 1. Compute hybrid seed scores: epoch-centered dense + capped rare-IDF sparse
         q_cent = state.center_vector(q_raw)
         dense_scores = Z @ q_cent  # [n_act]
+        for uid in excluded:
+            pos = int(id_to_pos[uid])
+            if pos >= 0:
+                dense_scores[pos] = -np.inf
 
         # Sparse posting match (bounded, zero raw source reads)
         q_toks = tokenize_generic(query)
@@ -1648,6 +1726,8 @@ class Atlas:
         seed_cand: dict[int, float] = {}
         for pos in d_idx:
             uid = int(active_ids_arr[pos])
+            if uid in excluded:
+                continue
             seed_cand[uid] = max(float(dense_scores[pos]), 0.0)
         for uid, l_cal in lex_cal.items():
             pos = int(id_to_pos[uid])
@@ -2299,6 +2379,7 @@ class Atlas:
         hop2_quota: int = 3,
         sig_terms: int = 8,
         tail_sources: int = 0,
+        dedup_revisions: bool = False,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -2413,6 +2494,74 @@ class Atlas:
         mag_all = {u: float(dmag[idx[u]].max()) for u in cand}
         max_cos = np.full(len(cand), -1.0)
         srcs = {u: state.pointers[u].source_id for u in cand}
+        collapsed_members: set[int] = set()
+        revision_rep: dict[int, int] = {}
+        revision_siblings: dict[int, tuple[str, ...]] = {}
+        use_raw = dedup_revisions and state.raw_x is not None
+        if use_raw:
+            rc = np.asarray([state.raw_for(u) for u in cand], dtype=np.float32)
+        else:
+            rc = zc
+
+        def token_gate(u1: int, u2: int) -> bool:
+            """Encoder-invariant near-duplicate check; vector-only hand-built pins fall back to cosine."""
+            t1, t2 = state.token_ids_for(u1), state.token_ids_for(u2)
+            if t1 is None or t2 is None or not t1.size or not t2.size:
+                return True
+            intersection = int(np.intersect1d(t1, t2, assume_unique=True).size)
+            union = int(t1.size + t2.size - intersection)
+            return intersection / union >= 0.50
+
+        if dedup_revisions and not _revision_veto(query, subqueries):
+            buckets: dict[str, list[int]] = {}
+            for u in cand:
+                buckets.setdefault(_parent_dir(srcs[u]), []).append(u)
+            clusters: list[list[int]] = []
+            for bucket in buckets.values():
+                sub_rc = rc[np.asarray([idx[u] for u in bucket], dtype=np.int64)]
+                sim = sub_rc @ sub_rc.T
+                assigned: set[int] = set()
+                for anchor_i in range(len(bucket)):
+                    if anchor_i in assigned:
+                        continue
+                    cluster_i = [anchor_i]
+                    candidates = np.asarray([
+                        j for j in range(anchor_i + 1, len(bucket)) if j not in assigned
+                    ], dtype=np.int64)
+                    while candidates.size:
+                        close = np.all(sim[np.ix_(candidates, cluster_i)] >= 0.78, axis=1)
+                        for candidate_i in np.flatnonzero(close).tolist():
+                            u = bucket[int(candidates[candidate_i])]
+                            if not all(token_gate(u, bucket[member]) for member in cluster_i):
+                                close[candidate_i] = False
+                        passing = np.flatnonzero(close)
+                        if not passing.size:
+                            break
+                        picked = int(passing[0])
+                        cluster_i.append(int(candidates[picked]))
+                        # Candidates that failed any member can never join this complete-linkage cluster.
+                        candidates = candidates[picked + 1:][close[picked + 1:]]
+                    assigned.update(cluster_i)
+                    clusters.append([bucket[i] for i in cluster_i])
+            for cluster in clusters:
+                if len(cluster) < 2 or len({srcs[u] for u in cluster}) < 2:
+                    continue
+                dated = any(_revision_key(srcs[u])[0] > 0 for u in cluster)
+                rep = max(cluster, key=lambda u: _revision_key(srcs[u])) if dated else cluster[0]
+                older = [u for u in cluster if u != rep]
+                collapsed_members.update(older)
+                revision_rep.update({u: rep for u in older})
+                revision_siblings[rep] = tuple(sorted((srcs[u] for u in older), reverse=True)[:_MAX_SIBLINGS])
+                for _, m in merged:
+                    present = [u for u in cluster if u in m]
+                    if present:
+                        m[rep] = max(m[u] for u in present)
+                        for u in older:
+                            m.pop(u, None)
+                total[rep] = max(total[u] for u in cluster)
+                for u in older:
+                    total.pop(u, None)
+                canon_of(rep)
         selected: list[int] = []
         chosen: set[int] = set()
         src_count: Counter[str] = Counter()
@@ -2426,13 +2575,14 @@ class Atlas:
 
         def admit(u: int) -> None:
             """take() for a unit no lane scored (hop-2): extend the cosine bookkeeping first."""
-            nonlocal zc, max_cos
+            nonlocal zc, rc, max_cos
             if u not in idx:
                 idx[u] = len(cand)
                 cand.append(u)
                 z = state.z_for(u)
                 max_cos = np.append(max_cos, max((float(zc[idx[s]] @ z) for s in chosen), default=-1.0))
                 zc = np.vstack([zc, z[None, :]])
+                rc = np.vstack([rc, state.raw_for(u)[None, :]]) if use_raw else zc
             take(u)
 
         def under_cap(u: int) -> bool:
@@ -2440,9 +2590,23 @@ class Atlas:
 
         def best(scores: Mapping[int, float], *, capped: bool, penalize: bool = True,
                  mags: Mapping[int, float] = mag_all) -> int | None:
+            def penalty(u: int) -> float:
+                if not penalize:
+                    return 1.0
+                if not use_raw:
+                    return 0.72 if max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0
+                for v in selected:
+                    similarity = float(rc[idx[u]] @ rc[idx[v]])
+                    if similarity >= 0.90 or (
+                            similarity >= 0.80 and _parent_dir(srcs[u]) == _parent_dir(srcs[v])):
+                        return 0.72
+                return 1.0
+
             elig = {
-                u: sc_ * (0.72 if penalize and max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0)
-                for u, sc_ in scores.items() if u not in chosen and not (capped and not under_cap(u))
+                u: sc_ * penalty(u)
+                for u, sc_ in scores.items()
+                if (u not in chosen and u not in collapsed_members
+                        and not (capped and not under_cap(u)))
             }
             return _tie_pick(elig, srcs, mags)
 
@@ -2528,7 +2692,8 @@ class Atlas:
             for p in bases[0].pointers:
                 if len(seeds) >= int(hop1_seeds):
                     break
-                if (c := group_rep(p.unit_id)) not in seeds:
+                c = group_rep(p.unit_id)
+                if c not in seeds and c not in collapsed_members:
                     seeds.append(c)
             clue = clean_clue(signature_clue(state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms))
             if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
@@ -2540,14 +2705,24 @@ class Atlas:
                 encode_t0 = time.perf_counter()
                 text2_vec = self.encoder.encode_queries([text2])[0]
                 hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+                if collapsed_members:
+                    collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
+                    collapsed_all_units: set[int] = set(state.active_ids[np.isin(bm25.sha_group, collapsed_groups)].tolist())
+                else:
+                    collapsed_all_units = set()
                 hop2 = self._orient_once(text2, text2_vec, state,
                                          max_per_source=max_per_source, sha_group=bm25.sha_group,
-                                         sha_canonical_pos=sha_canonical_pos, **lookup2)
+                                         sha_canonical_pos=sha_canonical_pos,
+                                         exclude_units=collapsed_all_units, **lookup2)
                 for p in hop2.pointers:
-                    if (c := group_rep(p.unit_id)) not in ranked2:
+                    c = group_rep(p.unit_id)
+                    if c not in collapsed_members and c not in ranked2:
                         ranked2.append(c)
                 seed_set = set(seeds)
-                ranked2 = [c for c in ranked2 if c not in chosen and c not in seed_set]
+                ranked2 = [
+                    c for c in ranked2
+                    if c not in chosen and c not in seed_set and c not in collapsed_members
+                ]
                 # Under-cap hop-2 candidates first; over-cap hop-2 waits until AFTER ordinary in-cap fill.
                 for rank, c in enumerate(ranked2, start=1):
                     if len(hop2_ids) >= q2:
@@ -2559,6 +2734,30 @@ class Atlas:
                     admit(c)
                     hop2_ids.append(c)
                     h2_score[c] = 1.0 / (_RRF_K + rank)
+        if dedup_revisions and len(explicit_merged) >= 2:
+            facet_lanes: dict[int, list[int]] = {}
+            for fi, m in explicit_merged:
+                facet_lanes[fi] = [
+                    u for u in sorted(m, key=lambda unit: (-m[unit], -explicit_total.get(unit, 0.0), unit))
+                    if u not in chosen and u not in collapsed_members
+                ]
+            lane_pos = {fi: 0 for fi, _ in explicit_merged}
+            while len(selected) < k:
+                progressed = False
+                for fi, _ in explicit_merged:
+                    lane = facet_lanes[fi]
+                    while lane_pos[fi] < len(lane):
+                        u = lane[lane_pos[fi]]
+                        lane_pos[fi] += 1
+                        if u in chosen or u in collapsed_members or not under_cap(u):
+                            continue
+                        take(u)
+                        progressed = True
+                        break
+                    if len(selected) >= k:
+                        break
+                if not progressed:
+                    break
         while len(selected) < k and (u := best(explicit_total, capped=True)) is not None:
             take(u)
         if ranked2 and len(hop2_ids) < q2 and len(selected) < k:
@@ -2566,7 +2765,7 @@ class Atlas:
                 if len(hop2_ids) >= q2 or len(selected) >= k:
                     break
                 srcs.setdefault(c, state.pointers[c].source_id)
-                if c in chosen:
+                if c in chosen or c in collapsed_members:
                     continue
                 canon_of(c)
                 admit(c)
@@ -2590,13 +2789,12 @@ class Atlas:
             excluded_groups = {grp(p.unit_id) for p in ptrs}
             tail: list[str] = []
             tail_seen: set[str] = set()
-
             def append_tail(units: Iterable[int], limit: int) -> None:
                 for unit in units:
                     if len(tail) >= limit:
                         break
                     canonical = group_rep(int(unit))
-                    if grp(canonical) in excluded_groups:
+                    if canonical in collapsed_members or grp(canonical) in excluded_groups:
                         continue
                     source_id = state.pointers[canonical].source_id
                     if source_id in excluded_sources or source_id in tail_seen:
@@ -2610,9 +2808,12 @@ class Atlas:
                 nonlocal dense_tail
                 if dense_tail is None:
                     anchor = vecs[0] if q_anchor is None else q_anchor
-                    dense = state.z_matrix @ state.center_vector(anchor)
+                    dense_for_tail = np.array(state.z_matrix @ state.center_vector(anchor), copy=True)
+                    if collapsed_members:
+                        collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
+                        dense_for_tail[np.isin(bm25.sha_group, collapsed_groups)] = -np.inf
                     src_pos, n_src = _active_source_index(state)
-                    positions = _source_capped_dense_positions(dense, src_pos, n_src, 64, 1)
+                    positions = _source_capped_dense_positions(dense_for_tail, src_pos, n_src, 64, 1)
                     dense_tail = state.active_ids[positions]
                 return dense_tail
 
@@ -2632,7 +2833,8 @@ class Atlas:
         def facet_best(fi: int, f: Mapping[int, float]) -> int | None:
             m: dict[int, float] = {}
             for u, sc_ in f.items():
-                m[canon[u]] = max(m.get(canon[u], 0.0), sc_)
+                c = revision_rep.get(canon[u], canon[u])
+                m[c] = max(m.get(c, 0.0), sc_)
             return _tie_pick(m, srcs, mag_f[fi])  # same rule as the facet's reserved slot
 
         # A requested facet is uncovered unless its best canonical match is actually returned; a
@@ -2643,7 +2845,8 @@ class Atlas:
         def siblings(u: int) -> tuple[str, ...]:
             """Up to 3 other sources: the FULL active exact-sha group + near-dups demoted against u."""
             own = srcs[u]
-            found = {state.pointers[int(state.active_ids[p])].source_id for p in bm25.sha_members(grp(u))}
+            found = set(revision_siblings.get(u, ()))
+            found.update(state.pointers[int(state.active_ids[p])].source_id for p in bm25.sha_members(grp(u)))
             cos = zc @ zc[idx[u]]
             found.update(srcs[c] for c in cand if c not in chosen and cos[idx[c]] >= _NEAR_DUP_COS)
             found.discard(own)
@@ -2715,6 +2918,7 @@ class Atlas:
         subqueries: Sequence[str] | None = None,
         center_multivec: bool = False,
         tail_sources: int = 0,
+        dedup_revisions: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -2821,7 +3025,7 @@ class Atlas:
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
                 residual=True, orient_kw=orient_kw, facets=auto or None, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds, hop2_quota=hop2_quota, sig_terms=sig_terms,
-                tail_sources=tail_sources,
+                tail_sources=tail_sources, dedup_revisions=dedup_revisions,
             )
         elif deep:
             store = self._tier1_store()

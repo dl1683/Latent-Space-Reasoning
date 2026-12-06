@@ -103,12 +103,13 @@ class AtlasBackend:
 
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
-        evidence_set: bool = False, tail_sources: int = 0,
+        evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
     ) -> None:
         self.atlas = atlas
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop)
         self.evidence_set = evidence_set
+        self.dedup_revisions = bool(dedup_revisions)
         self.tail_sources = int(tail_sources)
         if self.tail_sources < 0:
             raise ValueError("tail_sources must be >= 0")
@@ -127,6 +128,8 @@ class AtlasBackend:
             extra["subqueries"] = subqueries
         if self.tail_sources:
             extra["tail_sources"] = self.tail_sources
+        if self.dedup_revisions:
+            extra["dedup_revisions"] = True
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
             query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
@@ -196,9 +199,12 @@ class OrientServer:
         evidence_set: bool = False,
         tail_sources: int = 0,
         orient_wait_s: float = 15.0,
+        dedup_revisions: bool = False,
+        compact: bool = False,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
+        self.compact = bool(compact)
         self._receipt_lock = threading.Lock()
         # Serializes backend inference only (warm daemon: one CPU orient at a time); never held
         # across receipt writing or socket I/O. Waiters give up after orient_wait_s.
@@ -206,7 +212,7 @@ class OrientServer:
         self.orient_wait_s = max(0.0, float(orient_wait_s))
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
-            evidence_set=evidence_set, tail_sources=tail_sources,
+            evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -480,42 +486,81 @@ class OrientServer:
             payload["pointer_dup_counts"] = dups
         if subs:
             payload["subqueries_applied"] = use_subs
+        if self.compact:
+            compact_pointers = []
+            for p in pointers:
+                item = {key: p[key] for key in (
+                    "unit_id", "source_id", "source_version", "byte_start", "byte_end",
+                    "sha256", "epoch_id", "data_version",
+                )}
+                if "line_start" in p:
+                    item["line_start"], item["line_end"] = p["line_start"], p["line_end"]
+                item["why"] = p.get("why", [])
+                item["sibling_sources"] = p.get("sibling_sources", [])[:3]
+                compact_pointers.append(item)
+            compact_payload: dict[str, Any] = {"pointers": compact_pointers}
+            if candidate_tail:
+                compact_payload["additional_sources"] = list(candidate_tail)
+            compact_payload["warnings"] = payload["warnings"]
+            if not pointers:
+                compact_payload["orientation_text"] = d["orientation_text"]
+            compact_payload.update({key: payload[key] for key in (
+                "partial", "atlas_version", "epoch_id", "data_version", "orient_ms",
+            )})
+            payload = compact_payload
         text = d["orientation_text"]
         lines = []
-        for i, (p, role, sc) in enumerate(zip(pointers, d["pointer_roles"], d["pointer_scores"])):
-            source = _shown(p["source_id"])
-            if "line_start" in p:
-                location = f"{source}:{p['line_start']}-{p['line_end']}"
-                custody = f" bytes=[{p['byte_start']}:{p['byte_end']}]"
-            else:
-                location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
-                custody = ""
-            line = f"[{role}] {sc:.3f} {location}{custody} sha256={p['sha256']}"
-            if i < len(terms) and terms[i]:
-                line += f" terms=[{', '.join(terms[i])}]"
-            if i < len(dups) and dups[i]:
-                line += f" (+{dups[i]} identical copies)"
-            if i < len(sibs) and sibs[i]:
-                line += f" siblings=[{', '.join(_shown(s) for s in sibs[i])}]"
-            lines.append(line)
-        if candidate_tail:
-            lines.append(f"additional_sources=[{', '.join(_shown(s) for s in candidate_tail)}]")
-        lines.extend([
-            f"{len(pointers)} hash-pinned candidate span(s) above; open and verify each yourself.",
-            text,
-            f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}",
-        ])
-        if flags:
-            lines.append(f"warnings={','.join(_shown(w) for w in flags)}")
-        if census:
-            shown = ", ".join(f"{_shown(p)} ({c})" for p, c in census[:MAX_CENSUS_SHOWN])
-            more = f" +{len(census) - MAX_CENSUS_SHOWN} more" if len(census) > MAX_CENSUS_SHOWN else ""
-            lines.append(f"path_census (distinct sources in top candidates): {shown}{more}")
-        if unlisted:
-            lines.append(f"unlisted_siblings (not opened above): {', '.join(_shown(s) for s in unlisted)}")
-        lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
-        if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
-            lines.append(ABSENCE_CLAUSE)
+        if self.compact:
+            for i, p in enumerate(pointers, start=1):
+                source = _shown(p["source_id"])
+                if "line_start" in p:
+                    location = f"{source}:L{p['line_start']}-L{p['line_end']}"
+                else:
+                    location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
+                line = f"[{i}] {location} sha={p['sha256'][:12]}..."
+                siblings = p.get("sibling_sources") or []
+                if siblings:
+                    line += f" (sibs: {', '.join(_shown(s) for s in siblings[:3])})"
+                lines.append(line)
+            if not pointers:
+                lines.append(text)
+            if pointers or ABSENCE_CLAUSE not in text:
+                lines.append(ABSENCE_CLAUSE)
+        else:
+            for i, (p, role, sc) in enumerate(zip(pointers, d["pointer_roles"], d["pointer_scores"])):
+                source = _shown(p["source_id"])
+                if "line_start" in p:
+                    location = f"{source}:{p['line_start']}-{p['line_end']}"
+                    custody = f" bytes=[{p['byte_start']}:{p['byte_end']}]"
+                else:
+                    location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
+                    custody = ""
+                line = f"[{role}] {sc:.3f} {location}{custody} sha256={p['sha256']}"
+                if i < len(terms) and terms[i]:
+                    line += f" terms=[{', '.join(terms[i])}]"
+                if i < len(dups) and dups[i]:
+                    line += f" (+{dups[i]} identical copies)"
+                if i < len(sibs) and sibs[i]:
+                    line += f" siblings=[{', '.join(_shown(s) for s in sibs[i])}]"
+                lines.append(line)
+            if candidate_tail:
+                lines.append(f"additional_sources=[{', '.join(_shown(s) for s in candidate_tail)}]")
+            lines.extend([
+                f"{len(pointers)} hash-pinned candidate span(s) above; open and verify each yourself.",
+                text,
+                f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}",
+            ])
+            if flags:
+                lines.append(f"warnings={','.join(_shown(w) for w in flags)}")
+            if census:
+                shown = ", ".join(f"{_shown(p)} ({c})" for p, c in census[:MAX_CENSUS_SHOWN])
+                more = f" +{len(census) - MAX_CENSUS_SHOWN} more" if len(census) > MAX_CENSUS_SHOWN else ""
+                lines.append(f"path_census (distinct sources in top candidates): {shown}{more}")
+            if unlisted:
+                lines.append(f"unlisted_siblings (not opened above): {', '.join(_shown(s) for s in unlisted)}")
+            lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
+            if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
+                lines.append(ABSENCE_CLAUSE)
         return {"content": [{"type": "text", "text": "\n".join(lines)}], "structuredContent": payload,
                 "isError": False}
 
@@ -635,7 +680,12 @@ def _proxy_main(argv: list[str]) -> int:
     """stdio <-> loopback TCP bridge. Stdlib only: must never import atlas, numpy or torch."""
     ap = argparse.ArgumentParser(prog="mcp_orient.py --connect-tcp")
     ap.add_argument("--connect-tcp", required=True)
+    ap.add_argument("--dedup-revisions", action="store_true")
+    ap.add_argument("--evidence-set", action="store_true")
+    ap.add_argument("--backend-factory")
     args, _ = ap.parse_known_args(argv)
+    if args.dedup_revisions and (args.backend_factory is not None or not args.evidence_set):
+        ap.error("--dedup-revisions requires --evidence-set and cannot be used with --backend-factory")
     host, port = _parse_loopback(args.connect_tcp, allow_port_zero=False)
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
@@ -816,6 +866,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--folder-diversity", action="store_true", help="reserve one slot per top-level folder (Tier-0 only)")
     ap.add_argument("--evidence-set", action="store_true", help="multi-facet evidence-set selector (Tier-0 only)")
     ap.add_argument("--tail-sources", type=int, default=0, help="ranked additional sources (Tier-0 evidence-set only)")
+    ap.add_argument("--dedup-revisions", action="store_true", help="collapse revision clusters and balance facets (Tier-0 only)")
+    ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
     ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
@@ -837,10 +889,12 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
     if args.tail_sources < 0:
         ap.error("--tail-sources must be >= 0")
+    if args.dedup_revisions and not args.evidence_set:
+        ap.error("--dedup-revisions requires --evidence-set")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
-    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set):
-        ap.error("--hybrid-bm25/--folder-diversity/--evidence-set apply to the built-in Tier-0 backend only")
+    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set or args.dedup_revisions):
+        ap.error("--hybrid-bm25/--folder-diversity/--evidence-set/--dedup-revisions apply to the built-in Tier-0 backend only")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
@@ -878,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt_path=receipt_path, run_id=args.run_id,
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
         evidence_set=args.evidence_set, tail_sources=args.tail_sources,
+        dedup_revisions=args.dedup_revisions, compact=args.compact,
     )
     if args.serve_tcp:
         enc.encode_queries(["warmup"])  # pre-warm the encoder

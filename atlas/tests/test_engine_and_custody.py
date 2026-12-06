@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -888,7 +889,7 @@ class TestSaveReloadParity(unittest.TestCase):
         self.assertEqual(_view_digest(snap), before)
         _assert_moment_state(self, snap, moments_before)
 
-    def test_read_only_active_z_view_is_zero_copy_and_old_pins_stay_stable(self) -> None:
+    def test_read_only_active_z_view_is_detached_and_old_pins_stay_stable(self) -> None:
         enc = HashingEncoder(dim=32, seed=19)
         snap = AtlasSnapshot.build_from_sources(
             [("a.txt", b"alpha routing evidence"), ("b.txt", b"beta routing evidence")], enc
@@ -900,7 +901,7 @@ class TestSaveReloadParity(unittest.TestCase):
         old_backing = snap._Zb
         old_z = old_pin.z_matrix.copy()
 
-        self.assertTrue(np.shares_memory(old_pin.z_matrix, old_backing))
+        self.assertFalse(np.shares_memory(old_pin.z_matrix, old_backing))
         self.assertFalse(old_pin.z_matrix.flags.writeable)
 
         atlas.maintain(withdraw_sources=["b.txt"])
@@ -1539,6 +1540,408 @@ class TestSourceCappedSeeding(unittest.TestCase):
                                     - max(float(np.max(mv @ q_raw)), 0.0))
                     self.assertAlmostEqual(s_cen[uid] - s_raw[uid], delta, places=5)
 
+
+class _TrackAEncoder(HashingEncoder):
+    def __init__(self, vectors: dict[str, np.ndarray], default: np.ndarray) -> None:
+        self._track_default = np.asarray(default, dtype=np.float32)
+        self._track_default /= np.linalg.norm(self._track_default)
+        self._track_vectors = {
+            text: np.asarray(vector, dtype=np.float32) / np.linalg.norm(vector)
+            for text, vector in vectors.items()
+        }
+        super().__init__(dim=len(self._track_default), seed=101)
+
+    def encode_queries(self, queries):
+        return np.stack([self._track_vectors.get(q, self._track_default) for q in queries])
+
+
+def _track_a_atlas(
+    raw: dict[str, list[float]], z: dict[str, list[float]],
+    queries: dict[str, list[float]] | None = None, default: list[float] | None = None,
+    source_ids: dict[str, str] | None = None, contents: dict[str, bytes] | None = None,
+) -> Atlas:
+    names = list(raw)
+    X = np.asarray([raw[name] for name in names], dtype=np.float32)
+    X /= np.linalg.norm(X, axis=1, keepdims=True)
+    Z = np.asarray([z[name] for name in names], dtype=np.float32)
+    Z /= np.linalg.norm(Z, axis=1, keepdims=True)
+    enc = _TrackAEncoder(
+        {text: np.asarray(v, dtype=np.float32) for text, v in (queries or {}).items()},
+        np.asarray(default if default is not None else X[0], dtype=np.float32),
+    )
+    units = [
+        chunk_bytes(
+            (source_ids or {}).get(name, name),
+            (contents or {}).get(name, f"controlled evidence for {name}".encode()),
+        )[0]
+        for name in names
+    ]
+    snap = AtlasSnapshot.build_from_precomputed(
+        units, X, [row[None, :] for row in X], encoder_id=enc.model_id,
+        enable_moments=False, max_degree=0,
+    )
+    n = len(names)
+    snap._X[:n] = X
+    snap._Zb[:n] = Z
+    snap.mu_epoch = np.zeros(X.shape[1], dtype=np.float32)
+    snap.whiten_w0 = np.eye(X.shape[1], dtype=np.float32)
+    snap.whiten = True
+    snap._zcache = None
+    return Atlas(snap, enc)
+
+
+class TrackASelectionTests(unittest.TestCase):
+    def _evidence(self, atlas: Atlas, texts: list[str], k: int, max_per_source: int | None = None):
+        return atlas._evidence_once(
+            texts[0], texts[1:], atlas.encoder.encode_queries(texts), atlas.head().payload, k=k,
+            hybrid_bm25=False, folder_diversity=False, max_per_source=max_per_source,
+            residual=False, orient_kw=dict(
+                n_seeds=8, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384,
+                transport_quota=6, empty_seed_floor=0.05, drop_warn_threshold=0.35,
+                center_multivec=False,
+            ), dedup_revisions=True,
+        )
+
+    def test_pin_raw_vectors_are_detached_and_vector_access_is_bounds_checked(self) -> None:
+        atlas = _track_a_atlas(
+            raw={"docs/a.txt": [1.0, 0.0]}, z={"docs/a.txt": [1.0, 0.0]},
+        )
+        state = atlas.head().payload
+        self.assertFalse(np.shares_memory(state.raw_x, atlas.snapshot._X))
+        self.assertFalse(state.raw_for(0).flags.writeable)
+        self.assertFalse(state.z_for(0).flags.writeable)
+        self.assertEqual(state.tok_off.dtype, np.int64)
+        self.assertEqual(state.tok_tid.dtype, np.int32)
+        self.assertFalse(state.tok_off.flags.writeable)
+        self.assertFalse(state.tok_tid.flags.writeable)
+        self.assertFalse(np.shares_memory(state.tok_off, atlas.snapshot._tok_off))
+        self.assertFalse(np.shares_memory(state.tok_tid, atlas.snapshot._tok_tid))
+        token_ids = state.token_ids_for(0)
+        self.assertIsNotNone(token_ids)
+        self.assertFalse(token_ids.flags.writeable)
+        np.testing.assert_array_equal(token_ids, np.sort(token_ids))
+        self.assertIsNone(replace(state, tok_off=None).token_ids_for(0))
+        self.assertIsNone(state.token_ids_for(-1))
+        self.assertIsNone(state.token_ids_for(len(state.id_to_pos)))
+        for accessor in (state.raw_for, state.z_for):
+            for bad_uid in (-1, len(state.id_to_pos)):
+                with self.subTest(accessor=accessor.__name__, bad_uid=bad_uid):
+                    with self.assertRaises((IndexError, KeyError)):
+                        accessor(bad_uid)
+
+        live_before = atlas.snapshot._X.copy()
+        state.raw_x.setflags(write=True)  # deliberately make the detached pin writable
+        state.raw_x[0, 0] = 99.0
+        np.testing.assert_array_equal(atlas.snapshot._X, live_before)
+        live_z_before = atlas.snapshot._Zb.copy()
+        state.z_matrix.setflags(write=True)
+        state.z_matrix[0, 0] = 99.0
+        np.testing.assert_array_equal(atlas.snapshot._Zb, live_z_before)
+        z_row = state.z_for(0)
+        z_row.setflags(write=True)
+        z_row[0] = 98.0
+        np.testing.assert_array_equal(atlas.snapshot._Zb, live_z_before)
+
+    def test_dual_metric_revision_cluster_promotes_final_and_new_year(self) -> None:
+        pre, final = "filings/PRE_14A_2025-04-01.txt", "filings/DEF_14A_2025-05-01.txt"
+        atlas = _track_a_atlas(
+            raw={pre: [1.0, 0.0, 0.0], final: [0.95, math.sqrt(1.0 - 0.95 ** 2), 0.0],
+                 "other/context.txt": [0.0, 0.0, 1.0]},
+            z={pre: [1.0, 0.0, 0.0], final: [0.0, 1.0, 0.0],
+               "other/context.txt": [0.0, 0.0, 1.0]},
+            default=[0.98, 0.15, 0.05],
+        )
+        state = atlas.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+        self.assertFalse(state.raw_x.flags.writeable)
+        self.assertLess(float(state.z_for(uid[pre]) @ state.z_for(uid[final])), 0.4)
+        self.assertGreater(float(state.raw_for(uid[pre]) @ state.raw_for(uid[final])), 0.85)
+        np.testing.assert_array_equal(replace(state, raw_x=None).raw_for(uid[pre]), state.z_for(uid[pre]))
+        np.testing.assert_array_equal(
+            replace(state, raw_x=np.zeros_like(state.raw_x)).raw_for(uid[pre]), state.z_for(uid[pre]),
+        )
+
+        kw = dict(k=1, evidence_set=True, steps=0, empty_seed_floor=0.0, tail_sources=3)
+        legacy = atlas.orient("current filing", **kw)
+        self.assertEqual(legacy.pointers[0].source_id, pre)
+        self.assertIn(final, legacy.candidate_tail)
+        promoted = atlas.orient("current filing", dedup_revisions=True, **kw)
+        self.assertEqual(promoted.pointers[0].source_id, final)
+        self.assertNotIn(pre, promoted.candidate_tail)
+        self.assertIn(pre, promoted.sibling_sources[0])
+        self.assertNotIn("UNCOVERED_FACET", promoted.warnings)
+
+        penalty_kw = dict(k=2, evidence_set=True, steps=0, empty_seed_floor=0.0, dedup_revisions=True)
+        penalized = atlas.orient("compare current filing", **penalty_kw)
+        self.assertEqual([p.source_id for p in penalized.pointers], [pre, "other/context.txt"])
+        with tempfile.TemporaryDirectory() as td:
+            atlas.save(td)
+            reopened = Atlas.load(td, encoder=atlas.encoder)
+            self.assertEqual(
+                [p.source_id for p in reopened.orient("compare current filing", **penalty_kw).pointers],
+                [p.source_id for p in penalized.pointers],
+            )
+            self.assertFalse(reopened.head().payload.raw_x.flags.writeable)
+
+        old, new = "filings/10-K_2022-03-01.txt", "filings/10-K_2026-03-01.txt"
+        years = _track_a_atlas(
+            raw={old: [1.0, 0.0], new: [0.9, math.sqrt(1.0 - 0.9 ** 2)]},
+            z={old: [1.0, 0.0], new: [0.0, 1.0]}, default=[1.0, 0.1],
+        )
+        newer = years.orient("current annual report", k=1, evidence_set=True, steps=0,
+                             empty_seed_floor=0.0, tail_sources=2, dedup_revisions=True)
+        self.assertEqual(newer.pointers[0].source_id, new)
+        self.assertNotIn(old, newer.candidate_tail)
+
+        pinned_raw = state.raw_x.copy()
+        atlas.maintain(withdraw_sources=[final])
+        np.testing.assert_array_equal(state.raw_x, pinned_raw)
+        self.assertEqual(state.raw_for(uid[final]).shape, (3,))
+        with self.assertRaises(KeyError):
+            atlas.head().payload.raw_for(uid[final])
+        active = atlas.orient("current filing", dedup_revisions=True, **kw)
+        self.assertNotIn(final, {p.source_id for p in active.pointers})
+        self.assertNotIn(final, active.candidate_tail)
+
+    def test_revision_cluster_vetoes_and_non_transitive_similarity(self) -> None:
+        pre, final = "filings/PRE_14A_2025.txt", "filings/DEF_14A_2025.txt"
+        atlas = _track_a_atlas(
+            raw={pre: [1.0, 0.0], final: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
+            z={pre: [1.0, 0.0], final: [0.0, 1.0]}, default=[1.0, 0.1],
+        )
+        for query in (
+            "filing 2025", "compare filings", "filing versus prior draft", "year over year trend",
+            "How did the filings differ?", "How are the two filings different?",
+            "What changed between editions?", "filing differences",
+            "changes between versions", "change from prior filing", "between years", "over time",
+            "across years", "how filings evolved", "filing evolution", "historical filings", "YoY filing",
+        ):
+            with self.subTest(query=query):
+                guarded = atlas.orient(query, k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+                                       tail_sources=2, dedup_revisions=True)
+                self.assertEqual(guarded.pointers[0].source_id, pre)
+                self.assertIn(final, guarded.candidate_tail)
+
+        a, b, c = "filings/PRE_14A_2024.txt", "filings/DEF_14A_2025.txt", "filings/10-K_2020.txt"
+        chain = _track_a_atlas(
+            raw={a: [1.0, 0.0, 0.0], b: [0.8, 0.6, 0.0],
+                 c: [0.5, math.sqrt(0.75), 0.0]},
+            z={a: [1.0, 0.0, 0.0], b: [0.8, 0.2, 0.0], c: [0.0, 0.0, 1.0]},
+            default=[1.0, 0.2, 0.1],
+        )
+        state = chain.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+        self.assertGreaterEqual(float(state.raw_for(uid[a]) @ state.raw_for(uid[b])), 0.78)
+        self.assertGreaterEqual(float(state.raw_for(uid[b]) @ state.raw_for(uid[c])), 0.78)
+        self.assertLess(float(state.raw_for(uid[a]) @ state.raw_for(uid[c])), 0.78)
+        result = chain.orient("current filing", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+                              tail_sources=3, dedup_revisions=True)
+        self.assertEqual(result.pointers[0].source_id, b)
+        self.assertIn(c, result.candidate_tail)
+        self.assertNotIn(a, result.candidate_tail)
+
+    def test_complete_linkage_rejects_middle_first_revision_chain(self) -> None:
+        a, b, c = "filings/PRE_14A_2024.txt", "filings/DEF_14A_2025.txt", "filings/10-K_2020.txt"
+        chain = _track_a_atlas(
+            raw={a: [1.0, 0.0, 0.0], b: [0.8, 0.6, 0.0],
+                 c: [0.5, math.sqrt(0.75), 0.0]},
+            z={a: [0.8, 0.2, 0.0], b: [1.0, 0.1, 0.0], c: [0.1, 0.0, 1.0]},
+            default=[1.0, 0.1, 0.1],
+        )
+        result = chain.orient(
+            "current filing", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            tail_sources=3, dedup_revisions=True,
+        )
+        self.assertEqual(result.pointers[0].source_id, b)
+        self.assertIn(c, result.candidate_tail)
+        self.assertNotIn(a, result.candidate_tail)
+
+    def test_assigned_revision_unit_never_joins_a_second_cluster(self) -> None:
+        a, b, c = "filings/PRE_2024.txt", "filings/DEF_2025.txt", "filings/10-K_2026.txt"
+        chain = _track_a_atlas(
+            raw={a: [1.0, 0.0], b: [0.5, math.sqrt(0.75)], c: [math.sqrt(0.75), 0.5]},
+            z={a: [1.0, 0.0], b: [0.9, 0.1], c: [0.8, 0.2]}, default=[1.0, 0.01],
+        )
+        result = chain.orient(
+            "current filing", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            tail_sources=3, dedup_revisions=True,
+        )
+        self.assertEqual(result.pointers[0].source_id, c)
+        self.assertIn(b, result.candidate_tail)
+        self.assertNotIn(a, result.candidate_tail)
+        self.assertIn(a, result.sibling_sources[0])
+
+    def test_collapsed_unit_cannot_displace_eligible_hop2_bridge(self) -> None:
+        old, final = "filings/PRE_2024.txt", "filings/DEF_2025.txt"
+        seed, bridge = "seed/context.txt", "bridge/evidence.txt"
+        atlas = _track_a_atlas(
+            raw={
+                old: [1.0, 0.0, 0.0, 0.0],
+                final: [0.95, math.sqrt(1.0 - 0.95 ** 2), 0.0, 0.0],
+                seed: [0.0, 0.0, 1.0, 0.0], bridge: [0.0, 0.0, 0.0, 1.0],
+            },
+            z={
+                old: [1.0, 0.0, 0.0, 0.0], final: [0.9, 0.1, 0.0, 0.0],
+                seed: [0.8, 0.2, 0.0, 0.0], bridge: [0.7, 0.3, 0.0, 0.0],
+            },
+            default=[1.0, 0.0, 0.0, 0.0],
+        )
+        with patch("atlas.engine.signature_clue", return_value="controlled evidence"):
+            result = atlas.orient(
+                "current filing", k=2, evidence_set=True, sig_2hop=True, hop1_seeds=2, hop2_quota=1,
+                steps=0, empty_seed_floor=0.0, dedup_revisions=True,
+            )
+        roles = {p.source_id: role for p, role in zip(result.pointers, result.pointer_roles)}
+        self.assertEqual(roles.get(bridge), "hop2")
+        self.assertNotIn(old, roles)
+
+    def test_collapsed_revision_unit_is_suppressed_but_unrelated_source_unit_can_reenter(self) -> None:
+        old, final, other = "filings/PRE_2024.txt", "filings/DEF_2025.txt", "other/context.txt"
+        atlas = _track_a_atlas(
+            raw={
+                "old_clustered": [1.0, 0.0, 0.0],
+                "old_unclustered": [0.0, 0.0, 1.0],
+                "final": [0.95, math.sqrt(1.0 - 0.95 ** 2), 0.0],
+                "other": [0.0, 1.0, 0.0],
+            },
+            z={
+                "old_clustered": [1.0, 0.0, 0.0],
+                "old_unclustered": [0.9, 0.1, 0.0],
+                "final": [0.8, 0.2, 0.0],
+                "other": [0.7, 0.3, 0.0],
+            },
+            default=[1.0, 0.1, 0.0],
+            source_ids={
+                "old_clustered": old, "old_unclustered": old, "final": final, "other": other,
+            },
+        )
+        for k in (1, 2):
+            with self.subTest(k=k):
+                result = atlas.orient(
+                    "current filing", k=k, evidence_set=True, steps=0, empty_seed_floor=0.0,
+                    tail_sources=4, dedup_revisions=True,
+                )
+                returned = {p.unit_id for p in result.pointers}
+                self.assertEqual(result.pointers[0].source_id, final)
+                self.assertNotIn(0, returned)  # old_clustered collapsed into final
+                if k == 1:
+                    self.assertIn(old, result.candidate_tail)  # old_unclustered remains eligible
+                else:
+                    self.assertIn(1, returned)  # unrelated non-boilerplate unit from the same source
+                    self.assertNotIn(other, returned)
+
+    def test_high_cosine_low_token_jaccard_does_not_collapse(self) -> None:
+        readme, roadmap = "docs/README.md", "docs/ROADMAP.md"
+        atlas = _track_a_atlas(
+            raw={readme: [1.0, 0.0], roadmap: [0.8, 0.6]},
+            z={readme: [1.0, 0.0], roadmap: [0.5, 0.5]}, default=[1.0, 0.1],
+            contents={
+                readme: b"alpha beta gamma delta epsilon zeta eta theta",
+                roadmap: b"iomat kappa lambda mu nu xi omicron pi rho",
+            },
+        )
+        state = atlas.head().payload
+        t1, t2 = state.token_ids_for(0), state.token_ids_for(1)
+        jaccard = len(np.intersect1d(t1, t2)) / len(np.union1d(t1, t2))
+        self.assertGreaterEqual(float(state.raw_for(0) @ state.raw_for(1)), 0.80)
+        self.assertLess(jaccard, 0.15)
+        result = atlas.orient(
+            "project documentation", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            tail_sources=2, dedup_revisions=True,
+        )
+        self.assertEqual(result.pointers[0].source_id, readme)
+        self.assertIn(roadmap, result.candidate_tail)
+
+    def test_undated_revision_cluster_preserves_highest_scoring_anchor(self) -> None:
+        anchor, other = "docs/a_anchor.txt", "docs/z_other.txt"
+        atlas = _track_a_atlas(
+            raw={anchor: [1.0, 0.0], other: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
+            z={anchor: [1.0, 0.0], other: [0.5, 0.5]}, default=[1.0, 0.1],
+            contents={
+                anchor: b"same controlled revision evidence anchor",
+                other: b"same controlled revision evidence other",
+            },
+        )
+        result = atlas.orient(
+            "current documentation", k=1, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            tail_sources=2, dedup_revisions=True,
+        )
+        self.assertEqual(result.pointers[0].source_id, anchor)
+        self.assertNotIn(other, result.candidate_tail)
+        self.assertIn(other, result.sibling_sources[0])
+
+    def test_multi_facet_round_robin_balances_six_candidates_per_facet(self) -> None:
+        raw: dict[str, list[float]] = {}
+        for facet in ("a", "b"):
+            for i in range(6):
+                vector = [0.0] * 14
+                vector[0 if facet == "a" else 1] = 0.9
+                vector[2 + i + (0 if facet == "a" else 6)] = 0.1
+                raw[f"{facet}/{facet}{i}/doc.txt"] = vector
+        atlas = _track_a_atlas(
+            raw=raw, z=raw,
+            queries={"facet a": [1.0] + [0.0] * 13, "facet b": [0.0, 1.0] + [0.0] * 12},
+        )
+        result = self._evidence(atlas, ["facet a", "facet b"], 6)
+        sources = [p.source_id for p in result.pointers]
+        self.assertEqual(len(sources), 6)
+        self.assertEqual(sum(s.startswith("a/") for s in sources), 3)
+        self.assertEqual(sum(s.startswith("b/") for s in sources), 3)
+        self.assertNotIn("UNCOVERED_FACET", result.warnings)
+
+    def test_multi_facet_round_robin_skips_capped_candidate_within_lane(self) -> None:
+        keys = ("a0_first", "a0_capped", "a1_eligible", "b0_first", "b1_eligible", "b2_later")
+        source_ids = {
+            "a0_first": "a0/top.txt", "a0_capped": "a0/top.txt", "a1_eligible": "a1/doc.txt",
+            "b0_first": "b0/top.txt", "b1_eligible": "b1/doc.txt", "b2_later": "b2/doc.txt",
+        }
+        raw = {
+            "a0_first": [1.0, 0.0, 0.0, 0.0],
+            "a0_capped": [0.99, 0.0, 0.01, 0.0],
+            "a1_eligible": [0.95, 0.0, 0.0, 0.01],
+            "b0_first": [0.0, 1.0, 0.0, 0.0],
+            "b1_eligible": [0.0, 0.99, 0.01, 0.0],
+            "b2_later": [0.0, 0.98, 0.0, 0.01],
+        }
+        atlas = _track_a_atlas(
+            raw={key: raw[key] for key in keys}, z={key: raw[key] for key in keys},
+            queries={"facet a": [1.0, 0.0, 0.0, 0.0], "facet b": [0.0, 1.0, 0.0, 0.0]},
+            source_ids=source_ids,
+        )
+        result = self._evidence(atlas, ["facet a", "facet b"], 4, max_per_source=1)
+        sources = {p.source_id for p in result.pointers}
+        self.assertIn("a1/doc.txt", sources)
+        self.assertNotIn("b2/doc.txt", sources)
+        self.assertEqual(sources, {"a0/top.txt", "a1/doc.txt", "b0/top.txt", "b1/doc.txt"})
+
+    def test_multi_facet_round_robin_overlap_exhaustion_and_empty_lane(self) -> None:
+        raw = {
+            "s/shared.txt": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "a/only.txt": [1.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0],
+            **{f"b/b{i}/doc.txt": [0.0, 1.0, 0.0, *([0.1 if j == i else 0.0 for j in range(4)])]
+               for i in range(4)},
+        }
+        atlas = _track_a_atlas(
+            raw=raw, z=raw,
+            queries={
+                "facet a": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "facet b": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "empty facet": [0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+            },
+        )
+        result = self._evidence(atlas, ["facet a", "facet b"], 6)
+        sources = [p.source_id for p in result.pointers]
+        self.assertEqual(len(sources), len(set(sources)))
+        self.assertEqual(sources.count("s/shared.txt"), 1)
+        self.assertIn("a/only.txt", sources)
+        self.assertEqual(sum(s.startswith("b/") for s in sources), 4)
+        self.assertNotIn("UNCOVERED_FACET", result.warnings)
+
+        with_empty = self._evidence(atlas, ["facet a", "facet b", "empty facet"], 4)
+        self.assertIn("UNCOVERED_FACET", with_empty.warnings)
+        limited = self._evidence(atlas, ["facet a", "facet b", "empty facet"], 1)
+        self.assertEqual(len(limited.pointers), 1)
+        self.assertIn("UNCOVERED_FACET", limited.warnings)
 
 if __name__ == "__main__":
     unittest.main()
