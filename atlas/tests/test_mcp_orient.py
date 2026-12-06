@@ -1502,6 +1502,7 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertIn("subqueries", listed(OrientServer(atlas)))
         self.assertNotIn("subqueries", listed(OrientServer(atlas, sig_2hop=True)))
         self.assertIn("atlas_orient again", listed(OrientServer(atlas)))
+        self.assertIn("offset=max(1, line_start-10) and limit=line_end-line_start+60", listed(OrientServer(atlas)))
 
 
     def test_compact_payload_shrinks_and_preserves_custody(self) -> None:
