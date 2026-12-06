@@ -1,11 +1,12 @@
 """Unit + Gate 2 Custody, Deletion Parity, Linearization, and CLI tests for Atlas M1."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import json
 import math
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 import sys
 import tempfile
@@ -2250,6 +2251,144 @@ class CsrTailTests(unittest.TestCase):
         incumbent = direct(state, False)
         fallback = direct(replace(state, tok_tid=None), True)
         self.assertEqual(fallback.candidate_tail, incumbent.candidate_tail)
+
+
+class EdgeEconomicsPinTests(unittest.TestCase):
+    def test_pin_capture_defers_raw_and_owns_private_z(self) -> None:
+        import tracemalloc
+
+        from atlas.engine import _capture_engine_pin, _DeferredRawRows
+
+        n, d = 4096, 512
+        rng = np.random.default_rng(20261206)
+        enc = HashingEncoder(dim=d, seed=20261206)
+        units = [
+            chunk_bytes(
+                f"unit_{i:06d}.txt",
+                f"Unit {i} contains routing evidence token_{i % 101}.".encode(),
+            )[0]
+            for i in range(n)
+        ]
+        routing = rng.standard_normal((n, d)).astype(np.float32)
+        snap = AtlasSnapshot.build_from_precomputed(
+            units,
+            routing,
+            [row[None, :] for row in routing],
+            encoder_id=enc.model_id,
+            enable_moments=False,
+            max_degree=0,
+        )
+        snap._zcache = None
+        pre_raw = snap._raw_x
+
+        tracemalloc.start()
+        try:
+            atlas = Atlas(snap, enc)
+            _, capture_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        pin = atlas.head().payload
+        post_raw = snap._raw_x
+        frozen_raw = snap.freeze()._raw_x
+        self.assertLess(capture_peak, 1.5 * pin.z_matrix.nbytes)
+
+        for label, raw in (("pre", pre_raw), ("post", post_raw), ("frozen", frozen_raw)):
+            with self.subTest(raw_view=label):
+                self.assertFalse(raw.flags.writeable)
+                with self.assertRaises(ValueError):
+                    raw.setflags(write=True)
+                with self.assertRaises(ValueError):
+                    raw[0] = np.full(d, 123.0, dtype=np.float32)
+                self.assertFalse(np.shares_memory(raw, snap._X))
+                self.assertIsInstance(raw.base.base, bytes)
+                with self.assertRaises(ValueError):
+                    raw.base.setflags(write=True)
+
+        def assert_deferred(state) -> None:
+            self.assertIsInstance(state.__dict__.get("_raw_x_val"), _DeferredRawRows)
+
+        assert_deferred(pin)
+        for dedup_revisions in (False, True):
+            atlas.orient(
+                "unit 17 routing evidence",
+                k=4,
+                evidence_set=True,
+                dedup_revisions=dedup_revisions,
+                empty_seed_floor=0.0,
+            )
+            self.assertIs(atlas.head().payload, pin)
+            assert_deferred(pin)
+
+        expected_raw = snap._X[:n].copy()
+        expected_raw_for = pin.raw_for(0).copy()
+        assert_deferred(pin)
+        atlas.maintain(add_or_edit_sources=[("added.txt", b"Added routing evidence.")])
+        atlas.maintain(add_or_edit_sources=[("unit_000001.txt", b"Edited routing evidence.")])
+        atlas.maintain(withdraw_sources=["unit_000002.txt"])
+        atlas.maintain(rotate_epoch=True)
+
+        # Deferred rows survive maintenance and rotation without materializing the full matrix.
+        np.testing.assert_array_equal(pin.raw_for(0), expected_raw_for)
+        assert_deferred(pin)
+
+        # Copy-on-write detaches live storage before mutation, leaving the old pin intact.
+        snap._own("_X")
+        snap._X[0] = np.full(d, 123.0, dtype=np.float32)
+        np.testing.assert_array_equal(pin.raw_for(0), expected_raw_for)
+        assert_deferred(pin)
+
+        without_tokens = replace(pin, tok_off=None)
+        self.assertIsNone(without_tokens.tok_off)
+        self.assertTrue(without_tokens.has_raw)
+        assert_deferred(pin)
+        assert_deferred(without_tokens)
+
+        without_raw = replace(pin, raw_x=None)
+        assert_deferred(pin)
+        self.assertFalse(without_raw.has_raw)
+        self.assertIsNone(without_raw.raw_x)
+        np.testing.assert_array_equal(without_raw.raw_for(0), without_raw.z_for(0))
+
+        zero_raw = np.zeros_like(expected_raw)
+        with_zero_raw = replace(pin, raw_x=zero_raw)
+        assert_deferred(pin)
+        self.assertTrue(with_zero_raw.has_raw)
+        self.assertIs(with_zero_raw.raw_x, zero_raw)
+        np.testing.assert_array_equal(with_zero_raw.raw_for(0), with_zero_raw.z_for(0))
+
+        raw_rows = pin.__dict__["_raw_x_val"]
+        with self.assertRaises(IndexError):
+            raw_rows.row(-1)
+        with self.assertRaises(IndexError):
+            raw_rows.row(n)
+        with self.assertRaises(FrozenInstanceError):
+            pin.raw_x = None
+
+        # Concurrent first reads share one materialization and the exact same cached array.
+        barrier = threading.Barrier(2)
+
+        def read_raw() -> np.ndarray:
+            barrier.wait(timeout=10)
+            return pin.raw_x
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(read_raw) for _ in range(2)]
+            first, second = [future.result() for future in futures]
+        self.assertIs(first, second)
+        self.assertFalse(first.flags.writeable)
+        np.testing.assert_array_equal(first, expected_raw)
+        np.testing.assert_array_equal(pin.raw_for(0), expected_raw_for)
+        self.assertFalse(np.shares_memory(first, snap._X))
+
+        snap._z_views()
+        cached_z = snap._zcache[3]
+        cached_before = cached_z.copy()
+        warm_pin = _capture_engine_pin(snap)
+        self.assertFalse(np.shares_memory(warm_pin.z_matrix, cached_z))
+        warm_pin.z_matrix.setflags(write=True)
+        warm_pin.z_matrix[0, 0] = cached_before[0, 0] + 1.0
+        np.testing.assert_array_equal(cached_z, cached_before)
+
 
 if __name__ == "__main__":
     unittest.main()

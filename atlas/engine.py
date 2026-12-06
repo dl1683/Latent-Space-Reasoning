@@ -17,12 +17,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 import contextlib
-from dataclasses import asdict, dataclass, replace
+import dataclasses
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import math
 import re
 from pathlib import Path
+import sys
 from threading import Lock
 import time
 from types import MappingProxyType
@@ -188,6 +190,64 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
         return len(self._active_ids)
 
 
+@dataclass(frozen=True, slots=True)
+class _DeferredRawRows:
+    """Lazy raw-row access to one immutable CoW snapshot generation."""
+
+    frozen: AtlasSnapshot
+    n: int
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _cached: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+
+    def row(self, uid: int) -> np.ndarray:
+        idx = int(uid)
+        if idx < 0 or idx >= self.n:
+            raise IndexError(idx)
+        return np.array(self.frozen._X[idx], dtype=np.float32, copy=True)
+
+    def materialize(self) -> np.ndarray:
+        cached = self._cached
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self._cached
+            if cached is None:
+                cached = np.array(self.frozen._X[: self.n], dtype=np.float32, copy=True)
+                cached.setflags(write=False)
+                object.__setattr__(self, "_cached", cached)
+            return cached
+
+
+_REPLACE_CODES = frozenset(
+    fn.__code__
+    for fn in (getattr(dataclasses, "_replace", None), dataclasses.replace)
+    if fn is not None and hasattr(fn, "__code__")
+)
+
+
+class _LazyRawX:
+    """Materialize raw rows only for direct reads, not dataclasses.replace()."""
+
+    def __get__(
+        self, obj: _EnginePinState | None, objtype: type[_EnginePinState] | None = None
+    ) -> np.ndarray | _DeferredRawRows | None:
+        if obj is None:
+            return None
+        val = obj.__dict__.get("_raw_x_val")
+        if isinstance(val, _DeferredRawRows):
+            frame = sys._getframe(1)
+            if frame is not None and frame.f_code in _REPLACE_CODES:
+                return val
+            val = val.materialize()
+            obj.__dict__["_raw_x_val"] = val
+        return val
+
+    def __set__(
+        self, obj: _EnginePinState, value: np.ndarray | _DeferredRawRows | None
+    ) -> None:
+        obj.__dict__["_raw_x_val"] = value
+
+
 @dataclass(frozen=True)
 class _EnginePinState:
     """Immutable, version-bound inputs consumed by one orient callback."""
@@ -220,7 +280,7 @@ class _EnginePinState:
     p_src: np.ndarray | None = None  # per-unit-id interned source index, read-only
     src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
     src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
-    raw_x: np.ndarray | None = None
+    raw_x: np.ndarray | _DeferredRawRows | None = _LazyRawX()
 
     @property
     def n_active(self) -> int:
@@ -283,11 +343,19 @@ class _EnginePinState:
         z.setflags(write=False)
         return z
 
+    @property
+    def has_raw(self) -> bool:
+        return self.__dict__.get("_raw_x_val") is not None
+
     def raw_for(self, uid: int) -> np.ndarray:
         z = self.z_for(uid)
-        if self.raw_x is None:
+        raw_source = self.__dict__.get("_raw_x_val")
+        if raw_source is None:
             return z
-        raw = np.array(self.raw_x[int(uid)], dtype=np.float32, copy=True)
+        if isinstance(raw_source, _DeferredRawRows):
+            raw = raw_source.row(int(uid))
+        else:
+            raw = np.array(raw_source[int(uid)], dtype=np.float32, copy=True)
         norm = float(np.linalg.norm(raw))
         if norm < 1e-8:
             return z
@@ -658,16 +726,24 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     """Capture the exact latent providers used by orient as a CoW immutable pin.
 
     Backed by `snapshot.freeze()`, which marks every mutable column/posting container
-    copy-on-write on the live snapshot. Raw routing vectors are detached so even a caller
-    that makes the pin array writable cannot mutate the live snapshot.
+    copy-on-write on the live snapshot. Raw rows are detached on access, and the private
+    cold-cache z matrix is detached from every live-snapshot cache.
     """
     with snapshot._lock:
         frozen = snapshot.freeze()
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
         active_ids = _ro_view(active_view)
-        z_matrix = np.array(z_view, dtype=np.float32, copy=True)
-        z_matrix.setflags(write=False)
+        if (
+            z_view.flags.owndata
+            and z_view.dtype == np.float32
+            and (snapshot._zcache is None or snapshot._zcache[3] is not z_view)
+        ):
+            z_matrix = z_view
+            z_matrix.setflags(write=False)
+        else:
+            z_matrix = np.array(z_view, dtype=np.float32, copy=True)
+            z_matrix.setflags(write=False)
         id_to_pos = _ro_view(id_to_pos_view)
         active_set = frozen.active_frozenset()
         p_src = _ro_view(frozen._p_src[:n])
@@ -698,8 +774,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         if frozen.whiten_w0 is not None:
             whiten_w0 = np.array(frozen.whiten_w0, dtype=np.float32, copy=True)
             whiten_w0.setflags(write=False)
-        raw_x = np.array(frozen._X[:n], dtype=np.float32, copy=True)
-        raw_x.setflags(write=False)
+        raw_x = _DeferredRawRows(frozen, n)
         tok_off = np.array(frozen._tok_off[: n + 1], dtype=np.int64, copy=True)
         tok_off.setflags(write=False)
         tok_tid = np.array(frozen._tok_tid[: int(frozen._tok_off[n])], dtype=np.int32, copy=True)
@@ -2497,7 +2572,7 @@ class Atlas:
         srcs = {u: state.pointers[u].source_id for u in cand}
         collapsed_members: set[int] = set()
         revision_siblings: dict[int, tuple[str, ...]] = {}
-        use_raw = dedup_revisions and state.raw_x is not None
+        use_raw = dedup_revisions and state.has_raw
         if use_raw:
             rc = np.asarray([state.raw_for(u) for u in cand], dtype=np.float32)
         else:

@@ -44,8 +44,9 @@ FORMAT_V2 = "latent-atlas-v2"
 _MMAP_MIN_BYTES = 1 << 16
 # Containers a frozen view shares with the live snapshot that maintain() would
 # otherwise mutate in place below the frozen unit count (copied on first write).
+# Engine pins also require _X rows below _n to remain append-only, never mutated in place.
 _COW_FIELDS = frozenset({
-    "_active", "_Zb", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
+    "_X", "_active", "_Zb", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
     "_delta_adj", "postings", "source_to_units",
 })
 
@@ -540,7 +541,9 @@ class AtlasSnapshot:
 
     @property
     def _raw_x(self) -> np.ndarray:
-        return self._X[: self._n]
+        arr = self._X[: self._n]
+        buf = np.ascontiguousarray(arr).tobytes()
+        return np.frombuffer(buf, dtype=arr.dtype).reshape(arr.shape)
 
     @property
     def _z_epoch(self) -> np.ndarray:
@@ -616,6 +619,7 @@ class AtlasSnapshot:
         uid = self._n
         need = uid + 1
         self._active = _grow(self._active, need, False)
+        self._own("_X")
         self._X = _grow(self._X, need)
         self._Zb = _grow(self._Zb, need)
         self._p_src = _grow(self._p_src, need)
@@ -757,6 +761,7 @@ class AtlasSnapshot:
                 _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
             )
             view.__dict__.update(state)
+            self._X.setflags(write=False)
             self._shared = set(_COW_FIELDS)
             self._plist_shared = True
             self._owned_terms = set()
