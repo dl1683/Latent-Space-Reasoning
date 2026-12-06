@@ -3044,6 +3044,25 @@ class BankPin:
         )
 
 
+@dataclass
+class _KvBankRegistryEntry:
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    stores: weakref.WeakSet[KvBankStore] = field(default_factory=weakref.WeakSet)
+
+
+_REGISTRY_LOCK = threading.Lock()
+_KV_BANK_REGISTRY: weakref.WeakValueDictionary[str, _KvBankRegistryEntry] = weakref.WeakValueDictionary()
+
+
+def _kv_bank_registry_entry(root: Path) -> _KvBankRegistryEntry:
+    key = os.path.normcase(str(root))
+    with _REGISTRY_LOCK:
+        entry = _KV_BANK_REGISTRY.get(key)
+        if entry is None:
+            entry = _KV_BANK_REGISTRY[key] = _KvBankRegistryEntry()
+        return entry
+
+
 class KvBankStore:
     """Content-addressed immutable KV bank (any number of writer processes and reader threads).
 
@@ -3057,28 +3076,33 @@ class KvBankStore:
     def __init__(self, bank_dir: str | Path, *, fingerprint: str, _create: bool = True) -> None:
         if not _is_sha256(fingerprint):
             raise ValueError("fingerprint must be a sha256 hex digest")
-        self.root = Path(bank_dir)
-        self.objects_dir = self.root / "objects"
-        self.manifests_dir = self.root / "manifests"
-        self.head_path = self.root / "HEAD"
-        self.ledger_path = self.root / "revoked.jsonl"
-        self.policy_path = self.root / "policy.json"
-        if not _create and not self.head_path.exists():
-            raise FileNotFoundError(f"no KV bank HEAD at {self.head_path}")
-        self.objects_dir.mkdir(parents=True, exist_ok=True)
-        self.manifests_dir.mkdir(parents=True, exist_ok=True)
-        self.fingerprint = fingerprint
-        self._write_lock = threading.RLock()
-        self._ledger_lock = threading.Lock()
-        self._revoked: frozenset[str] = frozenset()
-        self._revocation_gen: int = 0
-        self._ledger_size = -1
-        self._staged: set[str] = set()
-        self._live: weakref.WeakSet[BankManifest] = weakref.WeakSet()
-        with self._writer_lock():
-            head = self._open_head(create=_create)
-        self._live.add(head)
-        self._pub: _BankPublication[BankManifest] = _BankPublication(Pin(head.epoch_id, head.generation, head))
+        root = Path(bank_dir).resolve()
+        entry = _kv_bank_registry_entry(root)
+        with entry.lock:
+            self.root = root
+            self.objects_dir = self.root / "objects"
+            self.manifests_dir = self.root / "manifests"
+            self.head_path = self.root / "HEAD"
+            self.ledger_path = self.root / "revoked.jsonl"
+            self.policy_path = self.root / "policy.json"
+            if not _create and not self.head_path.exists():
+                raise FileNotFoundError(f"no KV bank HEAD at {self.head_path}")
+            self.objects_dir.mkdir(parents=True, exist_ok=True)
+            self.manifests_dir.mkdir(parents=True, exist_ok=True)
+            self.fingerprint = fingerprint
+            self._registry_entry = entry
+            self._lock = entry.lock
+            self._ledger_lock = threading.Lock()
+            self._revoked: frozenset[str] = frozenset()
+            self._revocation_gen: int = 0
+            self._ledger_size = -1
+            self._staged: set[str] = set()
+            self._live: weakref.WeakSet[BankManifest] = weakref.WeakSet()
+            with self._writer_lock():
+                head = self._open_head(create=_create)
+            self._live.add(head)
+            self._pub: _BankPublication[BankManifest] = _BankPublication(Pin(head.epoch_id, head.generation, head))
+            entry.stores.add(self)
 
     @classmethod
     def open_existing(cls, bank_dir: str | Path) -> "KvBankStore":
@@ -3231,7 +3255,7 @@ class KvBankStore:
 
     def refresh(self) -> BankPin:
         """Adopt the on-disk HEAD if another writer process advanced it; returns the head pin."""
-        with self._write_lock, self._writer_lock():
+        with self._lock, self._writer_lock():
             _, disk = self._read_disk_head()
             while True:  # monotone CAS loop on the ONE publication object
                 cur = self._pub.head()
@@ -3362,7 +3386,7 @@ class KvBankStore:
         data = _serialize_npz(arrays)
         sha = _sha256(data)
         path = self.objects_dir / f"{sha}.npz"
-        with self._write_lock:
+        with self._lock:
             if not (path.exists() and _sha256(path.read_bytes()) == sha):
                 _atomic_write(path, data)
             self._staged.add(sha)
@@ -3399,7 +3423,7 @@ class KvBankStore:
         """CAS a successor generation. Upserts are REVISIONS (old pins keep their old objects)."""
         upserts = dict(upserts or {})
         removals = list(removals)
-        with self._write_lock, self._writer_lock():
+        with self._lock, self._writer_lock():
             return self._publish_locked(
                 expected, upserts=upserts, removals=removals,
                 epoch_id=epoch_id, data_version=data_version,
@@ -3464,7 +3488,7 @@ class KvBankStore:
         held pin, restart, or HEAD rollback that still names these sources is blocked.
         """
         unit_ids = list(unit_ids)
-        with self._write_lock, self._writer_lock():
+        with self._lock, self._writer_lock():
             cur = self._pub.head()
             if cur is not expected.pin:
                 raise BankConflict(f"expected generation {expected.generation}, head is {cur.version}")
@@ -3541,15 +3565,19 @@ class KvBankStore:
     def gc(self) -> dict[str, int]:
         """Delete unreferenced objects/manifests and stray tmp files (writer lock held).
 
-        Roots: the on-disk HEAD, this process's HEAD, every manifest still referenced by a live
-        pin, and staged objects. Pins and staged objects of OTHER processes are not visible:
-        run gc only when no other process is using the bank.
+        Roots: the on-disk HEAD plus every live in-process store's HEAD, live pins, and staged
+        objects. Pins and staged objects of OTHER OS processes are not visible: quiesce every
+        other process using the bank before running gc.
         """
         removed = {"objects": 0, "manifests": 0, "tmp": 0}
-        with self._write_lock, self._writer_lock():
-            roots = [self._read_disk_head()[1], self._pub.head().payload, *list(self._live)]
+        with self._lock, self._writer_lock():
+            roots = [self._read_disk_head()[1]]
+            staged: set[str] = set()
+            for store in list(self._registry_entry.stores):
+                roots.extend((store._pub.head().payload, *list(store._live)))
+                staged.update(store._staged)
             keep_manifests = {m.manifest_sha256 for m in roots}
-            keep_objects = {e.npz_sha256 for m in roots for e in m.units.values()} | self._staged
+            keep_objects = {e.npz_sha256 for m in roots for e in m.units.values()} | staged
             for directory, keep, kind in (
                 (self.objects_dir, keep_objects, "objects"),
                 (self.manifests_dir, keep_manifests, "manifests"),

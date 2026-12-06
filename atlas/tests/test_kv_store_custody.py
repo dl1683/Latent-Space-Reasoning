@@ -2,6 +2,7 @@
 import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -169,9 +170,14 @@ class KvBankCustodyTests(_Bank):
         self.assertFalse(any(p.name.startswith(".tmp-") for p in self.dir.iterdir()))
         restarted = KvBankStore(self.dir, fingerprint=self.fp)
         self.assertEqual((restarted.head().generation, restarted.head().unit_ids), (1, ("a",)))
-        restarted.gc()  # orphan successor manifest + unpublished object reclaimed
+        restarted.gc()  # orphan successor manifest reclaimed; sibling staging still protects the object
         manifests = [p.stem for p in (self.dir / "manifests").iterdir()]
         self.assertEqual(manifests, [pin1.manifest.manifest_sha256])
+        self.assertEqual(len(list((self.dir / "objects").iterdir())), 2)
+        pin1 = None
+        self.store = None
+        gc.collect()
+        self.assertEqual(restarted.gc()["objects"], 1)
         self.assertEqual(len(list((self.dir / "objects").iterdir())), 1)
         self.assertEqual([_tag(u) for u in restarted.head().load(["a"])], [10])
 
@@ -302,7 +308,207 @@ class KvBankCustodyTests(_Bank):
         self.assertTrue((self.dir / staged.npz_file).exists())
         restarted = KvBankStore(self.dir, fingerprint=self.fp)
         self.assertEqual([_tag(u) for u in restarted.head().load(["u"])], [51])
-        self.assertEqual(restarted.gc()["objects"], 1)  # staging is in-process: orphan reclaimed
+        self.assertEqual(restarted.gc()["objects"], 0)  # the sibling store still owns the staged claim
+        self.store = None
+        gc.collect()
+        self.assertEqual(restarted.gc()["objects"], 1)
+        self.assertFalse((self.dir / staged.npz_file).exists())
+
+    def test_gc_shares_staged_protection_across_root_aliases(self) -> None:
+        alias_store = KvBankStore(self.dir / "objects" / "..", fingerprint=self.fp)
+        self.assertEqual(alias_store.root, self.store.root)
+        self.assertIs(alias_store._lock, self.store._lock)
+        staged = self.put(53, store=alias_store)
+        self.assertEqual(self.store.gc()["objects"], 0)
+        self.assertTrue((self.dir / staged.npz_file).exists())
+        alias_store = None
+        gc.collect()
+        self.assertEqual(self.store.gc()["objects"], 1)
+        self.assertFalse((self.dir / staged.npz_file).exists())
+
+    def test_registry_evicts_root_after_stores_and_failed_constructor(self) -> None:
+        root = (self.tmp / "weak-registry").resolve()
+        key = os.path.normcase(str(root))
+        store = KvBankStore(root, fingerprint=self.fp)
+        sibling = KvBankStore(root, fingerprint=self.fp)
+        self.assertIs(store._registry_entry, sibling._registry_entry)
+
+        store = None
+        sibling = None
+        gc.collect()
+        self.assertNotIn(key, kv_reader._KV_BANK_REGISTRY)
+
+        other_fp = model_fingerprint(self.snap, [9])
+        with self.assertRaises(ModelFingerprintMismatch):
+            KvBankStore(root, fingerprint=other_fp)
+        gc.collect()
+        self.assertNotIn(key, kv_reader._KV_BANK_REGISTRY)
+
+    @unittest.skipUnless(os.name == "nt", "Windows path case folding")
+    def test_gc_shares_staged_and_pin_protection_across_case_aliases(self) -> None:
+        upper = KvBankStore(Path(str(self.dir).upper()), fingerprint=self.fp)
+        lower = KvBankStore(Path(str(self.dir).lower()), fingerprint=self.fp)
+        self.assertIs(upper._registry_entry, self.store._registry_entry)
+        self.assertIs(lower._registry_entry, self.store._registry_entry)
+
+        staged = self.put(57, store=upper)
+        self.assertEqual(lower.gc()["objects"], 0)  # lower alias protects upper's staged object
+        old_pin = upper.publish(upper.head(), upserts={"u": staged})
+        old_manifest = old_pin.manifest.manifest_sha256
+        pending = self.put(58, store=lower)
+        new = self.put(59)
+        self.store.publish(self.store.refresh(), upserts={"u": new})
+        upper.refresh()
+        lower.refresh()
+
+        self.assertEqual(self.store.gc()["objects"], 0)
+        self.assertEqual([_tag(u) for u in old_pin.load(["u"])], [57])
+        old_pin = None
+        gc.collect()
+        self.assertEqual(self.store.gc()["objects"], 1)
+        self.assertFalse((self.dir / staged.npz_file).exists())
+        self.assertFalse((self.dir / "manifests" / f"{old_manifest}.json").exists())
+        self.assertTrue((self.dir / pending.npz_file).exists())  # lower stays alive and staged
+        self.assertEqual([_tag(u) for u in self.store.head().load(["u"])], [59])
+
+    def test_gc_preserves_sibling_store_old_pin_until_released(self) -> None:
+        old = self.put(54)
+        self.commit({"u": old})
+        other = KvBankStore(self.dir, fingerprint=self.fp)
+        pin_old = other.head()
+        old_manifest = pin_old.manifest.manifest_sha256
+        new = self.put(55)
+        self.commit({"u": new})
+        self.assertEqual(other.refresh().generation, 2)  # only pin_old still roots generation 1
+
+        first = self.store.gc()
+        self.assertEqual((first["objects"], first["manifests"]), (0, 1))  # only genesis is unpinned
+        self.assertTrue((self.dir / old.npz_file).exists())
+        self.assertTrue((self.dir / "manifests" / f"{old_manifest}.json").exists())
+        self.assertEqual([_tag(u) for u in pin_old.load(["u"])], [54])
+
+        pin_old = None  # keep the sibling store alive at generation 2
+        gc.collect()
+        second = self.store.gc()
+        self.assertEqual((second["objects"], second["manifests"]), (1, 1))
+        self.assertFalse((self.dir / old.npz_file).exists())
+        self.assertFalse((self.dir / "manifests" / f"{old_manifest}.json").exists())
+        self.assertEqual(other.head().generation, 2)
+        self.assertEqual([_tag(u) for u in self.store.head().load(["u"])], [55])
+
+    def test_gc_waits_for_concurrent_sibling_constructor(self) -> None:
+        from atlas import kv_reader as _kr
+
+        real_bank_pub = _kr._BankPublication
+        real_read_disk_head = self.store._read_disk_head
+        after_writer_lock = threading.Event()
+        finish_constructor = threading.Event()
+        gc_attempting_shared_lock = threading.Event()
+        gc_observed_contention: list[bool] = []
+        gc_entered = threading.Event()
+        constructed: list[KvBankStore] = []
+        failures: list[str] = []
+        collector_tid: list[int] = []
+
+        entry = self.store._registry_entry
+        real_lock = entry.lock
+
+        class _ObservingLock:
+            def __enter__(self_l):
+                if collector_tid and threading.get_ident() == collector_tid[0]:
+                    acquired = real_lock.acquire(blocking=False)
+                    if acquired:
+                        real_lock.release()
+                    gc_observed_contention.append(not acquired)
+                    gc_attempting_shared_lock.set()
+                return real_lock.__enter__()
+
+            def __exit__(self_l, exc_type, exc, tb):
+                return real_lock.__exit__(exc_type, exc, tb)
+
+        observing_lock = _ObservingLock()
+
+        def gated_bank_pub(*args, **kwargs):
+            # Runs strictly AFTER `_writer_lock()` is released and BEFORE `entry.stores.add(self)`.
+            after_writer_lock.set()
+            if not finish_constructor.wait(timeout=30):
+                raise TimeoutError("test did not release constructor")
+            return real_bank_pub(*args, **kwargs)
+
+        def observed_read_disk_head():
+            gc_entered.set()
+            siblings = [s for s in entry.stores if s is not self.store]
+            if len(siblings) != 1 or not hasattr(siblings[0], "_pub"):
+                failures.append("gc entered before sibling publication init and registration")
+            return real_read_disk_head()
+
+        def construct() -> None:
+            try:
+                constructed.append(KvBankStore(self.dir, fingerprint=self.fp))
+            except Exception as exc:
+                failures.append(f"constructor failed: {exc!r}")
+
+        def collect() -> None:
+            collector_tid.append(threading.get_ident())
+            try:
+                self.store.gc()
+            except Exception as exc:
+                failures.append(f"gc failed: {exc!r}")
+
+        collector = None
+        entry.lock = observing_lock  # type: ignore[assignment]
+        self.store._lock = observing_lock  # type: ignore[assignment]
+        try:
+            with (
+                mock.patch.object(_kr, "_BankPublication", side_effect=gated_bank_pub),
+                mock.patch.object(self.store, "_read_disk_head", side_effect=observed_read_disk_head),
+            ):
+                constructor = threading.Thread(target=construct)
+                constructor.start()
+                try:
+                    self.assertTrue(after_writer_lock.wait(timeout=5))
+                    collector = threading.Thread(target=collect)
+                    collector.start()
+                    self.assertTrue(gc_attempting_shared_lock.wait(timeout=5))
+                    self.assertEqual(gc_observed_contention, [True], "gc did not observe lock contention")
+                    self.assertFalse(gc_entered.is_set(), "gc entered before constructor released shared lock")
+                finally:
+                    finish_constructor.set()
+                    constructor.join(timeout=30)
+                    if collector is not None:
+                        collector.join(timeout=30)
+        finally:
+            entry.lock = real_lock
+            self.store._lock = real_lock
+            for store in constructed:
+                store._lock = real_lock
+
+        self.assertFalse(constructor.is_alive())
+        self.assertIsNotNone(collector)
+        self.assertFalse(collector.is_alive())
+        self.assertTrue(gc_entered.is_set())
+        self.assertEqual(len(constructed), 1)
+        self.assertIn(constructed[0], entry.stores)
+        self.assertEqual(failures, [])
+
+    def test_gc_preserves_sibling_claim_when_both_stage_same_digest(self) -> None:
+        entry_a = self.put(56)
+        other = KvBankStore(self.dir, fingerprint=self.fp)
+        entry_b = self.put(56, store=other)
+        self.assertEqual(entry_a, entry_b)
+        self.assertIn(entry_a.npz_sha256, self.store._staged)
+        self.assertIn(entry_b.npz_sha256, other._staged)
+
+        published = self.store.publish(self.store.head(), upserts={"u": entry_a})
+        self.assertNotIn(entry_a.npz_sha256, self.store._staged)
+        self.assertIn(entry_b.npz_sha256, other._staged)
+        published = self.store.publish(published, removals=["u"])
+        self.assertEqual(self.store.gc()["objects"], 0)
+        self.assertTrue((self.dir / entry_b.npz_file).exists())
+
+        other_pin = other.publish(other.refresh(), upserts={"u": entry_b})
+        self.assertNotIn(entry_b.npz_sha256, other._staged)
+        self.assertEqual([_tag(u) for u in other_pin.load(["u"])], [56])
 
     def test_fingerprint_changes_on_weight_edit(self) -> None:
         snap = self.dir / "fake_model"
