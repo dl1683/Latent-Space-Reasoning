@@ -90,6 +90,12 @@ class McpOrientTests(unittest.TestCase):
         atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
         return atlas
 
+    def test_snapshot_digest_changes_after_median_ridge_whitening(self) -> None:
+        atlas = self._atlas()
+        before = mcp_orient.snapshot_content_digest(atlas.snapshot)
+        atlas.snapshot.apply_whitening("median_ridge")
+        self.assertNotEqual(mcp_orient.snapshot_content_digest(atlas.snapshot), before)
+
     def test_tier1_backend_is_called_and_receipt_stays_out_of_tool_response(self) -> None:
         atlas = self._atlas()
         reader = _MockNativeReader()

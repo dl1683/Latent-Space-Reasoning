@@ -1413,11 +1413,11 @@ class TestSourceCappedSeeding(unittest.TestCase):
             self.assertAlmostEqual(one_hop.encode_ms, 10.0, places=6)
             self.assertAlmostEqual(one_hop.funnel.route_ms, 0.0, places=6)
 
-    def test_publication_churn_accumulates_all_hop2_encoding(self) -> None:
+    def test_publication_churn_accumulates_all_hop2_encoding_and_routing(self) -> None:
         import atlas.engine as engine
 
-        for abort in (False, True):
-            with self.subTest(abort=abort):
+        for abort, route_ms in ((False, 7.0), (True, 7.0), (True, 0.0)):
+            with self.subTest(abort=abort, route_ms=route_ms):
                 now = [0.0]
 
                 class TimedEncoder(HashingEncoder):
@@ -1436,11 +1436,16 @@ class TestSourceCappedSeeding(unittest.TestCase):
                 def churn_after_attempt(*args, **kwargs):
                     nonlocal attempts
                     result = original(*args, **kwargs)
+                    now[0] += 0.007 if route_ms else 0.0
+                    result = replace(result, funnel=replace(
+                        result.funnel, route_ms=result.funnel.route_ms + route_ms,
+                    ))
                     attempts += 1
                     if abort or attempts == 1:
                         atlas.maintain(add_or_edit_sources=[(
                             f"churn_{attempts}.txt", f"revision {attempts} routing evidence".encode(),
                         )])
+                        now[0] += 0.005
                     return result
 
                 atlas._evidence_once = churn_after_attempt  # type: ignore[method-assign]
@@ -1454,7 +1459,7 @@ class TestSourceCappedSeeding(unittest.TestCase):
                 self.assertEqual(attempts, 2)
                 self.assertEqual(result.partial, abort)
                 self.assertAlmostEqual(result.encode_ms, 30.0, places=6)
-                self.assertAlmostEqual(result.funnel.route_ms, 0.0, places=6)
+                self.assertAlmostEqual(result.funnel.route_ms, 2.0 * route_ms, places=6)
 
     def test_center_rows_borderline_norm_matches_center_vector_bitwise(self) -> None:
         enc = HashingEncoder(dim=8, seed=3)

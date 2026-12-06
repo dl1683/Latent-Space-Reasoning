@@ -2893,11 +2893,15 @@ class Atlas:
             )
         attempt = callback
         extra_encode_ms = 0.0
+        total_route_ms = 0.0
+        route_recorded = False
 
         def routed(pin: Pin[_EnginePinState]) -> OrientationResult:
-            nonlocal extra_encode_ms
+            nonlocal extra_encode_ms, total_route_ms, route_recorded
             result = attempt(pin)
             extra_encode_ms += result.encode_ms
+            total_route_ms += result.funnel.route_ms
+            route_recorded = True
             return result
 
         callback = lambda pin: self._with_unlisted(pin.payload, routed(pin))  # noqa: E731
@@ -2920,11 +2924,15 @@ class Atlas:
                 data_version=state.data_version,
                 funnel=FunnelTelemetry(
                     state.n_active, 0, 0, 0, 0.0, 0, 0, 0,
-                    max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
+                    total_route_ms if route_recorded else max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
                 ),
                 encode_ms=encode_ms,
             ))  # churn: no cartography (nothing from an unaccepted pin is released)
-        result = replace(read.value, encode_ms=initial_encode_ms + extra_encode_ms)
+        result = replace(
+            read.value,
+            encode_ms=initial_encode_ms + extra_encode_ms,
+            funnel=replace(read.value.funnel, route_ms=total_route_ms),
+        )
         return _coverage_honest(
             self._finalize_result(result, session_id=session_id, pin_version=read.pin.version)
         )

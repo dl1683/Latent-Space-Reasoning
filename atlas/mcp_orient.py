@@ -68,6 +68,8 @@ DESCRIPTION = (
     "with offset=line_start and limit=line_end-line_start+1; otherwise use the byte span with a "
     "byte-aware tool. Preserve pointer order and roles, call atlas_orient again with new terms from "
     "opened files, and reserve Grep for facets not covered by the returned pointers and notes."
+    " additional_sources (when present) are lower-ranked, unverified candidate paths without spans: "
+    "only check them with targeted Grep for uncovered facets — never full-Read them."
     " For multi-part questions pass each part in `subqueries`."
 )
 SUBQUERIES_HINT = " For multi-part questions pass each part in `subqueries`."  # stripped when not offered
@@ -788,6 +790,15 @@ def snapshot_content_digest(snap: Any) -> str:
     """TOCTOU-proof SHA-256 of the IN-MEMORY loaded AtlasSnapshot generation and active pointers."""
     h = hashlib.sha256()
     h.update(f"{int(snap.epoch_id)}:{int(snap.data_version)}:{snap.encoder_id}:{int(snap.dim)}\n".encode("utf-8"))
+    h.update(
+        f"whiten={bool(getattr(snap, 'whiten', False))}:"
+        f"shrinkage={getattr(snap, 'whiten_shrinkage', None)}:"
+        f"alpha={getattr(snap, 'whiten_alpha', None)}:"
+        f"lambda={getattr(snap, 'whiten_lambda', None)}\n".encode("utf-8")
+    )
+    whiten_w0 = getattr(snap, "whiten_w0", None)
+    if whiten_w0 is not None:
+        h.update(whiten_w0.tobytes())
     for uid in sorted(int(u) for u in snap.active_ids):
         p = snap._pointer_at(uid)
         h.update(f"{uid}:{p.source_id}:{p.byte_start}:{p.byte_end}:{p.sha256}\n".encode("utf-8"))
