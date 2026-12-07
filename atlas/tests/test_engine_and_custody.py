@@ -1673,8 +1673,8 @@ class TrackASelectionTests(unittest.TestCase):
         self.assertEqual(promoted.pointers[0].source_id, final)
         self.assertNotIn(pre, promoted.candidate_tail)
         self.assertIn(pre, promoted.sibling_sources[0])
-        # The newer representative did not itself match the pre-only facet.
-        self.assertIn("UNCOVERED_FACET", promoted.warnings)
+        # The newer representative inherits the older revision's facet match.
+        self.assertNotIn("UNCOVERED_FACET", promoted.warnings)
 
         penalty_kw = dict(k=2, evidence_set=True, steps=0, empty_seed_floor=0.0, dedup_revisions=True)
         penalized = atlas.orient("compare current filing", **penalty_kw)
@@ -1873,20 +1873,61 @@ class TrackASelectionTests(unittest.TestCase):
         self.assertEqual(result.pointers[0].source_id, old)
         self.assertIn(new, result.candidate_tail)
 
-    def test_revision_representative_does_not_cover_a_facet_it_never_matched(self) -> None:
+    def test_revision_representative_is_promoted_into_older_only_facet(self) -> None:
         old, new = "docs/PRE_2024.txt", "docs/DEF_2025.txt"
         atlas = _track_a_atlas(
             raw={old: [1.0, 0.0], new: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
             z={old: [0.0, 1.0], new: [1.0, 0.0]},
             queries={"facet new": [1.0, 0.0], "facet old": [0.0, 1.0]},
             contents={
+                old: b"shared controlled revision evidence facet old",
+                new: b"shared controlled revision evidence facet new",
+            },
+        )
+        for lexical_only in (False, True):
+            with self.subTest(lexical_only=lexical_only):
+                result = atlas.orient(
+                    "facet new", subqueries=["facet old"], k=1, evidence_set=True, steps=0,
+                    empty_seed_floor=0.0, tail_sources=2, dedup_revisions=True,
+                    hybrid_bm25=not lexical_only, lexical_only=lexical_only,
+                )
+                self.assertEqual([p.source_id for p in result.pointers], [new])
+                self.assertNotIn("UNCOVERED_FACET", result.warnings)
+                self.assertNotIn(old, result.candidate_tail)
+                self.assertIn(old, result.sibling_sources[0])
+
+    def test_revision_representative_inherits_older_facet_scores_and_magnitudes(self) -> None:
+        import atlas.engine as engine
+
+        old, new = "docs/PRE_2024.txt", "docs/DEF_2025.txt"
+        atlas = _track_a_atlas(
+            raw={old: [1.0, 0.0], new: [0.95, math.sqrt(1.0 - 0.95 ** 2)]},
+            z={old: [0.0, 1.0], new: [1.0, 0.0]},
+            queries={"facet old": [0.0, 1.0]},
+            contents={
                 old: b"shared controlled revision evidence old",
                 new: b"shared controlled revision evidence new",
             },
         )
-        result = self._evidence(atlas, ["facet new", "facet old"], 1)
+        state = atlas.head().payload
+        uid = {state.pointers[int(u)].source_id: int(u) for u in state.active_ids}
+        query_vec = atlas.encoder.encode_queries(["facet old"])[0]
+        old_mag = float(state.z_for(uid[old]) @ state.center_vector(query_vec))
+        new_mag = float(state.z_for(uid[new]) @ state.center_vector(query_vec))
+        self.assertNotEqual(old_mag, new_mag)
+        seen_mags = []
+        real_tie_pick = engine._tie_pick
+
+        def spy(scores, srcs, mags=None, **kwargs):
+            seen_mags.append(None if mags is None else dict(mags))
+            return real_tie_pick(scores, srcs, mags, **kwargs)
+
+        with patch.object(engine, "_tie_pick", side_effect=spy):
+            result = self._evidence(atlas, ["facet old"], 1)
         self.assertEqual([p.source_id for p in result.pointers], [new])
-        self.assertIn("UNCOVERED_FACET", result.warnings)
+        self.assertGreaterEqual(len(seen_mags), 2)
+        self.assertEqual(seen_mags[0][uid[new]], old_mag)  # per-facet magnitude
+        self.assertEqual(seen_mags[-1][uid[new]], old_mag)  # global magnitude
 
     def test_undated_revision_cluster_preserves_highest_scoring_anchor(self) -> None:
         anchor, other = "docs/a_anchor.txt", "docs/z_other.txt"

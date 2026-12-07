@@ -42,6 +42,23 @@ from .wsp import fit_shrinkage_whitener
 
 FORMAT_V2 = "latent-atlas-v2"
 _MMAP_MIN_BYTES = 1 << 16
+
+
+def _sum_rows_f64(
+    X: np.ndarray,
+    row_ids: Sequence[int] | np.ndarray | None = None,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """Sum selected rows with float64 accumulation and bounded temporary storage."""
+    total = np.zeros(X.shape[1], dtype=np.float64)
+    n_rows = X.shape[0] if row_ids is None else len(row_ids)
+    for start in range(0, n_rows, chunk_size):
+        stop = min(start + chunk_size, n_rows)
+        rows = X[start:stop] if row_ids is None else X[np.asarray(row_ids[start:stop], dtype=np.int64)]
+        total += np.sum(rows, axis=0, dtype=np.float64)
+    return total
+
+
 # Containers a frozen view shares with the live snapshot that maintain() would
 # otherwise mutate in place below the frozen unit count (copied on first write).
 # Engine pins also require _X rows below _n to remain append-only, never mutated in place.
@@ -1341,7 +1358,7 @@ class AtlasSnapshot:
 
         # Freeze epoch center mu_e (+ optional shrinkage whitener W_e) and center all units
         snap._fit_epoch_center(X)
-        snap._live_x_sum = X.astype(np.float64).sum(axis=0)
+        snap._live_x_sum = _sum_rows_f64(X)
         Z_all = snap.center_matrix(X)
         timings["center_s"] = time.perf_counter() - t
 
@@ -2140,7 +2157,7 @@ class AtlasSnapshot:
                 if ok:
                     self.postings.setdefault(voc[tid], {})[uid] = w
         if act_ids:
-            self._live_x_sum = np.asarray(self._X[act_ids], dtype=np.float64).sum(axis=0)
+            self._live_x_sum = _sum_rows_f64(self._X, act_ids)
 
         if (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")

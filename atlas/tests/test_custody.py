@@ -2,7 +2,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+import numpy as np
+
 from atlas.custody import Pin, Publication
+from atlas.snapshot import _sum_rows_f64
 
 
 class CustodyTests(unittest.TestCase):
@@ -55,6 +58,36 @@ class CustodyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.publish(p.head(), replacement)
         self.assertEqual(p.head().payload, ("a",))
+
+    def test_snapshot_row_sums_are_float64_and_bounded(self):
+        class Rows:
+            def __init__(self, array):
+                self.array = array
+                self.shape = array.shape
+                self.read_sizes = []
+
+            def __getitem__(self, row_ids):
+                selected = self.array[row_ids]
+                self.read_sizes.append(selected.shape[0])
+                return selected
+
+        X = np.ones((4097, 2), dtype=np.float32)
+        X[0] = [2**24, -3.5]
+        rows = Rows(X)
+        got = _sum_rows_f64(rows)
+        expected = np.array([sum(float(row[col]) for row in X) for col in range(2)])
+        self.assertEqual(got.dtype, np.float64)
+        np.testing.assert_array_equal(got, expected)
+        self.assertEqual(rows.read_sizes, [4096, 1])
+
+        row_ids = np.array([0, 1, 4096], dtype=np.int64)
+        rows = Rows(X)
+        got = _sum_rows_f64(rows, row_ids, chunk_size=2)
+        expected = np.array([sum(float(X[uid, col]) for uid in row_ids) for col in range(2)])
+        np.testing.assert_array_equal(got, expected)
+        self.assertEqual(rows.read_sizes, [2, 1])
+        np.testing.assert_array_equal(_sum_rows_f64(X[:0]), np.zeros(2, dtype=np.float64))
+        np.testing.assert_array_equal(_sum_rows_f64(X, []), np.zeros(2, dtype=np.float64))
 
     def test_two_writers(self):
         old = Pin(0, 0, ())

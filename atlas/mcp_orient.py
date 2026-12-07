@@ -386,6 +386,9 @@ class OrientServer:
         with self.receipt_path.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(record, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n")
 
+    def _public_backend_name(self) -> str:
+        return "tier0_structural" if getattr(self.backend, "lexical_only", False) else getattr(self.backend, "name", "tier0")
+
     def call_orient(self, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
@@ -491,10 +494,7 @@ class OrientServer:
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
-            "backend": (
-                "tier0_structural" if getattr(self.backend, "lexical_only", False)
-                else getattr(self.backend, "name", "tier0")
-            ),
+            "backend": self._public_backend_name(),
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
             "encode_ms": encode_ms,
             "epoch_id": d["epoch_id"], "data_version": d["data_version"],
@@ -604,7 +604,7 @@ class OrientServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {
                         "name": "atlas-orient", "version": "1.0",
-                        "backend": getattr(self.backend, "name", "tier0"),
+                        "backend": self._public_backend_name(),
                     },
                 }
             elif method == "ping":

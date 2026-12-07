@@ -2707,13 +2707,19 @@ class Atlas:
                 older = [u for u in cluster if u != rep]
                 collapsed_members.update(older)
                 revision_siblings[rep] = tuple(sorted((srcs[u] for u in older), reverse=True)[:_MAX_SIBLINGS])
-                for _, m in merged:
+                for fi, m in merged:
                     present = [u for u in cluster if u in m]
                     if present:
-                        if rep in m:
-                            m[rep] = max(m[u] for u in present)
+                        m[rep] = max(m[u] for u in present)
                         for u in older:
                             m.pop(u, None)
+                    if fi is not None:
+                        present_mags = [u for u in cluster if u in mag_f[fi]]
+                        if present_mags:
+                            mag_f[fi][rep] = max(mag_f[fi][u] for u in present_mags)
+                present_mags = [u for u in cluster if u in mag_all]
+                if present_mags:
+                    mag_all[rep] = max(mag_all[u] for u in present_mags)
                 total[rep] = max(total[u] for u in cluster)
                 for u in older:
                     total.pop(u, None)
@@ -3137,17 +3143,16 @@ class Atlas:
                     candidate_tail = tuple(mixed)
         src_summary = ", ".join(f"{_esc_prose(s_)} ({c})" for s_, c in Counter(p.source_id for p in ptrs).most_common(6))
         collapsed = sum(dup_counts.values())
-        def facet_best(fi: int, f: Mapping[int, float]) -> int | None:
-            m: dict[int, float] = {}
-            for u, sc_ in f.items():
-                c = canon[u]
-                m[c] = max(m.get(c, 0.0), sc_)
-            return _tie_pick(m, srcs, mag_f[fi], strict_mags=lexical_only)  # same as the reserved slot
+        merged_by_facet = dict(explicit_merged)
 
-        # A requested facet is uncovered unless its best canonical match is actually returned; a
-        # high-cosine near-duplicate (e.g. a contradicting policy revision at cos=0.97) must NEVER
-        # suppress UNCOVERED_FACET.
-        uncovered = any((b := facet_best(i, f)) is None or b not in chosen for i, f in enumerate(explicit))
+        # A requested facet is uncovered unless its best promoted canonical match is actually returned;
+        # unrelated high-cosine near-duplicates must NEVER suppress UNCOVERED_FACET.
+        uncovered = any(
+            (b := _tie_pick(
+                merged_by_facet.get(i, {}), srcs, mag_f[i], strict_mags=lexical_only,
+            )) is None or b not in chosen
+            for i in range(len(explicit))
+        )
 
         def siblings(u: int) -> tuple[str, ...]:
             """Up to 3 other sources: the FULL active exact-sha group + near-dups demoted against u."""

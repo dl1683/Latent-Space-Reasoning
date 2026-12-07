@@ -978,6 +978,9 @@ class LexicalOnlyTests(unittest.TestCase):
         atlas.encoder = _NoEncoder()
         for compact in (False, True):
             server = OrientServer(atlas, evidence_set=True, lexical_only=True, compact=compact)
+            initialized = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(initialized["result"]["serverInfo"]["backend"], "tier0_structural")
+            self.assertNotIn("tier0_lexical", json.dumps(initialized).lower())
             for query in ("refund policy gateway", "no_such_token_anywhere"):
                 with self.subTest(compact=compact, query=query):
                     response = server.call_orient({"query": query, "k": 1})
@@ -1068,7 +1071,7 @@ class LexicalOnlyTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual(len(replies), 4)
-        self.assertEqual(replies[0]["result"]["serverInfo"]["backend"], "tier0_lexical")
+        self.assertEqual(replies[0]["result"]["serverInfo"]["backend"], "tier0_structural")
         self.assertIn("subqueries", replies[1]["result"]["tools"][0]["inputSchema"]["properties"])
         hit = replies[2]["result"]
         self.assertFalse(hit["isError"], hit)
@@ -2206,7 +2209,7 @@ class TcpLexicalOnlyDaemonTests(_TcpDaemonBase):
             {"query": "no_such_token_anywhere", "k": 1},
         )
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0_lexical")
+        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0_structural")
         for reply in (hit, faceted, empty):
             self.assertFalse(reply["result"]["isError"], reply)
         self.assertTrue(hit["result"]["structuredContent"]["pointers"])
