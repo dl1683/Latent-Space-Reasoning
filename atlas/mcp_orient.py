@@ -265,7 +265,10 @@ class OrientServer:
         }
         self._restore_run_receipts()
         snap = atlas.snapshot
-        self.folders = folder_counts(sid for sid, u in snap.source_to_units.items() if u)
+        from .engine import _secret_like_path
+        self.folders = folder_counts(
+            sid for sid, u in snap.source_to_units.items() if u and not _secret_like_path(sid)
+        )
 
     def _restore_run_receipts(self) -> None:
         """Resume this question's aggregate after a server restart; reject a torn JSONL log."""
@@ -510,7 +513,14 @@ class OrientServer:
             payload["pointer_terms"] = terms
         if census:
             payload["path_census"] = census
-        n_units = int(funnel["n_active_units"]) if "n_active_units" in funnel else int(self.atlas.snapshot._n_active)
+        n_units = int(funnel.get("n_active_units", getattr(res.funnel, "n_active_units", 0)))
+        n_sources = int(getattr(res, "active_source_count", 0) or 0)
+        accepted_folders = tuple(getattr(res, "active_folder_counts", ()) or ())
+        active_count = getattr(res, "active_source_count", None)
+        pinned_folders = (
+            dict(accepted_folders) if accepted_folders or active_count is not None
+            else folder_counts(p["source_id"] for p in pointers)
+        )
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
@@ -518,7 +528,7 @@ class OrientServer:
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
             "encode_ms": encode_ms,
             "epoch_id": d["epoch_id"], "data_version": d["data_version"],
-            "n_active_units": n_units, "folder_counts": self.folders,
+            "n_active_units": n_units, "n_active_sources": n_sources, "folder_counts": pinned_folders,
             "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
             "tier1_memory_status": tier1_memory_status,
         })
@@ -529,20 +539,15 @@ class OrientServer:
         if subs:
             payload["subqueries_applied"] = use_subs
         if self.bitter_lesson:
-            pin_n_src = getattr(res, "active_source_count", None)
-            n_sources = int(pin_n_src) if pin_n_src is not None else sum(
-                1 for u in self.atlas.snapshot.source_to_units.values() if u
-            )
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
-            other_spans_all = list(getattr(res, "pointer_other_spans", ()) or ())
+            hot_bands_all = list(getattr(res, "pointer_hot_bands", ()) or ())
+            indexed_all = list(getattr(res, "pointer_indexed_lines", ()) or ())
             bl_pointers = []
             for idx_p, p in enumerate(pointers):
-                span_bytes = max(0, int(p["byte_end"]) - int(p["byte_start"]))
                 item: dict[str, Any] = {
                     "source_id": p["source_id"],
                     "byte_start": p["byte_start"],
                     "byte_end": p["byte_end"],
-                    "span_bytes": span_bytes,
                     "sha256": p["sha256"],
                     "epoch_id": p["epoch_id"],
                     "data_version": p["data_version"],
@@ -550,16 +555,20 @@ class OrientServer:
                 if "line_start" in p:
                     item["line_start"], item["line_end"] = p["line_start"], p["line_end"]
                 if self.output_style != "pointers_only":
+                    if idx_p < len(indexed_all) and int(indexed_all[idx_p]) > 0:
+                        item["indexed_lines"] = int(indexed_all[idx_p])
+                    bands = hot_bands_all[idx_p] if idx_p < len(hot_bands_all) else ()
+                    if bands and "line_start" in p:
+                        primary = (int(p["line_start"]), int(p["line_end"]))
+                        wider = any(int(a) < primary[0] or int(b) > primary[1] for a, b in bands)
+                        if wider or len(bands) > 1:
+                            item["hot_bands"] = [[int(a), int(b)] for a, b in bands]
                     if idx_p < len(matched_all) and matched_all[idx_p]:
                         item["matched"] = list(matched_all[idx_p])[:6]
-                    if idx_p < len(terms) and terms[idx_p]:
-                        item["terms"] = list(terms[idx_p])[:5]
-                    if idx_p < len(other_spans_all) and other_spans_all[idx_p]:
-                        item["other_spans"] = [[int(a), int(b)] for a, b in other_spans_all[idx_p][:2]]
-                if p.get("sibling_sources"):
-                    item["siblings"] = list(p["sibling_sources"])[:3]
-                if idx_p < len(dups) and dups[idx_p]:
-                    item["dup_copies"] = int(dups[idx_p])
+                    if p.get("sibling_sources"):
+                        item["siblings"] = list(p["sibling_sources"])[:2]
+                    if idx_p < len(dups) and dups[idx_p]:
+                        item["dup_copies"] = int(dups[idx_p])
                 bl_pointers.append(item)
             bl_payload: dict[str, Any] = {
                 "pointers": bl_pointers,
@@ -576,12 +585,34 @@ class OrientServer:
             zero_terms = list(getattr(res, "zero_hit_terms", ()) or ())
             uncov = list(getattr(res, "uncovered_terms", ()) or ())
             if self.output_style != "pointers_only":
+                query_terms = {
+                    str(t): [int(corpus), int(in_k)]
+                    for t, corpus, in_k in (getattr(res, "query_term_coverage", ()) or ())
+                }
+                unshown = {
+                    str(t): list(sources)
+                    for t, sources in (getattr(res, "unshown_term_sources", ()) or ())
+                }
+                unjoined = list(getattr(res, "unjoined_terms", ()) or ())
+                if query_terms:
+                    bl_payload["query_terms"] = query_terms
+                if unshown:
+                    bl_payload["unshown_term_sources"] = unshown
+                if unjoined:
+                    bl_payload["unjoined_terms"] = unjoined
                 if zero_terms:
                     bl_payload["zero_hit_terms"] = zero_terms
-                if uncov:
-                    bl_payload["uncovered_terms"] = [
-                        {"term": str(x["term"]), "df": int(x["df"]), "top_sources": list(x.get("top_sources", ()))}
-                        for x in uncov
+                score_tail = getattr(res, "score_tail", None)
+                if score_tail is not None:
+                    bl_payload["score_tail"] = list(score_tail)
+                if accepted_folders:
+                    in_k_by_dir = Counter(
+                        p["source_id"].split("/", 1)[0] if "/" in p["source_id"] else "."
+                        for p in bl_pointers
+                    )
+                    bl_payload["dirs"] = [
+                        [str(folder), int(total), int(in_k_by_dir.get(str(folder), 0))]
+                        for folder, total in accepted_folders[:6]
                     ]
             if self.output_style == "free_form":
                 unique_srcs = list(dict.fromkeys(p["source_id"] for p in bl_pointers))
@@ -657,7 +688,7 @@ class OrientServer:
             lines.extend([
                 f"{len(pointers)} hash-pinned candidate span(s) above; open and verify each yourself.",
                 text,
-                f"epoch={d['epoch_id']} data_version={d['data_version']} folders={json.dumps(self.folders)}",
+                f"epoch={d['epoch_id']} data_version={d['data_version']} files={n_sources} folders={json.dumps(pinned_folders)}",
             ])
             if flags:
                 lines.append(f"warnings={','.join(_shown(w) for w in flags)}")
@@ -698,9 +729,11 @@ class OrientServer:
                 result = {}
             elif method == "tools/list":
                 if self.bitter_lesson:
-                    snap = self.atlas.snapshot
-                    n_sources = sum(1 for u in snap.source_to_units.values() if u)
-                    n_units = int(snap._n_active)
+                    from .engine import _ensure_cartography
+                    head_state = self.atlas.head().payload
+                    _ensure_cartography(head_state)
+                    n_sources = int(head_state._src_safe_mask.sum())
+                    n_units = int(head_state.n_active)
                     schema = {
                         "type": "object",
                         "properties": {
@@ -712,28 +745,22 @@ class OrientServer:
                         "required": ["query"],
                     }
                     if self.output_style == "pointers_only":
-                        returns_desc = "Returns top-k ranked pointers (source_id, line_start/line_end, byte span, sha256, siblings) and snapshot metadata."
+                        returns_desc = "Returns top-k ranked pointers (source_id, exact line/byte spans, sha256) and snapshot metadata."
                     elif self.output_style == "free_form":
                         returns_desc = (
-                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched & signature terms, "
-                            "additional high-scoring line spans in long files, siblings), corpus-index facts (zero-hit & uncovered rare query terms), "
-                            "and a brief factual summary."
+                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
+                            "indexed line extents, siblings), safe-source query-term counts, score-tail facts, and a brief factual summary."
                         )
                     else:
                         returns_desc = (
-                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched & signature terms, "
-                            "additional high-scoring line spans in long files, siblings) and corpus-index facts (zero-hit & uncovered rare query terms)."
+                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
+                            "indexed line extents, siblings), safe-source query-term counts, and score-tail facts."
                         )
-                    from .engine import _secret_like_path
-                    live_dirs = folder_counts(
-                        sid for sid, units in snap.source_to_units.items()
-                        if units and not _secret_like_path(sid)
-                    )
-                    top_dirs = ", ".join(list(live_dirs.keys())[:6]) if live_dirs else "corpus root"
+                    top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
                     hop_clause = " + 2-hop" if self.sig_2hop else ""
                     desc = (
                         f"Hybrid semantic + path/body lexical{hop_clause} search over a pre-built local latent snapshot of this corpus "
-                        f"({n_sources} files across {top_dirs}; {n_units} spans; epoch {int(snap.epoch_id)}.v{int(snap.data_version)}; zero live disk reads). "
+                        f"({n_sources} files across {top_dirs}; {n_units} spans; epoch {int(head_state.epoch_id)}.v{int(head_state.data_version)}; zero live disk reads). "
                         f"{returns_desc} Contains no raw file text; non-exhaustive (top-k only); does not reflect unsaved disk edits."
                     )
                     result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}

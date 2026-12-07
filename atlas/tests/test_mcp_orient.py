@@ -631,6 +631,91 @@ class EvidenceSetTests(unittest.TestCase):
             self.assertEqual(sum(s.startswith("copy") for s in srcs), 1)
             self.assertEqual(res.pointer_dup_counts[next(i for i, s in enumerate(srcs) if s.startswith("copy"))], 139)
 
+    def test_graph_diffusion_filters_secret_frontier_before_candidate_scoring(self) -> None:
+        atlas = self._atlas({
+            "safe/seed.md": b"GraphSeed9 shared anchor bridge evidence.\n",
+            "private_sk-live/neighbor.md": b"GraphSeed9 shared credential neighbor evidence.\n",
+            "safe/other.md": b"Independent quarterly deployment note.\n",
+        })
+        state = atlas.head().payload
+        uid_by_source = {p.source_id: int(u) for u in state.active_ids for p in (state.pointers[int(u)],)}
+        seed_uid = uid_by_source["safe/seed.md"]
+        secret_uid = uid_by_source["private_sk-live/neighbor.md"]
+        self.assertIn(secret_uid, state.rows[seed_uid])  # the secret neighbor reaches the diffusion frontier
+
+        res = atlas.orient("GraphSeed9 shared anchor", k=3, evidence_set=False, steps=2)
+
+        sources = {p.source_id for p in res.pointers}
+        self.assertIn("safe/seed.md", sources)
+        self.assertNotIn("private_sk-live/neighbor.md", sources)
+
+    def test_evidence_rrf_masks_secret_exact_copies_before_distinct_sha(self) -> None:
+        shared = b"SharedExact9 common evidence.\n"
+        atlas = self._atlas({
+            "private_sk-live/shared.md": shared,
+            "safe/shared.md": shared,
+            "zother/other.md": b"SharedExact9 common evidence with unrelated extra tokens.\n",
+        })
+
+        res = atlas.orient(
+            "SharedExact9 common evidence", k=1, evidence_set=True,
+            hybrid_bm25=True, fusion_mode="rrf", steps=0,
+        )
+
+        self.assertEqual([p.source_id for p in res.pointers], ["safe/shared.md"])
+
+    def test_evidence_rrf_residual_masks_secret_exact_copies_before_distinct_sha(self) -> None:
+        import inspect
+        import numpy as np
+
+        shared = b"SharedExact9 residual evidence.\n"
+        atlas = self._atlas({
+            "primary.md": b"PrimaryFacet9 direct evidence.\n",
+            "private_sk-live/shared.md": shared,
+            "safe/shared.md": shared,
+        })
+        state = atlas.head().payload
+        z = np.zeros_like(state.z_matrix)
+        for src, xy in {
+            "primary.md": (1.0, 0.5),
+            "private_sk-live/shared.md": (0.5, -1.0),
+            "safe/shared.md": (0.5, -1.0),
+        }.items():
+            uid = next(int(u) for u in state.active_ids if state.pointers[int(u)].source_id == src)
+            z[int(state.id_to_pos[uid]), :2] = xy
+        z /= np.linalg.norm(z, axis=1, keepdims=True)
+        z.setflags(write=False)
+        state = replace(state, z_matrix=z)
+        vecs = np.zeros((1, state.center.size), dtype=np.float32)
+        vecs[0, 0] = 1.0
+        vecs += state.center  # centered query is e0; the exact copies are residual-only candidates
+
+        params = inspect.signature(Atlas.orient).parameters
+        kw = {n: params[n].default for n in ("n_seeds", "steps", "alpha", "frontier_cap", "edge_budget",
+                                             "transport_quota", "empty_seed_floor", "drop_warn_threshold")}
+        kw["steps"] = 0
+        real_orient = atlas._orient_once
+
+        def primary_only(*args, **kwargs):
+            base = real_orient(*args, **kwargs)
+            keep = [i for i, p in enumerate(base.pointers) if p.source_id == "primary.md"]
+            return replace(
+                base,
+                pointers=tuple(base.pointers[i] for i in keep),
+                pointer_roles=tuple(base.pointer_roles[i] for i in keep),
+                pointer_scores=tuple(base.pointer_scores[i] for i in keep),
+                candidate_tail=(),
+            )
+
+        with mock.patch.object(atlas, "_orient_once", side_effect=primary_only):
+            res = atlas._evidence_once(
+                "controlled residual", [], vecs, state, k=2, hybrid_bm25=False,
+                folder_diversity=False, max_per_source=None, residual=True, orient_kw=kw,
+                fusion_mode="rrf",
+            )
+
+        self.assertEqual(sorted(p.source_id for p in res.pointers), ["primary.md", "safe/shared.md"])
+
     def test_empty_seed_floor_abstention_blocks_residual_lane(self) -> None:
         words = "lunar harbor crane river forest violin quartz meadow copper falcon glacier orchid canyon pixel".split()
         atlas = self._atlas({f"c/f{i}.txt": (" ".join(words[(i + j) % len(words)] for j in range(6))
@@ -2525,7 +2610,10 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             self.assertFalse(str(u["term"]).startswith(("sk", "deadbeef")))
         # Embedded credential-bearing path must also be filtered from diagnostics
         from atlas.engine import _secret_like_path, _scrub_secret_spans
+        self.assertFalse(_secret_like_path("datadog/sec/10-K/2026-02-18_0001628280-26-008819.pdf.txt"))
+        self.assertFalse(_secret_like_path("docs/troubleshooting_guide.md"))
         self.assertTrue(_secret_like_path("notes/report_sk-live-example.md"))
+        self.assertTrue(_secret_like_path("private_sk-live/LICENSE"))
         self.assertNotIn("sk-live", _scrub_secret_spans("check token=sk-live-example now"))
 
         # Exact-SHA group admitted by rare-term reserve must not also admit its canonical alias
@@ -2541,6 +2629,13 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         )
         shas = [p.sha256 for p in res_sha.pointers]
         self.assertEqual(len(shas), len(set(shas)), f"Duplicate SHA returned: {[p.source_id for p in res_sha.pointers]}")
+        tail_res = atlas_sha.orient(
+            "General architecture overview", k=1, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=2, tail_sources=3,
+        )
+        self.assertFalse({
+            "z_canonical/ledger.md", "a_alias/PathOnlyZircon77.md",
+        }.issubset(set(tail_res.candidate_tail)))
         # Plain orient() must also carry pin-consistent active_source_count
         res_plain = atlas_sha.orient("cobalt ledger", k=2, evidence_set=False)
         self.assertEqual(res_plain.active_source_count, 3)
@@ -2573,7 +2668,10 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertNotIn("warnings", sc)
         self.assertNotIn("check unlisted", txt)
         self.assertEqual(len(sc["pointers"]), 1)
-        self.assertIn("span_bytes", sc["pointers"][0])
+        self.assertNotIn("span_bytes", sc["pointers"][0])
+        self.assertIn("indexed_lines", sc["pointers"][0])
+        self.assertIn("query_terms", sc)
+        self.assertIn("dirs", sc)
 
         srv_ff = OrientServer(
             atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
@@ -2589,6 +2687,472 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         out_po = srv_po.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
         self.assertNotIn("uncovered_terms", out_po["structuredContent"])
         self.assertNotIn("orientation_text", out_po["structuredContent"])
+
+    def test_v3a_safe_exact_sha_winning_alias_withdrawal_and_secret_group(self) -> None:
+        shared = b"Common license grant for redistribution and modification.\n"
+        atlas = self._build_atlas({
+            "absl_py/LICENSE": shared,
+            "yarl/LICENSE": shared,
+            "notes/other.md": b"Independent architecture notes for deployment.\n",
+            "private_sk-live/shared.md": shared,
+            "private_sk-live/LICENSE": b"Secret-only zebra license body.\n",
+        })
+        res = atlas.orient(
+            "absl_py", k=4, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=2,
+        )
+        by_sha = {}
+        for ptr, dups, siblings in zip(res.pointers, res.pointer_dup_counts, res.sibling_sources):
+            by_sha.setdefault(ptr.sha256, []).append(ptr.source_id)
+            if ptr.source_id == "absl_py/LICENSE":
+                self.assertEqual(dups, 1)
+                self.assertEqual(siblings, ("yarl/LICENSE",))
+        self.assertIn("absl_py/LICENSE", {p.source_id for p in res.pointers})
+        reserve_idx = next(i for i, p in enumerate(res.pointers) if p.source_id == "absl_py/LICENSE")
+        self.assertTrue(res.pointer_hot_bands[reserve_idx])
+        self.assertGreater(res.pointer_indexed_lines[reserve_idx], 0)
+        self.assertIsNotNone(res.score_tail)
+        self.assertEqual(len(by_sha[hashlib.sha256(shared).hexdigest()]), 1)
+        self.assertFalse(any("sk-live" in p.source_id for p in res.pointers))
+
+        secret_res = atlas.orient(
+            "Secret-only zebra license body", k=4, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=2,
+        )
+        self.assertFalse(any("sk-live" in p.source_id for p in secret_res.pointers))
+        self.assertFalse(any("sk-live" in s for siblings in secret_res.sibling_sources for s in siblings))
+
+        secret_atlas = self._build_atlas({
+            "private_sk-live/only.md": b"Secret-only zebra license body.",
+        })
+        abstained = secret_atlas.orient(
+            "Secret-only zebra license body", k=3, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift",
+        )
+        self.assertEqual(abstained.pointers, ())
+        self.assertEqual(abstained.sufficiency_score, 0.0)
+        self.assertEqual(abstained.funnel.selected_total, 0)
+        self.assertTrue(abstained.orientation_text.startswith("No safe matching spans found in pinned snapshot."))
+        self.assertNotIn("private_sk-live", abstained.orientation_text)
+        self.assertNotIn("Secret-only zebra", abstained.orientation_text)
+        for field in (
+            "pointer_roles", "pointer_scores", "pointer_terms", "pointer_dup_counts",
+            "sibling_sources", "pointer_matched_terms", "pointer_other_spans",
+            "pointer_hot_bands", "pointer_indexed_lines", "candidate_tail",
+        ):
+            self.assertEqual(getattr(abstained, field), (), field)
+
+        atlas.maintain(withdraw_sources=["absl_py/LICENSE"])
+        state = atlas.head().payload
+        active = [int(u) for u in state.active_ids]
+        self.assertNotEqual(active, list(range(max(active) + 1)))
+        survived = atlas.orient(
+            "Common license grant redistribution", k=4, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=2,
+        )
+        self.assertIn("yarl/LICENSE", {p.source_id for p in survived.pointers})
+        self.assertNotIn("absl_py/LICENSE", {p.source_id for p in survived.pointers})
+
+    def test_v3a_hop2_requires_independent_safe_witnesses(self) -> None:
+        seed = (
+            "UniqueSeedAnchor9 routes through NonWitnessBridge9.\n"
+            + "Repeated seed chunk filler with independent vocabulary.\n" * 35
+        ).encode()
+        atlas = self._build_atlas({
+            "seed/anchor.md": seed,
+            "alias/anchor.md": seed,
+            "private_sk-live/anchor.md": seed,
+            "other/unrelated.md": b"Independent target without the proposed bridge.\n",
+        })
+        res = atlas.orient(
+            "UniqueSeedAnchor9", k=3, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8,
+        )
+        self.assertNotIn("nonwitnessbridge9", (res.funnel.latent_clue or "").lower())
+        self.assertFalse(any(role == "hop2" for role in res.pointer_roles))
+
+        first = ("soloseed introduces solobridge.\n" + "Seed filler with separate vocabulary.\n" * 30).encode()
+        first = first[:1023] + b"\n"
+        second = ("solobridge appears in another chunk of the same file.\n" + "Target filler.\n" * 20).encode()
+        files = {"solo/anchor.md": first + second}
+        for i in range(8):
+            files[f"decoys/note_{i}.md"] = f"Independent background document {i}.\n".encode()
+        same_file = self._build_atlas(files)
+        same = same_file.orient(
+            "soloseed", k=3, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=1, sig_terms=8,
+        )
+        self.assertNotIn("solobridge", (same.funnel.latent_clue or "").lower())
+
+    def test_v3a_hop2_family_backoff_and_pretruncation_gate(self) -> None:
+        files = {
+            "family/seed.md": b"seedquartz uses boilerplate and bridgefalcon.\n",
+            "family/a.md": b"boilerplate filing template alpha.\n",
+            "family/b.md": b"boilerplate filing template beta.\n",
+            "family/c.md": b"boilerplate filing template gamma.\n",
+            "other/target.md": b"bridgefalcon permits the requested cross-file route.\n",
+        }
+        for i in range(45):
+            files[f"decoys/note_{i:02d}.md"] = (
+                f"seedquartz dense decoy {i} with unrelated terminology_{i}.\n"
+            ).encode()
+        atlas = self._build_atlas(files)
+        res = atlas.orient(
+            "seedquartz", k=4, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8,
+        )
+        clue = (res.funnel.latent_clue or "").lower()
+        self.assertIn("bridgefalcon", clue)
+        self.assertNotIn("boilerplate", clue)
+        roles = {p.source_id: role for p, role in zip(res.pointers, res.pointer_roles)}
+        self.assertEqual(roles.get("other/target.md"), "hop2")
+
+    def test_v3a_hop2_alias_fallback_when_winner_hits_source_cap(self) -> None:
+        first = (
+            "capseed introduces bridgealias.\n"
+            + "Seed-only filler lines keep the decisive spans lexically distinct.\n" * 18
+        ).encode()
+        first = first[:1023] + b"\n"  # exact first chunk; the second chunk equals the alias file
+        second = "bridgealias is the surviving alias target.\n" + "Target filler with separate details.\n" * 12
+        files = {
+            "zzz/target.md": first + second.encode(),
+            "absl/bridge.md": second.encode(),
+            "notes/other.md": b"Independent deployment note.\n",
+        }
+        for i in range(8):
+            files[f"decoys/note_{i}.md"] = (
+                f"Unrelated background record {i} with distinct vocabulary.\n" * 35
+            ).encode()
+        atlas = self._build_atlas(files)
+        vecs = atlas.encoder.encode_queries(["capseed"])
+        res = atlas._evidence_once(
+            "capseed", [], vecs, atlas.head().payload, k=3, hybrid_bm25=True,
+            folder_diversity=False, max_per_source=1, residual=False,
+            orient_kw=dict(
+                n_seeds=8, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384,
+                transport_quota=6, empty_seed_floor=0.05, drop_warn_threshold=0.35,
+                center_multivec=False,
+            ),
+            q_anchor=vecs[0], sig_2hop=True, hop1_seeds=1, hop2_quota=3, sig_terms=8,
+            fusion_mode="tail_lift",
+        )
+        roles = {p.source_id: role for p, role in zip(res.pointers, res.pointer_roles)}
+        self.assertEqual(roles.get("absl/bridge.md"), "hop2")
+        alias_idx = next(i for i, p in enumerate(res.pointers) if p.source_id == "absl/bridge.md")
+        self.assertEqual(res.pointer_dup_counts[alias_idx], 1)
+        self.assertIn("identical_copies_collapsed=1", res.orientation_text)
+        self.assertLessEqual(sum(p.source_id == "zzz/target.md" for p in res.pointers), 1)
+
+    def test_v3a_cartography_uncapped_terms_unjoined_digits_and_hot_bands(self) -> None:
+        files = {
+            f"common/doc_{i:02d}.md": f"CommonCoverage9 shared filing vocabulary document {i}.\n".encode()
+            for i in range(30)
+        }
+        files["rare/return.md"] = b"RareReturn9 decisive evidence without the common term.\n"
+        atlas = self._build_atlas(files)
+        res = atlas.orient(
+            "RareReturn9 CommonCoverage9", k=1, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=1,
+        )
+        coverage = {t: (corpus, in_k) for t, corpus, in_k in res.query_term_coverage}
+        self.assertEqual(coverage["commoncoverage9"], (30, 0))
+        self.assertIn("commoncoverage9", dict(res.unshown_term_sources))
+        self.assertTrue(any(x["term"] == "commoncoverage9" and x["df"] == 30 for x in res.uncovered_terms))
+        self.assertIsNotNone(res.score_tail)
+
+        digit_atlas = self._build_atlas({
+            "alpha/evidence.md": b"AlphaEvidence9 supplies the principal answer.\n",
+            "marginal/2025.md": b"Otherwise unrelated marginal qualifier note.\n",
+            "notes/other.md": b"Independent background material.\n",
+        })
+        digit = digit_atlas.orient(
+            "AlphaEvidence9 2025", k=2, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=1,
+        )
+        self.assertIn("2025", digit.unjoined_terms)
+
+        hot_lines = []
+        for i in range(1, 70):
+            marker = "HotMerge9 " if i in (1, 30) else ""
+            hot_lines.append(f"{marker}line {i:02d} with stable filler text for chunking.\n")
+        hot_atlas = self._build_atlas({"hot/long.md": "".join(hot_lines).encode()})
+        hot = hot_atlas.orient(
+            "HotMerge9", k=1, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", max_per_source=1,
+        )
+        self.assertEqual(hot.pointer_indexed_lines, (69,))
+        self.assertTrue(hot.pointer_hot_bands[0])
+        primary = hot.pointers[0]
+        self.assertTrue(
+            len(hot.pointer_hot_bands[0]) > 1
+            or any(a < primary.line_start or b > primary.line_end for a, b in hot.pointer_hot_bands[0])
+        )
+        self.assertEqual(hot.pointer_hot_bands[0], tuple(sorted(hot.pointer_hot_bands[0])))
+
+    def test_v3a_default_rrf_compact_facts_and_call_pin_consistency(self) -> None:
+        class PublishingBackend(AtlasBackend):
+            def orient(self, query, **kwargs):
+                result, receipt = super().orient(query, **kwargs)
+                self.atlas.maintain(add_or_edit_sources=[("gamma/new.md", b"Later publication must not leak.\n")])
+                return result, receipt
+
+        for bitter in (False, True):
+            with self.subTest(bitter_lesson=bitter):
+                local = self._build_atlas({
+                    "alpha/policy.md": b"Refund policy thirty days for PinStable9 customers.\n",
+                    "beta/notes.md": b"Independent migration notes.\n",
+                })
+                backend = PublishingBackend(local, evidence_set=True, hybrid_bm25=True, fusion_mode="rrf")
+                server = OrientServer(
+                    local, backend=backend, evidence_set=True, hybrid_bm25=True,
+                    fusion_mode="rrf", bitter_lesson=bitter, output_style="compact_facts",
+                )
+                out = server.call_orient({"query": "PinStable9 refund", "k": 1})
+                sc = out["structuredContent"]
+                old = local.head().payload
+                version = sc["snapshot"] if bitter else sc
+                self.assertEqual((version["epoch_id"], version["data_version"]), (old.epoch_id, old.data_version - 1))
+                if bitter:
+                    self.assertEqual(sc["snapshot"]["n_sources"], 2)
+                    self.assertEqual(sc["snapshot"]["n_units"], 2)
+                    self.assertNotIn("span_bytes", sc["pointers"][0])
+                    self.assertIn("query_terms", sc)
+                    self.assertIn("score_tail", sc)
+                    self.assertEqual([row[:2] for row in sc["dirs"]], [["alpha", 1], ["beta", 1]])
+                    desc = server.handle({
+                        "jsonrpc": "2.0", "id": 99, "method": "tools/list",
+                    })["result"]["tools"][0]["description"]
+                    self.assertIn("3 files", desc)
+                    self.assertIn("gamma", desc)
+                else:
+                    self.assertEqual(sc["n_active_sources"], 2)
+                    self.assertEqual(sc["n_active_units"], 2)
+                    self.assertEqual(sc["folder_counts"], {"alpha": 1, "beta": 1})
+
+    def test_v3a_default_rrf_bitter_lesson_facts_and_empty_folders(self) -> None:
+        atlas = self._build_atlas({
+            "alpha/policy.md": b"DefaultFact9 refund policy for customers.\n",
+            "beta/common.md": b"CommonFact9 appears in an independent note.\n",
+        })
+        query = "DefaultFact9 CommonFact9 MissingFact9"
+        direct = atlas.orient(
+            query, k=1, evidence_set=False, hybrid_bm25=True, fusion_mode="rrf",
+        )
+        self.assertTrue(direct.active_folder_counts)
+        self.assertTrue(direct.query_term_coverage)
+        self.assertTrue(direct.unshown_term_sources)
+        self.assertIn("missingfact9", direct.zero_hit_terms)
+        self.assertIsNotNone(direct.score_tail)
+        self.assertEqual(len(direct.pointer_hot_bands), len(direct.pointers))
+        self.assertEqual(len(direct.pointer_indexed_lines), len(direct.pointers))
+
+        server = OrientServer(
+            atlas, default_k=1, evidence_set=False, hybrid_bm25=True,
+            fusion_mode="rrf", bitter_lesson=True, output_style="compact_facts",
+        )
+        self.assertFalse(server.backend.evidence_set)
+        sc = server.call_orient({"query": query, "k": 1})["structuredContent"]
+        self.assertIn("DefaultFact9".lower(), sc["query_terms"])
+        self.assertIn("CommonFact9".lower(), sc["query_terms"])
+        self.assertIn("missingfact9", sc["zero_hit_terms"])
+        self.assertIn("score_tail", sc)
+        self.assertIn("dirs", sc)
+        self.assertIn("unshown_term_sources", sc)
+        self.assertNotIn("uncovered_terms", sc)
+        self.assertTrue(direct.uncovered_terms)
+        self.assertIn("indexed_lines", sc["pointers"][0])
+
+        withdrawn = self._build_atlas({"alpha/only.md": b"WithdrawThis9 unique evidence.\n"})
+        ordinary = OrientServer(withdrawn, evidence_set=False)
+        withdrawn.maintain(withdraw_sources=["alpha/only.md"])
+        empty = ordinary.call_orient({"query": "WithdrawThis9"})["structuredContent"]
+        self.assertEqual(empty["n_active_sources"], 0)
+        self.assertEqual(empty["folder_counts"], {})
+
+        secret = self._build_atlas({"private_sk-live/LICENSE": b"SecretOnly9 license evidence.\n"})
+        secret_server = OrientServer(secret, evidence_set=False)
+        self.assertEqual(secret_server.folders, {})
+        secret_out = secret_server.call_orient({"query": "SecretOnly9"})["structuredContent"]
+        self.assertEqual(secret_out["folder_counts"], {})
+
+    def test_v3a_safe_source_custody_matches_tools_list_in_both_fusion_modes(self) -> None:
+        import re
+
+        atlas = self._build_atlas({
+            "safe/public.md": b"PublicCustody99 shared evidence.\n",
+            "private_sk-live/LICENSE": b"HiddenCustody99 secret-only evidence.\n",
+        })
+        query = "HiddenCustody99"
+        for mode, evidence_modes in (("rrf", (False, True)), ("tail_lift", (True,))):
+            for evidence_set in evidence_modes:
+                for style in ("compact_facts", "free_form"):
+                    with self.subTest(fusion_mode=mode, evidence_set=evidence_set, output_style=style):
+                        res = atlas.orient(
+                            query, k=1, evidence_set=evidence_set, hybrid_bm25=True, fusion_mode=mode,
+                        )
+                        server = OrientServer(
+                            atlas, default_k=1, evidence_set=evidence_set, hybrid_bm25=True,
+                            fusion_mode=mode, bitter_lesson=True, output_style=style,
+                        )
+                        out = server.call_orient({"query": query, "k": 1})
+                        sc = out["structuredContent"]
+                        desc = server.handle({
+                            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                        })["result"]["tools"][0]["description"]
+                        listed_count = int(re.search(r"\((\d+) files", desc).group(1))
+                        self.assertEqual(listed_count, sc["snapshot"]["n_sources"])
+                        self.assertEqual(res.active_source_count, sc["snapshot"]["n_sources"])
+                        self.assertEqual(sc["snapshot"]["n_sources"], 1)
+                        self.assertTrue(all("private_sk-live" not in prefix for prefix, _ in res.path_census))
+                        self.assertTrue(not any("sk-live" in p.source_id for p in res.pointers))
+                        self.assertNotIn("sk-live", json.dumps(out))
+                        self.assertNotIn("uncovered_terms", sc)
+
+    def test_v3a_default_rrf_uses_pretruncation_scores_at_k1(self) -> None:
+        hot_lines = []
+        for i in range(1, 70):
+            marker = "HotMerge9 " if i in (1, 30) else ""
+            hot_lines.append(f"{marker}line {i:02d} with stable filler text for chunking.\n")
+        atlas = self._build_atlas({
+            "hot/long.md": "".join(hot_lines).encode(),
+            "other/tail.md": b"HotMerge9 supplies independent secondary evidence.\n",
+        })
+        res = atlas.orient(
+            "HotMerge9 stable filler chunking", k=1, evidence_set=False,
+            hybrid_bm25=True, fusion_mode="rrf",
+        )
+        self.assertIsNotNone(res.score_tail)
+        self.assertIsNotNone(res.score_tail[2])
+        primary = res.pointers[0]
+        self.assertTrue(
+            len(res.pointer_hot_bands[0]) > 1
+            or any(a < primary.line_start or b > primary.line_end for a, b in res.pointer_hot_bands[0])
+        )
+
+    def test_v3a_hybrid_rrf_cartography_uses_bm25_only_post_fusion_scores(self) -> None:
+        import numpy as np
+
+        query = "Bm25Only99"
+        hot_lines = [
+            f"Bm25Only99 quiet ledger notation line {i:02d} with separate target prose.\n"
+            for i in range(1, 70)
+        ]
+        atlas = self._build_atlas({
+            "aaa/target.md": "".join(hot_lines).encode(),
+            "zzz/other.md": (
+                b"Bm25Only99 supplies independent secondary evidence with many additional words "
+                b"to weaken its lexical rank.\n"
+            ),
+        })
+        state = atlas.head().payload
+        target_positions = [
+            p for p, u in enumerate(state.active_ids)
+            if state.pointers[int(u)].source_id == "aaa/target.md"
+        ]
+        target_mean = state.z_matrix[target_positions].mean(axis=0)
+        target_mean /= np.linalg.norm(target_mean)
+        q_raw = state.center - target_mean
+        with mock.patch.object(
+            atlas.encoder, "encode_queries", return_value=np.asarray([q_raw], dtype=np.float32),
+        ):
+            dense = state.z_matrix @ state.center_vector(q_raw)
+            self.assertTrue(all(float(dense[p]) < 0.0 for p in target_positions))
+            res = atlas.orient(
+                query, k=1, evidence_set=False, hybrid_bm25=True,
+                fusion_mode="rrf", empty_seed_floor=2.0,
+            )
+
+        self.assertEqual(res.pointers[0].source_id, "aaa/target.md")
+        self.assertAlmostEqual(res.pointer_scores[0], 1.0 / 61.0)  # BM25 RRF only, no dense-list share
+        self.assertIsNotNone(res.score_tail)
+        self.assertEqual(res.score_tail[0], round(res.pointer_scores[0], 6))
+        self.assertIsNotNone(res.score_tail[2])  # the other BM25-only source survives k=1 truncation
+        primary = res.pointers[0]
+        self.assertTrue(
+            len(res.pointer_hot_bands[0]) > 1
+            or any(a < primary.line_start or b > primary.line_end for a, b in res.pointer_hot_bands[0])
+        )
+
+    def test_v3a_calendar_period_identity_and_vetoes(self) -> None:
+        from atlas import engine as engine_module
+        self.assertFalse(hasattr(engine_module, "_QUARTER_PATTERNS"))
+        self.assertEqual(engine_module._revision_date("filings/bad_2025-13-40.md"), (0, 0, 0))
+        self.assertEqual(engine_module._revision_date("filings/bad_2025-02-30.md"), (0, 0, 0))
+        self.assertEqual(engine_module._revision_date("v2020_report_2026-04-01.md"), (2026, 4, 1))
+        common = (
+            "Annual filing revenue outlook uses the same extensive boilerplate schedule, "
+            "risk factors, governance language, and accounting policy narrative.\n"
+        )
+        atlas = self._build_atlas({
+            "filings/annual_2023-01-01.md": (common + "Older alpha addendum.\n").encode(),
+            "filings/annual_2024-01-01.md": (common + "Older beta addendum.\n").encode(),
+            "filings/PRE_annual_2025-01-01.md": (common + "Current preliminary addendum.\n").encode(),
+            "filings/DEF_annual_2025-01-01.md": (common + "Current final addendum.\n").encode(),
+        })
+        kw = dict(
+            k=4, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            max_per_source=1, dedup_revisions=True,
+        )
+        collapsed = atlas.orient("updated annual filing revenue outlook", **kw)
+        cluster = {p.source_id for p in collapsed.pointers if p.source_id.startswith("filings/")}
+        self.assertEqual(cluster, {"filings/DEF_annual_2025-01-01.md"})
+        for query in ("current Q1 filing revenue", "current 2025 filing revenue", "compare prior filings"):
+            with self.subTest(veto=query):
+                kept = atlas.orient(query, **kw)
+                self.assertGreater(sum(p.source_id.startswith("filings/") for p in kept.pointers), 1)
+
+        newer = self._build_atlas({
+            "filings/annual_2024-01-01.md": (common + "Older final one.\n").encode(),
+            "filings/annual_2025-01-01.md": (common + "Older final two.\n").encode(),
+            "filings/PRE_annual_2026-01-01.md": (common + "Newest preliminary.\n").encode(),
+        })
+        res = newer.orient("annual filing revenue outlook", **kw)
+        self.assertEqual(
+            {p.source_id for p in res.pointers if p.source_id.startswith("filings/")},
+            {"filings/PRE_annual_2026-01-01.md"},
+        )
+
+    def test_v3a_periodic_identical_preliminary_and_final_keep_winner(self) -> None:
+        common = (
+            "Annual filing revenue outlook uses the same extensive boilerplate schedule, "
+            "risk factors, governance language, and accounting policy narrative.\n"
+        )
+        current = (common + "Current identical addendum.\n").encode()
+        atlas = self._build_atlas({
+            "filings/annual_2023-01-01.md": (common + "Older alpha addendum.\n").encode(),
+            "filings/annual_2024-01-01.md": (common + "Older beta addendum.\n").encode(),
+            "filings/PRE_annual_2025-01-01.md": current,
+            "filings/FINAL_annual_2025-01-01.md": current,
+        })
+        res = atlas.orient(
+            "annual filing revenue outlook", subqueries=["final annual filing"],
+            k=4, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            max_per_source=1, dedup_revisions=True,
+        )
+        cluster = {p.source_id for p in res.pointers if p.source_id.startswith("filings/")}
+        self.assertEqual(cluster, {"filings/FINAL_annual_2025-01-01.md"})
+
+    def test_v3a_periodic_winner_group_is_protected_across_folders(self) -> None:
+        common = (
+            "Annual filing revenue outlook uses the same extensive boilerplate schedule, "
+            "risk factors, governance language, and accounting policy narrative.\n"
+        )
+        shared = (common + "Shared current addendum.\n").encode()
+        atlas = self._build_atlas({
+            "folder_a/annual_2023-01-01.md": (common + "Folder A older alpha addendum.\n").encode(),
+            "folder_a/annual_2024-01-01.md": (common + "Folder A older beta addendum.\n").encode(),
+            "folder_a/annual_2025-01-01.md": shared,
+            "folder_b/annual_2022-01-01.md": shared,
+            "folder_b/annual_2023-01-01.md": (common + "Folder B older alpha addendum.\n").encode(),
+            "folder_b/annual_2024-01-01.md": (common + "Folder B current beta addendum.\n").encode(),
+        })
+        res = atlas.orient(
+            "annual filing revenue outlook", subqueries=["final annual filing"],
+            k=6, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            max_per_source=1, dedup_revisions=True,
+        )
+        self.assertIn("folder_a/annual_2025-01-01.md", {p.source_id for p in res.pointers})
+        self.assertIn("folder_b/annual_2024-01-01.md", {p.source_id for p in res.pointers})
 
     def test_evidence_set_aggregates_later_facet_dropped_mass_and_partial(self) -> None:
         from dataclasses import replace as dc_replace
