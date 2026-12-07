@@ -39,6 +39,7 @@ class GpuTelemetry:
     vram_used_mib: float
     vram_total_mib: float
     ac_online: bool | None
+    power_missing: bool = False
 
 
 def query_ac_online() -> bool | None:
@@ -108,9 +109,11 @@ def query_gpu_telemetry(*, gpu_index: int = 0) -> GpuTelemetry:
     temp_c = float(parts[1])
     if not math.isfinite(temp_c) or temp_c <= 0.0:
         raise RuntimeError(f"Invalid non-finite/non-positive GPU temp: {temp_c!r}")
-    power_w = float(parts[2]) if parts[2] not in ("", "[N/A]", "N/A") else 0.0
+    power_missing = parts[2] in ("", "[N/A]", "N/A")
+    power_w = 0.0 if power_missing else float(parts[2])
     if not math.isfinite(power_w):
         power_w = 0.0
+        power_missing = True
     vram_used = float(parts[3])
     vram_total = float(parts[4])
     return GpuTelemetry(
@@ -122,6 +125,7 @@ def query_gpu_telemetry(*, gpu_index: int = 0) -> GpuTelemetry:
         vram_used_mib=vram_used,
         vram_total_mib=vram_total,
         ac_online=query_ac_online(),
+        power_missing=power_missing,
     )
 
 
@@ -155,6 +159,7 @@ class GpuThermalGuard:
         self.poll_interval_s = max(0.25, float(poll_interval_s))
         self.require_ac = bool(require_ac)
         self.samples: list[GpuTelemetry] = []
+        self._max_samples: int = 4096
         self.t_start: float | None = None
         self.cooldown_pauses: int = 0
         self._burst_start_idx: int = 0
@@ -174,6 +179,13 @@ class GpuThermalGuard:
                 f"GPU thermal cutoff at {label!r}: {t.temp_c:.1f}C >= {self.max_temp_c:.1f}C."
             )
 
+    def _append_sample_locked(self, t: GpuTelemetry) -> None:
+        self.samples.append(t)
+        overflow = len(self.samples) - self._max_samples
+        if overflow > 0:
+            del self.samples[:overflow]
+            self._burst_start_idx = max(0, self._burst_start_idx - overflow)
+
     def _watchdog_loop(self) -> None:
         while not self._stop_evt.wait(self.poll_interval_s):
             try:
@@ -186,7 +198,7 @@ class GpuThermalGuard:
                 except BaseException as exc:
                     err = str(exc)
                 with self._lock:
-                    self.samples.append(t)
+                    self._append_sample_locked(t)
                     if err is not None and self._trip_reason is None:
                         self._trip_reason = err
                 if err is not None:
@@ -204,7 +216,7 @@ class GpuThermalGuard:
         with self._lock:
             self._burst_start_idx = len(self.samples)
             self._burst_cooldown_start = self.cooldown_pauses
-            self.samples.append(t)
+            self._append_sample_locked(t)
             self._trip_reason = None
         self.t_start = time.perf_counter()
         self._stop_evt.clear()
@@ -250,7 +262,7 @@ class GpuThermalGuard:
             except BaseException as exc:
                 err = str(exc)
             with self._lock:
-                self.samples.append(t)
+                self._append_sample_locked(t)
                 if err is not None and self._trip_reason is None:
                     self._trip_reason = err
                 trip_after = self._trip_reason
@@ -309,10 +321,13 @@ class GpuThermalGuard:
         if not samples:
             return {"samples": 0}
         temps = [s.temp_c for s in samples]
-        watts = [s.power_w for s in samples]
+        valid_watts = [s.power_w for s in samples if not s.power_missing]
+        missing_power = len(samples) - len(valid_watts)
         vram = [s.vram_used_mib for s in samples]
         joules = 0.0
         for a, b in zip(samples, samples[1:]):
+            if a.power_missing or b.power_missing:
+                continue
             dt = max(0.0, b.timestamp - a.timestamp)
             joules += 0.5 * (a.power_w + b.power_w) * dt
         return {
@@ -322,9 +337,10 @@ class GpuThermalGuard:
             "start_temp_c": round(temps[0], 1),
             "peak_temp_c": round(max(temps), 1),
             "end_temp_c": round(temps[-1], 1),
-            "mean_power_w": round(sum(watts) / len(watts), 1),
-            "peak_power_w": round(max(watts), 1),
-            "est_gpu_joules": round(joules, 1),
+            "mean_power_w": round(sum(valid_watts) / len(valid_watts), 1) if valid_watts else None,
+            "peak_power_w": round(max(valid_watts), 1) if valid_watts else None,
+            "est_gpu_joules": round(joules, 1) if len(samples) >= 2 and missing_power == 0 else None,
+            "power_missing_samples": missing_power,
             "peak_vram_mib": round(max(vram), 1),
             "cooldown_pauses": cooldown_pauses,
             "ac_online": all(s.ac_online is True for s in samples),

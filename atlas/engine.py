@@ -14,7 +14,7 @@ signature terms (query terms excluded) form the clue for the same pinned hop-2 l
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping
 import contextlib
 import dataclasses
@@ -25,7 +25,7 @@ import math
 import re
 from pathlib import Path
 import sys
-from threading import Lock
+from threading import Event, Lock
 import time
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Sequence
@@ -553,13 +553,20 @@ class _BinaryBM25:
             scores[idx] += math.log(1.0 + (self.n - df + 0.5) / (df + 0.5)) * (k1 + 1.0) / (1.0 + norm[idx])
         return scores
 
-    def top(self, query: str, m: int, k1: float = 1.2, b: float = 0.75, *, distinct: bool = False) -> list[int]:
-        """Top-`m` unit ids; `distinct` collapses exact-sha256 copies BEFORE truncating to `m`."""
+    def top_with_scores(
+        self, query: str, m: int, k1: float = 1.2, b: float = 0.75, *, distinct: bool = False
+    ) -> tuple[list[int], np.ndarray]:
+        """Return `(top_unit_ids, raw_scores)` in one scoring pass."""
         scores = self.scores(query, k1=k1, b=b)
         hit = np.flatnonzero(scores > 0.0)
         order = hit[np.lexsort((self.active_ids[hit], -scores[hit]))]
         order = self.distinct_sha(order, m) if distinct else order[:m]
-        return [int(self.active_ids[p]) for p in order]
+        return [int(self.active_ids[p]) for p in order], scores
+
+    def top(self, query: str, m: int, k1: float = 1.2, b: float = 0.75, *, distinct: bool = False) -> list[int]:
+        """Top-`m` unit ids; `distinct` collapses exact-sha256 copies BEFORE truncating to `m`."""
+        ranked, _ = self.top_with_scores(query, m, k1=k1, b=b, distinct=distinct)
+        return ranked
 
 
 _PROSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\x85]")
@@ -1423,8 +1430,12 @@ class Atlas:
         initial_state = _capture_engine_pin(snapshot)
         self._publication = Publication(Pin(initial_state.epoch_id, 0, initial_state))
         self._bm25_lock = Lock()
-        self._bm25_cache: tuple[tuple[int, int], _BinaryBM25] | None = None
+        self._bm25_cache: tuple[_EnginePinState, _BinaryBM25] | None = None
+        self._bm25_lru: OrderedDict[int, tuple[_EnginePinState, _BinaryBM25]] = OrderedDict()
+        self._bm25_inflight: dict[int, tuple[Event, list[Any]]] = {}
         self._paths_cache: tuple[_EnginePinState, _PathIndex] | None = None
+        self._paths_lru: OrderedDict[int, tuple[_EnginePinState, _PathIndex]] = OrderedDict()
+        self._paths_inflight: dict[int, tuple[Event, list[Any]]] = {}
 
     def head(self) -> Pin[_EnginePinState]:
         """Return the currently published immutable orientation pin."""
@@ -2317,25 +2328,71 @@ class Atlas:
             encode_ms=hop2_encode_ms,
         )
 
+    def _get_or_build_pin_index(
+        self,
+        cache: OrderedDict[int, tuple[_EnginePinState, Any]],
+        inflight: dict[int, tuple[Event, list[Any]]],
+        latest_attr: str,
+        state: _EnginePinState,
+        builder: Callable[[_EnginePinState], Any],
+        *,
+        max_entries: int = 4,
+    ) -> Any:
+        """Per-pin single-flight bounded LRU cache; never holds `_bm25_lock` while building."""
+        key = id(state)
+        while True:
+            with self._bm25_lock:
+                hit = cache.get(key)
+                if hit is not None and hit[0] is state:
+                    cache.move_to_end(key)
+                    setattr(self, latest_attr, hit)
+                    return hit[1]
+                wait = inflight.get(key)
+                if wait is None:
+                    evt = Event()
+                    box: list[Any] = [None, None]  # [value, exc]
+                    inflight[key] = (evt, box)
+                    is_builder = True
+                else:
+                    evt, box = wait
+                    is_builder = False
+            if not is_builder:
+                evt.wait()
+                if box[1] is not None:
+                    raise RuntimeError("pin index build failed") from box[1]
+                if box[0] is not None:
+                    return box[0]
+                continue
+            try:
+                built = builder(state)
+                with self._bm25_lock:
+                    entry = (state, built)
+                    cache[key] = entry
+                    cache.move_to_end(key)
+                    while len(cache) > max_entries:
+                        cache.popitem(last=False)
+                    setattr(self, latest_attr, entry)
+                box[0] = built
+            except BaseException as exc:
+                box[1] = exc
+                raise
+            finally:
+                with self._bm25_lock:
+                    inflight.pop(key, None)
+                evt.set()
+            return built
+
     def _bm25_for(self, state: _EnginePinState) -> _BinaryBM25:
         """Binary BM25 index cached strictly by immutable publication pin object identity."""
-        with self._bm25_lock:  # build under the lock: concurrent callers never duplicate the build
-            cached = self._bm25_cache
-            if cached is not None and cached[0] is state:
-                return cached[1]
-            index = _BinaryBM25(state)
-            self._bm25_cache = (state, index)
-            return index
+        return self._get_or_build_pin_index(
+            self._bm25_lru, self._bm25_inflight, "_bm25_cache", state, _BinaryBM25
+        )
 
     def _paths_for(self, state: _EnginePinState) -> _PathIndex:
         """Path-prefix index cached strictly by immutable publication pin object identity."""
-        with self._bm25_lock:
-            cached = self._paths_cache
-            if cached is not None and cached[0] is state:
-                return cached[1]
-            index = _PathIndex(state)
-            self._paths_cache = (state, index)
-            return index
+        return self._get_or_build_pin_index(
+            self._paths_lru, self._paths_inflight, "_paths_cache", state, _PathIndex
+        )
 
     def _with_unlisted(self, state: _EnginePinState, result: OrientationResult) -> OrientationResult:
         """Inside the pin: up to `_MAX_UNLISTED` active sources under the census prefixes that are NOT
@@ -2506,8 +2563,7 @@ class Atlas:
             # Prompt-matched control: no dense base, residual, graph, or hop-2 work. Keep one ordinary
             # OrientationResult per facet so downstream budgets/cards/custody stay on the unified path.
             for text in texts:
-                ranked = bm25.top(text, pool, distinct=True)
-                raw_scores = bm25.scores(text)
+                ranked, raw_scores = bm25.top_with_scores(text, pool, distinct=True)
                 lexical_scores.append(raw_scores)
                 ptrs = tuple(state.pointers[u] for u in ranked)
                 scores = tuple(float(raw_scores[int(state.id_to_pos[u])]) for u in ranked)
