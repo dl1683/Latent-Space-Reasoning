@@ -125,6 +125,8 @@ class OrientationResult:
     unlisted_siblings: tuple[str, ...] = ()  # active sources under matched prefixes, not in pointers
     warnings: tuple[str, ...] = ()  # UNCOVERED_FACET | LOW_CONFIDENCE | PARTIAL_FRONTIER
     candidate_tail: tuple[str, ...] = ()  # opt-in ranked sources beyond the final pointer budget
+    uncovered_terms: tuple[dict[str, Any], ...] = ()  # high-IDF query terms absent from returned pointers
+    active_source_count: int | None = None  # pin-consistent distinct active source count
     encode_ms: float = 0.0  # initial query encoding plus any hop-2 query encoding
 
     def to_dict(self) -> dict[str, Any]:
@@ -143,6 +145,8 @@ class OrientationResult:
             out["warnings"] = list(self.warnings)
         if self.candidate_tail:
             out["candidate_tail"] = list(self.candidate_tail)
+        if self.uncovered_terms:
+            out["uncovered_terms"] = [dict(x) for x in self.uncovered_terms]
         return out
 
     def _base_dict(self) -> dict[str, Any]:
@@ -281,6 +285,7 @@ class _EnginePinState:
     src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
     src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
     raw_x: np.ndarray | _DeferredRawRows | None = _LazyRawX()
+    n_active_sources: int = 0  # pin-consistent distinct active source count, computed once at publish
 
     @property
     def n_active(self) -> int:
@@ -491,6 +496,14 @@ class _BinaryBM25:
         self.off = np.concatenate(([0], np.cumsum(self.df)))
         self.active_ids = state.active_ids
         self.vocab = state.vocab
+        # Lazy field-aware path index (0.0 ms overhead for default RRF; built once per pin for BM25F/uncovered).
+        self._state_ref = state
+        self._path_lock = Lock()
+        self._path_ready = False
+        self.path_postings: dict[str, np.ndarray] = {}
+        self.path_dl: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.path_avgdl: float = 1.0
+        self._pos_source_ids: list[str] = []
         # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes.
         if state.p_sha is not None and act.size:
             _, self.sha_group, self.sha_size = np.unique(
@@ -513,6 +526,33 @@ class _BinaryBM25:
 
             rep = max((int(p) for p in members), key=lambda p: (source_at(p), -int(act[p])))
             self.sha_canonical_pos[members] = rep
+        self.sha_canonical_pos.setflags(write=False)
+
+    def _ensure_path_index(self) -> None:
+        if self._path_ready:
+            return
+        with self._path_lock:
+            if self._path_ready:
+                return
+            state = self._state_ref
+            act = np.asarray(state.active_ids, dtype=np.int64)
+            path_post: dict[str, list[int]] = defaultdict(list)
+            path_dl = np.zeros(self.n, dtype=np.float64)
+            use_interned_sources = state.p_src is not None and bool(state.src_names)
+            pos_sids: list[str] = []
+            for pos_i in range(self.n):
+                uid_i = int(act[pos_i])
+                sid = str(state.src_names[int(state.p_src[uid_i])]) if use_interned_sources else state.pointers[uid_i].source_id
+                pos_sids.append(sid)
+                ptoks = set(tokenize_generic(sid))
+                path_dl[pos_i] = float(len(ptoks))
+                for pt in ptoks:
+                    path_post[pt].append(pos_i)
+            self.path_postings = {t: np.asarray(ps, dtype=np.int64) for t, ps in path_post.items()}
+            self.path_dl = path_dl
+            self.path_avgdl = float(path_dl.mean()) if self.n else 1.0
+            self._pos_source_ids = pos_sids
+            self._path_ready = True
         self.sha_canonical_pos.setflags(write=False)
 
     def sha_members(self, g: int) -> np.ndarray:
@@ -568,6 +608,90 @@ class _BinaryBM25:
         ranked, _ = self.top_with_scores(query, m, k1=k1, b=b, distinct=distinct)
         return ranked
 
+    def scores_bm25f(
+        self,
+        query: str,
+        *,
+        k1: float = 1.2,
+        b: float = 0.75,
+        delta: float = 0.0,
+        path_weight: float = 2.0,
+    ) -> np.ndarray:
+        """Field-aware BM25F over active body + source_id path postings with convex IDF surprise weight."""
+        out = np.zeros(self.n, dtype=np.float64)
+        q_terms = list(dict.fromkeys(tokenize_generic(query)))
+        if not q_terms or self.n == 0:
+            return out
+        self._ensure_path_index()
+        rsj_scale = max(math.log(float(self.n) + 1.0), 1.0)
+        body_norm = 1.0 - b + b * self.dl / max(self.avgdl, 1e-9)
+        path_norm = 1.0 - b + b * self.path_dl / max(self.path_avgdl, 1e-9)
+        for term in q_terms:
+            tid = self.lookup.get(term)
+            b_idx = self.post_pos[self.off[tid]: self.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
+            p_idx = self.path_postings.get(term, np.zeros(0, dtype=np.int64))
+            if b_idx.size == 0 and p_idx.size == 0:
+                continue
+            if b_idx.size and p_idx.size:
+                union_idx = np.union1d(b_idx, p_idx)
+            else:
+                union_idx = b_idx if b_idx.size else p_idx
+            df = int(union_idx.size)
+            idf = math.log(1.0 + (self.n - df + 0.5) / (df + 0.5))
+            # Smooth convex surprise weighting (1 + idf / log(N+1)): rare entities/identifiers
+            # cannot be outvoted by bags of medium-frequency boilerplate terms.
+            w_idf = idf * (1.0 + idf / rsj_scale)
+            tf_eff = np.zeros(df, dtype=np.float64)
+            if b_idx.size:
+                b_pos = np.searchsorted(union_idx, b_idx)
+                tf_eff[b_pos] += 1.0 / np.maximum(body_norm[b_idx], 1e-6)
+            if p_idx.size:
+                p_pos = np.searchsorted(union_idx, p_idx)
+                tf_eff[p_pos] += path_weight / np.maximum(path_norm[p_idx], 1e-6)
+            out[union_idx] += w_idf * (((k1 + 1.0) * tf_eff) / (k1 + tf_eff) + delta)
+        return out
+
+    def uncovered_high_idf(
+        self, query: str, covered_positions: set[int], *, max_terms: int = 3
+    ) -> tuple[dict[str, Any], ...]:
+        """Factual index fragment: high-IDF query terms present in the snapshot but absent from covered positions."""
+        if self.n == 0 or max_terms <= 0:
+            return ()
+        self._ensure_path_index()
+        df_cap = min(25, max(8, int(0.01 * self.n)))
+        hits: list[tuple[int, str, list[str]]] = []
+        safe_q = _scrub_secret_spans(query)
+        for term in dict.fromkeys(tokenize_generic(safe_q)):
+            if len(term) < 2 or _secret_like(term):
+                continue
+            tid = self.lookup.get(term)
+            b_idx = self.post_pos[self.off[tid]: self.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
+            p_idx = self.path_postings.get(term, np.zeros(0, dtype=np.int64))
+            if b_idx.size == 0 and p_idx.size == 0:
+                continue
+            union_idx = np.union1d(b_idx, p_idx) if (b_idx.size and p_idx.size) else (b_idx if b_idx.size else p_idx)
+            df = int(union_idx.size)
+            if df > df_cap:
+                continue
+            if any(int(p) in covered_positions for p in union_idx.tolist()):
+                continue
+            srcs_seen: list[str] = []
+            for p in sorted(union_idx.tolist(), key=lambda pos: (self._pos_source_ids[pos], -pos), reverse=True):
+                sid = self._pos_source_ids[p]
+                if _secret_like_path(sid):
+                    continue
+                if sid not in srcs_seen:
+                    srcs_seen.append(sid)
+                    if len(srcs_seen) >= 2:
+                        break
+            if srcs_seen:
+                hits.append((df, term, srcs_seen))
+        hits.sort(key=lambda item: (item[0], item[1]))
+        return tuple(
+            {"term": t, "df": df, "top_sources": srcs}
+            for df, t, srcs in hits[:max_terms]
+        )
+
 
 _PROSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\x85]")
 
@@ -579,14 +703,20 @@ def _esc_prose(text: str) -> str:
 
 _TERM_SHAPE = re.compile(r"[a-z][a-z_]{1,22}[a-z]")
 _HEX_RUN = re.compile(r"[0-9a-f]+")
-_SECRET_PREFIXES = ("sk_", "pk_", "rk_", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia")
+_SECRET_PREFIXES = ("sk_", "sk-", "pk_", "pk-", "rk_", "rk-", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia")
+_SECRET_PREFIX_RE = re.compile(r"(?:^|_|[^\w])(?:sk[_-]|pk[_-]|rk[_-]|ghp_|gho_|ghs_|xoxb_|xoxp_|akia)")
 
 
 def _secret_like(term: str) -> bool:
     """Credential-shaped or high-entropy: key prefixes, long hex runs, or random-looking segments."""
-    if term.startswith(_SECRET_PREFIXES):
+    low = term.lower()
+    if low.startswith(_SECRET_PREFIXES) or _SECRET_PREFIX_RE.search(low) is not None:
         return True
-    for seg in term.split("_"):
+    for seg in re.split(r"[=_/\-:.,]+", low):
+        if not seg:
+            continue
+        if seg.startswith(_SECRET_PREFIXES):
+            return True
         if len(seg) >= 8 and _HEX_RUN.fullmatch(seg):
             return True
         if len(seg) >= 10 and sum(c in "aeiouy" for c in seg) < 0.2 * len(seg):
@@ -596,6 +726,25 @@ def _secret_like(term: str) -> bool:
             entropy = -sum((cnt / n) * math.log2(cnt / n) for cnt in Counter(seg).values())
             if entropy >= 3.85:
                 return True
+    return False
+
+
+def _scrub_secret_spans(text: str) -> str:
+    """Remove whitespace-delimited credential-shaped spans BEFORE tokenization."""
+    kept = []
+    for raw_tok in text.split():
+        cleaned = raw_tok.strip(".,;:!?()[]{}<>\"'`")
+        if cleaned and _secret_like(cleaned):
+            continue
+        kept.append(raw_tok)
+    return " ".join(kept)
+
+
+def _secret_like_path(source_id: str) -> bool:
+    """True if any path segment of `source_id` looks credential-shaped."""
+    for seg in re.split(r"[/\\]+", source_id):
+        if seg and _secret_like(seg):
+            return True
     return False
 
 
@@ -825,6 +974,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             p_src=p_src,
             src_names=frozen._src_names,
             raw_x=raw_x,
+            n_active_sources=int(np.unique(p_src[active_ids]).size) if active_ids.size else 0,
         )
 
 
@@ -1756,6 +1906,7 @@ class Atlas:
                 epoch_id=pinned_epoch,
                 data_version=pinned_ver,
                 funnel=FunnelTelemetry(0, 0, 0, 0, 0.0, 0, 0, 0, dt),
+                active_source_count=state.n_active_sources,
             )
             return res
 
@@ -1856,6 +2007,7 @@ class Atlas:
                 epoch_id=pinned_epoch,
                 data_version=pinned_ver,
                 funnel=FunnelTelemetry(n_act, 0, 0, 0, 0.0, 0, 0, 0, dt),
+                active_source_count=state.n_active_sources,
             )
             return res
 
@@ -2116,6 +2268,7 @@ class Atlas:
             data_version=pinned_ver,
             funnel=funnel,
             path_census=census,
+            active_source_count=state.n_active_sources,
         )
         return result
 
@@ -2523,6 +2676,7 @@ class Atlas:
         dedup_revisions: bool = False,
         csr_tail: bool = False,
         lexical_only: bool = False,
+        fusion_mode: str = "rrf",
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -2541,10 +2695,13 @@ class Atlas:
         or clue terms."""
         if lexical_only and csr_tail:
             raise ValueError("csr_tail is not supported in lexical_only mode")
+        if fusion_mode not in ("rrf", "tail_lift"):
+            raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf' or 'tail_lift'")
         t0 = time.perf_counter()
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         texts = list(facets) if facets else [query, *subqueries]
+        tail_lift = (fusion_mode == "tail_lift") and not lexical_only
 
         def grp(u: int) -> int:
             return int(bm25.sha_group[int(state.id_to_pos[u])])
@@ -2588,6 +2745,7 @@ class Atlas:
                         state.n_active, len(ranked), len(ranked), 0, 0.0,
                         len(ranked), len(ranked), 0, 0.0,
                     ),
+                    active_source_count=state.n_active_sources,
                 ))
                 lanes.append((len(bases) - 1, {
                     uid: 1.0 / (_RRF_K + rank) for rank, uid in enumerate(ranked, start=1)
@@ -2598,16 +2756,54 @@ class Atlas:
                                   sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos, **orient_kw)
                 for i, t in enumerate(texts)
             ]
-            for i, (text, base) in enumerate(zip(texts, bases)):
-                dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
-                lists = [[int(state.active_ids[i]) for i in bm25.distinct_sha(dense_pos, pool)]]
-                if hybrid_bm25:
-                    lists.append(bm25.top(text, pool, distinct=True))
-                sc: dict[int, float] = {}
-                for ranked in lists:
-                    for rank, uid in enumerate(ranked, start=1):
-                        sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
-                lanes.append((i, sc))
+            if tail_lift:
+                # Scale-free RSJ surprise unit: log(N + 1) nats = 1 full unique-document bit-cliff,
+                # invariant to how many docs match common query words (unlike std(lex_all) which collapses
+                # when common query terms hit 60+ decoys).
+                rsj_unit = max(math.log(float(state.n_active) + 1.0), 1.0)
+                for i, (text, base) in enumerate(zip(texts, bases)):
+                    dense_all = state.z_matrix @ state.center_vector(vecs[i])
+                    d_mean = float(dense_all.mean()) if dense_all.size else 0.0
+                    d_std = max(float(dense_all.std()), 1e-6) if dense_all.size else 1.0
+                    z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
+
+                    if hybrid_bm25:
+                        lex_all = bm25.scores_bm25f(text)
+                        z_lex = np.where(lex_all > 0.0, 2.0 * (lex_all / rsj_unit), 0.0)
+                    else:
+                        lex_all = np.zeros(state.n_active, dtype=np.float64)
+                        z_lex = lex_all
+
+                    fused_all = z_lex + z_dense
+                    # Candidate union: distinct-SHA top lexical + distinct-SHA top dense + orient base pointers
+                    cand_pos_set: set[int] = set()
+                    dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
+                    if dense_pos.size:
+                        cand_pos_set.update(bm25.distinct_sha(dense_pos, pool).tolist())
+                    d_order = np.lexsort((state.active_ids, -dense_all))
+                    cand_pos_set.update(bm25.distinct_sha(d_order, pool).tolist())
+                    if hybrid_bm25:
+                        l_hit = np.flatnonzero(lex_all > 0.0)
+                        if l_hit.size:
+                            l_order = l_hit[np.lexsort((state.active_ids[l_hit], -lex_all[l_hit]))]
+                            cand_pos_set.update(bm25.distinct_sha(l_order, pool).tolist())
+                    sc_tl: dict[int, float] = {
+                        int(state.active_ids[p]): float(fused_all[p])
+                        for p in cand_pos_set
+                        if float(fused_all[p]) > 0.0
+                    }
+                    lanes.append((i, sc_tl))
+            else:
+                for i, (text, base) in enumerate(zip(texts, bases)):
+                    dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
+                    lists = [[int(state.active_ids[i]) for i in bm25.distinct_sha(dense_pos, pool)]]
+                    if hybrid_bm25:
+                        lists.append(bm25.top(text, pool, distinct=True))
+                    sc: dict[int, float] = {}
+                    for ranked in lists:
+                        for rank, uid in enumerate(ranked, start=1):
+                            sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
+                    lanes.append((i, sc))
         if residual and not lexical_only and state.n_active and bases[0].pointers:  # never after a primary abstention
             q_cent = state.center_vector(vecs[0] if q_anchor is None else q_anchor)  # whole query, never a clause
             dense = state.z_matrix @ q_cent
@@ -2686,10 +2882,18 @@ class Atlas:
             mag_all = lexical_all
         else:
             zc = np.stack([state.z_for(u) for u in cand])
-            # Magnitude for near-ties: centered dense cosine per facet text (RRF ranks alone always tie).
-            dmag = zc @ np.stack([state.center_vector(vecs[i]) for i in range(len(texts))]).T
-            mag_f = [{u: float(dmag[idx[u], i]) for u in cand} for i in range(len(texts))]
-            mag_all = {u: float(dmag[idx[u]].max()) for u in cand}
+            if tail_lift:
+                # Score-lift magnitudes keyed strictly by facet index (safe even when a facet lane is empty).
+                mag_f = [{} for _ in range(len(texts))]
+                for fi, m in merged:
+                    if fi is not None:
+                        mag_f[fi] = {u: float(m.get(u, 0.0)) for u in cand}
+                mag_all = {u: float(total[u]) for u in cand}
+            else:
+                # Magnitude for near-ties: centered dense cosine per facet text (RRF ranks alone always tie).
+                dmag = zc @ np.stack([state.center_vector(vecs[i]) for i in range(len(texts))]).T
+                mag_f = [{u: float(dmag[idx[u], i]) for u in cand} for i in range(len(texts))]
+                mag_all = {u: float(dmag[idx[u]].max()) for u in cand}
         max_cos = np.full(len(cand), -1.0)
         srcs = {u: state.pointers[u].source_id for u in cand}
         collapsed_members: set[int] = set()
@@ -2746,6 +2950,9 @@ class Atlas:
                                 u = bucket[int(candidates[candidate_i])]
                                 if not token_gate(u, bucket[last]):
                                     close[candidate_i] = False
+                                elif tail_lift and token_overlap(u, bucket[last]) < 1.0:
+                                    # Require exact token-set equality to collapse distinct-SHA revisions in tail_lift mode.
+                                    close[candidate_i] = False
                         passing = np.flatnonzero(close)
                         if not passing.size:
                             break
@@ -2782,12 +2989,14 @@ class Atlas:
                 canon_of(rep)
         selected: list[int] = []
         chosen: set[int] = set()
+        chosen_groups: set[int] = set()
         src_count: Counter[str] = Counter()
 
         def take(u: int) -> None:
             nonlocal max_cos
             selected.append(u)
             chosen.add(u)
+            chosen_groups.add(grp(u))
             src_count[srcs[u]] += 1
             if not lexical_only:
                 max_cos = np.maximum(max_cos, zc @ zc[idx[u]])
@@ -2816,6 +3025,14 @@ class Atlas:
                     return 1.0
                 if lexical_only:
                     return 0.72 if any(token_overlap(u, v) >= 0.50 for v in selected) else 1.0
+                if tail_lift:
+                    # Preserve distinct-file revision deltas (1-line flips / localized edits with distinct SHA & tokens);
+                    # only damp redundant same-source chunks or near-identical same-vocab copies.
+                    for v in selected:
+                        if float(zc[idx[u]] @ zc[idx[v]]) >= _NEAR_DUP_COS:
+                            if srcs[u] == srcs[v] or token_overlap(u, v) >= 1.0:
+                                return 0.72
+                    return 1.0
                 if not use_raw:
                     return 0.72 if max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0
                 for v in selected:
@@ -2828,7 +3045,7 @@ class Atlas:
             penalties = {
                 u: penalty(u)
                 for u in scores
-                if (u not in chosen and u not in collapsed_members
+                if (u not in chosen and grp(u) not in chosen_groups and u not in collapsed_members
                         and not (capped and not under_cap(u)))
             }
             elig = {u: scores[u] * penalties[u] for u in penalties}
@@ -2853,6 +3070,59 @@ class Atlas:
         for fi, m in merged:  # the orthogonal residual: at most ONE spare slot, never a requested facet's
             if fi is None and len(selected) < k and (u := best(m, capped=True, penalize=False)) is not None:
                 take(u)
+        # Pure information-theoretic uncovered query-term surprise reserve (tail_lift):
+        # ensures any high-IDF query term (e.g. a unique entity/identifier) not yet covered by slot 1
+        # gets guaranteed marginal coverage before filling slots with redundant common-word decoys.
+        if tail_lift and hybrid_bm25 and len(selected) < k:
+            bm25._ensure_path_index()
+            q_terms_unique = [t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query))) if len(t) >= 2 and not _secret_like(t)]
+            df_rare_cap = max(12, int(0.05 * max(bm25.n, 1)))
+            rsj_u = max(math.log(float(bm25.n) + 1.0), 1.0)
+            rare_q_posts: list[tuple[int, str, np.ndarray]] = []
+            for qt in q_terms_unique:
+                tid = bm25.lookup.get(qt)
+                b_idx = bm25.post_pos[bm25.off[tid]: bm25.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
+                p_idx = bm25.path_postings.get(qt, np.zeros(0, dtype=np.int64))
+                if b_idx.size == 0 and p_idx.size == 0:
+                    continue
+                u_idx = np.union1d(b_idx, p_idx) if (b_idx.size and p_idx.size) else (b_idx if b_idx.size else p_idx)
+                df_qt = int(u_idx.size)
+                if 1 <= df_qt <= df_rare_cap:
+                    rare_q_posts.append((df_qt, qt, u_idx))
+            rare_q_posts.sort(key=lambda x: (x[0], x[1]))
+            covered_pos = {int(state.id_to_pos[u]) for u in selected}
+            for df_qt, _qt, u_idx in rare_q_posts:
+                if len(selected) >= k:
+                    break
+                if any(int(p) in covered_pos for p in u_idx.tolist()):
+                    continue
+                # Pick directly from the actual posting positions (preserving path-only term matches!)
+                # while deduplicating by SHA group and enforcing under_cap on the returned source.
+                best_u: int | None = None
+                best_sc = -1.0
+                for p in u_idx.tolist():
+                    u_cand = int(state.active_ids[p])
+                    g_cand = grp(u_cand)
+                    if u_cand in chosen or u_cand in collapsed_members or g_cand in chosen_groups:
+                        continue
+                    srcs.setdefault(u_cand, state.pointers[u_cand].source_id)
+                    if not under_cap(u_cand):
+                        continue
+                    rep_u = group_rep(u_cand)
+                    sc_c = explicit_total.get(u_cand, explicit_total.get(rep_u, 0.0)) + math.log(1.0 + (bm25.n - df_qt + 0.5) / (df_qt + 0.5)) / rsj_u
+                    if sc_c > best_sc or (sc_c == best_sc and best_u is not None and srcs[u_cand] > srcs[best_u]):
+                        best_sc = sc_c
+                        best_u = u_cand
+                if best_u is not None:
+                    srcs.setdefault(best_u, state.pointers[best_u].source_id)
+                    canon_of(best_u)
+                    if best_u not in explicit_total:
+                        explicit_total[best_u] = best_sc
+                        total[best_u] = best_sc
+                    admit(best_u)
+                    covered_pos.add(int(state.id_to_pos[best_u]))
+                    chosen_groups.add(grp(best_u))
+
         if not lexical_only and hybrid_bm25 and k >= 2 and int(orient_kw.get("steps", 0)) > 0:
             # Zero-overlap bridge slots: candidates of a facet's dense+graph lane with NO facet term in the full
             # BM25 postings (keyword fusion buries them). dense_or_graph_score = max(centered dense cosine / the
@@ -2910,6 +3180,7 @@ class Atlas:
                 take(u)
         n_cand = len(cand)  # hop-2 admissions below extend `cand` but never the census
         clue, seeds, hop2_ids, h2_score, ranked2 = None, [], [], {}, []
+        h2_raw_scores: dict[int, float] = {}
         hop2_encode_ms = 0.0
         # hop2_quota_eff: never more than k - 1 (hop-1 keeps a slot) nor more than the spare slots left
         q2 = (min(int(hop2_quota), max(0, k - 1), max(0, k - len(selected)))
@@ -2924,45 +3195,106 @@ class Atlas:
                 c = group_rep(p.unit_id)
                 if c not in seeds and c not in collapsed_members:
                     seeds.append(c)
-            clue = clean_clue(signature_clue(state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms))
-            if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
-                text2 = hop2_query(query, clue)
-                _, lookup2 = self._two_hop_lookups(
-                    k=k, n_seeds=int(orient_kw["n_seeds"]), hop2_quota=q2,
-                    **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
-                )
-                encode_t0 = time.perf_counter()
-                text2_vec = self.encoder.encode_queries([text2])[0]
-                hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
-                if collapsed_members:
-                    collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
-                    collapsed_all_units: set[int] = set(state.active_ids[np.isin(bm25.sha_group, collapsed_groups)].tolist())
-                else:
-                    collapsed_all_units = set()
-                hop2 = self._orient_once(text2, text2_vec, state,
-                                         max_per_source=max_per_source, sha_group=bm25.sha_group,
-                                         sha_canonical_pos=sha_canonical_pos,
-                                         exclude_units=collapsed_all_units, **lookup2)
-                for p in hop2.pointers:
-                    c = group_rep(p.unit_id)
-                    if c not in collapsed_members and c not in ranked2:
-                        ranked2.append(c)
-                seed_set = set(seeds)
-                ranked2 = [
-                    c for c in ranked2
-                    if c not in chosen and c not in seed_set and c not in collapsed_members
-                ]
-                # Under-cap hop-2 candidates first; over-cap hop-2 waits until AFTER ordinary in-cap fill.
-                for rank, c in enumerate(ranked2, start=1):
-                    if len(hop2_ids) >= q2:
-                        break
-                    srcs.setdefault(c, state.pointers[c].source_id)
-                    if c in chosen or not under_cap(c):
+            if tail_lift:
+                # Focus Hop-2 seeds on top-2 highest-signal selected units (not 6 noisy decoys!),
+                # taking the rarest non-query bridge anchors per seed scored by BM25F+ + dense tail-lift!
+                tl_seeds = list(selected[: min(int(hop1_seeds), 3)])
+                q_tok_set = set(tokenize_generic(query))
+                df_cap_h2 = max(12, int(0.05 * max(bm25.n, 1)))
+                anchor_terms: list[tuple[int, str]] = []
+                seen_anc: set[str] = set()
+                for su in tl_seeds:
+                    t_arr = state.token_ids_for(su)
+                    if t_arr is None:
                         continue
-                    canon_of(c)
-                    admit(c)
-                    hop2_ids.append(c)
-                    h2_score[c] = 1.0 / (_RRF_K + rank)
+                    seed_anc: list[tuple[int, str]] = []
+                    for tid_i in t_arr.tolist():
+                        term_s = str(bm25.vocab[tid_i])
+                        if term_s in seen_anc or term_s in q_tok_set or len(term_s) < 3 or _secret_like(term_s):
+                            continue
+                        df_i = int(bm25.df[tid_i])
+                        if 2 <= df_i <= df_cap_h2:
+                            seed_anc.append((df_i, term_s))
+                    seed_anc.sort(key=lambda x: (x[0], x[1]))
+                    for df_i, term_s in seed_anc[: max(2, int(sig_terms) // max(len(tl_seeds), 1))]:
+                        if term_s not in seen_anc:
+                            seen_anc.add(term_s)
+                            anchor_terms.append((df_i, term_s))
+                anchor_terms.sort(key=lambda x: (x[0], x[1]))
+                clue = " ".join(t for _, t in anchor_terms[: max(int(sig_terms), 0)])
+                if clue:
+                    rsj_u_h2 = max(math.log(float(bm25.n) + 1.0), 1.0)
+                    text2 = hop2_query(query, clue)
+                    encode_t0 = time.perf_counter()
+                    text2_vec = self.encoder.encode_queries([text2])[0]
+                    hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+                    h2_lex = bm25.scores_bm25f(clue)
+                    z_h2_lex = np.where(h2_lex > 0.0, 2.0 * (h2_lex / rsj_u_h2), 0.0)
+                    h2_den = state.z_matrix @ state.center_vector(text2_vec)
+                    hd_m = float(h2_den.mean()) if h2_den.size else 0.0
+                    hd_s = max(float(h2_den.std()), 1e-6) if h2_den.size else 1.0
+                    z_h2_den = np.maximum(0.0, (h2_den - hd_m) / hd_s)
+                    h2_fused = z_h2_lex + 0.5 * z_h2_den
+                    h2_order = np.lexsort((state.active_ids, -h2_fused))
+                    seed_set = set(tl_seeds)
+                    for pos_i in bm25.distinct_sha(h2_order, max(pool, q2 * 4)).tolist():
+                        c = group_rep(int(state.active_ids[pos_i]))
+                        if c in chosen or grp(c) in chosen_groups or c in seed_set or c in collapsed_members or c in h2_raw_scores:
+                            continue
+                        if float(h2_fused[pos_i]) <= 0.0:
+                            continue
+                        ranked2.append(c)
+                        h2_raw_scores[c] = float(h2_fused[pos_i])
+                    for c in ranked2:
+                        if len(hop2_ids) >= q2:
+                            break
+                        srcs.setdefault(c, state.pointers[c].source_id)
+                        if c in chosen or grp(c) in chosen_groups or not under_cap(c):
+                            continue
+                        canon_of(c)
+                        admit(c)
+                        hop2_ids.append(c)
+                        h2_score[c] = h2_raw_scores[c]
+            else:
+                clue = clean_clue(signature_clue(state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms))
+                if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
+                    text2 = hop2_query(query, clue)
+                    _, lookup2 = self._two_hop_lookups(
+                        k=k, n_seeds=int(orient_kw["n_seeds"]), hop2_quota=q2,
+                        **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
+                    )
+                    encode_t0 = time.perf_counter()
+                    text2_vec = self.encoder.encode_queries([text2])[0]
+                    hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
+                    if collapsed_members:
+                        collapsed_groups = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
+                        collapsed_all_units: set[int] = set(state.active_ids[np.isin(bm25.sha_group, collapsed_groups)].tolist())
+                    else:
+                        collapsed_all_units = set()
+                    hop2 = self._orient_once(text2, text2_vec, state,
+                                             max_per_source=max_per_source, sha_group=bm25.sha_group,
+                                             sha_canonical_pos=sha_canonical_pos,
+                                             exclude_units=collapsed_all_units, **lookup2)
+                    for p in hop2.pointers:
+                        c = group_rep(p.unit_id)
+                        if c not in collapsed_members and c not in ranked2:
+                            ranked2.append(c)
+                    seed_set = set(seeds)
+                    ranked2 = [
+                        c for c in ranked2
+                        if c not in chosen and grp(c) not in chosen_groups and c not in seed_set and c not in collapsed_members
+                    ]
+                    # Under-cap hop-2 candidates first; over-cap hop-2 waits until AFTER ordinary in-cap fill.
+                    for rank, c in enumerate(ranked2, start=1):
+                        if len(hop2_ids) >= q2:
+                            break
+                        srcs.setdefault(c, state.pointers[c].source_id)
+                        if c in chosen or grp(c) in chosen_groups or not under_cap(c):
+                            continue
+                        canon_of(c)
+                        admit(c)
+                        hop2_ids.append(c)
+                        h2_score[c] = 1.0 / (_RRF_K + rank)
         if dedup_revisions and len(explicit_merged) >= 2:
             facet_lanes: dict[int, list[int]] = {}
             for fi, m in explicit_merged:
@@ -2984,7 +3316,7 @@ class Atlas:
                     while lane_pos[fi] < len(lane):
                         u = lane[lane_pos[fi]]
                         lane_pos[fi] += 1
-                        if u in chosen or u in collapsed_members or not under_cap(u):
+                        if u in chosen or grp(u) in chosen_groups or u in collapsed_members or not under_cap(u):
                             continue
                         take(u)
                         progressed = True
@@ -3000,12 +3332,12 @@ class Atlas:
                 if len(hop2_ids) >= q2 or len(selected) >= k:
                     break
                 srcs.setdefault(c, state.pointers[c].source_id)
-                if c in chosen or c in collapsed_members:
+                if c in chosen or grp(c) in chosen_groups or c in collapsed_members:
                     continue
                 canon_of(c)
                 admit(c)
                 hop2_ids.append(c)
-                h2_score[c] = 1.0 / (_RRF_K + rank)
+                h2_score[c] = h2_raw_scores[c] if (tail_lift and c in h2_raw_scores) else (1.0 / (_RRF_K + rank))
         while len(selected) < k and (u := best(explicit_total, capped=False)) is not None:
             take(u)  # soft cap: over-cap candidates only fill leftover slots
 
@@ -3235,6 +3567,10 @@ class Atlas:
             sig_kw = {"latent_clue": clue, "hop2_added": len(hop2_ids)}
             text += (f" Signature 2-hop ({len(seeds)} hop-1 units): added {len(hop2_ids)} new hop-2 span(s)."
                      if clue else " SIG_2HOP_NO_CLUE: no hop-2 lookup ran.")
+        uncov_terms = (
+            bm25.uncovered_high_idf(query, {int(state.id_to_pos[u]) for u in final})
+            if tail_lift else ()
+        )
         return replace(
             bases[0],
             query=query,
@@ -3260,6 +3596,8 @@ class Atlas:
             pointer_terms=tuple(self._signature_terms(state, bm25, u) for u in final),
             pointer_dup_counts=tuple(dup_counts.get(u, 0) for u in final),
             candidate_tail=candidate_tail,
+            uncovered_terms=uncov_terms,
+            active_source_count=state.n_active_sources,
         )
 
     def orient(
@@ -3294,6 +3632,7 @@ class Atlas:
         dedup_revisions: bool = False,
         csr_tail: bool = False,
         lexical_only: bool = False,
+        fusion_mode: str = "rrf",
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -3412,7 +3751,7 @@ class Atlas:
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds,
                 hop2_quota=0 if lexical_only else hop2_quota, sig_terms=sig_terms,
                 tail_sources=tail_sources, dedup_revisions=dedup_revisions, csr_tail=csr_tail,
-                lexical_only=lexical_only,
+                lexical_only=lexical_only, fusion_mode=fusion_mode,
             )
         elif deep:
             store = self._tier1_store()
@@ -3518,6 +3857,7 @@ class Atlas:
                     total_route_ms if route_recorded else max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
                 ),
                 encode_ms=encode_ms,
+                active_source_count=state.n_active_sources,
             ))  # churn: no cartography (nothing from an unaccepted pin is released)
         result = replace(
             read.value,

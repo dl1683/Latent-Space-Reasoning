@@ -2457,5 +2457,139 @@ class McpDefaultsTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"]["required"], ["query"])
 
 
+class TailLiftAndBitterLessonTests(unittest.TestCase):
+    """Covers tail_lift BM25F fusion, rare-anchor 2-hop, uncovered_terms, and zero-prescription MCP mode."""
+
+    def _build_atlas(self, files: dict[str, bytes]) -> Atlas:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, raw in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw)
+            return Atlas.build_directory(root, encoder=HashingEncoder(dim=256))
+
+    def test_tail_lift_recovers_rare_2hop_and_one_line_flip_and_withdrawal(self) -> None:
+        files: dict[str, bytes] = {
+            f"decoys/note_{i:02d}.md": (
+                f"Subsystem{i:02d} settlement throughput benchmark record alpha_group_{i % 5} topic_{i * 7}.\n"
+            ).encode()
+            for i in range(25)
+        }
+        files["registry/alpha.md"] = b"Project AlphaX9 routes all traffic through BridgeKestrel9.\n"
+        files["rules/kestrel.md"] = b"Engine BridgeKestrel9 permits 750 units per minute.\n"
+        common = "Scope: HeliosZeta pipeline telemetry, audit logs, TLS 1.3 encryption, and 90-day retention.\n" * 4
+        files["rev/helios_2025.md"] = (common + "External exports for HeliosZeta are ALLOWED up to $5M.\n").encode()
+        files["rev/helios_2026.md"] = (common + "External exports for HeliosZeta are PROHIBITED ($0).\n").encode()
+        atlas = self._build_atlas(files)
+
+        res_no2 = atlas.orient(
+            "What settlement throughput applies to Project AlphaX9?",
+            k=4, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=False, max_per_source=1, fusion_mode="tail_lift",
+        )
+        res2 = atlas.orient(
+            "What settlement throughput applies to Project AlphaX9?",
+            k=4, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=True, max_per_source=1, fusion_mode="tail_lift",
+        )
+        self.assertIn("registry/alpha.md", {p.source_id for p in res2.pointers})
+        self.assertIn("rules/kestrel.md", {p.source_id for p in res2.pointers})
+        role_map = {p.source_id: r for p, r in zip(res2.pointers, res2.pointer_roles)}
+        self.assertEqual(role_map["rules/kestrel.md"], "hop2")
+        self.assertNotIn("rules/kestrel.md", {p.source_id for p in res_no2.pointers})
+
+        # Empty-facet safety under tail_lift (must never raise IndexError)
+        res_empty_f = atlas.orient(
+            "zzzznonexistenttoken999",
+            subqueries=["HeliosZeta"],
+            k=4, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+        )
+        self.assertIn("rev/helios_2026.md", {p.source_id for p in res_empty_f.pointers})
+
+        res_flip = atlas.orient(
+            "Are external exports allowed for HeliosZeta?",
+            k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True, dedup_revisions=True,
+            max_per_source=2, fusion_mode="tail_lift",
+        )
+        srcs_f = {p.source_id for p in res_flip.pointers}
+        self.assertIn("rev/helios_2025.md", srcs_f)
+        self.assertIn("rev/helios_2026.md", srcs_f)
+
+        atlas.maintain(withdraw_sources=["rules/kestrel.md"])
+        res_wd = atlas.orient(
+            "BridgeKestrel9 Project AlphaX9 token=sk-live-deadbeef1234567890",
+            k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True, max_per_source=2, fusion_mode="tail_lift",
+        )
+        self.assertNotIn("rules/kestrel.md", {p.source_id for p in res_wd.pointers})
+        for u in res_wd.uncovered_terms:
+            self.assertNotIn("rules/kestrel.md", u.get("top_sources", ()))
+            self.assertFalse(str(u["term"]).startswith(("sk", "deadbeef")))
+        # Embedded credential-bearing path must also be filtered from diagnostics
+        from atlas.engine import _secret_like_path, _scrub_secret_spans
+        self.assertTrue(_secret_like_path("notes/report_sk-live-example.md"))
+        self.assertNotIn("sk-live", _scrub_secret_spans("check token=sk-live-example now"))
+
+        # Exact-SHA group admitted by rare-term reserve must not also admit its canonical alias
+        shared_body = b"Shared billing ledger entry for cobalt cluster nine.\n"
+        atlas_sha = self._build_atlas({
+            "z_canonical/ledger.md": shared_body,
+            "a_alias/PathOnlyZircon77.md": shared_body,
+            "notes/other.md": b"General architecture overview.\n",
+        })
+        res_sha = atlas_sha.orient(
+            "PathOnlyZircon77 cobalt ledger",
+            k=4, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", max_per_source=2,
+        )
+        shas = [p.sha256 for p in res_sha.pointers]
+        self.assertEqual(len(shas), len(set(shas)), f"Duplicate SHA returned: {[p.source_id for p in res_sha.pointers]}")
+        # Plain orient() must also carry pin-consistent active_source_count
+        res_plain = atlas_sha.orient("cobalt ledger", k=2, evidence_set=False)
+        self.assertEqual(res_plain.active_source_count, 3)
+
+    def test_bitter_lesson_mcp_is_zero_prescription_and_factual(self) -> None:
+        files = {
+            "policies/DIFFUSION_SPEND_POLICY_DECISION.md": b"Diffusion training cap is $14.2M.\n",
+            "notes/general_a.md": b"Quarterly review of cloud infrastructure and storage tiers.\n",
+            "notes/general_b.md": b"Team scheduling and onboarding documentation.\n",
+        }
+        atlas = self._build_atlas(files)
+        srv = OrientServer(
+            atlas, default_k=1, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", bitter_lesson=True, output_style="compact_facts",
+        )
+        listed = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
+        desc = listed["description"]
+        self.assertIn("3 files", desc)
+        self.assertIn("zero live disk reads", desc)
+        for forbidden in ("offset=", "never full-Read", "call atlas_orient", "check unlisted", "In Claude Code", "Preserve pointer"):
+            self.assertNotIn(forbidden, desc)
+        self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["k", "query"])
+
+        out = srv.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
+        self.assertFalse(out["isError"])
+        sc, txt = out["structuredContent"], out["content"][0]["text"]
+        self.assertEqual(sc["snapshot"]["n_sources"], 3)
+        self.assertTrue(sc["snapshot"]["top_k_only"])
+        self.assertFalse(sc["snapshot"]["live_disk"])
+        self.assertNotIn("warnings", sc)
+        self.assertNotIn("check unlisted", txt)
+        self.assertEqual(len(sc["pointers"]), 1)
+        self.assertIn("span_bytes", sc["pointers"][0])
+
+        srv_ff = OrientServer(
+            atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", bitter_lesson=True, output_style="free_form",
+        )
+        out_ff = srv_ff.call_orient({"query": "diffusion", "k": 2})
+        self.assertIn("orientation_text", out_ff["structuredContent"])
+
+        srv_po = OrientServer(
+            atlas, default_k=1, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", bitter_lesson=True, output_style="pointers_only",
+        )
+        out_po = srv_po.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
+        self.assertNotIn("uncovered_terms", out_po["structuredContent"])
+        self.assertNotIn("orientation_text", out_po["structuredContent"])
+
+
 if __name__ == "__main__":
     unittest.main()

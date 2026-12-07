@@ -113,7 +113,7 @@ class AtlasBackend:
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
         evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
-        csr_tail: bool = False, lexical_only: bool = False,
+        csr_tail: bool = False, lexical_only: bool = False, fusion_mode: str = "rrf",
     ) -> None:
         self.atlas = atlas
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
@@ -122,13 +122,20 @@ class AtlasBackend:
         self.dedup_revisions = bool(dedup_revisions)
         self.csr_tail = bool(csr_tail)
         self.lexical_only = bool(lexical_only)
+        self.fusion_mode = str(fusion_mode)
+        if self.fusion_mode not in ("rrf", "tail_lift"):
+            raise ValueError(f"Unsupported fusion_mode={self.fusion_mode!r}")
         self.tail_sources = int(tail_sources)
         if self.tail_sources < 0:
             raise ValueError("tail_sources must be >= 0")
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
-        self.name = "tier0_lexical" if self.lexical_only else "tier0_signature" if sig_2hop else "tier0_structural"
+        self.name = (
+            "tier0_lexical" if self.lexical_only
+            else ("tier0_tail_lift" if self.fusion_mode == "tail_lift"
+                  else ("tier0_signature" if sig_2hop else "tier0_structural"))
+        )
 
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
@@ -146,6 +153,8 @@ class AtlasBackend:
             extra["csr_tail"] = True
         if self.lexical_only:
             extra["lexical_only"] = True
+        if self.fusion_mode != "rrf":
+            extra["fusion_mode"] = self.fusion_mode
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
             query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
@@ -219,10 +228,17 @@ class OrientServer:
         compact: bool = False,
         csr_tail: bool = False,
         lexical_only: bool = False,
+        fusion_mode: str = "rrf",
+        bitter_lesson: bool = False,
+        output_style: str = "compact_facts",
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
         self.compact = bool(compact)
+        self.bitter_lesson = bool(bitter_lesson)
+        self.output_style = str(output_style)
+        if self.output_style not in ("compact_facts", "free_form", "pointers_only"):
+            raise ValueError(f"Unsupported output_style={self.output_style!r}")
         self._receipt_lock = threading.Lock()
         # Serializes backend inference only (warm daemon: one CPU orient at a time); never held
         # across receipt writing or socket I/O. Waiters give up after orient_wait_s.
@@ -231,7 +247,7 @@ class OrientServer:
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
-            csr_tail=csr_tail, lexical_only=lexical_only,
+            csr_tail=csr_tail, lexical_only=lexical_only, fusion_mode=fusion_mode,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -411,7 +427,8 @@ class OrientServer:
         use_subs = bool(subs) and bool(getattr(self.backend, "supports_subqueries", False))
         extra = {"subqueries": subs} if use_subs else {}
         if not self._orient_lock.acquire(timeout=self.orient_wait_s):
-            return {"content": [{"type": "text", "text": BUSY_TEXT}], "isError": True}
+            busy = "atlas_orient busy: inference queue timeout" if self.bitter_lesson else BUSY_TEXT
+            return {"content": [{"type": "text", "text": busy}], "isError": True}
         try:
             t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
             call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
@@ -508,6 +525,57 @@ class OrientServer:
             payload["pointer_dup_counts"] = dups
         if subs:
             payload["subqueries_applied"] = use_subs
+        if self.bitter_lesson:
+            n_units = int(funnel.get("n_active_units", int(self.atlas.snapshot._n_active)))
+            pin_n_src = getattr(res, "active_source_count", None)
+            n_sources = int(pin_n_src) if pin_n_src is not None else sum(
+                1 for u in self.atlas.snapshot.source_to_units.values() if u
+            )
+            bl_pointers = []
+            for p in pointers:
+                span_bytes = max(0, int(p["byte_end"]) - int(p["byte_start"]))
+                item: dict[str, Any] = {
+                    "source_id": p["source_id"],
+                    "byte_start": p["byte_start"],
+                    "byte_end": p["byte_end"],
+                    "span_bytes": span_bytes,
+                    "sha256": p["sha256"],
+                    "epoch_id": p["epoch_id"],
+                    "data_version": p["data_version"],
+                }
+                if "line_start" in p:
+                    item["line_start"], item["line_end"] = p["line_start"], p["line_end"]
+                if p.get("sibling_sources"):
+                    item["siblings"] = list(p["sibling_sources"])[:3]
+                bl_pointers.append(item)
+            bl_payload: dict[str, Any] = {
+                "pointers": bl_pointers,
+                "snapshot": {
+                    "epoch_id": d["epoch_id"],
+                    "data_version": d["data_version"],
+                    "n_sources": n_sources,
+                    "n_units": n_units,
+                    "partial": partial,
+                    "top_k_only": True,
+                    "live_disk": False,
+                },
+            }
+            uncov = list(getattr(res, "uncovered_terms", ()) or ())
+            if self.output_style != "pointers_only" and uncov:
+                bl_payload["uncovered_terms"] = [
+                    {"term": str(x["term"]), "df": int(x["df"]), "top_sources": list(x.get("top_sources", ()))}
+                    for x in uncov
+                ]
+            if self.output_style == "free_form":
+                unique_srcs = list(dict.fromkeys(p["source_id"] for p in bl_pointers))
+                fact_bits = [f"{len(bl_pointers)} spans across {len(unique_srcs)} files in snapshot e{d['epoch_id']}.v{d['data_version']}"]
+                if uncov:
+                    fact_bits.append(f"{len(uncov)} high-IDF query term(s) absent from top-k")
+                if partial:
+                    fact_bits.append("partial frontier")
+                bl_payload["orientation_text"] = "; ".join(fact_bits) + "."
+            bl_text = json.dumps(bl_payload, ensure_ascii=False, separators=(",", ":"))
+            return {"content": [{"type": "text", "text": bl_text}], "structuredContent": bl_payload, "isError": False}
         if self.compact:
             compact_pointers = []
             for p in pointers:
@@ -610,12 +678,45 @@ class OrientServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                schema = SCHEMA
-                if not getattr(self.backend, "supports_subqueries", False):  # never advertise what is ignored
-                    schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items()
-                                                       if k != "subqueries"}}
-                desc = DESCRIPTION if schema is SCHEMA else DESCRIPTION.replace(SUBQUERIES_HINT, "")
-                result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
+                if self.bitter_lesson:
+                    snap = self.atlas.snapshot
+                    n_sources = sum(1 for u in snap.source_to_units.values() if u)
+                    n_units = int(snap._n_active)
+                    schema = {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS,
+                                      "description": "Query string over the indexed corpus snapshot."},
+                            "k": {"type": "integer", "minimum": 1, "maximum": MAX_K,
+                                  "description": "Maximum number of spans to return."},
+                        },
+                        "required": ["query"],
+                    }
+                    if self.output_style == "pointers_only":
+                        returns_desc = "Returns top-k hash-pinned source spans and snapshot metadata."
+                    elif self.output_style == "free_form":
+                        returns_desc = (
+                            "Returns top-k hash-pinned source spans, corpus-index facts "
+                            "(uncovered rare query terms, sibling copies), and a brief factual orientation note."
+                        )
+                    else:
+                        returns_desc = (
+                            "Returns top-k hash-pinned source spans and corpus-index facts "
+                            "(uncovered rare query terms, sibling copies)."
+                        )
+                    desc = (
+                        f"Read-only local latent snapshot ({n_sources} files, {n_units} spans, "
+                        f"epoch {int(snap.epoch_id)}.v{int(snap.data_version)}; zero live disk reads). "
+                        f"{returns_desc} Non-exhaustive; does not reflect unsaved disk edits."
+                    )
+                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
+                else:
+                    schema = SCHEMA
+                    if not getattr(self.backend, "supports_subqueries", False):  # never advertise what is ignored
+                        schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items()
+                                                           if k != "subqueries"}}
+                    desc = DESCRIPTION if schema is SCHEMA else DESCRIPTION.replace(SUBQUERIES_HINT, "")
+                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
             elif method == "tools/call":
                 if not isinstance(params, dict) or params.get("name") != TOOL:
                     raise RpcError(-32601, f"Tool not found: {params.get('name') if isinstance(params, dict) else None}")
@@ -900,6 +1001,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tail-sources", type=int, default=0, help="ranked additional sources (Tier-0 evidence-set only)")
     ap.add_argument("--dedup-revisions", action="store_true", help="collapse revision clusters and balance facets (Tier-0 only)")
     ap.add_argument("--csr-tail", action="store_true", help="blend a one-hop token-CSR frontier into the source tail")
+    ap.add_argument("--fusion-mode", default="rrf", choices=("rrf", "tail_lift"),
+                    help="Tier-0 evidence-set fusion mode (rrf or tail_lift with BM25F + rare-anchor 2-hop)")
+    ap.add_argument("--bitter-lesson", action="store_true",
+                    help="zero-prescription factual MCP description and lean diagnostic payload")
+    ap.add_argument("--output-style", default="compact_facts", choices=("compact_facts", "free_form", "pointers_only"),
+                    help="payload style for --bitter-lesson mode")
     ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
@@ -980,7 +1087,8 @@ def main(argv: list[str] | None = None) -> int:
         hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
         evidence_set=args.evidence_set, tail_sources=args.tail_sources,
         dedup_revisions=args.dedup_revisions, compact=args.compact, csr_tail=args.csr_tail,
-        lexical_only=args.bm25_only,
+        lexical_only=args.bm25_only, fusion_mode=args.fusion_mode,
+        bitter_lesson=args.bitter_lesson, output_style=args.output_style,
     )
     if args.serve_tcp:
         if not args.bm25_only:
