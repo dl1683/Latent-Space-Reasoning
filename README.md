@@ -73,10 +73,11 @@ Every benchmark compares **Vanilla `<Harness>`** head-to-head against **`<Harnes
 
 ## Honest Scope & Known Sharp Edges
 
+- **Current capability boundary:** Atlas is a persistent local orientation and source-navigation component, not yet a jointly encoded writable latent world with a model-native recurrent reader. The benchmark measures the downstream harness with native source access, not text-free latent reasoning.
 - **Best fit today:** Medium-to-large corpora (**hundreds to thousands of files**, long filings/docs, monorepos, non-Git document collections) where blind `Grep`/`Glob`/shell exploration burns turns and context tokens.
 - **Small Git repos (<200 files):** In a 175-file 2-commit Git test with full shell access, frontier agents rationally used `git diff HEAD~1` instead of MCP search (`1/4` Claude, `0/4` Antigravity, `2/4` Codex — though when Codex did call Atlas it still cut tokens `-33.6% / -39.5%`).
 - **Active next upgrades:**
-  - **Claude Code OOD quality:** Forensic analysis of V3a's ServiceNow misses traced them to distant sections inside 5,000-line filings and semicolon-packed dual-facet queries; **V3c** (restored optional `subqueries`, structural natural-clause faceting, vectorized diminishing-returns `hot_bands`) directly targets both and is undergoing live dual-order verification.
+  - **V3c targeted repair verification (Corpus B, 8 paired tasks per harness):** [Dual-order receipt #7493807879](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7493807879): Antigravity 101.0 → 101.5 judge points (3W–5L), −24.0% tokens, −12.9% estimated cost; Claude Code 102.5 → 94.0 points (2W–6L), −14.0% tokens, −13.1% billed cost. These tasks informed V3c through V3a failure analysis ([#7490921349](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7490921349)); this is targeted regression verification, not an independent V3c generalization test. Claude quality remains unresolved. A disjoint panel is needed; dual-order judging mitigates order bias but does not establish statistical parity.
   - **Literal/number tokenizer (Gate 2):** Current `tokenize_generic` drops short decimals (`$4.2B`), negation (`not`, `down`), and non-ASCII from BM25 postings (dense embeddings still capture them); dual-lane literal + normalized tokenization is queued next.
 
 ---
