@@ -6,9 +6,14 @@ prose, source code, personal logs, configs, and regulatory filings.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import hashlib
+import os
+from pathlib import Path
 import re
-from typing import Iterable
+import stat
+import sys
+from typing import Any, BinaryIO, Iterable
 
 # Minimal domain-agnostic function-word stoplist for rare-term sparse signatures.
 _STOPWORDS = frozenset(
@@ -200,6 +205,169 @@ _IGNORE_DIRS = (
 )
 
 
+_WIN_EXTENDED_UNC, _WIN_EXTENDED = "\\\\?\\UNC\\", "\\\\?\\"
+_FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, _OPEN_EXISTING = 0x80, 0x7, 3
+_FILE_FLAG_BACKUP_SEMANTICS, _FILE_FLAG_OPEN_REPARSE_POINT = 0x02000000, 0x00200000
+_FILE_ATTRIBUTE_DIRECTORY, _FILE_ATTRIBUTE_REPARSE_POINT = 0x10, 0x400
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel32() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _win_final_path(handle: int) -> Path:
+    """GetFinalPathNameByHandleW on an open Windows handle, extended-length prefix removed."""
+    import ctypes
+
+    k32, size = _kernel32(), 512
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        n = k32.GetFinalPathNameByHandleW(handle, buf, size, 0)
+        if n == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if n < size:
+            break
+        size = n + 1  # short buffer: n is the required size
+    final = buf.value
+    if final.startswith(_WIN_EXTENDED_UNC):
+        final = "\\\\" + final[len(_WIN_EXTENDED_UNC):]
+    elif final.startswith(_WIN_EXTENDED):
+        final = final[len(_WIN_EXTENDED):]
+    return Path(final)
+
+
+def _canonical_handle_path(fd: int) -> Path:
+    """Kernel-reported canonical path of an OPEN file descriptor (never a pathname re-resolution).
+
+    Windows: GetFinalPathNameByHandleW on the descriptor's OS handle. Linux: /proc/self/fd
+    (a deleted or anonymous target fails closed). macOS: fcntl F_GETPATH. Raises OSError when
+    no handle-bound verifier is available, so callers fail closed instead of trusting a path."""
+    if os.name == "nt":
+        import msvcrt
+
+        return _win_final_path(msvcrt.get_osfhandle(fd))
+    if sys.platform.startswith("linux"):
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        if target.endswith(" (deleted)") or not target.startswith("/"):
+            raise OSError(f"handle-bound canonical path unavailable for {target!r}")
+        return Path(target)
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+        return Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+    raise OSError("handle-bound canonical path verification unavailable")
+
+
+def _canonical_dir_path(path: str | Path) -> Path:
+    """Kernel-reported canonical path of a directory opened without following a final
+    symlink/junction; a reparse point or symlink at `path` is rejected (OSError)."""
+    if os.name == "nt":
+        import ctypes
+
+        k32 = _kernel32()
+        handle = k32.CreateFileW(str(path), _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+                                 _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            info = (ctypes.c_uint32 * 13)()  # BY_HANDLE_FILE_INFORMATION; [0] = dwFileAttributes
+            if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if info[0] & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(f"{path} is a reparse point (symlink/junction)")
+            if not info[0] & _FILE_ATTRIBUTE_DIRECTORY:
+                raise NotADirectoryError(f"{path} is not a directory")
+            return _win_final_path(handle)
+        finally:
+            k32.CloseHandle(handle)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        return _canonical_handle_path(fd)
+    finally:
+        os.close(fd)
+
+
+class CustodyViolationError(OSError):
+    """A handle-bound custody check failed (handle outside the root, inside an exclude, or no
+    handle verifier). Never a transient read error: callers abort before any side effect."""
+
+
+def _within(path: Path, root: Path) -> bool:
+    """Case-preserving path containment (never folds case on case-sensitive NTFS dirs)."""
+    p_parts, r_parts = path.parts, root.parts
+    return len(p_parts) >= len(r_parts) and p_parts[:len(r_parts)] == r_parts
+
+
+def _is_link_or_junction(p: str | Path) -> bool:
+    """Symlink or Windows junction; without `os.path.isjunction` (Python < 3.12) Windows falls
+    back to the lstat reparse-point attribute (fail closed: every reparse point is a link)."""
+    if os.path.islink(p):
+        return True
+    if hasattr(os.path, "isjunction"):
+        return os.path.isjunction(p)
+    if os.name == "nt":
+        try:
+            attrs = getattr(os.lstat(p), "st_file_attributes", 0)
+        except OSError:
+            return False
+        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT))
+    return False
+
+
+def _open_handle_bound(path: str | Path) -> tuple[BinaryIO, os.stat_result, Path]:
+    """Open `path` read-only ONCE (no final-symlink follow, non-blocking on POSIX so a FIFO swap
+    can never block before `fstat`) and return `(stream, fstat, kernel canonical path)` of THAT
+    handle; non-regular files are rejected. Callers verify the canonical path before reading a
+    single byte from `stream`. An unavailable handle verifier raises `CustodyViolationError`."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if os.name != "nt":
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    stream = os.fdopen(os.open(path, flags), "rb")
+    try:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        try:
+            actual = _canonical_handle_path(stream.fileno())
+        except CustodyViolationError:
+            raise
+        except OSError as exc:
+            raise CustodyViolationError(f"handle-bound verification unavailable for {path}: {exc}") from exc
+        return stream, st, actual
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _read_scanned_file(path: Path, root: Path, excludes: tuple[Path, ...], max_file_bytes: int) -> bytes | None:
+    """Handle-bound scanner read: None = oversized (policy exclusion, never read); OSError for a
+    non-regular file; `CustodyViolationError` when the opened handle is not strictly inside
+    `root` and outside every exclude, or cannot be verified."""
+    stream, st, actual = _open_handle_bound(path)
+    with stream:
+        if str(actual) == str(root) or not _within(actual, root) or any(_within(actual, e) for e in excludes):
+            raise CustodyViolationError("opened handle resolves outside the corpus root or into an excluded path")
+        if st.st_size > max_file_bytes:
+            return None
+        return stream.read(max_file_bytes + 1)
+
+
 @dataclass(frozen=True)
 class DirectoryScan:
     """One directory scan, separated so callers never mistake a read error for a deletion.
@@ -221,6 +389,7 @@ def scan_directory_sources(
     max_file_bytes: int = 2_000_000,
     ignore_dirs: Iterable[str] = _IGNORE_DIRS,
     exclude_paths: Iterable[str] = (),
+    expected_root: str | Path | None = None,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
@@ -231,10 +400,16 @@ def scan_directory_sources(
     absolute `exclude_paths` subtrees BEFORE reading any byte, and classifies every other
     regular file as a source, an observed empty file, a policy exclusion (oversized /
     binary: NUL in the first 4 KB), or a transient read error.
-    """
-    import os
-    from pathlib import Path
 
+    Custody is bound to kernel handles, not re-resolved pathnames: the root must lie outside
+    every exclude (`ValueError`), its opened directory handle must be the resolved root and no
+    reparse point, and every file is opened ONCE and read only after its handle's canonical path
+    is verified strictly inside the root and outside every exclude. Any custody mismatch, or no
+    handle-bound verifier on this platform, raises `CustodyViolationError` (fail closed: the
+    whole scan aborts, never a per-file read error). `expected_root` (the caller's already
+    validated root) must equal both the re-resolved root and its opened handle EXACTLY
+    (case-preserving string equality), so the scan can never switch to a redirected root.
+    """
     root_p = Path(root).resolve()
     if not root_p.exists():
         raise FileNotFoundError(f"corpus root {root_p} does not exist")
@@ -242,6 +417,20 @@ def scan_directory_sources(
         raise NotADirectoryError(f"corpus root {root_p} is not a directory")
     skip = set(ignore_dirs)
     excludes = tuple(Path(e).resolve() for e in exclude_paths)
+    for ex in excludes:
+        if _within(root_p, ex):
+            raise ValueError(f"corpus root {root_p} is inside excluded path {ex}")
+    if expected_root is not None and str(root_p) != str(expected_root):
+        raise CustodyViolationError(f"corpus root resolves to {root_p}, not the validated {expected_root}")
+    try:
+        actual_root = _canonical_dir_path(root_p)
+    except OSError as exc:
+        raise CustodyViolationError(f"corpus root handle unverifiable: {exc}") from exc
+    if (
+        str(actual_root) != str(root_p) or any(_within(actual_root, ex) for ex in excludes)
+        or (expected_root is not None and str(actual_root) != str(expected_root))
+    ):
+        raise CustodyViolationError(f"corpus root handle resolves to {actual_root}, not {root_p}")
     sources: list[tuple[str, bytes]] = []
     empty: list[str] = []
     excluded: list[str] = []
@@ -253,10 +442,10 @@ def scan_directory_sources(
         Transient OS errors during `resolve()` are recorded in `errors` so `--sync` protects
         any active sources under `cand` instead of silently dropping the subtree as deleted.
         """
-        if os.path.islink(cand) or (hasattr(os.path, "isjunction") and os.path.isjunction(cand)):
+        if _is_link_or_junction(cand):
             return True
         try:
-            return not cand.resolve().is_relative_to(root_p)
+            return not _within(cand.resolve(), root_p)
         except OSError as exc:
             try:
                 rel = cand.relative_to(root_p).as_posix()
@@ -282,7 +471,7 @@ def scan_directory_sources(
             cand = cur / d
             if d in skip or outside_or_link(cand):
                 continue
-            if excludes and any(cand == ex or cand.is_relative_to(ex) for ex in excludes):
+            if excludes and any(_within(cand, ex) for ex in excludes):
                 continue
             kept.append(d)
         dirnames[:] = kept
@@ -292,14 +481,15 @@ def scan_directory_sources(
                 continue
             rel = fp.relative_to(root_p).as_posix()
             try:
-                if fp.stat().st_size > max_file_bytes:
-                    excluded.append(rel)
-                    continue
-                raw = fp.read_bytes()
+                raw = _read_scanned_file(fp, root_p, excludes, max_file_bytes)
+            except CustodyViolationError:
+                raise
             except OSError as exc:
                 errors.append((rel, str(exc)))
                 continue
-            if not raw:
+            if raw is None:
+                excluded.append(rel)
+            elif not raw:
                 empty.append(rel)
             elif len(raw) > max_file_bytes or b"\x00" in raw[:4096]:  # grew past the cap / obvious binary
                 excluded.append(rel)

@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import tempfile
 import threading
 import unittest
@@ -17,7 +19,7 @@ import numpy as np
 from atlas import cli as cli_mod
 from atlas import snapshot as snap_mod
 from atlas.__main__ import main as atlas_main
-from atlas.chunk import scan_directory_sources
+from atlas.chunk import CustodyViolationError, scan_directory_sources
 from atlas.custody import Pin, Publication
 from atlas.embed import HashingEncoder
 from atlas.chunk import unique_sources
@@ -75,6 +77,40 @@ def _build(empty: tuple[str, ...] = ("pkg/py.typed",)) -> Atlas:
 
 def _manifest(d: Path) -> dict:
     return json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _bl(resp: dict) -> dict:
+    """A default Bitter-Lesson tool result: text-only; content[0].text is the lossless JSON payload."""
+    if "structuredContent" in resp:
+        raise AssertionError(f"default Bitter-Lesson result must be text-only: {sorted(resp)}")
+    return json.loads(resp["content"][0]["text"])
+
+
+class _FaultyAppend:
+    """Receipt append seam: writes `keep` bytes of each row (None = all), then fails at `fail_at`."""
+
+    def __init__(self, path: Path, *, keep: int | None = None, fail_at: str = "write") -> None:
+        self.path, self.keep, self.fail_at = path, keep, fail_at
+
+    def __enter__(self) -> "_FaultyAppend":
+        self.stream = open(self.path, "ab")
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.stream.close()
+        return False
+
+    def write(self, data: bytes) -> int:
+        self.stream.write(data if self.keep is None else data[: self.keep])
+        self.stream.flush()
+        if self.fail_at == "write":
+            raise OSError("disk full")
+        return len(data)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        if self.fail_at == "flush":
+            raise OSError("flush failed")
 
 
 class MyersDeltaTests(unittest.TestCase):
@@ -474,8 +510,8 @@ class LegacyMigrationTests(unittest.TestCase):
         if "a/alpha.md" in obs:
             self.assertIsNone(obs["a/alpha.md"])
         srv = OrientServer(writer, bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
-        items = srv.call_orient({"query": "alpha quokka ledger beta rewritten", "k": 4})[
-            "structuredContent"]["pointers"]
+        items = _bl(srv.call_orient({"query": "alpha quokka ledger beta rewritten", "k": 4}))[
+            "pointers"]
         by_src = {item["source_id"]: item for item in items}
         self.assertNotIn("obs", by_src["a/alpha.md"])  # untouched legacy source: zero token bloat
         # First tracked change of a legacy source: observed from now on, not yet re-edited.
@@ -509,14 +545,16 @@ class EmptySourceScanTests(unittest.TestCase):
             (root / "pkg" / "py.typed").write_bytes(b"")
             (root / "pkg" / "mod.py").write_bytes(b"value = 1\n")
             (root / "blob.bin").write_bytes(b"\x00\x01binary")
-            real_read = Path.read_bytes
+            from atlas import chunk as chunk_mod
 
-            def flaky(self_path: Path) -> bytes:
-                if self_path.name == "mod.py":
+            real_read = chunk_mod._read_scanned_file  # the scanner's ONE handle-bound read
+
+            def flaky(path, *args, **kwargs):
+                if Path(path).name == "mod.py":
                     raise PermissionError("locked")
-                return real_read(self_path)
+                return real_read(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_bytes", flaky):
+            with mock.patch.object(chunk_mod, "_read_scanned_file", side_effect=flaky):
                 scan = scan_directory_sources(str(root))
             self.assertEqual(scan.empty, ["pkg/py.typed"])
             self.assertEqual(scan.sources, [])
@@ -582,14 +620,16 @@ class EmptySourceScanTests(unittest.TestCase):
             v0 = AtlasSnapshot.load(idx).data_version
             run("maintain", str(idx), "--sync", str(corpus))
             self.assertEqual(AtlasSnapshot.load(idx).data_version, v0)
-            real_read = Path.read_bytes
+            from atlas import chunk as chunk_mod
 
-            def flaky(self_path: Path) -> bytes:
-                if self_path.name == "notes.md":
+            real_read = chunk_mod._read_scanned_file  # the scanner's ONE handle-bound read
+
+            def flaky(path, *args, **kwargs):
+                if Path(path).name == "notes.md":
                     raise PermissionError("locked")
-                return real_read(self_path)
+                return real_read(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_bytes", flaky):
+            with mock.patch.object(chunk_mod, "_read_scanned_file", side_effect=flaky):
                 out = run("maintain", str(idx), "--sync", str(corpus))
             self.assertEqual(out["read_errors"], ["notes.md"])
             self.assertIn("notes.md", AtlasSnapshot.load(idx).source_to_units)  # read error != deletion
@@ -622,7 +662,7 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
                             lexical_only=bm25_only, receipt_path=self.receipts, run_id="q1")
 
     def _sources_of(self, srv: OrientServer, query: str = "gamma walrus manifest") -> set[str]:
-        out = srv.call_orient({"query": query, "k": 4})["structuredContent"]
+        out = _bl(srv.call_orient({"query": query, "k": 4}))
         return {p["source_id"] for p in out["pointers"]}
 
     def _external_withdraw(self, sid: str) -> None:
@@ -670,8 +710,34 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
         self.assertNotIn("c/gamma.md", got)
         self.assertEqual(self._receipt_lines(), 1)  # only the accepted retry wrote a receipt
+        (row,) = self._receipts()
+        self.assertNotIn("event", row)  # zero stale_aborted rows
+        self.assertEqual(row["call_index"], 1)
 
-    def test_double_churn_and_refresh_failure_discard_everything(self) -> None:
+    _ABORT_KEYS = {
+        "schema_version", "run_id", "call_index", "event", "requested_backend", "actual_backend",
+        "source_manifest_id", "pin_identity", "admitted_items", "used_items", "reader_invocations",
+        "memory_status", "native_memory_success", "partial", "fallback", "raw_source_reads", "latent_steps",
+        "memory_budget", "backend_invocations", "abort_reason", "adopted_before_abort", "backend_wall_ms",
+    }
+    _Q = {"query": "gamma walrus manifest", "k": 4}
+
+    def _receipts(self) -> list[dict]:
+        raw = self.receipts.read_bytes() if self.receipts.exists() else b""
+        self.assertTrue(raw == b"" or raw.endswith(b"\n"))  # every committed row is newline-terminated
+        return [json.loads(line) for line in raw.split(b"\n") if line.strip()]
+
+    def _tool_call(self, srv: OrientServer) -> dict:
+        return srv.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                           "params": {"name": "atlas_orient", "arguments": self._Q}})["result"]
+
+    def _abort(self, srv: OrientServer) -> None:
+        srv._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                       adopted_before_abort=True, backend_wall_ms=1.0)
+
+    def test_double_churn_and_refresh_failure_write_terminal_abort_receipts(self) -> None:
+        import re
+
         srv = self._server()
         real = srv.backend.orient
         victims = iter(["c/gamma.md", "b/beta.md"])
@@ -682,17 +748,301 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
             return out
 
         with mock.patch.object(srv.backend, "orient", side_effect=churn):
-            out = srv.call_orient({"query": "gamma walrus manifest", "k": 4})
+            out = srv.call_orient(self._Q)
         self._assert_empty_partial(out)
 
         self._external_withdraw("a/alpha.md")
-        with mock.patch.object(srv.atlas, "refresh", side_effect=OSError("boom")):
-            out = srv.call_orient({"query": "gamma walrus manifest", "k": 4})
+        with mock.patch.object(srv.atlas, "refresh", side_effect=OSError("boom at /secret/place")):
+            out = srv.call_orient(self._Q)
         self._assert_empty_partial(out)
-        self.assertEqual(self._receipt_lines(), 0)
+        rows = self._receipts()
+        self.assertEqual([r.get("event") for r in rows], ["stale_aborted", "stale_aborted"])
+        churned, refresh = rows
+        self.assertEqual((churned["call_index"], churned["backend_invocations"], churned["abort_reason"],
+                          churned["adopted_before_abort"]), (1, 2, "generation_changed", True))
+        self.assertGreaterEqual(churned["backend_wall_ms"], 0.0)
+        self.assertEqual((refresh["call_index"], refresh["backend_invocations"], refresh["abort_reason"],
+                          refresh["adopted_before_abort"], refresh["backend_wall_ms"]),
+                         (2, 0, "refresh_failed", True, 0.0))
+        for row in rows:
+            self.assertEqual(set(row), self._ABORT_KEYS)  # no query_sha256, run_totals, or manifest data
+            self.assertEqual((row["schema_version"], row["run_id"], row["memory_status"], row["partial"]),
+                             (1, "q1", "stale_aborted", True))
+            self.assertEqual((row["source_manifest_id"], row["pin_identity"], row["admitted_items"],
+                              row["used_items"], row["memory_budget"]), (None, None, [], [], None))
+        text = self.receipts.read_text(encoding="utf-8")
+        for leak in ("gamma", "beta", "alpha", "walrus", "boom", "secret", "sha256", "query"):
+            self.assertNotIn(leak, text)
+        self.assertIsNone(re.search(r"[0-9a-f]{16}", text))  # no manifest-token prefix or digest
+        restarted = self._server()  # restart restores the identical aggregate
+        self.assertEqual(restarted._call_index, 2)
+        self.assertEqual(restarted._run_totals, srv._run_totals)
+        self.assertEqual((srv._run_totals["calls"], srv._run_totals["partial_calls"]), (2, 2))
+        self.assertFalse(restarted.call_orient(self._Q)["isError"])
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2, 3])
+
+    def test_unreadable_manifest_post_check_aborts_with_reason(self) -> None:
+        srv = self._server()
+        real = srv._disk_token_now
+        seen = {"n": 0}
+
+        def flaky() -> str | None:  # pre-checks read the manifest; every post-check finds it unreadable
+            seen["n"] += 1
+            return None if seen["n"] % 2 == 0 else real()
+
+        with mock.patch.object(srv, "_disk_token_now", side_effect=flaky):
+            self._assert_empty_partial(srv.call_orient(self._Q))
+        (row,) = self._receipts()
+        self.assertEqual((row["event"], row["abort_reason"], row["backend_invocations"]),
+                         ("stale_aborted", "manifest_unreadable", 2))
+
+    def test_startup_truncates_uncommitted_tail_rows(self) -> None:
+        for name in ("torn", "parseable_without_newline"):
+            with self.subTest(tail=name):
+                self.tearDown()
+                self.setUp()
+                self._server().call_orient(self._Q)
+                committed = self.receipts.read_bytes()
+                row = json.loads(committed)
+                tail = (b'{"schema_version":1,"run_id":"q1","call_ind' if name == "torn"
+                        else json.dumps({**row, "call_index": 2}).encode())
+                with open(self.receipts, "ab") as stream:
+                    stream.write(tail)
+                srv = self._server()
+                self.assertEqual(self.receipts.read_bytes(), committed)  # uncommitted row removed
+                self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
+                srv.call_orient({"query": "beta zephyr routing", "k": 2})
+                self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])  # never joined
+        good = self.receipts.read_bytes()
+        self.receipts.write_bytes(good + b'{"partial":fal')
+        with mock.patch.object(OrientServer, "_truncate_receipt", side_effect=OSError("locked")):
+            with self.assertRaisesRegex(ValueError, "cannot truncate uncommitted receipt tail"):
+                self._server()
+        self.receipts.write_bytes(good + b'{"schema_version":1,"run_id":"q1",BROKEN}' + bytes([10]))
+        with self.assertRaisesRegex(ValueError, "invalid receipt JSON"):  # a malformed COMMITTED row
+            self._server()
+
+    def test_partial_append_rolls_back_in_both_writers(self) -> None:
+        srv = self._server()
+        srv.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+        torn = lambda: _FaultyAppend(self.receipts, keep=20)  # noqa: E731
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=torn):
+            reply = self._tool_call(srv)
+            self._abort(srv)  # the stale writer swallows the same failure
+        self.assertTrue(reply["isError"])
+        self.assertIn("disk full", reply["content"][0]["text"])
+        self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back to the previous size
+        self.assertIsNone(srv._receipt_tainted_offset)
+        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
+        srv.call_orient(self._Q)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
+        self.assertEqual(self._server()._call_index, 2)
+
+    def test_rollback_failure_taints_blocks_and_repairs(self) -> None:
+        srv = self._server()
+        srv.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=lambda: _FaultyAppend(self.receipts, keep=20)), \
+                mock.patch.object(srv, "_truncate_receipt", side_effect=OSError("locked")):
+            self.assertTrue(self._tool_call(srv)["isError"])
+        self.assertEqual(srv._receipt_tainted_offset, len(committed))
+        torn = self.receipts.read_bytes()
+        self.assertEqual(torn[:len(committed)], committed)
+        self.assertGreater(len(torn), len(committed))
+        with mock.patch.object(srv, "_truncate_receipt", side_effect=OSError("locked")):
+            blocked = self._tool_call(srv)
+            self._abort(srv)
+        self.assertTrue(blocked["isError"])
+        self.assertIn("unrepaired torn tail", blocked["content"][0]["text"])
+        self.assertEqual(self.receipts.read_bytes(), torn)  # nothing appended onto the torn tail
+        self.assertEqual(srv._call_index, 1)
+        self.assertFalse(srv.call_orient(self._Q)["isError"])  # repair succeeds, appends resume
+        self.assertIsNone(srv._receipt_tainted_offset)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
+        self.assertEqual(self._server()._call_index, 2)
+
+    def test_post_flush_failure_with_complete_row_reconciles_forward(self) -> None:
+        srv = self._server()
+        srv.call_orient(self._Q)
+        with mock.patch.object(srv, "_open_receipt_append",
+                               side_effect=lambda: _FaultyAppend(self.receipts, fail_at="flush")), \
+                mock.patch.object(srv, "_truncate_receipt", side_effect=OSError("locked")):
+            self.assertFalse(srv.call_orient(self._Q)["isError"])  # exact readback: row is committed
+            self._abort(srv)
+        self.assertIsNone(srv._receipt_tainted_offset)
+        self.assertEqual(srv._call_index, 3)
+        srv.call_orient(self._Q)
+        rows = self._receipts()
+        self.assertEqual([r["call_index"] for r in rows], [1, 2, 3, 4])  # no duplicate index
+        self.assertEqual(rows[2]["event"], "stale_aborted")
+        restarted = self._server()
+        self.assertEqual((restarted._call_index, restarted._run_totals), (4, srv._run_totals))
+
+    def test_unverified_stat_after_failed_append_taints(self) -> None:
+        srv = self._server()
+        srv.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+        real_size = srv._receipt_size
+        seen = {"n": 0}
+
+        def size() -> int:  # the pre-append size read works; every post-failure stat fails
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return real_size()
+            raise OSError("stat failed")
+
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=lambda: _FaultyAppend(self.receipts, keep=20)), \
+                mock.patch.object(srv, "_receipt_size", side_effect=size):
+            self.assertTrue(self._tool_call(srv)["isError"])
+        self.assertEqual(srv._receipt_tainted_offset, len(committed))  # rollback ran but stayed unverified
+        with mock.patch.object(srv, "_receipt_size", side_effect=OSError("stat failed")):
+            self.assertIn("unrepaired torn tail", self._tool_call(srv)["content"][0]["text"])
+        self.assertFalse(srv.call_orient(self._Q)["isError"])
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
+
+    def test_short_write_missing_newline_never_counts(self) -> None:
+        srv = self._server()
+        srv.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+
+        class _ShortWrite(_FaultyAppend):
+            calls = 0
+
+            def write(self, data: bytes) -> int:  # first write drops the final newline, then stalls
+                type(self).calls += 1
+                if type(self).calls > 1:
+                    return 0
+                self.stream.write(data[:-1])
+                self.stream.flush()
+                return len(data) - 1
+
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=lambda: _ShortWrite(self.receipts)):
+            reply = self._tool_call(srv)
+        self.assertTrue(reply["isError"])
+        self.assertIn("short write", reply["content"][0]["text"])
+        self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back: no delimiter-less row
+        self.assertIsNone(srv._receipt_tainted_offset)
+        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
+        srv.call_orient(self._Q)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
+
+    def test_blank_committed_line_rejected_on_startup(self) -> None:
+        self._server().call_orient(self._Q)
+        good = self.receipts.read_bytes()
+        for blank in (b"\n", b"   \n", b"\t \r\n"):
+            with self.subTest(blank=blank):
+                self.receipts.write_bytes(good + blank)
+                with self.assertRaisesRegex(ValueError, "blank committed receipt line"):
+                    self._server()
+
+    def test_two_servers_share_one_log_without_duplicates_or_lost_rows(self) -> None:
+        a, b = self._server(), self._server()  # same receipt_path and run_id, independent locks
+        a.call_orient(self._Q)
+        b.call_orient(self._Q)
+        a.call_orient(self._Q)
+        self._abort(b)
+        b.call_orient(self._Q)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2, 3, 4, 5])
+        committed = self.receipts.read_bytes()
+        # Server B's append fails AFTER server A committed rows B has not read yet: B re-syncs
+        # under the shared lock first, so its rollback offset can never cut into A's rows.
+        a.call_orient(self._Q)
+        after_a = self.receipts.read_bytes()
+        self.assertGreater(len(after_a), len(committed))
+        with mock.patch.object(b, "_open_receipt_append", side_effect=lambda: _FaultyAppend(self.receipts, keep=20)):
+            self.assertTrue(self._tool_call(b)["isError"])
+        self.assertEqual(self.receipts.read_bytes(), after_a)  # A's committed row survives B's rollback
+        # B's rollback fails too: the torn tail taints B, A repairs it, and B never erases A's rows.
+        with mock.patch.object(b, "_open_receipt_append", side_effect=lambda: _FaultyAppend(self.receipts, keep=20)), \
+                mock.patch.object(b, "_truncate_receipt", side_effect=OSError("locked")):
+            self.assertTrue(self._tool_call(b)["isError"])
+        self.assertIsNotNone(b._receipt_tainted_offset)
+        a.call_orient(self._Q)  # A truncates the uncommitted tail under the lock, then appends
+        b.call_orient(self._Q)
+        indices = [r["call_index"] for r in self._receipts()]
+        self.assertEqual(indices, list(range(1, len(indices) + 1)))  # monotonic, unique
+        self.assertEqual(indices[-1], 8)
+        self.assertTrue(self.receipts.read_bytes().startswith(after_a))
+        restarted = self._server()
+        self.assertEqual((restarted._call_index, restarted._run_totals["calls"]), (8, 8))
+        self.assertEqual((a._call_index, b._call_index), (7, 8))
+
+    def test_interleaved_failed_append_never_erases_another_writers_row(self) -> None:
+        a, b = self._server(), self._server()
+        a.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+        started, release = threading.Event(), threading.Event()
+
+        class _PausedFailingAppend(_FaultyAppend):
+            def write(self, data: bytes) -> int:  # A: half a row on disk, paused, then fails
+                self.stream.write(data[: len(data) // 2])
+                self.stream.flush()
+                started.set()
+                release.wait(10)
+                raise OSError("disk full")
+
+        errors: list[BaseException] = []
+
+        def run_a() -> None:
+            try:
+                a.call_orient(self._Q)
+            except BaseException as exc:  # noqa: BLE001 - surfaced below
+                errors.append(exc)
+
+        with mock.patch.object(a, "_open_receipt_append", side_effect=lambda: _PausedFailingAppend(self.receipts)):
+            ta = threading.Thread(target=run_a)
+            ta.start()
+            self.assertTrue(started.wait(10))
+            tb = threading.Thread(target=b.call_orient, args=(self._Q,))
+            tb.start()
+            tb.join(0.3)
+            self.assertTrue(tb.is_alive())  # B waits on the shared lock; it never appends mid-row
+            release.set()
+            ta.join(10)
+            tb.join(10)
+        self.assertEqual([type(e) for e in errors], [OSError])
+        rows = self._receipts()  # A's rollback ran before B appended: B's row is intact
+        self.assertEqual([r["call_index"] for r in rows], [1, 2])
+        self.assertTrue(self.receipts.read_bytes().startswith(committed))
+        a.call_orient(self._Q)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2, 3])
+
+    def test_startup_tail_repair_waits_for_the_cross_process_lock(self) -> None:
+        a = self._server()
+        a.call_orient(self._Q)
+        committed = self.receipts.read_bytes()
+        started, release = threading.Event(), threading.Event()
+
+        class _SlowAppend(_FaultyAppend):
+            def write(self, data: bytes) -> int:  # an in-flight row: half written, then paused
+                half = len(data) // 2
+                self.stream.write(data[:half])
+                self.stream.flush()
+                started.set()
+                release.wait(10)
+                self.stream.write(data[half:])
+                self.stream.flush()
+                return len(data)
+
+        with mock.patch.object(a, "_open_receipt_append", side_effect=lambda: _SlowAppend(self.receipts)):
+            writer = threading.Thread(target=a.call_orient, args=(self._Q,))
+            writer.start()
+            self.assertTrue(started.wait(10))
+            box: list[OrientServer] = []
+            starter = threading.Thread(target=lambda: box.append(self._server()))
+            starter.start()
+            starter.join(0.3)
+            self.assertTrue(starter.is_alive())  # startup blocks on the lock instead of truncating
+            self.assertGreater(len(self.receipts.read_bytes()), len(committed))
+            release.set()
+            writer.join(10)
+            starter.join(10)
+        self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])  # in-flight row kept
+        self.assertEqual(box[0]._call_index, 2)
 
     def _assert_empty_partial(self, out: dict) -> None:
-        sc = out["structuredContent"]
+        sc = _bl(out)
         self.assertEqual(sc["pointers"], [])
         self.assertTrue(sc["snapshot"]["partial"])
         text = out["content"][0]["text"]
@@ -709,7 +1059,7 @@ class PointerProjectionTests(unittest.TestCase):
         )])
         kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
         facts = OrientServer(atlas, **kw).call_orient({"query": "beta zephyr routing", "k": 3})
-        items = facts["structuredContent"]["pointers"]
+        items = _bl(facts)["pointers"]
         self.assertTrue(all(item["lane"] in {"lex", "dense", "hybrid", "hop2"} for item in items))
         for item in items:
             if "q_overlap" in item:
@@ -717,9 +1067,9 @@ class PointerProjectionTests(unittest.TestCase):
         beta = next(item for item in items if item["source_id"] == "b/beta.md")
         self.assertEqual(beta["obs"], [1, atlas.snapshot.data_version])
         self.assertEqual(beta["edited_lines"], [[2, 2]])
-        self.assertEqual(facts["structuredContent"]["snapshot"]["n_observed_sources"], 4)
-        only = OrientServer(atlas, output_style="pointers_only", **kw).call_orient(
-            {"query": "beta zephyr routing", "k": 3})["structuredContent"]["pointers"]
+        self.assertEqual(_bl(facts)["snapshot"]["n_observed_sources"], 4)
+        only = _bl(OrientServer(atlas, output_style="pointers_only", **kw).call_orient(
+            {"query": "beta zephyr routing", "k": 3}))["pointers"]
         allowed = {"source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
                    "line_start", "line_end"}
         self.assertTrue(all(set(item) <= allowed for item in only))
@@ -864,10 +1214,10 @@ class V3bFixPassTests(unittest.TestCase):
         srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
         for sid in ("c/gamma.md", "a/alpha.md"):
             Atlas.load(self.dir, ENC).maintain(withdraw_sources=[sid], persist_dir=self.dir)
-        out = srv.call_orient({"query": "beta zephyr routing", "k": 4})["structuredContent"]
+        out = _bl(srv.call_orient({"query": "beta zephyr routing", "k": 4}))
         self.assertEqual(out["snapshot"]["data_version"], 3)
         AtlasSnapshot.build_from_sources(_sources(), ENC).save(self.dir)  # fresh rebuild: e1.v1
-        out = srv.call_orient({"query": "gamma walrus manifest", "k": 4})["structuredContent"]
+        out = _bl(srv.call_orient({"query": "gamma walrus manifest", "k": 4}))
         self.assertEqual((out["snapshot"]["epoch_id"], out["snapshot"]["data_version"]), (1, 1))
         self.assertFalse(out["snapshot"]["partial"])
         self.assertIn("c/gamma.md", {p["source_id"] for p in out["pointers"]})
@@ -1091,14 +1441,14 @@ class V3bFixPassTests(unittest.TestCase):
 
     def test_fresh_build_omits_obs_and_pointers_only_is_untouched(self) -> None:
         kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
-        items = OrientServer(_build(), **kw).call_orient({"query": "beta zephyr routing", "k": 3})[
-            "structuredContent"]["pointers"]
+        items = _bl(OrientServer(_build(), **kw).call_orient({"query": "beta zephyr routing", "k": 3}))[
+            "pointers"]
         self.assertTrue(items)
         self.assertFalse(any("obs" in it or "edited_lines" in it for it in items))  # no obs:[1,1]
 
         def only(atlas: Atlas) -> dict:
-            return OrientServer(atlas, output_style="pointers_only", **kw).call_orient(
-                {"query": "beta zephyr routing", "k": 3})["structuredContent"]
+            return _bl(OrientServer(atlas, output_style="pointers_only", **kw).call_orient(
+                {"query": "beta zephyr routing", "k": 3}))
 
         with_empty, without = only(_build()), only(_build(empty=()))
         self.assertEqual(set(with_empty["snapshot"]), set(without["snapshot"]))
@@ -1114,7 +1464,7 @@ class V3bFixPassTests(unittest.TestCase):
         atlas.maintain(add_or_edit_sources=[("d/delta.md", edited)])  # 20 intervals > 16: unknown
         self.assertEqual(atlas.snapshot.source_census["d/delta.md"]["delta_status"], "unknown")
         srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
-        items = srv.call_orient({"query": "kumquat delta line EDIT", "k": 4})["structuredContent"]["pointers"]
+        items = _bl(srv.call_orient({"query": "kumquat delta line EDIT", "k": 4}))["pointers"]
         item = next(it for it in items if it["source_id"] == "d/delta.md")
         self.assertEqual(item["obs"], [1, atlas.snapshot.data_version])
         self.assertEqual(item["delta_status"], "unknown")
@@ -1378,15 +1728,15 @@ class Rev2MicroFixTests(unittest.TestCase):
     def test_fix7_pointers_only_stale_response_keeps_exact_snapshot_keys(self) -> None:
         kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
         srv = OrientServer(Atlas.load(self.dir, ENC), output_style="pointers_only", **kw)
-        normal = srv.call_orient({"query": "beta zephyr routing", "k": 3})["structuredContent"]
-        stale = srv._stale_generation_response()["structuredContent"]
+        normal = _bl(srv.call_orient({"query": "beta zephyr routing", "k": 3}))
+        stale = _bl(srv._stale_generation_response())
         self.assertEqual(set(stale["snapshot"]), set(normal["snapshot"]))
         self.assertNotIn("generation_changed", stale["snapshot"])
         self.assertEqual(stale["pointers"], [])
         self.assertTrue(stale["snapshot"]["partial"])
         for key in ("epoch_id", "data_version", "n_sources", "n_units"):
             self.assertEqual(stale["snapshot"][key], normal["snapshot"][key])
-        compact = OrientServer(Atlas.load(self.dir, ENC), **kw)._stale_generation_response()["structuredContent"]
+        compact = _bl(OrientServer(Atlas.load(self.dir, ENC), **kw)._stale_generation_response())
         self.assertTrue(compact["snapshot"]["generation_changed"])
 
     # Rev 3 micro-edge regressions: malformed v2 / ./arrays_, interrupted utime grace, resolve OSError + normcase, dup empty --add
@@ -1446,7 +1796,7 @@ class Rev2MicroFixTests(unittest.TestCase):
 
     def test_rev3_resolve_oserror_recorded_and_windows_case_insensitive_protection(self) -> None:
         from atlas.__main__ import _error_protected
-        if os.name == "nt":
+        if os.name == "nt":  # shielding over-matches on case-insensitive volumes (never retires)
             self.assertEqual(_error_protected({"PKG/file.md", "other/x.md"}, ["pkg"]), {"PKG/file.md"})
         corpus = self._corpus()
         (corpus / "sub").mkdir()
@@ -1470,6 +1820,379 @@ class Rev2MicroFixTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "repeated source_id"):
             atlas_main(["maintain", str(self.dir), "--add", str(d1), "--add", str(d2)])
         self.assertEqual(_disk_manifest_token(self.dir), before)
+
+
+
+class V3dHandleBoundCustodyTests(unittest.TestCase):
+    """Track A V3d Item 5: protected-path custody bound to the actual scanned/opened handles."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.corpus = self.root / "corpus"
+        (self.corpus / "docs").mkdir(parents=True)
+        (self.corpus / "keep.md").write_bytes(b"walrus keep line\n")
+        (self.corpus / "docs" / "victim.md").write_bytes(b"VictimBytes77 must never be ingested\n")
+        self.other = self.root / "other.md"
+        self.other.write_bytes(b"SubstituteBytes55 from a different file\n")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _main(self, *argv: str) -> dict:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(atlas_main(list(argv)), 0)
+        return json.loads(buf.getvalue())
+
+    def _build_idx(self, idx: Path) -> None:
+        self._main("build", str(self.corpus), "--out", str(idx), "--encoder", "hash", "--dim", "64")
+
+    def _assert_refused(self, idx: Path, *argv: str) -> None:
+        """SystemExit with zero KV reader/bank/link and an unchanged Tier-0 manifest."""
+        from atlas import __main__ as main_mod
+
+        kv = idx.parent / f"{idx.name}.kv"
+        before = _disk_manifest_token(idx) if (idx / "manifest.json").exists() else None
+        with mock.patch.object(main_mod, "_make_kv_reader") as reader, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            atlas_main([*argv, "--kv-model", str(self.root / "model")])
+        reader.assert_not_called()
+        self.assertFalse(kv.exists())
+        self.assertFalse((idx / "tier1.json").exists())
+        if before is not None:
+            self.assertEqual(_disk_manifest_token(idx), before)
+
+    def test_platform_verifier_matches_resolve_exactly_and_rejects_reparse_roots(self) -> None:
+        from atlas.chunk import _canonical_dir_path, _canonical_handle_path
+
+        target = self.corpus / "Foo.TXT"
+        target.write_bytes(b"x\n")
+        # Case-variant spellings resolve to the on-disk name only on case-insensitive Windows volumes.
+        spellings = (str(target), str(target).lower(), str(target).upper()) if os.name == "nt" else (str(target),)
+        for spelled in spellings:
+            rp = Path(spelled).resolve()
+            with open(rp, "rb") as stream:
+                self.assertEqual(str(_canonical_handle_path(stream.fileno())), str(rp))  # exact, case-preserving
+        self.assertEqual(str(_canonical_dir_path(self.corpus)), str(self.corpus.resolve()))
+        link = self.root / "link"
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(self.corpus), str(link))
+            else:
+                os.symlink(self.corpus, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a directory link on this host")
+        with self.assertRaises(OSError):
+            _canonical_dir_path(link)
+
+    def test_scanner_rejects_root_at_or_inside_an_exclude(self) -> None:
+        for root, exclude in ((self.corpus, self.corpus), (self.corpus / "docs", self.corpus)):
+            with self.subTest(root=root.name), self.assertRaisesRegex(ValueError, "inside excluded path"):
+                scan_directory_sources(str(root), exclude_paths=[str(exclude)])
+
+    def _retarget_victim(self, fake: Path) -> mock._patch:
+        from atlas import chunk as chunk_mod
+
+        real = chunk_mod._canonical_handle_path
+
+        def retarget(fd: int) -> Path:
+            actual = real(fd)
+            return fake if actual.name == "victim.md" else actual
+
+        return mock.patch.object(chunk_mod, "_canonical_handle_path", side_effect=retarget)
+
+    def test_scanner_file_handle_retarget_aborts_the_scan(self) -> None:
+        for name, fake in (("into_exclude", self.corpus / "excluded" / "x.md"),
+                           ("outside_root", self.other)):
+            with self.subTest(retarget=name), self._retarget_victim(fake), \
+                    self.assertRaisesRegex(CustodyViolationError, "outside the corpus root or into an excluded"):
+                scan_directory_sources(str(self.corpus), exclude_paths=[str(self.corpus / "excluded")])
+
+    def test_cli_file_custody_violation_aborts_sync_and_dir_add_before_kv(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        before = sorted(AtlasSnapshot.load(idx).active_source_ids())
+        real = chunk_mod._canonical_handle_path
+
+        def files_unavailable(fd: int) -> Path:  # POSIX root checks use a directory fd: keep those real
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                return real(fd)
+            raise OSError("handle-bound canonical path verification unavailable")
+
+        cases = (("retarget", lambda: self._retarget_victim(self.other)),
+                 ("verifier_unavailable",
+                  lambda: mock.patch.object(chunk_mod, "_canonical_handle_path", side_effect=files_unavailable)))
+        for name, patcher in cases:
+            for mode in ("--sync", "--add"):
+                with self.subTest(fault=name, mode=mode), patcher():
+                    self._assert_refused(idx, "maintain", str(idx), mode, str(self.corpus))
+                    fresh = self.root / f"fresh_{name}"
+                    self._assert_refused(fresh, "build", str(self.corpus), "--out", str(fresh))
+                    self.assertFalse(fresh.exists())
+        self.assertEqual(sorted(AtlasSnapshot.load(idx).active_source_ids()), before)  # nothing retired
+
+    def test_unavailable_handle_verifier_fails_closed(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        unavailable = OSError("handle-bound canonical path verification unavailable")
+        with mock.patch.object(chunk_mod, "_canonical_dir_path", side_effect=unavailable):
+            with self.assertRaisesRegex(OSError, "unavailable"):
+                scan_directory_sources(str(self.corpus))
+            self._assert_refused(idx, "maintain", str(idx), "--sync", str(self.corpus))
+        real = chunk_mod._canonical_handle_path
+
+        def files_unavailable(fd: int) -> Path:  # POSIX root checks use a directory fd: keep those real
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                return real(fd)
+            raise unavailable
+
+        with mock.patch.object(chunk_mod, "_canonical_handle_path", side_effect=files_unavailable):
+            with self.assertRaisesRegex(CustodyViolationError, "unavailable"):  # never pathname trust
+                scan_directory_sources(str(self.corpus))
+            self._assert_refused(idx, "maintain", str(idx), "--add", str(self.other))
+
+    def test_nested_atlas_and_kv_dirs_are_never_ingested(self) -> None:
+        idx = self.corpus / "idx"  # non-ignored names nested inside the corpus
+        kv = self.corpus / "idx.kv"
+        self._build_idx(idx)
+        kv.mkdir()
+        (kv / "bank_notes.md").write_bytes(b"KvBankText42 inside the kv dir\n")
+        self._build_idx(idx)  # in-place rebuild: idx/ now exists inside the corpus
+        expected = ["docs/victim.md", "keep.md"]
+        self.assertEqual(sorted(AtlasSnapshot.load(idx).active_source_ids()), expected)
+        self._main("maintain", str(idx), "--sync", str(self.corpus))
+        self.assertEqual(sorted(AtlasSnapshot.load(idx).active_source_ids()), expected)
+        self._main("maintain", str(idx), "--add", str(self.corpus))
+        self.assertEqual(sorted(AtlasSnapshot.load(idx).active_source_ids()), expected)
+        self.assertNotIn("idx", {sid.split("/", 1)[0] for sid in AtlasSnapshot.load(idx).source_census})
+
+    def test_protected_targets_refused_before_any_kv_side_effect(self) -> None:
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        self._assert_refused(idx, "build", str(idx), "--out", str(self.root / "idx2"), "--kv-dir", str(idx))
+        self._assert_refused(idx, "build", str(idx / "arrays"), "--out", str(idx))
+        self._assert_refused(idx, "maintain", str(idx), "--sync", str(idx))
+        self._assert_refused(idx, "maintain", str(idx), "--add", str(idx))
+        self._assert_refused(idx, "maintain", str(idx), "--add", str(idx / "manifest.json"))
+        link = self.root / "into_idx"
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(idx), str(link))
+            else:
+                os.symlink(idx, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return  # links need extra privileges on this host
+        self._assert_refused(idx, "maintain", str(idx), "--sync", str(link))
+        self._assert_refused(idx, "maintain", str(idx), "--add", str(link))
+        self._assert_refused(idx, "maintain", str(idx), "--add", str(link / "manifest.json"))
+
+    def test_scan_root_handle_retarget_refused_before_kv(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        with mock.patch.object(chunk_mod, "_canonical_dir_path", return_value=idx):  # root handle moved
+            self._assert_refused(idx, "maintain", str(idx), "--sync", str(self.corpus))
+            self._assert_refused(idx, "maintain", str(idx), "--add", str(self.corpus))
+            fresh = self.root / "idx3"
+            self._assert_refused(fresh, "build", str(self.corpus), "--out", str(fresh))
+            self.assertFalse(fresh.exists())  # build exits before writing anything
+            with self.assertRaisesRegex(CustodyViolationError, "corpus root handle resolves to"):
+                scan_directory_sources(str(self.corpus), exclude_paths=[str(idx)])
+
+    def test_root_redirected_between_cli_validation_and_scan_refused(self) -> None:
+        """An ancestor of the validated root is swapped for a link to another unprotected tree
+        AFTER the CLI validated it but BEFORE the scanner re-resolves it."""
+        from atlas import __main__ as main_mod
+
+        real_a, real_b = self.root / "A", self.root / "B"
+        (real_a / "corpus").mkdir(parents=True)
+        (real_a / "corpus" / "keep.md").write_bytes(b"walrus keep line\n")
+        (real_a / "corpus" / "stay.md").write_bytes(b"must never be retired\n")
+        (real_b / "corpus").mkdir(parents=True)
+        (real_b / "corpus" / "keep.md").write_bytes(b"walrus keep line\n")
+        (real_b / "corpus" / "planted.md").write_bytes(b"PlantedBytes19 from the redirected root\n")
+        idx = self.root / "idx"
+        self._main("build", str(real_a / "corpus"), "--out", str(idx), "--encoder", "hash", "--dim", "64")
+        before = sorted(AtlasSnapshot.load(idx).active_source_ids())
+        real_scan = main_mod.scan_directory_sources
+        swapped: list[bool] = []
+
+        def redirect_then_scan(root, **kw):
+            if not swapped:  # the CLI already validated `root`; now retarget its ancestor
+                real_a.rename(self.root / "A_old")
+                try:
+                    if os.name == "nt":
+                        import _winapi
+
+                        _winapi.CreateJunction(str(real_b), str(real_a))
+                    else:
+                        os.symlink(real_b, real_a, target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    (self.root / "A_old").rename(real_a)
+                    self.skipTest("cannot create a directory link on this host")
+                swapped.append(True)
+            return real_scan(root, **kw)
+
+        for mode in ("--sync", "--add"):
+            with self.subTest(mode=mode):
+                swapped.clear()
+                with mock.patch.object(main_mod, "scan_directory_sources", side_effect=redirect_then_scan):
+                    self._assert_refused(idx, "maintain", str(idx), mode, str(real_a / "corpus"))
+                self.assertTrue(swapped)
+                (real_a.unlink() if os.name != "nt" else os.rmdir(real_a))  # drop the link, restore A
+                (self.root / "A_old").rename(real_a)
+        active = sorted(AtlasSnapshot.load(idx).active_source_ids())
+        self.assertEqual(active, before)  # zero ingestion, zero retirement
+        self.assertNotIn("planted.md", active)
+        with self.assertRaisesRegex(CustodyViolationError, "not the validated"):
+            scan_directory_sources(str(real_a / "corpus"), expected_root=str(real_b / "corpus"))
+
+    def test_link_check_falls_back_to_reparse_attribute_without_isjunction(self) -> None:
+        from atlas.chunk import _is_link_or_junction
+
+        self.assertFalse(_is_link_or_junction(self.corpus))
+        if os.name != "nt":
+            self.skipTest("Windows reparse-point fallback")
+        import _winapi
+
+        self._build_idx(self.root / "idx")
+        junc = self.root / "junc"
+        _winapi.CreateJunction(str(self.corpus), str(junc))
+        saved = getattr(os.path, "isjunction", None)
+        if saved is not None:
+            del os.path.isjunction  # emulate Python < 3.12 on Windows
+        try:
+            self.assertFalse(hasattr(os.path, "isjunction"))
+            self.assertTrue(_is_link_or_junction(junc))
+            self.assertFalse(_is_link_or_junction(self.corpus))
+            outer = self.root / "outer"
+            outer.mkdir()
+            (outer / "own.md").write_bytes(b"own file\n")
+            _winapi.CreateJunction(str(self.corpus), str(outer / "inner"))
+            self.assertEqual([sid for sid, _ in scan_directory_sources(str(outer)).sources], ["own.md"])
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "symlink/junction"):
+                atlas_main(["maintain", str(self.root / "idx"), "--sync", str(junc)])
+        finally:
+            if saved is not None:
+                os.path.isjunction = saved
+
+    def test_scanner_containment_preserves_case_on_windows(self) -> None:
+        from atlas.chunk import CustodyViolationError, _read_scanned_file, _within
+
+        # Exact-case containment: `corpus/a.txt` is NOT inside `Corpus`, and `idx` is NOT `Idx`.
+        upper_root = self.root / "Corpus"
+        lower_file = self.root / "corpus" / "a.txt"
+        self.assertFalse(_within(lower_file, upper_root))
+        self.assertFalse(_within(self.root / "idx" / "ok.md", self.root / "Idx"))
+        self.assertTrue(_within(upper_root / "a.txt", upper_root))
+        # File handle returning case-mismatched root (`corpus` vs `Corpus`) must raise CustodyViolationError.
+        real_file = self.corpus / "good.md"
+        real_file.write_bytes(b"case containment probe\n")
+        with mock.patch("atlas.chunk._canonical_handle_path", return_value=lower_file):
+            with self.assertRaises(CustodyViolationError):
+                _read_scanned_file(real_file, upper_root, (), 2_000_000)
+
+    def test_prefix_matching_is_exact_case_and_posix_backslash_safe(self) -> None:
+        from atlas import __main__ as main_mod
+        from atlas.__main__ import _error_protected, _protected_ids
+
+        scan_root = self.root / "scan"
+        protected = (scan_root / "Idx",)
+        # Retire-first matching never folds case: a distinct `idx/` (case-sensitive dir) is not `Idx/`.
+        self.assertEqual(_protected_ids({"Idx/a.md", "idx/b.md", "Idxx/c.md"}, scan_root, protected), {"Idx/a.md"})
+        if os.name == "nt":  # shielding folds case and treats `\\` as a separator on Windows only
+            self.assertEqual(_error_protected({"Docs/a.md", "docs/b.md", "x.md"}, ["Docs"]), {"Docs/a.md", "docs/b.md"})
+            self.assertEqual(_error_protected({"a/b/x.md"}, ["a\\b"]), {"a/b/x.md"})
+        # The POSIX branch (pure string matching) runs on every host.
+        with mock.patch.object(main_mod.os, "name", "posix"):
+            self.assertEqual(main_mod._sid_key("Idx\\a.md"), "Idx\\a.md")
+            self.assertTrue(main_mod._under_prefix(main_mod._sid_key("Idx/b.md"), ["Idx"]))
+            self.assertFalse(main_mod._under_prefix(main_mod._sid_key("Idx\\a.md"), ["Idx"]))
+            self.assertFalse(main_mod._under_prefix(main_mod._sid_key("idx/a.md"), ["Idx"]))
+            self.assertEqual(_error_protected({"Docs/a.md", "docs/b.md"}, ["Docs"]), {"Docs/a.md"})
+            self.assertEqual(_error_protected({"a\\b/x.md", "a/b/y.md"}, ["a\\b"]), {"a\\b/x.md"})
+            self.assertEqual(_error_protected({"a:b/x.md", "c.md"}, ["a:b"]), {"a:b/x.md"})
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "mkfifo"), "POSIX FIFOs")
+    def test_fifo_swap_never_blocks_the_handle_bound_open(self) -> None:
+        from atlas.chunk import _open_handle_bound
+
+        fifo = self.corpus / "pipe.md"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(OSError, "not a regular file"):  # O_NONBLOCK: returns, never hangs
+            _open_handle_bound(fifo)
+
+    def test_direct_file_add_handle_must_be_the_validated_file(self) -> None:
+        from atlas import chunk as chunk_mod
+        from atlas import __main__ as main_mod
+
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        target = (self.corpus / "Foo.txt")
+        target.write_bytes(b"TargetBytes31 validated file\n")
+        rp = target.resolve()
+        real = chunk_mod._canonical_handle_path
+        case_only = rp.with_name("foo.txt")  # e.g. a distinct file in a case-sensitive NTFS dir
+        for name, fake in (("different_unprotected_file", self.other.resolve()), ("case_only", case_only),
+                           ("protected", idx / "manifest.json")):
+            with self.subTest(retarget=name), \
+                    mock.patch.object(chunk_mod, "_canonical_handle_path",
+                                      side_effect=lambda fd, fake=fake: fake if real(fd) == rp else real(fd)):
+                self._assert_refused(idx, "maintain", str(idx), "--add", str(target))
+        real_lstat = os.lstat
+
+        def other_inode(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if Path(path) == rp:  # the validated path now names a different file than the opened handle
+                return os.stat_result((st.st_mode, st.st_ino + 1, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                                       st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            return st
+
+        with mock.patch.object(main_mod.os, "lstat", side_effect=other_inode):
+            self._assert_refused(idx, "maintain", str(idx), "--add", str(target))
+        self.assertNotIn("Foo.txt", AtlasSnapshot.load(idx).active_source_ids())
+        self._main("maintain", str(idx), "--add", str(target))  # unmodified: the verified file is ingested
+        self.assertIn("Foo.txt", AtlasSnapshot.load(idx).active_source_ids())
+
+    def test_sync_retires_self_ingested_artifacts_despite_ancestor_scan_errors(self) -> None:
+        from atlas import __main__ as main_mod
+        from atlas.chunk import DirectoryScan
+
+        for errors in ([(".", "walk failed")], [("idx", "Permission denied")]):
+            with self.subTest(errors=errors):
+                idx = self.corpus / "idx"
+                shutil.rmtree(idx, ignore_errors=True)
+                AtlasSnapshot.build_from_sources([  # a pre-V3d atlas that ingested its own artifacts
+                    ("keep.md", b"walrus keep line\n"),
+                    ("gone.md", b"deleted but shielded by the transient error\n"),
+                    ("idx/old_manifest.md", b"self-ingested atlas artifact\n"),
+                    ("idx.kv/bank.md", b"self-ingested kv artifact\n"),
+                ], ENC).save(idx)
+                real = main_mod.scan_directory_sources
+
+                def scan(root, errors=errors, **kw):
+                    s = real(root, **kw)
+                    return DirectoryScan(s.sources, s.empty, s.excluded, list(errors))
+
+                with mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan):
+                    self._main("maintain", str(idx), "--sync", str(self.corpus))
+                active = AtlasSnapshot.load(idx).active_source_ids()
+                self.assertFalse({"idx/old_manifest.md", "idx.kv/bank.md"} & active)  # retired first
+                if errors[0][0] == ".":  # a root-level error shields every legitimate source under it
+                    self.assertIn("gone.md", active)
+                else:  # an error at the protected dir shields nothing else: the deletion is retired
+                    self.assertNotIn("gone.md", active)
+                self.assertIn("keep.md", active)
 
 
 if __name__ == "__main__":

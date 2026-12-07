@@ -23,7 +23,7 @@ import re
 import sys
 from typing import Any
 
-from .chunk import scan_directory_sources, unique_sources
+from .chunk import _is_link_or_junction, scan_directory_sources, unique_sources
 from .embed import (
     Encoder,
     HashingEncoder,
@@ -258,19 +258,88 @@ def _link_kv_dir(atlas_dir: Path, kv_dir: Path) -> None:
     tmp.replace(path)
 
 
+def _sid_key(path: str) -> str:
+    """Exact-case POSIX-component key of a scanner path. A backslash is a separator only on Windows
+    (a legal filename character on POSIX); case is never folded, so distinct files in a
+    case-sensitive directory never alias."""
+    return path.replace("\\", "/") if os.name == "nt" else path
+
+
+def _shield_key(path: str) -> str:
+    """Error-shield key: also case-folded on Windows. Folding here can only shield MORE active
+    sources from retirement (never retire one), so case-insensitive volumes stay protected."""
+    return os.path.normcase(_sid_key(path)).replace("\\", "/") if os.name == "nt" else path
+
+
+def _under_prefix(key: str, prefixes: list[str]) -> bool:
+    return any(key == pre or key.startswith(pre + "/") for pre in prefixes)
+
+
 def _error_protected(active: set[str], error_paths: list[str]) -> set[str]:
     """Active sources a scan error may hide: the error path itself or anything under it (an
-    error at the root, or one reported outside it, protects every active source). Uses
-    platform path case normalization so Windows case-insensitive paths stay protected."""
-    errs = [os.path.normcase(e).replace("\\", "/").rstrip("/") for e in error_paths]
-    if any(e in ("", ".") or e.startswith("/") or ":" in e or e.startswith("..") for e in errs):
+    error at the root, or one reported outside it, protects every active source). Deliberately
+    asymmetric with `_protected_ids`: shielding over-matches (Windows case folding), while the
+    retire-first match is exact; POSIX never treats a backslash as a separator in either."""
+    errs = [_shield_key(e).rstrip("/") for e in error_paths]
+    if any(
+        e in ("", ".") or e.startswith("/") or e.startswith("..") or (os.name == "nt" and ":" in e)
+        for e in errs
+    ):
         return set(active)
-    out: set[str] = set()
-    for sid in active:
-        nsid = os.path.normcase(sid).replace("\\", "/")
-        if any(nsid == e or nsid.startswith(e + "/") for e in errs):
-            out.add(sid)
-    return out
+    return {sid for sid in active if _under_prefix(_shield_key(sid), errs)}
+
+
+def _within_any(path: Path, roots: tuple[Path, ...]) -> bool:
+    from .chunk import _within
+
+    return any(_within(path, r) for r in roots)
+
+
+def _is_link(p: Path) -> bool:
+    return _is_link_or_junction(p)
+
+
+def _validated_target(p: Path, protected: tuple[Path, ...], what: str) -> Path:
+    """A --sync/--add target: never a symlink/junction, resolved outside the Atlas and KV dirs."""
+    if _is_link(p):
+        raise SystemExit(f"maintain {what}: refusing symlink/junction {p}")
+    rp = p.resolve()
+    if _within_any(rp, protected):
+        raise SystemExit(f"maintain {what}: {rp} is inside the Atlas or Tier-1 KV directory")
+    return rp
+
+
+def _read_direct_add(rp: Path, protected: tuple[Path, ...]) -> bytes:
+    """Handle-bound direct-file --add: open `rp` ONCE and read from that handle only after its
+    kernel canonical path is outside every protected dir, exactly equal (case-preserving) to the
+    validated `rp`, and the same file (st_dev, st_ino) that was validated."""
+    from .chunk import _open_handle_bound
+
+    try:
+        rp_st = os.lstat(rp)
+        stream, fh_st, actual = _open_handle_bound(rp)
+    except OSError as exc:
+        raise SystemExit(f"maintain --add: cannot verify {rp}: {exc}") from exc
+    with stream:
+        if (
+            _within_any(actual, protected) or str(actual) != str(rp)
+            or (fh_st.st_dev, fh_st.st_ino) != (rp_st.st_dev, rp_st.st_ino)
+        ):
+            raise SystemExit(f"maintain --add: {rp} changed between validation and open; refusing to read it")
+        return stream.read()
+
+
+def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...]) -> set[str]:
+    """Active source_ids that lie under a protected dir nested inside the scan root (e.g. an
+    Atlas or KV dir previously self-ingested under a non-ignored name). Exact case: these are
+    retired FIRST, so a distinct file in a case-sensitive directory must never alias in."""
+    from .chunk import _within
+
+    prefixes = [
+        pp.relative_to(scan_root).as_posix().rstrip("/")
+        for pp in protected if str(pp) != str(scan_root) and _within(pp, scan_root)
+    ]
+    return {sid for sid in active if _under_prefix(_sid_key(sid), prefixes)}
 
 
 def _revoke_replaced(atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path) -> dict[str, Any] | None:
@@ -416,19 +485,29 @@ def main(argv: list[str] | None = None) -> int:
         tier1 = args.deep or args.kv_model is not None
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
-        if tier1:
-            scan = scan_directory_sources(str(args.corpus_dir))
-            sources = scan.sources
-            atlas = Atlas(
-                AtlasSnapshot.build_from_sources(
-                    sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments
-                ),
-                enc,
-            )
-        else:
-            atlas = Atlas.build_directory(
-                args.corpus_dir, encoder=enc, enable_moments=not args.no_moments
-            )
+        # The Atlas and KV dirs are never corpus: pruned from the scan, and never the scan root.
+        protected = (args.out.resolve(), kv_dir.resolve())
+        excl = tuple(str(pp) for pp in protected)
+        corpus_p = args.corpus_dir.resolve()
+        if _within_any(corpus_p, protected):
+            raise SystemExit(f"build: corpus_dir {corpus_p} is inside --out or the Tier-1 KV directory")
+        try:  # root-handle mismatch / unavailable verifier: fail closed before any write
+            if tier1:
+                scan = scan_directory_sources(str(corpus_p), exclude_paths=excl, expected_root=corpus_p)
+                sources = scan.sources
+                atlas = Atlas(
+                    AtlasSnapshot.build_from_sources(
+                        sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments
+                    ),
+                    enc,
+                )
+            else:
+                atlas = Atlas.build_directory(
+                    corpus_p, encoder=enc, exclude_paths=excl, expected_root=corpus_p,
+                    enable_moments=not args.no_moments,
+                )
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"build: {exc}") from exc
         revoked: list[dict[str, Any] | None] = [None]
 
         def revoke_before_swap(_token: str) -> None:
@@ -499,6 +578,41 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "maintain":
         enc = _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
+        # Every corpus read happens HERE, before any KV bank is opened, created, or relinked: a
+        # protected-path rejection or handle retarget exits with zero KV/manifest side effects.
+        protected = (args.atlas_dir.resolve(), kv_dir.resolve())
+        excl = tuple(str(pp) for pp in protected)
+        sync_p: Path | None = None
+        if args.sync is not None:
+            sync_p = _validated_target(args.sync, protected, "--sync")
+            try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
+                scan = scan_directory_sources(str(sync_p), exclude_paths=excl, expected_root=sync_p)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"maintain --sync: {exc}") from exc
+        base = args.root.resolve() if args.root else None
+        added: list[tuple[str, bytes]] = []
+        added_empty: list[str] = []
+        for p in args.add:
+            rp = _validated_target(p, protected, "--add")
+            if rp.is_dir():
+                try:
+                    dscan = scan_directory_sources(str(rp), exclude_paths=excl, expected_root=rp)
+                except (OSError, ValueError) as exc:
+                    raise SystemExit(f"maintain --add: {exc}") from exc
+                added.extend(dscan.sources)
+                added_empty.extend(dscan.empty)
+            elif rp.is_file():
+                sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
+                raw = _read_direct_add(rp, protected)
+                if len(raw) == 0:
+                    added_empty.append(sid)
+                else:
+                    added.append((sid, raw))
+        seen_add: set[str] = set()
+        all_add_ids = [sid for sid, _ in added] + list(added_empty)
+        repeated = sorted({sid for sid in all_add_ids if sid in seen_add or seen_add.add(sid)})
+        if repeated:  # even byte-identical or empty: two --add paths mapping to one id is ambiguous
+            raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
         reader = None
         try:
             store = KvBankStore.open_existing(kv_dir) if (kv_dir / "HEAD").exists() else None
@@ -517,13 +631,9 @@ def main(argv: list[str] | None = None) -> int:
             empties: list[str] = []
             read_errors: list[str] = []
             live_sources: dict[str, bytes] = {}
-            if args.sync is not None:
+            if sync_p is not None:
                 from .chunk import sha256_bytes
 
-                try:  # a missing / mistyped --sync root must never retire the whole census
-                    scan = scan_directory_sources(str(args.sync))
-                except (FileNotFoundError, NotADirectoryError) as exc:
-                    raise SystemExit(f"maintain --sync: {exc}") from exc
                 live_sources = dict(scan.sources)
                 read_errors = sorted(sid for sid, _ in scan.errors)
                 snap = atlas.snapshot
@@ -543,29 +653,12 @@ def main(argv: list[str] | None = None) -> int:
                 # A transient read error is never a physical deletion: keep every source at or
                 # under an error path as-is (a root-level error protects them all).
                 gone = snap.active_source_ids() - set(live_sources) - set(scan.empty)
-                gone -= _error_protected(gone, read_errors)
+                # Previously self-ingested Atlas/KV artifacts are retired FIRST: a transient scan
+                # error above them can never keep them alive. Only regular sources stay shielded.
+                protected_gone = _protected_ids(gone, sync_p, protected)
+                regular_gone = gone - protected_gone
+                gone = protected_gone | (regular_gone - _error_protected(regular_gone, read_errors))
                 withdraws.extend(sorted(gone - set(withdraws)))
-            base = args.root.resolve() if args.root else None
-            added: list[tuple[str, bytes]] = []
-            added_empty: list[str] = []
-            for p in args.add:
-                rp = p.resolve()
-                if rp.is_dir():
-                    dscan = scan_directory_sources(str(rp))
-                    added.extend(dscan.sources)
-                    added_empty.extend(dscan.empty)
-                elif rp.is_file():
-                    sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
-                    raw = rp.read_bytes()
-                    if len(raw) == 0:
-                        added_empty.append(sid)
-                    else:
-                        added.append((sid, raw))
-            seen_add: set[str] = set()
-            all_add_ids = [sid for sid, _ in added] + list(added_empty)
-            repeated = sorted({sid for sid in all_add_ids if sid in seen_add or seen_add.add(sid)})
-            if repeated:  # even byte-identical or empty: two --add paths mapping to one id is ambiguous
-                raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
             adds.extend(added)
             empties = list(dict.fromkeys([*empties, *added_empty]))
             try:  # --add may repeat a --sync edit (identical bytes collapse; conflicts fail closed)

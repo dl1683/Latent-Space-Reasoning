@@ -991,6 +991,14 @@ def _scrub_secret_spans(text: str) -> str:
     return " ".join(kept)
 
 
+def _rare_reserve_terms(query: str, subqueries: Sequence[str] = ()) -> list[str]:
+    """Candidate terms for the tail_lift rare-term reserve: the whole query plus every requested
+    subquery, secret-scrubbed, first-occurrence order. Only the rare reserve uses this; the
+    dense-reserve path exclusion stays whole-query-only."""
+    terms = (t for text in (query, *subqueries) for t in tokenize_generic(_scrub_secret_spans(text)))
+    return [t for t in dict.fromkeys(terms) if len(t) >= 2 and not _secret_like(t)]
+
+
 def _secret_like_path(source_id: str) -> bool:
     """True only when a path segment carries an explicit credential prefix."""
     for seg in re.split(r"[/\\]+", source_id.lower()):
@@ -2350,10 +2358,12 @@ class Atlas:
         cls,
         root_dir: str | Path,
         encoder: Encoder | None = None,
+        exclude_paths: Iterable[str] = (),
+        expected_root: str | Path | None = None,
         **snapshot_kwargs: Any,
     ) -> "Atlas":
         enc = encoder or HashingEncoder(dim=256)
-        scan = scan_directory_sources(str(root_dir))
+        scan = scan_directory_sources(str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root)
         snap = AtlasSnapshot.build_from_sources(scan.sources, enc, empty_sources=scan.empty, **snapshot_kwargs)
         return cls(snap, enc)
 
@@ -4206,7 +4216,7 @@ class Atlas:
                 take(u)
             rsj_u = max(math.log(float(bm25.n) + 1.0), 1.0)
             rare_q_posts: list[tuple[int, str, np.ndarray]] = []
-            for qt in q_terms_unique:
+            for qt in _rare_reserve_terms(query, subqueries or ()):
                 tid = bm25.lookup.get(qt)
                 b_idx = bm25.post_pos[bm25.off[tid]: bm25.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
                 p_idx = bm25.path_postings.get(qt, np.zeros(0, dtype=np.int64))

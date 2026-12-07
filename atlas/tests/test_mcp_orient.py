@@ -33,6 +33,13 @@ FILES = {
 }
 
 
+def _bl(resp: dict) -> dict:
+    """A default Bitter-Lesson tool result: text-only; content[0].text is the lossless JSON payload."""
+    if "structuredContent" in resp:
+        raise AssertionError(f"default Bitter-Lesson result must be text-only: {sorted(resp)}")
+    return json.loads(resp["content"][0]["text"])
+
+
 class _MockNativeReader:
     def __init__(self) -> None:
         self.calls = 0
@@ -2981,9 +2988,9 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         sub_schema = listed["inputSchema"]["properties"]["subqueries"]
         self.assertEqual(sub_schema["description"], "Optional distinct sub-queries or aspects of the question (up to 6).")
         self.assertEqual((sub_schema["minItems"], sub_schema["maxItems"]), (1, mcp_orient.MAX_SUBQUERIES))
-        self.assertNotIn("subqueries_applied", srv.call_orient({
+        self.assertNotIn("subqueries_applied", _bl(srv.call_orient({
             "query": "cloud infrastructure", "subqueries": ["diffusion training"],
-        })["structuredContent"])
+        })))
         with mock.patch.object(atlas, "orient", wraps=atlas.orient) as forwarded:
             srv.call_orient({"query": "cloud infrastructure", "subqueries": ["diffusion training"]})
         self.assertEqual(forwarded.call_args.kwargs["subqueries"], ["diffusion training"])
@@ -2996,7 +3003,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
 
         out = srv.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
         self.assertFalse(out["isError"])
-        sc, txt = out["structuredContent"], out["content"][0]["text"]
+        sc, txt = _bl(out), out["content"][0]["text"]
         self.assertEqual(sc["snapshot"]["n_sources"], 3)
         self.assertTrue(sc["snapshot"]["top_k_only"])
         self.assertFalse(sc["snapshot"]["live_disk"])
@@ -3013,8 +3020,8 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             fusion_mode="tail_lift", bitter_lesson=True, output_style="free_form",
         )
         out_ff = srv_ff.call_orient({"query": "diffusion", "k": 2, "subqueries": ["cloud infrastructure"]})
-        self.assertIn("orientation_text", out_ff["structuredContent"])
-        self.assertNotIn("subqueries_applied", out_ff["structuredContent"])
+        self.assertIn("orientation_text", _bl(out_ff))
+        self.assertNotIn("subqueries_applied", _bl(out_ff))
 
         srv_po = OrientServer(
             atlas, default_k=1, evidence_set=True, hybrid_bm25=True,
@@ -3023,10 +3030,10 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         out_po = srv_po.call_orient({
             "query": "cloud infrastructure diffusion", "k": 1, "subqueries": ["storage tiers"],
         })
-        self.assertNotIn("uncovered_terms", out_po["structuredContent"])
-        self.assertNotIn("orientation_text", out_po["structuredContent"])
-        self.assertNotIn("subqueries_applied", out_po["structuredContent"])
-        self.assertEqual(set(out_po["structuredContent"]), {"pointers", "snapshot"})
+        self.assertNotIn("uncovered_terms", _bl(out_po))
+        self.assertNotIn("orientation_text", _bl(out_po))
+        self.assertNotIn("subqueries_applied", _bl(out_po))
+        self.assertEqual(set(_bl(out_po)), {"pointers", "snapshot"})
 
     def test_v3c_hot_bands_never_merge_supplemental_across_primary(self) -> None:
         atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
@@ -3341,7 +3348,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                     fusion_mode="rrf", bitter_lesson=bitter, output_style="compact_facts",
                 )
                 out = server.call_orient({"query": "PinStable9 refund", "k": 1})
-                sc = out["structuredContent"]
+                sc = _bl(out) if bitter else out["structuredContent"]
                 old = local.head().payload
                 version = sc["snapshot"] if bitter else sc
                 self.assertEqual((version["epoch_id"], version["data_version"]), (old.epoch_id, old.data_version - 1))
@@ -3384,7 +3391,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             fusion_mode="rrf", bitter_lesson=True, output_style="compact_facts",
         )
         self.assertFalse(server.backend.evidence_set)
-        sc = server.call_orient({"query": query, "k": 1})["structuredContent"]
+        sc = _bl(server.call_orient({"query": query, "k": 1}))
         self.assertIn("DefaultFact9".lower(), sc["query_terms"])
         self.assertIn("CommonFact9".lower(), sc["query_terms"])
         self.assertIn("missingfact9", sc["zero_hit_terms"])
@@ -3427,7 +3434,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                             fusion_mode=mode, bitter_lesson=True, output_style=style,
                         )
                         out = server.call_orient({"query": query, "k": 1})
-                        sc = out["structuredContent"]
+                        sc = _bl(out)
                         desc = server.handle({
                             "jsonrpc": "2.0", "id": 1, "method": "tools/list",
                         })["result"]["tools"][0]["description"]
@@ -3630,7 +3637,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             fusion_mode="tail_lift", bitter_lesson=True, output_style="compact_facts",
         )
         out = srv.call_orient({"query": "revenue RpoMissingToken99", "k": 2})
-        sc = out["structuredContent"]
+        sc = _bl(out)
         self.assertEqual(sc["pointers"][0]["source_id"], "docs/a.md")
         self.assertIn("rpomissingtoken99", sc.get("zero_hit_terms", []))
         self.assertTrue(sc["pointers"][0].get("matched"))
@@ -3668,6 +3675,308 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertEqual(summ["peak_temp_c"], 73.0)
         self.assertEqual(summ["power_missing_samples"], 1)
         self.assertIsNone(summ["est_gpu_joules"])
+
+
+
+_V3D_FILES = {
+    "docs/café, [v2] (final).txt": "Cobalt retention ledger keeps quarterly archives for café audits.\n".encode(),
+    "notes/other.md": b"Independent scheduling notes for onboarding teams.\n",
+    "notes/third.md": b"Cobalt pipeline telemetry dashboards.\n",
+}
+_V3D_STYLES = ("compact_facts", "free_form", "pointers_only")
+
+
+def _wire(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class V3dChannelAndContractTests(unittest.TestCase):
+    """Track A V3d: text-only Bitter-Lesson channel, pinned wire contract, subquery rare reserve."""
+
+    def _atlas(self, files: dict[str, bytes] = _V3D_FILES, *, legacy_lines: bool = False) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
+        if legacy_lines:  # pre-line-span snapshot: pointers carry byte spans only
+            atlas.snapshot._p_lstart[:] = 0
+            atlas.snapshot._p_lend[:] = 0
+        return atlas
+
+    def _golden(self, style: str, *, legacy: bool, hit: bool) -> dict:
+        third = {"source_id": "notes/third.md", "byte_start": 0, "byte_end": 38,
+                 "sha256": "7143ab44918bdfb22ad0c0a0556a1c2015ce2d8fef1e7c49eb59f7e9ac418c1d",
+                 "epoch_id": 1, "data_version": 1}
+        cafe = {"source_id": "docs/café, [v2] (final).txt", "byte_start": 0, "byte_end": 67,
+                "sha256": "b5659424e89f90beaa885e4ab6fae8c9b8dfa2393b6ea7364204896ca2f0c5c8",
+                "epoch_id": 1, "data_version": 1}
+        pointers = []
+        for base, matched in ((third, ["cobalt"]), (cafe, ["cobalt", "retention", "ledger"])):
+            item = dict(base)
+            if not legacy:
+                item.update(line_start=1, line_end=1)
+            if style != "pointers_only":
+                if not legacy:
+                    item["indexed_lines"] = 1
+                item.update({"matched": matched, "lane": "hybrid"} if hit else {"lane": "dense", "q_overlap": 0})
+            pointers.append(item)
+        payload: dict[str, Any] = {"pointers": pointers, "snapshot": {
+            "epoch_id": 1, "data_version": 1, "n_sources": 3, "n_units": 3,
+            "partial": False, "top_k_only": True, "live_disk": False,
+        }}
+        if style == "pointers_only":
+            return payload
+        if hit:
+            payload["query_terms"] = {"ledger": [1, 1], "retention": [1, 1], "cobalt": [2, 2]}
+        payload["score_tail"] = [0.032787, 0.032258, 0.015873, 2] if hit else [0.016393, 0.016129, 0.015873, 3]
+        payload["dirs"] = [["notes", 2, 1], ["docs", 1, 1]]
+        if style == "free_form":
+            payload["orientation_text"] = "2 spans across 2 files in snapshot e1.v1."
+        return payload
+
+    def test_v3d_golden_wire_contract_across_styles_and_channels(self) -> None:
+        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        for style in _V3D_STYLES:
+            for legacy in (False, True):
+                atlas = self._atlas(legacy_lines=legacy)
+                default = OrientServer(atlas, output_style=style, **kw)
+                opt_in = OrientServer(atlas, output_style=style, include_structured_content=True, **kw)
+                for query, hit in (("cobalt retention ledger", True), ("zzzzqqqnothing", False)):
+                    with self.subTest(style=style, legacy=legacy, query=query):
+                        expected = self._golden(style, legacy=legacy, hit=hit)
+                        out = default.call_orient({"query": query, "k": 2})
+                        self.assertEqual(out["content"][0]["text"], _wire(expected))  # exact bytes
+                        self.assertEqual(_bl(out), expected)
+                        both = opt_in.call_orient({"query": query, "k": 2})
+                        self.assertEqual(both["content"], out["content"])  # channel never changes the text
+                        self.assertEqual(both["structuredContent"], expected)
+            stale_expected = {"pointers": [], "snapshot": (
+                {"epoch_id": 1, "data_version": 1, "n_sources": 3, "n_units": 3,
+                 "partial": True, "top_k_only": True, "live_disk": False}
+                if style == "pointers_only" else
+                {"partial": True, "top_k_only": True, "live_disk": False, "generation_changed": True}
+            )}
+            with self.subTest(style=style, stale=True):
+                stale = OrientServer(self._atlas(), output_style=style, **kw)._stale_generation_response()
+                self.assertEqual(stale["content"][0]["text"], _wire(stale_expected))
+                self.assertEqual(_bl(stale), stale_expected)
+                self.assertFalse(stale["isError"])
+                stale_on = OrientServer(self._atlas(), output_style=style, include_structured_content=True,
+                                        **kw)._stale_generation_response()
+                self.assertEqual(stale_on["structuredContent"], stale_expected)
+            with self.subTest(style=style, empty=True):
+                atlas = self._atlas({"docs/café, [v2] (final).txt": b"WithdrawThis9 unique evidence.\n"})
+                server = OrientServer(atlas, output_style=style, **kw)
+                atlas.maintain(withdraw_sources=["docs/café, [v2] (final).txt"])
+                empty = {"pointers": [], "snapshot": {
+                    "epoch_id": 1, "data_version": 2, "n_sources": 0, "n_units": 0,
+                    "partial": False, "top_k_only": True, "live_disk": False,
+                }}
+                if style == "free_form":
+                    empty["orientation_text"] = "0 spans across 0 files in snapshot e1.v2."
+                out = server.call_orient({"query": "WithdrawThis9", "k": 2})
+                self.assertEqual(out["content"][0]["text"], _wire(empty))
+
+    def test_v3d_text_only_default_opt_in_and_legacy_guard(self) -> None:
+        atlas = self._atlas()
+        call = {"query": "cobalt retention ledger", "k": 2}
+        with self.assertRaisesRegex(ValueError, "text-only mode requires bitter_lesson=True"):
+            OrientServer(atlas, include_structured_content=False)
+        for flag in (None, True):
+            legacy = OrientServer(atlas, include_structured_content=flag)
+            self.assertTrue(legacy.include_structured_content)
+            self.assertEqual(list(legacy.call_orient(call)), ["content", "structuredContent", "isError"])
+            self.assertEqual(list(legacy._stale_generation_response()), ["content", "structuredContent", "isError"])
+        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        for style in _V3D_STYLES:
+            with self.subTest(style=style):
+                default, off, on = (OrientServer(atlas, output_style=style, include_structured_content=flag, **kw)
+                                    for flag in (None, False, True))
+                self.assertEqual((default.include_structured_content, off.include_structured_content,
+                                  on.include_structured_content), (False, False, True))
+                r_default, r_off, r_on = (s.call_orient(call) for s in (default, off, on))
+                self.assertEqual(list(r_default), ["content", "isError"])
+                self.assertEqual(r_default, r_off)
+                self.assertEqual(list(r_on), ["content", "structuredContent", "isError"])
+                self.assertEqual(r_on["content"], r_default["content"])
+                self.assertEqual(r_on["structuredContent"], json.loads(r_on["content"][0]["text"]))
+                for server in (default, on, OrientServer(atlas)):
+                    listing = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                    self.assertNotIn("outputSchema", json.dumps(listing))
+                    self.assertEqual(sorted(listing["result"]["tools"][0]), ["description", "inputSchema", "name"])
+
+        for flag in (None, True):  # busy and tool-execution errors never carry structuredContent
+            server = OrientServer(atlas, include_structured_content=flag, orient_wait_s=0.0, **kw)
+            self.assertTrue(server._orient_lock.acquire())
+            try:
+                busy = server.call_orient(call)
+            finally:
+                server._orient_lock.release()
+            self.assertEqual(busy, {"content": [{"type": "text", "text": "atlas_orient busy: inference queue timeout"}],
+                                    "isError": True})
+            with mock.patch.object(server.backend, "orient", side_effect=RuntimeError("backend exploded")):
+                failed = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                        "params": {"name": "atlas_orient", "arguments": call}})["result"]
+            self.assertEqual(failed, {"content": [{"type": "text", "text": "atlas_orient failed: backend exploded"}],
+                                      "isError": True})
+            for bad in ({"query": ""}, {"query": "x", "k": 999}, {"query": "x", "subqueries": []}):
+                reply = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                       "params": {"name": "atlas_orient", "arguments": bad}})
+                self.assertEqual(reply["error"]["code"], -32602, bad)
+                self.assertNotIn("result", reply)
+
+    def test_v3d_cli_structured_content_flag(self) -> None:
+        ap = mcp_orient._build_parser()
+        self.assertFalse(ap.parse_args(["--index", "x"]).structured_content)
+        self.assertTrue(ap.parse_args(["--index", "x", "--bitter-lesson", "--structured-content"]).structured_content)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ap.parse_args(["--index", "x", "--no-structured-content"])  # legacy custody can never be dropped
+
+    def _stdio(self, idx: Path, *flags: str) -> list[dict]:
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "atlas_orient", "arguments": {"query": "cobalt retention ledger", "k": 2}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "atlas_orient", "arguments": {"query": "", "k": 2}}},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(idx), "--encoder", "hash", *flags],
+            input="".join(json.dumps(r) + "\n" for r in reqs), capture_output=True, text=True, encoding="utf-8",
+            cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4])
+        return replies
+
+    def test_v3d_stdio_text_only_default_and_structured_opt_in(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._atlas().save(tmp / "idx")
+        base = ("--evidence-set", "--hybrid-bm25", "--bitter-lesson")
+        _, listing, call, bad = self._stdio(tmp / "idx", *base)
+        self.assertNotIn("outputSchema", json.dumps(listing))
+        self.assertEqual(_bl(call["result"]), self._golden("compact_facts", legacy=False, hit=True))
+        self.assertEqual(bad["error"]["code"], -32602)
+        _, listing_on, call_on, bad_on = self._stdio(tmp / "idx", *base, "--structured-content")
+        self.assertNotIn("outputSchema", json.dumps(listing_on))
+        self.assertEqual(call_on["result"]["content"], call["result"]["content"])
+        self.assertEqual(call_on["result"]["structuredContent"], _bl(call["result"]))
+        self.assertEqual(bad_on["error"]["code"], -32602)
+
+    # Item 4: subquery terms feed ONLY the tail_lift rare-term reserve -----------------------
+    _RARE_QUERY = "Alpha storage policy"
+    _RARE_SUBS = ["Beta deployment zircon77", "Gamma rollout pathquartz88"]
+    _WITNESSES = {"w/body.md", "w/pathquartz88.md"}
+
+    def _rare_atlas(self) -> Atlas:
+        files = {f"fill/doc_{i:02d}.md": (
+            f"Alpha storage policy filler record {i} beta deployment gamma rollout.\n").encode() for i in range(12)}
+        files["w/body.md"] = b"Unrelated witness narrative mentions zircon77 exactly once.\n"  # body-only witness
+        files["private_sk-live/body.md"] = files["w/body.md"]  # secret exact-SHA alias of the body witness
+        files["w/pathquartz88.md"] = b"Plain unrelated witness narrative without the key term.\n"  # path-only
+        return TailLiftAndBitterLessonTests._build_atlas(self, files)
+
+    def _rare_run(self, atlas: Atlas, k: int, *, expand: bool = True, path_postings: Any = None):
+        """Controlled pool: zero dense lanes and fixed BM25 scores where both witnesses score 0 in
+        every facet, so a witness can only enter through the rare-term reserve."""
+        import numpy as np
+        from atlas import engine as engine_mod
+
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        real_encode = atlas.encoder.encode_queries
+        whole_only = engine_mod._rare_reserve_terms
+
+        def scores(text, *args, **kwargs):
+            out = np.zeros(state.n_active, dtype=np.float64)
+            for pos, uid in enumerate(state.active_ids):
+                sid = state.pointers[int(uid)].source_id
+                if sid.startswith("fill/"):
+                    out[pos] = 100.0 - int(sid[-5:-3])
+            return out
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                atlas.encoder, "encode_queries",
+                side_effect=lambda t: np.zeros_like(np.asarray(real_encode(t), dtype=np.float32))))
+            stack.enter_context(mock.patch(
+                "atlas.engine._EnginePinState.center_vector",
+                new=lambda pin, v: np.zeros_like(np.asarray(v, dtype=np.float32))))
+            stack.enter_context(mock.patch.object(atlas, "_bm25_for", return_value=bm25))
+            stack.enter_context(mock.patch.object(bm25, "scores_bm25f", side_effect=scores))
+            if path_postings is not None:
+                bm25._ensure_path_index(state)
+                stack.enter_context(mock.patch.object(bm25, "path_postings", path_postings(bm25.path_postings)))
+            if not expand:  # toggles ONLY subquery rare-term expansion; pool/scores/facets/fill unchanged
+                stack.enter_context(mock.patch.object(
+                    engine_mod, "_rare_reserve_terms", side_effect=lambda q, s=(): whole_only(q, ())))
+            return atlas.orient(self._RARE_QUERY, subqueries=self._RARE_SUBS, k=k, evidence_set=True,
+                                hybrid_bm25=True, fusion_mode="tail_lift", max_per_source=1)
+
+    def test_v3d_subquery_rare_terms_paired_control(self) -> None:
+        from atlas.engine import _rare_reserve_terms
+
+        self.assertEqual(_rare_reserve_terms("Alpha storage policy"), ["alpha", "storage", "policy"])
+        self.assertEqual(_rare_reserve_terms("q one", ["zircon77 token=sk-live-deadbeef1234567890", "one"]),
+                         ["one", "zircon77"])
+        atlas = self._rare_atlas()
+        on, off = self._rare_run(atlas, 8), self._rare_run(atlas, 8, expand=False)
+        on_src = [p.source_id for p in on.pointers]
+        off_src = [p.source_id for p in off.pointers]
+        self.assertEqual(self._WITNESSES & set(on_src), self._WITNESSES)  # admitted via the rare reserve
+        self.assertFalse(self._WITNESSES & set(off_src))  # and gone without subquery expansion
+        self.assertEqual(on_src[:5], off_src[:5])  # facet winners + fused fill (main_cap=5) identical across the pair
+        self.assertFalse(any("sk-live" in s for s in on_src))  # safe alias, never the secret copy
+        for i, sid in enumerate(on_src):
+            if sid in self._WITNESSES:
+                self.assertEqual(on.pointer_lanes[i], "lex")
+                self.assertEqual(on.pointer_matched_terms[i], ())  # matched: whole-query terms only
+                self.assertEqual(on.pointer_q_overlap[i], 1)  # q_overlap: query + subquery terms
+            else:
+                self.assertEqual(on.pointer_matched_terms[i], ("alpha", "storage", "policy"))
+                self.assertEqual(on.pointer_q_overlap[i], 7)
+        small = [p.source_id for p in self._rare_run(atlas, 4).pointers]  # one rare slot: lowest (df, term)
+        self.assertEqual(small[-1], "w/pathquartz88.md")
+        self.assertNotIn("w/body.md", small)
+        self.assertFalse(self._WITNESSES & {p.source_id for p in self._rare_run(atlas, 4, expand=False).pointers})
+        self.assertFalse(self._WITNESSES & {p.source_id for p in self._rare_run(atlas, 2).pointers})
+
+        recorded: list[tuple[str, int]] = []
+
+        class _Spy(dict):
+            def get(self, key, *default):
+                recorded.append((key, len(default)))
+                return super().get(key, *default)
+
+        self._rare_run(atlas, 8, path_postings=_Spy)
+        self.assertEqual({key for key, n in recorded if n == 0},  # dense-reserve path exclusion: get(term)
+                         {"alpha", "storage", "policy"})  # unchanged: whole query only
+        self.assertTrue({"zircon77", "pathquartz88"} <= {key for key, n in recorded if n == 1})  # rare reserve
+
+        atlas.maintain(withdraw_sources=["w/body.md"])
+        after = [p.source_id for p in self._rare_run(atlas, 8).pointers]
+        self.assertNotIn("w/body.md", after)
+        self.assertIn("w/pathquartz88.md", after)
+        self.assertFalse(any("sk-live" in s for s in after))  # the secret alias never stands in
+
+
+class TcpBitterLessonDaemonTests(_TcpDaemonBase):
+    FLAGS = ("--evidence-set", "--hybrid-bm25", "--bitter-lesson")
+
+    def test_warm_daemon_and_proxy_are_text_only_by_default(self) -> None:
+        proc = self._proxy(self.TOKEN)
+        init, call, bad = self._session(proc, {"query": "refund within thirty days", "k": 2}, {"query": "", "k": 2})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        self.assertFalse(call["result"]["isError"])
+        payload = _bl(call["result"])
+        self.assertTrue(payload["pointers"])
+        self.assertEqual(set(payload["pointers"][0]) >= {"source_id", "byte_start", "byte_end", "sha256",
+                                                          "epoch_id", "data_version"}, True)
+        self.assertEqual(bad["error"]["code"], -32602)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.daemon.stdin.close()
+        self.assertEqual(self.daemon.wait(timeout=20), 0)
 
 
 if __name__ == "__main__":

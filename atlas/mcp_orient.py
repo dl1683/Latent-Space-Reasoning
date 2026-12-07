@@ -236,11 +236,22 @@ class OrientServer:
         bitter_lesson: bool = False,
         output_style: str = "compact_facts",
         index_dir: str | Path | None = None,
+        include_structured_content: bool | None = None,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
         self.compact = bool(compact)
         self.bitter_lesson = bool(bitter_lesson)
+        # Bitter-Lesson text is the lossless JSON payload, so structuredContent is an opt-in copy.
+        # Legacy text omits custody fields, so legacy mode always carries structuredContent.
+        if not self.bitter_lesson:
+            if include_structured_content is False:
+                raise ValueError(
+                    "text-only mode requires bitter_lesson=True (legacy text omits lossless custody fields)"
+                )
+            self.include_structured_content = True
+        else:
+            self.include_structured_content = bool(include_structured_content)
         self.output_style = str(output_style)
         if self.output_style not in ("compact_facts", "free_form", "pointers_only"):
             raise ValueError(f"Unsupported output_style={self.output_style!r}")
@@ -266,6 +277,11 @@ class OrientServer:
             "partial_calls": 0, "no_memory_calls": 0, "fallback_calls": 0,
             "raw_source_reads": 0, "latent_steps": 0,
         }
+        # Offset of an unverified receipt tail; while set, every append is blocked until repaired.
+        self._receipt_tainted_offset: int | None = None
+        # End of the committed rows already folded into _call_index/_run_totals (any writer's).
+        self._receipt_synced_offset = 0
+        self._receipt_synced_lines = 0
         self._restore_run_receipts()
         snap = atlas.snapshot
         # Warm disk linearization: an Atlas loaded from disk follows that directory's committed
@@ -275,45 +291,220 @@ class OrientServer:
         self._adopted_disk_token = self._memory_disk_token()
 
     def _restore_run_receipts(self) -> None:
-        """Resume this question's aggregate after a server restart; reject a torn JSONL log."""
+        """Resume this question's aggregate after a server restart (under the cross-process
+        receipt lock, so startup never truncates a live writer's in-flight row)."""
         if self.receipt_path is None or not self.receipt_path.exists() or not self.run_id:
             return
-        with self.receipt_path.open("r", encoding="utf-8") as stream:
-            for line_no, line in enumerate(stream, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"invalid receipt JSON at {self.receipt_path}:{line_no}") from exc
-                if not isinstance(record, dict) or record.get("run_id") != self.run_id:
-                    continue
-                if record.get("schema_version") != 1:
-                    raise ValueError(f"unsupported receipt schema for run {self.run_id!r} at line {line_no}")
-                index = record.get("call_index")
-                if isinstance(index, bool) or not isinstance(index, int) or index < 1:
-                    raise ValueError(f"invalid call_index for run {self.run_id!r} at line {line_no}")
-                self._call_index = max(self._call_index, index)
-                admitted = record.get("admitted_items", [])
-                used = record.get("used_items", [])
-                if (
-                    not isinstance(admitted, list) or not isinstance(used, list)
-                    or any(not isinstance(item, (str, int)) or isinstance(item, bool) for item in admitted + used)
-                ):
-                    raise ValueError(f"invalid item lists for run {self.run_id!r} at line {line_no}")
-                for key in ("reader_invocations", "raw_source_reads", "latent_steps"):
-                    value = record.get(key, 0)
-                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                        raise ValueError(f"invalid {key} for run {self.run_id!r} at line {line_no}")
-                self._run_totals["calls"] += 1
-                self._run_totals["admitted_item_ids"].update(admitted)
-                self._run_totals["used_item_ids"].update(used)
-                self._run_totals["reader_invocations"] += int(record.get("reader_invocations", 0))
-                self._run_totals["partial_calls"] += int(bool(record.get("partial", False)))
-                self._run_totals["no_memory_calls"] += int(record.get("memory_status") == "no_memory")
-                self._run_totals["fallback_calls"] += int(bool(record.get("fallback", False)))
-                self._run_totals["raw_source_reads"] += int(record.get("raw_source_reads", 0))
-                self._run_totals["latent_steps"] += int(record.get("latent_steps", 0))
+        with self._receipt_lock, self._receipt_file_lock():
+            self._sync_receipts_locked(startup=True)
+
+    @contextlib.contextmanager
+    def _receipt_file_lock(self, timeout_s: float = 30.0) -> Any:
+        """Exclusive OS lock on `<receipt_path>.lock`, shared by every OrientServer instance and
+        process writing this log (released by the kernel if the holder dies)."""
+        from .snapshot import _os_unlock, _try_os_lock
+
+        lock_path = self.receipt_path.with_name(self.receipt_path.name + ".lock")
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            deadline = None  # clock read only under contention
+            while not _try_os_lock(fd):
+                deadline = deadline if deadline is not None else time.monotonic() + max(float(timeout_s), 0.0)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"receipt log lock busy: {lock_path}")
+                time.sleep(0.005)
+            try:
+                yield
+            finally:
+                _os_unlock(fd)
+        finally:
+            os.close(fd)
+
+    def _sync_receipts_locked(self, *, startup: bool) -> None:
+        """Fold committed rows appended since `_receipt_synced_offset` (by this or any other
+        writer) into `_call_index` / `_run_totals`; caller holds the cross-process receipt lock.
+
+        `\\n` commits a receipt row. Bytes after the final newline (a torn partial row, or a
+        parseable JSON object that never got its newline) were never committed; with the lock
+        held no writer is mid-append, so they are truncated away and the next append can never
+        join two records. A malformed or blank committed row rejects the log (ValueError)."""
+        start = self._receipt_synced_offset
+        try:
+            with open(self.receipt_path, "rb") as stream:
+                if os.fstat(stream.fileno()).st_size < start:
+                    raise ValueError(f"receipt log {self.receipt_path} shrank below its committed rows")
+                stream.seek(start)
+                raw = stream.read()
+        except FileNotFoundError:
+            if start:
+                raise ValueError(f"receipt log {self.receipt_path} disappeared") from None
+            return
+        committed_end = raw.rfind(b"\n") + 1
+        if committed_end < len(raw):
+            try:
+                self._truncate_receipt(start + committed_end)
+            except OSError as exc:
+                if startup:
+                    raise ValueError(f"cannot truncate uncommitted receipt tail at {self.receipt_path}") from exc
+                raise OSError("receipt log has an unrepaired torn tail; append blocked") from exc
+        saved = (self._call_index, self._run_totals, self._receipt_synced_lines)
+        try:
+            for line in raw[:committed_end].split(b"\n")[:-1]:
+                self._receipt_synced_lines += 1
+                self._fold_receipt_line(line, self._receipt_synced_lines)
+        except BaseException:
+            self._call_index, self._run_totals, self._receipt_synced_lines = saved
+            raise
+        self._receipt_synced_offset = start + committed_end
+
+    def _fold_receipt_line(self, line: bytes, line_no: int) -> None:
+        if not line.strip():
+            raise ValueError(f"blank committed receipt line at {self.receipt_path}:{line_no}")
+        try:
+            record = json.loads(line)
+        except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError
+            raise ValueError(f"invalid receipt JSON at {self.receipt_path}:{line_no}") from exc
+        if not isinstance(record, dict) or record.get("run_id") != self.run_id:
+            return
+        if record.get("schema_version") != 1:
+            raise ValueError(f"unsupported receipt schema for run {self.run_id!r} at line {line_no}")
+        index = record.get("call_index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 1:
+            raise ValueError(f"invalid call_index for run {self.run_id!r} at line {line_no}")
+        self._call_index = max(self._call_index, index)
+        admitted = record.get("admitted_items", [])
+        used = record.get("used_items", [])
+        if (
+            not isinstance(admitted, list) or not isinstance(used, list)
+            or any(not isinstance(item, (str, int)) or isinstance(item, bool) for item in admitted + used)
+        ):
+            raise ValueError(f"invalid item lists for run {self.run_id!r} at line {line_no}")
+        for key in ("reader_invocations", "raw_source_reads", "latent_steps"):
+            value = record.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"invalid {key} for run {self.run_id!r} at line {line_no}")
+        self._run_totals = self._next_run_totals(
+            admitted, used, reader_invocations=record.get("reader_invocations", 0),
+            partial=record.get("partial", False), no_memory=record.get("memory_status") == "no_memory",
+            fallback=record.get("fallback", False), raw_source_reads=record.get("raw_source_reads", 0),
+            latent_steps=record.get("latent_steps", 0),
+        )
+
+    def _next_run_totals(self, admitted: Any, used: Any, *, reader_invocations: int = 0, partial: Any = False,
+                         no_memory: bool = False, fallback: Any = False, raw_source_reads: int = 0,
+                         latent_steps: int = 0) -> dict[str, Any]:
+        """The run aggregate after one more call (never mutates the current aggregate)."""
+        t = self._run_totals
+        return {
+            "calls": t["calls"] + 1,
+            "admitted_item_ids": t["admitted_item_ids"] | set(admitted),
+            "used_item_ids": t["used_item_ids"] | set(used),
+            "reader_invocations": t["reader_invocations"] + int(reader_invocations),
+            "partial_calls": t["partial_calls"] + int(bool(partial)),
+            "no_memory_calls": t["no_memory_calls"] + int(bool(no_memory)),
+            "fallback_calls": t["fallback_calls"] + int(bool(fallback)),
+            "raw_source_reads": t["raw_source_reads"] + int(raw_source_reads),
+            "latent_steps": t["latent_steps"] + int(latent_steps),
+        }
+
+    # Receipt file seams (small so tests can inject partial writes and rollback/stat failures).
+    def _receipt_size(self) -> int:
+        try:
+            return os.stat(self.receipt_path).st_size
+        except FileNotFoundError:
+            return 0
+
+    def _truncate_receipt(self, offset: int) -> None:
+        with open(self.receipt_path, "r+b") as stream:
+            stream.truncate(offset)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def _open_receipt_append(self) -> Any:
+        return open(self.receipt_path, "ab", buffering=0)  # unbuffered: write() reports real bytes
+
+    def _repair_tainted_receipt_locked(self) -> bool:
+        """Remove this server's remembered unverified tail (caller holds both receipt locks);
+        True once clean. Only a newline-free tail is ours alone to truncate: committed rows past
+        the offset (this row's verified bytes, or another writer's rows appended after it
+        repaired the tail) are never erased; the following sync adopts them."""
+        offset = self._receipt_tainted_offset
+        if offset is None:
+            return True
+        try:
+            if self._receipt_size() > offset:
+                with open(self.receipt_path, "rb") as stream:
+                    stream.seek(offset)
+                    tail = stream.read()
+                if b"\n" not in tail:
+                    self._truncate_receipt(offset)
+                    if self._receipt_size() != offset:
+                        return False
+        except OSError:
+            return False
+        self._receipt_tainted_offset = None
+        return True
+
+    @contextlib.contextmanager
+    def _receipt_append_txn(self) -> Any:
+        """Cross-process append section (caller holds `_receipt_lock`): under the receipt file
+        lock, repair this server's tainted tail, then fold every row any writer committed since
+        the last sync BEFORE the caller allocates `call_index` and captures the append offset."""
+        self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._receipt_file_lock():
+            if not self._repair_tainted_receipt_locked():
+                raise OSError("receipt log has an unrepaired torn tail; append blocked")
+            self._sync_receipts_locked(startup=False)
+            yield
+
+    def _append_receipt_row_locked(self, record: Mapping[str, Any]) -> None:
+        """Append exactly one `\\n`-terminated JSONL row (caller is inside `_receipt_append_txn`).
+
+        Returns only when the row is committed; raises OSError otherwise. A short write is a
+        failure (a row missing its delimiter is never counted). A failed append is rolled back
+        to the previous size; if rollback fails, an exact byte readback of this row counts as
+        committed. Anything left unverified taints the log, and every later append is blocked
+        until `_repair_tainted_receipt_locked()` succeeds."""
+        encoded = (json.dumps(record, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+        prev_size = self._receipt_size()
+        if prev_size != self._receipt_synced_offset:
+            raise OSError("receipt log changed outside the receipt lock; append blocked")
+        try:
+            with self._open_receipt_append() as stream:
+                view, total = memoryview(encoded), 0
+                while total < len(encoded):
+                    n = stream.write(view[total:])
+                    if n is None or n <= 0:
+                        raise OSError("short write")
+                    total += n
+                stream.flush()
+        except OSError:
+            if not self._reconcile_failed_append_locked(prev_size, encoded):
+                raise
+        self._receipt_synced_offset = prev_size + len(encoded)
+        self._receipt_synced_lines += 1
+
+    def _reconcile_failed_append_locked(self, prev_size: int, encoded: bytes) -> bool:
+        """After a failed append: True iff exactly `encoded` is verifiably committed at `prev_size`."""
+        rolled_back = False
+        with contextlib.suppress(OSError):
+            self._truncate_receipt(prev_size)
+            rolled_back = True
+        try:
+            size = self._receipt_size()
+            if rolled_back and size == prev_size:  # verified rollback: nothing of this row remains
+                self._receipt_tainted_offset = None
+                return False
+            if not rolled_back and size == prev_size + len(encoded):
+                with open(self.receipt_path, "rb") as stream:
+                    stream.seek(prev_size)
+                    if stream.read() == encoded:
+                        self._receipt_tainted_offset = None
+                        return True
+        except OSError:
+            pass
+        self._receipt_tainted_offset = prev_size
+        return False
 
     def _tier1_receipt(self, value: Any) -> dict[str, Any]:
         if not isinstance(value, Mapping):
@@ -357,25 +548,33 @@ class OrientServer:
     def _write_receipt_locked(self, query: str, result: Any, *, memory_status: str, partial: bool,
                               tier1_receipt: Mapping[str, Any] | None, native_success: bool,
                               backend_wall_ms: float, route_ms: float | None) -> None:
-        self._call_index += 1
         if self.receipt_path is None:
+            self._call_index += 1
             return
+        with self._receipt_append_txn():
+            self._append_call_receipt_locked(query, result, memory_status=memory_status, partial=partial,
+                                             tier1_receipt=tier1_receipt, native_success=native_success,
+                                             backend_wall_ms=backend_wall_ms, route_ms=route_ms)
+
+    def _append_call_receipt_locked(self, query: str, result: Any, *, memory_status: str, partial: bool,
+                                    tier1_receipt: Mapping[str, Any] | None, native_success: bool,
+                                    backend_wall_ms: float, route_ms: float | None) -> None:
+        next_index = self._call_index + 1  # allocated only after the cross-process sync
         admitted = list(tier1_receipt["admitted_items"]) if tier1_receipt else []
         used = list(tier1_receipt["used_items"]) if tier1_receipt else []
-        self._run_totals["calls"] += 1
-        self._run_totals["admitted_item_ids"].update(admitted)
-        self._run_totals["used_item_ids"].update(used)
-        self._run_totals["reader_invocations"] += int(tier1_receipt["reader_invocations"]) if tier1_receipt else 0
-        self._run_totals["partial_calls"] += int(partial)
-        self._run_totals["no_memory_calls"] += int(memory_status == "no_memory")
-        self._run_totals["fallback_calls"] += int(bool(tier1_receipt and tier1_receipt["fallback"]))
-        self._run_totals["raw_source_reads"] += int(tier1_receipt["raw_source_reads"]) if tier1_receipt else 0
-        self._run_totals["latent_steps"] += int(tier1_receipt["latent_steps"]) if tier1_receipt else 0
+        totals = self._next_run_totals(
+            admitted, used,
+            reader_invocations=int(tier1_receipt["reader_invocations"]) if tier1_receipt else 0,
+            partial=partial, no_memory=memory_status == "no_memory",
+            fallback=bool(tier1_receipt and tier1_receipt["fallback"]),
+            raw_source_reads=int(tier1_receipt["raw_source_reads"]) if tier1_receipt else 0,
+            latent_steps=int(tier1_receipt["latent_steps"]) if tier1_receipt else 0,
+        )
         d = result.to_dict()
         record = {
             "schema_version": 1,
             "run_id": self.run_id,
-            "call_index": self._call_index,
+            "call_index": next_index,
             "query_sha256": hashlib.sha256(query.encode("utf-8", "replace")).hexdigest(),
             "requested_backend": getattr(self.backend, "name", "tier0"),
             "actual_backend": tier1_receipt["actual_backend"]
@@ -396,20 +595,74 @@ class OrientServer:
             "backend_wall_ms": round(backend_wall_ms, 3),
             "route_ms": None if route_ms is None else round(route_ms, 3),
             "run_totals": {
-                "calls": self._run_totals["calls"],
-                "unique_admitted_items": len(self._run_totals["admitted_item_ids"]),
-                "unique_used_items": len(self._run_totals["used_item_ids"]),
-                "reader_invocations": self._run_totals["reader_invocations"],
-                "partial_calls": self._run_totals["partial_calls"],
-                "no_memory_calls": self._run_totals["no_memory_calls"],
-                "fallback_calls": self._run_totals["fallback_calls"],
-                "raw_source_reads": self._run_totals["raw_source_reads"],
-                "latent_steps": self._run_totals["latent_steps"],
+                "calls": totals["calls"],
+                "unique_admitted_items": len(totals["admitted_item_ids"]),
+                "unique_used_items": len(totals["used_item_ids"]),
+                "reader_invocations": totals["reader_invocations"],
+                "partial_calls": totals["partial_calls"],
+                "no_memory_calls": totals["no_memory_calls"],
+                "fallback_calls": totals["fallback_calls"],
+                "raw_source_reads": totals["raw_source_reads"],
+                "latent_steps": totals["latent_steps"],
             },
         }
-        self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.receipt_path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(record, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n")
+        self._append_receipt_row_locked(record)  # raises unless this exact row is committed
+        self._call_index, self._run_totals = next_index, totals
+
+    def _write_stale_abort_receipt(self, *, backend_invocations: int, abort_reason: str,
+                                   adopted_before_abort: bool, backend_wall_ms: float) -> None:
+        """Terminal out-of-prompt record of a discarded stale-generation call; never raises.
+
+        Restart-compatible schema-v1 row with no manifest token, discarded path/source/unit ID,
+        backend exception text, query text, or query digest."""
+        if backend_invocations not in (0, 1, 2) or abort_reason not in (
+            "refresh_failed", "manifest_unreadable", "generation_changed",
+        ):
+            raise AssertionError("invalid stale-abort receipt fields")
+        with self._receipt_lock:
+            if self.receipt_path is None:
+                self._call_index += 1
+                return
+            try:
+                with self._receipt_append_txn():
+                    self._append_stale_abort_locked(
+                        backend_invocations=backend_invocations, abort_reason=abort_reason,
+                        adopted_before_abort=adopted_before_abort, backend_wall_ms=backend_wall_ms,
+                    )
+            except (OSError, ValueError):
+                return  # fail closed: the stale response still releases nothing
+
+    def _append_stale_abort_locked(self, *, backend_invocations: int, abort_reason: str,
+                                   adopted_before_abort: bool, backend_wall_ms: float) -> None:
+        next_index = self._call_index + 1  # allocated only after the cross-process sync
+        name = getattr(self.backend, "name", "tier0")
+        record = {
+            "schema_version": 1,
+            "run_id": self.run_id,
+            "call_index": next_index,
+            "event": "stale_aborted",
+            "requested_backend": name,
+            "actual_backend": name,
+            "source_manifest_id": None,
+            "pin_identity": None,
+            "admitted_items": [],
+            "used_items": [],
+            "reader_invocations": 0,
+            "memory_status": "stale_aborted",
+            "native_memory_success": False,
+            "partial": True,
+            "fallback": False,
+            "raw_source_reads": 0,
+            "latent_steps": 0,
+            "memory_budget": None,
+            "backend_invocations": int(backend_invocations),
+            "abort_reason": abort_reason,
+            "adopted_before_abort": bool(adopted_before_abort),
+            "backend_wall_ms": round(float(backend_wall_ms), 3),
+        }
+        totals = self._next_run_totals((), (), partial=True)
+        self._append_receipt_row_locked(record)  # raises unless this exact row is committed
+        self._call_index, self._run_totals = next_index, totals
 
     def _public_backend_name(self) -> str:
         return "tier0_structural" if getattr(self.backend, "lexical_only", False) else getattr(self.backend, "name", "tier0")
@@ -480,7 +733,18 @@ class OrientServer:
             payload = {"pointers": [], "orientation_text": note, "warnings": ["PARTIAL_RESULT", ABSENCE_CLAUSE],
                        "partial": True, "partial_flag": True}
             text = f"{note}\n{ABSENCE_CLAUSE}"
-        return {"content": [{"type": "text", "text": text}], "structuredContent": payload, "isError": False}
+        return self._mcp_tool_result(text, payload)
+
+    def _mcp_tool_result(self, text: str, payload: Mapping[str, Any] | None = None, *,
+                         is_error: bool = False) -> dict[str, Any]:
+        """The ONE MCP tool-result envelope. `structuredContent` is attached only when this
+        server emits it (always in legacy mode; opt-in in Bitter-Lesson mode, whose text already
+        carries the lossless JSON payload)."""
+        out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+        if payload is not None and self.include_structured_content:
+            out["structuredContent"] = payload
+        out["isError"] = bool(is_error)
+        return out
 
     def call_orient(self, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
@@ -505,26 +769,39 @@ class OrientServer:
         extra = {"subqueries": subs} if use_subs else {}
         if not self._orient_lock.acquire(timeout=self.orient_wait_s):
             busy = "atlas_orient busy: inference queue timeout" if self.bitter_lesson else BUSY_TEXT
-            return {"content": [{"type": "text", "text": busy}], "isError": True}
+            return self._mcp_tool_result(busy, is_error=True)
         stale = False
+        abort_reason = ""
+        backend_invocations, total_backend_ms = 0, 0.0
         try:
             for _attempt in (1, 2):
                 if not self._sync_disk_generation():  # pre-check: route on the adopted generation
-                    stale = True
+                    stale, abort_reason = True, "refresh_failed"
                     break
                 generation = self._adopted_disk_token
                 t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
                 call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                backend_invocations += 1
+                total_backend_ms += elapsed_ms
                 # Post-check before any output or receipt: a generation committed mid-query
                 # discards the whole result, then refreshes and retries once.
-                stale = self._index_dir is not None and self._disk_token_now() != generation
+                if self._index_dir is not None:
+                    disk_now = self._disk_token_now()
+                    stale = disk_now != generation
+                    if stale:
+                        abort_reason = "manifest_unreadable" if disk_now is None else "generation_changed"
                 if not stale:
                     break
                 del call
+            adopted_before_abort = self._adopted_disk_token is not None
         finally:
             self._orient_lock.release()
         if stale:
+            self._write_stale_abort_receipt(
+                backend_invocations=backend_invocations, abort_reason=abort_reason,
+                adopted_before_abort=adopted_before_abort, backend_wall_ms=total_backend_ms,
+            )
             return self._stale_generation_response()
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
@@ -733,7 +1010,7 @@ class OrientServer:
                     fact_bits.append("partial frontier")
                 bl_payload["orientation_text"] = "; ".join(fact_bits) + "."
             bl_text = json.dumps(bl_payload, ensure_ascii=False, separators=(",", ":"))
-            return {"content": [{"type": "text", "text": bl_text}], "structuredContent": bl_payload, "isError": False}
+            return self._mcp_tool_result(bl_text, bl_payload)
         if self.compact:
             compact_pointers = []
             for p in pointers:
@@ -809,8 +1086,7 @@ class OrientServer:
             lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
             if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
                 lines.append(ABSENCE_CLAUSE)
-        return {"content": [{"type": "text", "text": "\n".join(lines)}], "structuredContent": payload,
-                "isError": False}
+        return self._mcp_tool_result("\n".join(lines), payload)
 
     def handle(self, msg: Any) -> dict[str, Any] | None:
         invalid = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -905,7 +1181,7 @@ class OrientServer:
                 except RpcError:
                     raise
                 except Exception as exc:  # tool-execution failure, not a protocol error
-                    result = {"content": [{"type": "text", "text": f"atlas_orient failed: {exc}"}], "isError": True}
+                    result = self._mcp_tool_result(f"atlas_orient failed: {exc}", is_error=True)
             else:
                 raise RpcError(-32601, f"Method not found: {method}")
             return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -1187,6 +1463,9 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="zero-prescription factual MCP description and lean diagnostic payload")
     ap.add_argument("--output-style", default="compact_facts", choices=("compact_facts", "free_form", "pointers_only"),
                     help="payload style for --bitter-lesson mode")
+    ap.add_argument("--structured-content", action="store_true",
+                    help="--bitter-lesson only: also emit structuredContent beside the lossless JSON text "
+                         "(legacy mode always emits it)")
     ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
@@ -1271,6 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
         dedup_revisions=args.dedup_revisions, compact=args.compact, csr_tail=args.csr_tail,
         lexical_only=args.bm25_only, fusion_mode=args.fusion_mode,
         bitter_lesson=args.bitter_lesson, output_style=args.output_style,
+        include_structured_content=True if args.structured_content else None,
     )
     if args.serve_tcp:
         if not args.bm25_only:
