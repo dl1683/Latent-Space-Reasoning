@@ -2710,6 +2710,8 @@ class AtlasSnapshot:
         snap.lineage_id = str(meta.get("lineage_id", ""))
         # save()/refresh()/sync_tier1() CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
+        # Bare sha256 hex of the exact manifest bytes this load parsed (generation pinning).
+        snap._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
         snap._loaded_dir = str(root.resolve())
         snap._restore_moments(anchors, has_moments)
         return snap

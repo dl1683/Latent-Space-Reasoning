@@ -16,6 +16,8 @@ output only when a Tier-1 flag is passed.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +25,7 @@ import re
 import sys
 from typing import Any
 
-from .chunk import _is_link_or_junction, scan_directory_sources, unique_sources
+from .chunk import _canonical_compare_str, _is_link_or_junction, scan_directory_sources, unique_sources
 from .embed import (
     Encoder,
     HashingEncoder,
@@ -36,7 +38,7 @@ from .embed import (
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
-from .snapshot import AtlasSnapshot, _disk_key
+from .snapshot import AtlasSnapshot, _disk_key, _read_manifest_bytes, _save_lock
 
 # Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
 QWEN_PROFILE_VERSION = "v1"
@@ -173,8 +175,14 @@ def _checked(enc: Encoder, enc_id: str, dim: int) -> Encoder:
     return enc
 
 
-def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, device: str | None = None) -> Encoder:
-    meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
+def _infer_encoder_from_manifest(
+    atlas_dir: Path, override: str | None, *, device: str | None = None, meta: Mapping[str, Any] | None = None,
+) -> Encoder:
+    """Restore the manifest's encoder; `meta` (already parsed, e.g. a generation-pinned manifest)
+    replaces the read of `atlas_dir/manifest.json`, so both `auto` and explicit overrides resolve
+    dimension, seed and revision from exactly that generation."""
+    if meta is None:
+        meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
     dim = meta["dim"]
     if isinstance(dim, bool) or not isinstance(dim, int):
         raise SystemExit(f"Manifest dim must be an integer, got {dim!r} (fail-closed).")
@@ -196,6 +204,11 @@ def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, devic
         return _checked(enc, enc_id, dim)
     if override == "qwen" or (override is None and "qwen" in enc_id.lower()):
         return _qwen_from_manifest(enc_id, dim, device)
+    if override == "hash":  # restore the manifest's seed (never the default) and check id + dim
+        m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
+        if m_hash:
+            return _checked(HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2))), enc_id, dim)
+        return _checked(HashingEncoder(dim=dim), enc_id, dim)
     if override:
         return _checked(_make_encoder(override, dim=dim, device=device), enc_id, dim)
     m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
@@ -210,6 +223,33 @@ def _infer_encoder_from_manifest(atlas_dir: Path, override: str | None, *, devic
     raise SystemExit(
         f"Cannot restore encoder for manifest encoder_id={enc_id!r} (fail-closed; refusing silent HashingEncoder fallback)."
     )
+
+
+_PIN_ATTEMPTS = 3  # maintain: scan + load generation-pin attempts before failing closed
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _manifest_bytes_token(atlas_dir: Path) -> str | None:
+    """Bare sha256 hex of the exact manifest bytes (same form as `_loaded_manifest_sha256`)."""
+    raw = _read_manifest_bytes(Path(atlas_dir) / "manifest.json")
+    return None if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def _census_skip_sha256(meta: Mapping[str, Any]) -> dict[str, str]:
+    """source_id -> full-file sha256 for census entries (active-only) that record a 64-hex
+    `content_sha256` and a non-empty `byte_len`; legacy manifests yield {} (no skipping)."""
+    census = meta.get("source_census")
+    if not isinstance(census, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for sid, entry in census.items():
+        if not isinstance(entry, Mapping):
+            continue
+        sha, n = entry.get("content_sha256"), entry.get("byte_len", -1)
+        if (isinstance(sha, str) and _SHA256_HEX_RE.fullmatch(sha)
+                and isinstance(n, int) and not isinstance(n, bool) and n > 0):
+            out[str(sid)] = sha
+    return out
 
 
 # ---------------------------------------------------------------------- Tier 1 helpers
@@ -243,7 +283,9 @@ def _resolve_kv_dir(atlas_dir: Path, explicit: Path | None) -> Path:
     """
     linked = _linked_kv_dir(atlas_dir)
     if explicit is not None:
-        if linked is not None and linked.resolve() != explicit.resolve():
+        if linked is not None and (
+            _canonical_compare_str(linked.resolve()) != _canonical_compare_str(explicit.resolve())
+        ):
             raise SystemExit(
                 f"{atlas_dir} is attached to Tier-1 bank {linked}; refusing --kv-dir {explicit}."
             )
@@ -251,11 +293,18 @@ def _resolve_kv_dir(atlas_dir: Path, explicit: Path | None) -> Path:
     return linked if linked is not None else _default_kv_dir(atlas_dir)
 
 
-def _link_kv_dir(atlas_dir: Path, kv_dir: Path) -> None:
+def _write_kv_link_locked(atlas_dir: Path, kv_pinned: Path) -> None:
+    """Atomically (tmp -> replace) record `kv_pinned` as the attached bank. The caller already
+    holds `_save_lock(atlas_dir)`: every link write is serialized with Tier-0 commits."""
     path = Path(atlas_dir) / TIER1_LINK
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"kv_dir": str(Path(kv_dir).resolve())}), encoding="utf-8")
+    tmp.write_text(json.dumps({"kv_dir": str(kv_pinned)}), encoding="utf-8")
     tmp.replace(path)
+
+
+def _link_kv_dir(atlas_dir: Path, kv_dir: Path) -> None:
+    with _save_lock(atlas_dir):
+        _write_kv_link_locked(atlas_dir, Path(kv_dir).resolve())
 
 
 def _sid_key(path: str) -> str:
@@ -322,22 +371,92 @@ def _read_direct_add(rp: Path, protected: tuple[Path, ...]) -> bytes:
         raise SystemExit(f"maintain --add: cannot verify {rp}: {exc}") from exc
     with stream:
         if (
-            _within_any(actual, protected) or str(actual) != str(rp)
+            _within_any(actual, protected) or _canonical_compare_str(actual) != _canonical_compare_str(rp)
             or (fh_st.st_dev, fh_st.st_ino) != (rp_st.st_dev, rp_st.st_ino)
         ):
             raise SystemExit(f"maintain --add: {rp} changed between validation and open; refusing to read it")
         return stream.read()
 
 
+def _read_add_targets(
+    paths: list[Path], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
+) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """Validate and read every --add target against ONE attempt's protected dirs: (sources, empty ids).
+    Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous."""
+    added: list[tuple[str, bytes]] = []
+    added_empty: list[str] = []
+    for p in paths:
+        rp = _validated_target(p, protected, "--add")
+        if rp.is_dir():
+            try:
+                dscan = scan_directory_sources(str(rp), exclude_paths=excl, expected_root=rp)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"maintain --add: {exc}") from exc
+            added.extend(dscan.sources)
+            added_empty.extend(dscan.empty)
+        elif rp.is_file():
+            sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
+            raw = _read_direct_add(rp, protected)
+            if len(raw) == 0:
+                added_empty.append(sid)
+            else:
+                added.append((sid, raw))
+    seen: set[str] = set()
+    repeated = sorted({sid for sid in [s for s, _ in added] + added_empty if sid in seen or seen.add(sid)})
+    if repeated:
+        raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
+    return added, added_empty
+
+
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _effective_changes(
+    snap: AtlasSnapshot, adds: list[tuple[str, bytes]], withdraws: list[str], empties: list[str],
+) -> bool:
+    """Lower bound of `AtlasSnapshot._maintain_in_place` changing (epoch_id, data_version) for these
+    inputs (enrich/rotate excluded). Errs toward "no change": a false no-op only costs one extra
+    late head check, while a missed no-op would skip it and silently ignore a newer head."""
+    census, s2u = snap.source_census, snap.source_to_units
+    active = snap.active_source_ids()
+    if any(sid in active for sid in withdraws):  # census entry or live units -> removed/retired
+        return True
+    for sid, data in [*adds, *((sid, b"") for sid in empties)]:
+        prev = census.get(sid)
+        if s2u.get(sid) or prev is None or prev.get("content_sha256") != hashlib.sha256(data).hexdigest():
+            return True  # live units retire, a fresh census entry, or a new revision
+        if not data and (prev.get("byte_len") != 0 or prev.get("indexed_unit_count") != 0):
+            return True
+    return False
+
+
+class _Tier1AttachmentChanged(RuntimeError):
+    """The Tier-1 bank this maintain resolved is no longer the attached one (fail closed)."""
+
+
+def _tier1_attachment_changed(atlas_dir: Path, explicit: Path | None, kv_pinned: Path, attached: bool) -> bool:
+    """True when the bank pinned for this attempt is stale: the attachment now resolves to a
+    different directory (a relink, or a retargeted default `.kv` junction; exact case, never
+    folded), the link became unreadable/refused, or a bank appeared while none was attached.
+    `kv_pinned` is the canonical path resolved ONCE per attempt and is never re-resolved."""
+    try:
+        now = _resolve_kv_dir(atlas_dir, explicit)
+    except SystemExit:
+        return True
+    return (_canonical_compare_str(now.resolve()) != _canonical_compare_str(kv_pinned)
+            or (not attached and (kv_pinned / "HEAD").exists()))
+
+
 def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...]) -> set[str]:
     """Active source_ids that lie under a protected dir nested inside the scan root (e.g. an
     Atlas or KV dir previously self-ingested under a non-ignored name). Exact case: these are
     retired FIRST, so a distinct file in a case-sensitive directory must never alias in."""
-    from .chunk import _within
+    from .chunk import _norm_compare_path, _within
 
+    root = _norm_compare_path(scan_root)  # a `\\?\` spelling on either side never breaks containment
     prefixes = [
-        pp.relative_to(scan_root).as_posix().rstrip("/")
-        for pp in protected if str(pp) != str(scan_root) and _within(pp, scan_root)
+        npp.relative_to(root).as_posix().rstrip("/")
+        for npp in (_norm_compare_path(pp) for pp in protected) if str(npp) != str(root) and _within(npp, root)
     ]
     return {sid for sid in active if _under_prefix(_sid_key(sid), prefixes)}
 
@@ -577,57 +696,55 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "maintain":
-        enc = _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
-        # Every corpus read happens HERE, before any KV bank is opened, created, or relinked: a
-        # protected-path rejection or handle retarget exits with zero KV/manifest side effects.
-        protected = (args.atlas_dir.resolve(), kv_dir.resolve())
-        excl = tuple(str(pp) for pp in protected)
-        sync_p: Path | None = None
-        if args.sync is not None:
-            sync_p = _validated_target(args.sync, protected, "--sync")
-            try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
-                scan = scan_directory_sources(str(sync_p), exclude_paths=excl, expected_root=sync_p)
-            except (OSError, ValueError) as exc:
-                raise SystemExit(f"maintain --sync: {exc}") from exc
+        # Every corpus read happens inside the pinned attempt, before any KV bank is opened,
+        # created, or relinked: a protected-path rejection or handle retarget exits with zero
+        # KV/manifest side effects.
         base = args.root.resolve() if args.root else None
-        added: list[tuple[str, bytes]] = []
-        added_empty: list[str] = []
-        for p in args.add:
-            rp = _validated_target(p, protected, "--add")
-            if rp.is_dir():
-                try:
-                    dscan = scan_directory_sources(str(rp), exclude_paths=excl, expected_root=rp)
+        # Generation pin: the Tier-1 attachment, the unchanged-skip census, the --sync scan, the
+        # --add bytes, the loaded snapshot, the delta and the encoder all come from ONE manifest
+        # generation (exact-bytes token), else the attempt is discarded and retried. Tier-1
+        # backfill (a reader) may need unchanged files' bytes, so skipping is off whenever a reader
+        # will run. Nothing here creates, relinks, or writes a KV bank; a model reader is only
+        # loaded after the pin holds.
+        churn = f"maintain{' --sync' if args.sync is not None else ''}: concurrent snapshot update during scan; retry"
+        enc: Encoder | None = None
+        enc_key: tuple[Any, Any] | None = None
+        for attempt in range(1, _PIN_ATTEMPTS + 1):
+            raw_pre = _read_manifest_bytes(args.atlas_dir / "manifest.json")
+            if raw_pre is None:
+                raise FileNotFoundError(f"no manifest.json in {args.atlas_dir}")
+            pre_token = hashlib.sha256(raw_pre).hexdigest()
+            pre_meta = json.loads(raw_pre.decode("utf-8"))
+            # Re-resolved every attempt: a bank a peer linked since the last attempt is never
+            # scanned as corpus and always receives this attempt's revocations. The canonical
+            # bank path is pinned ONCE, before scanning; every later use (store, link, fence,
+            # receipt) uses the pin, so a retargeted `.kv` junction can never be re-resolved.
+            kv_pinned = _resolve_kv_dir(args.atlas_dir, args.kv_dir).resolve()
+            if _disk_key(kv_pinned) == _disk_key(args.atlas_dir):
+                # Same guard as `build` and `Atlas.maintain`: Tier-1 bank init/revocation share
+                # the Tier-0 writer lock, so a co-located bank would self-deadlock on `_save_lock`.
+                raise ValueError("atlas_dir must differ from the Tier-1 KV bank directory (--kv-dir)")
+            protected = (args.atlas_dir.resolve(), kv_pinned)
+            excl = tuple(str(pp) for pp in protected)
+            sync_p = _validated_target(args.sync, protected, "--sync") if args.sync is not None else None
+            if sync_p is not None:
+                skip_sha = None if (args.deep or args.kv_model is not None) else _census_skip_sha256(pre_meta)
+                try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
+                    scan = scan_directory_sources(
+                        str(sync_p), exclude_paths=excl, expected_root=sync_p, skip_unchanged_sha256=skip_sha,
+                    )
                 except (OSError, ValueError) as exc:
-                    raise SystemExit(f"maintain --add: {exc}") from exc
-                added.extend(dscan.sources)
-                added_empty.extend(dscan.empty)
-            elif rp.is_file():
-                sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
-                raw = _read_direct_add(rp, protected)
-                if len(raw) == 0:
-                    added_empty.append(sid)
-                else:
-                    added.append((sid, raw))
-        seen_add: set[str] = set()
-        all_add_ids = [sid for sid, _ in added] + list(added_empty)
-        repeated = sorted({sid for sid in all_add_ids if sid in seen_add or seen_add.add(sid)})
-        if repeated:  # even byte-identical or empty: two --add paths mapping to one id is ambiguous
-            raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
-        reader = None
-        try:
-            store = KvBankStore.open_existing(kv_dir) if (kv_dir / "HEAD").exists() else None
-            if args.deep or args.kv_model is not None:
-                if args.kv_model is None:
-                    parser.error("--deep requires --kv-model")
-                reader = _make_kv_reader(args.kv_model)
-                if store is None:
-                    store = KvBankStore(kv_dir, fingerprint=reader.fingerprint)
-                elif store.fingerprint != reader.fingerprint:
-                    raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
-                _link_kv_dir(args.atlas_dir, kv_dir)
-            atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
-            adds: list[tuple[str, bytes]] = []
+                    raise SystemExit(f"maintain --sync: {exc}") from exc
+            # Read inside the attempt (after the scan, before the pin check): a retry never
+            # submits bytes read under a superseded generation.
+            added, added_empty = _read_add_targets(args.add, base, protected, excl)
+            snap = AtlasSnapshot.load(args.atlas_dir)  # no encoder yet: a newer generation never validates
+            if snap._loaded_manifest_sha256 != pre_token:
+                if attempt == _PIN_ATTEMPTS:
+                    raise SystemExit(churn)
+                continue
             withdraws: list[str] = list(args.withdraw)
+            adds: list[tuple[str, bytes]] = []
             empties: list[str] = []
             read_errors: list[str] = []
             live_sources: dict[str, bytes] = {}
@@ -636,7 +753,6 @@ def main(argv: list[str] | None = None) -> int:
 
                 live_sources = dict(scan.sources)
                 read_errors = sorted(sid for sid, _ in scan.errors)
-                snap = atlas.snapshot
                 # Existing source -> source_version (first 16 hex of full-file sha256)
                 existing_ver: dict[str, str] = {}
                 for sid, uids in snap.source_to_units.items():
@@ -651,8 +767,9 @@ def main(argv: list[str] | None = None) -> int:
                     if sid in existing_ver or (snap.source_census.get(sid) or {}).get("byte_len") != 0
                 ]
                 # A transient read error is never a physical deletion: keep every source at or
-                # under an error path as-is (a root-level error protects them all).
-                gone = snap.active_source_ids() - set(live_sources) - set(scan.empty)
+                # under an error path as-is (a root-level error protects them all). A streamed
+                # unchanged file is present: never gone.
+                gone = snap.active_source_ids() - set(live_sources) - set(scan.empty) - set(scan.unchanged)
                 # Previously self-ingested Atlas/KV artifacts are retired FIRST: a transient scan
                 # error above them can never keep them alive. Only regular sources stay shielded.
                 protected_gone = _protected_ids(gone, sync_p, protected)
@@ -669,25 +786,73 @@ def main(argv: list[str] | None = None) -> int:
             clash = sorted({sid for sid, _ in adds} & set(withdraws))
             if clash:
                 raise SystemExit(f"maintain: source_id(s) both added and withdrawn: {clash[:3]}")
-            # Each maintain is one durable transaction (fenced save, then adoption).
-            rep = atlas.maintain(
-                add_or_edit_sources=adds,
-                withdraw_sources=withdraws,
-                empty_sources=empties,
-                enrich=args.enrich,
-                rotate_epoch=args.rotate,
-                persist_dir=args.atlas_dir,
+            # The encoder is derived from THIS generation (reused while its id and dim hold), and
+            # an existing bank is always attached so retirements revoke automatically.
+            key = (pre_meta.get("encoder_id"), pre_meta.get("dim"))
+            if enc is None or key != enc_key:
+                enc, enc_key = _infer_encoder_from_manifest(args.atlas_dir, args.encoder, meta=pre_meta), key
+            store = KvBankStore.open_existing(kv_pinned) if (kv_pinned / "HEAD").exists() else None
+            atlas = Atlas.from_loaded_snapshot(snap, enc, kv_store=store)
+            # Effective, not requested, changes: an absent withdrawal or an already-recorded empty
+            # source changes nothing, so the engine never saves (no CAS). A head committed (or a
+            # bank attached) since the pinned read must not be silently ignored.
+            no_op = sync_p is not None and not (
+                args.enrich or args.rotate or _effective_changes(snap, adds, withdraws, empties)
             )
-            revocation = atlas.last_tier1_revocation
-            if args.sync is not None and not args.rotate and rep.recommend_rotate:
-                rep = atlas.maintain(rotate_epoch=True, persist_dir=args.atlas_dir)
+            if no_op and (
+                _manifest_bytes_token(args.atlas_dir) != pre_token
+                or _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, store is not None)
+            ):
+                if attempt == _PIN_ATTEMPTS:
+                    raise SystemExit(churn)
+                continue
+            break
+
+        def before_commit() -> None:  # under the Tier-0 writer lock, before any revocation or swap
+            if _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, atlas.kv_store is not None):
+                raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+
+        reader = None
+        try:
+            if args.deep or args.kv_model is not None:
+                if args.kv_model is None:
+                    parser.error("--deep requires --kv-model")
+                reader = _make_kv_reader(args.kv_model)  # slow: loaded outside the writer lock
+                # Bank creation and the link write share the Tier-0 writer lock, and the pinned
+                # attachment is re-checked first: a bank a peer linked meanwhile is never
+                # overwritten (a relink after this lock releases is caught by `before_commit`).
+                with _save_lock(args.atlas_dir):
+                    if _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, store is not None):
+                        raise SystemExit("maintain: Tier-1 bank attachment changed concurrently; retry")
+                    if store is None:
+                        store = KvBankStore(kv_pinned, fingerprint=reader.fingerprint)
+                    elif store.fingerprint != reader.fingerprint:
+                        raise SystemExit(f"Tier-1 bank at {kv_pinned} was built under a different model fingerprint.")
+                    _write_kv_link_locked(args.atlas_dir, kv_pinned)
+                atlas.kv_store, atlas.kv_reader = store, reader
+            # Each maintain is one durable transaction (fenced save, then adoption).
+            try:
+                rep = atlas.maintain(
+                    add_or_edit_sources=adds,
+                    withdraw_sources=withdraws,
+                    empty_sources=empties,
+                    enrich=args.enrich,
+                    rotate_epoch=args.rotate,
+                    persist_dir=args.atlas_dir,
+                    before_commit=before_commit,
+                )
+                revocation = atlas.last_tier1_revocation
+                if args.sync is not None and not args.rotate and rep.recommend_rotate:
+                    rep = atlas.maintain(rotate_epoch=True, persist_dir=args.atlas_dir, before_commit=before_commit)
+            except _Tier1AttachmentChanged as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
             out: dict[str, Any] = dict(rep.__dict__)
             if read_errors:
                 out["read_errors"] = read_errors
             # Revocation is automatic whenever a bank is attached; the receipt is opt-in so
             # plain `maintain` keeps its JSON shape.
             if store is not None and tier1_flags:
-                tier1: dict[str, Any] = {"kv_dir": str(kv_dir), "revocation": revocation}
+                tier1: dict[str, Any] = {"kv_dir": str(kv_pinned), "revocation": revocation}
                 if reader is not None:
                     tier1["sync"] = sync_tier1(
                         atlas.snapshot, store, reader, sources_text={**live_sources, **dict(adds)},

@@ -2428,6 +2428,21 @@ class Atlas:
         mmap: bool = False,
     ) -> "Atlas":
         snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap)
+        return cls.from_loaded_snapshot(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
+
+    @classmethod
+    def from_loaded_snapshot(
+        cls,
+        snap: AtlasSnapshot,
+        encoder: Encoder,
+        *,
+        kv_store: KvBankStore | None = None,
+        kv_reader: NativeKvReader | None = None,
+        kv_dir: str | Path | None = None,
+        mmap: bool = False,
+    ) -> "Atlas":
+        """Wrap an already loaded (e.g. generation-pinned) snapshot with exactly `load()`'s
+        encoder compatibility checks."""
         if getattr(encoder, "profile", None) is not None or is_versioned_encoder_id(str(snap.encoder_id)):
             # Versioned-profile encoders and snapshots fail closed on both sides on any id/dim drift.
             enc_id = str(encoder.model_id)
@@ -2487,6 +2502,7 @@ class Atlas:
         new_edge_scorer: EdgeScorerFn | None = None,
         max_subspans: int = 4,
         persist_dir: str | Path | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> MaintenanceReport:
         """Continuously grow, edit, withdraw, enrich, or rotate the Atlas.
 
@@ -2498,6 +2514,11 @@ class Atlas:
         saved (Tier-1 revocation runs under the writer lock after the CAS, before the manifest
         swap), then the new pin is adopted. A failure before the swap leaves disk and the live
         head unchanged; an unknown disk outcome keeps reads fenced until `refresh()`.
+
+        `before_commit()` (optional) runs only when the head changes, before any Tier-1
+        revocation and before the head is published; with `persist_dir` it runs under the
+        Tier-0 writer lock after the CAS and before the manifest swap. Raising from it aborts
+        the transaction with zero revocation and zero swap.
         """
         with self._maintenance_lock:
             self.last_tier1_revocation = None
@@ -2534,6 +2555,8 @@ class Atlas:
                     )
 
                     def revoke_retired() -> None:
+                        if before_commit is not None:
+                            before_commit()
                         if store is None:
                             return
                         old_ids = expected.payload.active_ids
@@ -2753,8 +2776,12 @@ class Atlas:
         center_multivec: bool = False,
         exclude_units: set[int] | None = None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
+        precomputed_dense: np.ndarray | None = None,
     ) -> OrientationResult:
-        """`sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
+        """`precomputed_dense` (evidence-set only) is the caller's exact `state.z_matrix @
+        state.center_vector(q_raw)` column for THIS pin; it is copied before any seed masking.
+
+        `sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
         dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds.
 
         With `max_per_source`, the dense window is unioned with the source-capped window
@@ -2794,7 +2821,8 @@ class Atlas:
 
         # 1. Compute hybrid seed scores: epoch-centered dense + capped rare-IDF sparse
         q_cent = state.center_vector(q_raw)
-        dense_scores = Z @ q_cent  # [n_act]
+        # [n_act]; a caller-cached column is copied so the -inf masking never touches the cache.
+        dense_scores = Z @ q_cent if precomputed_dense is None else np.array(precomputed_dense, copy=True)
         dense_scores[~state._pos_safe_mask] = -np.inf
         for uid in excluded:
             pos = int(id_to_pos[uid])
@@ -3681,6 +3709,21 @@ class Atlas:
                     pos = safe
             return int(state.active_ids[pos])
 
+        # Call-local (hence per pin attempt; a pin retry re-enters with an empty cache) exact FP32
+        # `Z @ center_vector(v)` columns keyed by the centered vector's bytes. Every consumer below
+        # gets the identical GEMV result it computed before (0 ULP), read-only so none can mutate it.
+        dense_cache: dict[bytes, np.ndarray] = {}
+
+        def dense_scores(vec: np.ndarray) -> np.ndarray:
+            q_cent = state.center_vector(vec)
+            key = q_cent.tobytes()
+            col = dense_cache.get(key)
+            if col is None:
+                col = state.z_matrix @ q_cent
+                col.setflags(write=False)
+                dense_cache[key] = col
+            return col
+
         # Share the pin-cached canonical map between every seed pass and the final collapse.
         sha_canonical_pos = bm25.sha_canonical_pos if max_per_source is not None else None
         bases: list[OrientationResult] = []
@@ -3735,7 +3778,8 @@ class Atlas:
             base_texts = texts[:requested_count] if tail_lift else texts
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
-                                  sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos, **orient_kw)
+                                  sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
+                                  precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                 for i, t in enumerate(base_texts)
             ]
             if tail_lift:
@@ -3745,7 +3789,7 @@ class Atlas:
                 rsj_unit = max(math.log(float(state.n_active) + 1.0), 1.0)
                 fused_facets: list[np.ndarray] = []
                 for i, text in enumerate(texts):
-                    dense_all = state.z_matrix @ state.center_vector(vecs[i])
+                    dense_all = dense_scores(vecs[i])
                     d_mean = float(dense_all.mean()) if dense_all.size else 0.0
                     d_std = max(float(dense_all.std()), 1e-6) if dense_all.size else 1.0
                     z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
@@ -3806,8 +3850,9 @@ class Atlas:
                             sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
                     lanes.append((i, sc))
         if residual and not lexical_only and state.n_active and bases[0].pointers:  # never after a primary abstention
-            q_cent = state.center_vector(vecs[0] if q_anchor is None else q_anchor)  # whole query, never a clause
-            dense = state.z_matrix @ q_cent
+            anchor_vec = vecs[0] if q_anchor is None else q_anchor  # whole query, never a clause
+            q_cent = state.center_vector(anchor_vec)
+            dense = dense_scores(anchor_vec)
             v_top = state.z_matrix[int(np.argmax(dense))]
             r = q_cent - float(q_cent @ v_top) * v_top
             r_norm = float(np.linalg.norm(r))
@@ -4281,7 +4326,7 @@ class Atlas:
                     p_arr = bm25.path_postings.get(qt_p)
                     if p_arr is not None and p_arr.size:
                         path_hit_pos.update(p_arr.tolist())
-                d_all_q0 = state.z_matrix @ state.center_vector(vecs[0])
+                d_all_q0 = dense_scores(vecs[0])
                 dm0 = float(d_all_q0.mean())
                 ds0 = max(float(d_all_q0.std()), 1e-6)
                 zd0 = (d_all_q0 - dm0) / ds0
@@ -4330,7 +4375,7 @@ class Atlas:
             for i, (text, base) in enumerate(zip(texts, bases)):
                 if not quota or not base.pointers:
                     continue
-                dense_i = state.z_matrix @ state.center_vector(vecs[i])
+                dense_i = dense_scores(vecs[i])
                 top_d, top_s = float(dense_i.max()), max(base.pointer_scores)
                 if top_d <= 0.0 or top_s <= 0.0:
                     continue
@@ -4715,7 +4760,7 @@ class Atlas:
                 nonlocal dense_scores_tail
                 if dense_scores_tail is None:
                     anchor = vecs[0] if q_anchor is None else q_anchor
-                    dense_scores_tail = np.array(state.z_matrix @ state.center_vector(anchor), copy=True)
+                    dense_scores_tail = np.array(dense_scores(anchor), copy=True)
                     if collapsed_groups:
                         collapsed_group_arr = np.fromiter(collapsed_groups, dtype=bm25.sha_group.dtype)
                         dense_scores_tail[np.isin(bm25.sha_group, collapsed_group_arr)] = -np.inf

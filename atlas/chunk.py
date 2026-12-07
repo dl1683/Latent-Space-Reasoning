@@ -5,7 +5,7 @@ prose, source code, personal logs, configs, and regulatory filings.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 import hashlib
 import os
@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import stat
 import sys
-from typing import Any, BinaryIO, Iterable
+from typing import Any, BinaryIO, Iterable, Mapping
 
 # Minimal domain-agnostic function-word stoplist for rare-term sparse signatures.
 _STOPWORDS = frozenset(
@@ -242,12 +242,24 @@ def _win_final_path(handle: int) -> Path:
         if n < size:
             break
         size = n + 1  # short buffer: n is the required size
-    final = buf.value
-    if final.startswith(_WIN_EXTENDED_UNC):
-        final = "\\\\" + final[len(_WIN_EXTENDED_UNC):]
-    elif final.startswith(_WIN_EXTENDED):
-        final = final[len(_WIN_EXTENDED):]
-    return Path(final)
+    return Path(_strip_extended_prefix(buf.value))
+
+
+def _strip_extended_prefix(text: str) -> str:
+    """Windows extended-length spelling -> ordinary spelling (extended UNC -> `\\\\server`, extended
+    local -> plain drive path)."""
+    if text.startswith(_WIN_EXTENDED_UNC):
+        return "\\\\" + text[len(_WIN_EXTENDED_UNC):]
+    if text.startswith(_WIN_EXTENDED):
+        return text[len(_WIN_EXTENDED):]
+    return text
+
+
+def _canonical_compare_str(path: str | Path) -> str:
+    """Exact comparison spelling of a path: on Windows the extended-length prefixes are stripped
+    exactly as `_win_final_path` strips them; every component keeps its exact case (no
+    `normcase`, no case-insensitive `WindowsPath.__eq__`). POSIX: `str(path)` verbatim."""
+    return _strip_extended_prefix(str(path)) if os.name == "nt" else str(path)
 
 
 def _canonical_handle_path(fd: int) -> Path:
@@ -308,9 +320,15 @@ class CustodyViolationError(OSError):
     handle verifier). Never a transient read error: callers abort before any side effect."""
 
 
+def _norm_compare_path(path: str | Path) -> Path:
+    """`path` in its exact comparison spelling (Windows extended-length prefix stripped, case kept)."""
+    return Path(_canonical_compare_str(path))
+
+
 def _within(path: Path, root: Path) -> bool:
-    """Case-preserving path containment (never folds case on case-sensitive NTFS dirs)."""
-    p_parts, r_parts = path.parts, root.parts
+    """Case-preserving path containment (never folds case on case-sensitive NTFS dirs); a Windows
+    extended-length spelling on either side never changes the answer."""
+    p_parts, r_parts = _norm_compare_path(path).parts, _norm_compare_path(root).parts
     return len(p_parts) >= len(r_parts) and p_parts[:len(r_parts)] == r_parts
 
 
@@ -355,17 +373,94 @@ def _open_handle_bound(path: str | Path) -> tuple[BinaryIO, os.stat_result, Path
         raise
 
 
-def _read_scanned_file(path: Path, root: Path, excludes: tuple[Path, ...], max_file_bytes: int) -> bytes | None:
+_UNCHANGED = object()  # `_read_scanned_file` verdict: content sha256 equals the expected digest
+_STREAM_CHUNK = 65_536
+_BINARY_PROBE_BYTES = 4096
+
+
+def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple[Path, ...]) -> None:
+    """Custody of one opened scanner handle: strictly inside `root`, outside every exclude, and
+    canonically the EXACT enumerated `path` (case-preserving), so an in-root retarget to another
+    file is refused too. Raises `CustodyViolationError`."""
+    act = _canonical_compare_str(actual)
+    if act == _canonical_compare_str(root) or not _within(actual, root) or any(_within(actual, e) for e in excludes):
+        raise CustodyViolationError("opened handle resolves outside the corpus root or into an excluded path")
+    if act != _canonical_compare_str(path):
+        raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
+
+
+def _stream_digest(stream: BinaryIO, max_file_bytes: int) -> tuple[str, int] | None:
+    """(sha256 hex, byte length) of `stream` from offset 0 in 64 KB chunks (no resident copy);
+    None for a policy exclusion: NUL in the first 4 KB (binary) or more than `max_file_bytes`."""
+    stream.seek(0)
+    hasher, total, probed = hashlib.sha256(), 0, 0
+    while True:
+        chunk = stream.read(_STREAM_CHUNK)
+        if not chunk:
+            return hasher.hexdigest(), total
+        if probed < _BINARY_PROBE_BYTES:
+            head = chunk[:_BINARY_PROBE_BYTES - probed]
+            if b"\x00" in head:
+                return None
+            probed += len(head)
+        total += len(chunk)
+        if total > max_file_bytes:
+            return None
+        hasher.update(chunk)
+
+
+def _read_scanned_file(
+    path: Path, root: Path, excludes: tuple[Path, ...], max_file_bytes: int,
+    expected_sha256: str | None = None,
+) -> bytes | None | object:
     """Handle-bound scanner read: None = oversized (policy exclusion, never read); OSError for a
     non-regular file; `CustodyViolationError` when the opened handle is not strictly inside
-    `root` and outside every exclude, or cannot be verified."""
+    `root`, outside every exclude, and exactly the enumerated `path`, or cannot be verified.
+
+    With `expected_sha256`, the file is first streamed through SHA-256 (nothing resident): a
+    match returns `_UNCHANGED`; binary / oversized returns None; 0 bytes returns b"". On a
+    mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
+    (bounded) must reproduce the streamed length and digest; a concurrent mutation gets one
+    retry, then raises OSError (a transient read error, never a deletion)."""
     stream, st, actual = _open_handle_bound(path)
     with stream:
-        if str(actual) == str(root) or not _within(actual, root) or any(_within(actual, e) for e in excludes):
-            raise CustodyViolationError("opened handle resolves outside the corpus root or into an excluded path")
+        _verify_scanned_handle(actual, path, root, excludes)
         if st.st_size > max_file_bytes:
             return None
-        return stream.read(max_file_bytes + 1)
+
+        def recheck_handle() -> None:  # the handle may be renamed/moved at any point while open
+            try:
+                again = _canonical_handle_path(stream.fileno())
+            except OSError as exc:
+                raise CustodyViolationError(f"handle-bound verification unavailable for {path}: {exc}") from exc
+            _verify_scanned_handle(again, path, root, excludes)
+
+        if expected_sha256 is None:
+            raw = stream.read(max_file_bytes + 1)
+            recheck_handle()
+            return raw
+
+        # Every verdict (binary/oversized, empty, unchanged, raw bytes) is accepted only after the
+        # handle is re-verified as the enumerated path, so a moved file never retires its path.
+        for _attempt in (0, 1):
+            if _attempt:
+                recheck_handle()
+            probe = _stream_digest(stream, max_file_bytes)
+            recheck_handle()
+            if probe is None:
+                return None
+            digest, total = probe
+            if total == 0:
+                return b""
+            if digest == expected_sha256:
+                return _UNCHANGED
+            stream.seek(0)
+            recheck_handle()
+            raw = stream.read(max_file_bytes + 1)
+            recheck_handle()
+            if len(raw) == total and sha256_bytes(raw) == digest:
+                return raw
+        raise OSError(f"{path}: file modified concurrently during scan")
 
 
 @dataclass(frozen=True)
@@ -374,13 +469,16 @@ class DirectoryScan:
 
     sources: authorized readable non-empty files; empty: authorized readable 0-byte files
     (bytes actually read); excluded: policy-excluded files (oversized / binary) that must be
-    retired if previously active; errors: transient (source_id, message) read failures.
+    retired if previously active; errors: transient (source_id, message) read failures;
+    unchanged: files whose streamed SHA-256 equals the caller's `skip_unchanged_sha256` digest
+    (still present and authorized, but no bytes held).
     """
 
     sources: list[tuple[str, bytes]]
     empty: list[str]
     excluded: list[str]
     errors: list[tuple[str, str]]
+    unchanged: list[str] = field(default_factory=list)
 
 
 def scan_directory_sources(
@@ -390,6 +488,7 @@ def scan_directory_sources(
     ignore_dirs: Iterable[str] = _IGNORE_DIRS,
     exclude_paths: Iterable[str] = (),
     expected_root: str | Path | None = None,
+    skip_unchanged_sha256: Mapping[str, str] | None = None,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
@@ -409,6 +508,14 @@ def scan_directory_sources(
     whole scan aborts, never a per-file read error). `expected_root` (the caller's already
     validated root) must equal both the re-resolved root and its opened handle EXACTLY
     (case-preserving string equality), so the scan can never switch to a redirected root.
+    Each file handle's canonical name must also equal its enumerated path exactly (extended-length
+    prefixes stripped, case preserved), so an in-root retarget to a different file is refused.
+    That is pathname equality only: the root directory handle closes before traversal, so it does
+    not detect an ordinary directory replaced in place under the exact same name.
+
+    `skip_unchanged_sha256` (source_id -> full-file sha256 hex) streams those files through
+    SHA-256 instead of holding their bytes: an exact match is listed in `unchanged` (no bytes),
+    anything else is classified exactly as an ordinary read.
     """
     root_p = Path(root).resolve()
     if not root_p.exists():
@@ -420,21 +527,27 @@ def scan_directory_sources(
     for ex in excludes:
         if _within(root_p, ex):
             raise ValueError(f"corpus root {root_p} is inside excluded path {ex}")
-    if expected_root is not None and str(root_p) != str(expected_root):
+    # Exact-case comparisons with Windows extended-length prefixes stripped: a valid extended-length
+    # (`\\?\`) spelling of the same root is never spuriously rejected, and case is never folded.
+    canon_root = _canonical_compare_str(root_p)
+    canon_expected = None if expected_root is None else _canonical_compare_str(expected_root)
+    if canon_expected is not None and canon_root != canon_expected:
         raise CustodyViolationError(f"corpus root resolves to {root_p}, not the validated {expected_root}")
     try:
         actual_root = _canonical_dir_path(root_p)
     except OSError as exc:
         raise CustodyViolationError(f"corpus root handle unverifiable: {exc}") from exc
     if (
-        str(actual_root) != str(root_p) or any(_within(actual_root, ex) for ex in excludes)
-        or (expected_root is not None and str(actual_root) != str(expected_root))
+        _canonical_compare_str(actual_root) != canon_root or any(_within(actual_root, ex) for ex in excludes)
+        or (canon_expected is not None and _canonical_compare_str(actual_root) != canon_expected)
     ):
         raise CustodyViolationError(f"corpus root handle resolves to {actual_root}, not {root_p}")
     sources: list[tuple[str, bytes]] = []
     empty: list[str] = []
     excluded: list[str] = []
     errors: list[tuple[str, str]] = []
+    unchanged: list[str] = []
+    skip_sha = dict(skip_unchanged_sha256 or {})
 
     def outside_or_link(cand: Path) -> bool:
         """Symlink, Windows junction, or anything resolving outside the root (fail closed).
@@ -481,13 +594,15 @@ def scan_directory_sources(
                 continue
             rel = fp.relative_to(root_p).as_posix()
             try:
-                raw = _read_scanned_file(fp, root_p, excludes, max_file_bytes)
+                raw = _read_scanned_file(fp, root_p, excludes, max_file_bytes, skip_sha.get(rel))
             except CustodyViolationError:
                 raise
             except OSError as exc:
                 errors.append((rel, str(exc)))
                 continue
-            if raw is None:
+            if raw is _UNCHANGED:
+                unchanged.append(rel)
+            elif raw is None:
                 excluded.append(rel)
             elif not raw:
                 empty.append(rel)
@@ -497,7 +612,9 @@ def scan_directory_sources(
                 sources.append((rel, raw))
     # Same deterministic order as a sorted recursive glob (platform path ordering).
     sources.sort(key=lambda item: Path(item[0]))
-    return DirectoryScan(sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors)
+    return DirectoryScan(
+        sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors, sorted(unchanged, key=Path),
+    )
 
 
 def unique_sources(pairs: Iterable[tuple[str, bytes]], *, what: str = "sources") -> list[tuple[str, bytes]]:

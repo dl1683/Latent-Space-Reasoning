@@ -11,6 +11,7 @@ import shutil
 import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -24,6 +25,7 @@ from atlas.custody import Pin, Publication
 from atlas.embed import HashingEncoder
 from atlas.chunk import unique_sources
 from atlas.engine import Atlas, _ensure_cartography, _merge_hot_intervals
+from atlas import mcp_orient
 from atlas.mcp_orient import OrientServer, _NoEncoder
 from atlas.snapshot import (
     AtlasSnapshot,
@@ -1601,7 +1603,7 @@ class Rev2MicroFixTests(unittest.TestCase):
 
         def scan(root, **kw):
             s = real(root, **kw)
-            return DirectoryScan(s.sources, s.empty, s.excluded, list(errors))
+            return DirectoryScan(s.sources, s.empty, s.excluded, list(errors), s.unchanged)
 
         with mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -2164,6 +2166,48 @@ class V3dHandleBoundCustodyTests(unittest.TestCase):
         self._main("maintain", str(idx), "--add", str(target))  # unmodified: the verified file is ingested
         self.assertIn("Foo.txt", AtlasSnapshot.load(idx).active_source_ids())
 
+    def test_in_root_retarget_and_case_only_mismatch_abort_before_kv(self) -> None:
+        """V3e Item 2: the opened handle must be EXACTLY the enumerated path, even inside the root."""
+        idx = self.root / "idx"
+        self._build_idx(idx)
+        before = sorted(AtlasSnapshot.load(idx).active_source_ids())
+        cases = (("in_root_other_file", self.corpus / "keep.md"),
+                 ("case_only", self.corpus / "docs" / "VICTIM.md"))
+        for name, fake in cases:
+            with self.subTest(retarget=name):
+                with self._retarget_victim(fake), \
+                        self.assertRaisesRegex(CustodyViolationError, "not the enumerated path"):
+                    scan_directory_sources(str(self.corpus))
+                with self._retarget_victim(fake):
+                    self._assert_refused(idx, "maintain", str(idx), "--sync", str(self.corpus))
+        self.assertEqual(sorted(AtlasSnapshot.load(idx).active_source_ids()), before)
+        self.assertEqual({sid for sid, _ in scan_directory_sources(str(self.corpus)).sources},
+                         {"keep.md", "docs/victim.md"})  # unpatched: every handle is its enumerated path
+
+    def test_canonical_compare_str_strips_extended_prefixes_and_preserves_case(self) -> None:
+        from atlas.chunk import _canonical_compare_str
+
+        if os.name == "nt":
+            self.assertEqual(_canonical_compare_str("\\\\?\\C:\\Corpus\\A.md"), "C:\\Corpus\\A.md")
+            self.assertEqual(_canonical_compare_str("\\\\?\\UNC\\srv\\Share\\a.md"), "\\\\srv\\Share\\a.md")
+            self.assertNotEqual(_canonical_compare_str(Path("C:/Corpus/A.md")), _canonical_compare_str(Path("C:/corpus/a.md")))
+        self.assertEqual(_canonical_compare_str(self.corpus / "keep.md"), str(self.corpus / "keep.md"))
+
+    def test_real_nested_link_inside_root_is_skipped(self) -> None:
+        link = self.corpus / "alias"
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(self.corpus / "docs"), str(link))
+            else:
+                os.symlink(self.corpus / "docs", link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a directory link on this host")
+        scan = scan_directory_sources(str(self.corpus))
+        self.assertEqual(sorted(sid for sid, _ in scan.sources), ["docs/victim.md", "keep.md"])
+        self.assertEqual(scan.errors, [])
+
     def test_sync_retires_self_ingested_artifacts_despite_ancestor_scan_errors(self) -> None:
         from atlas import __main__ as main_mod
         from atlas.chunk import DirectoryScan
@@ -2182,7 +2226,7 @@ class V3dHandleBoundCustodyTests(unittest.TestCase):
 
                 def scan(root, errors=errors, **kw):
                     s = real(root, **kw)
-                    return DirectoryScan(s.sources, s.empty, s.excluded, list(errors))
+                    return DirectoryScan(s.sources, s.empty, s.excluded, list(errors), s.unchanged)
 
                 with mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan):
                     self._main("maintain", str(idx), "--sync", str(self.corpus))
@@ -2193,6 +2237,859 @@ class V3dHandleBoundCustodyTests(unittest.TestCase):
                 else:  # an error at the protected dir shields nothing else: the deletion is retired
                     self.assertNotIn("gone.md", active)
                 self.assertIn("keep.md", active)
+
+
+
+class V3eGenerationPinnedSyncTests(unittest.TestCase):
+    """Track A V3e Item 1: `maintain --sync` scans, loads, and derives its encoder from ONE manifest
+    generation; unchanged files are streamed through SHA-256 and never held in memory."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.corpus = self.root / "corpus"
+        (self.corpus / "docs").mkdir(parents=True)
+        (self.corpus / "keep.md").write_bytes(b"walrus keep line\n")
+        (self.corpus / "docs" / "victim.md").write_bytes(b"victim narwhal line\n")
+        self.idx = self.root / "idx"
+        self._main("build", str(self.corpus), "--out", str(self.idx), "--encoder", "hash", "--dim", "64")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _main(self, *argv: str) -> dict:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(atlas_main(list(argv)), 0)
+        return json.loads(buf.getvalue())
+
+    def _sync(self, *extra: str) -> dict:
+        return self._main("maintain", str(self.idx), "--sync", str(self.corpus), *extra)
+
+    def _active(self) -> set[str]:
+        return AtlasSnapshot.load(self.idx).active_source_ids()
+
+    def _spy_scan(self, on_scan=None) -> tuple[mock._patch, list]:
+        from atlas import __main__ as main_mod
+
+        real, calls = main_mod.scan_directory_sources, []
+
+        def scan(root, **kw):
+            out = real(root, **kw)
+            calls.append((kw.get("skip_unchanged_sha256"), out))
+            if on_scan is not None:
+                on_scan(len(calls))
+            return out
+
+        return mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan), calls
+
+    def test_streaming_unchanged_holds_no_bytes(self) -> None:
+        big = (b"orca line of moderate length for streaming\n" * 4000)  # > 64 KB: multi-chunk digest
+        (self.corpus / "big.md").write_bytes(big)
+        (self.corpus / "empty.md").write_bytes(b"")
+        skip = {"big.md": hashlib.sha256(big).hexdigest(), "keep.md": "0" * 64,
+                "empty.md": hashlib.sha256(b"").hexdigest()}
+        scan = scan_directory_sources(str(self.corpus), skip_unchanged_sha256=skip)
+        self.assertEqual(scan.unchanged, ["big.md"])
+        self.assertNotIn("big.md", dict(scan.sources))  # zero resident bytes for an unchanged file
+        self.assertEqual(dict(scan.sources)["keep.md"], b"walrus keep line\n")  # mismatch: verified re-read
+        self.assertEqual(scan.empty, ["empty.md"])
+        plain = scan_directory_sources(str(self.corpus))
+        self.assertEqual(plain.unchanged, [])
+        self.assertEqual(dict(plain.sources)["big.md"], big)
+
+    def test_rewind_detects_concurrent_mutation_and_protects_the_source(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        (self.corpus / "keep.md").write_bytes(b"walrus keep line edited\n")
+        real = chunk_mod._stream_digest
+
+        def lying(stream, cap):  # the streamed pass never matches the bytes re-read on the same handle
+            digest, total = real(stream, cap)
+            return "f" * 64, total
+
+        with mock.patch.object(chunk_mod, "_stream_digest", side_effect=lying) as spy:
+            scan = scan_directory_sources(
+                str(self.corpus), skip_unchanged_sha256={"keep.md": "0" * 64})
+            self.assertEqual(spy.call_count, 2)  # one retry on the same handle
+            self.assertEqual([sid for sid, _ in scan.errors], ["keep.md"])
+            self.assertIn("modified concurrently", scan.errors[0][1])
+            out = self._sync()
+        self.assertEqual(out["read_errors"], ["docs/victim.md", "keep.md"])  # every streamed file "mutated"
+        snap = AtlasSnapshot.load(self.idx)
+        self.assertTrue({"keep.md", "docs/victim.md"} <= snap.active_source_ids())  # never retired
+        self.assertEqual(snap.source_census["keep.md"]["content_sha256"],
+                         hashlib.sha256(b"walrus keep line\n").hexdigest())  # nor half-updated
+        once = iter([True])
+
+        def flaky(stream, cap):  # a single mutation is retried and then read cleanly
+            return lying(stream, cap) if next(once, False) else real(stream, cap)
+
+        with mock.patch.object(chunk_mod, "_stream_digest", side_effect=flaky):
+            scan = scan_directory_sources(str(self.corpus), skip_unchanged_sha256={"keep.md": "0" * 64})
+        self.assertEqual(dict(scan.sources)["keep.md"], b"walrus keep line edited\n")
+        self.assertEqual(scan.errors, [])
+
+    def test_sync_transitions_through_empty_binary_and_oversized(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        t = self.corpus / "t.md"
+
+        def census() -> dict | None:
+            return AtlasSnapshot.load(self.idx).source_census.get("t.md")
+
+        t.write_bytes(b"tapir text one\n")
+        self._sync()
+        self.assertEqual(census()["byte_len"], 15)
+        patcher, calls = self._spy_scan()
+        with patcher:
+            v_before = _manifest(self.idx)["data_version"]
+            self._sync()  # unchanged: streamed, skipped, no-op
+        self.assertIn("t.md", calls[-1][1].unchanged)
+        self.assertEqual(_manifest(self.idx)["data_version"], v_before)
+        steps = (
+            ("empty", b"", True, 0),
+            ("text_again", b"tapir text two\n", True, 15),
+            ("binary", b"tapir\x00binary", False, None),
+            ("text_after_binary", b"tapir text three\n", True, 17),
+            ("oversized", b"x" * 300, False, None),
+            ("text_after_oversized", b"tapir text four\n", True, 16),
+        )
+        for name, body, active, n in steps:
+            with self.subTest(step=name), mock.patch.object(
+                    chunk_mod.scan_directory_sources, "__kwdefaults__",
+                    {**chunk_mod.scan_directory_sources.__kwdefaults__, "max_file_bytes": 200}):
+                t.write_bytes(body)
+                self._sync()
+                self.assertEqual("t.md" in self._active(), active)
+                if active:
+                    self.assertEqual(census()["byte_len"], n)
+                    self.assertEqual(census()["content_sha256"], hashlib.sha256(body).hexdigest())
+
+    def test_commit_between_scan_and_load_is_retried_and_new_file_survives(self) -> None:
+        def rival(n: int) -> None:
+            if n == 1:  # another writer ingests a brand-new corpus file after our scan ran
+                (self.corpus / "n").mkdir()
+                (self.corpus / "n" / "new.md").write_bytes(b"newt fresh line\n")
+                Atlas.load(self.idx, ENC).maintain(
+                    add_or_edit_sources=[("n/new.md", b"newt fresh line\n")], persist_dir=self.idx)
+
+        patcher, calls = self._spy_scan(rival)
+        with patcher:
+            self._sync()
+        self.assertEqual(len(calls), 2)  # stale scan discarded, one clean retry
+        self.assertIn("n/new.md", self._active())
+        self.assertIn("n/new.md", calls[-1][1].unchanged)  # the retry used the NEW generation's census
+
+    def test_late_head_change_on_noop_sync_is_never_ignored(self) -> None:
+        from atlas import __main__ as main_mod
+
+        real_load, loads = AtlasSnapshot.load, []
+        real_from, built = Atlas.from_loaded_snapshot, []
+
+        def load(directory, **kw):
+            snap = real_load(directory, **kw)
+            loads.append(snap)
+            return snap
+
+        def from_loaded(snap, enc, **kw):
+            atlas = real_from(snap, enc, **kw)
+            built.append(atlas)
+            if len(built) == 1:  # after encoder + bank attach, a rival withdraws a file still on disk
+                Atlas.load(self.idx, ENC).maintain(withdraw_sources=["keep.md"], persist_dir=self.idx)
+            return atlas
+
+        patcher, calls = self._spy_scan()
+        with patcher, mock.patch.object(main_mod, "AtlasSnapshot", SimpleNamespace(load=load)),                 mock.patch.object(Atlas, "from_loaded_snapshot", side_effect=from_loaded):
+            self._sync()
+        self.assertEqual((len(calls), len(loads)), (2, 2))  # the stale no-op was discarded and retried
+        self.assertIn("keep.md", self._active())  # the retry re-adds the live file the rival withdrew
+
+    def test_persistent_churn_fails_closed_before_any_kv_side_effect(self) -> None:
+        from atlas import __main__ as main_mod
+
+        def rival(n: int) -> None:
+            Atlas.load(self.idx, ENC).maintain(
+                add_or_edit_sources=[(f"churn/{n}.md", f"churn {n}\n".encode())], persist_dir=self.idx)
+
+        patcher, calls = self._spy_scan(rival)
+        kv = self.root / "idx.kv"
+        with patcher, mock.patch.object(main_mod, "_make_kv_reader") as reader, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, "concurrent snapshot update"):
+            atlas_main(["maintain", str(self.idx), "--sync", str(self.corpus), "--kv-model", str(self.root / "m")])
+        self.assertEqual(len(calls), 3)
+        reader.assert_not_called()
+        self.assertFalse(kv.exists())
+        self.assertFalse((self.idx / "tier1.json").exists())
+
+    def test_encoder_change_during_scan_retries_without_premature_validation(self) -> None:
+        new_enc = HashingEncoder(dim=32, seed=5)
+        for extra in ((), ("--encoder", "hash")):
+            with self.subTest(encoder=extra or "auto"):
+                self.tearDown()
+                self.setUp()
+
+                def rival(n: int) -> None:
+                    if n == 1:  # in-place rebuild under a different encoder generation
+                        AtlasSnapshot.build_from_sources(
+                            [("keep.md", b"walrus keep line\n"), ("docs/victim.md", b"victim narwhal line\n")],
+                            new_enc).save(self.idx)
+
+                patcher, calls = self._spy_scan(rival)
+                with patcher:
+                    self._sync(*extra)
+                self.assertEqual(len(calls), 2)
+                snap = AtlasSnapshot.load(self.idx)
+                self.assertEqual((snap.encoder_id, snap.dim), (new_enc.model_id, 32))
+
+    def test_explicit_hash_override_restores_manifest_seed_and_dim(self) -> None:
+        from atlas.__main__ import _infer_encoder_from_manifest
+
+        d = self.root / "seeded"
+        enc = HashingEncoder(dim=48, seed=7)
+        AtlasSnapshot.build_from_sources([("keep.md", b"walrus keep line\n")], enc).save(d)
+        for requested in ("hash", "auto", None):
+            got = _infer_encoder_from_manifest(d, requested)
+            self.assertEqual((got.model_id, got.dim), ("hash-v1:d=48:s=7", 48))
+        meta = _manifest(d)
+        self.assertEqual(_infer_encoder_from_manifest(d, "hash", meta=meta).model_id, "hash-v1:d=48:s=7")
+        with self.assertRaisesRegex(SystemExit, "dim"):  # strict manifest dim still checked
+            _infer_encoder_from_manifest(d, "hash", meta={**meta, "dim": 40})
+        with self.assertRaisesRegex(SystemExit, "integer"):
+            _infer_encoder_from_manifest(d, "hash", meta={**meta, "dim": 48.0})
+        self._main("maintain", str(d), "--sync", str(self.corpus), "--encoder", "hash")
+        self.assertEqual(AtlasSnapshot.load(d).encoder_id, "hash-v1:d=48:s=7")
+
+    def test_skip_map_from_census_disabled_for_tier1_and_legacy(self) -> None:
+        from atlas.__main__ import _census_skip_sha256
+
+        good = hashlib.sha256(b"x").hexdigest()
+        self.assertEqual(_census_skip_sha256({"source_census": {
+            "ok.md": {"content_sha256": good, "byte_len": 1},
+            "legacy.md": {"content_sha256": "", "byte_len": 5},
+            "empty.md": {"content_sha256": hashlib.sha256(b"").hexdigest(), "byte_len": 0},
+            "upper.md": {"content_sha256": good.upper(), "byte_len": 1},
+            "boolean.md": {"content_sha256": good, "byte_len": True},
+            "junk.md": "not a mapping",
+        }}), {"ok.md": good})
+        self.assertEqual(_census_skip_sha256({}), {})
+        patcher, calls = self._spy_scan()
+        with patcher:
+            self._sync()
+        self.assertEqual(set(calls[-1][0]), {"keep.md", "docs/victim.md"})
+        for extra in (("--deep",), ("--kv-model", str(self.root / "m"))):
+            def boom(n: int) -> None:
+                raise OSError("stop before any reader")
+
+            patcher, calls = self._spy_scan(boom)
+            with self.subTest(flags=extra), patcher, contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                atlas_main(["maintain", str(self.idx), "--sync", str(self.corpus), *extra])
+            self.assertIsNone(calls[-1][0])  # Tier-1 backfill may need unchanged bytes: no skipping
+        meta = _manifest(self.idx)  # pre-V3b manifest: no census digests -> no skipping, same result
+        meta.pop("source_census")
+        (self.idx / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+        (self.corpus / "keep.md").unlink()
+        patcher, calls = self._spy_scan()
+        with patcher:
+            self._sync()
+        self.assertEqual(calls[-1][0], {})
+        self.assertEqual(self._active(), {"docs/victim.md"})
+
+    def test_plain_sync_revokes_in_the_attached_bank(self) -> None:
+        from atlas.kv_reader import KvBankStore
+
+        kv = self.root / "idx.kv"
+        KvBankStore(kv, fingerprint=hashlib.sha256(b"fp").hexdigest())
+        snap = AtlasSnapshot.load(self.idx)
+        victim = {snap._pointer_at(int(u)).binding_sha256 for u in snap.source_to_units["docs/victim.md"]}
+        (self.corpus / "docs" / "victim.md").unlink()
+        out = self._sync()  # no Tier-1 flag: revocation still automatic, receipt stays opt-in
+        self.assertNotIn("tier1", out)
+        self.assertNotIn("docs/victim.md", self._active())
+        self.assertTrue(victim <= set(KvBankStore.open_existing(kv).revoked()))
+
+
+class V3eRev2SystemsTests(unittest.TestCase):
+    """Track A V3e-Systems Rev 2: per-attempt --add reads, per-attempt Tier-1 attachment with a
+    writer-fenced re-check, effective no-ops, extended-length path containment, and same-handle
+    revalidation before every scanner verdict."""
+
+    FP = hashlib.sha256(b"fp").hexdigest()
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.corpus = self.root / "corpus"
+        (self.corpus / "docs").mkdir(parents=True)
+        (self.corpus / "keep.md").write_bytes(b"walrus keep line\n")
+        (self.corpus / "docs" / "victim.md").write_bytes(b"victim narwhal line\n")
+        self.idx = self.root / "idx"
+        self._main("build", str(self.corpus), "--out", str(self.idx), "--encoder", "hash", "--dim", "64")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _main(self, *argv: str) -> dict:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(atlas_main(list(argv)), 0)
+        return json.loads(buf.getvalue())
+
+    def _active(self) -> set[str]:
+        return AtlasSnapshot.load(self.idx).active_source_ids()
+
+    def _bindings(self, sid: str) -> set[str]:
+        snap = AtlasSnapshot.load(self.idx)
+        return {snap._pointer_at(int(u)).binding_sha256 for u in snap.source_to_units[sid]}
+
+    def _rival_touch(self) -> None:
+        """A peer commits a new Tier-0 head (identical-bytes re-add: a real generation change)."""
+        Atlas.load(self.idx, ENC).maintain(
+            add_or_edit_sources=[("keep.md", (self.corpus / "keep.md").read_bytes())], persist_dir=self.idx)
+
+    # ------------------------------------------------------------------ Blocker 1
+
+    def test_add_is_reread_on_every_pin_attempt(self) -> None:
+        from atlas import __main__ as main_mod
+
+        keep = self.corpus / "keep.md"
+        b_bytes, c_bytes = b"walrus keep line B\n", b"walrus keep line C newer\n"
+        keep.write_bytes(b_bytes)
+        real, reads = main_mod._read_direct_add, []
+
+        def read(rp, protected):
+            raw = real(rp, protected)
+            reads.append(raw)
+            if len(reads) == 1:  # a peer writes and commits C right after attempt 1 read B
+                keep.write_bytes(c_bytes)
+                Atlas.load(self.idx, ENC).maintain(add_or_edit_sources=[("keep.md", c_bytes)], persist_dir=self.idx)
+            return raw
+
+        with mock.patch.object(main_mod, "_read_direct_add", side_effect=read):
+            self._main("maintain", str(self.idx), "--sync", str(self.corpus), "--add", str(keep))
+        self.assertEqual(reads, [b_bytes, c_bytes])  # the retry re-read the live file
+        self.assertEqual(AtlasSnapshot.load(self.idx).source_census["keep.md"]["content_sha256"],
+                         hashlib.sha256(c_bytes).hexdigest())  # never the stale attempt-1 bytes
+
+    # ------------------------------------------------------------------ Blocker 2
+
+    def test_retry_reresolves_a_bank_linked_during_attempt_one(self) -> None:
+        from atlas import __main__ as main_mod
+        from atlas.kv_reader import KvBankStore
+
+        bank = self.corpus / "bank"
+        victim = self._bindings("docs/victim.md")
+        (self.corpus / "docs" / "victim.md").unlink()
+        real, calls = main_mod.scan_directory_sources, []
+
+        def scan(root, **kw):
+            out = real(root, **kw)
+            calls.append(kw.get("exclude_paths"))
+            if len(calls) == 1:  # a peer creates + links a custom bank INSIDE the corpus, then commits
+                KvBankStore(bank, fingerprint=self.FP)
+                (bank / "notes.txt").write_bytes(b"bank text that is never corpus\n")
+                main_mod._link_kv_dir(self.idx, bank)
+                self._rival_touch()
+            return out
+
+        with mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan):
+            self._main("maintain", str(self.idx), "--sync", str(self.corpus))
+        self.assertEqual(len(calls), 2)
+        self.assertIn(str(bank.resolve()), calls[-1])  # attempt 2 excludes the newly linked bank
+        active = self._active()
+        self.assertFalse({sid for sid in active if sid.startswith("bank/")})
+        self.assertNotIn("docs/victim.md", active)
+        self.assertTrue(victim <= set(KvBankStore.open_existing(bank).revoked()))
+
+    def test_attachment_change_after_pin_aborts_under_the_writer_fence(self) -> None:
+        from atlas import __main__ as main_mod
+        from atlas.kv_reader import KvBankStore
+
+        default_kv, custom_kv = self.root / "idx.kv", self.root / "custom.kv"
+
+        def create_default() -> None:
+            KvBankStore(default_kv, fingerprint=self.FP)
+
+        def link_custom() -> None:
+            KvBankStore(custom_kv, fingerprint=self.FP)
+            main_mod._link_kv_dir(self.idx, custom_kv)
+
+        (self.corpus / "docs" / "victim.md").unlink()
+        for name, pre, change in (("default_head_created", None, create_default),
+                                  ("custom_bank_linked", None, link_custom),
+                                  ("attached_bank_relinked", create_default, link_custom)):
+            with self.subTest(change=name):
+                if pre is not None:  # the default bank is ATTACHED when the attempt starts: the
+                    pre()            # fence must fire before its revocation, not just skip one
+                real_from = Atlas.from_loaded_snapshot
+
+                def from_loaded(snap, enc, real_from=real_from, change=change, **kw):
+                    atlas = real_from(snap, enc, **kw)
+                    change()  # after the pin + bank attach, before save takes the writer lock
+                    return atlas
+
+                before = _disk_manifest_token(self.idx)
+                with mock.patch.object(Atlas, "from_loaded_snapshot", side_effect=from_loaded), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(SystemExit, "Tier-1 bank attachment changed concurrently"):
+                    atlas_main(["maintain", str(self.idx), "--sync", str(self.corpus)])
+                self.assertEqual(_disk_manifest_token(self.idx), before)  # zero manifest swap
+                self.assertIn("docs/victim.md", self._active())
+                for kv in (default_kv, custom_kv):
+                    if (kv / "HEAD").exists():
+                        self.assertEqual(set(KvBankStore.open_existing(kv).revoked()), set())  # zero revocation
+                shutil.rmtree(default_kv, ignore_errors=True)
+                shutil.rmtree(custom_kv, ignore_errors=True)
+                (self.idx / "tier1.json").unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------ Blocker 3
+
+    def test_absent_withdraw_is_a_noop_and_takes_the_late_head_check(self) -> None:
+        from atlas import __main__ as main_mod
+
+        real_load, loads = AtlasSnapshot.load, []
+        real_from, built = Atlas.from_loaded_snapshot, []
+
+        def load(directory, **kw):
+            snap = real_load(directory, **kw)
+            loads.append(snap)
+            return snap
+
+        def from_loaded(snap, enc, **kw):
+            atlas = real_from(snap, enc, **kw)
+            built.append(atlas)
+            if len(built) == 1:  # a peer adds `absent.md` after our snapshot load
+                Atlas.load(self.idx, ENC).maintain(
+                    add_or_edit_sources=[("absent.md", b"absent axolotl line\n")], persist_dir=self.idx)
+            return atlas
+
+        with mock.patch.object(main_mod, "AtlasSnapshot", SimpleNamespace(load=load)), \
+                mock.patch.object(Atlas, "from_loaded_snapshot", side_effect=from_loaded):
+            self._main("maintain", str(self.idx), "--sync", str(self.corpus), "--withdraw", "absent.md")
+        self.assertEqual(len(loads), 2)  # the stale effective no-op was discarded and retried
+        self.assertNotIn("absent.md", self._active())  # ... and the retry really withdrew it
+
+    def test_effective_change_classification_matches_the_engine(self) -> None:
+        from atlas.__main__ import _effective_changes
+
+        (self.corpus / "e.md").write_bytes(b"")
+        self._main("maintain", str(self.idx), "--sync", str(self.corpus))
+        snap = AtlasSnapshot.load(self.idx)
+        keep = (self.corpus / "keep.md").read_bytes()
+        self.assertFalse(_effective_changes(snap, [], ["absent.md"], []))
+        self.assertFalse(_effective_changes(snap, [], [], ["e.md"]))  # already recorded empty
+        self.assertTrue(_effective_changes(snap, [], ["keep.md"], []))
+        self.assertTrue(_effective_changes(snap, [], ["e.md"], []))  # census-only source
+        self.assertTrue(_effective_changes(snap, [("keep.md", keep)], [], []))  # indexed: re-ingested
+        self.assertTrue(_effective_changes(snap, [("new.md", b"new\n")], [], []))
+        self.assertTrue(_effective_changes(snap, [], [], ["keep.md"]))
+        self.assertTrue(_effective_changes(snap, [], [], ["fresh.md"]))
+        for adds, withdraws, empties in (([], ["absent.md"], []), ([], [], ["e.md"])):
+            v = _manifest(self.idx)["data_version"]
+            Atlas.load(self.idx, ENC).maintain(add_or_edit_sources=adds, withdraw_sources=withdraws,
+                                               empty_sources=empties, persist_dir=self.idx)
+            self.assertEqual(_manifest(self.idx)["data_version"], v)  # engine agrees: no-op
+
+    # ------------------------------------------------------------------ Blocker 4
+
+    def test_extended_length_prefix_never_bypasses_containment(self) -> None:
+        from atlas.__main__ import _protected_ids
+        from atlas.chunk import _verify_scanned_handle, _within
+
+        ex = self.corpus / "excluded"
+        actual = ex / "x.md"
+        if os.name == "nt":
+            ext = lambda p: Path("\\\\?\\" + str(p))  # noqa: E731
+            self.assertTrue(_within(ext(actual), ex))
+            self.assertTrue(_within(actual, ext(ex)))
+            self.assertTrue(_within(ext(actual), ext(ex)))
+            self.assertFalse(_within(ext(Path(str(actual).replace("excluded", "EXCLUDED"))), ex))  # exact case
+            for a, e in ((actual, ext(ex)), (ext(actual), ex)):  # the reviewer's repro, both directions
+                with self.assertRaisesRegex(CustodyViolationError, "excluded path"):
+                    _verify_scanned_handle(a, actual, self.corpus, (e,))
+            active = {"bank/a.md", "Bank/b.md", "keep.md"}
+            bank = self.corpus / "bank"
+            for root, prot in ((ext(self.corpus), bank), (self.corpus, ext(bank)), (ext(self.corpus), ext(bank))):
+                self.assertEqual(_protected_ids(active, root, (prot,)), {"bank/a.md"})
+        else:  # POSIX spellings are verbatim and case-sensitive
+            self.assertTrue(_within(actual, ex))
+            self.assertFalse(_within(Path(str(actual).replace("excluded", "EXCLUDED")), ex))
+            with self.assertRaisesRegex(CustodyViolationError, "excluded path"):
+                _verify_scanned_handle(actual, actual, self.corpus, (ex,))
+            self.assertEqual(_protected_ids({"bank/a.md", "Bank/b.md"}, self.corpus, (self.corpus / "bank",)),
+                             {"bank/a.md"})
+
+    # ------------------------------------------------------------------ Blocker 5
+
+    def test_every_scanner_verdict_revalidates_the_handle(self) -> None:
+        from atlas import chunk as chunk_mod
+
+        real_path, real_digest = chunk_mod._canonical_handle_path, chunk_mod._stream_digest
+        f, moved = self.corpus / "probe.md", self.corpus / "replacement.md"
+        text = b"probe pelican line\n"
+        # (name, body, expected_sha256, force a same-handle retry, verdict, handle checks incl. open)
+        cases = (
+            ("plain", text, None, False, text, 2),
+            ("unchanged", text, hashlib.sha256(text).hexdigest(), False, chunk_mod._UNCHANGED, 2),
+            ("binary", b"pel\x00ican", "0" * 64, False, None, 2),
+            ("empty", b"", "0" * 64, False, b"", 2),
+            ("raw", text, "0" * 64, False, text, 4),
+            ("retry_unchanged", text, hashlib.sha256(text).hexdigest(), True, chunk_mod._UNCHANGED, 6),
+            ("retry_binary", b"pel\x00ican", "0" * 64, True, None, 6),
+            ("retry_empty", b"", "0" * 64, True, b"", 6),
+            ("retry_raw", text, "0" * 64, True, text, 8),
+        )
+        for name, body, expected, retry, verdict, checks in cases:
+            f.write_bytes(body)
+
+            def run(shift_at: int | None) -> tuple[object, int]:
+                n, lied = [0], [not retry]
+
+                def path(fd: int) -> Path:
+                    n[0] += 1
+                    return moved if n[0] == shift_at else real_path(fd)
+
+                def digest(stream, cap):
+                    if not lied[0]:  # the first streamed pass disagrees with the same-handle re-read
+                        lied[0] = True
+                        real_digest(stream, cap)
+                        return "f" * 64, 1
+                    return real_digest(stream, cap)
+
+                with mock.patch.object(chunk_mod, "_canonical_handle_path", side_effect=path), \
+                        mock.patch.object(chunk_mod, "_stream_digest", side_effect=digest):
+                    out = chunk_mod._read_scanned_file(f, self.corpus, (), 2_000_000, expected)
+                return out, n[0]
+
+            with self.subTest(case=name):
+                out, total = run(None)
+                self.assertIs(out, verdict) if verdict is chunk_mod._UNCHANGED or verdict is None \
+                    else self.assertEqual(out, verdict)
+                self.assertEqual(total, checks)  # every re-check site ran (none silently dropped)
+                for k in range(2, total + 1):  # a handle moved at ANY re-check aborts the verdict
+                    with self.assertRaisesRegex(CustodyViolationError, "not the enumerated path"):
+                        run(k)
+
+    # ------------------------------------------------------------------ Rev 3: locked link + pinned bank
+
+    def _kv_maintain_aborts(self, peer_hook: str, bank_b: Path, *, default_attached: bool) -> None:
+        """`maintain --sync --kv-model` while a peer links bank B at `peer_hook`: the run must
+        abort with zero manifest swap, zero revocation anywhere, and B's link left intact."""
+        from atlas import __main__ as main_mod
+        from atlas.kv_reader import KvBankStore
+
+        bank_a = self.root / "idx.kv"
+        if default_attached:
+            KvBankStore(bank_a, fingerprint=self.FP)
+        (self.corpus / "docs" / "victim.md").unlink()
+        fired = [False]
+
+        def link_b() -> None:
+            if not fired[0]:
+                fired[0] = True
+                KvBankStore(bank_b, fingerprint=self.FP)
+                main_mod._link_kv_dir(self.idx, bank_b)  # takes the writer lock: never held here
+
+        reader = mock.MagicMock(fingerprint=self.FP)
+
+        def make_reader(_model):
+            if peer_hook == "reader_startup":
+                link_b()
+            return reader
+
+        real_maintain = Atlas.maintain
+
+        def maintain(atlas_self, *a, **kw):
+            if peer_hook == "before_fenced_commit":
+                link_b()
+            return real_maintain(atlas_self, *a, **kw)
+
+        before = _disk_manifest_token(self.idx)
+        with mock.patch.object(main_mod, "_make_kv_reader", side_effect=make_reader), \
+                mock.patch.object(Atlas, "maintain", maintain), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, "Tier-1 bank attachment changed concurrently"):
+            atlas_main(["maintain", str(self.idx), "--sync", str(self.corpus), "--kv-model", str(self.root / "m")])
+        self.assertTrue(fired[0])
+        self.assertEqual(_disk_manifest_token(self.idx), before)  # zero manifest swap
+        self.assertIn("docs/victim.md", self._active())
+        link = json.loads((self.idx / "tier1.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(link["kv_dir"]), bank_b.resolve())  # the peer's link is never overwritten
+        for kv in (bank_a, bank_b):
+            if (kv / "HEAD").exists():
+                self.assertEqual(set(KvBankStore.open_existing(kv).revoked()), set())  # zero revocation
+        if peer_hook == "reader_startup" and not default_attached:
+            self.assertFalse(bank_a.exists())  # aborted under the lock BEFORE creating bank A
+
+    def test_peer_link_during_kv_model_startup_aborts_before_relinking(self) -> None:
+        for attached in (False, True):
+            with self.subTest(default_attached=attached):
+                if attached:
+                    self.tearDown()
+                    self.setUp()
+                self._kv_maintain_aborts("reader_startup", self.root / "custom_b.kv", default_attached=attached)
+
+    def test_peer_link_after_link_write_aborts_at_the_fenced_commit(self) -> None:
+        for attached in (False, True):
+            with self.subTest(default_attached=attached):
+                if attached:
+                    self.tearDown()
+                    self.setUp()
+                self._kv_maintain_aborts("before_fenced_commit", self.root / "custom_b.kv", default_attached=attached)
+
+    def test_link_write_waits_for_the_tier0_writer_lock(self) -> None:
+        from atlas import __main__ as main_mod
+
+        bank_b = self.root / "custom_b.kv"
+        link = self.idx / "tier1.json"
+        with snap_mod._save_lock(self.idx):  # a Tier-0 commit is in flight
+            t = threading.Thread(target=main_mod._link_kv_dir, args=(self.idx, bank_b))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())  # the link write is blocked behind the writer lock
+            self.assertFalse(link.exists())
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(Path(json.loads(link.read_text(encoding="utf-8"))["kv_dir"]), bank_b.resolve())
+
+    def test_attachment_check_compares_against_the_pinned_bank_exactly(self) -> None:
+        from atlas import __main__ as main_mod
+
+        bank_a, bank_b = self.root / "BankA", self.root / "BankB"
+        for d in (bank_a, bank_b):
+            d.mkdir()
+        pinned = bank_a.resolve()
+
+        def now_resolves_to(target: Path):
+            return mock.patch.object(main_mod, "_resolve_kv_dir", return_value=SimpleNamespace(resolve=lambda: target))
+
+        with now_resolves_to(pinned):
+            self.assertFalse(main_mod._tier1_attachment_changed(self.idx, None, pinned, True))
+        with now_resolves_to(bank_b.resolve()):  # the default `.kv` junction was retargeted A -> B
+            self.assertTrue(main_mod._tier1_attachment_changed(self.idx, None, pinned, True))
+        with now_resolves_to(Path(str(pinned)[:-len("BankA")] + "banka")):  # case-only: never folded
+            self.assertTrue(main_mod._tier1_attachment_changed(self.idx, None, pinned, True))
+        if os.name == "nt":  # an extended-length spelling of the SAME bank is not a change
+            with now_resolves_to(Path("\\\\?\\" + str(pinned))):
+                self.assertFalse(main_mod._tier1_attachment_changed(self.idx, None, pinned, True))
+        # Unpatched end to end: the default `.kv` path is the pin; a bank appearing there while none
+        # was attached is a change.
+        default_pin = main_mod._resolve_kv_dir(self.idx, None).resolve()
+        self.assertFalse(main_mod._tier1_attachment_changed(self.idx, None, default_pin, False))
+        from atlas.kv_reader import KvBankStore
+
+        KvBankStore(default_pin, fingerprint=self.FP)
+        self.assertTrue(main_mod._tier1_attachment_changed(self.idx, None, default_pin, False))
+
+    def test_explicit_kv_dir_case_only_mismatch_is_refused(self) -> None:
+        from atlas import __main__ as main_mod
+
+        linked = self.root / "missing" / "BankA"  # nonexistent: resolve() keeps the spelled case
+        main_mod._link_kv_dir(self.idx, linked)
+        self.assertEqual(main_mod._resolve_kv_dir(self.idx, linked), linked)
+        with self.assertRaisesRegex(SystemExit, "refusing --kv-dir"):
+            main_mod._resolve_kv_dir(self.idx, self.root / "missing" / "banka")
+
+    @unittest.skipUnless(os.name == "nt", "extended-length root spelling is Windows-only")
+    def test_extended_length_root_spelling_passes_the_root_guard(self) -> None:
+        ext = "\\\\?\\" + str(self.corpus)
+        plain = {sid for sid, _ in scan_directory_sources(str(self.corpus)).sources}
+        for root, expected in ((ext, self.corpus), (str(self.corpus), Path(ext)), (ext, Path(ext))):
+            with self.subTest(root=root, expected=str(expected)):
+                scan = scan_directory_sources(root, expected_root=expected)
+                self.assertEqual({sid for sid, _ in scan.sources}, plain)
+        wrong_case = Path(str(self.corpus)[:-len("corpus")] + "CORPUS")
+        with self.assertRaises(CustodyViolationError):  # exact case is still enforced
+            scan_directory_sources(str(self.corpus), expected_root=wrong_case)
+
+
+class V3eReceiptReplayTests(unittest.TestCase):
+    """Track A V3e Item 4: bounded, transactional receipt replay and retry telemetry."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / "idx"
+        _build().save(self.dir)
+        self.receipts = Path(self.tmp.name) / "receipts.jsonl"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _server(self) -> OrientServer:
+        return OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True,
+                            hybrid_bm25=True, receipt_path=self.receipts, run_id="q1")
+
+    @staticmethod
+    def _row(run: str, index: int, **kw) -> bytes:
+        rec = {"schema_version": 1, "run_id": run, "call_index": index,
+               "admitted_items": [f"i{index}", f"i{index % 7}"], "used_items": [f"i{index % 7}"],
+               "reader_invocations": 1, "raw_source_reads": 0, "latent_steps": 2,
+               "partial": index % 5 == 0, "memory_status": "no_memory" if index % 3 == 0 else "ok",
+               "fallback": index % 11 == 0, **kw}
+        return (json.dumps(rec, separators=(",", ":")) + "\n").encode()
+
+    def _state(self, srv: OrientServer) -> tuple:
+        return (srv._call_index, srv._run_totals, srv._receipt_synced_lines, srv._receipt_synced_offset)
+
+    def _sync(self, srv: OrientServer) -> None:
+        with srv._receipt_lock, srv._receipt_file_lock():
+            srv._sync_receipts_locked(startup=False)
+
+    def _expected(self, indices: list[int]) -> dict:
+        totals = OrientServer._next_run_totals.__func__ if hasattr(OrientServer._next_run_totals, "__func__") \
+            else OrientServer._next_run_totals
+        t = {"calls": 0, "admitted_item_ids": set(), "used_item_ids": set(), "reader_invocations": 0,
+             "partial_calls": 0, "no_memory_calls": 0, "fallback_calls": 0, "raw_source_reads": 0,
+             "latent_steps": 0}
+        for i in indices:
+            rec = json.loads(self._row("q1", i))
+            t = totals(t, rec["admitted_items"], rec["used_items"], reader_invocations=1, partial=rec["partial"],
+                       no_memory=rec["memory_status"] == "no_memory", fallback=rec["fallback"],
+                       latent_steps=2)
+        return t
+
+    def test_multi_hundred_row_replay_is_cumulative_and_truncates_the_tail(self) -> None:
+        rows = [self._row("q1" if i % 3 else "other", i) for i in range(1, 301)]
+        committed = b"".join(rows)
+        self.receipts.write_bytes(committed + b'{"run_id":"q1","call_index":999')  # torn, uncommitted
+        with mock.patch.object(mcp_orient, "_RECEIPT_SCAN_CHUNK", 7):  # many backward-scan chunks
+            srv = self._server()
+        mine = [i for i in range(1, 301) if i % 3]
+        self.assertEqual(self.receipts.read_bytes(), committed)
+        self.assertEqual(self._state(srv), (max(mine), self._expected(mine), 300, len(committed)))
+        later = [self._row("q1", i) for i in range(301, 351)]  # another writer's batch of 50 rows
+        with self.receipts.open("ab") as fh:
+            fh.write(b"".join(later))
+        self._sync(srv)
+        self.assertEqual(srv._run_totals, self._expected(mine + list(range(301, 351))))  # never overwritten
+        self.assertEqual((srv._call_index, srv._receipt_synced_lines), (350, 350))
+        self.assertEqual(self._state(self._server()), self._state(srv))  # restart restores identically
+
+    def test_mid_batch_corruption_leaves_all_four_fields_untouched(self) -> None:
+        self.receipts.write_bytes(b"".join(self._row("q1", i) for i in range(1, 11)))
+        srv = self._server()
+        before = self._state(srv)
+        with self.receipts.open("ab") as fh:
+            fh.write(self._row("q1", 11) + b"{not json}\n" + self._row("q1", 12))
+        with self.assertRaisesRegex(ValueError, "invalid receipt JSON"):
+            self._sync(srv)
+        self.assertEqual(self._state(srv), before)
+        self.assertIs(srv._run_totals, before[1])
+
+    def test_oversized_committed_line_fails_closed_on_replay_and_append(self) -> None:
+        self.receipts.write_bytes(b"".join(self._row("q1", i) for i in range(1, 4)))
+        srv = self._server()
+        before, size = self._state(srv), self.receipts.stat().st_size
+        with mock.patch.object(mcp_orient, "_MAX_RECEIPT_LINE_BYTES", 400):
+            with self.receipts.open("ab") as fh:
+                fh.write(self._row("other", 1, pad="p" * 500))
+            with self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+                self._sync(srv)
+            self.assertEqual(self._state(srv), before)
+            with self.assertRaisesRegex(ValueError, "exceeds maximum size"):  # restart fails closed too
+                self._server()
+        self.receipts.write_bytes(self.receipts.read_bytes()[:size])
+        self._sync(srv)
+        with mock.patch.object(mcp_orient, "_MAX_RECEIPT_LINE_BYTES", 300):
+            record = {"run_id": "other", "pad": ""}
+            base = len(json.dumps(record, separators=(",", ":")).encode()) + 1
+            with srv._receipt_lock, srv._receipt_append_txn():
+                with self.assertRaisesRegex(ValueError, "receipt row exceeds 300 bytes"):
+                    srv._append_receipt_row_locked({**record, "pad": "p" * (301 - base)})
+                self.assertEqual(self.receipts.stat().st_size, size)  # nothing written
+                srv._append_receipt_row_locked({**record, "pad": "p" * (300 - base)})  # exactly at the cap
+            self.assertEqual(self.receipts.stat().st_size, size + 300)
+            self.assertEqual(self._state(self._server())[2:], (4, size + 300))  # replay accepts it
+
+    def test_tainted_tail_repair_is_bounded(self) -> None:
+        from atlas.mcp_orient import _last_newline_end
+
+        self.receipts.write_bytes(b"row\n" + b"x" * 10)
+        with self.receipts.open("rb") as fh:
+            self.assertEqual(_last_newline_end(fh, 4, 14), 4)  # a newline before start never counts
+            self.assertEqual(_last_newline_end(fh, 0, 14), 4)
+        self.receipts.write_bytes(b"".join(self._row("q1", i) for i in range(1, 4)))
+        srv = self._server()
+        size = self.receipts.stat().st_size
+        with self.receipts.open("ab") as fh:
+            fh.write(b"z" * 200_000)  # large newline-free tail: ours alone, truncated
+        srv._receipt_tainted_offset = size
+        with srv._receipt_lock, srv._receipt_file_lock():
+            self.assertTrue(srv._repair_tainted_receipt_locked())
+        self.assertEqual(self.receipts.stat().st_size, size)
+        with self.receipts.open("ab") as fh:
+            fh.write(self._row("q1", 4) + b"z" * 100_000)  # another writer's committed row is kept
+        srv._receipt_tainted_offset = size
+        with srv._receipt_lock, srv._receipt_file_lock():
+            self.assertTrue(srv._repair_tainted_receipt_locked())
+            srv._sync_receipts_locked(startup=False)
+        self.assertEqual(srv._call_index, 4)
+        srv._receipt_tainted_offset = srv._receipt_synced_offset
+        with self.receipts.open("ab") as fh:
+            fh.write(self._row("other", 9, pad="p" * 600))
+        with mock.patch.object(mcp_orient, "_MAX_RECEIPT_LINE_BYTES", 400), srv._receipt_lock, \
+                srv._receipt_file_lock(), self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+            srv._repair_tainted_receipt_locked()
+
+    def test_successful_retry_records_invocations_and_total_backend_ms(self) -> None:
+        import time as real_time
+
+        srv = self._server()
+        real = srv.backend.orient
+        calls = {"n": 0}
+
+        def racing(*a, **kw):
+            out = real(*a, **kw)
+            calls["n"] += 1
+            if calls["n"] == 1:  # first attempt goes stale: a generation commits mid-query
+                Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+            return out
+
+        ticks = iter([10.0, 10.3, 20.0, 20.5])  # attempt 1: 300 ms, accepted attempt 2: 500 ms
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+            @staticmethod
+            def perf_counter() -> float:
+                return next(ticks)
+
+        holder = threading.Thread(target=lambda: (srv._orient_lock.acquire(), real_time.sleep(0.2),
+                                                  srv._orient_lock.release()))
+        holder.start()
+        real_time.sleep(0.05)  # queue wait behind another call is never timed
+        with mock.patch.object(srv.backend, "orient", side_effect=racing), \
+                mock.patch.object(mcp_orient, "time", Clock()):
+            out = srv.call_orient({"query": "gamma walrus manifest", "k": 4})
+        holder.join()
+        self.assertFalse(out["isError"])
+        (row,) = [json.loads(x) for x in self.receipts.read_bytes().splitlines()]
+        self.assertNotIn("event", row)
+        self.assertEqual(row["backend_invocations"], 2)
+        self.assertAlmostEqual(row["backend_wall_ms"], 500.0, places=3)
+        self.assertAlmostEqual(row["total_backend_ms"], 800.0, places=3)
+        restarted = self._server()  # extra telemetry fields never disturb replay
+        self.assertEqual((restarted._call_index, restarted._run_totals), (srv._call_index, srv._run_totals))
+
+    def test_maintain_kv_model_refuses_colocated_bank_without_head(self) -> None:
+        from atlas import __main__ as cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "idx"
+            corpus = Path(tmp) / "corpus"
+            corpus.mkdir()
+            (corpus / "a.md").write_text("alpha co-located bank guard test\n", encoding="utf-8")
+            Atlas.build_directory(corpus, ENC).save(idx)
+            self.assertFalse((idx / "HEAD").exists())
+            with mock.patch.object(cli, "_make_kv_reader") as mk_reader:
+                with self.assertRaisesRegex(ValueError, "must differ from the Tier-1 KV bank directory"):
+                    cli.main(["maintain", str(idx), "--kv-model", "mock", "--kv-dir", str(idx), "--withdraw", "a.md"])
+            mk_reader.assert_not_called()
+            self.assertFalse((idx / "HEAD").exists())
+            self.assertFalse((idx / "tier1.json").exists())
 
 
 if __name__ == "__main__":

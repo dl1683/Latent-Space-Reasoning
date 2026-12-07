@@ -3826,6 +3826,8 @@ class V3dChannelAndContractTests(unittest.TestCase):
     def test_v3d_cli_structured_content_flag(self) -> None:
         ap = mcp_orient._build_parser()
         self.assertFalse(ap.parse_args(["--index", "x"]).structured_content)
+        self.assertTrue(ap.parse_args(["--index", "x", "--lean-mcp"]).bitter_lesson)
+        self.assertTrue(ap.parse_args(["--index", "x", "--lean-mcp", "--structured-content"]).structured_content)
         self.assertTrue(ap.parse_args(["--index", "x", "--bitter-lesson", "--structured-content"]).structured_content)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ap.parse_args(["--index", "x", "--no-structured-content"])  # legacy custody can never be dropped
@@ -3977,6 +3979,157 @@ class TcpBitterLessonDaemonTests(_TcpDaemonBase):
         self.assertEqual(proc.wait(timeout=20), 0)
         self.daemon.stdin.close()
         self.assertEqual(self.daemon.wait(timeout=20), 0)
+
+
+
+class _MatvecCountingZ(__import__("numpy").ndarray):
+    """z_matrix view logging every GEMV (2-D Z @ 1-D vector) by the vector's exact bytes."""
+
+    log: list[bytes] = []
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        import numpy as np
+
+        if (ufunc is np.matmul and method == "__call__" and len(inputs) == 2
+                and isinstance(inputs[0], _MatvecCountingZ) and inputs[0].ndim == 2 and np.ndim(inputs[1]) == 1):
+            _MatvecCountingZ.log.append(np.asarray(inputs[1]).tobytes())
+        args = [np.asarray(x) if isinstance(x, _MatvecCountingZ) else x for x in inputs]
+        if "out" in kwargs:
+            kwargs["out"] = tuple(np.asarray(x) if isinstance(x, _MatvecCountingZ) else x for x in kwargs["out"])
+        return getattr(ufunc, method)(*args, **kwargs)
+
+
+class _FreshKeyVector(__import__("numpy").ndarray):
+    """A centered query vector whose cache key never repeats: forces the pre-cache recompute path."""
+
+    def tobytes(self, order="C"):
+        return os.urandom(32)
+
+
+def _strip_timing(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_timing(v) for k, v in obj.items() if not k.endswith("_ms")}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_timing(v) for v in obj]
+    return obj
+
+
+class V3eDenseCacheTests(unittest.TestCase):
+    """Track A V3e Item 3: one exact FP32 `Z @ q_cent` GEMV per distinct vector inside `_evidence_once`."""
+
+    QUERIES = (
+        ("plain", "refund policy approval manager", {}),
+        ("autosplit", "refund policy approval; walrus ledger routing; incident priority escalation", {}),
+        ("subq", "budget deadline", {"subqueries": ["quokka zephyr", "w12 w55 w30"]}),
+        ("natural", "which refund policy applies and who is the approval manager for incident escalation", {}),
+    )
+    CONFIGS = (
+        ("rrf", dict(evidence_set=True, hybrid_bm25=True)),
+        ("rrf_cap", dict(evidence_set=True, hybrid_bm25=True, max_per_source=1, folder_diversity=True)),
+        ("rrf_sig", dict(evidence_set=True, hybrid_bm25=True, sig_2hop=True)),
+        ("dense_only", dict(evidence_set=True)),
+        ("tail", dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", tail_sources=6)),
+        ("tail_csr", dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", tail_sources=6,
+                          csr_tail=True, dedup_revisions=True, max_per_source=1)),
+        ("tail_sig", dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", sig_2hop=True)),
+    )
+
+    def _sources(self) -> list[tuple[str, bytes]]:
+        import random
+
+        rng = random.Random(7)
+        vocab = [f"w{i}" for i in range(60)] + [
+            "refund", "policy", "walrus", "ledger", "routing", "escalation", "incident", "priority",
+            "approval", "manager", "quokka", "zephyr", "budget", "deadline"]
+        src = []
+        for i in range(48):
+            lines = [" ".join(rng.choice(vocab) for _ in range(rng.randint(5, 12))) for _ in range(rng.randint(2, 18))]
+            src.append((f"f{i % 5}/s{i % 2}/doc{i:02d}.md", ("\n".join(lines) + "\n").encode()))
+        for j in range(6):  # exact-sha ties and near-duplicate near-ties
+            src.append((f"dup/copy{j}.md", src[j * 4][1]))
+            src.append((f"near/near{j}.md", src[j * 4][1] + b"tail line\n"))
+        return src
+
+    def _atlas(self) -> Atlas:
+        from atlas import engine as engine_mod
+
+        real = engine_mod._capture_engine_pin
+
+        def counting(snapshot):
+            state = real(snapshot)
+            return replace(state, z_matrix=state.z_matrix.view(_MatvecCountingZ))
+
+        patcher = mock.patch.object(engine_mod, "_capture_engine_pin", side_effect=counting)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=self._sources(), rotate_epoch=True)
+        return atlas
+
+    def _orient(self, atlas: Atlas, q: str, kw: dict) -> tuple[dict, list[str], Counter]:
+        from collections import Counter
+
+        _MatvecCountingZ.log = []
+        res = atlas.orient(q, k=8, **kw)
+        return _strip_timing(res.to_dict()), [float(x).hex() for x in res.pointer_scores], Counter(_MatvecCountingZ.log)
+
+    def test_cached_columns_are_bit_identical_with_one_gemv_per_vector(self) -> None:
+        from atlas.engine import _EnginePinState
+
+        atlas = self._atlas()
+        real_center = _EnginePinState.center_vector
+        saw_redundant = False
+        for qn, q, extra in self.QUERIES:
+            for cn, kw in self.CONFIGS:
+                with self.subTest(query=qn, config=cn):
+                    cached, cached_hex, counts = self._orient(atlas, q, {**kw, **extra})
+                    self.assertTrue(counts)
+                    self.assertEqual(max(counts.values()), 1, "one Z @ q_cent per distinct vector")
+                    with mock.patch.object(_EnginePinState, "center_vector", autospec=True,
+                                           side_effect=lambda st, x: real_center(st, x).view(_FreshKeyVector)):
+                        ref, ref_hex, ref_counts = self._orient(atlas, q, {**kw, **extra})
+                    saw_redundant = saw_redundant or max(ref_counts.values()) >= 3
+                    self.assertEqual(cached_hex, ref_hex)  # 0 ULP: identical score bits
+                    self.assertEqual(cached, ref)  # identical pointers, roles, lanes, hot_bands, notes
+                    self.assertFalse(cached["partial"])
+        self.assertTrue(saw_redundant, "the uncached path recomputes the same GEMV 3+ times")
+
+    def test_cached_column_is_read_only_and_discarded_on_pin_retry(self) -> None:
+        atlas = self._atlas()
+        real = Atlas._orient_once
+        seen: list[tuple[int, Any]] = []
+
+        def spy(self_, query, q_raw, state, **kw):
+            dense = kw.get("precomputed_dense")
+            seen.append((id(state), dense))
+            if len(seen) == 1:  # a concurrent writer publishes a new pin mid-callback
+                t = threading.Thread(target=lambda: atlas.maintain(
+                    add_or_edit_sources=[("late/refund_late.md", b"refund policy approval manager late entry\n")]))
+                t.start()
+                t.join(30)
+                self.assertFalse(t.is_alive())
+            return real(self_, query, q_raw, state, **kw)
+
+        with mock.patch.object(Atlas, "_orient_once", autospec=True, side_effect=spy):
+            res = atlas.orient("refund policy approval manager", k=8, evidence_set=True, hybrid_bm25=True)
+        self.assertFalse(res.partial)
+        states = [sid for sid, _ in seen]
+        self.assertEqual(len(set(states)), 2)  # first pin, then exactly one retry on the new pin
+        n_new = atlas.head().payload.n_active
+        for sid, dense in seen:
+            self.assertIsNotNone(dense)
+            self.assertFalse(dense.flags.writeable)  # consumers can never mutate the cache
+        self.assertTrue(all(d.shape == (n_new,) for sid, d in seen if sid == states[-1]))
+        self.assertTrue(all(d.shape == (n_new - 1,) for sid, d in seen if sid == states[0]))
+        fresh = atlas.orient("refund policy approval manager", k=8, evidence_set=True, hybrid_bm25=True)
+        self.assertEqual(_strip_timing(res.to_dict()), _strip_timing(fresh.to_dict()))
+        self.assertIn("late/refund_late.md", {p.source_id for p in res.pointers})
+
+    def test_lexical_only_never_builds_dense_columns(self) -> None:
+        atlas = self._atlas()
+        _, _, counts = self._orient(atlas, "refund policy approval", dict(evidence_set=True, hybrid_bm25=True,
+                                                                         lexical_only=True))
+        self.assertEqual(sum(counts.values()), 0)
 
 
 if __name__ == "__main__":
