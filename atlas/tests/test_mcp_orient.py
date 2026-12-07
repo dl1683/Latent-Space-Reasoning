@@ -2554,6 +2554,46 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 p.write_bytes(raw)
             return Atlas.build_directory(root, encoder=HashingEncoder(dim=256))
 
+    def _hot_atlas(self, terms: list[str], decoys: int = 0) -> Atlas:
+        encoder = HashingEncoder(dim=64)
+
+        def block(term: str) -> bytes:
+            raw = (term + " " + "stable filler text for controlled chunking " * 40).encode()
+            return raw[:1023].ljust(1023, b" ") + b"\n"
+
+        sources = [("hot/long.md", b"".join(block(term) for term in terms))]
+        sources.extend(
+            (f"other/doc_{i:02d}.md", f"independent{i} unrelated background material.".encode())
+            for i in range(decoys)
+        )
+        return Atlas(AtlasSnapshot.build_from_sources(sources, encoder), encoder)
+
+    def _span_state(self, atlas: Atlas, spans: list[tuple[int, int]]):
+        state = atlas.head().payload
+        uids = [int(u) for u in state.active_ids if state.pointers[int(u)].source_id == "hot/long.md"]
+        self.assertEqual(len(uids), len(spans))
+        pointers = dict(state.pointers)
+        for uid, (line_start, line_end) in zip(uids, spans):
+            pointers[uid] = replace(pointers[uid], line_start=line_start, line_end=line_end)
+        return replace(state, pointers=pointers), uids
+
+    def _hot_bands(
+        self, state, uids: list[int], scores: list[float], query: str, *, collapsed_groups=(), bm25_enabled=True,
+    ):
+        import numpy as np
+        from atlas.engine import _BinaryBM25, _pointer_line_facts
+
+        bm25 = _BinaryBM25(state)
+        lane_scores = np.zeros(state.n_active, dtype=np.float64)
+        for uid, score in zip(uids, scores):
+            lane_scores[int(state.id_to_pos[uid])] = score
+        primary_pos = int(state.id_to_pos[uids[0]])
+        bands, _ = _pointer_line_facts(
+            state, (state.pointers[uids[0]],), (primary_pos,), lane_scores, bm25.sha_group,
+            collapsed_groups=set(collapsed_groups), query=query, bm25=bm25 if bm25_enabled else None,
+        )
+        return bands[0], bm25
+
     def test_tail_lift_recovers_rare_2hop_and_one_line_flip_and_withdrawal(self) -> None:
         files: dict[str, bytes] = {
             f"decoys/note_{i:02d}.md": (
@@ -2640,6 +2680,286 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         res_plain = atlas_sha.orient("cobalt ledger", k=2, evidence_set=False)
         self.assertEqual(res_plain.active_source_count, 3)
 
+    def test_v3c_natural_splitter_protection_and_explicit_precedence(self) -> None:
+        from atlas.engine import _split_natural_subqueries as split
+
+        url_query = "Inspect https://example.com/path. Check next sentence describing regional backup retention policies across secure archives"
+        self.assertEqual(split(url_query), [
+            "Inspect https://example.com/path.",
+            "Check next sentence describing regional backup retention policies across secure archives",
+        ])
+        no_split = [
+            "Check U.S. East replication safeguards for regional encrypted database snapshots stored inside secure archives",
+            "Check e.g. East replication safeguards for regional encrypted database snapshots stored inside secure archives",
+            "Check v2.1 replication safeguards for regional encrypted database snapshots stored inside secure archives",
+            "Check 10.5 replication safeguards for regional encrypted database snapshots stored inside secure archives",
+            "Check C:\\dir\\file.py for regional encrypted database snapshot retention safeguards across secure archives",
+            "Check \"C:\\ops\\Release 2. Backup\\plan.txt\" for regional encrypted database snapshot retention safeguards across archives",
+            "Check \"C:\\ops\\primary archive vs secondary backup\\plan.txt\" for encrypted snapshots",
+            "Check owner's regional backups near 'C:\\ops\\primary archive vs secondary backup\\plan.txt' for encrypted snapshots",
+            "Inspect r\"C:\\ops\\primary archive vs secondary backup\\plan.txt\" for encrypted snapshots",
+            "Inspect r'C:\\ops\\primary archive vs secondary backup\\plan.txt' for encrypted snapshots",
+            "Inspect 'service owner's regional archive vs secondary backup' for encrypted database snapshots",
+            "Inspect the quoted release note 'service owner's regional backup. Continue encrypted database snapshot retention checks' for archives",
+            "Compare VS Code storage policy against regional encrypted database snapshot retention safeguards across archives",
+            "Explain whether the quarterly backup retention policy applies to encrypted database snapshots stored in regional archives",
+        ]
+        for query in no_split:
+            with self.subTest(no_split=query):
+                self.assertEqual(split(query), [])
+        self.assertEqual(split("Compare owner's regional archives vs tenant's encrypted database backups"), [
+            "Compare owner's regional archives", "tenant's encrypted database backups",
+        ])
+        self.assertEqual(split("Compare 'service owner's 6\" archive retention policy' vs 'tenant's 12\" encrypted backup rules'"), [
+            "Compare 'service owner's 6\" archive retention policy'", "'tenant's 12\" encrypted backup rules'",
+        ])
+        self.assertEqual(split('Compare 6" archive retention policy vs "tenant archives vs encrypted backup rules"'), [
+            'Compare 6" archive retention policy', '"tenant archives vs encrypted backup rules"',
+        ])
+        for connector in ("vs.", "VS.", "versus", "vs"):
+            query = f"Alpha storage policy {connector} Beta retention rules"
+            with self.subTest(connector=connector):
+                self.assertEqual(split(query), ["Alpha storage policy", "Beta retention rules"])
+        sentences = [
+            "Alpha storage policy protects regional archives.",
+            "Beta retention rules govern encrypted snapshots.",
+            "Gamma audit schedules preserve quarterly records.",
+        ]
+        self.assertEqual(split(" ".join(sentences)), [sentences[0], " ".join(sentences[1:])])
+        self.assertLessEqual(len(split(" ".join(sentences))), 2)
+
+        atlas = self._build_atlas({
+            "docs/alpha.md": b"Alpha storage policy protects regional archives.\n",
+            "docs/beta.md": b"Beta retention rules govern encrypted snapshots.\n",
+        })
+        query = " ".join(sentences[:2])
+        with mock.patch.object(atlas.encoder, "encode_queries", wraps=atlas.encoder.encode_queries) as encode:
+            atlas.orient(
+                query, subqueries=[query], k=2, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            )
+        self.assertEqual(encode.call_args.args[0], [query])
+
+    def test_v3c_inferred_facets_isolation_and_whole_query_abstention(self) -> None:
+        import numpy as np
+        from atlas.engine import _EnginePinState, _pointer_provenance, _split_natural_subqueries
+
+        atlas = self._build_atlas({
+            "docs/cobalt.md": b"Cobalt storage policy protects regional archives with verified retention controls.\n",
+            "docs/other.md": b"Independent deployment notes describe ordinary scheduling.\n",
+        })
+        query = "Cobalt storage policy protects regional archives. Missing zephyr rules govern encrypted snapshots."
+        self.assertEqual(len(_split_natural_subqueries(query)), 2)
+        real_encode = atlas.encoder.encode_queries
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        real_scores = bm25.scores_bm25f
+        real_center = state.center_vector
+        inferred = set(_split_natural_subqueries(query))
+
+        def center_vector(pin_state, vector):
+            if not np.any(vector):
+                return np.zeros_like(np.asarray(vector, dtype=np.float32))
+            return real_center(vector)
+
+        def strong_whole(texts):
+            whole = np.asarray(real_encode([texts[0]])[0], dtype=np.float32)
+            return np.asarray([whole, *(np.zeros_like(whole) for _ in texts[1:])])
+
+        def strong_scores(text, *args, **kwargs):
+            if text in inferred:
+                return np.zeros(state.n_active, dtype=np.float64)
+            return real_scores(text, *args, **kwargs)
+
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=strong_whole) as encode, \
+                mock.patch.object(_EnginePinState, "center_vector", new=center_vector), \
+                mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
+                mock.patch.object(bm25, "scores_bm25f", side_effect=strong_scores), \
+                mock.patch.object(atlas, "_orient_once", wraps=atlas._orient_once) as once, \
+                mock.patch("atlas.engine._pointer_provenance", wraps=_pointer_provenance) as provenance:
+            strong = atlas.orient(
+                query, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", empty_seed_floor=0.0,
+            )
+        self.assertEqual(once.call_count, 1)
+        self.assertEqual(provenance.call_args.kwargs["query_text"], query)
+        self.assertEqual(len(encode.call_args.args[0]), 3)
+        self.assertIn("evidence_set facets=1", strong.orientation_text)
+        self.assertTrue(strong.pointers)
+        self.assertFalse({"LOW_CONFIDENCE", "PARTIAL_FRONTIER", "UNCOVERED_FACET"} & set(strong.warnings))
+
+        def zero_whole(texts):
+            rows = np.asarray(real_encode(texts), dtype=np.float32)
+            rows[0] = 0.0
+            return rows
+
+        def scores(text, *args, **kwargs):
+            if text == query:
+                return np.zeros(state.n_active, dtype=np.float64)
+            return real_scores(text, *args, **kwargs)
+
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=zero_whole), \
+                mock.patch.object(_EnginePinState, "center_vector", new=center_vector), \
+                mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
+                mock.patch.object(bm25, "scores_bm25f", side_effect=scores), \
+                mock.patch.object(atlas, "_orient_once", wraps=atlas._orient_once) as once:
+            abstained = atlas.orient(
+                query, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            )
+        self.assertEqual(once.call_count, 1)
+        self.assertEqual(abstained.pointers, ())
+        self.assertEqual(abstained.sufficiency_score, 0.0)
+        self.assertGreater(abstained.funnel.route_ms, 0.0)
+        self.assertIn("UNCOVERED_FACET", abstained.warnings)
+
+    def test_v3c_facet_prefix_shared_sha_secret_alias_ties_and_small_k(self) -> None:
+        import numpy as np
+
+        shared = b"Alpha shared policy protects regional archive retention.\n"
+        atlas = self._build_atlas({
+            "z_canonical/shared.md": shared,
+            "a_alias/shared.md": shared,
+            "private_sk-live/shared.md": shared,
+            "beta/policy.md": b"Beta independent deployment controls encrypted snapshots.\n",
+            "gamma/tie.md": b"Gamma tied backfill evidence.\n",
+            "delta/tie.md": b"Delta tied backfill evidence.\n",
+        })
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        query, sub = "Alpha shared policy", "Beta independent deployment"
+
+        def controlled_scores(text):
+            scores = np.zeros(state.n_active, dtype=np.float64)
+            values = (
+                {"shared.md": 100.0, "beta/policy.md": 90.0, "gamma/tie.md": 50.0, "delta/tie.md": 50.0}
+                if text == query else
+                {"shared.md": 1.0, "beta/policy.md": 100.0, "gamma/tie.md": 50.0, "delta/tie.md": 50.0}
+            )
+            for pos, uid_value in enumerate(state.active_ids):
+                sid = state.pointers[int(uid_value)].source_id
+                for suffix, value in values.items():
+                    if sid.endswith(suffix):
+                        scores[pos] = value
+            return scores
+
+        real_encode = atlas.encoder.encode_queries
+
+        def zero_encode(texts):
+            return np.zeros_like(np.asarray(real_encode(texts), dtype=np.float32))
+
+        outputs = {}
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=zero_encode), \
+                mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
+                mock.patch.object(bm25, "scores_bm25f", side_effect=controlled_scores):
+            for k in (1, 2, 3):
+                outputs[k] = atlas.orient(
+                    query, subqueries=[sub], k=k, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+                )
+            repeated = atlas.orient(
+                query, subqueries=[sub], k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+            )
+        self.assertEqual([p.source_id for p in outputs[1].pointers], ["z_canonical/shared.md"])
+        self.assertEqual([p.source_id for p in outputs[2].pointers], ["z_canonical/shared.md", "beta/policy.md"])
+        self.assertEqual(
+            [p.source_id for p in outputs[3].pointers],
+            ["z_canonical/shared.md", "beta/policy.md", "gamma/tie.md"],
+        )
+        self.assertEqual(outputs[3].pointers, repeated.pointers)
+        for result in outputs.values():
+            self.assertEqual(len({p.sha256 for p in result.pointers}), len(result.pointers))
+            self.assertFalse(any("sk-live" in p.source_id for p in result.pointers))
+            self.assertFalse(any("sk-live" in s for siblings in result.sibling_sources for s in siblings))
+
+    def test_v3c_inferred_dedup_hop2_stays_after_backfill(self) -> None:
+        from atlas import engine as engine_module
+
+        files = {
+            f"decoys/note_{i:02d}.md": (
+                f"Subsystem{i:02d} settlement throughput benchmark record alpha_group_{i % 5} topic_{i * 7}."
+            ).encode()
+            for i in range(25)
+        }
+        files["registry/alpha.md"] = b"Project AlphaX9 routes all traffic through BridgeKestrel9.\n"
+        files["rules/kestrel.md"] = b"Engine BridgeKestrel9 permits 750 units per minute.\n"
+        files["rules/inferred_primary.md"] = b"Regional archives preserve encrypted snapshots under quarterly retention schedules.\n"
+        files["rules/inferred_backfill.md"] = b"Xylophone quartz calculus filler supplies unique navigation terminology.\n"
+        files["whole_a/filler.md"] = b"Project AlphaX9 settlement throughput has unique cobalt routing evidence.\n"
+        files["whole_b/filler.md"] = b"Project AlphaX9 settlement throughput has distinct garnet archive evidence.\n"
+        atlas = self._build_atlas(files)
+        query = (
+            "What settlement throughput applies to Project AlphaX9? "
+            "Regional archives preserve encrypted snapshots under quarterly retention schedules."
+        )
+        import numpy as np
+        from atlas.engine import _EnginePinState, _split_natural_subqueries
+
+        real_encode = atlas.encoder.encode_queries
+        seed_vec = real_encode(["What settlement throughput applies to Project AlphaX9?"])[0]
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        real_scores = bm25.scores_bm25f
+        real_center = state.center_vector
+        inferred = set(_split_natural_subqueries(query))
+
+        def controlled_encode(texts):
+            if texts[0] == query:
+                return np.asarray([seed_vec, *(np.zeros_like(seed_vec) for _ in texts[1:])])
+            return real_encode(texts)
+
+        def controlled_scores(text, *args, **kwargs):
+            if text == query or text in inferred:
+                scores = np.zeros(state.n_active, dtype=np.float64)
+                values = (
+                    {"registry/alpha.md": 100.0, "whole_a/filler.md": 0.01, "whole_b/filler.md": 0.009}
+                    if text == query else
+                    {"rules/inferred_primary.md": 100.0, "rules/inferred_backfill.md": 1e-9}
+                )
+                for pos, uid_value in enumerate(state.active_ids):
+                    sid = state.pointers[int(uid_value)].source_id
+                    if sid in values:
+                        scores[pos] = values[sid]
+                return scores
+            return real_scores(text, *args, **kwargs)
+
+        def center_vector(pin_state, vector):
+            if not np.any(vector):
+                return np.zeros_like(np.asarray(vector, dtype=np.float32))
+            return real_center(vector)
+
+        import inspect
+        params = inspect.signature(engine_module.Atlas.orient).parameters
+        orient_kw = {name: params[name].default for name in (
+            "n_seeds", "steps", "alpha", "frontier_cap", "edge_budget", "transport_quota",
+            "empty_seed_floor", "drop_warn_threshold", "center_multivec",
+        )}
+        orient_kw["steps"] = 0
+        empty_requested = "zzzzemptyrequestedfacet"
+        inferred_text = _split_natural_subqueries(query)[0]
+        vecs = controlled_encode([query, empty_requested, inferred_text])
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=controlled_encode), \
+                mock.patch.object(_EnginePinState, "center_vector", new=center_vector), \
+                mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
+                mock.patch.object(bm25, "scores_bm25f", side_effect=controlled_scores), \
+                mock.patch.object(engine_module, "_revision_veto", wraps=engine_module._revision_veto) as veto:
+            result = atlas._evidence_once(
+                query, [empty_requested], vecs, state, k=5, hybrid_bm25=True,
+                folder_diversity=False, max_per_source=1, residual=False, orient_kw=orient_kw,
+                inferred_facets=[inferred_text], q_anchor=vecs[0], sig_2hop=True,
+                hop1_seeds=2, hop2_quota=1, sig_terms=8, dedup_revisions=True, fusion_mode="tail_lift",
+            )
+        self.assertIn("evidence_set facets=2", result.orientation_text)
+        self.assertTrue(veto.call_args_list)
+        self.assertTrue(all(inferred_text not in call.args[1] for call in veto.call_args_list))
+        sources = {p.source_id for p in result.pointers}
+        self.assertIn("rules/inferred_primary.md", sources)
+        self.assertNotIn("rules/inferred_backfill.md", sources)
+        self.assertTrue(sources & {"whole_a/filler.md", "whole_b/filler.md"})
+        hop2_indices = [i for i, role in enumerate(result.pointer_roles) if role == "hop2"]
+        self.assertTrue(hop2_indices, (result.funnel.latent_clue, result.funnel.hop2_added,
+                                      list(zip((p.source_id for p in result.pointers), result.pointer_roles))))
+        self.assertGreater(min(hop2_indices), max(
+            (i for i, role in enumerate(result.pointer_roles) if role != "hop2"), default=-1,
+        ))
+        self.assertEqual(result.pointer_roles[-1], "hop2")
+
     def test_bitter_lesson_mcp_is_zero_prescription_and_factual(self) -> None:
         files = {
             "policies/DIFFUSION_SPEND_POLICY_DECISION.md": b"Diffusion training cap is $14.2M.\n",
@@ -2657,7 +2977,22 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertIn("zero live disk reads", desc)
         for forbidden in ("offset=", "never full-Read", "call atlas_orient", "check unlisted", "In Claude Code", "Preserve pointer"):
             self.assertNotIn(forbidden, desc)
-        self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["k", "query"])
+        self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["k", "query", "subqueries"])
+        sub_schema = listed["inputSchema"]["properties"]["subqueries"]
+        self.assertEqual(sub_schema["description"], "Optional distinct sub-queries or aspects of the question (up to 6).")
+        self.assertEqual((sub_schema["minItems"], sub_schema["maxItems"]), (1, mcp_orient.MAX_SUBQUERIES))
+        self.assertNotIn("subqueries_applied", srv.call_orient({
+            "query": "cloud infrastructure", "subqueries": ["diffusion training"],
+        })["structuredContent"])
+        with mock.patch.object(atlas, "orient", wraps=atlas.orient) as forwarded:
+            srv.call_orient({"query": "cloud infrastructure", "subqueries": ["diffusion training"]})
+        self.assertEqual(forwarded.call_args.kwargs["subqueries"], ["diffusion training"])
+        limited = OrientServer(
+            atlas, evidence_set=False, sig_2hop=True, fusion_mode="rrf", bitter_lesson=True,
+        )
+        self.assertFalse(limited.backend.supports_subqueries)
+        limited_listed = limited.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]
+        self.assertEqual(sorted(limited_listed["inputSchema"]["properties"]), ["k", "query"])
 
         out = srv.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
         self.assertFalse(out["isError"])
@@ -2677,16 +3012,114 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
             fusion_mode="tail_lift", bitter_lesson=True, output_style="free_form",
         )
-        out_ff = srv_ff.call_orient({"query": "diffusion", "k": 2})
+        out_ff = srv_ff.call_orient({"query": "diffusion", "k": 2, "subqueries": ["cloud infrastructure"]})
         self.assertIn("orientation_text", out_ff["structuredContent"])
+        self.assertNotIn("subqueries_applied", out_ff["structuredContent"])
 
         srv_po = OrientServer(
             atlas, default_k=1, evidence_set=True, hybrid_bm25=True,
             fusion_mode="tail_lift", bitter_lesson=True, output_style="pointers_only",
         )
-        out_po = srv_po.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
+        out_po = srv_po.call_orient({
+            "query": "cloud infrastructure diffusion", "k": 1, "subqueries": ["storage tiers"],
+        })
         self.assertNotIn("uncovered_terms", out_po["structuredContent"])
         self.assertNotIn("orientation_text", out_po["structuredContent"])
+        self.assertNotIn("subqueries_applied", out_po["structuredContent"])
+        self.assertEqual(set(out_po["structuredContent"]), {"pointers", "snapshot"})
+
+    def test_v3c_hot_bands_never_merge_supplemental_across_primary(self) -> None:
+        atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
+        state, uids = self._span_state(atlas, [(1, 20), (25, 25), (30, 45)])
+        uids = [uids[1], uids[0], uids[2]]
+        bands, _ = self._hot_bands(
+            state, uids, [1.0, 0.20, 0.10], "cobalt quartz granite",
+        )
+        self.assertEqual(bands, ((1, 20), (25, 25), (30, 45)))
+
+    def test_v3c_hot_bands_distant_uncovered_term_and_zero_overlap_v3b_parity(self) -> None:
+        atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
+        state, uids = self._span_state(atlas, [(1, 100), (500, 600), (700, 720)])
+        bands, _ = self._hot_bands(state, uids, [1.0, 0.20, 0.10], "cobalt quartz")
+        v3b, _ = self._hot_bands(state, uids, [1.0, 0.20, 0.10], "cobalt quartz", bm25_enabled=False)
+        self.assertEqual(v3b, ((1, 100),))
+        self.assertEqual(bands, ((1, 100), (500, 600)))
+
+        parity_atlas = self._hot_atlas(["cobalt", "granite"], decoys=2)
+        parity_state, parity_uids = self._span_state(parity_atlas, [(1, 100), (110, 150)])
+        parity, _ = self._hot_bands(parity_state, parity_uids, [1.0, 0.8], "absent")
+        parity_v3b, _ = self._hot_bands(
+            parity_state, parity_uids, [1.0, 0.8], "absent", bm25_enabled=False,
+        )
+        self.assertEqual(parity, ((1, 100), (110, 150)))
+        self.assertEqual(parity, parity_v3b)
+
+    def test_v3c_hot_bands_oversized_credit_clip_and_revision_exclusion(self) -> None:
+        atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
+        state, uids = self._span_state(atlas, [(1, 100), (200, 350), (400, 420)])
+        below, _ = self._hot_bands(state, uids, [1.0, 0.20, 0.10], "cobalt quartz")
+        below_v3b, _ = self._hot_bands(state, uids, [1.0, 0.20, 0.10], "cobalt quartz", bm25_enabled=False)
+        self.assertEqual(below, below_v3b)
+        self.assertEqual(below, ((1, 100),))
+
+        activated_atlas = self._hot_atlas(["cobalt", "quartz", "delta"], decoys=4)
+        activated, active_uids = self._span_state(activated_atlas, [(1, 100), (200, 350), (400, 420)])
+        bands, bm25 = self._hot_bands(activated, active_uids, [1.0, 0.8, 0.1], "cobalt quartz delta")
+        self.assertEqual(bands, ((1, 100), (200, 319), (400, 420)))
+        collapsed = {int(bm25.sha_group[int(activated.id_to_pos[active_uids[1]])])}
+        excluded, _ = self._hot_bands(
+            activated, active_uids, [1.0, 0.8, 0.1], "cobalt quartz delta", collapsed_groups=collapsed,
+        )
+        self.assertEqual(excluded, ((1, 100), (400, 420)))
+        self.assertFalse(any(a == 200 and b == 319 for a, b in excluded))
+
+        clipped_atlas = self._hot_atlas(["primary", "neutral", "quartz", "alpha", "beta"], decoys=5)
+        clipped, clipped_uids = self._span_state(
+            clipped_atlas, [(1, 10), (200, 350), (330, 345), (500, 510), (700, 710)],
+        )
+        post_clip, _ = self._hot_bands(
+            clipped, clipped_uids, [1.0, 0.55, 0.1, 0.9, 0.8], "quartz alpha beta",
+        )
+        post_clip_v3b, _ = self._hot_bands(
+            clipped, clipped_uids, [1.0, 0.55, 0.1, 0.9, 0.8], "quartz alpha beta", bm25_enabled=False,
+        )
+        self.assertEqual(post_clip, ((1, 10), (500, 510), (700, 710)))
+        self.assertEqual(post_clip, post_clip_v3b)
+
+    def test_v3c_hot_bands_single_source_5000_line_ubiquity_guard(self) -> None:
+        atlas = self._hot_atlas(["ubiquitous", "alpha", "ubiquitous", "beta", "ubiquitous", "ubiquitous"], decoys=12)
+        state, uids = self._span_state(atlas, [
+            (1, 100), (201, 300), (1001, 1100), (2001, 2100), (3001, 3100), (4901, 5000),
+        ])
+        scores = [1.0, 0.95, 0.8, 0.9, 0.7, 0.6]
+        bands, bm25 = self._hot_bands(state, uids, scores, "ubiquitous")
+        v3b, _ = self._hot_bands(state, uids, scores, "ubiquitous", bm25_enabled=False)
+        tid = bm25.lookup["ubiquitous"]
+        self.assertLessEqual(int(bm25.df[tid]), max(1, int(0.50 * bm25.n)))
+        self.assertGreater(int(bm25.df[tid]), len(uids) // 2)
+        self.assertEqual(v3b, ((1, 100), (201, 300), (2001, 2100)))
+        self.assertEqual(bands, v3b)
+
+    def test_v3c_hot_bands_weak_zero_primary_bounded_tie_break_and_determinism(self) -> None:
+        atlas = self._hot_atlas(["primary", "alpha", "alpha", "beta"], decoys=4)
+        state, uids = self._span_state(atlas, [(1, 10), (100, 110), (200, 210), (300, 310)])
+        bounded_atlas = self._hot_atlas(["primary", "alpha", "delta", "alpha", "beta"], decoys=4)
+        bounded_state, bounded_uids = self._span_state(
+            bounded_atlas, [(1, 10), (100, 110), (111, 120), (200, 210), (300, 310)],
+        )
+        for primary_score in (0.0, 0.01):
+            with self.subTest(primary_score=primary_score, case="deterministic"):
+                scores = [primary_score, 0.001, 0.001, 0.001]
+                first, _ = self._hot_bands(state, uids, scores, "alpha beta")
+                second, _ = self._hot_bands(state, uids, scores, "alpha beta")
+                self.assertEqual(first, ((1, 10), (100, 110), (300, 310)))
+                self.assertEqual(first, second)
+            with self.subTest(primary_score=primary_score, case="bounded-score"):
+                bands, _ = self._hot_bands(
+                    bounded_state, bounded_uids, [primary_score, 0.01, 0.01, 0.009, 0.002],
+                    "alpha beta delta",
+                )
+                self.assertEqual(bands, ((1, 10), (100, 120), (300, 310)))
 
     def test_v3a_safe_exact_sha_winning_alias_withdrawal_and_secret_group(self) -> None:
         shared = b"Common license grant for redistribution and modification.\n"

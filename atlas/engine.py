@@ -345,6 +345,8 @@ class _EnginePinState:
     # Read-only view of the frozen active-only source census (entries are never mutated in place).
     source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
     _pos_src_idx: np.ndarray | None = None
+    _pos_line_start: np.ndarray | None = None
+    _pos_line_end: np.ndarray | None = None
     _src_names: tuple[str, ...] = ()
     _src_safe_mask: np.ndarray | None = None
     _pos_safe_mask: np.ndarray | None = None
@@ -1023,6 +1025,58 @@ def _split_auto_facets(query: str) -> list[str]:
     return valid if len(valid) >= 2 else []
 
 
+_CLAUSE_STOPS = {
+    "the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "will", "have",
+    "has", "had", "not", "but", "can", "all", "any", "into", "over", "its", "their", "when",
+    "where", "which", "what", "how", "why", "who", "than", "then", "does", "did", "about",
+    "after", "before", "between", "under", "above", "while", "whether",
+}
+_NATURAL_COMPARISON = re.compile(r"(?:\s+(?i:versus|vs\.)\s+|\s+vs\s+)")
+_NATURAL_SENTENCE_BREAK = re.compile(r"[.?]+(?=\s+)")
+_NATURAL_PROTECTED = tuple(re.compile(pattern) for pattern in (
+    r'(?:\b[rR]|(?<!\w))"[^"\n]*"|(?:\b[rR]|(?<!\w))\'(?:[^\'\n]|(?<=\w)\'(?=\w))*\'(?!\w)',
+    r"https?://\S+?(?=[.,?!;:]+(?:\s|$)|\s|$)",
+    r"(?:[A-Za-z]:\\|\.{0,2}/)[^\s.,?!;:]+(?:[./\\][^\s.,?!;:]+)*",
+    r"\b[vV]?\d+(?:\.\d+)+\b",
+    r"(?:\b[A-Za-z]{1,2}\.){2,}",
+))
+
+
+def _valid_clause(text: str) -> bool:
+    return sum(word.lower() not in _CLAUSE_STOPS for word in _CLAUSE_WORD.findall(text)) >= 3
+
+
+def _split_natural_subqueries(query: str) -> list[str]:
+    """Split only explicit comparisons or protected multi-sentence boundaries, at most two clauses."""
+    masked = query
+    for pattern in _NATURAL_PROTECTED:
+        masked = pattern.sub(lambda match: "x" * (match.end() - match.start()), masked)
+    if len(query.split()) >= 6:
+        match = _NATURAL_COMPARISON.search(masked)
+        parts = [query[:match.start()].strip(), query[match.end():].strip()] if match is not None else []
+        if (len(parts) == 2 and all(_valid_clause(part) for part in parts)
+                and parts[0] != parts[1] and all(part != query for part in parts)):
+            return parts
+    if len(query.split()) < 12:
+        return []
+    clauses: list[str] = []
+    start = 0
+    for match in _NATURAL_SENTENCE_BREAK.finditer(masked):
+        clause = query[start:match.end()].strip()
+        if clause and clause not in clauses and _valid_clause(clause):
+            clauses.append(clause)
+        start = match.end()
+    clause = query[start:].strip()
+    if clause and clause not in clauses and _valid_clause(clause):
+        clauses.append(clause)
+    if len(clauses) < 2:
+        return []
+    result = clauses if len(clauses) == 2 else [clauses[0], " ".join(clauses[1:])]
+    if result[0] == result[1] or any(part == query for part in result):
+        return []
+    return result
+
+
 def _tie_pick(scores: Mapping[int, float], srcs: Mapping[int, str],
               mags: Mapping[int, float] | None = None, *, strict_mags: bool = False) -> int | None:
     """Highest score wins; among candidates within 2% of it (and, when `mags` is given, whose dense cosine
@@ -1465,8 +1519,15 @@ def _ensure_cartography(state: _EnginePinState) -> None:
             src_family[src_safe], minlength=len(family_ids),
         ).astype(np.int32, copy=False)
         src_max_line = np.zeros(len(names), dtype=np.int32)
+        pos_line_start = np.zeros(state.n_active, dtype=np.int32)
+        pos_line_end = np.zeros(state.n_active, dtype=np.int32)
         for pos, uid_value in enumerate(state.active_ids):
             ptr = state.pointers[int(uid_value)]
+            ls = int(ptr.line_start) if ptr.line_start is not None else 0
+            le = int(ptr.line_end) if ptr.line_end is not None else 0
+            if ls > 0 and le > 0 and le >= ls:
+                pos_line_start[pos] = ls
+                pos_line_end[pos] = le
             if ptr.line_end is not None:
                 src_idx = int(pos_src[pos])
                 src_max_line[src_idx] = max(int(src_max_line[src_idx]), int(ptr.line_end))
@@ -1485,7 +1546,7 @@ def _ensure_cartography(state: _EnginePinState) -> None:
             1 for sid in state.source_obs if sid not in indexed_names and not _secret_like_path(sid)
         )
         for array in (pos_src, src_safe, pos_safe, src_family, family_safe, src_max_line,
-                      src_pos_idx, src_pos_off):
+                      pos_line_start, pos_line_end, src_pos_idx, src_pos_off):
             array.setflags(write=False)
         object.__setattr__(state, "_src_names", names)
         object.__setattr__(state, "_src_safe_mask", src_safe)
@@ -1493,6 +1554,8 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         object.__setattr__(state, "_src_family_id", src_family)
         object.__setattr__(state, "_family_safe_sizes", family_safe)
         object.__setattr__(state, "_src_max_line", src_max_line)
+        object.__setattr__(state, "_pos_line_start", pos_line_start)
+        object.__setattr__(state, "_pos_line_end", pos_line_end)
         object.__setattr__(state, "_top_safe_folders", top_folders)
         object.__setattr__(state, "_src_pos_off", src_pos_off)
         object.__setattr__(state, "_src_pos_idx", src_pos_idx)
@@ -1560,6 +1623,38 @@ def _merge_hot_intervals(
     for band in merged:
         if not band[3] and int(band[1]) - int(band[0]) + 1 > _HOT_BAND_MAX_LINES:
             band[1] = int(band[0]) + _HOT_BAND_MAX_LINES - 1
+    return merged
+
+
+def _merge_supplemental_bands(
+    intervals: Iterable[tuple[int, int, float, int]],
+    *,
+    primary_range: tuple[int, int],
+) -> list[list[int | float]]:
+    """Merge term-carrying spans without crossing primary_range, dropping clipped-unit credit."""
+    pb0, pb1 = (int(primary_range[0]), int(primary_range[1]))
+    merged: list[list[int | float]] = []
+    contributions: list[list[tuple[int, int, int]]] = []
+    for ls, le, peak, term_mask in sorted(intervals, key=lambda item: (item[0], item[1])):
+        if merged and ls - int(merged[-1][1]) - 1 <= _HOT_BAND_GAP:
+            band = merged[-1]
+            end = max(int(band[1]), int(le))
+            crosses_primary = int(band[1]) < pb0 and ls > pb1
+            if not crosses_primary and (end == int(band[1]) or end - int(band[0]) + 1 <= _HOT_BAND_MAX_LINES):
+                band[1] = end
+                band[2] = max(float(band[2]), float(peak))
+                band[3] = int(band[3]) | int(term_mask)
+                contributions[-1].append((int(ls), int(le), int(term_mask)))
+                continue
+        merged.append([int(ls), int(le), float(peak), int(term_mask)])
+        contributions.append([(int(ls), int(le), int(term_mask))])
+    for band, members in zip(merged, contributions):
+        if int(band[1]) - int(band[0]) + 1 > _HOT_BAND_MAX_LINES:
+            band[1] = int(band[0]) + _HOT_BAND_MAX_LINES - 1
+            band[3] = 0
+            for ls, le, term_mask in members:
+                if ls >= int(band[0]) and le <= int(band[1]):
+                    band[3] = int(band[3]) | term_mask
     return merged
 
 
@@ -1661,14 +1756,85 @@ def _pointer_line_facts(
     hop2_ids: set[int] | None = None,
     hop2_scores: np.ndarray | None = None,
     collapsed_groups: set[int] | None = None,
+    query: str | None = None,
+    bm25: _BinaryBM25 | None = None,
 ) -> tuple[tuple[tuple[tuple[int, int], ...], ...], tuple[int, ...]]:
-    """Merge nearby hot spans per returned pointer, then return bands in line order."""
+    """Return primary and complementary hot bands in line order, with exact V3b fallback."""
     _ensure_cartography(state)
     hop2_ids = hop2_ids or set()
     collapsed_groups = collapsed_groups or set()
     all_bands: list[tuple[tuple[int, int], ...]] = []
     indexed: list[int] = []
     pos_src = state._pos_src_idx
+    q_terms: list[tuple[int, float]] = []
+    if bm25 is not None and query is not None:
+        terms = dict.fromkeys(tokenize_generic(_scrub_secret_spans(query)))
+        eligible_terms: list[tuple[str, int, float]] = []
+        for term in terms:
+            if len(term) < 2 or _secret_like(term) or term not in bm25.lookup:
+                continue
+            tid = int(bm25.lookup[term])
+            eligible_terms.append((term, tid, float(bm25.idf(tid))))
+        eligible_terms.sort(key=lambda item: (-item[2], item[0]))
+        q_terms = [(tid, idf) for _, tid, idf in eligible_terms[:32]]
+    w_list = [weight for _, weight in q_terms]
+    src_cache: dict[
+        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]
+    ] = {}
+    collapsed_arr = np.asarray(sorted(collapsed_groups), dtype=np.int64)
+
+    def source_term_facts(
+        src_idx: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+        if src_idx in src_cache:
+            return src_cache[src_idx]
+        positions = np.asarray(
+            state._src_pos_idx[int(state._src_pos_off[src_idx]) : int(state._src_pos_off[src_idx + 1])],
+            dtype=np.int64,
+        )
+        if collapsed_arr.size:
+            positions = positions[~np.isin(sha_group[positions], collapsed_arr)]
+        ls_arr = state._pos_line_start[positions]
+        le_arr = state._pos_line_end[positions]
+        valid_arr = (ls_arr > 0) & (le_arr >= ls_arr)
+        pos_masks = np.zeros(len(positions), dtype=np.uint32)
+        src_term_hits = [0] * len(q_terms)
+        m = int(positions.size)
+        for i, (tid, _) in enumerate(q_terms):
+            assert bm25 is not None
+            post_i = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            p_len = int(post_i.size)
+            if not m or not p_len:
+                continue
+            if m <= p_len:
+                idx = np.searchsorted(post_i, positions)
+                hit = (idx < p_len) & (post_i[np.minimum(idx, p_len - 1)] == positions)
+                rel_idx = np.flatnonzero(hit)
+                matched = positions[rel_idx]
+            else:
+                idx = np.searchsorted(positions, post_i)
+                hit = (idx < m) & (positions[np.minimum(idx, m - 1)] == post_i)
+                rel_idx = idx[hit]
+                matched = post_i[hit]
+            src_term_hits[i] = int(matched.size)
+            np.bitwise_or.at(pos_masks, rel_idx, np.uint32(1 << i))
+        disc_bitmask = 0
+        for i, (tid, _) in enumerate(q_terms):
+            assert bm25 is not None
+            corpus_ok = int(bm25.df[tid]) <= max(1, int(0.50 * bm25.n))
+            within_ok = m < 4 or src_term_hits[i] <= max(1, m // 2)
+            if corpus_ok and within_ok:
+                disc_bitmask |= 1 << i
+        facts = (positions, ls_arr, le_arr, valid_arr, pos_masks, disc_bitmask)
+        src_cache[src_idx] = facts
+        return facts
+
+    def mask_bits(mask: int):
+        while mask:
+            bit = mask & -mask
+            yield bit.bit_length() - 1
+            mask ^= bit
+
     for ptr, primary_pos in zip(pointers, final_pos):
         primary_pos = int(primary_pos)
         src_idx = int(pos_src[primary_pos])
@@ -1679,37 +1845,81 @@ def _pointer_line_facts(
             continue
         score_lane = hop2_scores if ptr.unit_id in hop2_ids and hop2_scores is not None else lane_scores
         primary_score = float(score_lane[primary_pos])
-        positions = state._src_pos_idx[int(state._src_pos_off[src_idx]) : int(state._src_pos_off[src_idx + 1])]
-        if collapsed_groups:
-            positions = np.asarray(
-                [p for p in positions.tolist() if int(sha_group[p]) not in collapsed_groups], dtype=np.int64,
-            )
+        positions, ls_arr, le_arr, valid_arr, pos_masks, disc_bitmask = source_term_facts(src_idx)
+        sc_arr = np.asarray(score_lane)[positions]
         threshold = 0.50 * primary_score
-        intervals: list[tuple[int, int, float, bool]] = []
         primary_span = (int(ptr.line_start), int(ptr.line_end))
-        for p in positions.tolist():
-            cp = state.pointers[int(state.active_ids[p])]
-            if cp.line_start is None or cp.line_end is None:
-                continue
-            ls, le = int(cp.line_start), int(cp.line_end)
-            if ls <= 0 or le < ls:
-                continue
-            is_primary = p == primary_pos
-            sc = float(score_lane[p])
-            if not is_primary and (primary_score <= 0.0 or sc <= 0.0 or sc < threshold):
-                continue
-            intervals.append((ls, le, sc, is_primary))
-        if not any(is_primary for _, _, _, is_primary in intervals):
+        v3b_sel = valid_arr & (
+            (positions == primary_pos)
+            | ((primary_score > 0.0) & (sc_arr > 0.0) & (sc_arr >= threshold))
+        )
+        intervals = [
+            (int(ls_arr[j]), int(le_arr[j]), float(sc_arr[j]), bool(positions[j] == primary_pos))
+            for j in np.flatnonzero(v3b_sel)
+        ]
+        if not np.any(v3b_sel & (positions == primary_pos)):
             intervals.append((*primary_span, primary_score, True))
-        merged = _merge_hot_intervals(intervals)
-        primary_band = next((band for band in merged if band[3]), None)
+        v3b_merged = _merge_hot_intervals(intervals)
+        primary_band = next((band for band in v3b_merged if band[3]), None)
         if primary_band is None:
             all_bands.append(())
             continue
-        extras = sorted(
-            (band for band in merged if band is not primary_band),
-            key=lambda band: (-float(band[2]), int(band[0]), int(band[1])),
-        )[:2]
+
+        def v3b_fallback() -> tuple[tuple[int, int], ...]:
+            extras = sorted(
+                (band for band in v3b_merged if band is not primary_band),
+                key=lambda band: (-float(band[2]), int(band[0]), int(band[1])),
+            )[:2]
+            chosen = [primary_band, *extras]
+            chosen.sort(key=lambda band: (int(band[0]), int(band[1])))
+            return tuple((int(band[0]), int(band[1])) for band in chosen)
+
+        if bm25 is None or not q_terms:
+            all_bands.append(v3b_fallback())
+            continue
+        pb0, pb1 = int(primary_band[0]), int(primary_band[1])
+        overlap_pb = valid_arr & (ls_arr <= pb1) & (le_arr >= pb0)
+        cand_masks = np.where(
+            (le_arr - ls_arr + 1) > _HOT_BAND_MAX_LINES, np.uint32(0), pos_masks,
+        )
+        disc_vec = (cand_masks & np.uint32(disc_bitmask)) != 0
+        cand_sel = valid_arr & (~overlap_pb) & (positions != primary_pos) & (
+            disc_vec | ((primary_score > 0.0) & (sc_arr >= threshold))
+        )
+        if not np.any(disc_vec[cand_sel]):
+            all_bands.append(v3b_fallback())
+            continue
+        candidates = [
+            (int(ls_arr[j]), int(le_arr[j]), float(sc_arr[j]), int(cand_masks[j]))
+            for j in np.flatnonzero(cand_sel)
+        ]
+        primary_mask = int(np.bitwise_or.reduce(pos_masks[overlap_pb])) if np.any(overlap_pb) else 0
+        term_counts = [1 if primary_mask & (1 << i) else 0 for i in range(len(q_terms))]
+        remaining = _merge_supplemental_bands(candidates, primary_range=(pb0, pb1))
+        if not any(int(band[3]) & disc_bitmask for band in remaining):
+            all_bands.append(v3b_fallback())
+            continue
+        extras: list[list[int | float]] = []
+        min_w = min(w_list)
+        while remaining and len(extras) < 2:
+            ranked: list[tuple[float, float, int, int, list[int | float]]] = []
+            for band in remaining:
+                band_peak = float(band[2])
+                norm_sc = (
+                    band_peak / (band_peak + primary_score)
+                    if primary_score > 0.0 and band_peak > 0.0
+                    else (0.5 if band_peak > 0.0 else 0.0)
+                )
+                # Geometric diminishing-returns for repeated coverage of the same term.
+                gain = sum(
+                    w_list[i] * (0.25 ** term_counts[i]) for i in mask_bits(int(band[3]))
+                ) + 0.10 * min_w * norm_sc
+                ranked.append((gain, band_peak, -int(band[0]), -int(band[1]), band))
+            picked = max(ranked, key=lambda item: item[:4])[4]
+            extras.append(picked)
+            remaining.remove(picked)
+            for i in mask_bits(int(picked[3])):
+                term_counts[i] += 1
         chosen = [primary_band, *extras]
         chosen.sort(key=lambda band: (int(band[0]), int(band[1])))
         all_bands.append(tuple((int(band[0]), int(band[1])) for band in chosen))
@@ -3374,6 +3584,7 @@ class Atlas:
         residual: bool,
         orient_kw: dict[str, Any],
         facets: Sequence[str] | None = None,
+        inferred_facets: Sequence[str] = (),
         q_anchor: np.ndarray | None = None,
         sig_2hop: bool = False,
         hop1_seeds: int = 2,
@@ -3408,7 +3619,8 @@ class Atlas:
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
-        texts = list(facets) if facets else [query, *subqueries]
+        texts = list(facets) if facets else [query, *subqueries, *inferred_facets]
+        requested_count = len(texts) - len(inferred_facets)
         tail_lift = (fusion_mode == "tail_lift") and not lexical_only
         occ_fused_total = np.zeros(state.n_active, dtype=np.float64)
         if tail_lift:
@@ -3510,10 +3722,11 @@ class Atlas:
                     uid: 1.0 / (_RRF_K + rank) for rank, uid in enumerate(ranked, start=1)
                 }))
         else:
+            base_texts = texts[:requested_count] if tail_lift else texts
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
                                   sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos, **orient_kw)
-                for i, t in enumerate(texts)
+                for i, t in enumerate(base_texts)
             ]
             if tail_lift:
                 # Scale-free RSJ surprise unit: log(N + 1) nats = 1 full unique-document bit-cliff,
@@ -3636,7 +3849,10 @@ class Atlas:
                 if lane:
                     origin_dense.update(lane)  # the orthogonal residual is a dense projection
                     lanes.append((None, {u: 1.0 / (_RRF_K + i) for i, u in enumerate(lane, start=1)}))
-        explicit = [f for _, f in lanes[: len(texts)]]  # requested facets (the residual lane is not one)
+        explicit = [f for _, f in lanes[: len(texts)]]
+        requested_explicit = explicit[:requested_count]
+        if inferred_facets and not explicit[0]:
+            lanes = []
         lanes = [(i, f) for i, f in lanes if f]
         if not lanes:
             max_drop = max((float(b.funnel.dropped_mass_total) for b in bases), default=0.0)
@@ -3662,6 +3878,7 @@ class Atlas:
                 warnings=("UNCOVERED_FACET",),
                 funnel=replace(
                     bases[0].funnel, n_active_units=state.n_active, dropped_mass_total=max_drop,
+                    route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0),
                 ),
                 zero_hit_terms=zh_empty,
                 active_source_count=int(state._src_safe_mask.sum()),
@@ -3946,6 +4163,7 @@ class Atlas:
             return _tie_pick(elig, srcs, tie_mags, strict_mags=lexical_only)
 
         explicit_merged = [(fi, m) for fi, m in merged if fi is not None]
+        requested_merged = [(fi, m) for fi, m in explicit_merged if fi < requested_count]
         # General-fill total excludes residual-only units so residual gets at most ONE spare slot total.
         explicit_total: dict[int, float] = defaultdict(float)
         for _, m in explicit_merged:
@@ -3961,12 +4179,14 @@ class Atlas:
             None if tail_lift else prebonus_pos,
             k,
         )
+        facet_winners: list[int] = []
         for fi, m in explicit_merged[: min(k, len(explicit_merged))]:  # one reserved slot per requested facet
             u = best(m, capped=True, penalize=False, mags=mag_f[fi])
             if u is None:
                 u = best(m, capped=False, penalize=False, mags=mag_f[fi])
             if u is not None:
                 take(u)
+                facet_winners.append(u)
         for fi, m in merged:  # the orthogonal residual: at most ONE spare slot, never a requested facet's
             if fi is None and len(selected) < k and (u := best(m, capped=True, penalize=False)) is not None:
                 take(u)
@@ -4331,9 +4551,9 @@ class Atlas:
                         admit(c)
                         hop2_ids.append(c)
                         h2_score[c] = 1.0 / (_RRF_K + rank)
-        if dedup_revisions and len(explicit_merged) >= 2:
+        if dedup_revisions and len(requested_merged) >= 2:
             facet_lanes: dict[int, list[int]] = {}
-            for fi, m in explicit_merged:
+            for fi, m in requested_merged:
                 facet_lanes[fi] = [
                     u for u in sorted(
                         m,
@@ -4344,10 +4564,10 @@ class Atlas:
                     )
                     if u not in chosen and u not in collapsed_members and grp(u) not in collapsed_groups
                 ]
-            lane_pos = {fi: 0 for fi, _ in explicit_merged}
+            lane_pos = {fi: 0 for fi, _ in requested_merged}
             while len(selected) < k:
                 progressed = False
-                for fi, _ in explicit_merged:
+                for fi, _ in requested_merged:
                     lane = facet_lanes[fi]
                     while lane_pos[fi] < len(lane):
                         u = lane[lane_pos[fi]]
@@ -4387,10 +4607,14 @@ class Atlas:
             take(u)  # soft cap: over-cap candidates only fill leftover slots
 
         h2_set = set(hop2_ids)
-        if dedup_revisions and len(explicit_merged) >= 2:
+        if dedup_revisions and len(requested_merged) >= 2:
             final = list(selected)
         elif lexical_only:
             final = sorted(selected, key=lambda u: (-mag_all[u], -total[u], u))
+        elif len(explicit_merged) >= 2 and facet_winners:
+            fw_set = set(facet_winners)
+            rest = sorted((u for u in selected if u not in h2_set and u not in fw_set), key=lambda u: (-total[u], u))
+            final = list(facet_winners) + rest + hop2_ids
         else:
             final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
         base_roles: dict[int, str] = {}
@@ -4645,7 +4869,7 @@ class Atlas:
             (b := _tie_pick(
                 merged_by_facet.get(i, {}), srcs, mag_f[i], strict_mags=lexical_only,
             )) is None or b not in chosen
-            for i in range(len(explicit))
+            for i in range(len(requested_explicit))
         )
 
         def siblings(u: int) -> tuple[str, ...]:
@@ -4666,7 +4890,7 @@ class Atlas:
 
         text = (
             f"Surfaced {len(ptrs)} hash-pinned candidate span(s) across {len({p.source_id for p in ptrs})} "
-            f"source(s) (evidence_set facets={len(explicit)}, identical_copies_collapsed={collapsed}, "
+            f"source(s) (evidence_set facets={requested_count}, identical_copies_collapsed={collapsed}, "
             f"folder_diversity={folder_diversity}): {src_summary}."
         )
         sig_kw: dict[str, Any] = {}
@@ -4704,6 +4928,7 @@ class Atlas:
             hop2_ids=h2_set if tail_lift else set(),
             hop2_scores=h2_fused if tail_lift else h2_score_arr,
             collapsed_groups=collapsed_groups,
+            query=" ".join([query, *subqueries]), bm25=bm25,
         )
         # Legacy extra-span view remains available; compact MCP emits the merged hot bands below.
         by_src_cand: dict[str, list[int]] = defaultdict(list)
@@ -4794,6 +5019,7 @@ class Atlas:
         zero_hit_terms, matched_terms = bm25.query_match_facts(query, final_pos, safe_only=True)
         ptr_hot_bands, ptr_indexed_lines = _pointer_line_facts(
             state, result.pointers, final_pos, lane_scores, bm25.sha_group,
+            query=query, bm25=bm25,
         )
         return replace(
             result,
@@ -4934,6 +5160,11 @@ class Atlas:
         fuse = (hybrid_bm25 or folder_diversity) and not evidence
         k_eff = max(k * 4, 40) if fuse else k
         auto = _split_auto_facets(query) if evidence and not explicit_subs else []  # explicit subqueries win
+        inferred_facets = (
+            _split_natural_subqueries(query)
+            if evidence and fusion_mode == "tail_lift" and not lexical_only and not explicit_subs and not auto
+            else []
+        )
         encode_t0 = time.perf_counter()
         if lexical_only:
             # This branch MUST stay before every encoder call, including a single-facet request.
@@ -4941,8 +5172,10 @@ class Atlas:
             vecs = None
         elif evidence:
             # ONE encode; row 0 is always the WHOLE query (the residual anchor), never only an auto-split clause
-            all_vecs = np.asarray(self.encoder.encode_queries([query, *auto] if auto else [query, *subs]),
-                                  dtype=np.float32)
+            all_vecs = np.asarray(
+                self.encoder.encode_queries([query, *auto] if auto else [query, *subs, *inferred_facets]),
+                dtype=np.float32,
+            )
             q_raw = all_vecs[0]
             vecs = all_vecs[1:] if auto else all_vecs
         else:
@@ -4958,7 +5191,8 @@ class Atlas:
             callback = lambda pin: self._evidence_once(  # noqa: E731
                 query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
-                residual=not lexical_only, orient_kw=orient_kw, facets=auto or None, q_anchor=q_raw,
+                residual=not lexical_only, orient_kw=orient_kw, facets=auto or None,
+                inferred_facets=inferred_facets, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds,
                 hop2_quota=0 if lexical_only else hop2_quota, sig_terms=sig_terms,
                 tail_sources=tail_sources, dedup_revisions=dedup_revisions, csr_tail=csr_tail,

@@ -862,6 +862,12 @@ class OrientServer:
                         },
                         "required": ["query"],
                     }
+                    if getattr(self.backend, "supports_subqueries", False):
+                        schema["properties"]["subqueries"] = {
+                            "type": "array", "minItems": 1, "maxItems": MAX_SUBQUERIES,
+                            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS},
+                            "description": "Optional distinct sub-queries or aspects of the question (up to 6).",
+                        }
                     if self.output_style == "pointers_only":
                         returns_desc = "Returns top-k ranked pointers (source_id, exact line/byte spans, sha256) and snapshot metadata."
                     elif self.output_style == "free_form":
