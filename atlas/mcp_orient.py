@@ -508,6 +508,7 @@ class OrientServer:
             payload["pointer_terms"] = terms
         if census:
             payload["path_census"] = census
+        n_units = int(funnel["n_active_units"]) if "n_active_units" in funnel else int(self.atlas.snapshot._n_active)
         payload.update({
             "partial": partial, "partial_flag": partial,
             "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
@@ -515,7 +516,7 @@ class OrientServer:
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
             "encode_ms": encode_ms,
             "epoch_id": d["epoch_id"], "data_version": d["data_version"],
-            "n_active_units": int(self.atlas.snapshot._n_active), "folder_counts": self.folders,
+            "n_active_units": n_units, "folder_counts": self.folders,
             "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
             "tier1_memory_status": tier1_memory_status,
         })
@@ -526,7 +527,6 @@ class OrientServer:
         if subs:
             payload["subqueries_applied"] = use_subs
         if self.bitter_lesson:
-            n_units = int(funnel.get("n_active_units", int(self.atlas.snapshot._n_active)))
             pin_n_src = getattr(res, "active_source_count", None)
             n_sources = int(pin_n_src) if pin_n_src is not None else sum(
                 1 for u in self.atlas.snapshot.source_to_units.values() if u

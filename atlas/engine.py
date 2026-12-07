@@ -2827,8 +2827,16 @@ class Atlas:
         explicit = [f for _, f in lanes[: len(texts)]]  # requested facets (the residual lane is not one)
         lanes = [(i, f) for i, f in lanes if f]
         if not lanes:
-            return replace(bases[0], query=query, sufficiency_score=min(b.sufficiency_score for b in bases),
-                           warnings=("UNCOVERED_FACET",))
+            max_drop = max((float(b.funnel.dropped_mass_total) for b in bases), default=0.0)
+            return replace(
+                bases[0],
+                query=query,
+                sufficiency_score=min(b.sufficiency_score for b in bases),
+                partial=any(b.partial for b in bases),
+                warnings=("UNCOVERED_FACET",),
+                funnel=replace(bases[0].funnel, dropped_mass_total=max_drop),
+                active_source_count=state.n_active_sources,
+            )
 
         # Exact-SHA256 collapse: one canonical pointer per content hash, chosen deterministically from the
         # FULL active group by greatest source_id (then lowest unit id); identical bytes, so retrieval scores
@@ -3586,6 +3594,7 @@ class Atlas:
             warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=replace(
                 bases[0].funnel,
+                dropped_mass_total=max((float(b.funnel.dropped_mass_total) for b in bases), default=0.0),
                 selected_total=len(final),
                 selected_direct_seeds=sum(r == "direct" for r in roles),
                 selected_diffused_bridges=sum(r == "bridge" for r in roles),

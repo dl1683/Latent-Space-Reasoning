@@ -2590,6 +2590,32 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertNotIn("uncovered_terms", out_po["structuredContent"])
         self.assertNotIn("orientation_text", out_po["structuredContent"])
 
+    def test_evidence_set_aggregates_later_facet_dropped_mass_and_partial(self) -> None:
+        from dataclasses import replace as dc_replace
+        files = {
+            "a.md": b"Alpha policy terms for storage quotas.\n",
+            "b.md": b"Beta deployment checklist for monitoring.\n",
+        }
+        atlas = self._build_atlas(files)
+        orig = atlas._orient_once
+        calls = {"n": 0}
+
+        def fake_orient_once(*args, **kwargs):
+            r = orig(*args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return dc_replace(r, partial=True, funnel=dc_replace(r.funnel, dropped_mass_total=0.015))
+            return r
+
+        atlas._orient_once = fake_orient_once  # type: ignore[method-assign]
+        res = atlas.orient(
+            "Alpha policy", subqueries=["Beta deployment"], k=2,
+            evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift",
+        )
+        self.assertTrue(res.partial)
+        self.assertAlmostEqual(res.funnel.dropped_mass_total, 0.015, places=6)
+        self.assertIn("PARTIAL_FRONTIER", res.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()
