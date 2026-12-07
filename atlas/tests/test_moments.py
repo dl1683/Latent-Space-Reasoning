@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+import warnings
 
 import numpy as np
 
@@ -33,6 +34,56 @@ class FixedPositiveRbfMapTests(unittest.TestCase):
         features = feature_map(np.asarray([[0.0, 0.0], [1e6, -1e6]]))
         self.assertEqual(features.shape, (2, 2))
         self.assertTrue(np.all(features > 0.0))
+
+    def test_fit_float32_parity_and_chunked_finite_validation(self) -> None:
+        rng = np.random.default_rng(19)
+        vectors = rng.standard_normal((37, 5), dtype=np.float32)
+        ids = [f"unit-{index}" for index in range(vectors.shape[0])]
+        from_float32 = FixedPositiveRbfMap.fit(
+            vectors, unit_ids=ids, n_features=7, seed=13
+        )
+        from_float64 = FixedPositiveRbfMap.fit(
+            vectors.astype(np.float64), unit_ids=ids, n_features=7, seed=13
+        )
+        np.testing.assert_array_equal(from_float32.anchors, from_float64.anchors)
+        self.assertEqual(from_float32.bandwidth, from_float64.bandwidth)
+
+        for row in (0, 4096):
+            with self.subTest(nonfinite_row=row):
+                invalid = np.zeros((4097, 2), dtype=np.float32)
+                invalid[row, 1] = np.nan
+                with self.assertRaisesRegex(ValueError, "vectors must be finite"):
+                    FixedPositiveRbfMap.fit(invalid)
+
+    def test_fit_chunk_conversion_preserves_float64_validation(self) -> None:
+        vectors = np.asarray(
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 2.0]], dtype=np.float64
+        )
+        ids = ["a", "b", "c", "d"]
+        expected = FixedPositiveRbfMap.fit(vectors, unit_ids=ids, n_features=3, seed=7)
+        for label, converted in (
+            ("strings", vectors.astype(str)),
+            ("objects", vectors.astype(object)),
+        ):
+            with self.subTest(convertible=label):
+                actual = FixedPositiveRbfMap.fit(
+                    converted, unit_ids=ids, n_features=3, seed=7
+                )
+                np.testing.assert_array_equal(actual.anchors, expected.anchors)
+                self.assertEqual(actual.bandwidth, expected.bandwidth)
+
+        with self.assertRaises(ValueError):
+            FixedPositiveRbfMap.fit(np.asarray([["not-a-number", "0"]], dtype=object))
+        mixed = FixedPositiveRbfMap.fit([[True, "2"], [False, "3"]], n_features=2, seed=5)
+        np.testing.assert_array_equal(
+            np.sort(mixed.anchors, axis=0),
+            np.asarray([[0.0, 2.0], [1.0, 3.0]], dtype=np.float64),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            overflow = np.asarray([[np.longdouble("1e4000"), 0]], dtype=np.longdouble)
+            with self.assertRaisesRegex(ValueError, "vectors must be finite"):
+                FixedPositiveRbfMap.fit(overflow)
 
 
 class MomentForestTests(unittest.TestCase):

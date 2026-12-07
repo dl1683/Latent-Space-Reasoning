@@ -5,7 +5,7 @@ from threading import Barrier
 import numpy as np
 
 from atlas.custody import Pin, Publication
-from atlas.snapshot import _sum_rows_f64
+from atlas.snapshot import _sum_rows_f64, _topk_dot_indices
 
 
 class CustodyTests(unittest.TestCase):
@@ -88,6 +88,112 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(rows.read_sizes, [2, 1])
         np.testing.assert_array_equal(_sum_rows_f64(X[:0]), np.zeros(2, dtype=np.float64))
         np.testing.assert_array_equal(_sum_rows_f64(X, []), np.zeros(2, dtype=np.float64))
+
+    def test_topk_dot_indices_tiled_parity_and_compact_storage(self):
+        rng = np.random.default_rng(23)
+        Q = rng.standard_normal((5, 9), dtype=np.float32)
+        Z = rng.standard_normal((43, 9), dtype=np.float32)
+        k_d = 4
+        scores = Q @ Z.T
+        expected = np.argpartition(-scores, k_d - 1, axis=1)[:, :k_d]
+
+        full_idx, full_scores = _topk_dot_indices(Q, Z, k_d, col_block=64)
+        tiled_idx, tiled_scores = _topk_dot_indices(Q, Z, k_d, col_block=7)
+        np.testing.assert_array_equal(full_idx, expected)
+        np.testing.assert_array_equal(
+            full_scores, np.take_along_axis(scores, full_idx, axis=1)
+        )
+        expected_tiled_scores = np.empty_like(tiled_scores)
+        for c0 in range(0, Z.shape[0], 7):
+            c1 = min(c0 + 7, Z.shape[0])
+            block_scores = Q @ Z[c0:c1].T
+            for row in range(Q.shape[0]):
+                for j, col in enumerate(tiled_idx[row]):
+                    if c0 <= col < c1:
+                        expected_tiled_scores[row, j] = block_scores[row, col - c0]
+        np.testing.assert_array_equal(tiled_scores, expected_tiled_scores)
+        for actual_idx, actual_scores in (
+            (full_idx, full_scores),
+            (tiled_idx, tiled_scores),
+        ):
+            self.assertEqual(actual_idx.shape, (Q.shape[0], k_d))
+            self.assertEqual(actual_idx.dtype, np.int64)
+            self.assertIsNone(actual_idx.base)
+            self.assertIsNone(actual_scores.base)
+            for row in actual_idx:
+                self.assertEqual(len(set(row.tolist())), k_d)
+                self.assertTrue(np.all((row >= 0) & (row < Z.shape[0])))
+
+        def deterministic_order(indices):
+            return [
+                sorted(row.tolist(), key=lambda col: (-float(scores[i, col]), col))
+                for i, row in enumerate(indices)
+            ]
+
+        self.assertEqual(deterministic_order(tiled_idx), deterministic_order(expected))
+
+    def test_topk_dot_indices_block_smaller_than_k_and_edge_sizes(self):
+        rng = np.random.default_rng(29)
+        Q = rng.standard_normal((4, 6), dtype=np.float64)
+        Z = rng.standard_normal((11, 6), dtype=np.float64)
+        scores = Q @ Z.T
+        k_d = 5
+
+        full_idx, full_scores = _topk_dot_indices(Q, Z, k_d, col_block=64)
+        tiled_idx, tiled_scores = _topk_dot_indices(Q, Z, k_d, col_block=3)
+        np.testing.assert_array_equal(
+            full_scores, np.take_along_axis(scores, full_idx, axis=1)
+        )
+        expected_tiled_scores = np.empty_like(tiled_scores)
+        for c0 in range(0, Z.shape[0], 3):
+            c1 = min(c0 + 3, Z.shape[0])
+            block_scores = Q @ Z[c0:c1].T
+            for row in range(Q.shape[0]):
+                for j, col in enumerate(tiled_idx[row]):
+                    if c0 <= col < c1:
+                        expected_tiled_scores[row, j] = block_scores[row, col - c0]
+        np.testing.assert_array_equal(tiled_scores, expected_tiled_scores)
+
+        def sorted_pairs(indices, values):
+            return [
+                sorted(zip(row_idx.tolist(), row_values.tolist()))
+                for row_idx, row_values in zip(indices, values)
+            ]
+
+        self.assertEqual(
+            sorted_pairs(tiled_idx, tiled_scores), sorted_pairs(full_idx, full_scores)
+        )
+
+        for empty_k in (0, -2):
+            empty_idx, empty_scores = _topk_dot_indices(
+                Q, Z, empty_k, col_block=3
+            )
+            self.assertEqual(empty_idx.shape, (Q.shape[0], 0))
+            self.assertEqual(empty_scores.shape, (Q.shape[0], 0))
+        all_idx, all_scores = _topk_dot_indices(Q, Z, Z.shape[0], col_block=3)
+        np.testing.assert_array_equal(
+            all_idx,
+            np.broadcast_to(np.arange(Z.shape[0])[None, :], (Q.shape[0], Z.shape[0])),
+        )
+        np.testing.assert_array_equal(all_scores, scores)
+
+    def test_topk_dot_indices_cutoff_ties_are_block_invariant(self):
+        Q = np.ones((2, 1), dtype=np.float64)
+        Z = np.asarray(
+            [[5.0], [4.0], [4.0], [4.0], [3.0], [2.0], [4.0], [1.0], [4.0], [0.0], [4.0]]
+        )
+        scores = Q @ Z.T
+        expected_idx = np.asarray([[0, 1, 2, 3, 6], [0, 1, 2, 3, 6]])
+
+        for col_block in (2, 3, 4, 6, 7, 11, 64):
+            with self.subTest(col_block=col_block):
+                actual_idx, actual_scores = _topk_dot_indices(
+                    Q, Z, 5, col_block=col_block
+                )
+                np.testing.assert_array_equal(actual_idx, expected_idx)
+                np.testing.assert_array_equal(
+                    actual_scores, np.take_along_axis(scores, actual_idx, axis=1)
+                )
 
     def test_two_writers(self):
         old = Pin(0, 0, ())

@@ -570,6 +570,56 @@ class TestSaveReloadParity(unittest.TestCase):
             {t: dict(pl) for t, pl in snap.postings.items()},
         )
 
+    def test_save_term_source_counts_empty_sorted_and_frozen_parity(self) -> None:
+        def read_counts(directory) -> np.ndarray:
+            root = Path(directory)
+            meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            return np.load(
+                root / meta["arrays_dir"] / "term_src_counts.npy", allow_pickle=False
+            )
+
+        enc = HashingEncoder(dim=64, seed=33)
+        empty = AtlasSnapshot.build_from_sources([], enc)
+        with tempfile.TemporaryDirectory() as td:
+            empty.save(td)
+            empty_counts = read_counts(td)
+        self.assertEqual(empty_counts.shape, (0, 3))
+        self.assertEqual(empty_counts.dtype, np.int64)
+
+        snap = AtlasSnapshot.build_from_sources(
+            _corpus(8), enc, min_bytes=20, max_bytes=60, posting_source_cap=3
+        )
+        self.assertGreater(len(snap.active_ids), len(snap.source_to_units))
+        self.assertGreater(len(snap.source_to_units), 1)
+        frozen = snap.freeze()
+        with tempfile.TemporaryDirectory() as td:
+            live_dir = Path(td) / "live"
+            frozen_dir = Path(td) / "frozen"
+            snap.save(live_dir)
+            frozen.save(frozen_dir)
+            live_counts = read_counts(live_dir)
+            frozen_counts = read_counts(frozen_dir)
+
+        expected_counts = {}
+        for uid in frozen.active_ids:
+            sid = int(frozen._p_src[uid])
+            a, b = int(frozen._sig_off[uid]), int(frozen._sig_off[uid + 1])
+            for tid in frozen._sig_tid[a:b].tolist():
+                plist = frozen.postings.get(frozen._vocab[tid])
+                if plist is not None and uid in plist:
+                    key = (tid, sid)
+                    expected_counts[key] = expected_counts.get(key, 0) + 1
+        expected = np.asarray(
+            [
+                (tid, sid, count)
+                for (tid, sid), count in sorted(expected_counts.items())
+            ],
+            dtype=np.int64,
+        ).reshape(len(expected_counts), 3)
+        self.assertGreater(expected.shape[0], 1)
+        np.testing.assert_array_equal(live_counts, expected)
+        np.testing.assert_array_equal(frozen_counts, expected)
+
     def test_readonly_mmap_snapshot_can_stage_add_and_withdraw(self) -> None:
         enc = HashingEncoder(dim=64, seed=34)
         original = AtlasSnapshot.build_from_sources(_corpus(6), enc)

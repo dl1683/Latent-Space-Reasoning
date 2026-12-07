@@ -59,6 +59,79 @@ def _sum_rows_f64(
     return total
 
 
+def _select_topk_row_tiebreak(
+    scores: np.ndarray, col_ids: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return top-k columns, resolving cutoff ties by ascending column index."""
+    local_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k].copy()
+    selected_scores = np.take_along_axis(scores, local_idx, axis=1)
+    selected_cols = np.take_along_axis(col_ids, local_idx, axis=1)
+    kth_values = np.min(selected_scores, axis=1)
+    tie_rows = np.flatnonzero(
+        np.sum(scores >= kth_values[:, None], axis=1) > k
+    )
+    for row in tie_rows:
+        order = np.lexsort((col_ids[row], -scores[row]))[:k]
+        selected_cols[row] = col_ids[row, order]
+        selected_scores[row] = scores[row, order]
+    return selected_cols, selected_scores
+
+
+def _topk_dot_indices(
+    Q: np.ndarray, Z: np.ndarray, k_d: int, col_block: int = 65536
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return top-k dot-product columns and scores with bounded temporary storage."""
+    n_cols = Z.shape[0]
+    if k_d <= 0:
+        return (
+            np.empty((Q.shape[0], 0), dtype=np.int64),
+            np.empty((Q.shape[0], 0), dtype=np.result_type(Q.dtype, Z.dtype)),
+        )
+    if k_d >= n_cols:
+        indices = np.broadcast_to(
+            np.arange(n_cols, dtype=np.int64)[None, :], (Q.shape[0], n_cols)
+        )
+        return indices, Q @ Z.T
+    if n_cols <= col_block:
+        scores = Q @ Z.T
+        col_ids = np.broadcast_to(
+            np.arange(n_cols, dtype=np.int64)[None, :], scores.shape
+        )
+        return _select_topk_row_tiebreak(scores, col_ids, k_d)
+
+    best_scores = np.empty(
+        (Q.shape[0], 0), dtype=np.result_type(Q.dtype, Z.dtype)
+    )
+    best_idx = np.empty((Q.shape[0], 0), dtype=np.int64)
+    for c0 in range(0, n_cols, col_block):
+        c1 = min(c0 + col_block, n_cols)
+        block_scores = Q @ Z[c0:c1].T
+        k_blk = min(k_d, c1 - c0)
+        if k_blk < c1 - c0:
+            col_ids = np.broadcast_to(
+                np.arange(c0, c1, dtype=np.int64)[None, :], block_scores.shape
+            )
+            block_idx, local_scores = _select_topk_row_tiebreak(
+                block_scores, col_ids, k_blk
+            )
+        else:
+            local_idx = np.broadcast_to(
+                np.arange(c1 - c0, dtype=np.int64)[None, :],
+                (Q.shape[0], c1 - c0),
+            )
+            block_idx = local_idx + c0
+            local_scores = block_scores
+        merged_idx = np.concatenate((best_idx, block_idx), axis=1)
+        merged_scores = np.concatenate((best_scores, local_scores), axis=1)
+        if merged_scores.shape[1] > k_d:
+            best_idx, best_scores = _select_topk_row_tiebreak(
+                merged_scores, merged_idx, k_d
+            )
+        else:
+            best_idx, best_scores = merged_idx, merged_scores
+    return best_idx, best_scores
+
+
 # Containers a frozen view shares with the live snapshot that maintain() would
 # otherwise mutate in place below the frozen unit count (copied on first write).
 # Engine pins also require _X rows below _n to remain append-only, never mutated in place.
@@ -1187,12 +1260,8 @@ class AtlasSnapshot:
         for b0 in range(0, len(valid_targets), batch):
             chunk = valid_targets[b0 : b0 + batch]
             Q = Zf[chunk]  # [B, d]
-            S_dense = Q @ Z.T  # [B, n_act]
             k_d = min(self.dense_candidates + 1, n_act)
-            if k_d < n_act:
-                top_idx = np.argpartition(-S_dense, k_d - 1, axis=1)[:, :k_d]
-            else:
-                top_idx = np.broadcast_to(np.arange(n_act)[None, :], (len(chunk), n_act))
+            top_idx, top_scores = _topk_dot_indices(Q, Z, k_d)
 
             lex_top: list[tuple[np.ndarray, np.ndarray]] = []
             if use_csr:
@@ -1207,7 +1276,8 @@ class AtlasSnapshot:
                 cands: dict[int, tuple[float, float, bool]] = {}
                 # (a) Dense centered candidates
                 cols = top_idx[bi]
-                for v, dsim in zip(active_ids_arr[cols].tolist(), S_dense[bi, cols].tolist()):
+                dense_scores = top_scores[bi]
+                for v, dsim in zip(active_ids_arr[cols].tolist(), dense_scores.tolist()):
                     if v == u:
                         continue
                     cands[v] = (dsim, 0.0, False)
@@ -1222,7 +1292,7 @@ class AtlasSnapshot:
                             dsim, _, adj = cands[v]
                             cands[v] = (dsim, float(lsim), adj)
                         else:
-                            cands[v] = (float(S_dense[bi, col]), float(lsim), False)
+                            cands[v] = (float(Q[bi] @ Z[col]), float(lsim), False)
                 elif b > a:
                     df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
                     lex_acc: dict[int, float] = defaultdict(float)
@@ -1245,7 +1315,7 @@ class AtlasSnapshot:
                                 cands[v] = (dsim, float(lsim), adj)
                             else:
                                 pos_v = int(id_to_pos[v])
-                                dsim = float(S_dense[bi, pos_v]) if pos_v >= 0 else 0.0
+                                dsim = float(Q[bi] @ Z[pos_v]) if pos_v >= 0 else 0.0
                                 cands[v] = (dsim, float(lsim), False)
 
                 # (c) Same-source adjacent units
@@ -1268,7 +1338,7 @@ class AtlasSnapshot:
                                         cands[v] = (dsim, lsim, True)
                                     else:
                                         pos_v = int(id_to_pos[v])
-                                        dsim = float(S_dense[bi, pos_v]) if pos_v >= 0 else 0.0
+                                        dsim = float(Q[bi] @ Z[pos_v]) if pos_v >= 0 else 0.0
                                         cands[v] = (dsim, 0.0, True)
 
                 # Score candidates via pluggable co-inspection scorer & retain top-k
@@ -1413,7 +1483,7 @@ class AtlasSnapshot:
         if snap.enable_moments and n > 0:
             n_feat = min(snap.moment_features, n)
             snap.moment_map = FixedPositiveRbfMap.fit(
-                Z_all.astype(np.float64),
+                Z_all,
                 unit_ids=[str(i) for i in range(n)],
                 n_features=n_feat,
                 seed=20261202 + snap.epoch_id,
@@ -1765,7 +1835,7 @@ class AtlasSnapshot:
         if self.enable_moments:
             n_feat = min(self.moment_features, n)
             self.moment_map = FixedPositiveRbfMap.fit(
-                Z_act.astype(np.float64),
+                Z_act,
                 unit_ids=[str(u) for u in active],
                 n_features=n_feat,
                 seed=20261202 + self.epoch_id,
@@ -1869,24 +1939,32 @@ class AtlasSnapshot:
                     if plist is not None and uid in plist:
                         sig_posted[a + j] = True
 
-            # Per-(term, source) posting counts. Sources are withdrawn whole, so the live
-            # counter always equals the posted entries of active units; deriving it here
-            # keeps save() valid for frozen views, which do not carry the counter.
-            owners = np.repeat(
-                np.arange(n, dtype=np.int64), np.diff(np.asarray(self._sig_off[: n + 1]))
-            )
-            pairs = np.stack(
-                [
-                    np.asarray(self._sig_tid[:n_sig], dtype=np.int64)[sig_posted],
-                    np.asarray(self._p_src[:n], dtype=np.int64)[owners[sig_posted]],
-                ],
-                axis=1,
-            )
-            if pairs.size:
-                uniq, cnt = np.unique(pairs, axis=0, return_counts=True)
-                tc_arr = np.concatenate([uniq, cnt[:, None].astype(np.int64)], axis=1)
-            else:
-                tc_arr = np.zeros((0, 3), dtype=np.int64)
+            # Per-(term, source) posting counts written directly into one pre-sized array,
+            # holding at most one term's distinct sources in temporary memory at a time.
+            p_src = self._p_src[:n]
+            total_tc = 0
+            for term in voc:
+                plist = postings.get(term)
+                if not plist:
+                    continue
+                total_tc += len({int(p_src[uid]) for uid in plist if 0 <= uid < n and act[uid]})
+            tc_arr = np.empty((total_tc, 3), dtype=np.int64)
+            pos = 0
+            for tid, term in enumerate(voc):
+                plist = postings.get(term)
+                if not plist:
+                    continue
+                src_counts: Counter[int] = Counter()
+                for uid in plist:
+                    if 0 <= uid < n and act[uid]:
+                        src_counts[int(p_src[uid])] += 1
+                if src_counts:
+                    sids = sorted(src_counts)
+                    end = pos + len(sids)
+                    tc_arr[pos:end, 0] = tid
+                    tc_arr[pos:end, 1] = sids
+                    tc_arr[pos:end, 2] = [src_counts[sid] for sid in sids]
+                    pos = end
             idf_items = [(save_tid(t), v) for t, v in self.idf_epoch.items()]
 
             arrays: dict[str, np.ndarray] = {

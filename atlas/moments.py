@@ -82,30 +82,35 @@ class FixedPositiveRbfMap:
         the original row order.
         """
 
-        rows = np.asarray(vectors, dtype=np.float64)
-        if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] == 0:
+        if isinstance(vectors, np.ndarray) and np.issubdtype(vectors.dtype, np.floating):
+            arr = vectors
+        else:
+            arr = np.asarray(vectors, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             raise ValueError("vectors must have shape (n_units, input_dim)")
-        if not np.isfinite(rows).all():
-            raise ValueError("vectors must be finite")
+        for start in range(0, arr.shape[0], 4096):
+            chunk = np.asarray(arr[start : start + 4096], dtype=np.float64)
+            if not np.isfinite(chunk).all():
+                raise ValueError("vectors must be finite")
         if n_features <= 0:
             raise ValueError("n_features must be positive")
         if unit_ids is None:
-            ids = [str(index) for index in range(rows.shape[0])]
+            ids = [str(index) for index in range(arr.shape[0])]
         else:
             ids = [str(unit_id) for unit_id in unit_ids]
-            if len(ids) != rows.shape[0]:
+            if len(ids) != arr.shape[0]:
                 raise ValueError("unit_ids length must match vectors")
             if len(set(ids)) != len(ids):
                 raise ValueError("unit_ids must be unique")
 
         ranked = sorted(
-            range(rows.shape[0]),
+            range(arr.shape[0]),
             key=lambda index: hashlib.sha256(
                 f"{seed}\0{ids[index]}".encode("utf-8")
             ).digest(),
         )
-        selected = ranked[: min(n_features, rows.shape[0])]
-        anchors = rows[selected]
+        selected = ranked[: min(n_features, arr.shape[0])]
+        anchors = np.asarray(arr[selected], dtype=np.float64)
 
         if anchors.shape[0] == 1:
             bandwidth = 1.0
