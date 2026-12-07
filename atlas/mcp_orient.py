@@ -131,9 +131,11 @@ class AtlasBackend:
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
+        if self.fusion_mode == "tail_lift" and not self.evidence_set:
+            raise ValueError("fusion_mode='tail_lift' requires evidence_set=True")
         self.name = (
             "tier0_lexical" if self.lexical_only
-            else ("tier0_tail_lift" if self.fusion_mode == "tail_lift"
+            else ("tier0_tail_lift" if (self.fusion_mode == "tail_lift" and self.evidence_set)
                   else ("tier0_signature" if sig_2hop else "tier0_structural"))
         )
 
@@ -531,8 +533,10 @@ class OrientServer:
             n_sources = int(pin_n_src) if pin_n_src is not None else sum(
                 1 for u in self.atlas.snapshot.source_to_units.values() if u
             )
+            matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
+            other_spans_all = list(getattr(res, "pointer_other_spans", ()) or ())
             bl_pointers = []
-            for p in pointers:
+            for idx_p, p in enumerate(pointers):
                 span_bytes = max(0, int(p["byte_end"]) - int(p["byte_start"]))
                 item: dict[str, Any] = {
                     "source_id": p["source_id"],
@@ -545,8 +549,17 @@ class OrientServer:
                 }
                 if "line_start" in p:
                     item["line_start"], item["line_end"] = p["line_start"], p["line_end"]
+                if self.output_style != "pointers_only":
+                    if idx_p < len(matched_all) and matched_all[idx_p]:
+                        item["matched"] = list(matched_all[idx_p])[:6]
+                    if idx_p < len(terms) and terms[idx_p]:
+                        item["terms"] = list(terms[idx_p])[:5]
+                    if idx_p < len(other_spans_all) and other_spans_all[idx_p]:
+                        item["other_spans"] = [[int(a), int(b)] for a, b in other_spans_all[idx_p][:2]]
                 if p.get("sibling_sources"):
                     item["siblings"] = list(p["sibling_sources"])[:3]
+                if idx_p < len(dups) and dups[idx_p]:
+                    item["dup_copies"] = int(dups[idx_p])
                 bl_pointers.append(item)
             bl_payload: dict[str, Any] = {
                 "pointers": bl_pointers,
@@ -560,17 +573,23 @@ class OrientServer:
                     "live_disk": False,
                 },
             }
+            zero_terms = list(getattr(res, "zero_hit_terms", ()) or ())
             uncov = list(getattr(res, "uncovered_terms", ()) or ())
-            if self.output_style != "pointers_only" and uncov:
-                bl_payload["uncovered_terms"] = [
-                    {"term": str(x["term"]), "df": int(x["df"]), "top_sources": list(x.get("top_sources", ()))}
-                    for x in uncov
-                ]
+            if self.output_style != "pointers_only":
+                if zero_terms:
+                    bl_payload["zero_hit_terms"] = zero_terms
+                if uncov:
+                    bl_payload["uncovered_terms"] = [
+                        {"term": str(x["term"]), "df": int(x["df"]), "top_sources": list(x.get("top_sources", ()))}
+                        for x in uncov
+                    ]
             if self.output_style == "free_form":
                 unique_srcs = list(dict.fromkeys(p["source_id"] for p in bl_pointers))
                 fact_bits = [f"{len(bl_pointers)} spans across {len(unique_srcs)} files in snapshot e{d['epoch_id']}.v{d['data_version']}"]
+                if zero_terms:
+                    fact_bits.append(f"{len(zero_terms)} query term(s) have 0 hits in snapshot")
                 if uncov:
-                    fact_bits.append(f"{len(uncov)} high-IDF query term(s) absent from top-k")
+                    fact_bits.append(f"{len(uncov)} rare query term(s) absent from top-k")
                 if partial:
                     fact_bits.append("partial frontier")
                 bl_payload["orientation_text"] = "; ".join(fact_bits) + "."
@@ -693,21 +712,29 @@ class OrientServer:
                         "required": ["query"],
                     }
                     if self.output_style == "pointers_only":
-                        returns_desc = "Returns top-k hash-pinned source spans and snapshot metadata."
+                        returns_desc = "Returns top-k ranked pointers (source_id, line_start/line_end, byte span, sha256, siblings) and snapshot metadata."
                     elif self.output_style == "free_form":
                         returns_desc = (
-                            "Returns top-k hash-pinned source spans, corpus-index facts "
-                            "(uncovered rare query terms, sibling copies), and a brief factual orientation note."
+                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched & signature terms, "
+                            "additional high-scoring line spans in long files, siblings), corpus-index facts (zero-hit & uncovered rare query terms), "
+                            "and a brief factual summary."
                         )
                     else:
                         returns_desc = (
-                            "Returns top-k hash-pinned source spans and corpus-index facts "
-                            "(uncovered rare query terms, sibling copies)."
+                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched & signature terms, "
+                            "additional high-scoring line spans in long files, siblings) and corpus-index facts (zero-hit & uncovered rare query terms)."
                         )
+                    from .engine import _secret_like_path
+                    live_dirs = folder_counts(
+                        sid for sid, units in snap.source_to_units.items()
+                        if units and not _secret_like_path(sid)
+                    )
+                    top_dirs = ", ".join(list(live_dirs.keys())[:6]) if live_dirs else "corpus root"
+                    hop_clause = " + 2-hop" if self.sig_2hop else ""
                     desc = (
-                        f"Read-only local latent snapshot ({n_sources} files, {n_units} spans, "
-                        f"epoch {int(snap.epoch_id)}.v{int(snap.data_version)}; zero live disk reads). "
-                        f"{returns_desc} Non-exhaustive; does not reflect unsaved disk edits."
+                        f"Hybrid semantic + path/body lexical{hop_clause} search over a pre-built local latent snapshot of this corpus "
+                        f"({n_sources} files across {top_dirs}; {n_units} spans; epoch {int(snap.epoch_id)}.v{int(snap.data_version)}; zero live disk reads). "
+                        f"{returns_desc} Contains no raw file text; non-exhaustive (top-k only); does not reflect unsaved disk edits."
                     )
                     result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
                 else:
@@ -1029,6 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
     if args.tail_sources < 0:
         ap.error("--tail-sources must be >= 0")
+    if args.fusion_mode == "tail_lift" and not args.evidence_set:
+        ap.error("--fusion-mode tail_lift requires --evidence-set")
     if args.bm25_only and not args.evidence_set:
         ap.error("--bm25-only requires --evidence-set")
     if args.bm25_only and (args.sig_2hop or args.csr_tail or args.backend_factory):
@@ -1094,7 +1123,10 @@ def main(argv: list[str] | None = None) -> int:
         if not args.bm25_only:
             enc.encode_queries(["warmup"])  # pre-warm the encoder
         if args.hybrid_bm25 or args.evidence_set:
-            atlas._bm25_for(atlas.head().payload)  # pre-build the binary BM25 once
+            head_state = atlas.head().payload
+            bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
+            if args.fusion_mode == "tail_lift":
+                bm25_warm._ensure_path_index(head_state)  # prewarm path index before ready announcement
         snap = atlas.snapshot
         ident = {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
                  "snapshot_sha256": snapshot_content_digest(snap),

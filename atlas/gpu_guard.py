@@ -9,6 +9,7 @@ Enforces the local RTX 5090 Laptop safety policy (fail-closed):
 """
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from dataclasses import dataclass
 import math
@@ -158,12 +159,16 @@ class GpuThermalGuard:
         self.max_burst_seconds = float(max_burst_seconds)
         self.poll_interval_s = max(0.25, float(poll_interval_s))
         self.require_ac = bool(require_ac)
-        self.samples: list[GpuTelemetry] = []
         self._max_samples: int = 4096
+        self.samples: deque[GpuTelemetry] = deque(maxlen=self._max_samples)
         self.t_start: float | None = None
         self.cooldown_pauses: int = 0
         self._burst_start_idx: int = 0
         self._burst_cooldown_start: int = 0
+        self._burst_cooldown_final: int | None = None
+        self._burst_active: bool = False
+        self._life_agg: dict[str, Any] = self._new_agg()
+        self._burst_agg: dict[str, Any] = self._new_agg()
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._trip_reason: str | None = None
@@ -179,12 +184,47 @@ class GpuThermalGuard:
                 f"GPU thermal cutoff at {label!r}: {t.temp_c:.1f}C >= {self.max_temp_c:.1f}C."
             )
 
+    @staticmethod
+    def _new_agg() -> dict[str, Any]:
+        return {
+            "count": 0, "gpu_name": "", "start_temp_c": None, "peak_temp_c": -math.inf, "end_temp_c": None,
+            "valid_power_count": 0, "sum_power_w": 0.0, "peak_power_w": -math.inf, "missing_power": 0,
+            "joules": 0.0, "peak_vram_mib": -math.inf, "ac_online": True, "prev": None,
+        }
+
+    @staticmethod
+    def _update_agg(agg: dict[str, Any], t: GpuTelemetry) -> None:
+        if agg["count"] == 0:
+            agg["gpu_name"] = t.name
+            agg["start_temp_c"] = t.temp_c
+        prev: GpuTelemetry | None = agg["prev"]
+        if prev is not None and not prev.power_missing and not t.power_missing:
+            dt = max(0.0, t.timestamp - prev.timestamp)
+            agg["joules"] += 0.5 * (prev.power_w + t.power_w) * dt
+        agg["count"] += 1
+        agg["peak_temp_c"] = max(agg["peak_temp_c"], t.temp_c)
+        agg["end_temp_c"] = t.temp_c
+        if t.power_missing:
+            agg["missing_power"] += 1
+        else:
+            agg["valid_power_count"] += 1
+            agg["sum_power_w"] += t.power_w
+            agg["peak_power_w"] = max(agg["peak_power_w"], t.power_w)
+        agg["peak_vram_mib"] = max(agg["peak_vram_mib"], t.vram_used_mib)
+        if t.ac_online is not True:
+            agg["ac_online"] = False
+        agg["prev"] = t
+
     def _append_sample_locked(self, t: GpuTelemetry) -> None:
+        self._update_agg(self._life_agg, t)
+        if self._burst_active:
+            self._update_agg(self._burst_agg, t)
+        if self.samples.maxlen != self._max_samples:
+            self.samples = deque(self.samples, maxlen=self._max_samples)
+        was_full = len(self.samples) == self._max_samples
         self.samples.append(t)
-        overflow = len(self.samples) - self._max_samples
-        if overflow > 0:
-            del self.samples[:overflow]
-            self._burst_start_idx = max(0, self._burst_start_idx - overflow)
+        if was_full:
+            self._burst_start_idx = max(0, self._burst_start_idx - 1)
 
     def _watchdog_loop(self) -> None:
         while not self._stop_evt.wait(self.poll_interval_s):
@@ -216,6 +256,10 @@ class GpuThermalGuard:
         with self._lock:
             self._burst_start_idx = len(self.samples)
             self._burst_cooldown_start = self.cooldown_pauses
+            self._burst_cooldown_final = None
+            self._burst_active = True
+            self._life_agg["prev"] = None
+            self._burst_agg = self._new_agg()
             self._append_sample_locked(t)
             self._trip_reason = None
         self.t_start = time.perf_counter()
@@ -228,17 +272,23 @@ class GpuThermalGuard:
         """Stop background watchdog cleanly; optionally raise if an in-flight trip occurred."""
         self._stop_evt.set()
         wd = self._watchdog
+        still_alive = False
         if wd is not None:
             wd.join(timeout=5.0)
             if not wd.is_alive():
                 self._watchdog = None
-            elif raise_on_trip:
-                raise RuntimeError("GPU watchdog thread still alive after 5.0s shutdown join (fail-closed).")
-        if raise_on_trip:
-            with self._lock:
-                trip = self._trip_reason
-            if trip is not None:
-                raise RuntimeError(f"Watchdog tripped during burst shutdown: {trip}")
+            else:
+                still_alive = True
+        with self._lock:
+            self._burst_active = False
+            if self._burst_cooldown_final is None:
+                self._burst_cooldown_final = self.cooldown_pauses - self._burst_cooldown_start
+            self._life_agg["prev"] = None
+            trip = self._trip_reason
+        if raise_on_trip and still_alive:
+            raise RuntimeError("GPU watchdog thread still alive after 5.0s shutdown join (fail-closed).")
+        if raise_on_trip and trip is not None:
+            raise RuntimeError(f"Watchdog tripped during burst shutdown: {trip}")
 
     def __enter__(self) -> "GpuThermalGuard":
         self.admit()
@@ -346,15 +396,42 @@ class GpuThermalGuard:
             "ac_online": all(s.ac_online is True for s in samples),
         }
 
+    def _summarize_agg(self, agg: dict[str, Any], cooldown_pauses: int) -> dict[str, Any]:
+        n = int(agg["count"])
+        if n == 0:
+            return {"samples": 0}
+        vc = int(agg["valid_power_count"])
+        mp = int(agg["missing_power"])
+        return {
+            "gpu_index": self.gpu_index,
+            "gpu_name": agg["gpu_name"],
+            "samples": n,
+            "start_temp_c": round(float(agg["start_temp_c"]), 1),
+            "peak_temp_c": round(float(agg["peak_temp_c"]), 1),
+            "end_temp_c": round(float(agg["end_temp_c"]), 1),
+            "mean_power_w": round(float(agg["sum_power_w"]) / vc, 1) if vc else None,
+            "peak_power_w": round(float(agg["peak_power_w"]), 1) if vc else None,
+            "est_gpu_joules": round(float(agg["joules"]), 1) if n >= 2 and mp == 0 else None,
+            "power_missing_samples": mp,
+            "peak_vram_mib": round(float(agg["peak_vram_mib"]), 1),
+            "cooldown_pauses": cooldown_pauses,
+            "ac_online": bool(agg["ac_online"]),
+        }
+
     def burst_summary(self) -> dict[str, Any]:
-        """Telemetry summary strictly for the most recent admit()..stop() burst."""
+        """Telemetry summary strictly for the most recent admit()..stop() burst (O(1) lossless aggregates)."""
         with self._lock:
-            samples = list(self.samples[self._burst_start_idx :])
-            pauses = self.cooldown_pauses - self._burst_cooldown_start
-        return self._summarize_samples(samples, pauses)
+            agg = dict(self._burst_agg)
+            pauses = (
+                self._burst_cooldown_final
+                if self._burst_cooldown_final is not None
+                else (self.cooldown_pauses - self._burst_cooldown_start)
+            )
+        return self._summarize_agg(agg, pauses)
 
     def summary(self) -> dict[str, Any]:
+        """Lifetime telemetry summary across all samples (O(1) lossless aggregates, never loses evicted peaks)."""
         with self._lock:
-            samples = list(self.samples)
+            agg = dict(self._life_agg)
             pauses = self.cooldown_pauses
-        return self._summarize_samples(samples, pauses)
+        return self._summarize_agg(agg, pauses)

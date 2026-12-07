@@ -2616,6 +2616,63 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertAlmostEqual(res.funnel.dropped_mass_total, 0.015, places=6)
         self.assertIn("PARTIAL_FRONTIER", res.warnings)
 
+    def test_v2_triage_facts_credential_siblings_pin_gc_and_gpu_agg(self) -> None:
+        import gc, weakref
+        from atlas.gpu_guard import GpuTelemetry, GpuThermalGuard
+
+        # 1. Fail-closed fusion_mode=tail_lift without evidence_set
+        atlas = self._build_atlas({
+            "docs/a.md": b"Quarterly revenue policy and deferred backlog schedule.\n",
+            "docs/report_sk-live-example.md": b"Quarterly revenue policy and deferred backlog schedule.\n",
+        })
+        with self.assertRaises(ValueError):
+            OrientServer(atlas, evidence_set=False, fusion_mode="tail_lift")
+
+        # 2. Credential-bearing exact-SHA sibling must NEVER appear in siblings[]
+        srv = OrientServer(
+            atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
+            fusion_mode="tail_lift", bitter_lesson=True, output_style="compact_facts",
+        )
+        out = srv.call_orient({"query": "revenue RpoMissingToken99", "k": 2})
+        sc = out["structuredContent"]
+        self.assertEqual(sc["pointers"][0]["source_id"], "docs/a.md")
+        self.assertIn("rpomissingtoken99", sc.get("zero_hit_terms", []))
+        self.assertTrue(sc["pointers"][0].get("matched"))
+        for ptr in sc["pointers"]:
+            for sib in ptr.get("siblings", []):
+                self.assertNotIn("sk-live", sib)
+        listed_desc = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]["description"]
+        self.assertNotIn("2-hop", listed_desc)
+        self.assertNotIn("sk-live", listed_desc)
+
+        # 3. Weak-ref pin cache releases obsolete pin generation after maintain()
+        old_state = atlas.head().payload
+        _ = atlas._bm25_for(old_state)
+        old_ref = weakref.ref(old_state)
+        del old_state
+        atlas.maintain(add_or_edit_sources=[("docs/c.md", b"Fresh maintenance document.\n")])
+        gc.collect()
+        self.assertIsNone(old_ref(), "Obsolete _EnginePinState must not be strongly retained by pin cache")
+
+        # 4. O(1) lifetime GPU guard aggregates preserve evicted peak temp & missing-power flag
+        guard = GpuThermalGuard()
+        guard._max_samples = 4
+        with guard._lock:
+            guard._append_sample_locked(GpuTelemetry(
+                timestamp=1.0, gpu_index=0, name="TestGPU", temp_c=73.0, power_w=0.0,
+                vram_used_mib=1000.0, vram_total_mib=24000.0, ac_online=True, power_missing=True,
+            ))
+            for i in range(6):
+                guard._append_sample_locked(GpuTelemetry(
+                    timestamp=2.0 + i, gpu_index=0, name="TestGPU", temp_c=60.0, power_w=100.0,
+                    vram_used_mib=1000.0, vram_total_mib=24000.0, ac_online=True, power_missing=False,
+                ))
+        summ = guard.summary()
+        self.assertEqual(summ["samples"], 7)
+        self.assertEqual(summ["peak_temp_c"], 73.0)
+        self.assertEqual(summ["power_missing_samples"], 1)
+        self.assertIsNone(summ["est_gpu_joules"])
+
 
 if __name__ == "__main__":
     unittest.main()
