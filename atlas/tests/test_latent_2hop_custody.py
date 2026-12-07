@@ -1117,17 +1117,25 @@ class CliTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.main(["maintain", str(atl), "--kv-dir", str(Path(d) / "elsewhere")])
 
-            # In-place rebuild without Tier-1 flags: replaced bindings are revoked before Tier 0 saves.
+            # In-place rebuild without Tier-1 flags: replaced bindings are revoked inside save()
+            # under the Tier-0 writer lock before the manifest swap commits.
             pin2 = KvBankStore.open_existing(kv).head()
             rf = [k for k, e in pin2.manifest.units.items() if e.source_id == "misc/recipes.txt"]
             (corpus / "misc/recipes.txt").write_text("Entirely different recipe text. " * 8, encoding="utf-8")
             order: list[str] = []
             real_save, real_revoke = Atlas.save, cli.revoke_tier1
-            with mock.patch.object(Atlas, "save", lambda s, p: (order.append("save"), real_save(s, p))[1]), \
+
+            def _tracked_save(s, p, **kw):
+                order.append("save_enter")
+                out = real_save(s, p, **kw)
+                order.append("save_exit")
+                return out
+
+            with mock.patch.object(Atlas, "save", _tracked_save), \
                     mock.patch.object(cli, "revoke_tier1",
                                       lambda *a, **kw: (order.append("revoke"), real_revoke(*a, **kw))[1]):
                 built = self._run(["build", str(corpus), "--out", str(atl)])
-            self.assertEqual(order, ["revoke", "save"])
+            self.assertEqual(order, ["save_enter", "revoke", "save_exit"])
             self.assertNotIn("tier1", built)
             with self.assertRaises(BankRevokedError):
                 pin2.load(rf)

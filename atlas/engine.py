@@ -36,7 +36,7 @@ import numpy as np
 
 from .transport import Transport, diffuse, select_candidates
 
-from .chunk import iter_directory_sources, tokenize_generic
+from .chunk import scan_directory_sources, tokenize_generic
 from .custody import Pin, Publication
 from .embed import Encoder, HashingEncoder, is_versioned_encoder_id
 from .kv_reader import (
@@ -53,6 +53,8 @@ from .snapshot import (
     MaintenanceReport,
     Pointer,
     _disk_key,
+    _disk_manifest_token,
+    _manifest_token_from_bytes,
     _save_lock,
     dequantize_multivec,
     effective_df_cap,
@@ -140,6 +142,14 @@ class OrientationResult:
     pointer_hot_bands: tuple[tuple[tuple[int, int], ...], ...] = ()
     pointer_indexed_lines: tuple[int, ...] = ()
     encode_ms: float = 0.0  # initial query encoding plus any hop-2 query encoding
+    # Per-pointer attribution + active-source provenance, joined on the accepted pin only.
+    pointer_lanes: tuple[str, ...] = ()  # "lex" | "dense" | "hybrid" | "hop2"
+    pointer_q_overlap: tuple[int, ...] = ()  # matched indexed body/path query terms
+    pointer_obs: tuple[tuple[int, int] | None, ...] = ()  # (first_observed_v, last_content_change_v)
+    pointer_edited_lines: tuple[tuple[tuple[int, int], ...], ...] = ()  # (span ∪ hot bands) ∩ exact changed lines
+    pointer_delta_status: tuple[str, ...] = ()  # source census delta: "initial" | "exact" | "unknown" | ""
+    n_observed_sources: int | None = None  # safe active sources incl. observed empty files
+    n_indexed_sources: int | None = None  # safe active sources with indexed units
 
     def to_dict(self) -> dict[str, Any]:
         out = self._base_dict()
@@ -181,6 +191,18 @@ class OrientationResult:
             ]
         if self.pointer_indexed_lines:
             out["pointer_indexed_lines"] = [int(n) for n in self.pointer_indexed_lines]
+        if self.pointer_lanes:
+            out["pointer_lanes"] = list(self.pointer_lanes)
+            out["pointer_q_overlap"] = [int(q) for q in self.pointer_q_overlap]
+        if any(o is not None for o in self.pointer_obs):
+            out["pointer_obs"] = [None if o is None else [int(o[0]), int(o[1])] for o in self.pointer_obs]
+        if any(self.pointer_edited_lines):
+            out["pointer_edited_lines"] = [[[int(a), int(b)] for a, b in e] for e in self.pointer_edited_lines]
+        if any(st == "unknown" for st in self.pointer_delta_status):
+            out["pointer_delta_status"] = list(self.pointer_delta_status)
+        if self.n_observed_sources is not None:
+            out["n_observed_sources"] = int(self.n_observed_sources)
+            out["n_indexed_sources"] = int(self.n_indexed_sources or 0)
         return out
 
     def _base_dict(self) -> dict[str, Any]:
@@ -320,6 +342,8 @@ class _EnginePinState:
     src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
     raw_x: np.ndarray | _DeferredRawRows | None = _LazyRawX()
     n_active_sources: int = 0  # pin-consistent distinct active source count, computed once at publish
+    # Read-only view of the frozen active-only source census (entries are never mutated in place).
+    source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
     _pos_src_idx: np.ndarray | None = None
     _src_names: tuple[str, ...] = ()
     _src_safe_mask: np.ndarray | None = None
@@ -327,6 +351,9 @@ class _EnginePinState:
     _src_family_id: np.ndarray | None = None
     _family_safe_sizes: np.ndarray | None = None
     _src_max_line: np.ndarray | None = None
+    _src_pos_off: np.ndarray | None = None  # CSR: active positions grouped by cartography source
+    _src_pos_idx: np.ndarray | None = None
+    _n_observed_safe: int = 0
     _top_safe_folders: tuple[tuple[str, int], ...] = ()
     _carto_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
@@ -1206,6 +1233,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             src_names=frozen._src_names,
             raw_x=raw_x,
             n_active_sources=int(np.unique(p_src[active_ids]).size) if active_ids.size else 0,
+            source_obs=MappingProxyType(frozen.source_census),
         )
 
 
@@ -1262,33 +1290,35 @@ def signature_clue(
     return " ".join(t for t, _ in top)
 
 
-def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str]:
-    """(epoch_id, data_version, encoder_id, arrays_dir) of the Tier-0 manifest in `atlas_dir`."""
-    meta = json.loads((Path(atlas_dir) / "manifest.json").read_text(encoding="utf-8"))
+def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str, str]:
+    """(epoch_id, data_version, encoder_id, manifest token, lineage_id) from ONE manifest read."""
+    raw = (Path(atlas_dir) / "manifest.json").read_bytes()
+    meta = json.loads(raw.decode("utf-8"))
     return (
         int(meta["epoch_id"]),
         int(meta["data_version"]),
         str(meta.get("encoder_id", "")),
-        str(meta.get("arrays_dir", "")),
+        _manifest_token_from_bytes(raw),
+        str(meta.get("lineage_id", "")),
     )
+
+
+def _same_generation(disk_token: str | None, base: str | None) -> bool:
+    """Same committed generation iff the exact manifest-bytes tokens match (format-v1 and
+    format-v2 alike): any manifest edit, metadata-only included, is a new generation."""
+    return bool(disk_token) and bool(base) and disk_token == base
 
 
 def _tier0_disk_matches(
     tier0_dir: str | Path, tier0: tuple[int, int], expected_base: str | None
 ) -> bool:
     """True iff `tier0_dir/manifest.json` matches BOTH `(epoch_id, data_version)` AND the exact
-    committed `arrays_dir` lineage captured at sync start (catches in-place rebuilds & refreshes)."""
+    unified manifest token captured at sync start (catches in-place rebuilds & refreshes)."""
     try:
-        ep, dv, _enc, adir = _manifest_identity(tier0_dir)
+        ep, dv, _enc, token, _lineage = _manifest_identity(tier0_dir)
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    if (ep, dv) != tier0:
-        return False
-    if expected_base is not None and adir != expected_base:
-        return False  # includes a missing/empty arrays_dir
-    if adir and expected_base != adir:
-        return False
-    return True
+    return (ep, dv) == tier0 and expected_base is not None and token == expected_base
 
 
 def _cap_per_source(sources: Iterable[str], limit: int, max_per_source: int) -> list[int]:
@@ -1445,7 +1475,17 @@ def _ensure_cartography(state: _EnginePinState) -> None:
             if safe:
                 folder_counts[_folder_of(sid)] += 1
         top_folders = tuple(sorted(folder_counts.items(), key=lambda item: (-item[1], item[0])))
-        for array in (pos_src, src_safe, pos_safe, src_family, family_safe, src_max_line):
+        # O(N) source -> active-position CSR (stable sort keeps positions ascending per source).
+        src_pos_idx = np.argsort(pos_src, kind="stable").astype(np.int64, copy=False)
+        src_pos_off = np.zeros(len(names) + 1, dtype=np.int64)
+        if pos_src.size:
+            np.cumsum(np.bincount(pos_src, minlength=len(names)), out=src_pos_off[1:])
+        indexed_names = set(names)
+        n_observed = int(src_safe.sum()) + sum(
+            1 for sid in state.source_obs if sid not in indexed_names and not _secret_like_path(sid)
+        )
+        for array in (pos_src, src_safe, pos_safe, src_family, family_safe, src_max_line,
+                      src_pos_idx, src_pos_off):
             array.setflags(write=False)
         object.__setattr__(state, "_src_names", names)
         object.__setattr__(state, "_src_safe_mask", src_safe)
@@ -1454,6 +1494,9 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         object.__setattr__(state, "_family_safe_sizes", family_safe)
         object.__setattr__(state, "_src_max_line", src_max_line)
         object.__setattr__(state, "_top_safe_folders", top_folders)
+        object.__setattr__(state, "_src_pos_off", src_pos_off)
+        object.__setattr__(state, "_src_pos_idx", src_pos_idx)
+        object.__setattr__(state, "_n_observed_safe", n_observed)
         # Publish the initialization-complete sentinel only after every dependent field is ready.
         object.__setattr__(state, "_pos_src_idx", pos_src)
 
@@ -1490,6 +1533,124 @@ def _source_score_tail(
     )
 
 
+_HOT_BAND_GAP = 25
+_HOT_BAND_MAX_LINES = 120
+
+
+def _merge_hot_intervals(
+    intervals: Iterable[tuple[int, int, float, bool]],
+) -> list[list[int | float | bool]]:
+    """Merge (line_start, line_end, score, is_primary) spans within 25 lines into bands.
+
+    A neighbour joins a band only if the band stays <= 120 lines (absorbing a contained span
+    is always allowed). Only a band holding the primary span may exceed 120 lines (the primary
+    span itself is never truncated); a standalone non-primary band is capped to its first 120.
+    """
+    merged: list[list[int | float | bool]] = []
+    for ls, le, score, is_primary in sorted(intervals, key=lambda item: (item[0], item[1])):
+        if merged and ls - int(merged[-1][1]) - 1 <= _HOT_BAND_GAP:
+            band = merged[-1]
+            end = max(int(band[1]), int(le))
+            if end == int(band[1]) or end - int(band[0]) + 1 <= _HOT_BAND_MAX_LINES:
+                band[1] = end
+                band[2] = max(float(band[2]), float(score))
+                band[3] = bool(band[3]) or bool(is_primary)
+                continue
+        merged.append([int(ls), int(le), float(score), bool(is_primary)])
+    for band in merged:
+        if not band[3] and int(band[1]) - int(band[0]) + 1 > _HOT_BAND_MAX_LINES:
+            band[1] = int(band[0]) + _HOT_BAND_MAX_LINES - 1
+    return merged
+
+
+def _role_lane(role: str, *, lexical_only: bool) -> str:
+    """Lane for a pointer whose route carries no per-pointer admission origin (plain dense /
+    graph orient, sig-2hop, deep): hop-2 and graph-diffused bridges were reached by a hop."""
+    if role in ("hop2", "bridge"):
+        return "hop2"
+    return "lex" if lexical_only else "dense"
+
+
+def _origin_lane(lex: bool, dense: bool, graph: bool = False) -> str:
+    """Admission origin -> lane: both retrieval lanes = "hybrid"; graph-hop only = "hop2"."""
+    if lex and (dense or graph):
+        return "hybrid"
+    if lex:
+        return "lex"
+    if dense:
+        return "dense"
+    return "hop2" if graph else "dense"
+
+
+def _clip_intervals(
+    intervals: Iterable[Sequence[int]], spans: Iterable[tuple[int, int]],
+) -> tuple[tuple[int, int], ...]:
+    """Sorted, merged intersection of changed-line intervals with the given line spans."""
+    cut = sorted(
+        (max(int(a), s0), min(int(b), s1))
+        for a, b in intervals for s0, s1 in spans if int(a) <= s1 and int(b) >= s0
+    )
+    out: list[list[int]] = []
+    for a, b in cut:
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return tuple((a, b) for a, b in out)
+
+
+def _pointer_provenance(
+    state: _EnginePinState, result: OrientationResult, bm25: "_BinaryBM25", *,
+    query_text: str, lexical_only: bool,
+) -> OrientationResult:
+    """Join lane attribution, query overlap, and active-source provenance onto an accepted-pin
+    result. Lanes come from the route's own admission origins (`result.pointer_lanes`) when it
+    recorded them; `q_overlap` counts the matched indexed body/path terms of `query_text`
+    (the query plus every applied subquery)."""
+    _ensure_cartography(state)
+    ptrs = result.pointers
+    if len(result.pointer_lanes) == len(ptrs):
+        lanes = list(result.pointer_lanes)
+    else:
+        lanes = [
+            _role_lane(result.pointer_roles[i] if i < len(result.pointer_roles) else "", lexical_only=lexical_only)
+            for i in range(len(ptrs))
+        ]
+    positions = [int(state.id_to_pos[p.unit_id]) for p in ptrs]
+    _, matched = bm25.query_match_facts(query_text, positions, safe_only=True, max_matched_per_pos=None)
+    obs: list[tuple[int, int] | None] = []
+    edited: list[tuple[tuple[int, int], ...]] = []
+    deltas: list[str] = []
+    for i, ptr in enumerate(ptrs):
+        entry = state.source_obs.get(ptr.source_id)
+        o: tuple[int, int] | None = None
+        e: tuple[tuple[int, int], ...] = ()
+        status = ""
+        if entry is not None:
+            status = str(entry["delta_status"])
+            first, last = entry["first_observed_v"], entry["last_content_change_v"]
+            if isinstance(first, int) and isinstance(last, int):
+                o = (first, last)
+            ls, le = int(ptr.line_start or 0), int(ptr.line_end or 0)
+            if status == "exact" and 0 < ls <= le:
+                bands = result.pointer_hot_bands[i] if i < len(result.pointer_hot_bands) else ()
+                spans = [(ls, le), *((int(a), int(b)) for a, b in bands)]
+                e = _clip_intervals(entry["changed_line_intervals"], spans)
+        obs.append(o)
+        edited.append(e)
+        deltas.append(status)
+    return replace(
+        result,
+        pointer_lanes=tuple(lanes),
+        pointer_q_overlap=tuple(len(m) for m in matched),
+        pointer_obs=tuple(obs),
+        pointer_edited_lines=tuple(edited),
+        pointer_delta_status=tuple(deltas),
+        n_observed_sources=int(state._n_observed_safe),
+        n_indexed_sources=int(state._src_safe_mask.sum()),
+    )
+
+
 def _pointer_line_facts(
     state: _EnginePinState,
     pointers: Sequence[Pointer],
@@ -1518,7 +1679,7 @@ def _pointer_line_facts(
             continue
         score_lane = hop2_scores if ptr.unit_id in hop2_ids and hop2_scores is not None else lane_scores
         primary_score = float(score_lane[primary_pos])
-        positions = np.flatnonzero(pos_src == src_idx)
+        positions = state._src_pos_idx[int(state._src_pos_off[src_idx]) : int(state._src_pos_off[src_idx + 1])]
         if collapsed_groups:
             positions = np.asarray(
                 [p for p in positions.tolist() if int(sha_group[p]) not in collapsed_groups], dtype=np.int64,
@@ -1540,15 +1701,7 @@ def _pointer_line_facts(
             intervals.append((ls, le, sc, is_primary))
         if not any(is_primary for _, _, _, is_primary in intervals):
             intervals.append((*primary_span, primary_score, True))
-        intervals.sort(key=lambda item: (item[0], item[1]))
-        merged: list[list[int | float | bool]] = []
-        for ls, le, score, is_primary in intervals:
-            if merged and ls - int(merged[-1][1]) - 1 <= 25:
-                merged[-1][1] = max(int(merged[-1][1]), le)
-                merged[-1][2] = max(float(merged[-1][2]), score)
-                merged[-1][3] = bool(merged[-1][3]) or is_primary
-            else:
-                merged.append([ls, le, score, is_primary])
+        merged = _merge_hot_intervals(intervals)
         primary_band = next((band for band in merged if band[3]), None)
         if primary_band is None:
             all_bands.append(())
@@ -1990,8 +2143,8 @@ class Atlas:
         **snapshot_kwargs: Any,
     ) -> "Atlas":
         enc = encoder or HashingEncoder(dim=256)
-        sources = iter_directory_sources(str(root_dir))
-        snap = AtlasSnapshot.build_from_sources(sources, enc, **snapshot_kwargs)
+        scan = scan_directory_sources(str(root_dir))
+        snap = AtlasSnapshot.build_from_sources(scan.sources, enc, empty_sources=scan.empty, **snapshot_kwargs)
         return cls(snap, enc)
 
     @classmethod
@@ -2023,17 +2176,21 @@ class Atlas:
                 )
             if adir_p.is_relative_to(root_p):
                 exclude_prefix = adir_p.relative_to(root_p).as_posix() + "/"
-        sources = iter_directory_sources(str(root_p))
+        scan = scan_directory_sources(str(root_p))
+        sources, empties = scan.sources, list(scan.empty)
         if exclude_prefix is not None:
             sources = [(sid, data) for sid, data in sources if not sid.startswith(exclude_prefix)]
+            empties = [sid for sid in empties if not sid.startswith(exclude_prefix)]
         if extensions is not None:
             exts = tuple(e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
             sources = [(sid, data) for sid, data in sources if sid.lower().endswith(exts)]
+            empties = [sid for sid in empties if sid.lower().endswith(exts)]
         atlas = cls(encoder=encoder)
-        if sources:
+        if sources or empties:
+            # Observed empty files are recorded exactly as build_directory records them.
             # rotate_epoch freezes IDF, centering, and moments over the first ingest
             # (an empty snapshot has none to inherit).
-            atlas.maintain(add_or_edit_sources=sources, rotate_epoch=True)
+            atlas.maintain(add_or_edit_sources=sources, empty_sources=empties, rotate_epoch=bool(sources))
         if atlas_dir is not None:
             atlas.save(atlas_dir)
         return atlas
@@ -2060,9 +2217,13 @@ class Atlas:
                 raise ValueError(f"Snapshot dim {snap.dim} != profile encoder dim {encoder.dim}")
         return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
 
-    def save(self, atlas_dir: str | Path) -> Path:
+    def save(
+        self, atlas_dir: str | Path, *, before_replace: Callable[[str], None] | None = None,
+    ) -> Path:
+        """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
+        lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation)."""
         with self._maintenance_lock:
-            return self.snapshot.save(atlas_dir)
+            return self.snapshot.save(atlas_dir, before_replace=before_replace)
 
     def _tier1_store(self) -> KvBankStore | None:
         """Attached Tier-1 store, or an existing bank reopened from `kv_dir` (no model needed)."""
@@ -2100,26 +2261,38 @@ class Atlas:
         *,
         add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
+        empty_sources: Iterable[str] = (),
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
         max_subspans: int = 4,
+        persist_dir: str | Path | None = None,
     ) -> MaintenanceReport:
         """Continuously grow, edit, withdraw, enrich, or rotate the Atlas.
 
         With Tier 1 attached (or an existing bank at `kv_dir`), every retired unit's
         `binding_sha256` is durably revoked in Tier 1 after the candidate is fully built and
         BEFORE the new Tier-0 head is published, so a crash in between fails closed.
+
+        `persist_dir` makes the change one transaction: reads are fenced, the candidate is
+        saved (Tier-1 revocation runs under the writer lock after the CAS, before the manifest
+        swap), then the new pin is adopted. A failure before the swap leaves disk and the live
+        head unchanged; an unknown disk outcome keeps reads fenced until `refresh()`.
         """
         with self._maintenance_lock:
             self.last_tier1_revocation = None
             store = self._tier1_store()
+            store_root = getattr(store, "root", None)
+            if persist_dir is not None and store_root is not None and _disk_key(store_root) == _disk_key(persist_dir):
+                # Tier-1 revocation runs under the Tier-0 writer lock: one dir would self-deadlock.
+                raise ValueError("persist_dir must differ from the Tier-1 KV bank directory")
             expected = self._publication.head()
             with self.snapshot._lock:
                 candidate = self.snapshot._fork_mutable()
                 report = candidate._maintain_in_place(
                     add_or_edit_sources=add_or_edit_sources,
                     withdraw_sources=withdraw_sources,
+                    empty_sources=empty_sources,
                     encoder=self.encoder if add_or_edit_sources else None,
                     max_subspans=max_subspans,
                     enrich=enrich,
@@ -2139,7 +2312,10 @@ class Atlas:
                         expected.version + 1,
                         replacement_state,
                     )
-                    if store is not None:
+
+                    def revoke_retired() -> None:
+                        if store is None:
+                            return
                         old_ids = expected.payload.active_ids
                         gone = old_ids[~np.isin(old_ids, replacement_state.active_ids)]
                         if gone.size:
@@ -2151,22 +2327,80 @@ class Atlas:
                                     f"e{report.epoch_id}.v{report.data_version}"
                                 ),
                             )
-                    self._adopt_and_publish(candidate, expected, replacement)
+
+                    if persist_dir is None:
+                        revoke_retired()
+                        self._adopt_and_publish(candidate, expected, replacement)
+                    else:
+                        self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), revoke_retired)
             self._prune_sessions(self._publication.head().version)
         return report
+
+    def _commit_to_disk(
+        self,
+        candidate: AtlasSnapshot,
+        expected: Pin[_EnginePinState],
+        replacement: Pin[_EnginePinState],
+        persist_dir: Path,
+        before_replace: Callable[[], None],
+    ) -> None:
+        """Fence reads, durably save `candidate`, then adopt it (caller holds both locks).
+
+        On failure the fence lifts ONLY when the disk holds exactly the generation the LIVE head
+        mirrors (its persisted token, captured at load/commit time; never a token sampled outside
+        the writer lock). `disk_now != attempted` is never proof the swap did not land: a rival
+        may have published, in which case the disk differs from the live head and reads stay
+        fenced until `refresh()` re-mirrors the disk."""
+        publication = self._publication
+        live_base = self.snapshot.__dict__.get("_disk_bases", {}).get(_disk_key(persist_dir))
+        seq = publication.begin_commit()
+        try:
+            candidate.save(persist_dir, before_replace=lambda _token: before_replace())
+        except BaseException:
+            try:
+                disk_now = _disk_manifest_token(persist_dir)
+            except OSError:  # unreadable: the outcome is unknown, keep the fence
+                disk_unchanged = False
+            else:
+                disk_unchanged = bool(disk_now is not None and live_base is not None and disk_now == live_base)
+            publication.abort_commit(seq, disk_unchanged=disk_unchanged)
+            raise
+        previous_state = self.snapshot.__dict__
+        self.snapshot._adopt_mutable(candidate)
+        try:
+            adopted = publication.finish_commit(expected, replacement, seq)
+        except BaseException:
+            if publication.head() is not replacement:
+                self.snapshot.__dict__ = previous_state
+            raise
+        if not adopted:
+            self.snapshot.__dict__ = previous_state
+            raise RuntimeError(
+                "Atlas publication head changed during a disk commit; reads stay fenced until refresh()"
+            )
+        with self._bm25_lock:
+            self._bm25_cache = None
+            self._paths_cache = None
 
     def _adopt_and_publish(
         self,
         candidate: AtlasSnapshot,
         expected: Pin[_EnginePinState],
         replacement: Pin[_EnginePinState],
+        *,
+        allow_epoch_jump: bool = False,
+        allow_lineage_reset: bool = False,
+        clear_fence: bool = False,
     ) -> None:
         """Adopt `candidate` into the live snapshot and CAS-publish `replacement`; roll the
         snapshot back on any failure. Caller holds `_maintenance_lock` and the snapshot lock."""
         previous_state = self.snapshot.__dict__
         self.snapshot._adopt_mutable(candidate)
         try:
-            published = self._publication.publish(expected, replacement)
+            published = self._publication.publish(
+                expected, replacement, allow_epoch_jump=allow_epoch_jump,
+                allow_lineage_reset=allow_lineage_reset, clear_fence=clear_fence,
+            )
         except BaseException:
             # Only roll back if the CAS did NOT already commit `replacement` as head
             # (prevents post-commit KeyboardInterrupt from desyncing live buffers from head).
@@ -2191,30 +2425,52 @@ class Atlas:
             for sid in stale:
                 self._sessions.pop(sid, None)
 
-    def refresh(self, atlas_dir: str | Path, *, edge_scorer: EdgeScorerFn | None = None) -> bool:
+    def refresh(
+        self,
+        atlas_dir: str | Path,
+        *,
+        edge_scorer: EdgeScorerFn | None = None,
+        allow_epoch_jump: bool = False,
+        allow_lineage_reset: bool = False,
+    ) -> bool:
         """Reader freshness: adopt a newer Tier-0 generation another process saved to `atlas_dir`.
 
-        Returns False (no array reload) when the on-disk `(epoch_id, data_version)` equals the
-        published pin, True after adopting a newer one. Fails closed (`ValueError`) on an
-        encoder mismatch or any version regression. A jump of more than one epoch is refused
-        by `Publication.publish` (non-successor pin) and leaves the reader untouched.
+        Returns False (no array reload) when the on-disk `(epoch_id, data_version)` and committed
+        generation (`_same_generation`) equal the published pin's, True after adopting another
+        generation (a same-version in-place rebuild included). Fails closed (`ValueError`) on an encoder
+        mismatch or any version regression. A jump of more than one epoch is refused
+        (non-successor pin) unless `allow_epoch_jump`; either way failure leaves the reader
+        untouched. Monotonic `(epoch_id, data_version)` is enforced within one build lineage;
+        with `allow_lineage_reset`, a different on-disk `lineage_id` (a fresh in-place rebuild,
+        whose versions restart) is adopted instead of refused. A successful adoption lifts any
+        commit fence (memory now mirrors disk), and so does finding the disk still holding the
+        exact generation the live head mirrors.
         """
         with self._maintenance_lock:
             expected = self._publication.head()
             current = (expected.payload.epoch_id, expected.payload.data_version)
-            enc_id = str(self.encoder.model_id)
-            enc_dim = int(self.encoder.dim)
+            cur_lineage = str(self.snapshot.__dict__.get("lineage_id", ""))
+            lineage_reset = False
+            no_encoder = bool(getattr(self.encoder, "is_no_encoder", False))  # --bm25-only readers
+            enc_id = "" if no_encoder else str(self.encoder.model_id)
+            enc_dim = 0 if no_encoder else int(self.encoder.dim)
             versioned = getattr(self.encoder, "profile", None) is not None
             dkey = _disk_key(Path(atlas_dir))
             cur_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dkey)
 
-            def _check(epoch_id: int, data_version: int, disk_encoder: str, disk_arrays: str) -> bool:
+            def _check(
+                epoch_id: int, data_version: int, disk_encoder: str, disk_token: str, disk_lineage: str,
+            ) -> bool:
+                nonlocal lineage_reset
                 # Versioned profiles (encoder or snapshot) require an exact id; legacy ids may be blank.
                 strict_id = versioned or is_versioned_encoder_id(disk_encoder)
-                if disk_encoder != enc_id and (strict_id or disk_encoder):
+                if not no_encoder and disk_encoder != enc_id and (strict_id or disk_encoder):
                     raise ValueError(
                         f"refresh: {atlas_dir} encoder_id {disk_encoder!r} != attached encoder {enc_id!r}"
                     )
+                if allow_lineage_reset and disk_lineage != cur_lineage:
+                    lineage_reset = True  # a fresh rebuild: its versions restart, adopt it whole
+                    return True
                 if epoch_id < current[0] or data_version < current[1]:
                     raise ValueError(
                         f"refresh: on-disk Tier 0 e{epoch_id}.v{data_version} is older than "
@@ -2222,23 +2478,33 @@ class Atlas:
                     )
                 if (epoch_id, data_version) != current:
                     return True
-                # Same (epoch, data_version): only skip reload if committed snapshot identity matches.
-                return bool(disk_arrays) and disk_arrays != cur_base
+                # Same (epoch, data_version): only skip reload if it is the same committed generation.
+                return bool(disk_token) and not _same_generation(disk_token, cur_base)
 
             if not _check(*_manifest_identity(atlas_dir)):
+                if self._publication.is_fenced:
+                    # The disk holds exactly the generation the live head mirrors: a fenced
+                    # writer whose commit never landed must not stay fenced forever.
+                    self._publication.lift_fence(expected)
                 return False
             fresh = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=self._mmap)
-            if int(fresh.dim) != enc_dim:
+            if not no_encoder and int(fresh.dim) != enc_dim:
                 raise ValueError(f"refresh: {atlas_dir} dim={fresh.dim} != attached encoder dim={enc_dim} (fail-closed)")
             fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
             # A save may land between the manifest read and the load: re-check what was loaded.
-            if not _check(int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base):
+            if not _check(int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base,
+                          str(fresh.__dict__.get("lineage_id", ""))):
+                if self._publication.is_fenced:
+                    self._publication.lift_fence(expected)
                 return False
             replacement_state = _capture_engine_pin(fresh)
             replacement = Pin(replacement_state.epoch_id, expected.version + 1, replacement_state)
             with self.snapshot._lock:
                 fresh._lock = self.snapshot._lock  # adopt as a mutable fork of the live snapshot
-                self._adopt_and_publish(fresh, expected, replacement)
+                self._adopt_and_publish(
+                    fresh, expected, replacement, allow_epoch_jump=allow_epoch_jump,
+                    allow_lineage_reset=lineage_reset, clear_fence=True,
+                )
             self._prune_sessions(replacement.version)
             return True
 
@@ -3045,6 +3311,16 @@ class Atlas:
         ]
         base_roles = {p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)}
         roles = tuple(base_roles.get(u, "direct") for u in final)
+        dense_ids = set(lists[0])
+        lex_ids = set(lists[1]) if len(lists) > 1 else set()
+        fused_lanes = tuple(
+            "hop2" if base_roles.get(u) == "hop2" else _origin_lane(
+                u in lex_ids,
+                u in dense_ids and base_roles.get(u) != "bridge",
+                u in dense_ids and base_roles.get(u) == "bridge",
+            )
+            for u in final
+        )
         final_ptrs = tuple(state.pointers[u] for u in final)
         src_counts = Counter(p.source_id for p in final_ptrs)
         src_summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in src_counts.most_common(6))
@@ -3058,6 +3334,7 @@ class Atlas:
             orientation_text=orient_text,
             pointers=final_ptrs,
             pointer_roles=roles,
+            pointer_lanes=fused_lanes,
             pointer_scores=tuple(fused[u] for u in final),
             path_census=_path_census(state, order),
             funnel=replace(
@@ -3186,6 +3463,13 @@ class Atlas:
         sha_canonical_pos = bm25.sha_canonical_pos if max_per_source is not None else None
         bases: list[OrientationResult] = []
         lanes: list[tuple[int | None, dict[int, float]]] = []  # (facet text index | None=residual, scores)
+        # Per-pointer admission origins (pointer_lanes): which retrieval lane actually admitted a unit.
+        origin_lex: set[int] = set()
+        origin_dense: set[int] = set()
+        origin_graph: set[int] = set()  # graph-diffused bridge of a dense+graph lane (RRF)
+        admit_origin: dict[int, str] = {}  # reserve slots that name their own lane
+        tl_lex_mask = np.zeros(state.n_active, dtype=bool)
+        tl_dense_mask = np.zeros(state.n_active, dtype=bool)
         lexical_scores: list[np.ndarray] = []
         floor = float(orient_kw.get("empty_seed_floor", 0.0))
         if lexical_only:
@@ -3196,6 +3480,7 @@ class Atlas:
                     text, pool, distinct=True, safe_mask=state._pos_safe_mask,
                 )
                 lexical_scores.append(raw_scores)
+                origin_lex.update(int(u) for u in ranked)
                 ptrs = tuple(state.pointers[u] for u in ranked)
                 scores = tuple(float(raw_scores[int(state.id_to_pos[u])]) for u in ranked)
                 bases.append(OrientationResult(
@@ -3248,6 +3533,8 @@ class Atlas:
                         lex_all = np.zeros(state.n_active, dtype=np.float64)
                         z_lex = lex_all
                     fused_all = z_lex + z_dense
+                    tl_lex_mask |= z_lex > 0.0
+                    tl_dense_mask |= z_dense > 0.0
                     fused_facets.append(fused_all)
                     occ_fused_total += fused_all
 
@@ -3286,6 +3573,10 @@ class Atlas:
                             )
                             if state._pos_safe_mask[int(state.id_to_pos[u])]
                         ])
+                        origin_lex.update(lists[1])
+                    base_role = dict(zip((p.unit_id for p in base.pointers), base.pointer_roles))
+                    for u in lists[0]:
+                        (origin_graph if base_role.get(u) == "bridge" else origin_dense).add(u)
                     sc: dict[int, float] = {}
                     for ranked in lists:
                         for rank, uid in enumerate(ranked, start=1):
@@ -3343,6 +3634,7 @@ class Atlas:
                         if len(lane) >= k:
                             break
                 if lane:
+                    origin_dense.update(lane)  # the orthogonal residual is a dense projection
                     lanes.append((None, {u: 1.0 / (_RRF_K + i) for i, u in enumerate(lane, start=1)}))
         explicit = [f for _, f in lanes[: len(texts)]]  # requested facets (the residual lane is not one)
         lanes = [(i, f) for i, f in lanes if f]
@@ -3746,6 +4038,7 @@ class Atlas:
                         explicit_total[best_u] = best_sc
                         total[best_u] = best_sc
                     admit(best_u)
+                    admit_origin[best_u] = "lex"  # rare body/path posting reserve
                     rare_admitted.append(best_u)
                     covered_pos.add(int(state.id_to_pos[best_u]))
                     chosen_groups.add(grp(best_u))
@@ -3791,6 +4084,7 @@ class Atlas:
                         explicit_total[u_d] = sc_d
                         total[u_d] = sc_d
                     admit(u_d)
+                    admit_origin[u_d] = "dense"  # zero-overlap semantic reserve
                     break
 
         if not lexical_only and hybrid_bm25 and k >= 2 and int(orient_kw.get("steps", 0)) > 0:
@@ -4106,6 +4400,26 @@ class Atlas:
         base_roles.update((u, "hop2") for u in hop2_ids)
         roles = tuple(base_roles.get(u, "direct") for u in final)
         ptrs = tuple(state.pointers[u] for u in final)
+        origins: dict[int, set[str]] = defaultdict(set)
+        for tag, members in (("lex", origin_lex), ("dense", origin_dense), ("graph", origin_graph)):
+            for u in members:
+                origins[canon.get(u, u)].add(tag)
+                origins[u].add(tag)
+
+        def lane_of(u: int) -> str:
+            if u in h2_set:
+                return "hop2"
+            if u in admit_origin:
+                return admit_origin[u]
+            if lexical_only:
+                return "lex"
+            o = origins.get(u, set())
+            if tail_lift:  # the fused score's own components at this occurrence
+                pos_u = int(state.id_to_pos[u])
+                return _origin_lane(bool(tl_lex_mask[pos_u]), bool(tl_dense_mask[pos_u]) or "dense" in o)
+            return _origin_lane("lex" in o, "dense" in o, "graph" in o)
+
+        ptr_lanes = tuple(lane_of(u) for u in final)
         candidate_tail: tuple[str, ...] = ()
         if tail_sources > 0 and ptrs:
             excluded_sources = {p.source_id for p in ptrs}
@@ -4419,6 +4733,7 @@ class Atlas:
             orientation_text=text,
             pointers=ptrs,
             pointer_roles=roles,
+            pointer_lanes=ptr_lanes,
             pointer_scores=tuple(h2_score[u] if u in h2_set else total[u] for u in final),
             # weakest requested facet (abstentions included): never the optimistic max
             sufficiency_score=min(b.sufficiency_score for b in bases),
@@ -4741,6 +5056,9 @@ class Atlas:
             return _coverage_honest(OrientationResult(
                 query=query,
                 orientation_text=(
+                    "ORIENTATION_FENCED: a durable disk commit is in progress (or its outcome is "
+                    "not yet reconciled); retry after it completes or after refresh()."
+                    if getattr(read, "fenced", False) else
                     "ORIENTATION_ABORTED: Atlas changed during both pinned attempts; "
                     "retry the query against the current snapshot."
                 ),
@@ -4771,6 +5089,10 @@ class Atlas:
         if not result.active_folder_counts:
             _ensure_cartography(read.pin.payload)
             result = replace(result, active_folder_counts=read.pin.payload._top_safe_folders)
+        result = _pointer_provenance(
+            read.pin.payload, result, self._bm25_for(read.pin.payload),
+            query_text=" ".join([query, *subs]), lexical_only=lexical_only,
+        )
         return _coverage_honest(
             self._finalize_result(result, session_id=session_id, pin_version=read.pin.version)
         )

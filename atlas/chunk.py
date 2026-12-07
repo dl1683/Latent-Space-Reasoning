@@ -188,42 +188,144 @@ def subspan_texts(text: str, max_subspans: int = 4) -> list[str]:
     return out or [t]
 
 
+_IGNORE_DIRS = (
+    ".git",
+    ".blackboard",
+    ".benchmarks",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "data_local",
+)
+
+
+@dataclass(frozen=True)
+class DirectoryScan:
+    """One directory scan, separated so callers never mistake a read error for a deletion.
+
+    sources: authorized readable non-empty files; empty: authorized readable 0-byte files
+    (bytes actually read); excluded: policy-excluded files (oversized / binary) that must be
+    retired if previously active; errors: transient (source_id, message) read failures.
+    """
+
+    sources: list[tuple[str, bytes]]
+    empty: list[str]
+    excluded: list[str]
+    errors: list[tuple[str, str]]
+
+
+def scan_directory_sources(
+    root: str,
+    *,
+    max_file_bytes: int = 2_000_000,
+    ignore_dirs: Iterable[str] = _IGNORE_DIRS,
+    exclude_paths: Iterable[str] = (),
+) -> DirectoryScan:
+    """The ONE canonical corpus scanner (text/code files, no domain filters).
+
+    Fails closed on a missing root (`FileNotFoundError`) or a non-directory root
+    (`NotADirectoryError`), so a typo can never be mistaken for "every file was deleted".
+    Never follows symlinks or Windows junctions (files or directories) nor anything resolving
+    outside the root, prunes `ignore_dirs` names and the
+    absolute `exclude_paths` subtrees BEFORE reading any byte, and classifies every other
+    regular file as a source, an observed empty file, a policy exclusion (oversized /
+    binary: NUL in the first 4 KB), or a transient read error.
+    """
+    import os
+    from pathlib import Path
+
+    root_p = Path(root).resolve()
+    if not root_p.exists():
+        raise FileNotFoundError(f"corpus root {root_p} does not exist")
+    if not root_p.is_dir():
+        raise NotADirectoryError(f"corpus root {root_p} is not a directory")
+    skip = set(ignore_dirs)
+    excludes = tuple(Path(e).resolve() for e in exclude_paths)
+    sources: list[tuple[str, bytes]] = []
+    empty: list[str] = []
+    excluded: list[str] = []
+    errors: list[tuple[str, str]] = []
+
+    def outside_or_link(cand: Path) -> bool:
+        """Symlink, Windows junction, or anything resolving outside the root (fail closed).
+
+        Transient OS errors during `resolve()` are recorded in `errors` so `--sync` protects
+        any active sources under `cand` instead of silently dropping the subtree as deleted.
+        """
+        if os.path.islink(cand) or (hasattr(os.path, "isjunction") and os.path.isjunction(cand)):
+            return True
+        try:
+            return not cand.resolve().is_relative_to(root_p)
+        except OSError as exc:
+            try:
+                rel = cand.relative_to(root_p).as_posix()
+            except ValueError:
+                rel = str(cand)
+            errors.append((rel, str(exc)))
+            return True
+        except (RuntimeError, ValueError):
+            return True
+
+    def on_error(exc: OSError) -> None:
+        name = getattr(exc, "filename", None)
+        try:
+            rel = Path(name).resolve().relative_to(root_p).as_posix() if name else "."
+        except ValueError:
+            rel = str(name)
+        errors.append((rel, str(exc)))
+
+    for dirpath, dirnames, filenames in os.walk(root_p, onerror=on_error, followlinks=False):
+        cur = Path(dirpath)
+        kept = []
+        for d in sorted(dirnames):
+            cand = cur / d
+            if d in skip or outside_or_link(cand):
+                continue
+            if excludes and any(cand == ex or cand.is_relative_to(ex) for ex in excludes):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            fp = cur / fn
+            if outside_or_link(fp) or not fp.is_file():
+                continue
+            rel = fp.relative_to(root_p).as_posix()
+            try:
+                if fp.stat().st_size > max_file_bytes:
+                    excluded.append(rel)
+                    continue
+                raw = fp.read_bytes()
+            except OSError as exc:
+                errors.append((rel, str(exc)))
+                continue
+            if not raw:
+                empty.append(rel)
+            elif len(raw) > max_file_bytes or b"\x00" in raw[:4096]:  # grew past the cap / obvious binary
+                excluded.append(rel)
+            else:
+                sources.append((rel, raw))
+    # Same deterministic order as a sorted recursive glob (platform path ordering).
+    sources.sort(key=lambda item: Path(item[0]))
+    return DirectoryScan(sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors)
+
+
+def unique_sources(pairs: Iterable[tuple[str, bytes]], *, what: str = "sources") -> list[tuple[str, bytes]]:
+    """Collapse byte-identical repeats of a source_id; a conflicting repeat raises ValueError."""
+    out: dict[str, bytes] = {}
+    for sid, data in pairs:
+        prev = out.get(sid)
+        if prev is not None and prev != data:
+            raise ValueError(f"conflicting duplicate source_id {sid!r} in {what}")
+        out.setdefault(sid, data)
+    return list(out.items())
+
+
 def iter_directory_sources(
     root: str,
     *,
     max_file_bytes: int = 2_000_000,
-    ignore_dirs: Iterable[str] = (
-        ".git",
-        ".blackboard",
-        ".benchmarks",
-        "__pycache__",
-        "node_modules",
-        ".venv",
-        "venv",
-        "data_local",
-    ),
+    ignore_dirs: Iterable[str] = _IGNORE_DIRS,
 ) -> list[tuple[str, bytes]]:
-    """Collect readable text/code files under a directory without domain filters."""
-    from pathlib import Path
-
-    root_p = Path(root).resolve()
-    skip = set(ignore_dirs)
-    out: list[tuple[str, bytes]] = []
-    for p in sorted(root_p.rglob("*")):
-        if not p.is_file():
-            continue
-        if any(part in skip for part in p.relative_to(root_p).parts):
-            continue
-        try:
-            size = p.stat().st_size
-            if size == 0 or size > max_file_bytes:
-                continue
-            raw = p.read_bytes()
-        except OSError:
-            continue
-        # Skip obvious binary files (NUL byte in first 4 KB)
-        if b"\x00" in raw[:4096]:
-            continue
-        rel = p.relative_to(root_p).as_posix()
-        out.append((rel, raw))
-    return out
+    """Readable non-empty text/code files under a directory (see `scan_directory_sources`)."""
+    return scan_directory_sources(root, max_file_bytes=max_file_bytes, ignore_dirs=ignore_dirs).sources

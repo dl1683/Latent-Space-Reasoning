@@ -100,6 +100,8 @@ class RpcError(Exception):
 class _NoEncoder:
     """Fail-closed encoder stub for the prompt-matched BM25-only startup mode."""
 
+    is_no_encoder = True  # Atlas.refresh() skips encoder id/dim checks for BM25-only readers
+
     def encode_queries(self, *args: Any, **kwargs: Any) -> Any:
         del args, kwargs
         raise RuntimeError("encoder called in --bm25-only mode")
@@ -233,6 +235,7 @@ class OrientServer:
         fusion_mode: str = "rrf",
         bitter_lesson: bool = False,
         output_style: str = "compact_facts",
+        index_dir: str | Path | None = None,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
@@ -265,10 +268,11 @@ class OrientServer:
         }
         self._restore_run_receipts()
         snap = atlas.snapshot
-        from .engine import _secret_like_path
-        self.folders = folder_counts(
-            sid for sid, u in snap.source_to_units.items() if u and not _secret_like_path(sid)
-        )
+        # Warm disk linearization: an Atlas loaded from disk follows that directory's committed
+        # generations; in-memory atlases (no index dir) never touch the disk.
+        loaded = index_dir if index_dir is not None else getattr(snap, "_loaded_dir", None)
+        self._index_dir = Path(loaded).resolve() if loaded is not None else None
+        self._adopted_disk_token = self._memory_disk_token()
 
     def _restore_run_receipts(self) -> None:
         """Resume this question's aggregate after a server restart; reject a torn JSONL log."""
@@ -410,6 +414,74 @@ class OrientServer:
     def _public_backend_name(self) -> str:
         return "tier0_structural" if getattr(self.backend, "lexical_only", False) else getattr(self.backend, "name", "tier0")
 
+    def _memory_disk_token(self) -> str | None:
+        if self._index_dir is None:
+            return None
+        from .snapshot import _disk_key
+
+        return self.atlas.snapshot.__dict__.get("_disk_bases", {}).get(_disk_key(self._index_dir))
+
+    def _disk_token_now(self) -> str | None:
+        from .snapshot import _disk_manifest_token
+
+        try:
+            return _disk_manifest_token(self._index_dir)
+        except OSError:
+            return None
+
+    def _sync_disk_generation(self) -> bool:
+        """Adopt a changed on-disk generation (caller holds `_orient_lock`); False = refresh failed.
+
+        Compares the exact manifest-bytes token (so same-mtime replacements, same-version
+        rebuilds and metadata-only edits are all caught), never mtimes or (epoch, data_version)
+        alone. A fresh in-place rebuild (new lineage, restarted versions) is adopted whole. The
+        adopted token is only ever the one the live snapshot actually loaded or committed."""
+        if self._index_dir is None:
+            return True
+        token = self._disk_token_now()
+        if token is not None and token == self._adopted_disk_token:
+            return True
+        try:
+            self.atlas.refresh(self._index_dir, allow_epoch_jump=True, allow_lineage_reset=True)
+        except Exception:
+            return False
+        # Never adopt a token without loading it: memory's own token, which refresh() just
+        # proved equal to the disk (False) or replaced by the loaded generation (True).
+        self._adopted_disk_token = self._memory_disk_token()
+        return self._adopted_disk_token is not None
+
+    def _stale_generation_response(self) -> dict[str, Any]:
+        """Brand-new empty partial answer: no pointer or content from any generation is released."""
+        note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
+        if self.bitter_lesson and self.output_style == "pointers_only":
+            # pointers_only keeps its exact snapshot contract. The identity/counts are those of
+            # the last ADOPTED in-memory head (which the disk may already have moved past);
+            # `partial` + zero pointers mark the answer as aborted.
+            from .engine import _ensure_cartography
+
+            ident: dict[str, Any] = {"epoch_id": None, "data_version": None, "n_sources": None, "n_units": None}
+            with contextlib.suppress(Exception):
+                head_state = self.atlas.head().payload
+                _ensure_cartography(head_state)
+                ident = {
+                    "epoch_id": int(head_state.epoch_id), "data_version": int(head_state.data_version),
+                    "n_sources": int(head_state._src_safe_mask.sum()), "n_units": int(head_state.n_active),
+                }
+            payload: dict[str, Any] = {"pointers": [], "snapshot": {
+                **ident, "partial": True, "top_k_only": True, "live_disk": False,
+            }}
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        elif self.bitter_lesson:
+            payload = {"pointers": [], "snapshot": {
+                "partial": True, "top_k_only": True, "live_disk": False, "generation_changed": True,
+            }}
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        else:
+            payload = {"pointers": [], "orientation_text": note, "warnings": ["PARTIAL_RESULT", ABSENCE_CLAUSE],
+                       "partial": True, "partial_flag": True}
+            text = f"{note}\n{ABSENCE_CLAUSE}"
+        return {"content": [{"type": "text", "text": text}], "structuredContent": payload, "isError": False}
+
     def call_orient(self, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
@@ -434,12 +506,26 @@ class OrientServer:
         if not self._orient_lock.acquire(timeout=self.orient_wait_s):
             busy = "atlas_orient busy: inference queue timeout" if self.bitter_lesson else BUSY_TEXT
             return {"content": [{"type": "text", "text": busy}], "isError": True}
+        stale = False
         try:
-            t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
-            call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            for _attempt in (1, 2):
+                if not self._sync_disk_generation():  # pre-check: route on the adopted generation
+                    stale = True
+                    break
+                generation = self._adopted_disk_token
+                t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
+                call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                # Post-check before any output or receipt: a generation committed mid-query
+                # discards the whole result, then refreshes and retries once.
+                stale = self._index_dir is not None and self._disk_token_now() != generation
+                if not stale:
+                    break
+                del call
         finally:
             self._orient_lock.release()
+        if stale:
+            return self._stale_generation_response()
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
         res, raw_receipt = call
@@ -540,6 +626,11 @@ class OrientServer:
             payload["subqueries_applied"] = use_subs
         if self.bitter_lesson:
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
+            lanes_all = list(getattr(res, "pointer_lanes", ()) or ())
+            overlap_all = list(getattr(res, "pointer_q_overlap", ()) or ())
+            obs_all = list(getattr(res, "pointer_obs", ()) or ())
+            edited_all = list(getattr(res, "pointer_edited_lines", ()) or ())
+            delta_all = list(getattr(res, "pointer_delta_status", ()) or ())
             hot_bands_all = list(getattr(res, "pointer_hot_bands", ()) or ())
             indexed_all = list(getattr(res, "pointer_indexed_lines", ()) or ())
             bl_pointers = []
@@ -569,6 +660,20 @@ class OrientServer:
                         item["siblings"] = list(p["sibling_sources"])[:2]
                     if idx_p < len(dups) and dups[idx_p]:
                         item["dup_copies"] = int(dups[idx_p])
+                    if idx_p < len(lanes_all):
+                        item["lane"] = str(lanes_all[idx_p])
+                    if idx_p < len(overlap_all) and int(overlap_all[idx_p]) == 0:
+                        item["q_overlap"] = 0
+                    obs = obs_all[idx_p] if idx_p < len(obs_all) else None
+                    # Only a source whose content changed after it was first observed carries
+                    # provenance (no `obs:[1,1]` bloat on static builds or untouched legacy files).
+                    if obs is not None and int(obs[1]) > int(obs[0]):
+                        item["obs"] = [int(obs[0]), int(obs[1])]
+                        edited = edited_all[idx_p] if idx_p < len(edited_all) else ()
+                        if edited:
+                            item["edited_lines"] = [[int(a), int(b)] for a, b in edited]
+                        if idx_p < len(delta_all) and delta_all[idx_p] == "unknown":
+                            item["delta_status"] = "unknown"  # edited, but which lines is unknown
                 bl_pointers.append(item)
             bl_payload: dict[str, Any] = {
                 "pointers": bl_pointers,
@@ -584,7 +689,10 @@ class OrientServer:
             }
             zero_terms = list(getattr(res, "zero_hit_terms", ()) or ())
             uncov = list(getattr(res, "uncovered_terms", ()) or ())
-            if self.output_style != "pointers_only":
+            if self.output_style != "pointers_only":  # pointers_only keeps its exact contract
+                n_observed = getattr(res, "n_observed_sources", None)
+                if n_observed is not None and int(n_observed) != n_sources:
+                    bl_payload["snapshot"]["n_observed_sources"] = int(n_observed)
                 query_terms = {
                     str(t): [int(corpus), int(in_k)]
                     for t, corpus, in_k in (getattr(res, "query_term_coverage", ()) or ())
@@ -730,6 +838,16 @@ class OrientServer:
             elif method == "tools/list":
                 if self.bitter_lesson:
                     from .engine import _ensure_cartography
+                    if self._index_dir is not None:
+                        # Live folder/count metadata follows disk; never advertise a stale generation.
+                        if not self._orient_lock.acquire(timeout=self.orient_wait_s):
+                            raise RpcError(-32000, "atlas_orient busy: cannot verify the on-disk snapshot")
+                        try:
+                            synced = self._sync_disk_generation()
+                        finally:
+                            self._orient_lock.release()
+                        if not synced:
+                            raise RpcError(-32000, "atlas_orient: on-disk snapshot refresh failed (fail-closed)")
                     head_state = self.atlas.head().payload
                     _ensure_cartography(head_state)
                     n_sources = int(head_state._src_safe_mask.sum())
@@ -749,12 +867,14 @@ class OrientServer:
                     elif self.output_style == "free_form":
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings), safe-source query-term counts, score-tail facts, and a brief factual summary."
+                            "indexed line extents, siblings, lane, q_overlap when 0, obs/edited_lines when edited), "
+                            "safe-source query-term counts, score-tail facts, and a brief factual summary."
                         )
                     else:
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings), safe-source query-term counts, and score-tail facts."
+                            "indexed line extents, siblings, lane, q_overlap when 0, obs/edited_lines when edited), "
+                            "safe-source query-term counts, and score-tail facts."
                         )
                     top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
                     hop_clause = " + 2-hop" if self.sig_2hop else ""

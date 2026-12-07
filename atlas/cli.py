@@ -23,7 +23,7 @@ from .__main__ import (
     _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
     verify_snapshot_encoder,
 )
-from .chunk import sha256_bytes
+from .chunk import _IGNORE_DIRS, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import HARRIER_NATIVE_DIM, Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
 from .engine import Atlas
 from .kv_reader import KvBankStore
@@ -36,7 +36,7 @@ import time
 _ENCODERS = {"bge": "bge", "nomic": "nomic", "qwen": "qwen", "harrier": "harrier", "hashing": "hash"}
 SALIENT_FILE = "salient.npz"
 _BANK_ERRORS = (OSError, ValueError, KeyError, TypeError)
-_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "data_local"})
+_SKIP_DIRS = frozenset(_IGNORE_DIRS)  # the canonical scanner's skip set (incl. .blackboard / .benchmarks)
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _CLI_LOCKS: dict[str, threading.Lock] = {}
 _CLI_LOCKS_GUARD = threading.Lock()
@@ -140,40 +140,17 @@ def _load_bank(path: Path) -> SalientBank:
 
 def _scan_corpus(
     corpus: Path, exclude_dirs: tuple[Path, ...]
-) -> tuple[list[tuple[str, bytes]], set[str], list[str]]:
-    """Scan `corpus` while pruning `exclude_dirs` BEFORE reading any file bytes.
-    Returns `(sources, oversized_ids, read_errors)`; callers abort on any read error, so every
-    indexed source absent from `sources` (deleted, empty, oversized, symlinked, excluded) is retired."""
-    sources: list[tuple[str, bytes]] = []
-    oversized_ids: set[str] = set()
-    errors: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(corpus, onerror=lambda exc: errors.append(str(exc))):
-        cur = Path(dirpath).resolve()
-        pruned = []
-        for d in sorted(dirnames):
-            if d in _SKIP_DIRS:
-                continue
-            cand = (cur / d).resolve()
-            if any(cand == ex or cand.is_relative_to(ex) for ex in exclude_dirs):
-                continue
-            pruned.append(d)
-        dirnames[:] = pruned
-        for fn in sorted(filenames):
-            fp = cur / fn
-            if fp.is_symlink():
-                continue
-            rel = fp.relative_to(corpus).as_posix()
-            try:
-                sz = fp.stat().st_size
-                if sz == 0:
-                    continue
-                if sz > _MAX_FILE_BYTES:
-                    oversized_ids.add(rel)
-                    continue
-                sources.append((rel, fp.read_bytes()))
-            except OSError as exc:
-                errors.append(f"{rel}: {exc}")
-    return sources, oversized_ids, errors
+) -> tuple[list[tuple[str, bytes]], list[str], set[str], list[str]]:
+    """`scan_directory_sources` with `exclude_dirs` pruned BEFORE any file bytes are read.
+    Returns `(sources, empty_ids, excluded_ids, read_errors)`: bytes are actually read, so a
+    0-byte file is observed (never inferred from `st_size`). Callers abort on any read error,
+    so every active source absent from both lists (deleted, oversized, binary, symlinked,
+    excluded) is retired."""
+    scan = scan_directory_sources(
+        str(corpus), max_file_bytes=_MAX_FILE_BYTES, ignore_dirs=_SKIP_DIRS,
+        exclude_paths=tuple(str(p) for p in exclude_dirs),
+    )
+    return scan.sources, scan.empty, set(scan.excluded), [f"{sid}: {msg}" for sid, msg in scan.errors]
 
 
 def _maintain(args: argparse.Namespace) -> dict[str, Any]:
@@ -201,7 +178,11 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
-        sources, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
+        sources, empty_ids, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
+        try:
+            sources = unique_sources(sources, what="corpus scan")
+        except ValueError as exc:
+            raise SystemExit(f"Refusing maintain: {exc}") from exc
         if read_errors:
             raise SystemExit(
                 f"Refusing maintain: {len(read_errors)} file(s) failed to read (e.g. {read_errors[0]}); "
@@ -213,40 +194,48 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
                 verify_snapshot_encoder(atlas.snapshot, enc)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
-            snap = atlas.snapshot
             indexed = {
-                sid: snap._pointer_at(uids[0]).source_version
-                for sid, uids in snap.source_to_units.items() if uids
+                sid: atlas.snapshot._pointer_at(uids[0]).source_version
+                for sid, uids in atlas.snapshot.source_to_units.items() if uids
             }
         else:
             atlas, indexed = Atlas(encoder=enc), {}
+        snap = atlas.snapshot
         if args.salient or existing_bank is not None:
             # Fail closed before mutating or saving the Atlas if the encoder does not support --salient.
             _check_salient_encoder_supported(enc)
-        seen_ids = {sid for sid, _ in sources}
+        seen_ids = {sid for sid, _ in sources} | set(empty_ids)
         changed = [(sid, data) for sid, data in sources if indexed.get(sid) != sha256_bytes(data)[:16]]
-        gone = sorted(set(indexed) - seen_ids)  # safe: read_errors already aborted fail-closed
+        # Observed empty files: new, or previously non-empty (revokes units, keeps identity).
+        empties = [
+            sid for sid in empty_ids
+            if sid in indexed or (snap.source_census.get(sid) or {}).get("byte_len") != 0
+        ]
+        # Diff against every active source (incl. empty ones); read_errors already aborted.
+        gone = sorted(snap.active_source_ids() - seen_ids)
         report = None
         saved = False
-        if changed or gone:
-            first = atlas.snapshot._n_active == 0
+        if changed or gone or empties:
+            first = snap._n_active == 0
+            before = (snap.epoch_id, snap.data_version)
             report = atlas.maintain(
-                add_or_edit_sources=changed, withdraw_sources=gone, rotate_epoch=first and bool(changed)
+                add_or_edit_sources=changed, withdraw_sources=gone, empty_sources=empties,
+                rotate_epoch=first and bool(changed), persist_dir=index,
             )
-            atlas.save(index)
-            saved = True
-        elif not manifest_exists:
+            saved = (report.epoch_id, report.data_version) != before
+        if not saved and not manifest_exists:
             atlas.save(index)
             saved = True
         salient_info = None
         if args.salient or existing_bank is not None:
             salient_info = _sync_salient(atlas, dict(sources), enc, existing_bank, salient_path,
-                                         force=bool(changed or gone))
+                                         force=bool(changed or gone or empties))
         out = {
             "index": str(index),
             "corpus": str(corpus),
             "encoder_id": enc.model_id,
             "sources_seen": len(sources),
+            "sources_empty": len(empty_ids),
             "sources_added_or_edited": len(changed),
             "sources_withdrawn": len(gone),
             "sources_skipped_oversized": len(oversized_ids),

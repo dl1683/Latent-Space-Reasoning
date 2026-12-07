@@ -2971,7 +2971,6 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
 
         secret = self._build_atlas({"private_sk-live/LICENSE": b"SecretOnly9 license evidence.\n"})
         secret_server = OrientServer(secret, evidence_set=False)
-        self.assertEqual(secret_server.folders, {})
         secret_out = secret_server.call_orient({"query": "SecretOnly9"})["structuredContent"]
         self.assertEqual(secret_out["folder_counts"], {})
 

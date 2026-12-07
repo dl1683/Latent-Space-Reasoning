@@ -30,7 +30,7 @@ import secrets
 import shutil
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import uuid
 
 import numpy as np
@@ -135,9 +135,11 @@ def _topk_dot_indices(
 # Containers a frozen view shares with the live snapshot that maintain() would
 # otherwise mutate in place below the frozen unit count (copied on first write).
 # Engine pins also require _X rows below _n to remain append-only, never mutated in place.
+# Provenance containers are replaced entry-wise (inner census dicts are never mutated in place).
 _COW_FIELDS = frozenset({
     "_X", "_active", "_Zb", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
     "_delta_adj", "postings", "source_to_units",
+    "source_census", "_active_line_hashes", "retired_occurrences",
 })
 
 
@@ -264,26 +266,60 @@ def _read_published_arrays(final: Path) -> tuple[str | None, dict[str, float], b
     A missing manifest is readable with no column set; a v1 manifest has no arrays_dir.
     """
     try:
-        meta = json.loads(final.read_text(encoding="utf-8"))
+        raw = final.read_bytes()
     except FileNotFoundError:
-        return None, {}, True
-    except (OSError, ValueError):
+        raw = None
+    except OSError:
         return None, {}, False
+    arrays_dir, retained, _sup, readable = _parse_published_arrays(raw)
+    return arrays_dir, retained, readable
+
+
+def _parse_published_arrays(raw: bytes | None) -> tuple[str | None, dict[str, float], str | None, bool]:
+    """`_read_published_arrays` over manifest bytes already read (None = absent manifest).
+
+    Returns `(arrays_dir, retained, superseded_dir, readable)`. A v2 manifest missing a valid
+    non-empty string `arrays_dir` is treated as unreadable (fail closed).
+    """
+    if raw is None:
+        return None, {}, None, True
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None, {}, None, False
     if not isinstance(meta, dict):
-        return None, {}, False
+        return None, {}, None, False
+    fmt = meta.get("format")
     prev = meta.get("arrays_dir")
-    raw = meta.get("retained_arrays")
+    if fmt == FORMAT_V2:
+        if not isinstance(prev, str) or not prev.strip():
+            return None, {}, None, False
+    elif prev is not None and not isinstance(prev, str):
+        return None, {}, None, False
+    def _norm_arrays_name(val: Any) -> str | None:
+        if not isinstance(val, str) or not val.strip():
+            return None
+        parts = [p for p in val.replace("\\", "/").split("/") if p not in ("", ".")]
+        if len(parts) == 1 and parts[0].startswith("arrays_") and parts[0] not in (".", ".."):
+            return parts[0]
+        return None
+
+    sup_dir = _norm_arrays_name(meta.get("superseded_dir"))
+    raw_ret = meta.get("retained_arrays")
     retained: dict[str, float] = {}
-    if isinstance(raw, dict):
-        for d, ts in raw.items():
-            if isinstance(d, str) and d.startswith("arrays_") and isinstance(ts, (int, float)):
-                retained[d] = float(ts)
-    return (str(prev) if prev is not None else None), retained, True
+    if isinstance(raw_ret, dict):
+        for d, ts in raw_ret.items():
+            dk = _norm_arrays_name(d)
+            if dk is not None and isinstance(ts, (int, float)):
+                retained[dk] = max(retained.get(dk, float(ts)), float(ts))
+    return prev, retained, sup_dir, True
 
 
 def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
     """os.replace that tolerates Windows sharing violations from concurrent manifest readers."""
     for i in range(attempts):
+        with contextlib.suppress(OSError):
+            os.utime(src)  # stamp swap attempt time onto the manifest itself before rename
         try:
             os.replace(src, dst)
             return
@@ -291,6 +327,196 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
             if i == attempts - 1:
                 raise
             time.sleep(0.02)
+
+
+# ----------------------------------------------------------------------
+# Source provenance: LF line fingerprints, bounded Myers delta, manifest token
+# ----------------------------------------------------------------------
+
+_LINE_DIGEST_BYTES = 16
+# Transaction-wide delta budget: past either bound, further edited sources in the same
+# maintain() degrade to delta_status="unknown" (never a stalled maintenance call).
+_MYERS_TXN_MAX_SOURCES = 500
+_MYERS_TXN_MAX_S = 2.0
+
+
+def _line_hashes_lf(raw: bytes) -> tuple[bytes, ...]:
+    """Per-line digests in chunk.py's 1-based LF coordinates (a trailing LF ends its line).
+
+    Lines keep their exact bytes (including CR and the LF) before hashing, so only
+    byte-identical lines compare equal; a bare CR never splits. Empty input -> ().
+    """
+    if not raw:
+        return ()
+    parts = raw.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return tuple(hashlib.blake2b(line, digest_size=_LINE_DIGEST_BYTES).digest() for line in lines)
+
+
+def _bounded_myers_changed_intervals(
+    old_hashes: Sequence[bytes],
+    new_hashes: Sequence[bytes],
+    *,
+    max_d: int = 256,
+    max_lines: int = 8192,
+    max_intervals: int = 16,
+) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """1-based inclusive new-version line intervals outside one Myers shortest edit script.
+
+    The common prefix and suffix are stripped first (an LCS always contains both), so one
+    contiguous insertion or deletion of any size is O(N) exact without spending the `max_d`
+    budget; `max_lines` bounds only the residual Myers window. O((N+M)D) greedy Myers with
+    deterministic ties (deletion preferred over insertion at equal reach), so the unchanged
+    lines are a true LCS. Returns ("exact", intervals), with ("exact", ()) for a pure
+    deletion, or ("unknown", ()) past any budget.
+    """
+    a, b = tuple(old_hashes), tuple(new_hashes)
+    prefix = 0  # the common prefix is exactly Myers' d=0 snake
+    while prefix < len(a) and prefix < len(b) and a[prefix] == b[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < len(a) - prefix and suffix < len(b) - prefix
+           and a[len(a) - 1 - suffix] == b[len(b) - 1 - suffix]):
+        suffix += 1
+    a, b = a[prefix : len(a) - suffix], b[prefix : len(b) - suffix]
+    n, m = len(a), len(b)
+    if m == 0:
+        return "exact", ()  # pure deletion (or identical): no new-version line changed
+    if n == 0:
+        return "exact", ((prefix + 1, prefix + m),)  # one contiguous insertion
+    if n > max_lines or m > max_lines:
+        return "unknown", ()
+    limit = min(n + m, max(int(max_d), 0))
+    off = limit + 1
+    v = [0] * (2 * limit + 3)
+    trace: list[list[int]] = []
+    found = -1
+    for d in range(limit + 1):
+        trace.append(v[:])
+        for k in range(-d, d + 1, 2):
+            if k == -d or (k != d and v[off + k - 1] < v[off + k + 1]):
+                x = v[off + k + 1]  # insertion (y + 1)
+            else:
+                x = v[off + k - 1] + 1  # deletion (x + 1) wins ties
+            y = x - k
+            while x < n and y < m and a[x] == b[y]:
+                x += 1
+                y += 1
+            v[off + k] = x
+            if x >= n and y >= m:
+                found = d
+                break
+        if found >= 0:
+            break
+    if found < 0:
+        return "unknown", ()
+    matched = bytearray(m)
+    x, y = n, m
+    for d in range(found, 0, -1):
+        vd = trace[d]
+        k = x - y
+        prev_k = k + 1 if (k == -d or (k != d and vd[off + k - 1] < vd[off + k + 1])) else k - 1
+        prev_x = vd[off + prev_k]
+        prev_y = prev_x - prev_k
+        while x > prev_x and y > prev_y:
+            x -= 1
+            y -= 1
+            matched[y] = 1
+        x, y = prev_x, prev_y
+    while x > 0 and y > 0:  # d = 0 snake from the origin
+        x -= 1
+        y -= 1
+        matched[y] = 1
+    intervals: list[list[int]] = []
+    for i in range(m):
+        if matched[i]:
+            continue
+        line = prefix + i + 1
+        if intervals and intervals[-1][1] == line - 1:
+            intervals[-1][1] = line
+        else:
+            intervals.append([line, line])
+            if len(intervals) > max_intervals:
+                return "unknown", ()
+    return "exact", tuple((int(l0), int(l1)) for l0, l1 in intervals)
+
+
+def _manifest_token_from_bytes(raw: bytes) -> str:
+    """Unified CAS token `sha256:<hex of the exact manifest bytes>` (format-v1 and format-v2).
+
+    Never parses JSON (cheap enough to check on every query) and changes on ANY manifest
+    edit, including a metadata-only rewrite that keeps the same `arrays_dir`."""
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def _read_manifest_bytes(path: Path, *, attempts: int = 50) -> bytes | None:
+    """Exact bytes of a manifest (None when absent); retries Windows sharing violations."""
+    for i in range(attempts):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.02)
+    raise AssertionError("unreachable")
+
+
+def _disk_manifest_token(directory: str | Path, *, attempts: int = 50) -> str | None:
+    """Token of `directory/manifest.json` (None when absent); retries Windows sharing violations."""
+    raw = _read_manifest_bytes(Path(directory) / "manifest.json", attempts=attempts)
+    return None if raw is None else _manifest_token_from_bytes(raw)
+
+
+def _superseded_at(out: Path, d: str, ts: float, *, swap_mtime: float | None = None) -> float:
+    """Effective supersession time of column set `d`: the latest of the manifest stamp,
+    the directory mtime touched after swap, and (for the predecessor superseded by the
+    current manifest) the current manifest's swap-time mtime."""
+    eff = float(ts)
+    if swap_mtime is not None:
+        eff = max(eff, float(swap_mtime))
+    try:
+        return max(eff, (out / d).stat().st_mtime)
+    except OSError:
+        return eff
+
+
+def _census_entry(
+    occurrence_id: int, first_v: int | None, last_v: int | None, sha: str, byte_len: int,
+    units: int, revisions: int, status: str, intervals: Sequence[Sequence[int]] = (),
+) -> dict[str, Any]:
+    return {
+        "occurrence_id": int(occurrence_id),
+        "first_observed_v": None if first_v is None else int(first_v),
+        "last_content_change_v": None if last_v is None else int(last_v),
+        "content_sha256": str(sha),
+        "byte_len": int(byte_len),
+        "indexed_unit_count": int(units),
+        "revision_count": int(revisions),
+        "delta_status": str(status),
+        "changed_line_intervals": tuple((int(a), int(b)) for a, b in intervals),
+    }
+
+
+def _census_from_json(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        str(sid): _census_entry(
+            e["occurrence_id"], e.get("first_observed_v"), e.get("last_content_change_v"),
+            e.get("content_sha256", ""), e.get("byte_len", 0), e.get("indexed_unit_count", 0),
+            e.get("revision_count", 0), e.get("delta_status", "unknown"), e.get("changed_line_intervals", ()),
+        )
+        for sid, e in raw.items()
+    }
+
+
+def _source_id_set(name: str, values: Iterable[str]) -> list[str]:
+    out = [str(v) for v in values]
+    if len(set(out)) != len(out):
+        raise ValueError(f"duplicate source_id in {name}")
+    return out
 
 
 @dataclass(frozen=True)
@@ -601,6 +827,22 @@ class AtlasSnapshot:
 
         self.source_to_units: dict[str, list[int]] = defaultdict(list)
 
+        # Active-only source provenance (V3b). Withdrawal removes a source's census entry and
+        # line fingerprints outright; retirements keep only keyless [occurrence_id, retired_at_v].
+        self.provenance_schema: int = 1
+        self.next_occurrence_id: int = 1
+        self.source_census: dict[str, dict[str, Any]] = {}
+        # Line fingerprints: loaded snapshots keep only the sidecar path and materialize on
+        # first use by maintain()/save() (read-only serving loads never decode them).
+        self._line_hashes_file: Path | None = None
+        self._line_hashes_sources: tuple[str, ...] = ()
+        self._active_line_hashes = {}
+        self.retired_occurrences: list[list[int]] = []
+        # Build lineage: minted once per fresh build, preserved across maintain(), freeze(),
+        # forks, save() and load() (legacy manifests: ""). Readers only enforce monotonic
+        # (epoch_id, data_version) within one lineage; an in-place rebuild starts a new one.
+        self.lineage_id: str = uuid.uuid4().hex
+
         # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
         # so concurrent readers of a frozen view never observe a half-built cache.
         self._zcache: tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -624,6 +866,42 @@ class AtlasSnapshot:
     @property
     def active_ids(self) -> _ActiveView:
         return _ActiveView(self)
+
+    @property
+    def _active_line_hashes(self) -> dict[str, tuple[bytes, ...]]:
+        store = self.__dict__.get("_line_hash_store")
+        if store is None:
+            store = self._materialize_line_hashes()
+            self.__dict__["_line_hash_store"] = store
+        return store
+
+    @_active_line_hashes.setter
+    def _active_line_hashes(self, value: dict[str, tuple[bytes, ...]]) -> None:
+        self.__dict__["_line_hash_store"] = value
+        self.__dict__["_line_hashes_file"] = None
+
+    def _line_hashes_loaded(self) -> bool:
+        return self.__dict__.get("_line_hash_store") is not None
+
+    def _materialize_line_hashes(self) -> dict[str, tuple[bytes, ...]]:
+        """Decode the pinned sidecar; a sidecar already pruned (past the grace window) leaves
+        no fingerprints, so later edits honestly report delta_status="unknown"."""
+        adir = self.__dict__.get("_line_hashes_file")
+        if adir is None:
+            return {}
+        try:
+            off = np.load(adir / "line_hash_off.npy", allow_pickle=False)
+            digests = np.load(adir / "line_hashes.npy", allow_pickle=False)
+        except FileNotFoundError:
+            return {}
+        return {
+            str(sid): tuple(bytes(r) for r in digests[int(off[i]) : int(off[i + 1])])
+            for i, sid in enumerate(self.__dict__.get("_line_hashes_sources", ()))
+        }
+
+    def active_source_ids(self) -> set[str]:
+        """Every active source: indexed ones plus observed sources without units (empty files)."""
+        return set(self.source_census) | {sid for sid, uids in self.source_to_units.items() if uids}
 
     @property
     def pointers(self) -> _IndexedView:
@@ -797,6 +1075,8 @@ class AtlasSnapshot:
                 new: Any = defaultdict(list, obj)
             elif isinstance(obj, dict):
                 new = dict(obj)
+            elif isinstance(obj, list):
+                new = [list(row) for row in obj]
             else:
                 new = np.array(obj)
             setattr(self, name, new)
@@ -893,6 +1173,8 @@ class AtlasSnapshot:
             # entries; existing per-source lists are never mutated in place.
             source_to_units=defaultdict(list, self.source_to_units),
             moments=self.moments.fork() if self.moments is not None else None,
+            # Own save lineage: a candidate whose commit fails must not advance the live CAS base.
+            _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
         )
         candidate = object.__new__(AtlasSnapshot)
         candidate.__dict__.update(state)
@@ -1371,9 +1653,19 @@ class AtlasSnapshot:
         min_bytes: int = 300,
         max_bytes: int = 1024,
         overlap_bytes: int = 0,
+        empty_sources: Iterable[str] = (),
         **kwargs: Any,
     ) -> "AtlasSnapshot":
-        """Build a fresh Epoch-1 AtlasSnapshot from raw (source_id, bytes) pairs."""
+        """Build a fresh Epoch-1 AtlasSnapshot from raw (source_id, bytes) pairs.
+
+        `empty_sources` are authorized readable 0-byte files: observed in the source census
+        (no units, no vectors). Duplicates or overlap with `sources` fail closed.
+        """
+        sources = list(sources)
+        source_ids = _source_id_set("sources", (sid for sid, _ in sources))
+        empties = _source_id_set("empty_sources", empty_sources)
+        if set(empties) & set(source_ids):
+            raise ValueError("empty_sources overlap non-empty sources")
         raw_units: list[RawUnit] = []
         for source_id, data in sources:
             raw_units.extend(
@@ -1388,9 +1680,21 @@ class AtlasSnapshot:
         use_ctx = bool(kwargs.get("include_source_context", True))
         texts = [f"{u.source_id}\n{u.text}" for u in raw_units] if use_ctx else [u.text for u in raw_units]
         routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
-        return cls.build_from_precomputed(
+        snap = cls.build_from_precomputed(
             raw_units, routing, multivecs, encoder_id=encoder.model_id, **{**kwargs, "include_source_context": use_ctx}
         )
+        # Raw bytes are known here: replace the untracked backfill with tracked entries.
+        units_per_source = Counter(u.source_id for u in raw_units)
+        snap.source_census, snap._active_line_hashes, snap.next_occurrence_id = {}, {}, 1
+        v = snap.data_version
+        for sid, data in sorted({**dict(sources), **{e: b"" for e in empties}}.items()):
+            snap.source_census[sid] = _census_entry(
+                snap.next_occurrence_id, v, v, hashlib.sha256(data).hexdigest(), len(data),
+                units_per_source.get(sid, 0), 0, "initial",
+            )
+            snap._active_line_hashes[sid] = _line_hashes_lf(data)
+            snap.next_occurrence_id += 1
+        return snap
 
     @classmethod
     def build_from_precomputed(
@@ -1419,6 +1723,31 @@ class AtlasSnapshot:
 
         if n == 0:
             return snap
+        snap._build_precomputed_units(units, routing_vecs, multivecs)
+        snap._backfill_untracked_census()
+        return snap
+
+    def _backfill_untracked_census(self) -> None:
+        """Census entries for indexed sources without provenance (legacy / precomputed builds).
+
+        Their history is unknown, so both observation versions stay None (never backfilled
+        from mutable pointer data_version) and the delta is "unknown"."""
+        missing = sorted(sid for sid, uids in self.source_to_units.items() if uids and sid not in self.source_census)
+        if not missing:
+            return
+        self._own("source_census")
+        for sid in missing:
+            uids = self.source_to_units[sid]
+            byte_len = int(max(int(self._p_b1[u]) for u in uids))
+            self.source_census[sid] = _census_entry(
+                self.next_occurrence_id, None, None, "", byte_len, len(uids), 0, "unknown",
+            )
+            self.next_occurrence_id += 1
+
+    def _build_precomputed_units(
+        self, units: Sequence[RawUnit], routing_vecs: np.ndarray, multivecs: Sequence[np.ndarray],
+    ) -> "AtlasSnapshot":
+        snap, n, d = self, routing_vecs.shape[0], routing_vecs.shape[1]
 
         timings = snap.build_timings
         t = time.perf_counter()
@@ -1534,6 +1863,7 @@ class AtlasSnapshot:
         *,
         add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
+        empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
         max_subspans: int = 4,
         min_bytes: int = 300,
@@ -1546,7 +1876,8 @@ class AtlasSnapshot:
 
         A call that changes anything bumps data_version exactly once (rotation adds
         epoch_id + 1 on top of the same bump), so every published head is a strict
-        successor (epoch in {e, e+1}, version == v + 1).
+        successor (epoch in {e, e+1}, version == v + 1). `empty_sources` are observed
+        0-byte files (census only); duplicate or conflicting source ids raise ValueError.
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
@@ -1555,6 +1886,7 @@ class AtlasSnapshot:
             report = candidate._maintain_in_place(
                 add_or_edit_sources=add_or_edit_sources,
                 withdraw_sources=withdraw_sources,
+                empty_sources=empty_sources,
                 encoder=encoder,
                 max_subspans=max_subspans,
                 min_bytes=min_bytes,
@@ -1575,6 +1907,7 @@ class AtlasSnapshot:
         *,
         add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
+        empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
         max_subspans: int = 4,
         min_bytes: int = 300,
@@ -1586,6 +1919,13 @@ class AtlasSnapshot:
         """Apply maintenance to a private candidate; callers own rollback."""
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in add_or_edit_sources))
+        empty_ids = _source_id_set("empty_sources", empty_sources)
+        withdraw_ids = set(_source_id_set("withdraw_sources", withdraw_sources))
+        if set(add_ids) & set(empty_ids):
+            raise ValueError("a source_id cannot be both added/edited and empty")
+        if (set(add_ids) | set(empty_ids)) & withdraw_ids:
+            raise ValueError("a source_id cannot be both added/edited/empty and withdrawn")
         if add_or_edit_sources and encoder is None:
             raise ValueError("encoder is required when adding or editing sources")
         with self._lock:
@@ -1627,10 +1967,15 @@ class AtlasSnapshot:
                     staged_mv_quant = [quantize_multivec(mv) for mv in multivecs]
                     staged_toks = [tuple(tokenize_generic(u.text)) for u in staged_new_units]
 
+            provenance = self._plan_provenance(
+                add_or_edit_sources, empty_ids, withdraw_ids,
+                Counter(u.source_id for u in staged_new_units), v_start + 1,
+            )
+
             if new_edge_scorer is not None:
                 self.edge_scorer = new_edge_scorer
 
-            to_withdraw = set(withdraw_sources)
+            to_withdraw = withdraw_ids | set(empty_ids)
             for src_id, _ in add_or_edit_sources:
                 if src_id in self.source_to_units:
                     to_withdraw.add(src_id)
@@ -1720,7 +2065,8 @@ class AtlasSnapshot:
                     added_uids.append(uid)
 
             # 3. Publish new data_version (once per call) before rebuilding affected rows
-            if retired_uids or added_uids or enrich or new_edge_scorer is not None:
+            census_changed = self._apply_provenance(*provenance)
+            if retired_uids or added_uids or census_changed or enrich or new_edge_scorer is not None:
                 self.data_version += 1
 
             # 4. Bounded local adjacency repair (or full enrich / scorer refresh);
@@ -1743,6 +2089,117 @@ class AtlasSnapshot:
             return self.drift_report(
                 added_units=len(added_uids), retired_units=len(retired_uids)
             )
+
+    def _plan_provenance(
+        self,
+        add_or_edit_sources: Sequence[tuple[str, bytes]],
+        empty_ids: Sequence[str],
+        withdraw_ids: set[str],
+        units_per_source: Mapping[str, int],
+        next_v: int,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[bytes, ...]], list[str], list[list[int]], int]:
+        """Stage census updates without mutating anything (source membership != unit membership).
+
+        Returns (entry updates, line-fingerprint updates, removed source ids, keyless
+        retirements, next occurrence id). Re-adding after withdrawal is a NEW occurrence.
+        """
+        census, s2u = self.source_census, self.source_to_units
+        lines_store: dict[str, tuple[bytes, ...]] | None = None
+
+        def fingerprints() -> dict[str, tuple[bytes, ...]]:
+            nonlocal lines_store
+            if lines_store is None:
+                lines_store = self._active_line_hashes  # materialized only when needed
+            return lines_store
+
+        myers_calls, myers_t0 = 0, time.perf_counter()
+        updates: dict[str, dict[str, Any]] = {}
+        line_updates: dict[str, tuple[bytes, ...]] = {}
+        removed: list[str] = []
+        retired: list[list[int]] = []
+        occ = int(self.next_occurrence_id)
+        for sid in sorted(withdraw_ids):
+            prev = census.get(sid)
+            if prev is not None:
+                removed.append(sid)
+                retired.append([int(prev["occurrence_id"]), int(next_v)])
+            elif sid in fingerprints():
+                removed.append(sid)
+        items = [(sid, bytes(data)) for sid, data in add_or_edit_sources] + [(sid, b"") for sid in empty_ids]
+        for sid, data in items:
+            sha = hashlib.sha256(data).hexdigest()
+            lines = _line_hashes_lf(data)
+            n_units = int(units_per_source.get(sid, 0))
+            prev = census.get(sid)
+            indexed = bool(s2u.get(sid))
+            if prev is None and not indexed:  # fresh appearance (or re-add after withdrawal)
+                updates[sid] = _census_entry(occ, next_v, next_v, sha, len(data), n_units, 0, "initial")
+                line_updates[sid] = lines
+                occ += 1
+                continue
+            if prev is None:  # indexed but untracked: should not survive backfill, stay honest anyway
+                prev = _census_entry(occ, None, None, "", 0, len(s2u[sid]), 0, "unknown")
+                occ += 1
+            if prev["content_sha256"]:
+                same = prev["content_sha256"] == sha
+            else:  # legacy entry: only the 16-hex source_version and byte length are known
+                same = bool(data) and indexed and int(prev["byte_len"]) == len(data) and (
+                    self._ver_names[int(self._p_ver[s2u[sid][0]])] == sha[:16]
+                )
+            if same:
+                entry = {**prev, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
+                if entry != census.get(sid):
+                    updates[sid] = entry
+                if fingerprints().get(sid) != lines:
+                    line_updates[sid] = lines
+                continue
+            if not data:
+                status, intervals = "exact", ()
+            elif prev["content_sha256"] and int(prev["byte_len"]) == 0:
+                status, intervals = "exact", ((1, len(lines)),)  # every line is new; no Myers budget
+            elif sid in fingerprints():
+                over_budget = (myers_calls >= _MYERS_TXN_MAX_SOURCES
+                               or time.perf_counter() - myers_t0 > _MYERS_TXN_MAX_S)
+                if over_budget:
+                    status, intervals = "unknown", ()
+                else:
+                    myers_calls += 1
+                    status, intervals = _bounded_myers_changed_intervals(fingerprints()[sid], lines)
+            else:
+                status, intervals = "unknown", ()
+            # An untracked legacy occurrence starts being observed at its first tracked change
+            # (never backfilled from pointer data_version); its delta stays "unknown".
+            first_v = next_v if prev["first_observed_v"] is None else prev["first_observed_v"]
+            updates[sid] = _census_entry(
+                prev["occurrence_id"], first_v, next_v, sha, len(data), n_units,
+                int(prev["revision_count"]) + 1, status, intervals,
+            )
+            line_updates[sid] = lines
+        return updates, line_updates, removed, retired, occ
+
+    def _apply_provenance(
+        self,
+        updates: dict[str, dict[str, Any]],
+        line_updates: dict[str, tuple[bytes, ...]],
+        removed: list[str],
+        retired: list[list[int]],
+        next_occurrence_id: int,
+    ) -> bool:
+        """Commit a staged provenance plan; True iff the census itself changed."""
+        if not (updates or line_updates or removed or retired):
+            return False
+        self._own("source_census", "_active_line_hashes", "retired_occurrences")
+        for sid in removed:  # withdrawal purges identity and fingerprints immediately
+            self.source_census.pop(sid, None)
+            self._active_line_hashes.pop(sid, None)
+        self.source_census.update(updates)
+        self._active_line_hashes.update(line_updates)
+        self.retired_occurrences.extend(retired)
+        self.next_occurrence_id = int(next_occurrence_id)
+        census_changed = bool(updates or removed or retired)
+        if census_changed:
+            self.provenance_schema = 1
+        return census_changed
 
     def _rotate_epoch_locked(
         self, *, bump_version: bool = True, rebuild_graph: bool = True
@@ -1891,11 +2348,19 @@ class AtlasSnapshot:
             "include_source_context": self.include_source_context,
         }
 
-    def save(self, directory: str | Path) -> Path:
+    def save(
+        self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
+    ) -> Path:
         """Persist the snapshot as v2 column .npy files; the manifest swap is the commit.
 
         Never mutates the snapshot (name tables are sliced, not interned), so a frozen
         view can be saved lock-free while the live snapshot keeps maintaining.
+
+        Under the writer lock: CAS against the unified manifest token this instance loaded
+        or last saved, write and fsync every column (plus the active-only line-fingerprint
+        sidecar) and the temp manifest, call `before_replace(new_token)`, then swap. Any
+        failure before the swap leaves the disk untouched; the staged generation is removed only
+        when the manifest positively proves it unpublished.
         """
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
@@ -2004,6 +2469,15 @@ class AtlasSnapshot:
                 )
             if self.whiten_w0 is not None:
                 arrays["whiten_w0"] = np.asarray(self.whiten_w0, dtype=np.float32)
+            # Active-only line fingerprints (never predecessor text or withdrawn sources).
+            line_sources = sorted(self._active_line_hashes)
+            line_rows = [self._active_line_hashes[sid] for sid in line_sources]
+            line_off = np.zeros(len(line_sources) + 1, dtype=np.int64)
+            np.cumsum([len(r) for r in line_rows], out=line_off[1:])
+            arrays["line_hash_off"] = line_off
+            arrays["line_hashes"] = np.frombuffer(
+                b"".join(h for r in line_rows for h in r), dtype=np.uint8,
+            ).reshape(-1, _LINE_DIGEST_BYTES)
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
             meta = {
@@ -2022,6 +2496,15 @@ class AtlasSnapshot:
                 "vocab": vocab,
                 "src_names": self._src_names[:n_src],
                 "ver_names": self._ver_names[:n_ver],
+                "lineage_id": str(self.lineage_id),
+                "provenance_schema": int(self.provenance_schema),
+                "next_occurrence_id": int(self.next_occurrence_id),
+                "source_census": {
+                    sid: {**e, "changed_line_intervals": [list(iv) for iv in e["changed_line_intervals"]]}
+                    for sid, e in sorted(self.source_census.items())
+                },
+                "retired_occurrences": [[int(o), int(v)] for o, v in self.retired_occurrences],
+                "line_hash_sources": line_sources,
             }
             final = out / "manifest.json"
             # One writer per directory across threads and processes: column write, manifest
@@ -2030,41 +2513,103 @@ class AtlasSnapshot:
             with _save_lock(out):
                 key = _disk_key(out)
                 bases = self.__dict__.setdefault("_disk_bases", {})
-                prev_dir, retained, readable = _read_published_arrays(final)
-                # CAS against the manifest this instance loaded or last saved: a stale
+                # ONE authoritative manifest read drives both the CAS and predecessor retention,
+                # so a transient failure of a separate read can never drop the predecessor.
+                try:
+                    prev_raw = _read_manifest_bytes(final)
+                    prev_mtime = final.stat().st_mtime if prev_raw is not None else None
+                except OSError:
+                    on_disk, prev_mtime, (prev_dir, retained, prev_sup_dir, readable) = None, None, (None, {}, None, False)
+                else:
+                    on_disk = None if prev_raw is None else _manifest_token_from_bytes(prev_raw)
+                    prev_dir, retained, prev_sup_dir, readable = _parse_published_arrays(prev_raw)
+                # CAS against the manifest token this instance loaded or last saved: a stale
                 # instance must never roll back another writer's publication (e.g. restore
                 # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
                 base = bases.get(key)
-                if base is not None and (not readable or prev_dir != base):
-                    raise SnapshotConflict(
-                        f"{out} was republished by another writer (on disk {prev_dir!r}, this "
-                        f"snapshot is based on {base!r}); reload before saving"
-                    )
+                if base is not None:
+                    if on_disk != base:
+                        raise SnapshotConflict(
+                            f"{out} was republished by another writer (on disk {on_disk!r}, this "
+                            f"snapshot is based on {base!r}); reload before saving"
+                        )
                 # Superseded column sets stay for `_ARRAYS_GRACE_S` after being superseded, so
                 # any reader that pinned them finishes loading (a time-bounded read lease).
                 adir = out / arrays_dir
-                adir.mkdir()
-                for name, arr in arrays.items():
-                    np.save(adir / f"{name}.npy", np.ascontiguousarray(arr), allow_pickle=False)
-                # Timestamped right before the swap, so a slow column write cannot eat the
-                # predecessor's grace window.
-                now = time.time()
-                retained = {
-                    d: ts for d, ts in retained.items()
-                    if now - ts < _ARRAYS_GRACE_S and (out / d).is_dir()
-                }
-                if prev_dir is not None:
-                    retained[prev_dir] = now
-                meta["retained_arrays"] = retained
                 tmp = out / f"manifest.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+                adir.mkdir()
+                replaced = False
                 try:
-                    tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+                    for name, arr in arrays.items():
+                        with open(adir / f"{name}.npy", "wb") as fh:
+                            np.save(fh, np.ascontiguousarray(arr), allow_pickle=False)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                    # Timestamped right before the swap, so a slow column write cannot eat the
+                    # predecessor's grace window; the directory mtime touched after the swap
+                    # (see below) extends it past the hook and replace retries.
+                    now = time.time()
+                    new_retained: dict[str, float] = {}
+                    for d, ts in retained.items():
+                        cand_d = out / d
+                        if not cand_d.is_dir():
+                            continue
+                        eff_ts = _superseded_at(
+                            out, d, ts,
+                            swap_mtime=(prev_mtime if d == prev_sup_dir else None),
+                        )
+                        if now - eff_ts < _ARRAYS_GRACE_S:
+                            try:
+                                d_key = cand_d.resolve().name if cand_d.resolve().parent == out.resolve() else d
+                            except OSError:
+                                d_key = d
+                            new_retained[d_key] = max(new_retained.get(d_key, eff_ts), eff_ts)
+                    retained = new_retained
+                    if prev_dir is not None:
+                        try:
+                            prev_res = (out / prev_dir).resolve()
+                            prev_key = prev_res.name if prev_res.parent == out.resolve() else prev_dir
+                        except OSError:
+                            prev_key = prev_dir
+                        retained[prev_key] = now
+                        meta["superseded_dir"] = prev_key
+                    meta["retained_arrays"] = retained
+                    raw_meta = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+                    with open(tmp, "wb") as fh:
+                        fh.write(raw_meta)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    new_token = _manifest_token_from_bytes(raw_meta)
+                    if before_replace is not None:
+                        before_replace(new_token)
                     _replace_with_retry(tmp, final)
+                    replaced = True  # the manifest swap IS the commit: adir is now live
                 except BaseException:
                     with contextlib.suppress(OSError):
                         tmp.unlink()
+                    # An interrupt may land after os.replace but before `replaced` is set: delete
+                    # the staged set ONLY when the manifest POSITIVELY proves it unpublished
+                    # (absent, or parsed and pointing elsewhere); an unreadable manifest keeps it.
+                    unpublished = False
+                    if not replaced:
+                        with contextlib.suppress(Exception):
+                            published, _, readable_now = _read_published_arrays(final)
+                            if readable_now:
+                                unpublished = (
+                                    published is None
+                                    or (out / published).resolve() != adir.resolve()
+                                )
+                    if unpublished:
+                        shutil.rmtree(adir, ignore_errors=True)
                     raise
-                bases[key] = arrays_dir
+                bases[key] = new_token
+                if prev_dir is not None:
+                    # Record the predecessor's supersession time AFTER the swap succeeded.
+                    with contextlib.suppress(OSError):
+                        os.utime(out / prev_dir)
+                # Superseded column sets (line-fingerprint sidecar included) stay whole for
+                # their grace window and are pruned together below, so a reader that pinned
+                # them can still finish; withdrawn sources' fingerprints leave with the set.
 
                 # Prune only when the predecessor manifest was readable (otherwise its
                 # column set is unknown). Keep ours, the predecessor, and every set within
@@ -2072,8 +2617,9 @@ class AtlasSnapshot:
                 # still mapped (Windows) is skipped whole instead of half-deleted.
                 if readable:
                     keep = {arrays_dir, *retained}
+                    keep_resolved = {(out / k).resolve() for k in keep}
                     for old in out.glob("arrays_*"):
-                        if old.is_dir() and old.name not in keep:
+                        if old.is_dir() and old.name not in keep and old.resolve() not in keep_resolved:
                             trash = out / f".trash_{old.name}_{uuid.uuid4().hex[:8]}"
                             try:
                                 os.rename(old, trash)
@@ -2130,7 +2676,8 @@ class AtlasSnapshot:
         mmap: bool,
     ) -> "AtlasSnapshot":
         root = Path(directory)
-        meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        raw_meta = (root / "manifest.json").read_bytes()
+        meta = json.loads(raw_meta.decode("utf-8"))
         snap = cls(
             dim=meta["dim"],
             encoder_id=meta["encoder_id"],
@@ -2156,13 +2703,27 @@ class AtlasSnapshot:
         if meta.get("format") == FORMAT_V2:
             anchors = snap._load_v2(root, meta, mmap=mmap)
             has_moments = bool(meta.get("has_moments", True))
-            # save() CASes against the column set this load pinned.
-            snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = str(meta["arrays_dir"])
         else:
             anchors = snap._load_v1(root, meta)
             has_moments = True
+        snap._load_provenance(meta)
+        snap.lineage_id = str(meta.get("lineage_id", ""))
+        # save()/refresh()/sync_tier1() CAS against the exact manifest bytes this load pinned.
+        snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
+        snap._loaded_dir = str(root.resolve())
         snap._restore_moments(anchors, has_moments)
         return snap
+
+    def _load_provenance(self, meta: Mapping[str, Any]) -> None:
+        """Restore the census; pre-V3b manifests migrate to untracked (unknown) entries."""
+        if "source_census" in meta:
+            self.provenance_schema = int(meta.get("provenance_schema", 1))
+            self.source_census = _census_from_json(meta["source_census"])
+            self.next_occurrence_id = int(meta.get("next_occurrence_id", 1))
+            self.retired_occurrences = [[int(o), int(v)] for o, v in meta.get("retired_occurrences", ())]
+        else:
+            self.provenance_schema = 0
+        self._backfill_untracked_census()
 
     def _load_v2(
         self, root: Path, meta: dict[str, Any], *, mmap: bool
@@ -2236,6 +2797,12 @@ class AtlasSnapshot:
                     self.postings.setdefault(voc[tid], {})[uid] = w
         if act_ids:
             self._live_x_sum = _sum_rows_f64(self._X, act_ids)
+
+        if "line_hash_sources" in meta:
+            # Lazy: record the immutable sidecar only; maintain()/save() materialize it.
+            self.__dict__["_line_hash_store"] = None
+            self._line_hashes_file = adir
+            self._line_hashes_sources = tuple(str(sid) for sid in meta["line_hash_sources"])
 
         if (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")

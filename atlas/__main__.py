@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any
 
-from .chunk import iter_directory_sources
+from .chunk import scan_directory_sources, unique_sources
 from .embed import (
     Encoder,
     HashingEncoder,
@@ -35,7 +36,7 @@ from .embed import (
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
-from .snapshot import AtlasSnapshot
+from .snapshot import AtlasSnapshot, _disk_key
 
 # Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
 QWEN_PROFILE_VERSION = "v1"
@@ -257,9 +258,26 @@ def _link_kv_dir(atlas_dir: Path, kv_dir: Path) -> None:
     tmp.replace(path)
 
 
+def _error_protected(active: set[str], error_paths: list[str]) -> set[str]:
+    """Active sources a scan error may hide: the error path itself or anything under it (an
+    error at the root, or one reported outside it, protects every active source). Uses
+    platform path case normalization so Windows case-insensitive paths stay protected."""
+    errs = [os.path.normcase(e).replace("\\", "/").rstrip("/") for e in error_paths]
+    if any(e in ("", ".") or e.startswith("/") or ":" in e or e.startswith("..") for e in errs):
+        return set(active)
+    out: set[str] = set()
+    for sid in active:
+        nsid = os.path.normcase(sid).replace("\\", "/")
+        if any(nsid == e or nsid.startswith(e + "/") for e in errs):
+            out.add(sid)
+    return out
+
+
 def _revoke_replaced(atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path) -> dict[str, Any] | None:
     """In-place rebuild: revoke every old active binding absent from the new snapshot in the
-    attached bank BEFORE the new Tier-0 manifest is saved (fail closed on a crash)."""
+    attached bank BEFORE the new Tier-0 manifest is swapped in (fail closed on a crash). Run as
+    `save(before_replace=...)`, i.e. under the Tier-0 writer lock, so the old snapshot read here
+    is exactly the one being replaced."""
     if not (Path(atlas_dir) / "manifest.json").exists() or not (kv_dir / "HEAD").exists():
         return None
     old = AtlasSnapshot.load(atlas_dir)
@@ -384,6 +402,10 @@ def main(argv: list[str] | None = None) -> int:
     kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
     if args.cmd == "build":
+        if _disk_key(kv_dir) == _disk_key(args.out):
+            # Same guard as Atlas.maintain: Tier-1 revocation/sync run under the Tier-0 writer
+            # lock, so a co-located bank would self-deadlock on the shared directory lock.
+            raise ValueError("--out must differ from the Tier-1 KV bank directory (--kv-dir)")
         if args.encoder == "auto":
             if (args.out / "manifest.json").exists():
                 enc = _infer_encoder_from_manifest(args.out, None)
@@ -392,17 +414,28 @@ def main(argv: list[str] | None = None) -> int:
         else:
             enc = _make_encoder(args.encoder, dim=args.dim)
         tier1 = args.deep or args.kv_model is not None
+        if not args.corpus_dir.is_dir():
+            raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
         if tier1:
-            sources = iter_directory_sources(str(args.corpus_dir))
+            scan = scan_directory_sources(str(args.corpus_dir))
+            sources = scan.sources
             atlas = Atlas(
-                AtlasSnapshot.build_from_sources(sources, enc, enable_moments=not args.no_moments), enc
+                AtlasSnapshot.build_from_sources(
+                    sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments
+                ),
+                enc,
             )
         else:
             atlas = Atlas.build_directory(
                 args.corpus_dir, encoder=enc, enable_moments=not args.no_moments
             )
-        replaced = _revoke_replaced(args.out, atlas.snapshot, kv_dir)
-        manifest = atlas.save(args.out)
+        revoked: list[dict[str, Any] | None] = [None]
+
+        def revoke_before_swap(_token: str) -> None:
+            revoked[0] = _revoke_replaced(args.out, atlas.snapshot, kv_dir)
+
+        manifest = atlas.save(args.out, before_replace=revoke_before_swap)
+        replaced = revoked[0]
         rep = atlas.snapshot.drift_report()
         out: dict[str, Any] = {
             "manifest": str(manifest),
@@ -481,42 +514,83 @@ def main(argv: list[str] | None = None) -> int:
             atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
             adds: list[tuple[str, bytes]] = []
             withdraws: list[str] = list(args.withdraw)
+            empties: list[str] = []
+            read_errors: list[str] = []
             live_sources: dict[str, bytes] = {}
             if args.sync is not None:
                 from .chunk import sha256_bytes
 
-                live_sources = dict(iter_directory_sources(str(args.sync)))
+                try:  # a missing / mistyped --sync root must never retire the whole census
+                    scan = scan_directory_sources(str(args.sync))
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise SystemExit(f"maintain --sync: {exc}") from exc
+                live_sources = dict(scan.sources)
+                read_errors = sorted(sid for sid, _ in scan.errors)
+                snap = atlas.snapshot
                 # Existing source -> source_version (first 16 hex of full-file sha256)
                 existing_ver: dict[str, str] = {}
-                for sid, uids in atlas.snapshot.source_to_units.items():
+                for sid, uids in snap.source_to_units.items():
                     if uids:
-                        existing_ver[sid] = atlas.snapshot.pointers[uids[0]].source_version
+                        existing_ver[sid] = snap.pointers[uids[0]].source_version
                 for sid, raw in live_sources.items():
                     cur_ver = sha256_bytes(raw)[:16]
                     if existing_ver.get(sid) != cur_ver:
                         adds.append((sid, raw))
-                for sid in existing_ver:
-                    if sid not in live_sources:
-                        withdraws.append(sid)
+                empties = [
+                    sid for sid in scan.empty
+                    if sid in existing_ver or (snap.source_census.get(sid) or {}).get("byte_len") != 0
+                ]
+                # A transient read error is never a physical deletion: keep every source at or
+                # under an error path as-is (a root-level error protects them all).
+                gone = snap.active_source_ids() - set(live_sources) - set(scan.empty)
+                gone -= _error_protected(gone, read_errors)
+                withdraws.extend(sorted(gone - set(withdraws)))
             base = args.root.resolve() if args.root else None
+            added: list[tuple[str, bytes]] = []
+            added_empty: list[str] = []
             for p in args.add:
                 rp = p.resolve()
                 if rp.is_dir():
-                    adds.extend(iter_directory_sources(str(rp)))
+                    dscan = scan_directory_sources(str(rp))
+                    added.extend(dscan.sources)
+                    added_empty.extend(dscan.empty)
                 elif rp.is_file():
                     sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
-                    adds.append((sid, rp.read_bytes()))
+                    raw = rp.read_bytes()
+                    if len(raw) == 0:
+                        added_empty.append(sid)
+                    else:
+                        added.append((sid, raw))
+            seen_add: set[str] = set()
+            all_add_ids = [sid for sid, _ in added] + list(added_empty)
+            repeated = sorted({sid for sid in all_add_ids if sid in seen_add or seen_add.add(sid)})
+            if repeated:  # even byte-identical or empty: two --add paths mapping to one id is ambiguous
+                raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
+            adds.extend(added)
+            empties = list(dict.fromkeys([*empties, *added_empty]))
+            try:  # --add may repeat a --sync edit (identical bytes collapse; conflicts fail closed)
+                adds = unique_sources(adds, what="--sync/--add")
+            except ValueError as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
+            withdraws = list(dict.fromkeys(withdraws))
+            clash = sorted({sid for sid, _ in adds} & set(withdraws))
+            if clash:
+                raise SystemExit(f"maintain: source_id(s) both added and withdrawn: {clash[:3]}")
+            # Each maintain is one durable transaction (fenced save, then adoption).
             rep = atlas.maintain(
                 add_or_edit_sources=adds,
                 withdraw_sources=withdraws,
+                empty_sources=empties,
                 enrich=args.enrich,
                 rotate_epoch=args.rotate,
+                persist_dir=args.atlas_dir,
             )
             revocation = atlas.last_tier1_revocation
             if args.sync is not None and not args.rotate and rep.recommend_rotate:
-                rep = atlas.maintain(rotate_epoch=True)
-            atlas.save(args.atlas_dir)
+                rep = atlas.maintain(rotate_epoch=True, persist_dir=args.atlas_dir)
             out: dict[str, Any] = dict(rep.__dict__)
+            if read_errors:
+                out["read_errors"] = read_errors
             # Revocation is automatic whenever a bank is attached; the receipt is opt-in so
             # plain `maintain` keeps its JSON shape.
             if store is not None and tier1_flags:
