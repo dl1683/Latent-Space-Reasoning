@@ -20,7 +20,7 @@ import numpy as np
 from atlas import cli as cli_mod
 from atlas import snapshot as snap_mod
 from atlas.__main__ import main as atlas_main
-from atlas.chunk import CustodyViolationError, scan_directory_sources
+from atlas.chunk import CustodyViolationError, DirectoryScan, scan_directory_sources
 from atlas.custody import Pin, Publication
 from atlas.embed import HashingEncoder
 from atlas.chunk import unique_sources
@@ -1699,6 +1699,26 @@ class Rev2MicroFixTests(unittest.TestCase):
         (only_empty / "py.typed").write_bytes(b"")
         self.assertIn("py.typed", Atlas.from_directory(only_empty, encoder=ENC).snapshot.source_census)
 
+    def test_commit1b_build_scan_errors_fail_closed_before_save_or_revoke(self) -> None:
+        from atlas import __main__ as main_mod
+        import atlas.engine as engine_mod
+
+        corpus = self._corpus()
+        out = self.root / "scan-error"
+        failed = DirectoryScan([], [], [], [("a/alpha.md", "Permission denied")])
+        for extra in ([], ["--deep", "--kv-model", "dummy"]):
+            with self.subTest(tier1=bool(extra)), \
+                    mock.patch.object(main_mod, "scan_directory_sources", return_value=failed), \
+                    mock.patch.object(engine_mod, "scan_directory_sources", return_value=failed), \
+                    mock.patch.object(Atlas, "save") as save, \
+                    mock.patch.object(main_mod, "_revoke_replaced") as revoke, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(SystemExit, "build: directory scan failed"):
+                    atlas_main(["build", str(corpus), "--out", str(out), "--encoder", "hash", "--dim", "64", *extra])
+                save.assert_not_called()
+                revoke.assert_not_called()
+                self.assertFalse((out / "manifest.json").exists())
+
     # Fix 6: build refuses a co-located Tier-1 bank (same guard as maintain) ----------------
     def test_fix6_build_refuses_kv_dir_equal_to_out(self) -> None:
         corpus = self._corpus()
@@ -1737,9 +1757,158 @@ class Rev2MicroFixTests(unittest.TestCase):
         self.assertEqual(stale["pointers"], [])
         self.assertTrue(stale["snapshot"]["partial"])
         for key in ("epoch_id", "data_version", "n_sources", "n_units"):
-            self.assertEqual(stale["snapshot"][key], normal["snapshot"][key])
+            self.assertIsNone(stale["snapshot"][key])
+        with mock.patch.object(srv.atlas, "head", side_effect=AssertionError("stale response read head")):
+            again = _bl(srv._stale_generation_response())
+        self.assertEqual(again, stale)
         compact = _bl(OrientServer(Atlas.load(self.dir, ENC), **kw)._stale_generation_response())
         self.assertTrue(compact["snapshot"]["generation_changed"])
+
+    def test_commit1b_tools_list_single_pin_and_generic_digest_fallback(self) -> None:
+        srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        with mock.patch.object(srv.atlas, "head", side_effect=AssertionError("unaccepted head read")), \
+                mock.patch.object(srv.atlas._publication, "read", wraps=srv.atlas._publication.read) as read:
+            desc = srv.handle(request)["result"]["tools"][0]["description"]
+        self.assertEqual(read.call_count, 1)
+        self.assertIn("files across", desc)
+        self.assertIn("zero live disk reads", desc)
+
+        srv._adopted_disk_token = "sha256:not-the-adopted-manifest"
+        with mock.patch.object(srv, "_sync_disk_generation", return_value=True), \
+                mock.patch("atlas.engine._ensure_cartography", side_effect=AssertionError("used rejected pin")):
+            reply = srv.handle(request)
+        fallback = reply["result"]["tools"][0]["description"]
+        self.assertIn("pre-built local latent snapshot", fallback)
+        for dynamic in ("files across", "spans; epoch", "zero live disk reads"):
+            self.assertNotIn(dynamic, fallback)
+
+        # A commit fence yields the same generic description (no pin-derived metadata), not an error.
+        fenced_srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        fenced_srv.atlas._publication.begin_commit()
+        with mock.patch("atlas.engine._ensure_cartography", side_effect=AssertionError("used fenced pin")):
+            fenced = fenced_srv.handle(request)
+        self.assertNotIn("error", fenced)
+        self.assertEqual(fenced["result"]["tools"][0]["description"], fallback)
+
+    def test_commit1b_pruning_is_writer_owned_retried_and_never_follows_links(self) -> None:
+        atlas = Atlas.load(self.dir, ENC)
+
+        def save_new(sid: str) -> str:
+            atlas.maintain(add_or_edit_sources=[(sid, f"{sid} pruning evidence\n".encode())])
+            atlas.save(self.dir)
+            return _manifest(self.dir)["arrays_dir"]
+
+        # Never recorded by any manifest: preserved even when the name matches the minted pattern.
+        unknown = [self.dir / "arrays_e0_v0_deadbeef", self.dir / ".trash_arrays_e0_v0_deadbeef_cafebabe",
+                   self.dir / "arrays_user", self.dir / ".trash_arrays_user"]
+        for directory in unknown:
+            directory.mkdir()
+            (directory / "keep.txt").write_text("user data", encoding="utf-8")
+        first = _manifest(self.dir)["arrays_dir"]
+        first_trash = self.dir / f".trash_{first}_0badf00d"  # shares an owned prefix, never recorded
+        first_trash.mkdir()
+        with mock.patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            second = save_new("new/a.md")  # `first` is the protected predecessor
+            with mock.patch.object(snap_mod.os, "rename", side_effect=OSError("still mapped")):
+                save_new("new/b.md")
+            # A failed prune keeps the expired set recorded, so the next save retries it.
+            self.assertTrue((self.dir / first).is_dir())
+            self.assertIn(first, _manifest(self.dir)["retained_arrays"])
+            save_new("new/c.md")
+            self.assertFalse((self.dir / first).exists())
+            self.assertFalse((self.dir / second).exists())
+            save_new("new/d.md")
+            self.assertNotIn(first, _manifest(self.dir)["retained_arrays"])  # gone once physically gone
+        self.assertTrue(first_trash.is_dir())  # a prefix match alone never grants ownership
+        for directory in unknown:
+            self.assertTrue((directory / "keep.txt").exists(), directory)
+
+        # (a) A recorded, expired set that is a symlink/junction is never renamed or deleted through.
+        linked = self.dir / _manifest(self.dir)["arrays_dir"]
+        with mock.patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            save_new("new/e.md")
+            with mock.patch.object(snap_mod, "_is_link_or_junction", side_effect=lambda p: p == linked),                     mock.patch.object(snap_mod.os, "rename") as rename,                     mock.patch.object(snap_mod.shutil, "rmtree") as rmtree:
+                save_new("new/f.md")
+        self.assertNotIn(linked, [call.args[0] for call in rename.call_args_list])
+        rmtree.assert_not_called()
+        self.assertTrue(linked.is_dir())
+
+        # (b) A failed trash delete is retried from the manifest's exact recorded name; an unrecorded
+        # sibling with the same owned prefix survives, and a recorded trash that became a link is
+        # never deleted through.
+        expired_set = self.dir / _manifest(self.dir)["arrays_dir"]
+        sibling = self.dir / f".trash_{expired_set.name}_0badf00d"
+        sibling.mkdir()
+        (sibling / "keep.txt").write_text("user data", encoding="utf-8")
+        with mock.patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            save_new("new/g.md")
+            with mock.patch.object(snap_mod, "_remove_owned_trash", return_value=False):  # renamed aside, delete fails
+                save_new("new/h.md")
+            self.assertFalse(expired_set.exists())
+            recorded = [n for n in _manifest(self.dir).get("retained_trash", ())
+                        if n.startswith(f".trash_{expired_set.name}_")]
+            self.assertEqual(len(recorded), 1)
+            trash = self.dir / recorded[0]
+            self.assertTrue(trash.is_dir())
+            reloaded = Atlas.load(self.dir, ENC)  # a manifest carrying `retained_trash` loads normally
+            self.assertEqual(reloaded.head().payload.data_version, atlas.head().payload.data_version)
+            with mock.patch.object(snap_mod, "_is_link_or_junction", side_effect=lambda p: p == trash):
+                save_new("new/i.md")
+            self.assertTrue(trash.is_dir())
+            self.assertIn(trash.name, _manifest(self.dir)["retained_trash"])  # still recorded: retried later
+            save_new("new/j.md")
+            self.assertFalse(trash.exists())
+            save_new("new/k.md")
+            self.assertNotIn(trash.name, _manifest(self.dir).get("retained_trash", ()))
+        self.assertTrue((sibling / "keep.txt").exists())
+
+    def test_commit1b_linked_predecessor_never_transfers_ownership_to_its_target(self) -> None:
+        atlas = Atlas.load(self.dir, ENC)  # loaded before the swap: the column set is in memory
+        first = _manifest(self.dir)["arrays_dir"]
+        target = self.dir / "arrays_e9_v9_0000beef"  # minted-looking, but never recorded by any manifest
+        os.rename(self.dir / first, target)
+        link = self.dir / first
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(target), str(link))
+            else:
+                os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            os.rename(target, link)
+            self.skipTest("cannot create a directory link on this host")
+        try:
+            with mock.patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+                for sid in ("new/a.md", "new/b.md", "new/c.md"):
+                    atlas.maintain(add_or_edit_sources=[(sid, f"{sid} link evidence\n".encode())])
+                    atlas.save(self.dir)
+                    meta = _manifest(self.dir)
+                    self.assertNotIn(target.name, meta.get("retained_arrays", {}))
+                    self.assertNotEqual(meta.get("superseded_dir"), target.name)
+            self.assertTrue(target.is_dir())
+            self.assertTrue(any(target.iterdir()))  # the link's target was never pruned through
+            self.assertTrue(os.path.lexists(link))
+        finally:
+            with contextlib.suppress(OSError):
+                os.rmdir(link) if os.name == "nt" else os.unlink(link)
+
+    def test_commit1b_retained_arrays_names_and_timestamps_are_strict(self) -> None:
+        from atlas.snapshot import _parse_published_arrays
+
+        meta = json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))
+        valid_int = "arrays_e2_v3_00000001"
+        valid_float = "arrays_e2_v3_00000002"
+        meta["retained_arrays"] = {
+            valid_int: 4, valid_float: 4.5,
+            "arrays_e2_v3_00000003": True, "arrays_e2_v3_00000004": float("nan"),
+            "arrays_e2_v3_00000005": float("inf"), "arrays_e2_v3_00000006": "4",
+            "arrays_e2_v3_00000007": None, "arrays_user": 10,
+        }
+        _prev, retained, _sup, readable = _parse_published_arrays(json.dumps(meta).encode())
+        self.assertTrue(readable)
+        self.assertEqual(retained, {valid_int: 4.0, valid_float: 4.5})
 
     # Rev 3 micro-edge regressions: malformed v2 / ./arrays_, interrupted utime grace, resolve OSError + normcase, dup empty --add
     def test_rev3_parse_published_arrays_rejects_malformed_v2_and_resolves_dot_prefix(self) -> None:

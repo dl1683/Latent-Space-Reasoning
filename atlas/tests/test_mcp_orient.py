@@ -954,12 +954,16 @@ class LexicalOnlyTests(unittest.TestCase):
         self.assertTrue(any(p.source_id in {"alpha/notes.txt", "beta/code.py"} for p in multi.pointers))
         self.assertNotIn("UNCOVERED_FACET", multi.warnings)
 
-        for query in ("no_such_token_anywhere", "missing first facet; absent second facet"):
-            empty = atlas.orient(query, k=2, evidence_set=True, lexical_only=True)
-            self.assertEqual(empty.pointers, ())
-            self.assertEqual(empty.candidate_tail, ())
-            self.assertIn("UNCOVERED_FACET", empty.warnings)
-            self.assertIn("LOW_CONFIDENCE", empty.warnings)
+        for mode in ("rrf", "tail_lift"):
+            for query in ("no_such_token_anywhere", "missing first facet; absent second facet"):
+                empty = atlas.orient(
+                    query, k=2, evidence_set=True, lexical_only=True, fusion_mode=mode,
+                )
+                self.assertEqual(empty.pointers, ())
+                self.assertEqual(empty.candidate_tail, ())
+                self.assertTrue(empty.zero_hit_terms)
+                self.assertIn("UNCOVERED_FACET", empty.warnings)
+                self.assertIn("LOW_CONFIDENCE", empty.warnings)
 
     def test_lexical_only_rejects_dense_graph_and_non_evidence_modes(self) -> None:
         atlas = self._atlas()
@@ -1115,6 +1119,60 @@ class LexicalOnlyTests(unittest.TestCase):
 
         full = OrientServer(atlas, evidence_set=True, lexical_only=True).call_orient(call)["structuredContent"]
         self.assertEqual(full["backend"], "tier0_structural")
+
+    def test_tail_lift_matches_bm25f_path_body_scores_and_full_corpus_tail(self) -> None:
+        from atlas.engine import _source_score_tail
+        import numpy as np
+
+        atlas = self._atlas({
+            "docs/body.txt": b"bodyquark specific evidence\n",
+            "docs/pathquark.txt": b"otherwise unrelated prose\n",
+            "docs/decoy.txt": b"archival filler only\n",
+        })
+        atlas.encoder = _NoEncoder()
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        for mode in ("rrf", "tail_lift"):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(type(state), "center_vector", side_effect=AssertionError("dense fallback")), \
+                    mock.patch.object(bm25, "scores_bm25f", wraps=bm25.scores_bm25f) as score_spy, \
+                    mock.patch.object(bm25, "query_term_coverage", wraps=bm25.query_term_coverage) as cov_spy:
+                out = atlas.orient(
+                    "bodyquark", subqueries=["pathquark"], k=2,
+                    evidence_set=True, lexical_only=True, fusion_mode=mode,
+                )
+            self.assertEqual(score_spy.call_count, 2 if mode == "tail_lift" else 0)
+            # Coverage ranks unshown sources by real lexical scores, never an all-zero array.
+            self.assertGreater(float(np.max(cov_spy.call_args.kwargs["score_arr"])), 0.0)
+            expected = {"docs/body.txt", "docs/pathquark.txt"} if mode == "tail_lift" else {"docs/body.txt"}
+            self.assertEqual({p.source_id for p in out.pointers}, expected)
+            if mode == "tail_lift":
+                raw = [bm25.scores_bm25f(text) for text in ("bodyquark", "pathquark")]
+            else:
+                raw = [bm25.top_with_scores(text, 40, distinct=True)[1] for text in ("bodyquark", "pathquark")]
+            self.assertEqual(out.score_tail, _source_score_tail(state, np.maximum.reduce(raw), None, 2))
+            self.assertTrue(all(m for m in out.pointer_matched_terms))  # never matched=None with q_overlap>0
+            self.assertEqual(tuple(len(m) for m in out.pointer_matched_terms), out.pointer_q_overlap)
+
+        # Served end to end (the `--bm25-only --fusion-mode tail_lift` server shape): the path-only
+        # witness arrives via BM25F path scoring with no dense work, and matched/q_overlap agree.
+        server = OrientServer(atlas, evidence_set=True, lexical_only=True, fusion_mode="tail_lift",
+                              bitter_lesson=True)
+        with mock.patch.object(type(state), "center_vector", side_effect=AssertionError("dense fallback")):
+            served = _bl(server.call_orient({"query": "bodyquark pathquark", "k": 2}))
+        self.assertEqual({p["source_id"] for p in served["pointers"]}, {"docs/body.txt", "docs/pathquark.txt"})
+        for item in served["pointers"]:
+            self.assertNotEqual(item.get("q_overlap"), 0)
+            self.assertTrue(item.get("matched"))
+
+    def test_matched_terms_uncapped_and_exactly_equal_q_overlap(self) -> None:
+        terms = [f"matchedterm{i}" for i in range(12)]
+        atlas = self._atlas({"docs/all.txt": " ".join(terms).encode()})
+        atlas.encoder = _NoEncoder()
+        out = atlas.orient(" ".join(terms), k=1, evidence_set=True, lexical_only=True)
+        self.assertEqual(out.pointer_q_overlap, (12,))
+        self.assertEqual(out.pointer_matched_terms, (tuple(terms),))
+        self.assertEqual(len(out.pointer_matched_terms[0]), out.pointer_q_overlap[0])
 
     def test_bm25_only_cli_rejects_incompatible_flags_and_proxy(self) -> None:
         cases = [
@@ -2881,6 +2939,143 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             self.assertFalse(any("sk-live" in p.source_id for p in result.pointers))
             self.assertFalse(any("sk-live" in s for siblings in result.sibling_sources for s in siblings))
 
+    def test_v4a_inferred_comparison_facets_never_starve_hop2_reserve_at_k3(self) -> None:
+        import numpy as np
+        from atlas.engine import _EnginePinState, _split_auto_facets, _split_natural_subqueries
+
+        files = {
+            f"decoys/note_{i:02d}.md": (
+                f"Subsystem{i:02d} settlement throughput benchmark record alpha_group_{i % 5} topic_{i * 7}."
+            ).encode()
+            for i in range(25)
+        }
+        files["registry/alpha.md"] = b"Project AlphaX9 routes all traffic through BridgeKestrel9.\n"
+        files["rules/kestrel.md"] = b"Engine BridgeKestrel9 permits 750 units per minute.\n"
+        files["clause_a/winner.md"] = b"Project AlphaX9 settlement throughput has unique cobalt routing evidence.\n"
+        files["clause_b/winner.md"] = b"Regional archives preserve encrypted snapshots under quarterly retention.\n"
+        atlas = self._build_atlas(files)
+        query = (
+            "What settlement throughput applies to Project AlphaX9 versus "
+            "regional archives that preserve encrypted snapshots"
+        )
+        self.assertEqual(_split_auto_facets(query), [])
+        clauses = _split_natural_subqueries(query)
+        self.assertEqual(len(clauses), 2)  # a natural comparison: both clauses become inferred facets
+
+        real_encode = atlas.encoder.encode_queries
+        seed_vec = real_encode(["What settlement throughput applies to Project AlphaX9?"])[0]
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        real_scores = bm25.scores_bm25f
+        real_center = state.center_vector
+        lanes = {
+            query: {"registry/alpha.md": 100.0},
+            clauses[0]: {"clause_a/winner.md": 100.0},
+            clauses[1]: {"clause_b/winner.md": 100.0},
+        }
+
+        def controlled_encode(texts):
+            if texts[0] == query:
+                return np.asarray([seed_vec, *(np.zeros_like(seed_vec) for _ in texts[1:])])
+            return real_encode(texts)
+
+        def controlled_scores(text, *args, **kwargs):
+            if text in lanes:
+                scores = np.zeros(state.n_active, dtype=np.float64)
+                for pos, uid_value in enumerate(state.active_ids):
+                    scores[pos] = lanes[text].get(state.pointers[int(uid_value)].source_id, 0.0)
+                return scores
+            return real_scores(text, *args, **kwargs)
+
+        def center_vector(pin_state, vector):
+            if not np.any(vector):
+                return np.zeros_like(np.asarray(vector, dtype=np.float32))
+            return real_center(vector)
+
+        with mock.patch.object(atlas.encoder, "encode_queries", side_effect=controlled_encode), \
+                mock.patch.object(_EnginePinState, "center_vector", new=center_vector), \
+                mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
+                mock.patch.object(bm25, "scores_bm25f", side_effect=controlled_scores):
+            result = atlas.orient(
+                query, k=3, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                hop1_seeds=2, hop2_quota=1, sig_terms=8, max_per_source=1, fusion_mode="tail_lift",
+                diversify_cad21=False,
+            )
+        roles = dict(zip((p.source_id for p in result.pointers), result.pointer_roles))
+        self.assertEqual(len(result.pointers), 3)
+        self.assertIn("registry/alpha.md", roles)  # the requested whole-query facet keeps its slot
+        self.assertEqual(roles.get("rules/kestrel.md"), "hop2", roles)  # the reserved bridge survives
+
+    def test_v4a_bm25f_only_exact_copy_choice_matches_zero_dense_hybrid_tail_lift(self) -> None:
+        import numpy as np
+        from atlas.engine import _EnginePinState
+
+        body = b"KeyPhrase77 credential rotation schedule for the vault.\n"
+        atlas = self._build_atlas({
+            "a/key.txt": body, "z/key.txt": body,
+            "notes/other.md": b"Rotation schedule overview for unrelated services.\n",
+            "notes/misc.md": b"General architecture overview.\n",
+        })
+        query = "KeyPhrase77 rotation schedule"
+
+        def zero_dense_hybrid(built, text):
+            dim = int(built.encoder.encode_queries(["probe"]).shape[1])
+            with mock.patch.object(
+                built.encoder, "encode_queries",
+                side_effect=lambda texts: np.zeros((len(texts), dim), dtype=np.float32),
+            ), mock.patch.object(
+                _EnginePinState, "center_vector",
+                new=lambda pin_state, vector: np.zeros_like(np.asarray(vector, dtype=np.float32)),
+            ):
+                return built.orient(text, k=2, steps=0, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")
+
+        lexical = atlas.orient(query, k=2, evidence_set=True, lexical_only=True, fusion_mode="tail_lift")
+        hybrid = zero_dense_hybrid(atlas, query)
+        lex_ids = [p.source_id for p in lexical.pointers]
+        self.assertEqual(lex_ids, [p.source_id for p in hybrid.pointers])
+        self.assertEqual(len({"a/key.txt", "z/key.txt"} & set(lex_ids)), 1)  # one alias per exact copy
+        rrf = atlas.orient(query, k=2, evidence_set=True, lexical_only=True, fusion_mode="rrf")
+        self.assertEqual(len({"a/key.txt", "z/key.txt"} & {p.source_id for p in rrf.pointers}), 1)
+
+        # Path-weighted copy pair: only the BM25F lane sees `aliaspath`, so tail_lift (lexical-only
+        # and zero-dense hybrid alike) must pick that alias, while RRF keeps the canonical copy.
+        aliased = self._build_atlas({
+            "a/aliaspath/key.txt": body, "z/another/key.txt": body,
+            "notes/other.md": b"Rotation schedule overview for unrelated services.\n",
+            "notes/misc.md": b"General architecture overview.\n",
+        })
+        copies = {"a/aliaspath/key.txt", "z/another/key.txt"}
+        path_query = "KeyPhrase77 rotation schedule aliaspath"
+
+        def copy_choice(res) -> list[str]:
+            return [p.source_id for p in res.pointers if p.source_id in copies]
+
+        lexical_tail = aliased.orient(path_query, k=2, evidence_set=True, lexical_only=True, fusion_mode="tail_lift")
+        self.assertEqual(copy_choice(lexical_tail), ["a/aliaspath/key.txt"])
+        self.assertEqual(copy_choice(zero_dense_hybrid(aliased, path_query)), ["a/aliaspath/key.txt"])
+        lexical_rrf = aliased.orient(path_query, k=2, evidence_set=True, lexical_only=True, fusion_mode="rrf")
+        self.assertEqual(copy_choice(lexical_rrf), ["z/another/key.txt"])
+
+    def test_v4a_plain_orient_matched_terms_agree_with_q_overlap_beyond_eight(self) -> None:
+        terms = [
+            "amberfox", "basaltowl", "cedarlynx", "dunemoth", "emberyak", "fjordelk",
+            "glacierant", "hollowbat", "ivoryeel", "junipercod", "krillhawk", "lichenram",
+        ]
+        atlas = self._build_atlas({
+            "target/all.md": (" ".join(terms) + "\n").encode(),
+            "notes/other.md": b"Independent background material.\n",
+            "notes/misc.md": b"General architecture overview.\n",
+        })
+        query = " ".join(terms)
+        res = atlas.orient(query, k=1)
+        self.assertEqual(res.pointers[0].source_id, "target/all.md")
+        self.assertEqual(len(res.pointer_matched_terms[0]), 12)
+        self.assertEqual(res.pointer_q_overlap[0], 12)
+        self.assertEqual(set(res.pointer_matched_terms[0]), set(terms))
+        srv = OrientServer(atlas, default_k=1, bitter_lesson=True, output_style="compact_facts")
+        wire = _bl(srv.call_orient({"query": query, "k": 1}))["pointers"][0]
+        self.assertEqual(len(wire["matched"]), 6)  # the compact wire display cap is unchanged
+
     def test_v3c_inferred_dedup_hop2_stays_after_backfill(self) -> None:
         from atlas import engine as engine_module
 
@@ -3048,7 +3243,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         bands, _ = self._hot_bands(
             state, uids, [1.0, 0.20, 0.10], "cobalt quartz granite",
         )
-        self.assertEqual(bands, ((1, 20), (25, 25), (30, 45)))
+        self.assertEqual(bands, ((1, 20), (25, 25)))  # 45-line file: supplemental union <= 22 lines
 
     def test_v3c_hot_bands_distant_uncovered_term_and_zero_overlap_v3b_parity(self) -> None:
         atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
@@ -3064,8 +3259,40 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         parity_v3b, _ = self._hot_bands(
             parity_state, parity_uids, [1.0, 0.8], "absent", bm25_enabled=False,
         )
-        self.assertEqual(parity, ((1, 100), (110, 150)))
+        self.assertEqual(parity, ((1, 100),))  # primary already exceeds half of this short file
         self.assertEqual(parity, parity_v3b)
+
+    def test_v4a_primary_merge_charges_neighbor_lines_to_short_file_budget(self) -> None:
+        atlas = self._hot_atlas(["cobalt", "quartz", "granite", "basalt"], decoys=4)
+        # A 10-line primary with donors on both sides in a 60-line file: V3b merging alone would
+        # emit (1, 40), i.e. 40 lines against a 30-line half-file cap.
+        state, uids = self._span_state(atlas, [(21, 30), (1, 20), (31, 40), (51, 60)])
+        for enabled in (True, False):
+            with self.subTest(bm25_enabled=enabled):
+                bands, _ = self._hot_bands(
+                    state, uids, [1.0, 0.9, 0.9, 0.0], "cobalt quartz granite", bm25_enabled=enabled,
+                )
+                self.assertLessEqual(sum(b - a + 1 for a, b in bands), 60 // 2)
+                self.assertTrue(any(a <= 21 and b >= 30 for a, b in bands), bands)  # primary never clipped
+                self.assertEqual(bands, ((1, 30),))
+
+        from atlas.engine import _trim_primary_band
+
+        # A neighbour the remaining budget cannot reach is skipped, never padded with gap lines.
+        gap = _trim_primary_band([1, 39, 1.0, True], [(30, 39, 1.0, True), (1, 5, 0.9, False)], (30, 39), 60)
+        self.assertEqual((gap[0][:2], gap[1]), ([30, 39], 20))
+        # A reachable one is clipped toward the primary to exactly the remaining budget.
+        clip = _trim_primary_band([1, 39, 1.0, True], [(30, 39, 1.0, True), (1, 25, 0.9, False)], (30, 39), 60)
+        self.assertEqual((clip[0][:2], clip[1]), ([10, 39], 0))
+
+    def test_v3c_hot_bands_primary_credit_requires_full_containment(self) -> None:
+        atlas = self._hot_atlas(["cobalt", "cobalt", "quartz"], decoys=2)
+        state, uids = self._span_state(atlas, [(150, 160), (1, 155), (300, 320)])
+        bands, _ = self._hot_bands(state, uids, [1.0, 0.9, 0.2], "cobalt quartz")
+        # The wide cobalt donor overlaps the primary but extends beyond its capped band. It must not
+        # donate primary credit and suppress the distant, fully contained quartz supplemental band.
+        self.assertEqual(bands, ((150, 160), (300, 320)))
+        self.assertLessEqual(sum(b - a + 1 for a, b in bands[1:]), 320 // 2 - 11)
 
     def test_v3c_hot_bands_oversized_credit_clip_and_revision_exclusion(self) -> None:
         atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
@@ -3078,7 +3305,8 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         activated_atlas = self._hot_atlas(["cobalt", "quartz", "delta"], decoys=4)
         activated, active_uids = self._span_state(activated_atlas, [(1, 100), (200, 350), (400, 420)])
         bands, bm25 = self._hot_bands(activated, active_uids, [1.0, 0.8, 0.1], "cobalt quartz delta")
-        self.assertEqual(bands, ((1, 100), (200, 319), (400, 420)))
+        # The file-line budget clips quartz credit away; the later valid delta band still earns a slot.
+        self.assertEqual(bands, ((1, 100), (400, 420)))
         collapsed = {int(bm25.sha_group[int(activated.id_to_pos[active_uids[1]])])}
         excluded, _ = self._hot_bands(
             activated, active_uids, [1.0, 0.8, 0.1], "cobalt quartz delta", collapsed_groups=collapsed,
@@ -3334,6 +3562,9 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             or any(a < primary.line_start or b > primary.line_end for a, b in hot.pointer_hot_bands[0])
         )
         self.assertEqual(hot.pointer_hot_bands[0], tuple(sorted(hot.pointer_hot_bands[0])))
+        # The merged neighbour is clipped to the half-file cap; the primary span stays whole.
+        self.assertLessEqual(sum(b - a + 1 for a, b in hot.pointer_hot_bands[0]), 69 // 2)
+        self.assertTrue(any(a <= primary.line_start and b >= primary.line_end for a, b in hot.pointer_hot_bands[0]))
 
     def test_v3a_default_rrf_compact_facts_and_call_pin_consistency(self) -> None:
         class PublishingBackend(AtlasBackend):
@@ -3755,7 +3986,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
                         self.assertEqual(both["content"], out["content"])  # channel never changes the text
                         self.assertEqual(both["structuredContent"], expected)
             stale_expected = {"pointers": [], "snapshot": (
-                {"epoch_id": 1, "data_version": 1, "n_sources": 3, "n_units": 3,
+                {"epoch_id": None, "data_version": None, "n_sources": None, "n_units": None,
                  "partial": True, "top_k_only": True, "live_disk": False}
                 if style == "pointers_only" else
                 {"partial": True, "top_k_only": True, "live_disk": False, "generation_changed": True}
@@ -3937,12 +4168,18 @@ class V3dChannelAndContractTests(unittest.TestCase):
         self.assertEqual(on_src[:5], off_src[:5])  # facet winners + fused fill (main_cap=5) identical across the pair
         self.assertFalse(any("sk-live" in s for s in on_src))  # safe alias, never the secret copy
         for i, sid in enumerate(on_src):
+            self.assertEqual(len(on.pointer_matched_terms[i]), on.pointer_q_overlap[i])
             if sid in self._WITNESSES:
                 self.assertEqual(on.pointer_lanes[i], "lex")
-                self.assertEqual(on.pointer_matched_terms[i], ())  # matched: whole-query terms only
-                self.assertEqual(on.pointer_q_overlap[i], 1)  # q_overlap: query + subquery terms
+                # matched == q_overlap terms: the one subquery term each witness carries (body / path)
+                expected_term = "zircon77" if sid == "w/body.md" else "pathquartz88"
+                self.assertEqual(on.pointer_matched_terms[i], (expected_term,))
+                self.assertEqual(on.pointer_q_overlap[i], 1)
             else:
-                self.assertEqual(on.pointer_matched_terms[i], ("alpha", "storage", "policy"))
+                self.assertEqual(
+                    on.pointer_matched_terms[i],
+                    ("alpha", "storage", "policy", "beta", "deployment", "gamma", "rollout"),
+                )
                 self.assertEqual(on.pointer_q_overlap[i], 7)
         small = [p.source_id for p in self._rare_run(atlas, 4).pointers]  # one rare slot: lowest (df, term)
         self.assertEqual(small[-1], "w/pathquartz88.md")
@@ -4579,12 +4816,14 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
                     self.assertTrue(snap["generation_changed"])
                     for key in ("epoch_id", "data_version", "n_sources", "n_units"):
                         self.assertNotIn(key, snap)
-        # Control: an abort on a server whose live head IS the adopted disk generation keeps the
-        # published identity (never the rejected pin's).
+        # Even a same-generation abort is identity-free; no unaccepted head metadata is released.
         fresh = OrientServer(Atlas.load(tmp / "idx", HashingEncoder(dim=64)), bitter_lesson=True,
                              output_style="pointers_only", **self.KW)
         snap = _bl(fresh._stale_generation_response())["snapshot"]
-        self.assertEqual((snap["epoch_id"], snap["data_version"], snap["n_units"]), disk_ident)
+        self.assertEqual(
+            (snap["epoch_id"], snap["data_version"], snap["n_sources"], snap["n_units"]),
+            (None, None, None, None),
+        )
 
     def test_cad21_early_rare_anchor_still_seeds_hop2(self) -> None:
         """Early-selected rare anchors seed Hop-2 when Cad21 admits them before the reserve, without
@@ -4610,6 +4849,41 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
         self.assertIn("hop2", res.pointer_roles)
         self.assertIn("truebridge42", res.funnel.latent_clue)
         self.assertIn("hop/target.md", {p.source_id for p in res.pointers})
+        self.assertEqual(res.funnel.hop2_added, 1)
+        released = atlas.orient(
+            "platform billing report summary overview rareentity77",
+            k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+        )
+        self.assertEqual(released.funnel.hop2_added, 1)
+        self.assertEqual(len(released.pointers), 6)  # the unused second reservation is released
+
+        import atlas.engine as engine_mod
+        with mock.patch.object(engine_mod, "_hop2_tail_lift_gate", return_value=""):
+            no_clue = atlas.orient(
+                "platform billing report summary overview rareentity77",
+                k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+                folder_diversity=True, steps=2,
+            )
+        self.assertEqual(no_clue.funnel.hop2_added, 0)
+        self.assertEqual(len(no_clue.pointers), 6)  # both reservations release when no clue exists
+        self.assertNotIn("hop2", no_clue.pointer_roles)
+
+        two_targets = Atlas(AtlasSnapshot.build_from_sources(base_sources + [
+            ("other/target2.md", b"truebridge42 alternate settlement evidence and independent details\n"),
+        ], enc, tokenizer_version=2), enc)
+        protected = two_targets.orient(
+            "platform billing report summary overview rareentity77",
+            k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+            folder_diversity=True, steps=2,
+        )
+        self.assertEqual(protected.funnel.hop2_added, 2)  # bridge/folder lanes cannot consume these slots
+        self.assertEqual(len(protected.pointers), 6)
+        self.assertEqual(
+            {"hop/target.md", "other/target2.md"} - {p.source_id for p in protected.pointers}, set(),
+        )
         # Case 2 (k=8): earlyrare55 (df=2, sorted before rareentity77 df=2) has two early non-bridging
         # matches; under single-list recording they fill both Hop-2 seed slots and crowd out the
         # reserve-admitted hop/anchor.md, whereas secondary rare_covered preserves hop/anchor.md.

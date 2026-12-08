@@ -147,6 +147,92 @@ class SignatureClueTests(unittest.TestCase):
         fallback = signature_clue(state, [ptrs["mod_03.py"]], "anything").split()
         self.assertTrue(set(BOILER) <= set(fallback), fallback)
 
+    def test_commit1b_mirrors_cannot_spoof_any_clue_surface(self) -> None:
+        shared = b"seedanchor independentbridge mirrored evidence\n"
+        positive_sources = [
+            ("seed/a.txt", b"seedanchor independentbridge alpha evidence\n"),
+            ("mirror/b.txt", b"independentbridge beta separate evidence\n"),
+        ]
+        for label, sources, independent in (
+            ("whole-file mirrors", [("seed/a.txt", shared), ("mirror/b.txt", shared)], False),
+            ("distinct witnesses", positive_sources, True),
+        ):
+            with self.subTest(case=label):
+                enc = HashingEncoder(dim=64)
+                decoys = [(f"noise/{i}.txt", f"unrelated archival filler {i}\n".encode()) for i in range(8)]
+                atlas = Atlas(AtlasSnapshot.build_from_sources([*sources, *decoys], enc), enc)
+                state = atlas.head().payload
+                bm25 = atlas._bm25_for(state)
+                seed = next(
+                    state.pointers[int(u)] for u in state.active_ids
+                    if state.pointers[int(u)].source_id == "seed/a.txt"
+                )
+                clue = signature_clue(state, [seed], "seedanchor")
+                plain = atlas.orient("seedanchor", k=1, empty_seed_floor=0.0)
+                import atlas.engine as engine_mod
+                with mock.patch.object(engine_mod, "_encode_hop2_query", wraps=engine_mod._encode_hop2_query) as hop2_enc:
+                    tail = atlas.orient(
+                        "seedanchor", k=4, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                        fusion_mode="tail_lift", empty_seed_floor=0.0, steps=0,
+                    )
+                if not independent:  # a rejected clue never pays for a Hop-2 encode
+                    self.assertEqual(tail.funnel.latent_clue or "", "")
+                    hop2_enc.assert_not_called()
+                pointer_terms = atlas._signature_terms(state, bm25, seed.unit_id)
+                for surface in (clue, plain.orientation_text, tail.funnel.latent_clue or "", " ".join(pointer_terms)):
+                    self.assertEqual("independentbridge" in surface, independent, surface)
+
+    def test_commit1b_independent_witness_edge_cases_and_census_fallback(self) -> None:
+        from atlas.engine import _independent_witnesses
+
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources([
+            ("a.txt", b"seedanchor independentbridge alpha evidence\n"),
+            ("b.txt", b"independentbridge beta separate evidence\n"),
+        ], enc), enc)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        tid = bm25.lookup["independentbridge"]
+        postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+        self.assertIsNotNone(_independent_witnesses(state, bm25, postings))
+        self.assertIsNone(_independent_witnesses(state, bm25, postings[:1]))  # same-file-only
+        without_census = replace(state, source_obs={})
+        self.assertIsNotNone(_independent_witnesses(without_census, bm25, postings))
+
+        # Byte-identical multi-chunk mirrors: the term sits in two DIFFERENT chunks of each copy, so
+        # the span-hash check alone passes; only the census content identity rejects the mirror pair.
+        filler = "".join(f"padding line {i} for chunk spread\n" for i in range(80))
+        mirror = f"mirrorterm opening clause\n{filler}closing mirrorterm clause\n".encode()
+        mirrored = Atlas(AtlasSnapshot.build_from_sources([
+            ("seed/a.txt", mirror), ("copy/b.txt", mirror),
+            *((f"noise/{i}.txt", f"unrelated archival filler {i}\n".encode()) for i in range(4)),
+        ], enc), enc)
+        m_state = mirrored.head().payload
+        m_bm25 = mirrored._bm25_for(m_state)
+        m_tid = m_bm25.lookup["mirrorterm"]
+        m_post = m_bm25.post_pos[int(m_bm25.off[m_tid]):int(m_bm25.off[m_tid + 1])]
+        self.assertGreaterEqual(len(set(int(g) for g in m_bm25.sha_group[m_post])), 2)  # span check passes
+        self.assertIsNone(_independent_witnesses(m_state, m_bm25, m_post))
+        self.assertIsNotNone(_independent_witnesses(replace(m_state, source_obs={}), m_bm25, m_post))
+
+        original_group = int(bm25.sha_group[postings[1]])
+        bm25.sha_group[postings[1]] = bm25.sha_group[postings[0]]
+        self.assertIsNone(_independent_witnesses(state, bm25, postings))  # repeated identical span
+        bm25.sha_group[postings[1]] = original_group
+
+        for sources in (
+            [("safe/a.txt", b"seedanchor pathwitness body\n"),
+             ("private_sk-live/b.txt", b"pathwitness secret duplicate\n")],
+            [("safe/a.txt", b"seedanchor pathwitness body\n"),
+             ("safe/pathwitness.txt", b"unrelated body only\n")],
+        ):
+            other = Atlas(AtlasSnapshot.build_from_sources(sources, enc), enc)
+            other_state = other.head().payload
+            other_bm25 = other._bm25_for(other_state)
+            term_id = other_bm25.lookup["pathwitness"]
+            body = other_bm25.post_pos[int(other_bm25.off[term_id]):int(other_bm25.off[term_id + 1])]
+            self.assertIsNone(_independent_witnesses(other_state, other_bm25, body))
+
     def test_small_corpus_unfiltered(self) -> None:
         enc = HashingEncoder(dim=64)
         atlas = Atlas(AtlasSnapshot.build_from_sources(_code_corpus(10), enc), enc)

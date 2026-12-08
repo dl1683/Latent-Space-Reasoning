@@ -613,6 +613,9 @@ def main(argv: list[str] | None = None) -> int:
         try:  # root-handle mismatch / unavailable verifier: fail closed before any write
             if tier1:
                 scan = scan_directory_sources(str(corpus_p), exclude_paths=excl, expected_root=corpus_p)
+                if scan.errors:
+                    details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
+                    raise OSError(f"directory scan failed: {details}")
                 sources = scan.sources
                 atlas = Atlas(
                     AtlasSnapshot.build_from_sources(

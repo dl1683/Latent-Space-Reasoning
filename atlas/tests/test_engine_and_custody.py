@@ -8,6 +8,7 @@ import json
 import math
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import threading
@@ -25,6 +26,7 @@ from atlas import (
     mean_multivector_value,
 )
 from atlas.__main__ import main as cli_main
+from atlas.chunk import DirectoryScan
 from atlas.moments import MomentForest
 from atlas.snapshot import dequantize_multivec, effective_df_cap
 from atlas.wsp import fit_shrinkage_whitener
@@ -116,6 +118,40 @@ class TestChunkingAndCustody(unittest.TestCase):
             self.assertEqual(u.sha256, hashlib.sha256(span).hexdigest())
             cursor = u.byte_end
         self.assertEqual(cursor, len(raw))
+
+    def test_commit1b_fenced_orient_is_identity_free_and_never_reads_pin_payload(self) -> None:
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_corpus(3), enc), enc)
+        atlas._publication.begin_commit()
+        with patch("atlas.engine._ensure_cartography", side_effect=AssertionError("used fenced state")):
+            fenced = atlas.orient("ledger vault", empty_seed_floor=0.0)
+        self.assertTrue(fenced.partial)
+        self.assertEqual((fenced.epoch_id, fenced.data_version), (0, 0))
+        self.assertEqual(fenced.funnel.n_active_units, 0)
+        self.assertEqual(fenced.active_source_count, 0)
+        self.assertEqual(fenced.loaded_manifest_sha256, "")
+        self.assertEqual(fenced.pointers, ())
+
+        class ExplodingPin:
+            @property
+            def payload(self):
+                raise AssertionError("abort read pin.payload")
+
+        churn_read = SimpleNamespace(partial=True, fenced=False, value=None, pin=ExplodingPin())
+        with patch.object(atlas._publication, "read", return_value=churn_read):
+            churn = atlas.orient("ledger vault", empty_seed_floor=0.0)
+        self.assertTrue(churn.partial)
+        self.assertEqual((churn.epoch_id, churn.data_version), (0, 0))
+        self.assertIn("changed during both pinned attempts", churn.orientation_text)
+
+    def test_commit1b_build_directory_scan_error_precedes_snapshot_build(self) -> None:
+        failed = DirectoryScan([("kept.md", b"must not build")], [], [], [("broken.md", "Permission denied")])
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("atlas.engine.scan_directory_sources", return_value=failed), \
+                patch.object(AtlasSnapshot, "build_from_sources") as build:
+            with self.assertRaisesRegex(OSError, "directory scan failed: broken.md: Permission denied"):
+                Atlas.build_directory(tmp, encoder=HashingEncoder(dim=64))
+            build.assert_not_called()
 
     def test_zero_overlap_two_hop_bridge_discovery(self) -> None:
         enc = HashingEncoder(dim=256, seed=11)
@@ -3695,6 +3731,293 @@ class V3eExecReviewV2FixTests(unittest.TestCase):
                     self.assertEqual(_parse_published_arrays(json.dumps(meta).encode()), (None, {}, None, True))
         # V2 still fails closed on a non-string arrays_dir.
         self.assertFalse(_parse_published_arrays(b'{"format":"latent-atlas-v2","arrays_dir":123}')[3])
+
+
+class V4aTrashOwnershipTests(unittest.TestCase):
+    """Trash deletion needs a writer-minted, unoccupied name AND the owner token this writer wrote
+    into the set it moved; rooted retention spellings never confer ownership on a local directory."""
+
+    @staticmethod
+    def _manifest(out: Path) -> dict[str, Any]:
+        return json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+
+    def _expiring(self, out: Path) -> tuple[Atlas, str]:
+        """Two saves: the first set is now a superseded predecessor that the next save expires."""
+        atlas = _v3e_atlas(_v3e_sources())
+        atlas.save(out)
+        first = self._manifest(out)["arrays_dir"]
+        atlas.save(out)
+        return atlas, first
+
+    @staticmethod
+    def _unowned(path: Path) -> Path:
+        path.mkdir()
+        (path / "keep.txt").write_text("user data", encoding="utf-8")
+        return path / "keep.txt"
+
+    def test_pre_publish_trash_collision_never_mints_or_deletes_the_unowned_directory(self) -> None:
+        import uuid
+        import atlas.snapshot as snap_mod
+
+        fixed = uuid.UUID("cafebabe" + "0" * 24)
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            keep = self._unowned(out / f".trash_{first}_cafebabe")
+            with patch.object(snap_mod.uuid, "uuid4", return_value=fixed):
+                atlas.save(out)  # save 1: all 16 candidates are occupied -> nothing minted for `first`
+            m = self._manifest(out)
+            self.assertEqual([n for n in m.get("retained_trash", {}) if first in n], [])
+            self.assertTrue((out / first).is_dir())
+            self.assertIn(first, m["retained_arrays"])  # still recorded: retried next save
+            self.assertTrue(keep.exists())
+            atlas.save(out)  # save 2: `first` moves to a fresh name and is deleted
+            self.assertFalse((out / first).exists())
+            self.assertTrue(keep.exists())
+            self.assertNotIn(keep.parent.name, self._manifest(out).get("retained_trash", {}))
+            atlas.save(out)
+            self.assertTrue(keep.exists())
+
+    def test_post_publish_trash_race_never_deletes_the_unowned_directory(self) -> None:
+        import atlas.snapshot as snap_mod
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            raced: list[Path] = []
+
+            def occupy_minted_name(_token: str) -> None:
+                (tmp,) = out.glob("manifest.*.tmp")
+                minted = json.loads(tmp.read_text(encoding="utf-8"))["retained_trash"]
+                (name,) = [n for n in minted if n.startswith(f".trash_{first}_")]
+                raced.append(self._unowned(out / name))
+
+            atlas.save(out, before_replace=occupy_minted_name)  # save 1: the rename finds it occupied
+            (keep,) = raced
+            self.assertTrue(keep.exists())
+            self.assertEqual(sorted(p.name for p in keep.parent.iterdir()), ["keep.txt"])  # no marker planted
+            self.assertTrue((out / first).is_dir())
+            self.assertFalse((out / first / snap_mod._TRASH_OWNER_MARKER).exists())  # marker withdrawn
+            atlas.save(out)  # save 2: the occupied name is neither carried forward nor deleted
+            self.assertTrue(keep.exists())
+            self.assertNotIn(keep.parent.name, self._manifest(out).get("retained_trash", {}))
+            self.assertFalse((out / first).exists())  # retried under a fresh, unoccupied name
+            atlas.save(out)
+            self.assertTrue(keep.exists())
+
+    def test_owned_trash_whose_first_delete_fails_keeps_its_marker_and_is_finished_next_save(self) -> None:
+        import atlas.snapshot as snap_mod
+
+        real_unlink = snap_mod.os.unlink
+
+        def locked_unlink(path, *args, **kwargs):  # a still-mapped column file (Windows)
+            p = Path(path)
+            if any(part.startswith(".trash_arrays_") for part in p.parts) and p.name.endswith(".npy"):
+                raise PermissionError(13, "file is mapped", str(p))
+            return real_unlink(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            with patch.object(snap_mod.os, "unlink", side_effect=locked_unlink):
+                atlas.save(out)  # save 1: moved aside, delete fails part-way
+            self.assertFalse((out / first).exists())
+            recorded = self._manifest(out)["retained_trash"]
+            (name,) = [n for n in recorded if n.startswith(f".trash_{first}_")]
+            trash = out / name
+            marker = trash / snap_mod._TRASH_OWNER_MARKER
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(encoding="utf-8"), recorded[name])
+            self.assertTrue(list(trash.rglob("*.npy")))  # the set now lives at trash / first
+            atlas.save(out)  # save 2: the owner token is verified and cleanup finishes
+            self.assertFalse(trash.exists())
+            atlas.save(out)
+            self.assertNotIn(name, self._manifest(out).get("retained_trash", {}))
+
+    def test_write_trash_owner_never_overwrites_an_existing_marker_or_hard_link(self) -> None:
+        import os
+        from atlas.snapshot import _TRASH_OWNER_MARKER, _write_trash_owner
+
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            existing = base / "existing"
+            existing.mkdir()
+            (existing / _TRASH_OWNER_MARKER).write_bytes(b"prior marker bytes")
+            self.assertFalse(_write_trash_owner(existing, "f" * 32))
+            self.assertEqual((existing / _TRASH_OWNER_MARKER).read_bytes(), b"prior marker bytes")
+
+            linked = base / "linked"
+            linked.mkdir()
+            victim = base / "victim.txt"
+            victim.write_bytes(b"victim bytes")
+            os.link(victim, linked / _TRASH_OWNER_MARKER)
+            self.assertFalse(_write_trash_owner(linked, "f" * 32))
+            self.assertEqual(victim.read_bytes(), b"victim bytes")
+            self.assertEqual((linked / _TRASH_OWNER_MARKER).read_bytes(), b"victim bytes")
+
+            fresh = base / "fresh"
+            fresh.mkdir()
+            self.assertTrue(_write_trash_owner(fresh, "f" * 32))
+            self.assertEqual((fresh / _TRASH_OWNER_MARKER).read_bytes(), b"f" * 32)
+
+    def test_write_trash_owner_cleans_up_partial_marker_on_write_failure(self) -> None:
+        import errno
+        import io
+        import os
+        import atlas.snapshot as snap_mod
+
+        class _DiskFull(io.FileIO):
+            def write(self, _b):  # type: ignore[override]
+                raise OSError(errno.ENOSPC, "no space")
+
+        real_open, real_fdopen = snap_mod.os.open, snap_mod.os.fdopen
+        marker_fds: set[int] = set()
+
+        def tracking_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if Path(path).name == snap_mod._TRASH_OWNER_MARKER:
+                marker_fds.add(fd)
+            return fd
+
+        def full_fdopen(fd, *args, **kwargs):  # only the marker's fd hits a full disk
+            if fd in marker_fds:
+                return _DiskFull(fd, "wb")
+            return real_fdopen(fd, *args, **kwargs)
+
+        def disk_full():
+            return patch.multiple(snap_mod.os, open=tracking_open, fdopen=full_fdopen)
+
+        with tempfile.TemporaryDirectory() as d:
+            trash = Path(d) / ".trash_arrays_e1_v1_feedcafe_0badf00d"
+            trash.mkdir()
+            with disk_full():
+                self.assertFalse(snap_mod._write_trash_owner(trash, "f" * 32))
+            self.assertFalse(os.path.lexists(trash / snap_mod._TRASH_OWNER_MARKER))
+            os.rmdir(trash)  # nothing partial left behind
+            self.assertFalse(trash.exists())
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            marker_fds.clear()
+            with disk_full():
+                atlas.save(out)  # save 1: the claimed trash dir is rolled back, `first` untouched
+            self.assertTrue(marker_fds)  # the marker write really was attempted
+            self.assertEqual(list(out.glob(".trash_*")), [])
+            self.assertTrue((out / first).is_dir())
+            self.assertFalse(os.path.lexists(out / first / snap_mod._TRASH_OWNER_MARKER))
+            atlas.save(out)  # save 2: `first` is retried and removed cleanly
+            self.assertFalse((out / first).exists())
+            self.assertEqual(list(out.glob(".trash_*")), [])
+
+    def test_failed_final_rmdir_restores_the_marker_and_is_finished_next_save(self) -> None:
+        import atlas.snapshot as snap_mod
+
+        real_rmdir = snap_mod.os.rmdir
+
+        def locked_rmdir(path, *args, **kwargs):  # the emptied trash directory itself is busy
+            if Path(path).name.startswith(".trash_arrays_"):
+                raise PermissionError(13, "directory is busy", str(path))
+            return real_rmdir(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            with patch.object(snap_mod.os, "rmdir", side_effect=locked_rmdir):
+                atlas.save(out)  # save 1: everything but the marker is purged, the final rmdir fails
+            self.assertFalse((out / first).exists())
+            recorded = self._manifest(out)["retained_trash"]
+            (name,) = [n for n in recorded if n.startswith(f".trash_{first}_")]
+            trash = out / name
+            marker = trash / snap_mod._TRASH_OWNER_MARKER
+            self.assertTrue(trash.is_dir())
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(encoding="utf-8"), recorded[name])
+            self.assertEqual(sorted(p.name for p in trash.iterdir()), [snap_mod._TRASH_OWNER_MARKER])
+            atlas.save(out)  # save 2: ownership is still proven and removal finishes
+            self.assertFalse(trash.exists())
+            atlas.save(out)  # save 3: the finished name is no longer recorded
+            self.assertNotIn(name, self._manifest(out).get("retained_trash", {}))
+
+    def test_trash_name_occupied_after_lexists_is_never_replaced_or_marked(self) -> None:
+        import atlas.snapshot as snap_mod
+
+        real_mkdir = snap_mod.os.mkdir
+        raced: list[Path] = []
+
+        def racing_mkdir(path, *args, **kwargs):  # an empty unowned dir appears right before the claim
+            p = Path(path)
+            if p.name.startswith(".trash_arrays_") and not raced:
+                real_mkdir(p)
+                raced.append(p)
+            return real_mkdir(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas, first = self._expiring(out)
+            with patch.object(snap_mod.os, "mkdir", side_effect=racing_mkdir):
+                atlas.save(out)  # save 1: the atomic claim raises FileExistsError
+            (collided,) = raced
+            self.assertTrue(collided.is_dir())
+            self.assertEqual(list(collided.iterdir()), [])  # neither moved onto nor marked
+            self.assertTrue((out / first).is_dir())
+            self.assertFalse((out / first / snap_mod._TRASH_OWNER_MARKER).exists())
+            atlas.save(out)  # save 2: the unowned name is neither carried nor deleted; `first` retried
+            self.assertTrue(collided.is_dir())
+            self.assertEqual(list(collided.iterdir()), [])
+            self.assertNotIn(collided.name, self._manifest(out).get("retained_trash", {}))
+            self.assertFalse((out / first).exists())
+
+    def test_owner_marker_with_wrong_token_or_legacy_list_is_never_deleted(self) -> None:
+        from atlas.snapshot import _TRASH_OWNER_MARKER, _parse_retained_trash, _remove_owned_trash
+
+        with tempfile.TemporaryDirectory() as d:
+            trash = Path(d) / ".trash_arrays_e1_v1_feedcafe_0badf00d"
+            keep = self._unowned(trash)
+            (trash / _TRASH_OWNER_MARKER).write_text("f" * 32, encoding="utf-8")
+            self.assertFalse(_remove_owned_trash(trash, "0" * 32))
+            self.assertTrue(keep.exists())
+            self.assertTrue(_remove_owned_trash(trash, "f" * 32))
+            self.assertFalse(trash.exists())
+        name = ".trash_arrays_e1_v1_feedcafe_0badf00d"
+        self.assertEqual(_parse_retained_trash(json.dumps({"retained_trash": [name]}).encode()), {})
+        for bad in ({name: "F" * 32}, {name: "f" * 31}, {name: 7}, {"/" + name: "f" * 32},
+                    {"../" + name: "f" * 32}, {name + "/x": "f" * 32}):
+            with self.subTest(entry=bad):
+                self.assertEqual(_parse_retained_trash(json.dumps({"retained_trash": bad}).encode()), {})
+        self.assertEqual(_parse_retained_trash(json.dumps({"retained_trash": {name: "f" * 32}}).encode()),
+                         {name: "f" * 32})
+
+    def test_rooted_retention_spelling_never_confers_ownership(self) -> None:
+        import atlas.snapshot as snap_mod
+        from atlas.snapshot import _norm_arrays_name, _parse_published_arrays
+
+        base = "arrays_e1_v1_feedcafe"
+        rooted = (f"/{base}", f"\\{base}", f"C:/{base}", f"C:\\{base}", f"C:{base}", f"//srv/share/{base}",
+                  f"\\\\srv\\share\\{base}", f"../{base}", f"x/../{base}")
+        for spelling in rooted:
+            with self.subTest(spelling=spelling):
+                self.assertIsNone(_norm_arrays_name(spelling))
+        for relative in (base, f"./{base}", f".\\{base}", f"././{base}"):
+            self.assertEqual(_norm_arrays_name(relative), base)
+        good = "arrays_e1_v3_0123abcd"
+        meta = {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": good,
+                "retained_arrays": {s: 0.0 for s in rooted}, "superseded_dir": rooted[0]}
+        self.assertEqual(_parse_published_arrays(json.dumps(meta).encode()), (good, {}, None, True))
+
+        with tempfile.TemporaryDirectory() as d, patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
+            out = Path(d)
+            atlas = _v3e_atlas(_v3e_sources())
+            atlas.save(out)
+            keep = self._unowned(out / base)
+            m = self._manifest(out)
+            m["retained_arrays"] = {**m.get("retained_arrays", {}), **{s: 0.0 for s in rooted}}
+            (out / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+            fresh = _v3e_atlas(_v3e_sources())  # no lineage here: an explicit rebuild over the edited manifest
+            fresh.save(out)
+            fresh.save(out)
+            self.assertTrue(keep.exists())
+            self.assertEqual(sorted(p.name for p in out.iterdir() if p.name.startswith(".trash_")), [])
 
 
 if __name__ == "__main__":

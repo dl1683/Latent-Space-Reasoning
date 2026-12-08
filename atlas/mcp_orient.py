@@ -764,26 +764,10 @@ class OrientServer:
         """Brand-new empty partial answer: no pointer or content from any generation is released."""
         note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
         if self.bitter_lesson and self.output_style == "pointers_only":
-            # pointers_only keeps its exact snapshot keys. A disk-backed server emits the identity/
-            # counts ONLY when the live head pin IS the last adopted on-disk generation (its manifest
-            # digest equals the adopted disk token); a rejected pin (an unpersisted in-memory
-            # maintain(), or a digest that mismatches the disk) never leaks its unpublished
-            # epoch/version/counts and yields null identity. An in-memory server (no index dir)
-            # serves its head directly, so nothing there is unpublished. `partial` + zero pointers
-            # mark the answer as aborted.
-            from .engine import _ensure_cartography
-
+            # pointers_only keeps its exact snapshot keys, always with null identity/counts: the
+            # generation changed mid-query, so no head (accepted, fenced or rejected) is read and no
+            # epoch/version/count of any pin is released. `partial` + zero pointers mark the abort.
             ident: dict[str, Any] = {"epoch_id": None, "data_version": None, "n_sources": None, "n_units": None}
-            with contextlib.suppress(Exception):
-                head_state = self.atlas.head().payload
-                pin_sha = str(getattr(head_state, "loaded_manifest_sha256", "") or "")
-                adopted = self._adopted_disk_token
-                if self._index_dir is None or (pin_sha and adopted is not None and f"sha256:{pin_sha}" == adopted):
-                    _ensure_cartography(head_state)
-                    ident = {
-                        "epoch_id": int(head_state.epoch_id), "data_version": int(head_state.data_version),
-                        "n_sources": int(head_state._src_safe_mask.sum()), "n_units": int(head_state.n_active),
-                    }
             payload: dict[str, Any] = {"pointers": [], "snapshot": {
                 **ident, "partial": True, "top_k_only": True, "live_disk": False,
             }}
@@ -1190,20 +1174,24 @@ class OrientServer:
             elif method == "tools/list":
                 if self.bitter_lesson:
                     from .engine import _ensure_cartography
-                    if self._index_dir is not None:
-                        # Live folder/count metadata follows disk; never advertise a stale generation.
-                        if not self._orient_lock.acquire(timeout=self.orient_wait_s):
-                            raise RpcError(-32000, "atlas_orient busy: cannot verify the on-disk snapshot")
-                        try:
-                            synced = self._sync_disk_generation()
-                        finally:
-                            self._orient_lock.release()
-                        if not synced:
+                    # Sync, pin capture, and the final disk check are one server-locked custody step.
+                    if not self._orient_lock.acquire(timeout=self.orient_wait_s):
+                        raise RpcError(-32000, "atlas_orient busy: cannot verify the on-disk snapshot")
+                    try:
+                        if not self._sync_disk_generation():
                             raise RpcError(-32000, "atlas_orient: on-disk snapshot refresh failed (fail-closed)")
-                    head_state = self.atlas.head().payload
-                    _ensure_cartography(head_state)
-                    n_sources = int(head_state._src_safe_mask.sum())
-                    n_units = int(head_state.n_active)
+                        generation = self._adopted_disk_token
+                        read = self.atlas._publication.read(lambda pin: pin.payload)
+                        head_state = None if read.partial else read.value
+                        if head_state is not None and self._index_dir is not None:
+                            pin_sha = str(getattr(head_state, "loaded_manifest_sha256", "") or "")
+                            if (not pin_sha or generation is None or f"sha256:{pin_sha}" != generation
+                                    or self._disk_token_now() != generation):
+                                head_state = None
+                    finally:
+                        self._orient_lock.release()
+                    if head_state is not None:
+                        _ensure_cartography(head_state)
                     schema = {
                         "type": "object",
                         "properties": {
@@ -1234,12 +1222,19 @@ class OrientServer:
                             "indexed line extents, siblings, lane, q_overlap when 0, obs/edited_lines when edited), "
                             "safe-source query-term counts, and score-tail facts."
                         )
-                    top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
+                    custody_desc = ""
+                    if head_state is not None:
+                        top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
+                        custody_desc = (
+                            f" ({int(head_state._src_safe_mask.sum())} files across {top_dirs}; "
+                            f"{int(head_state.n_active)} spans; epoch {int(head_state.epoch_id)}."
+                            f"v{int(head_state.data_version)}; zero live disk reads)"
+                        )
                     hop_clause = " + 2-hop" if self.sig_2hop else ""
                     desc = (
-                        f"Hybrid semantic + path/body lexical{hop_clause} search over a pre-built local latent snapshot of this corpus "
-                        f"({n_sources} files across {top_dirs}; {n_units} spans; epoch {int(head_state.epoch_id)}.v{int(head_state.data_version)}; zero live disk reads). "
-                        f"{returns_desc} Contains no raw file text; non-exhaustive (top-k only); does not reflect unsaved disk edits."
+                        f"Hybrid semantic + path/body lexical{hop_clause} search over a pre-built local latent snapshot of this corpus"
+                        f"{custody_desc}. {returns_desc} Contains no raw file text; non-exhaustive (top-k only); "
+                        "does not reflect unsaved disk edits."
                     )
                     result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
                 else:

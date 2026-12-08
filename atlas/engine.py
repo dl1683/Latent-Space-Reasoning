@@ -1634,7 +1634,7 @@ def hop2_query(query: str, clue: str) -> str:
 
 def signature_clue(
     state: _EnginePinState, pointers: Sequence[Pointer], query: str, *, n_terms: int = 12,
-    subqueries: Sequence[str] = (),
+    subqueries: Sequence[str] = (), bm25: _BinaryBM25 | None = None,
 ) -> str:
     """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
     `pointers` (scrubbed `query` + `subqueries` tokens excluded), tie-broken by `(-weight, term)`.
@@ -1655,6 +1655,20 @@ def signature_clue(
         for term, w in state.sparse_signatures[p.unit_id].items():
             if term not in q_toks and _safe_clue_term(term, version=2, min_len=3):
                 agg[term] += float(w)
+    if not agg:
+        return ""
+    bm25 = bm25 if bm25 is not None else _BinaryBM25(state)
+    independent: Counter[str] = Counter()
+    for term, weight in agg.items():
+        tid = bm25.lookup.get(term)
+        if tid is None:
+            continue
+        postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+        if _independent_witnesses(state, bm25, postings) is not None:
+            independent[term] = weight
+    agg = independent
+    if not agg:
+        return ""
     n_act = state.n_active
     if n_act >= 20:
         df_cap = max(12, int(0.15 * n_act))
@@ -1708,13 +1722,10 @@ def _select_tail_lift_hop2_anchors(
                 continue
             a, b = int(bm25.off[tid_i]), int(bm25.off[tid_i + 1])
             postings = bm25.post_pos[a:b]
-            safe_postings = postings[state._pos_safe_mask[postings]]
-            # Repeated chunks, exact aliases, and secret-only hits are not independent witnesses.
-            if np.unique(bm25.sha_group[safe_postings]).size < 2:
+            safe_postings = _independent_witnesses(state, bm25, postings)
+            if safe_postings is None:
                 continue
             source_ids = np.unique(state._pos_src_idx[safe_postings])
-            if source_ids.size < 2:
-                continue
             df_corpus = int(source_ids.size)
             df_family = int(np.count_nonzero(state._src_family_id[source_ids] == family_id))
             p_corpus = df_corpus / n_safe_sources
@@ -1983,6 +1994,37 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         object.__setattr__(state, "_pos_src_idx", pos_src)
 
 
+def _independent_witnesses(
+    state: _EnginePinState, bm25: _BinaryBM25, postings: Sequence[int] | np.ndarray,
+) -> np.ndarray | None:
+    """Safe active body postings with independent content and span provenance, else None.
+
+    Two source paths are insufficient when census SHA-256 proves they are whole-file mirrors.
+    Path postings never enter this predicate; callers supply only `_BinaryBM25.post_pos` slices.
+    """
+    _ensure_cartography(state)
+    pos = np.asarray(postings, dtype=np.int64)
+    if pos.size:
+        pos = pos[(pos >= 0) & (pos < state.n_active)]
+        pos = pos[state._pos_safe_mask[pos]]
+    if pos.size < 2:
+        return None
+    groups = bm25.sha_group[pos]
+    if not np.any(groups != groups[0]):
+        return None
+    first: str | None = None
+    for src_idx in np.unique(state._pos_src_idx[pos]):  # exits at the second distinct identity
+        sid = str(state._src_names[int(src_idx)])
+        entry = state.source_obs.get(sid)
+        content_sha = str(entry.get("content_sha256", "") or "") if entry is not None else ""
+        identity = f"content:{content_sha}" if content_sha else f"source:{sid}"
+        if first is None:
+            first = identity
+        elif identity != first:
+            return pos
+    return None
+
+
 def _source_score_tail(
     state: _EnginePinState,
     scores: np.ndarray,
@@ -2049,8 +2091,8 @@ def _merge_supplemental_bands(
     intervals: Iterable[tuple[int, int, float, int]],
     *,
     primary_range: tuple[int, int],
-) -> list[list[int | float]]:
-    """Merge term-carrying spans without crossing primary_range, dropping clipped-unit credit."""
+) -> tuple[list[list[int | float]], list[list[tuple[int, int, int]]]]:
+    """Merge term-carrying spans without crossing primary_range, retaining clip-credit inputs."""
     pb0, pb1 = (int(primary_range[0]), int(primary_range[1]))
     merged: list[list[int | float]] = []
     contributions: list[list[tuple[int, int, int]]] = []
@@ -2074,7 +2116,94 @@ def _merge_supplemental_bands(
             for ls, le, term_mask in members:
                 if ls >= int(band[0]) and le <= int(band[1]):
                     band[3] = int(band[3]) | term_mask
-    return merged
+    return merged, contributions
+
+
+def _clip_supplemental_band(
+    band: list[int | float], members: Sequence[tuple[int, int, int]], line_end: int,
+) -> list[int | float] | None:
+    """Clip a supplemental band and credit only contributors wholly inside the emitted range."""
+    end = min(int(band[1]), int(line_end))
+    if end < int(band[0]):
+        return None
+    mask = 0
+    for ls, le, term_mask in members:
+        if ls >= int(band[0]) and le <= end:
+            mask |= int(term_mask)
+    return [int(band[0]), end, float(band[2]), mask]
+
+
+def _trim_primary_band(
+    band: list[int | float | bool],
+    intervals: Sequence[tuple[int, int, float, bool]],
+    primary_span: tuple[int, int],
+    max_line: int,
+) -> tuple[list[int | float | bool], int]:
+    """Charge a merged primary band's lines outside the exact primary span to the half-file budget.
+
+    Returns `(band, added_budget_left)`. The exact primary span is never clipped; merged neighbours
+    are added highest score first; the first one that does not fit whole is clipped toward the
+    primary to exactly the remaining `max_line // 2` budget (a clipped neighbour earns no credit).
+    """
+    p0, p1 = int(primary_span[0]), int(primary_span[1])
+    b0, b1 = min(int(band[0]), p0), max(int(band[1]), p1)
+    budget = max(0, int(max_line) // 2 - (p1 - p0 + 1))
+    extension = (p0 - b0) + (b1 - p1)
+    if extension <= budget:
+        return [b0, b1, float(band[2]), True], budget - extension
+    lo, hi = p0, p1
+    for ls, le, _score, _is_primary in sorted(
+        (iv for iv in intervals if not iv[3] and int(iv[0]) >= b0 and int(iv[1]) <= b1),
+        key=lambda iv: (-float(iv[2]), int(iv[0]), int(iv[1])),
+    ):
+        n0, n1 = min(lo, int(ls)), max(hi, int(le))
+        if (p0 - n0) + (n1 - p1) <= budget:
+            lo, hi = n0, n1
+            continue
+        left = budget - ((p0 - lo) + (hi - p1))
+        reach_lo = n0 < lo and lo - left <= int(le)  # the clip must reach the neighbour, not only its gap
+        reach_hi = n1 > hi and hi + left >= int(ls)
+        if not (reach_lo or reach_hi):
+            continue
+        if reach_lo:
+            step = min(left, lo - n0)
+            lo, left = lo - step, left - step
+        if reach_hi:
+            hi += min(left, n1 - hi)
+        break
+    return [lo, hi, float(band[2]), True], budget - ((p0 - lo) + (hi - p1))
+
+
+def _trim_fallback_bands(
+    primary_band: list[int | float], extras: Sequence[list[int | float]], added_budget: int,
+) -> list[list[int | float]]:
+    """Bound the union of non-primary fallback lines without ever clipping the primary span."""
+    used = [(int(primary_band[0]), int(primary_band[1]))]
+    out: list[list[int | float]] = []
+    left = max(int(added_budget), 0)
+    for band in extras:
+        if left <= 0:
+            break
+        segments = [(int(band[0]), int(band[1]))]
+        for used_start, used_end in used:
+            next_segments: list[tuple[int, int]] = []
+            for start, end in segments:
+                if end < used_start or start > used_end:
+                    next_segments.append((start, end))
+                    continue
+                if start < used_start:
+                    next_segments.append((start, used_start - 1))
+                if end > used_end:
+                    next_segments.append((used_end + 1, end))
+            segments = next_segments
+        if not segments:
+            continue
+        start, end = segments[0]
+        end = min(end, start + left - 1)
+        out.append([start, end, float(band[2]), False])
+        used.append((start, end))
+        left -= end - start + 1
+    return out
 
 
 def _role_lane(role: str, *, lexical_only: bool) -> str:
@@ -2280,16 +2409,22 @@ def _pointer_line_facts(
         if not np.any(v3b_sel & (positions == primary_pos)):
             intervals.append((*primary_span, primary_score, True))
         v3b_merged = _merge_hot_intervals(intervals)
-        primary_band = next((band for band in v3b_merged if band[3]), None)
-        if primary_band is None:
+        merged_primary = next((band for band in v3b_merged if band[3]), None)
+        if merged_primary is None:
             all_bands.append(())
             continue
+        # Every line outside the exact primary span (merged neighbours included) is charged to the
+        # half-file budget; term credit below is recomputed on the trimmed band.
+        primary_band, added_budget = _trim_primary_band(
+            merged_primary, intervals, primary_span, int(state._src_max_line[src_idx]),
+        )
 
         def v3b_fallback() -> tuple[tuple[int, int], ...]:
             extras = sorted(
-                (band for band in v3b_merged if band is not primary_band),
+                (band for band in v3b_merged if band is not merged_primary),
                 key=lambda band: (-float(band[2]), int(band[0]), int(band[1])),
             )[:2]
+            extras = _trim_fallback_bands(primary_band, extras, added_budget)
             chosen = [primary_band, *extras]
             chosen.sort(key=lambda band: (int(band[0]), int(band[1])))
             return tuple((int(band[0]), int(band[1])) for band in chosen)
@@ -2299,6 +2434,7 @@ def _pointer_line_facts(
             continue
         pb0, pb1 = int(primary_band[0]), int(primary_band[1])
         overlap_pb = valid_arr & (ls_arr <= pb1) & (le_arr >= pb0)
+        contained_pb = valid_arr & (ls_arr >= pb0) & (le_arr <= pb1)
         cand_masks = np.where(
             (le_arr - ls_arr + 1) > _HOT_BAND_MAX_LINES, np.uint32(0), pos_masks,
         )
@@ -2313,18 +2449,24 @@ def _pointer_line_facts(
             (int(ls_arr[j]), int(le_arr[j]), float(sc_arr[j]), int(cand_masks[j]))
             for j in np.flatnonzero(cand_sel)
         ]
-        primary_mask = int(np.bitwise_or.reduce(pos_masks[overlap_pb])) if np.any(overlap_pb) else 0
+        primary_mask = int(np.bitwise_or.reduce(pos_masks[contained_pb])) if np.any(contained_pb) else 0
         term_counts = [1 if primary_mask & (1 << i) else 0 for i in range(len(q_terms))]
-        remaining = _merge_supplemental_bands(candidates, primary_range=(pb0, pb1))
+        remaining, contributors = _merge_supplemental_bands(candidates, primary_range=(pb0, pb1))
         if not any(int(band[3]) & disc_bitmask for band in remaining):
             all_bands.append(v3b_fallback())
             continue
         extras: list[list[int | float]] = []
         min_w = min(w_list)
-        while remaining and len(extras) < 2:
-            ranked: list[tuple[float, float, int, int, list[int | float]]] = []
-            for band in remaining:
-                band_peak = float(band[2])
+        added_lines = 0
+        while remaining and len(extras) < 2 and added_lines < added_budget:
+            ranked: list[tuple[float, float, int, int, int, list[int | float]]] = []
+            for band_i, (band, members) in enumerate(zip(remaining, contributors)):
+                clipped = _clip_supplemental_band(
+                    band, members, int(band[0]) + (added_budget - added_lines) - 1,
+                )
+                if clipped is None or not int(clipped[3]) & disc_bitmask:
+                    continue
+                band_peak = float(clipped[2])
                 norm_sc = (
                     band_peak / (band_peak + primary_score)
                     if primary_score > 0.0 and band_peak > 0.0
@@ -2332,13 +2474,22 @@ def _pointer_line_facts(
                 )
                 # Geometric diminishing-returns for repeated coverage of the same term.
                 gain = sum(
-                    w_list[i] * (0.25 ** term_counts[i]) for i in mask_bits(int(band[3]))
+                    w_list[i] * (0.25 ** term_counts[i]) for i in mask_bits(int(clipped[3]))
                 ) + 0.10 * min_w * norm_sc
-                ranked.append((gain, band_peak, -int(band[0]), -int(band[1]), band))
-            picked = max(ranked, key=lambda item: item[:4])[4]
-            extras.append(picked)
-            remaining.remove(picked)
-            for i in mask_bits(int(picked[3])):
+                ranked.append((gain, band_peak, -int(clipped[0]), -int(clipped[1]), band_i, clipped))
+            if not ranked:
+                break
+            picked_i = max(ranked, key=lambda item: item[:4])[4]
+            picked = remaining[picked_i]
+            clipped = _clip_supplemental_band(
+                picked, contributors[picked_i], int(picked[0]) + (added_budget - added_lines) - 1,
+            )
+            assert clipped is not None
+            extras.append(clipped)
+            added_lines += int(clipped[1]) - int(clipped[0]) + 1
+            remaining.pop(picked_i)
+            contributors.pop(picked_i)
+            for i in mask_bits(int(clipped[3])):
                 term_counts[i] += 1
         chosen = [primary_band, *extras]
         chosen.sort(key=lambda band: (int(band[0]), int(band[1])))
@@ -2780,6 +2931,9 @@ class Atlas:
         v2 controls share this exact build path: same scan, chunking, epoch rotation and centering)."""
         enc = encoder or HashingEncoder(dim=256)
         scan = scan_directory_sources(str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root)
+        if scan.errors:
+            details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
+            raise OSError(f"directory scan failed: {details}")
         snap = AtlasSnapshot.build_from_sources(
             scan.sources, enc, empty_sources=scan.empty, tokenizer_version=tokenizer_version, **snapshot_kwargs,
         )
@@ -3598,7 +3752,17 @@ class Atlas:
         for uid in selected_sorted[:8]:
             for term, w in state.sparse_signatures[uid].items():
                 sig_agg[term] += w
-        clue_terms = [t for t, _ in sig_agg.most_common(6)]
+        bm25 = self._bm25_for(state)
+        clue_terms: list[str] = []
+        for term, _weight in sig_agg.most_common():
+            tid = bm25.lookup.get(term)
+            if tid is None:
+                continue
+            postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            if _independent_witnesses(state, bm25, postings) is not None:
+                clue_terms.append(term)
+                if len(clue_terms) >= 6:
+                    break
 
         parts: list[str] = [
             f"Atlas e{pinned_epoch}.v{pinned_ver} ({n_act} active units): "
@@ -3683,7 +3847,9 @@ class Atlas:
         )
         hop1 = self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
-        clue = clean_clue(signature_clue(state, seeds, query, n_terms=sig_terms))
+        clue = clean_clue(signature_clue(
+            state, seeds, query, n_terms=sig_terms, bm25=self._bm25_for(state),
+        ))
         hop2: OrientationResult | None = None
         hop2_encode_ms = 0.0
         if clue:
@@ -4056,6 +4222,9 @@ class Atlas:
             if (tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term)
                     or _secret_like(term, version=bm25.tokenizer_version)):
                 continue
+            postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            if _independent_witnesses(state, bm25, postings) is None:
+                continue
             scored.append((-bm25.idf(tid), term))
         return tuple(t for _, t in sorted(scored)[:top])
 
@@ -4119,7 +4288,7 @@ class Atlas:
         _ensure_cartography(state)
         texts = list(facets) if facets else [query, *subqueries, *inferred_facets]
         requested_count = len(texts) - len(inferred_facets)
-        tail_lift = (fusion_mode == "tail_lift") and not lexical_only
+        tail_lift = fusion_mode == "tail_lift"
         occ_fused_total = np.zeros(state.n_active, dtype=np.float64)
         if tail_lift:
             bm25._ensure_path_index(state)
@@ -4152,6 +4321,28 @@ class Atlas:
                 if best_key is None or key > best_key:
                     best_key, best_pos = key, p
             return best_pos
+
+        def facet_alias_lane(fused_all: np.ndarray) -> dict[int, float]:
+            """One tail_lift facet's top `pool` distinct safe SHA groups in fused order, each resolved to
+            its best safe alias (`best_safe_occ`) BEFORE truncation; insertion order is the rank."""
+            facet_groups: list[int] = []
+            seen_groups: set[int] = set()
+            hit = np.flatnonzero(state._pos_safe_mask & (fused_all > 0.0))
+            order = hit[np.lexsort((state.active_ids[hit], -fused_all[hit]))]
+            for p_value in order:
+                g = int(bm25.sha_group[int(p_value)])
+                if g in seen_groups:
+                    continue
+                seen_groups.add(g)
+                facet_groups.append(g)
+                if len(facet_groups) >= pool:
+                    break
+            lane: dict[int, float] = {}
+            for g in facet_groups:
+                safe = best_safe_occ(g, fused_all)
+                if safe is not None and float(fused_all[safe]) > 0.0:
+                    lane[int(state.active_ids[safe])] = float(fused_all[safe])
+            return lane
 
         def grp(u: int) -> int:
             return int(bm25.sha_group[int(state.id_to_pos[u])])
@@ -4200,10 +4391,20 @@ class Atlas:
         if lexical_only:
             # Prompt-matched control: no dense base, residual, graph, or hop-2 work. Keep one ordinary
             # OrientationResult per facet so downstream budgets/cards/custody stay on the unified path.
+            lex_rsj_unit = max(math.log(float(state.n_active) + 1.0), 1.0)
             for text in texts:
-                ranked, raw_scores = bm25.top_with_scores(
-                    text, pool, distinct=True, safe_mask=state._pos_safe_mask,
-                )
+                if tail_lift:
+                    raw_scores = bm25.scores_bm25f(text)
+                    # The hybrid tail_lift fused signal with its dense lane zeroed (same z_lex term) and the
+                    # SAME per-facet alias selection, so exact copies, coverage ranking and candidate tails
+                    # resolve exactly as hybrid tail_lift does with zero dense scores.
+                    z_lex = np.where(raw_scores > 0.0, 2.0 * (raw_scores / lex_rsj_unit), 0.0)
+                    occ_fused_total += z_lex
+                    ranked = list(facet_alias_lane(z_lex))
+                else:
+                    ranked, raw_scores = bm25.top_with_scores(
+                        text, pool, distinct=True, safe_mask=state._pos_safe_mask,
+                    )
                 lexical_scores.append(raw_scores)
                 origin_lex.update(int(u) for u in ranked)
                 ptrs = tuple(state.pointers[u] for u in ranked)
@@ -4268,29 +4469,9 @@ class Atlas:
                     fused_facets.append(fused_all)
                     occ_fused_total += fused_all
 
-                # Resolve each facet's own top distinct safe SHA groups BEFORE truncation, then
-                # preserve that facet's best safe alias all the way through final pointer emission.
+                # Each facet's best safe alias is preserved all the way through final pointer emission.
                 for i, fused_all in enumerate(fused_facets):
-                    facet_groups: list[int] = []
-                    seen_groups: set[int] = set()
-                    hit = np.flatnonzero(state._pos_safe_mask & (fused_all > 0.0))
-                    order = hit[np.lexsort((state.active_ids[hit], -fused_all[hit]))]
-                    for p_value in order:
-                        p = int(p_value)
-                        g = int(bm25.sha_group[p])
-                        if g in seen_groups:
-                            continue
-                        seen_groups.add(g)
-                        facet_groups.append(g)
-                        if len(facet_groups) >= pool:
-                            break
-                    lane: dict[int, float] = {}
-                    for g in facet_groups:
-                        safe = best_safe_occ(g, fused_all)
-                        if safe is not None and float(fused_all[safe]) > 0.0:
-                            uid = int(state.active_ids[safe])
-                            lane[uid] = float(fused_all[safe])
-                    lanes.append((i, lane))
+                    lanes.append((i, facet_alias_lane(fused_all)))
             else:
                 for i, (text, base) in enumerate(zip(texts, bases)):
                     dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
@@ -4374,7 +4555,10 @@ class Atlas:
         lanes = [(i, f) for i, f in lanes if f]
         if not lanes:
             max_drop = max((float(b.funnel.dropped_mass_total) for b in bases), default=0.0)
-            zh_empty = bm25.query_match_facts(query, (), safe_only=True)[0] if tail_lift else ()
+            zh_empty = (
+                bm25.query_match_facts(" ".join((query, *subqueries)), (), safe_only=True)[0]
+                if tail_lift or lexical_only else ()
+            )
             if tail_lift:
                 # Base orient lanes are unrestricted diagnostics; no safe fused lane means a true abstention.
                 bases[0] = replace(
@@ -4623,6 +4807,10 @@ class Atlas:
         cad21_active = False
         general_fill_picks = 0  # ONE counter shared by every general-fill phase
         admitted_top2: list[int] = []
+        q2_reserve = (
+            min(int(hop2_quota), 2, max(0, k - 1))
+            if tail_lift and sig_2hop and not lexical_only and hop1_seeds > 0 and sig_terms > 0 else 0
+        )
 
         def take(u: int) -> None:
             ledger.take(u)
@@ -4679,14 +4867,19 @@ class Atlas:
                 explicit_total[u] += sc_
         prebonus_pos: np.ndarray | None = None
         prebonus_explicit: np.ndarray | None = None
-        if not tail_lift:
+        lexical_score_arr = (
+            np.maximum.reduce(lexical_scores) if lexical_only and lexical_scores else None
+        )
+        if lexical_score_arr is not None:
+            prebonus_explicit = lexical_score_arr
+        elif not tail_lift:
             prebonus_pos = np.asarray([int(state.id_to_pos[u]) for u in cand], dtype=np.int64)
             prebonus_explicit = np.zeros(state.n_active, dtype=np.float64)
             for u, score in explicit_total.items():
                 prebonus_explicit[int(state.id_to_pos[u])] = float(score)
         frozen_score_tail = _source_score_tail(
             state,
-            occ_fused_total if tail_lift else prebonus_explicit,
+            occ_fused_total if tail_lift and not lexical_only else prebonus_explicit,
             prebonus_pos,
             k,
         )
@@ -4739,6 +4932,8 @@ class Atlas:
 
         facet_winners: list[int] = []
         for fi, m in explicit_merged[: min(k, len(explicit_merged))]:  # one reserved slot per requested facet
+            if fi >= requested_count and len(selected) >= k - q2_reserve:
+                continue  # inferred facets never take the Hop-2 reserve; requested facets always may
             u = best(m, capped=True, penalize=False, mags=mag_f[fi])
             if u is None:
                 u = best(m, capped=False, penalize=False, mags=mag_f[fi])
@@ -4748,19 +4943,18 @@ class Atlas:
         if cad21_active:
             admitted_top2 = list(facet_winners[:1])
         for fi, m in merged:  # the orthogonal residual: at most ONE spare slot, never a requested facet's
-            if fi is None and len(selected) < k and (u := best(m, capped=True, penalize=False)) is not None:
+            if fi is None and len(selected) < k - q2_reserve and (u := best(m, capped=True, penalize=False)) is not None:
                 take(u)
         # Bounded high-precision fused fill BEFORE tail reserves (tail_lift):
         # ensures multi-term fused winners occupy the top slots while leaving dedicated tail slots
         # for uncovered genuinely-rare entities (df <= 20), zero-overlap dense hits, and 2-hop bridges.
         rare_admitted: list[int] = []
         rare_covered: list[int] = []
-        if tail_lift and hybrid_bm25 and len(selected) < k:
+        if tail_lift and hybrid_bm25 and not lexical_only and len(selected) < k:
             bm25._ensure_path_index(state)
             tv = bm25.tokenizer_version
             df_rare_cap = min(20, max(6, int(0.005 * max(bm25.n, 1))))
             max_rare_slots = min(2, max(1, k // 4))
-            q2_reserve = min(int(hop2_quota), 2) if (sig_2hop and hop1_seeds > 0 and sig_terms > 0) else 0
             dense_reserve = 1 if k >= 4 else 0
             main_cap = max(len(selected), k - max_rare_slots - q2_reserve - dense_reserve)
             if cad21_active:
@@ -4768,7 +4962,7 @@ class Atlas:
                 ref_top2 = best(explicit_total, capped=True)
                 if ref_top2 is None:
                     ref_top2 = best(explicit_total, capped=False)
-                if ref_top2 is not None:
+                if ref_top2 is not None and len(selected) < k - q2_reserve:
                     take(ref_top2)
                     admitted_top2.append(ref_top2)
                     general_fill_picks = 1
@@ -4898,7 +5092,7 @@ class Atlas:
             # dense >= 0.75 * top dense cosine regardless of graph rank, plus a positive pinned edge (either
             # direction) to another unit of the facet's lane; a diffused non-seed bridge (role "bridge")
             # instead needs orient rank score >= 0.50 * the facet's top rank score.
-            quota = min(_BRIDGE_SLOTS, max(0, k - len(selected)))
+            quota = min(_BRIDGE_SLOTS, max(0, k - q2_reserve - len(selected)))
             bridge: dict[int, float] = {}
             for i, (text, base) in enumerate(zip(texts, bases)):
                 if not quota or not base.pointers:
@@ -4937,7 +5131,7 @@ class Atlas:
             }
             seen = {_folder_of(srcs[u]) for u in selected}
             max_reserved = min(k, max(2, k // 2))
-            while len(selected) < k and len(seen) < max_reserved:
+            while len(selected) < k - q2_reserve and len(seen) < max_reserved:
                 # re-scored each round with the same soft near-duplicate penalty (max_cos moves on take)
                 open_folders = qualified - seen
                 u = best({c: explicit_total[c] for c in cand if c in explicit_total and _folder_of(srcs[c]) in open_folders}, capped=True)
@@ -5076,7 +5270,8 @@ class Atlas:
                         h2_score[c] = float(h2_fused[int(state.id_to_pos[c])])
             else:
                 clue = clean_clue(signature_clue(
-                    state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms, subqueries=subqueries,
+                    state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms,
+                    subqueries=subqueries, bm25=bm25,
                 ))
                 if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
                     text2 = hop2_query(query, clue)
@@ -5116,6 +5311,7 @@ class Atlas:
                         admit(c)
                         hop2_ids.append(c)
                         h2_score[c] = 1.0 / (_RRF_K + rank)
+        q2_reserve = 0  # Release unused reservations after Hop-2 eligibility and admissions resolve.
         if dedup_revisions and len(requested_merged) >= 2:
             facet_lanes: dict[int, list[int]] = {}
             for fi, m in requested_merged:
@@ -5472,8 +5668,11 @@ class Atlas:
             text += (f" Signature 2-hop ({len(seeds)} hop-1 units): added {len(hop2_ids)} new hop-2 span(s)."
                      if clue else " SIG_2HOP_NO_CLUE: no hop-2 lookup ran.")
         final_pos = [int(state.id_to_pos[u]) for u in final]
-        lane_score_arr = occ_fused_total if tail_lift else np.zeros(state.n_active, dtype=np.float64)
-        if not tail_lift:
+        lane_score_arr = (
+            lexical_score_arr if lexical_score_arr is not None
+            else occ_fused_total if tail_lift else np.zeros(state.n_active, dtype=np.float64)
+        )
+        if not tail_lift and not lexical_only:
             for u, score in explicit_total.items():
                 lane_score_arr[int(state.id_to_pos[u])] = float(score)
             for fi, residual_lane in merged:
@@ -5489,8 +5688,9 @@ class Atlas:
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
             query, final_pos, state, score_arr=occ_fused_total if tail_lift else lane_score_arr,
         )
+        query_text = " ".join((query, *subqueries))
         zero_hit_terms, matched_terms_list = bm25.query_match_facts(
-            query, final_pos, safe_only=True,
+            query_text, final_pos, safe_only=True, max_matched_per_pos=None,
         )
         ptr_matched = tuple(matched_terms_list)
         h2_score_arr: np.ndarray | None = None
@@ -5503,7 +5703,7 @@ class Atlas:
             hop2_ids=h2_set if tail_lift else set(),
             hop2_scores=h2_fused if tail_lift else h2_score_arr,
             collapsed_groups=collapsed_groups,
-            query=" ".join([query, *subqueries]), bm25=bm25,
+            query=query_text, bm25=bm25,
         )
         # Legacy extra-span view remains available; compact MCP emits the merged hot bands below.
         by_src_cand: dict[str, list[int]] = defaultdict(list)
@@ -5591,7 +5791,11 @@ class Atlas:
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
             query, final_pos, state, score_arr=lane_scores,
         )
-        zero_hit_terms, matched_terms = bm25.query_match_facts(query, final_pos, safe_only=True)
+        # Uncapped, like `_pointer_provenance`'s q_overlap: one match fact feeds both fields (the
+        # compact MCP wire applies its own display cap).
+        zero_hit_terms, matched_terms = bm25.query_match_facts(
+            query, final_pos, safe_only=True, max_matched_per_pos=None,
+        )
         ptr_hot_bands, ptr_indexed_lines = _pointer_line_facts(
             state, result.pointers, final_pos, lane_scores, bm25.sha_group,
             query=query, bm25=bm25,
@@ -5864,8 +6068,6 @@ class Atlas:
         callback = lambda pin: self._with_unlisted(pin.payload, routed(pin))  # noqa: E731
         read = self._publication.read(callback)
         if read.partial or read.value is None:
-            state = read.pin.payload
-            _ensure_cartography(state)
             encode_ms = initial_encode_ms + extra_encode_ms
             return _coverage_honest(OrientationResult(
                 query=query,
@@ -5881,14 +6083,15 @@ class Atlas:
                 pointer_scores=(),
                 sufficiency_score=0.0,
                 partial=True,
-                epoch_id=state.epoch_id,
-                data_version=state.data_version,
+                epoch_id=0,
+                data_version=0,
                 funnel=FunnelTelemetry(
-                    state.n_active, 0, 0, 0, 0.0, 0, 0, 0,
+                    0, 0, 0, 0, 0.0, 0, 0, 0,
                     total_route_ms if route_recorded else max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
                 ),
                 encode_ms=encode_ms,
-                active_source_count=int(state._src_safe_mask.sum()),
+                active_source_count=0,
+                loaded_manifest_sha256="",
             ))  # churn: no cartography (nothing from an unaccepted pin is released)
         result = replace(
             read.value,

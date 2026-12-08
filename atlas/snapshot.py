@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import shutil
@@ -41,6 +41,7 @@ from .chunk import (
     TOKENIZER_VERSION_V1,
     RawUnit,
     _check_tokenizer_version,
+    _is_link_or_junction,
     chunk_bytes,
     tokenize_generic,
 )
@@ -54,7 +55,132 @@ FORMAT_V2 = "latent-atlas-v2"
 # fails closed (no `arrays.npz` in a clean dir; a leftover `arrays.npz` still lacks the v1 JSON keys).
 FORMAT_V3 = "latent-atlas-v3"
 _V3_ARRAYS_DIR_RE = re.compile(r"arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}", re.ASCII)
+_V3_TRASH_ARRAYS_DIR_RE = re.compile(r"\.trash_arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}_[0-9a-f]{8}", re.ASCII)
 _FORMAT_TOKENIZER = {FORMAT_V1: TOKENIZER_VERSION_V1, FORMAT_V2: TOKENIZER_VERSION_V1, FORMAT_V3: TOKENIZER_VERSION_CURRENT}
+
+
+_TRASH_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_TRASH_OWNER_MARKER = ".atlas_trash_owner"
+
+
+def _parse_retained_trash(raw: bytes | None) -> dict[str, str]:
+    """`{trash_basename: owner_token}` a writer minted and recorded in `retained_trash`.
+
+    Only these names are ever deleted as trash, and only while the directory still carries the
+    writer's owner marker with that exact token: a `.trash_*` directory that merely shares an
+    owned generation prefix, or occupies a recorded name without the marker, is never touched.
+    Any other shape (a list, a non-literal name, a malformed token) records nothing.
+    """
+    if raw is None:
+        return {}
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return {}
+    entries = meta.get("retained_trash") if isinstance(meta, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        n: t for n, t in sorted(entries.items())
+        if isinstance(n, str) and _V3_TRASH_ARRAYS_DIR_RE.fullmatch(n)
+        and isinstance(t, str) and _TRASH_TOKEN_RE.fullmatch(t)
+    }
+
+
+def _write_trash_owner(directory: Path, token: str) -> bool:
+    """Create a fresh owner marker holding `token` inside `directory`; False if any entry (a file,
+    link, or hard link to another file) already occupies the marker name, which is never overwritten.
+    A marker this call created but failed to fill is unlinked, so no partial marker blocks rmdir."""
+    marker = directory / _TRASH_OWNER_MARKER
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    created = False
+    try:
+        if _is_link_or_junction(marker):
+            return False
+        fd = os.open(marker, flags, 0o600)
+        created = True  # only now is `marker` ours: an O_EXCL failure never unlinks a prior entry
+        try:
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
+            fh.write(token.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(marker)
+        return False
+    return True
+
+
+def _trash_has_owner_token(trash: Path, expected_token: str) -> bool:
+    """True iff `trash` holds a regular, non-link owner marker whose exact content is the token."""
+    marker = trash / _TRASH_OWNER_MARKER
+    try:
+        if _is_link_or_junction(marker) or not marker.is_file():
+            return False
+        return marker.read_bytes() == expected_token.encode("utf-8")
+    except OSError:
+        return False
+
+
+def _purge_dir_entries(directory: Path, *, keep: str | None = None) -> bool:
+    """Delete every entry under `directory` except `keep`, removing links/junctions themselves and
+    never following them. True iff nothing but `keep` remains."""
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return False
+    clean = True
+    for entry in entries:
+        if entry.name == keep:
+            continue
+        p = Path(entry.path)
+        try:
+            if not _is_link_or_junction(p) and entry.is_dir(follow_symlinks=False):
+                if _purge_dir_entries(p):
+                    os.rmdir(p)
+                else:
+                    clean = False
+            else:
+                os.unlink(p)
+        except OSError:
+            clean = False
+    return clean
+
+
+def _remove_owned_trash(trash: Path, expected_token: str) -> bool:
+    """Delete a trash directory this writer moved, proven by its owner marker; True iff removed.
+
+    The marker is removed LAST, only once every other entry is gone, so a partial delete (a
+    still-mapped file on Windows) leaves the proof intact for the next save's retry.
+    """
+    try:
+        if _is_link_or_junction(trash) or not trash.is_dir():
+            return False
+    except OSError:
+        return False
+    if not _trash_has_owner_token(trash, expected_token):
+        return False
+    if not _purge_dir_entries(trash, keep=_TRASH_OWNER_MARKER):
+        return False
+    try:
+        if any(e.name != _TRASH_OWNER_MARKER for e in os.scandir(trash)):
+            return False
+        os.unlink(trash / _TRASH_OWNER_MARKER)
+    except OSError:
+        return False
+    try:
+        os.rmdir(trash)
+    except OSError:
+        # The marker is already gone: restore it so the next save still proves ownership.
+        _write_trash_owner(trash, expected_token)
+        return False
+    return True
 
 
 def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
@@ -367,23 +493,35 @@ def _parse_published_arrays(raw: bytes | None) -> tuple[str | None, dict[str, fl
         elif not isinstance(prev, str) or not prev.strip():  # FORMAT_V2
             return None, {}, None, False
 
-    def _norm_arrays_name(val: Any) -> str | None:
-        if not isinstance(val, str) or not val.strip():
-            return None
-        parts = [p for p in val.replace("\\", "/").split("/") if p not in ("", ".")]
-        if len(parts) == 1 and parts[0].startswith("arrays_") and parts[0] not in (".", ".."):
-            return parts[0]
-        return None
-
     sup_dir = _norm_arrays_name(meta.get("superseded_dir"))
     raw_ret = meta.get("retained_arrays")
     retained: dict[str, float] = {}
     if isinstance(raw_ret, dict):
         for d, ts in raw_ret.items():
             dk = _norm_arrays_name(d)
-            if dk is not None and isinstance(ts, (int, float)):
-                retained[dk] = max(retained.get(dk, float(ts)), float(ts))
+            if dk is None or _V3_ARRAYS_DIR_RE.fullmatch(dk) is None or type(ts) not in (int, float):
+                continue
+            tsf = float(ts)
+            if math.isfinite(tsf):
+                retained[dk] = max(retained.get(dk, tsf), tsf)
     return prev, retained, sup_dir, True
+
+
+def _norm_arrays_name(val: Any) -> str | None:
+    """The literal single `arrays_*` basename `val` spells (relative `./` and separators folded
+    textually, never resolved through a link), else None. Rooted, drive-qualified, and `..`
+    spellings are rejected."""
+    if not isinstance(val, str) or not val.strip():
+        return None
+    # A rooted, drive-qualified, or UNC spelling never names a local entry, even when its last
+    # component is a minted basename: reject it BEFORE relative `./` prefixes are folded.
+    if (val.startswith(("/", "\\")) or PureWindowsPath(val).drive
+            or PureWindowsPath(val).is_absolute() or PurePosixPath(val).is_absolute()):
+        return None
+    parts = [p for p in val.replace("\\", "/").split("/") if p not in ("", ".")]
+    if len(parts) == 1 and parts[0].startswith("arrays_") and parts[0] not in (".", ".."):
+        return parts[0]
+    return None
 
 
 def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
@@ -2615,9 +2753,11 @@ class AtlasSnapshot:
                     prev_mtime = final.stat().st_mtime if prev_raw is not None else None
                 except OSError:
                     on_disk, prev_mtime, (prev_dir, retained, prev_sup_dir, readable) = None, None, (None, {}, None, False)
+                    prev_trash: dict[str, str] = {}
                 else:
                     on_disk = None if prev_raw is None else _manifest_token_from_bytes(prev_raw)
                     prev_dir, retained, prev_sup_dir, readable = _parse_published_arrays(prev_raw)
+                    prev_trash = _parse_retained_trash(prev_raw) if readable else {}
                 # CAS against the manifest token this instance loaded or last saved: a stale
                 # instance must never roll back another writer's publication (e.g. restore
                 # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
@@ -2644,31 +2784,57 @@ class AtlasSnapshot:
                     # predecessor's grace window; the directory mtime touched after the swap
                     # (see below) extends it past the hook and replace retries.
                     now = time.time()
+                    # Writer ownership = literal generation names a predecessor manifest recorded
+                    # (never resolved: a linked entry never hands ownership to its target); a set
+                    # matching the minted pattern but never recorded is never pruned. Expired owned
+                    # sets stay recorded while still on disk, so a failed rename (a set still mapped
+                    # on Windows) is retried by the next save instead of orphaned.
                     new_retained: dict[str, float] = {}
+                    expired: dict[str, float] = {}
                     for d, ts in retained.items():
                         cand_d = out / d
-                        if not cand_d.is_dir():
+                        if (_V3_ARRAYS_DIR_RE.fullmatch(d) is None or not math.isfinite(ts)
+                                or _is_link_or_junction(cand_d) or not cand_d.is_dir()):
                             continue
                         eff_ts = _superseded_at(
                             out, d, ts,
                             swap_mtime=(prev_mtime if d == prev_sup_dir else None),
                         )
                         if now - eff_ts < _ARRAYS_GRACE_S:
-                            try:
-                                d_key = cand_d.resolve().name if cand_d.resolve().parent == out.resolve() else d
-                            except OSError:
-                                d_key = d
-                            new_retained[d_key] = max(new_retained.get(d_key, eff_ts), eff_ts)
+                            new_retained[d] = max(new_retained.get(d, eff_ts), eff_ts)
+                        else:
+                            expired[d] = max(expired.get(d, eff_ts), eff_ts)
                     retained = new_retained
-                    if prev_dir is not None:
-                        try:
-                            prev_res = (out / prev_dir).resolve()
-                            prev_key = prev_res.name if prev_res.parent == out.resolve() else prev_dir
-                        except OSError:
-                            prev_key = prev_dir
+                    prev_key = _norm_arrays_name(prev_dir)
+                    if prev_key is not None:
                         retained[prev_key] = now
                         meta["superseded_dir"] = prev_key
-                    meta["retained_arrays"] = retained
+                    for d in (arrays_dir, *retained):
+                        expired.pop(d, None)
+                    meta["retained_arrays"] = {**expired, **retained}
+                    # Trash names (plus a per-move owner token) are minted BEFORE the swap and
+                    # recorded in the new manifest, so a delete that fails after the rename is retried
+                    # by exact name, never by prefix. A recorded name is carried forward only while it
+                    # still holds this writer's owner marker, so an unowned directory occupying it is
+                    # neither carried nor deleted; an occupied candidate is never minted at all.
+                    live_trash = {
+                        t: tok for t, tok in prev_trash.items()
+                        if os.path.lexists(out / t) and _trash_has_owner_token(out / t, tok)
+                    }
+                    pending_trash: dict[str, tuple[str, str]] = {}
+                    if readable:
+                        used_trash = set(live_trash)
+                        for d in sorted(expired):
+                            for _attempt in range(16):
+                                cand = f".trash_{d}_{uuid.uuid4().hex[:8]}"
+                                if cand not in used_trash and not os.path.lexists(out / cand):
+                                    used_trash.add(cand)
+                                    pending_trash[d] = (cand, uuid.uuid4().hex)
+                                    break
+                            # Every candidate occupied: `d` stays recorded in `expired`, retried later.
+                    recorded_trash = {**live_trash, **dict(pending_trash.values())}
+                    if recorded_trash:
+                        meta["retained_trash"] = dict(sorted(recorded_trash.items()))
                     raw_meta = json.dumps(meta, separators=(",", ":")).encode("utf-8")
                     with open(tmp, "wb") as fh:
                         fh.write(raw_meta)
@@ -2706,10 +2872,10 @@ class AtlasSnapshot:
                     self._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
                     if getattr(self, "_serving_digest_dir", None) is None and getattr(self, "_loaded_dir", None) is None:
                         self._serving_digest_dir = str(out.resolve())
-                if prev_dir is not None:
+                if prev_key is not None and not _is_link_or_junction(out / prev_key):
                     # Record the predecessor's supersession time AFTER the swap succeeded.
                     with contextlib.suppress(OSError):
-                        os.utime(out / prev_dir)
+                        os.utime(out / prev_key)
                 # Superseded column sets (line-fingerprint sidecar included) stay whole for
                 # their grace window and are pruned together below, so a reader that pinned
                 # them can still finish; withdrawn sources' fingerprints leave with the set.
@@ -2719,18 +2885,32 @@ class AtlasSnapshot:
                 # its grace window. A set is renamed aside before deletion, so a set that is
                 # still mapped (Windows) is skipped whole instead of half-deleted.
                 if readable:
-                    keep = {arrays_dir, *retained}
-                    keep_resolved = {(out / k).resolve() for k in keep}
-                    for old in out.glob("arrays_*"):
-                        if old.is_dir() and old.name not in keep and old.resolve() not in keep_resolved:
-                            trash = out / f".trash_{old.name}_{uuid.uuid4().hex[:8]}"
-                            try:
-                                os.rename(old, trash)
-                            except OSError:
-                                continue
-                            shutil.rmtree(trash, ignore_errors=True)
-                    for trash in out.glob(".trash_arrays_*"):
-                        shutil.rmtree(trash, ignore_errors=True)
+                    for name, (trash_name, token) in pending_trash.items():
+                        old, trash = out / name, out / trash_name
+                        if _is_link_or_junction(old) or not old.is_dir() or os.path.lexists(trash):
+                            continue  # an occupied destination is never renamed onto or deleted
+                        # mkdir is an atomic no-replace claim on POSIX and Windows alike: any entry
+                        # appearing at `trash` after the lexists check fails it, and the set is then
+                        # moved INTO the claimed directory, so nothing is ever renamed over another.
+                        try:
+                            os.mkdir(trash, 0o700)
+                        except OSError:
+                            continue
+                        if not _write_trash_owner(trash, token):
+                            with contextlib.suppress(OSError):
+                                os.rmdir(trash)
+                            continue
+                        try:
+                            os.rename(old, trash / name)
+                        except OSError:
+                            with contextlib.suppress(OSError):
+                                os.unlink(trash / _TRASH_OWNER_MARKER)
+                            with contextlib.suppress(OSError):
+                                os.rmdir(trash)
+                            continue
+                        _remove_owned_trash(trash, token)
+                    for trash_name, token in live_trash.items():  # retries of moves an earlier writer proved
+                        _remove_owned_trash(out / trash_name, token)
                 # Every saver holds the lock, so any other tmp manifest is a crashed leftover.
                 for stale in (*out.glob("manifest.*.tmp"), out / "manifest.json.tmp"):
                     with contextlib.suppress(OSError):
