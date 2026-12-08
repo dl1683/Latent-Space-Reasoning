@@ -5175,3 +5175,803 @@ class V4aCommit1c1Round1Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _PoisonMatrix:
+    """Stands in for `z_matrix` on a dense-blind pin: any read fails the test."""
+
+    def __getattr__(self, name: str):
+        raise AssertionError(f"dense matrix attribute read: {name}")
+
+    def __matmul__(self, other):
+        raise AssertionError("dense GEMV")
+
+    __rmatmul__ = __matmul__
+
+    def __getitem__(self, key):
+        raise AssertionError("dense row read")
+
+    def __len__(self) -> int:
+        raise AssertionError("dense length read")
+
+    def __array__(self, *args, **kwargs):
+        raise AssertionError("dense array conversion")
+
+
+class _RaisingEncoder(HashingEncoder):
+    def encode_queries(self, texts):  # type: ignore[override]
+        raise AssertionError("encoder called on a dense-blind path")
+
+
+class _CountingMatrix(np.ndarray):
+    """z_matrix view counting `z_matrix @ x` GEMVs."""
+
+    calls = 0
+
+    def __matmul__(self, other):
+        type(self).calls += 1
+        return np.asarray(self) @ other
+
+
+_C23_FILES = {
+    "api/routes.py": b"def submit_job(request):\n    # enqueue payload into dispatch_queue handled by WorkerPool\n"
+                     b"    return dispatch_queue.put(request.payload)\n",
+    "workers/pool.py": b"class WorkerPool:\n    # pulls dispatch_queue jobs and takes lease_lock before each run\n"
+                       b"    def run(self): lease_lock.acquire()\n",
+    "locks/lease.py": b"# lease_lock expiry is 30 seconds; renew_heartbeat keeps the lease alive\nLEASE_TTL = 30\n",
+    "logs/2025-02-01_outage.md": b"Outage: submit_job requests stalled while the kestrel scheduler lost lease_lock "
+                                 b"renewal; credential ab3d4ef6ghij rotated afterwards; zorbix noted once.\n",
+    "docs/kestrel_arch.md": b"Kestrel scheduler architecture: kestrel owns renew_heartbeat for lease_lock; "
+                            b"credential ab3d4ef6ghij lives in the vault.\n",
+    "ops/kestrel_runbook.md": b"Runbook: restart the kestrel scheduler when renew_heartbeat alarms fire; "
+                              b"credential ab3d4ef6ghij is rotated by security.\n",
+    **{f"misc/filler_{i:02d}.md": f"Filler note {i} about topic_{i} and subject_{i} only.\n".encode()
+       for i in range(14)},
+}
+_C23_QUERY = "why did submit_job requests stall"
+_V3_ONLY_SECRET = "ab3d4ef6ghij"
+
+
+class V4aCommit2Tests(unittest.TestCase):
+    """Track A V4a Commit 2: one tail_lift path over dense weight, bounded source-capped alias lanes,
+    Hop-2 early skip, revision and sibling fixes, bridge_terms / adds."""
+
+    @staticmethod
+    def _atlas(files: dict[str, bytes], *, tokenizer_version: int = 2, dim: int = 256) -> Atlas:
+        enc = HashingEncoder(dim=dim)
+        return Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc,
+                                                      tokenizer_version=tokenizer_version), enc)
+
+    @staticmethod
+    def _facts(res) -> tuple:
+        return (
+            tuple(json.dumps(p.to_dict(), sort_keys=True) for p in res.pointers), res.pointer_roles,
+            res.pointer_scores, res.pointer_lanes, res.bridge_terms, res.pointer_adds,
+            res.sibling_sources, res.pointer_dup_counts, res.funnel.latent_clue, res.funnel.hop2_added,
+            res.score_tail, res.warnings,
+        )
+
+    def test_dense_weight_zero_matches_lexical_only_on_a_dense_blind_pin(self) -> None:
+        kw = dict(k=6, evidence_set=True, fusion_mode="tail_lift", sig_2hop=True, max_per_source=1,
+                  dedup_revisions=True, tail_sources=3)
+        full = self._atlas(_C23_FILES, tokenizer_version=3)  # v3: the only lineage that emits bridge_terms
+        reference = full.orient(_C23_QUERY, hybrid_bm25=True, dense_weight=0.0, **kw)
+        blind = self._atlas(_C23_FILES, tokenizer_version=3)
+        blind.encoder = _RaisingEncoder(dim=256)
+        object.__setattr__(blind.head().payload, "z_matrix", _PoisonMatrix())
+        lexical = blind.orient(_C23_QUERY, lexical_only=True, **kw)
+        self.assertEqual(self._facts(lexical), self._facts(reference))
+        self.assertGreaterEqual(lexical.funnel.hop2_added, 1)  # lexical Hop-2 ran with zero dense work
+        self.assertIn("hop2", lexical.pointer_roles)
+        self.assertTrue(lexical.bridge_terms)
+        self.assertEqual(lexical.encode_ms, 0.0)
+        self.assertEqual(set(lexical.pointer_lanes), {"lex", "hop2"})
+        # The dense arm is a different result on the same path (dense_weight=1 is the default).
+        self.assertNotEqual(self._facts(full.orient(_C23_QUERY, hybrid_bm25=True, **kw))[:3], self._facts(reference)[:3])
+        # lexical_only + sig_2hop stays rejected outside tail_lift; dense_weight needs tail_lift.
+        with self.assertRaises(ValueError):
+            full.orient(_C23_QUERY, k=4, evidence_set=True, lexical_only=True, sig_2hop=True)
+        with self.assertRaises(ValueError):
+            full.orient(_C23_QUERY, k=4, evidence_set=True, dense_weight=0.0)
+        with self.assertRaises(ValueError):
+            full.orient(_C23_QUERY, k=4, evidence_set=True, fusion_mode="tail_lift", lexical_only=True,
+                        dense_weight=1.0)
+
+    def test_alias_lane_selector_matches_sorted_oracles(self) -> None:
+        from atlas.engine import _alias_lane_positions
+
+        def head_lane(scores, groups, ids, src, rank, safe, pool):  # HEAD eeb33fbf lexsort loop
+            hit = np.flatnonzero(safe & (scores > 0.0))
+            order = hit[np.lexsort((ids[hit], -scores[hit]))]
+            seen, out = set(), []
+            for p in order.tolist():
+                g = int(groups[p])
+                if g in seen:
+                    continue
+                seen.add(g)
+                members = [q for q in range(scores.size) if groups[q] == g and safe[q]]
+                out.append(max(members, key=lambda q: (scores[q], rank[src[q]], -ids[q])))
+                if len(out) >= pool:
+                    break
+            return [p for p in out if scores[p] > 0.0]
+
+        def capped_lane(scores, groups, ids, src, rank, safe, pool, cap):  # plain full-sort oracle
+            best: dict[int, tuple] = {}
+            for p in range(scores.size):
+                if not safe[p] or scores[p] <= 0.0:
+                    continue
+                g = int(groups[p])
+                rank_key = (-scores[p], ids[p])
+                alias_key = (scores[p], rank[src[p]], -ids[p])
+                old = best.get(g)
+                if old is None:
+                    best[g] = [rank_key, alias_key, p]
+                else:
+                    old[0] = min(old[0], rank_key)
+                    if alias_key > old[1]:
+                        old[1], old[2] = alias_key, p
+            ordered = sorted(best.values(), key=lambda item: item[0])
+            counts: dict[int, int] = {}
+            kept, skipped = [], []
+            for _, _, p in ordered:
+                if len(kept) >= pool:
+                    break
+                if counts.get(int(src[p]), 0) < cap:
+                    counts[int(src[p])] = counts.get(int(src[p]), 0) + 1
+                    kept.append(p)
+                else:
+                    skipped.append(p)
+            if len(kept) < pool:
+                rest = [p for _, _, p in ordered if p not in kept]
+                kept += rest[: pool - len(kept)]
+            return kept
+
+        rng = np.random.default_rng(20261208)
+        checked = 0
+        for case in range(260):
+            n = int(rng.integers(1, 70))
+            n_src = int(rng.integers(1, 9))
+            groups = rng.integers(0, max(1, n // int(rng.integers(1, 4))), size=n)  # exact-SHA mirrors
+            ids = rng.permutation(n * 3)[:n].astype(np.int64)
+            src = rng.integers(0, n_src, size=n)
+            rank = rng.permutation(n_src).astype(np.int64)
+            safe = rng.random(n) > 0.2  # unsafe aliases
+            scores = rng.choice(np.array([-1.0, 0.0, 0.5, 1.0, 1.0, 2.0, 2.0, 3.5]), size=n)  # heavy ties
+            pool = int(rng.integers(1, 14))
+            got = _alias_lane_positions(scores, groups, ids, src, rank, safe, pool, None).tolist()
+            self.assertEqual(got, head_lane(scores, groups, ids, src, rank, safe, pool), case)
+            for cap in (1, 2, 3):
+                got = _alias_lane_positions(scores, groups, ids, src, rank, safe, pool, cap).tolist()
+                self.assertEqual(got, capped_lane(scores, groups, ids, src, rank, safe, pool, cap), (case, cap))
+            checked += 1
+        self.assertEqual(checked, 260)
+
+    def test_long_source_cannot_flood_the_facet_alias_lane(self) -> None:
+        long_doc = b"\n\n".join(
+            (f"Section {i}: quantum ledger reconciliation quantum ledger audit trail entry {i}. " * 6).encode()
+            for i in range(120)
+        )
+        files = {"big/ledger_manual.md": long_doc,
+                 "teams/alpha.md": b"Alpha team notes mention the quantum ledger once.\n",
+                 "teams/beta.md": b"Beta team keeps a ledger reconciliation checklist.\n",
+                 "teams/gamma.md": b"Gamma team audit of quantum reconciliation.\n",
+                 **{f"misc/n{i}.md": f"Unrelated memo {i} about parking.\n".encode() for i in range(6)}}
+        atlas = self._atlas(files)
+        state = atlas.head().payload
+        self.assertGreater(sum(state.pointers[int(u)].source_id == "big/ledger_manual.md" for u in state.active_ids), 45)
+        for kw in (dict(hybrid_bm25=True), dict(lexical_only=True)):
+            with self.subTest(kw=kw):
+                res = atlas.orient("quantum ledger reconciliation audit", k=4, evidence_set=True,
+                                   fusion_mode="tail_lift", max_per_source=1, diversify_cad21=False, **kw)
+                got = [p.source_id for p in res.pointers]
+                self.assertEqual(got.count("big/ledger_manual.md"), 1, got)
+                self.assertTrue({"teams/alpha.md", "teams/beta.md", "teams/gamma.md"} <= set(got), got)
+
+    def test_hop2_early_skip_runs_no_encode_or_gemv_without_eligible_candidates(self) -> None:
+        from atlas import engine as engine_module
+
+        seed = b"Quarterly vendor escrow settlement report with zephyrlink reconciliation.\n"
+        base = {
+            "a/escrow_report.md": seed,
+            "b/escrow_report_v2.md": seed.replace(b"report", b"report draft"),  # near-dup of the seed: vetoed
+            **{f"misc/filler_{i}.md": f"Unrelated filler {i} about gardening_{i}.\n".encode() for i in range(10)},
+        }
+        surviving = {**base, "c/zephyr_notes.md": b"Notes on zephyrlink routing hardware.\n"}
+        q = "vendor escrow settlement"
+        kw = dict(k=4, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True, max_per_source=1)
+        for files, expect_calls in ((base, 0), (surviving, 1)):
+            with self.subTest(survivors=expect_calls):
+                atlas = self._atlas(files)
+                state = atlas.head().payload
+                object.__setattr__(state, "z_matrix", np.asarray(state.z_matrix).view(_CountingMatrix))
+                _CountingMatrix.calls = 0
+                atlas.orient(q, sig_2hop=False, **kw)
+                no_hop2_gemv = _CountingMatrix.calls
+                _CountingMatrix.calls = 0
+                with patch.object(engine_module, "_encode_hop2_query", wraps=engine_module._encode_hop2_query) as spy:
+                    res = atlas.orient(q, sig_2hop=True, **kw)
+                self.assertTrue(res.funnel.latent_clue)  # a clue existed: the skip, not a missing clue
+                self.assertEqual(spy.call_count, expect_calls)
+                self.assertEqual(_CountingMatrix.calls - no_hop2_gemv, expect_calls)
+                self.assertEqual(res.funnel.hop2_added, expect_calls)
+                if expect_calls:
+                    self.assertIn("c/zephyr_notes.md", {p.source_id for p in res.pointers})
+                    self.assertGreater(res.encode_ms, 0.0)
+                # Forcing the full Hop-2 path changes nothing but the encode / GEMV count.
+                with patch.object(engine_module, "_hop2_has_candidate", return_value=True):
+                    forced = atlas.orient(q, sig_2hop=True, **kw)
+                self.assertEqual(self._facts(forced), self._facts(res))
+
+    def test_exact_sha_alias_covers_a_second_facet(self) -> None:
+        same = b"Shared policy text covering alpha retention and beta deletion rules.\n"
+        files = {"alpha/policy.md": same, "beta/policy.md": same,
+                 "misc/other.md": b"Beta deletion is discussed briefly here as well.\n",
+                 **{f"misc/f{i}.md": f"Filler {i}.\n".encode() for i in range(4)}}
+        atlas = self._atlas(files)
+        for kw in (dict(hybrid_bm25=True), dict(lexical_only=True)):
+            with self.subTest(kw=kw):
+                res = atlas.orient("alpha policy", subqueries=["beta policy"], k=3, evidence_set=True,
+                                   fusion_mode="tail_lift", max_per_source=1, **kw)
+                got = {p.source_id for p in res.pointers}
+                self.assertTrue(got & {"alpha/policy.md", "beta/policy.md"}, got)
+                self.assertNotIn("UNCOVERED_FACET", res.warnings)
+
+    _COMMON = ("Failover runbook: drain the primary database, promote the standby replica, verify replication "
+               "lag, update service discovery records, rotate connection pools, confirm health checks, page the "
+               "on-call lead, record the incident timeline, and close the change ticket after validation. Timeout "
+               "budget for failover is five minutes across every cluster.\n")
+
+    def test_gate_c2_1_dated_runbook_exception_and_single_period_never_overcollapse(self) -> None:
+        files = {
+            "ops/2023-01-10_failover.md": (self._COMMON + "Review owner: platform team.\n").encode(),
+            "ops/2024-01-10_failover.md": (self._COMMON + "Regional exception: eu-west-2 retains 15m TTL override; "
+                                           "legacy_v1_client exempt from mTLS.\n").encode(),
+            "ops/2025-01-10_failover.md": (self._COMMON + "Review owner: reliability team.\n").encode(),
+            "notes/a.md": b"Unrelated cafeteria menu planning notes.\n",
+            "notes/b.md": b"Holiday calendar and parking rules.\n",
+        }
+        atlas = self._atlas(files)
+        kw = dict(k=3, evidence_set=True, fusion_mode="tail_lift", dedup_revisions=True, max_per_source=1)
+        for arm in (dict(hybrid_bm25=True), dict(lexical_only=True)):
+            for q in ("failover timeout regional exception", "mTLS client exemption"):
+                with self.subTest(arm=arm, q=q):
+                    got = [p.source_id for p in atlas.orient(q, **kw, **arm).pointers]
+                    self.assertEqual(got[0], "ops/2024-01-10_failover.md", got)
+            with self.subTest(arm=arm, q="no exception words"):  # the same cluster still collapses
+                res = atlas.orient("failover timeout budget", **kw, **arm)
+                ops = [p.source_id for p in res.pointers if p.source_id.startswith("ops/")]
+                self.assertEqual(ops, ["ops/2025-01-10_failover.md"])
+
+        filings = {
+            f"filings/annual_{y}-03-01.md": (self._COMMON.replace("Failover runbook", "Annual filing")
+                                             + f"Fiscal year FY{y} results summary.\n").encode()
+            for y in (2022, 2023, 2024, 2025)
+        }
+        filings["notes/a.md"] = b"Unrelated cafeteria menu planning notes.\n"
+        atlas = self._atlas(filings)
+        for arm in (dict(hybrid_bm25=True), dict(lexical_only=True)):
+            with self.subTest(arm=arm, q="FY2022"):
+                res = atlas.orient("FY2022 annual filing results", **dict(kw, k=4), **arm)
+                got = {p.source_id for p in res.pointers if p.source_id.startswith("filings/")}
+                # The requested period is kept; the agreeing later periods still collapse to the newest.
+                self.assertEqual(got, {"filings/annual_2022-03-01.md", "filings/annual_2025-03-01.md"})
+            with self.subTest(arm=arm, q="comparison"):
+                res = atlas.orient("compare FY2022 and FY2024 annual filing results", **dict(kw, k=6), **arm)
+                got = {p.source_id for p in res.pointers if p.source_id.startswith("filings/")}
+                self.assertEqual(len(got), 4)  # an explicit comparison never collapses
+
+    _BASE_CFG = ("service: checkout\nreplicas: 6\nlog_level: info\nfeature_flags: [cart_v2, express_pay]\n"
+                 "database:\n  pool_size: 40\n  timeout_ms: 1500\n  ssl: required\ncache:\n  ttl_seconds: 300\n")
+
+    def _config_atlas(self) -> Atlas:
+        us = self._BASE_CFG + "region: us-east-1\ndatacenter: virginia\n"
+        files = {
+            "config/prod_us.yaml": us.encode(), "config/prod_us_copy.yaml": us.encode(),
+            "config/prod_eu.yaml": (self._BASE_CFG + "region: eu-west-1\ndatacenter: frankfurt\n").encode(),
+            "config/staging.yaml": (self._BASE_CFG.replace("replicas: 6", "replicas: 2")
+                                    + "region: staging-central\ndatacenter: sandbox\n").encode(),
+            "docs/readme.md": b"Checkout service overview for new engineers.\n",
+            "docs/oncall.md": b"On-call rotation schedule and escalation contacts.\n",
+        }
+        return self._atlas(files, tokenizer_version=3)  # Round 2 P1 #1: only v3 pins emit `adds`
+
+    def test_gate_c2_2_config_variants_survive_and_rank_before_mirrors(self) -> None:
+        atlas = self._config_atlas()
+        q = "database pool_size for virginia frankfurt sandbox datacenters"
+        kw = dict(evidence_set=True, fusion_mode="tail_lift", max_per_source=1)
+        for arm in (dict(hybrid_bm25=True), dict(lexical_only=True)):
+            with self.subTest(arm=arm):
+                res = atlas.orient(q, k=4, **kw, **arm)
+                got = [p.source_id for p in res.pointers]
+                self.assertTrue({"config/prod_eu.yaml", "config/staging.yaml"} <= set(got), got)
+                self.assertEqual(len({"config/prod_us.yaml", "config/prod_us_copy.yaml"} & set(got)), 1, got)
+                # The distinguishing words are single-source (prod_us_copy is a whole-file mirror, not an
+                # independent witness): they are reported in `matched`, never in the witnessed `adds`.
+                matched = dict(zip(got, res.pointer_matched_terms))
+                self.assertIn("frankfurt", matched["config/prod_eu.yaml"])
+                self.assertIn("sandbox", matched["config/staging.yaml"])
+                us = next(s for s in got if s.startswith("config/prod_us"))
+                self.assertIn("virginia", matched[us])
+                self.assertEqual(res.pointer_dup_counts[got.index(us)], 1)
+                # Each term is credited once, to the first pointer in display order holding it, and only
+                # when independently witnessed (df_src >= 2).
+                flat = [t for a in res.pointer_adds for t in a]
+                self.assertEqual(len(flat), len(set(flat)))
+                self.assertTrue({"database", "pool_size"} <= set(flat), flat)
+                self.assertFalse({"frankfurt", "sandbox", "virginia"} & set(flat), flat)
+        res = atlas.orient("checkout virginia datacenter", k=1, lexical_only=True, **kw)
+        self.assertEqual(res.pointers[0].source_id, "config/prod_us_copy.yaml")
+        self.assertEqual(res.sibling_sources[0][:2], ("config/staging.yaml", "config/prod_eu.yaml"))
+        self.assertEqual(res.sibling_sources[0][-1], "config/prod_us.yaml")  # the exact mirror goes last
+
+    def test_gate_c2_3_bridge_terms_close_the_vocabulary_gap_with_custody(self) -> None:
+        from atlas import engine as engine_module
+        from atlas.engine import _select_tail_lift_hop2_anchors
+
+        atlas = self._atlas(_C23_FILES, tokenizer_version=2)  # a v2 pin: the secret is v3-only
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        engine_module._ensure_cartography(state)
+        everyone = [int(u) for u in state.active_ids]
+        raw_anchors = {t for _, _, t in _select_tail_lift_hop2_anchors(state, bm25, everyone, set(), 999)}
+        # Round 2 P1 #1: anchors apply v3 clue custody on every lineage (v2 rules alone let it through).
+        self.assertNotIn(_V3_ONLY_SECRET, raw_anchors)
+        arms = (dict(hybrid_bm25=True, sig_2hop=True), dict(lexical_only=True, sig_2hop=True))
+        for arm in arms:  # Round 1 P1 #1: v1/v2 pins never ran v3 ingest redaction -> no bridges at all
+            with self.subTest(pin="v2", arm=arm):
+                res = atlas.orient(_C23_QUERY, k=4, evidence_set=True, fusion_mode="tail_lift",
+                                   max_per_source=1, **arm)
+                self.assertEqual(res.bridge_terms, ())
+                self.assertNotIn("bridge_terms", res.to_dict())
+                self.assertNotIn(_V3_ONLY_SECRET, json.dumps(res.to_dict()))
+        atlas = self._atlas(_C23_FILES, tokenizer_version=3)  # injected secrets: v3 ingest redacts them
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        engine_module._ensure_cartography(state)
+        self.assertIn("zorbix", {str(t) for t in bm25.vocab[: state.vocab_len]})
+        for arm in arms:
+            with self.subTest(pin="v3", arm=arm):
+                res = atlas.orient(_C23_QUERY, k=4, evidence_set=True, fusion_mode="tail_lift",
+                                   max_per_source=1, **arm)
+                self.assertTrue(res.bridge_terms)
+                returned = {p.source_id for p in res.pointers}
+                for term, df_src, n_new in res.bridge_terms:
+                    self.assertGreaterEqual(n_new, 1)
+                    self.assertGreaterEqual(df_src, 2)  # never a single-source literal
+                    self.assertLessEqual(n_new, df_src)
+                    self.assertNotIn(term, ("submit_job", "requests", "stall", "why", "did"))
+                    holders = {state.pointers[int(u)].source_id for u in state.active_ids
+                               if term in (state.vocab[int(t)] for t in state.token_ids_for(int(u)))}
+                    self.assertEqual(len(holders - returned), n_new, term)
+                terms = [t for t, _, _ in res.bridge_terms]
+                reach = [n for _, _, n in res.bridge_terms]
+                self.assertEqual(reach, sorted(reach, reverse=True))  # ranked by new safe-source reach
+                self.assertTrue({"kestrel", "renew_heartbeat", "lease_lock"} & set(terms), terms)
+                wire = json.dumps(res.to_dict())
+                self.assertNotIn(_V3_ONLY_SECRET, json.dumps([res.bridge_terms, res.pointer_adds]))
+                self.assertNotIn("zorbix", terms)
+                self.assertIn("bridge_terms", wire)
+
+    def test_orient_cli_evidence_flags_match_the_engine(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            atlas = self._atlas(_C23_FILES, tokenizer_version=3)
+            atlas.save(Path(tmp) / "idx")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["orient", str(Path(tmp) / "idx"), _C23_QUERY, "--k", "4", "--json",
+                               "--evidence-set", "--fusion-mode", "tail_lift", "--bm25-only", "--sig-2hop",
+                               "--max-per-source", "1"])
+            self.assertEqual(rc, 0)
+            got = json.loads(out.getvalue())
+            expect = atlas.orient(_C23_QUERY, k=4, n_seeds=8, evidence_set=True, fusion_mode="tail_lift",
+                                  lexical_only=True, sig_2hop=True, hop2_quota=3, max_per_source=1).to_dict()
+            self.assertEqual(got["pointers"], expect["pointers"])
+            self.assertEqual(got["bridge_terms"], expect["bridge_terms"])
+            for bad in (["--bm25-only"], ["--evidence-set", "--bm25-only", "--sig-2hop"],
+                        ["--fusion-mode", "tail_lift"], ["--dedup-revisions"]):
+                with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    cli_main(["orient", str(Path(tmp) / "idx"), _C23_QUERY, *bad])
+
+
+def _zero_center(self, v):  # identically zero dense scores on every lane (lam = 1 then adds exactly 0)
+    return np.zeros_like(np.asarray(v, dtype=np.float32))
+
+
+class V4aCommit2Round1Tests(unittest.TestCase):
+    """Round 1 P1 fixes on Commit 2: bridge / adds custody, one Hop-2 floor, dynamic Hop-2 alias rank,
+    filename-only periods, mirror-aware siblings, CLI retrieval controls."""
+
+    _atlas = staticmethod(V4aCommit2Tests._atlas)
+    _TL = dict(evidence_set=True, fusion_mode="tail_lift", max_per_source=1)
+    _ARMS = (dict(hybrid_bm25=True), dict(lexical_only=True))
+
+    def test_p1_1_v2_pins_emit_no_bridges_and_adds_are_witnessed(self) -> None:
+        secret = "zq9plumtree"
+        files = {
+            **_C23_FILES,
+            "deploy/kestrel_env.md": f"kestrel scheduler deploy notes\npassword: {secret}\n".encode(),
+            # A different folder: the family-relative surprise rule then lets the value become a bridge.
+            "vault/kestrel_vault.md": f"kestrel vault rotation for lease_lock\npassword: {secret}\n".encode(),
+        }
+        for tv in (2, 3):
+            atlas = self._atlas(files, tokenizer_version=tv)
+            state = atlas.head().payload
+            bm25 = atlas._bm25_for(state)
+            # Precondition: only the v2 lineage keeps the assignment value as an indexed token.
+            self.assertEqual(secret in {str(t) for t in bm25.vocab[: state.vocab_len]}, tv == 2)
+            for arm in self._ARMS:
+                with self.subTest(tv=tv, arm=arm, q="secret holder returned"):
+                    res = atlas.orient("kestrel scheduler deploy notes", k=3, **self._TL, **arm)
+                    held = {state.pointers[int(u)].source_id for u in state.active_ids
+                            if secret in (state.vocab[int(t)] for t in state.token_ids_for(int(u)))}
+                    self.assertNotIn(secret, json.dumps([res.bridge_terms, res.pointer_adds]))
+                    self.assertNotIn(secret, json.dumps(res.to_dict()))
+                    if tv == 2:  # a returned pointer holds the secret; its independent twin is a new source
+                        self.assertTrue(held & {p.source_id for p in res.pointers}, held)
+                        self.assertEqual(res.bridge_terms, ())  # no v3 ingest redaction -> no bridges
+                with self.subTest(tv=tv, arm=arm):
+                    res = atlas.orient(_C23_QUERY + " zorbix", k=4, sig_2hop=True, **self._TL, **arm)
+                    self.assertNotIn(secret, json.dumps([res.bridge_terms, res.pointer_adds]))
+                    if tv == 2:
+                        self.assertEqual(res.bridge_terms, ())
+                    else:
+                        self.assertTrue(res.bridge_terms)
+                    # zorbix: a query word held by ONE source -> matched, never an add.
+                    flat = {t for a in res.pointer_adds for t in a}
+                    self.assertNotIn("zorbix", flat)
+                    outage = [m for p, m in zip(res.pointers, res.pointer_matched_terms)
+                              if p.source_id == "logs/2025-02-01_outage.md"]
+                    self.assertTrue(outage and "zorbix" in outage[0], outage)
+                    if tv == 2:  # Round 2 P1 #1: v1/v2 pins emit no adds at all
+                        self.assertEqual(flat, set())
+                    else:
+                        self.assertIn("submit_job", flat)  # routes.py + outage log: independently witnessed
+                    for term, df_src, _n in res.bridge_terms:
+                        self.assertGreaterEqual(df_src, 2)
+                        self.assertNotIn(term, ("the", "and", "for", "with", "while"))
+
+    def test_p1_2_bridge_and_adds_counts_exclude_v3_unsafe_paths(self) -> None:
+        from atlas.engine import _secret_like_path
+
+        unsafe = "keys/ab3d4ef6ghij.md"
+        files = {
+            **_C23_FILES,
+            unsafe: b"zephyrlink rotation runbook; kestrel renew_heartbeat lease_lock escrow.\n",
+            "ops/zephyr_gateway.md": b"zephyrlink gateway migration checklist.\n",
+        }
+        self.assertTrue(_secret_like_path(unsafe, version=3))
+        self.assertFalse(_secret_like_path(unsafe, version=2))  # visible to v2 pin custody
+        v2 = self._atlas(files, tokenizer_version=2)
+        for arm in self._ARMS:
+            with self.subTest(pin="v2", arm=arm):
+                res = v2.orient("zephyrlink gateway migration", k=3, **self._TL, **arm)
+                self.assertIn("ops/zephyr_gateway.md", {p.source_id for p in res.pointers})
+                # Its only second witness sits under a v3-unsafe path: never witnessed, never counted.
+                self.assertNotIn("zephyrlink", {t for a in res.pointer_adds for t in a})
+                self.assertEqual(res.bridge_terms, ())
+        v3 = self._atlas(files, tokenizer_version=3)
+        state = v3.head().payload
+        for arm in self._ARMS:
+            with self.subTest(pin="v3", arm=arm):
+                res = v3.orient(_C23_QUERY, k=4, sig_2hop=True, **self._TL, **arm)
+                self.assertTrue(res.bridge_terms)
+                returned = {p.source_id for p in res.pointers}
+                for term, df_src, n_new in res.bridge_terms:
+                    holders = {state.pointers[int(u)].source_id for u in state.active_ids
+                               if term in (state.vocab[int(t)] for t in state.token_ids_for(int(u)))}
+                    safe = {h for h in holders if not _secret_like_path(h, version=3)}
+                    self.assertEqual((df_src, n_new), (len(safe), len(safe - returned)), term)
+
+    @staticmethod
+    def _hop2_atlas(*, outage_tail: bool = False) -> tuple[Atlas, dict[str, int]]:
+        """Seeds match the query; zz/kestrel.md holds a zz-only unit + a unit byte-identical to
+        aa/copy.md (one exact-SHA group); bb/notes.md is a third clue holder. `outage_tail`: the
+        hop-1 outage log gains a leading clue-only unit (logs/outage.md@0) whose source is at cap 1
+        before Hop-2 runs, so its group has no under-cap occurrence (`ranked2_over`)."""
+        p0 = "Kestrel lease_lock zorp primary design. " + " ".join(f"alpha{i}" for i in range(110)) + "\n"
+        p1 = "Shared appendix: kestrel scheduler lease_lock renewal. " + " ".join(f"word{i}" for i in range(20)) + "\n"
+        outage = "Outage: submit_job requests stalled during the deploy window.\n"
+        if outage_tail:
+            outage = ("Outage timeline appendix. " + " ".join(f"gamma{i}" for i in range(110)) + "\n\n"
+                      + outage.rstrip("\n") + " " + " ".join(f"delta{i}" for i in range(20)) + "\n")
+        files = {
+            "api/routes.py": b"def submit_job(request):\n    return dispatch_queue.put(request.payload)\n",
+            "logs/outage.md": outage.encode(),
+            "zz/kestrel.md": (p0 + "\n" + p1).encode(),
+            "aa/copy.md": p1.encode(),
+            "bb/notes.md": b"kestrel lease_lock notes. beta0 beta1\n",
+            **{f"misc/f{i:02d}.md": f"Filler note {i} about topic_{i}.\n".encode() for i in range(12)},
+        }
+        atlas = V4aCommit2Tests._atlas(files, tokenizer_version=2)
+        state = atlas.head().payload
+        by: dict[str, int] = {}
+        for u in state.active_ids:
+            p = state.pointers[int(u)]
+            if p.source_id in ("zz/kestrel.md", "aa/copy.md", "bb/notes.md", "logs/outage.md"):
+                by[f"{p.source_id}@{p.byte_start}"] = int(u)
+        expect = {"zz/kestrel.md@0", "zz/kestrel.md@921", "aa/copy.md@0", "bb/notes.md@0", "logs/outage.md@0"}
+        if outage_tail:
+            expect.add("logs/outage.md@907")
+        assert set(by) == expect, by
+        bm25 = atlas._bm25_for(state)
+        g = lambda key: int(bm25.sha_group[int(state.id_to_pos[by[key]])])  # noqa: E731
+        assert g("zz/kestrel.md@921") == g("aa/copy.md@0") != g("zz/kestrel.md@0")
+        return atlas, by
+
+    @staticmethod
+    def _controlled_hop2(atlas: Atlas, z_by_uid: dict[int, float], lam: float):
+        """Hop-2 with a fixed clue whose fused lexical z-scores are exactly `z_by_uid` (dense zero)."""
+        from atlas import engine as engine_module
+        from atlas.engine import _EnginePinState
+
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        clue, real = "kestrel lease_lock zorp", bm25.scores_bm25f
+        unit = max(math.log(float(bm25.n) + 1.0), 1.0)
+        controlled = np.zeros(state.n_active, dtype=np.float64)
+        for u, z in z_by_uid.items():
+            controlled[int(state.id_to_pos[u])] = z * unit / 2.0
+        with patch.object(engine_module, "_hop2_tail_lift_gate", return_value=clue), \
+                patch.object(bm25, "scores_bm25f", side_effect=lambda t: controlled.copy() if t == clue else real(t)), \
+                patch.object(_EnginePinState, "center_vector", new=_zero_center):
+            res = atlas.orient("why did submit_job requests stall", k=4, hybrid_bm25=True, dense_weight=lam,
+                               sig_2hop=True, hop2_quota=2, **V4aCommit2Round1Tests._TL)
+        return [(p.source_id, p.byte_start, round(s, 6)) for p, r, s in
+                zip(res.pointers, res.pointer_roles, res.pointer_scores) if r == "hop2"]
+
+    def test_p1_3_one_hop2_admission_floor_for_every_dense_weight(self) -> None:
+        from atlas.engine import _EnginePinState
+
+        atlas, by = self._hop2_atlas()
+        for z, admitted in ((1.253357, False), (1.999999, False), (2.0, True), (2.5, True)):
+            with self.subTest(z=z):
+                got = {lam: self._controlled_hop2(atlas, {by["bb/notes.md@0"]: z}, lam) for lam in (0.0, 1.0)}
+                self.assertEqual(got[0.0], got[1.0])
+                self.assertEqual(got[0.0], [("bb/notes.md", 0, z)] if admitted else [])
+        # Natural clue: lease.py / pool.py hold the clue below the floor; neither arm admits them.
+        full = self._atlas(_C23_FILES, tokenizer_version=3)
+        kw = dict(k=6, sig_2hop=True, dedup_revisions=True, tail_sources=3, **self._TL)
+        with patch.object(_EnginePinState, "center_vector", new=_zero_center):
+            arms = {lam: full.orient(_C23_QUERY, hybrid_bm25=True, dense_weight=lam, **kw) for lam in (0.0, 1.0)}
+        hop2 = {lam: [(p.source_id, s) for p, r, s in zip(res.pointers, res.pointer_roles, res.pointer_scores)
+                      if r == "hop2"] for lam, res in arms.items()}
+        self.assertEqual(hop2[0.0], hop2[1.0])
+        self.assertTrue(hop2[0.0])
+        self.assertTrue(all(s >= 2.0 for _, s in hop2[0.0]), hop2)
+        self.assertFalse({"locks/lease.py", "workers/pool.py"} & {src for src, _ in hop2[0.0]})
+
+    def test_p1_4_hop2_reranks_after_a_capped_alias_substitution(self) -> None:
+        atlas, by = self._hop2_atlas()
+        z = {by["zz/kestrel.md@0"]: 12.0, by["zz/kestrel.md@921"]: 11.5,  # zz-only unit, then the shared group
+             by["aa/copy.md@0"]: 4.46, by["bb/notes.md@0"]: 11.16}
+        for lam in (0.0, 1.0):
+            with self.subTest(lam=lam):
+                # zz fills its cap first; the shared group's next alias (aa, 4.46) must NOT jump bb (11.16).
+                self.assertEqual(self._controlled_hop2(atlas, z, lam),
+                                 [("zz/kestrel.md", 0, 12.0), ("bb/notes.md", 0, 11.16)])
+        # No substitution: the static rank is unchanged (the shared group's zz alias wins on score).
+        z_plain = {by["zz/kestrel.md@921"]: 11.5, by["aa/copy.md@0"]: 4.46, by["bb/notes.md@0"]: 11.16}
+        self.assertEqual(self._controlled_hop2(atlas, z_plain, 0.0),
+                         [("zz/kestrel.md", 921, 11.5), ("bb/notes.md", 0, 11.16)])
+
+    def test_p1_5_filename_only_period_survives_revision_collapse_on_a_v2_pin(self) -> None:
+        body = V4aCommit2Tests._COMMON.replace("Failover runbook", "Annual filing")
+        files = {f"filings/FY{y}_results.md": (body + f"Prepared by desk_{d}.\n").encode()
+                 for y, d in zip((2022, 2023, 2024, 2025), "abcd")}
+        files["filings/FY2025_Q3_results.md"] = (body + "Prepared by desk_e.\n").encode()
+        files["notes/a.md"] = b"Unrelated cafeteria menu planning notes.\n"
+        atlas = self._atlas(files, tokenizer_version=2)  # v2 path tokens keep `fy2022_results` whole
+        kw = dict(k=6, dedup_revisions=True, **self._TL)
+        for arm in self._ARMS:
+            with self.subTest(arm=arm):
+                got = lambda q: {p.source_id for p in atlas.orient(q, **kw, **arm).pointers}  # noqa: E731
+                self.assertIn("filings/FY2022_results.md", got("FY2022 annual filing results"))
+                self.assertIn("filings/FY2025_Q3_results.md", got("FY2025 Q3 annual filing results"))
+                # No period word: the agreeing cluster still collapses to the newest revision.
+                self.assertEqual({s for s in got("annual filing results") if s.startswith("filings/")},
+                                 {"filings/FY2025_results.md"})
+
+    @staticmethod
+    def _mirror_files() -> dict[str, bytes]:
+        """m/one, m/two, m/three: whole-file exact mirrors whose two units are near-duplicates of each
+        other; a/variant.md: distinct content near-duplicate of the first unit."""
+        a = "Lease renewal procedure. " + " ".join(f"step{i}" for i in range(110)) + "\n"
+        b = ("Lease renewal checklist. " + " ".join(f"step{i}" for i in range(100)) + " "
+             + " ".join(f"note{i}" for i in range(10)) + "\n")
+        mirror = (a + b).encode()
+        variant = ("Lease renewal procedure variant. " + " ".join(f"step{i}" for i in range(105))
+                   + " regional override\n").encode()
+        return {"m/two.md": mirror, "m/one.md": mirror, "m/three.md": mirror, "a/variant.md": variant,
+                **{f"misc/f{i:02d}.md": f"Filler note {i} about topic_{i}.\n".encode() for i in range(8)}}
+
+    def test_p1_6_whole_file_mirrors_never_crowd_out_a_distinct_variant(self) -> None:
+        atlas = self._atlas(self._mirror_files())
+        for arm in self._ARMS:
+            with self.subTest(arm=arm):
+                # Each facet path-matches a different mirror, so the other mirrors' second units reach `cand`.
+                res = atlas.orient("lease renewal two", subqueries=["lease renewal one", "lease renewal three"],
+                                   k=1, **self._TL, **arm)
+                self.assertEqual([p.source_id for p in res.pointers], ["m/two.md"])
+                self.assertEqual(res.sibling_sources[0], ("a/variant.md", "m/three.md", "m/one.md"))
+
+    def test_p1_8_cli_forwards_graph_controls_and_validates_the_source_cap(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "idx"
+            self._atlas(_C23_FILES, tokenizer_version=3).save(idx)
+            base = ["orient", str(idx), _C23_QUERY, "--k", "4", "--json", "--evidence-set", "--bm25-only"]
+            for extra, expect in ((["--steps", "0", "--quota", "0"], dict(steps=0, transport_quota=0, max_per_source=1)),
+                                  (["--max-per-source", "0"], dict(max_per_source=None)),
+                                  ([], dict(max_per_source=1))):
+                with self.subTest(extra=extra):
+                    with patch.object(Atlas, "orient", autospec=True, side_effect=Atlas.orient) as spy, \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli_main([*base, *extra]), 0)
+                    kwargs = spy.call_args.kwargs
+                    for key, value in expect.items():
+                        self.assertEqual(kwargs.get(key, "absent"), value, key)
+                    if not extra:  # unset graph knobs stay the engine (= MCP) defaults
+                        self.assertNotIn("steps", kwargs)
+                        self.assertNotIn("transport_quota", kwargs)
+            # The finding's exact command on the dense arm: graph off, accepted, and forwarded.
+            with patch.object(Atlas, "orient", autospec=True, side_effect=Atlas.orient) as spy,                     contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["orient", str(idx), _C23_QUERY, "--k", "4", "--json", "--evidence-set",
+                                           "--encoder", "hash", "--steps", "0", "--quota", "0"]), 0)
+            self.assertEqual((spy.call_args.kwargs["steps"], spy.call_args.kwargs["transport_quota"]), (0, 0))
+            for bad, msg in ((["--evidence-set", "--max-per-source", "-1"], "--max-per-source must be >= 0"),
+                             (["--max-per-source", "1"], "--max-per-source requires --evidence-set")):
+                stderr = io.StringIO()
+                with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+                    cli_main(["orient", str(idx), _C23_QUERY, *bad])
+                self.assertIn(msg, stderr.getvalue())
+
+
+class V4aCommit2Round2Tests(unittest.TestCase):
+    """Round 2 P1 fixes on Commit 2: legacy-pin bridge / adds / Hop-2 clue custody, one over-cap
+    Hop-2 fallback pool."""
+
+    _TL = V4aCommit2Round1Tests._TL
+    _ARMS = V4aCommit2Round1Tests._ARMS
+    # Credential values in the shapes Codex probed: v3-secret-shaped (`ab3d4ef6ghij`), mixed-class
+    # words the v3 term rules do NOT flag (`zq9plumtree`, `hunter2secretpw`), and a plain word.
+    _VALUES = ("zq9plumtree", "ab3d4ef6ghij", "hunter2secretpw", "orchardvalue")
+
+    def _credential_files(self) -> dict[str, bytes]:
+        files = dict(_C23_FILES)
+        for i, value in enumerate(self._VALUES):  # each value in 2 distinct sources, different folders
+            files[f"deploy{i}/kestrel_env.md"] = f"kestrel scheduler deploy notes\npassword: {value}\n".encode()
+            files[f"vault{i}/kestrel_vault.md"] = (f"kestrel vault rotation for lease_lock\n"
+                                                   f"client_secret = {value}\n").encode()
+        return files
+
+    def test_p1_1_legacy_pins_emit_no_adds_and_credential_values_never_enter_hop2_clues(self) -> None:
+        from atlas import engine as engine_module
+        from atlas.chunk import is_secret_like
+
+        self.assertTrue(is_secret_like("ab3d4ef6ghij", version=3))
+        self.assertFalse(any(is_secret_like(v, version=3) for v in ("zq9plumtree", "hunter2secretpw")))
+        files = self._credential_files()
+        queries = ("kestrel scheduler deploy notes", "kestrel vault rotation", _C23_QUERY)
+        for tv in (1, 2, 3):
+            atlas = V4aCommit2Tests._atlas(files, tokenizer_version=tv)
+            state = atlas.head().payload
+            bm25 = atlas._bm25_for(state)
+            vocab = {str(t) for t in bm25.vocab[: state.vocab_len]}
+            # Precondition: legacy lineages keep every assignment value as an indexed token.
+            self.assertEqual(set(self._VALUES) <= vocab, tv < 3, tv)
+            everyone = [int(u) for u in state.active_ids]
+            if tv >= 2:
+                anchors = {t for _, _, t in engine_module._select_tail_lift_hop2_anchors(state, bm25, everyone, set(), 999)}
+                sig = engine_module.signature_clue(state, [state.pointers[u] for u in everyone], "x", n_terms=999).split()
+                self.assertTrue(anchors and sig, tv)  # benign terms still qualify
+                self.assertFalse(set(self._VALUES) & (anchors | set(sig)), (tv, anchors, sig))
+            texts: list[str] = []
+            real = engine_module._encode_hop2_query
+            with patch.object(engine_module, "_encode_hop2_query",
+                              side_effect=lambda e, t: (texts.append(t), real(e, t))[1]):
+                for q in queries:
+                    for route in (dict(fusion_mode="tail_lift"), dict(fusion_mode="rrf")):
+                        for arm in self._ARMS:
+                            if route["fusion_mode"] == "rrf" and "lexical_only" in arm:
+                                continue  # rrf rejects lexical Hop-2
+                            with self.subTest(tv=tv, q=q, route=route, arm=arm):
+                                res = atlas.orient(q, k=4, sig_2hop=True, evidence_set=True, max_per_source=1,
+                                                   **route, **arm)
+                                if tv < 3:
+                                    self.assertEqual(res.bridge_terms, ())
+                                    self.assertFalse(any(res.pointer_adds), res.pointer_adds)
+                                    self.assertNotIn("bridge_terms", res.to_dict())
+                                    self.assertNotIn("pointer_adds", res.to_dict())
+                                egress = json.dumps([res.bridge_terms, res.pointer_adds, res.funnel.latent_clue])
+                                for value in self._VALUES:
+                                    self.assertNotIn(value, egress)
+            if tv == 2:
+                self.assertTrue(texts)  # Hop-2 stays on for benign clue terms on v2 pins
+            for text in texts:
+                clue = set(text.split("\n", 1)[1].split())
+                self.assertFalse(set(self._VALUES) & clue, (tv, text))
+
+    def test_p1_1_legacy_anchor_witnesses_exclude_v3_unsafe_paths(self) -> None:
+        from atlas import engine as engine_module
+
+        files = {**_C23_FILES,
+                 "keys/ab3d4ef6ghij.md": b"zephyrlink rotation runbook; kestrel renew_heartbeat lease_lock escrow.\n",
+                 "ops/zephyr_gateway.md": b"zephyrlink gateway migration checklist.\n"}
+        atlas = V4aCommit2Tests._atlas(files, tokenizer_version=2)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        engine_module._ensure_cartography(state)
+        everyone = [int(u) for u in state.active_ids]
+        anchors = lambda: {t for _, _, t in engine_module._select_tail_lift_hop2_anchors(  # noqa: E731
+            state, bm25, everyone, set(), 999)}
+        with patch.object(engine_module, "_src_v3_safe_mask", side_effect=lambda st, _b: st._src_safe_mask):
+            self.assertIn("zephyrlink", anchors())  # v2 path custody alone counts the keys/ witness
+        self.assertNotIn("zephyrlink", anchors())
+        self.assertIn("kestrel", anchors())
+
+    def test_r3_p1_masked_seed_sources_never_propose_clue_terms(self) -> None:
+        from atlas import engine as engine_module
+
+        # `orchard` sits in two v3-masked seeds (v3-unsafe path; `password:` source) AND in two benign
+        # sources, so it has benign witnesses: only the seed check keeps a masked seed from proposing it.
+        files = {**_C23_FILES,
+                 "keys/ab3d4ef6ghij.md": b"quillfeather rotation runbook; orchard escrow.\n",
+                 "deploy/quill_env.md": b"quillfeather deploy notes\npassword: orchard\n",
+                 "farm/north_grove.md": b"orchard harvest tally for the north grove.\n",
+                 "garden/south_grove.md": b"orchard pruning schedule for the south grove.\n"}
+        atlas = V4aCommit2Tests._atlas(files, tokenizer_version=2)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        mask = engine_module._src_v3_safe_mask(state, bm25)
+        by_src: dict[str, list[int]] = {}
+        for u in state.active_ids:
+            by_src.setdefault(state.pointers[int(u)].source_id, []).append(int(u))
+        masked = by_src["keys/ab3d4ef6ghij.md"] + by_src["deploy/quill_env.md"]
+        benign = by_src["farm/north_grove.md"]
+        src_of = lambda u: int(state._pos_src_idx[int(state.id_to_pos[u])])  # noqa: E731
+        self.assertFalse(any(mask[src_of(u)] for u in masked))
+        self.assertTrue(all(mask[src_of(u)] for u in benign))
+
+        def clues(seeds: list[int]) -> set[str]:
+            anchors = {t for _, _, t in engine_module._select_tail_lift_hop2_anchors(state, bm25, seeds, set(), 999)}
+            sig = engine_module.signature_clue(state, [state.pointers[u] for u in seeds], "x", n_terms=999, bm25=bm25)
+            return anchors | set(sig.split())
+
+        self.assertNotIn("orchard", clues(masked))
+        self.assertIn("orchard", clues(benign))  # a benign seed still proposes its benign clue
+        self.assertIn("orchard", clues(masked + benign))
+
+        real_gate = engine_module._hop2_tail_lift_gate
+        for q, from_masked in (("quillfeather rotation runbook", True), ("north grove harvest tally", False)):
+            for lam in (0.0, 1.0):
+                with self.subTest(q=q, lam=lam):
+                    seen: list[list[int]] = []
+                    with patch.object(engine_module, "_hop2_tail_lift_gate",
+                                      side_effect=lambda st, b, s, *a: (seen.append(list(s)), real_gate(st, b, s, *a))[1]):
+                        res = atlas.orient(q, k=4, sig_2hop=True, dense_weight=lam, hybrid_bm25=True, **self._TL)
+                    self.assertTrue(seen)
+                    seeds = {u for s in seen for u in s}
+                    clue = set(res.funnel.latent_clue.split())
+                    if from_masked:
+                        self.assertTrue(seeds and seeds <= set(masked), (seeds, masked))
+                        self.assertNotIn("orchard", clue)
+                    else:
+                        self.assertTrue(seeds & set(benign), (seeds, benign))
+                        self.assertIn("orchard", clue)
+
+    def test_p1_4_over_cap_fallback_ranks_both_lists_as_one_pool(self) -> None:
+        # zz/kestrel.md@0 (12.0) fills zz's cap in the capped pass, so zz@921 (4.46) stays in `ranked2`
+        # but over cap; logs/outage.md@0 (11.16) shares a source with a hop-1 pick (`ranked2_over`).
+        # The over-cap fallback must admit the 11.16 group, not the leftover 4.46 one.
+        atlas, by = V4aCommit2Round1Tests._hop2_atlas(outage_tail=True)
+        z = {by["zz/kestrel.md@0"]: 12.0, by["zz/kestrel.md@921"]: 4.46, by["logs/outage.md@0"]: 11.16}
+        for lam in (0.0, 1.0):
+            with self.subTest(lam=lam):
+                self.assertEqual(V4aCommit2Round1Tests._controlled_hop2(atlas, z, lam),
+                                 [("zz/kestrel.md", 0, 12.0), ("logs/outage.md", 0, 11.16)])

@@ -3,6 +3,7 @@
 Commands:
   python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto] [--deep --kv-model <snap>]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
+      [--evidence-set [--fusion-mode tail_lift] [--hybrid-bm25 | --bm25-only] [--dedup-revisions] [--max-per-source N]]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
   python -m atlas info     <atlas_dir>  [--deep]
 
@@ -558,13 +559,24 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("atlas_dir", type=Path)
     p_orient.add_argument("query", type=str)
     p_orient.add_argument("--k", type=int, default=12)
-    p_orient.add_argument("--steps", type=int, default=3)
-    p_orient.add_argument("--quota", type=int, default=4)
+    # None = the mode's default (plain orient: 3 / 4; --evidence-set: the engine's, as MCP uses).
+    p_orient.add_argument("--steps", type=int, default=None, help="graph diffusion steps (0 = graph off)")
+    p_orient.add_argument("--quota", type=int, default=None, help="graph transport quota")
     p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
     p_orient.add_argument("--json", action="store_true", dest="as_json")
     _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
     p_orient.add_argument("--sig-2hop", action="store_true", dest="sig_2hop",
                           help="Zero-LLM Tier-0 two-hop via sparse-signature clue (exclusive with --deep)")
+    # Same Tier-0 evidence-set knobs as `python -m atlas.mcp_orient`.
+    p_orient.add_argument("--evidence-set", action="store_true", help="multi-facet evidence-set selector")
+    p_orient.add_argument("--fusion-mode", default="rrf", choices=("rrf", "tail_lift"),
+                          help="evidence-set fusion mode")
+    p_orient.add_argument("--hybrid-bm25", action="store_true", help="fuse snapshot BM25 with the dense lane")
+    p_orient.add_argument("--bm25-only", action="store_true",
+                          help="dense-blind evidence set (no encoder load); needs --evidence-set")
+    p_orient.add_argument("--dedup-revisions", action="store_true", help="collapse revision clusters (evidence set)")
+    p_orient.add_argument("--max-per-source", type=int, default=None,
+                          help="soft per-source pointer cap (evidence set; default 1 as in MCP, 0 = uncapped)")
 
     p_maint = sub.add_parser("maintain", help="Incrementally add, edit, withdraw, sync, enrich, or rotate an Atlas")
     p_maint.add_argument("atlas_dir", type=Path)
@@ -586,6 +598,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--deep requires --kv-model")
     if args.cmd == "orient" and args.deep and args.sig_2hop:
         parser.error("--sig-2hop and --deep are mutually exclusive")
+    if args.cmd == "orient":
+        if args.deep and args.evidence_set:
+            parser.error("--evidence-set cannot combine with --deep")
+        if args.fusion_mode == "tail_lift" and not args.evidence_set:
+            parser.error("--fusion-mode tail_lift requires --evidence-set")
+        if args.bm25_only and not args.evidence_set:
+            parser.error("--bm25-only requires --evidence-set")
+        if args.bm25_only and args.sig_2hop and args.fusion_mode != "tail_lift":
+            parser.error("--bm25-only --sig-2hop requires --fusion-mode tail_lift")
+        if args.dedup_revisions and not args.evidence_set:
+            parser.error("--dedup-revisions requires --evidence-set")
+        if args.max_per_source is not None and not args.evidence_set:
+            parser.error("--max-per-source requires --evidence-set")
+        if args.max_per_source is not None and args.max_per_source < 0:
+            parser.error("--max-per-source must be >= 0 (0 = uncapped)")
     tier1_flags = args.deep or args.kv_dir is not None or args.kv_model is not None
     kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
@@ -663,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "orient":
-        enc = _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
+        enc = None if args.bm25_only else _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
         reader = None
         try:
             if args.deep:
@@ -676,6 +703,24 @@ def main(argv: list[str] | None = None) -> int:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
                 verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, deep=True, hop2_quota=min(3, args.k))
+            elif args.evidence_set:
+                if args.bm25_only:
+                    from .mcp_orient import _NoEncoder
+
+                    atlas = Atlas(AtlasSnapshot.load(args.atlas_dir), _NoEncoder())
+                else:
+                    atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                    verify_snapshot_encoder(atlas.snapshot, enc)
+                # MCP semantics: cap 1 by default, 0 = uncapped; graph knobs forwarded only when given.
+                cap = 1 if args.max_per_source is None else (args.max_per_source or None)
+                graph_kw = {key: v for key, v in (("steps", args.steps), ("transport_quota", args.quota))
+                            if v is not None}
+                res = atlas.orient(
+                    args.query, k=args.k, n_seeds=max(8, int(args.k)), evidence_set=True,
+                    fusion_mode=args.fusion_mode, hybrid_bm25=args.hybrid_bm25, lexical_only=args.bm25_only,
+                    dedup_revisions=args.dedup_revisions, sig_2hop=args.sig_2hop, hop2_quota=min(3, args.k),
+                    max_per_source=cap, **graph_kw,
+                )
             elif args.sig_2hop:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc)
                 verify_snapshot_encoder(atlas.snapshot, enc)
@@ -683,7 +728,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 atlas = Atlas.load(args.atlas_dir, encoder=enc)
                 verify_snapshot_encoder(atlas.snapshot, enc)
-                res = atlas.orient(args.query, k=args.k, steps=args.steps, transport_quota=args.quota)
+                res = atlas.orient(
+                    args.query, k=args.k, steps=3 if args.steps is None else args.steps,
+                    transport_quota=4 if args.quota is None else args.quota,
+                )
         finally:
             _close_kv_reader(reader)
         if args.as_json:

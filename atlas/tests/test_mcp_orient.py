@@ -564,11 +564,15 @@ class EvidenceSetTests(unittest.TestCase):
         atlas = self._atlas(files)
         server = OrientServer(atlas, evidence_set=True)
         props = mcp_orient.SCHEMA["properties"]["subqueries"]
-        self.assertEqual((props["minItems"], props["maxItems"], props["items"]["maxLength"]), (1, 6, 400))
-        for bad in ([], "x", [""], [1], ["x"] * 7, ["y" * 401]):
+        # Commit 2: the schema advertises exactly what the handler accepts: `subqueries: []` means
+        # "no extra facets" (minItems 0, was -32602) and `k: null` is the server default.
+        self.assertEqual((props["minItems"], props["maxItems"], props["items"]["maxLength"]), (0, 6, 400))
+        self.assertEqual(mcp_orient.SCHEMA["properties"]["k"]["type"], ["integer", "null"])
+        for bad in ("x", [""], [1], ["x"] * 7, ["y" * 401]):
             with self.assertRaises(mcp_orient.RpcError) as cm:
                 server.call_orient({"query": "refund", "subqueries": bad})
             self.assertEqual(cm.exception.code, -32602)
+        self.assertFalse(server.call_orient({"query": "refund", "subqueries": []})["isError"])
         out = server.call_orient({"query": "refund policy", "k": 2, "subqueries": ["zephyrlink gateway"]})
         sc = out["structuredContent"]
         self.assertTrue(sc["subqueries_applied"])
@@ -1075,7 +1079,7 @@ class LexicalOnlyTests(unittest.TestCase):
         for compact in (False, True):
             server = OrientServer(atlas, evidence_set=True, lexical_only=True, compact=compact)
             initialized = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(initialized["result"]["serverInfo"]["backend"], "tier0_structural")
+            self.assertEqual(initialized["result"]["serverInfo"]["backend"], "tier0")  # Commit 2: arm-neutral
             self.assertNotIn("tier0_lexical", json.dumps(initialized).lower())
             for query in ("refund policy gateway", "no_such_token_anywhere"):
                 with self.subTest(compact=compact, query=query):
@@ -1118,7 +1122,7 @@ class LexicalOnlyTests(unittest.TestCase):
         self.assertNotIn("backend", compact)  # timing/backend metadata stays outside the compact prompt contract
 
         full = OrientServer(atlas, evidence_set=True, lexical_only=True).call_orient(call)["structuredContent"]
-        self.assertEqual(full["backend"], "tier0_structural")
+        self.assertEqual(full["backend"], "tier0")  # Commit 2: arm-neutral in every in-prompt payload
 
     def test_tail_lift_matches_bm25f_path_body_scores_and_full_corpus_tail(self) -> None:
         from atlas.engine import _source_score_tail
@@ -1147,10 +1151,14 @@ class LexicalOnlyTests(unittest.TestCase):
             expected = {"docs/body.txt", "docs/pathquark.txt"} if mode == "tail_lift" else {"docs/body.txt"}
             self.assertEqual({p.source_id for p in out.pointers}, expected)
             if mode == "tail_lift":
-                raw = [bm25.scores_bm25f(text) for text in ("bodyquark", "pathquark")]
+                # Commit 2: the dense_weight=0 tail_lift path reports score_tail on the same fused scale
+                # as hybrid tail_lift (summed per-facet z_lex = 2 * BM25F / log(N + 1)).
+                unit = max(math.log(float(state.n_active) + 1.0), 1.0)
+                fused = sum(2.0 * (bm25.scores_bm25f(text) / unit) for text in ("bodyquark", "pathquark"))
+                self.assertEqual(out.score_tail, _source_score_tail(state, fused, None, 2))
             else:
                 raw = [bm25.top_with_scores(text, 40, distinct=True)[1] for text in ("bodyquark", "pathquark")]
-            self.assertEqual(out.score_tail, _source_score_tail(state, np.maximum.reduce(raw), None, 2))
+                self.assertEqual(out.score_tail, _source_score_tail(state, np.maximum.reduce(raw), None, 2))
             self.assertTrue(all(m for m in out.pointer_matched_terms))  # never matched=None with q_overlap>0
             self.assertEqual(tuple(len(m) for m in out.pointer_matched_terms), out.pointer_q_overlap)
 
@@ -1221,7 +1229,7 @@ class LexicalOnlyTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual(len(replies), 4)
-        self.assertEqual(replies[0]["result"]["serverInfo"]["backend"], "tier0_structural")
+        self.assertEqual(replies[0]["result"]["serverInfo"]["backend"], "tier0")  # Commit 2: arm-neutral
         self.assertIn("subqueries", replies[1]["result"]["tools"][0]["inputSchema"]["properties"])
         hit = replies[2]["result"]
         self.assertFalse(hit["isError"], hit)
@@ -1870,7 +1878,7 @@ class CartographerV2Tests(unittest.TestCase):
             self.assertIn(key, sc)
         self.assertLess(keys.index("path_census"), keys.index("partial"))
         self.assertEqual(sc["atlas_version"], f"e{sc['epoch_id']}.v{sc['data_version']}")
-        self.assertEqual(sc["backend"], "tier0_structural")
+        self.assertEqual(sc["backend"], "tier0")  # Commit 2: arm-neutral in every in-prompt payload
         self.assertEqual(sc["path_census"], res["path_census"])  # list of [prefix, count] pairs
         self.assertTrue(all(isinstance(pc, list) and len(pc) == 2 for pc in sc["path_census"]))
         if res.get("pointer_terms"):
@@ -2362,7 +2370,7 @@ class TcpLexicalOnlyDaemonTests(_TcpDaemonBase):
             {"query": "no_such_token_anywhere", "k": 1},
         )
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0_structural")
+        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0")  # Commit 2: arm-neutral
         for reply in (hit, faceted, empty):
             self.assertFalse(reply["result"]["isError"], reply)
         self.assertTrue(hit["result"]["structuredContent"]["pointers"])
@@ -2605,7 +2613,11 @@ class McpDefaultsTests(unittest.TestCase):
             self.assertTrue(custody <= set(p))
         tool = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
         self.assertEqual(tool["name"], mcp_orient.TOOL)
-        self.assertEqual(tool["inputSchema"], mcp_orient.SCHEMA)
+        # Commit 2: the default listing is SCHEMA plus this server's `k.default`, with MCP annotations.
+        k_schema = {**mcp_orient.SCHEMA["properties"]["k"], "default": server.default_k}
+        self.assertEqual(tool["inputSchema"], {**mcp_orient.SCHEMA,
+                                               "properties": {**mcp_orient.SCHEMA["properties"], "k": k_schema}})
+        self.assertEqual(tool["annotations"], mcp_orient.TOOL_ANNOTATIONS)
         self.assertEqual(sorted(tool["inputSchema"]["properties"]), ["k", "query", "subqueries"])
         self.assertEqual(tool["inputSchema"]["required"], ["query"])
 
@@ -3146,7 +3158,8 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 mock.patch.object(_EnginePinState, "center_vector", new=center_vector), \
                 mock.patch.object(atlas, "_bm25_for", return_value=bm25), \
                 mock.patch.object(bm25, "scores_bm25f", side_effect=controlled_scores), \
-                mock.patch.object(engine_module, "_revision_veto", wraps=engine_module._revision_veto) as veto:
+                mock.patch.object(engine_module, "_tail_lift_revision_veto",  # Commit 2: tail_lift's veto
+                                  wraps=engine_module._tail_lift_revision_veto) as veto:
             result = atlas._evidence_once(
                 query, [empty_requested], vecs, state, k=5, hybrid_bm25=True,
                 folder_diversity=False, max_per_source=1, residual=False, orient_kw=orient_kw,
@@ -3188,7 +3201,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["k", "query", "subqueries"])
         sub_schema = listed["inputSchema"]["properties"]["subqueries"]
         self.assertEqual(sub_schema["description"], "Optional distinct sub-queries or aspects of the question (up to 6).")
-        self.assertEqual((sub_schema["minItems"], sub_schema["maxItems"]), (1, mcp_orient.MAX_SUBQUERIES))
+        self.assertEqual((sub_schema["minItems"], sub_schema["maxItems"]), (0, mcp_orient.MAX_SUBQUERIES))
         self.assertNotIn("subqueries_applied", _bl(srv.call_orient({
             "query": "cloud infrastructure", "subqueries": ["diffusion training"],
         })))
@@ -3953,7 +3966,8 @@ class V3dChannelAndContractTests(unittest.TestCase):
             if style != "pointers_only":
                 if not legacy:
                     item["indexed_lines"] = 1
-                item.update({"matched": matched, "lane": "hybrid"} if hit else {"lane": "dense", "q_overlap": 0})
+                # Commit 2: a dense-only span with no query term carries `latent_only`, not `q_overlap: 0`.
+                item.update({"matched": matched, "lane": "hybrid"} if hit else {"lane": "dense", "latent_only": True})
             pointers.append(item)
         payload: dict[str, Any] = {"pointers": pointers, "snapshot": {
             "epoch_id": 1, "data_version": 1, "n_sources": 3, "n_units": 3,
@@ -4038,7 +4052,9 @@ class V3dChannelAndContractTests(unittest.TestCase):
                 for server in (default, on, OrientServer(atlas)):
                     listing = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                     self.assertNotIn("outputSchema", json.dumps(listing))
-                    self.assertEqual(sorted(listing["result"]["tools"][0]), ["description", "inputSchema", "name"])
+                    # Commit 2: every listing (lean and default) carries standard MCP `annotations`.
+                    self.assertEqual(sorted(listing["result"]["tools"][0]),
+                                     ["annotations", "description", "inputSchema", "name"])
 
         for flag in (None, True):  # busy and tool-execution errors never carry structuredContent
             server = OrientServer(atlas, include_structured_content=flag, orient_wait_s=0.0, **kw)
@@ -4054,7 +4070,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
                                         "params": {"name": "atlas_orient", "arguments": call}})["result"]
             self.assertEqual(failed, {"content": [{"type": "text", "text": "atlas_orient failed: backend exploded"}],
                                       "isError": True})
-            for bad in ({"query": ""}, {"query": "x", "k": 999}, {"query": "x", "subqueries": []}):
+            for bad in ({"query": ""}, {"query": "x", "k": 999}, {"query": "x", "subqueries": [""]}):  # Commit 2: [] is valid
                 reply = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                        "params": {"name": "atlas_orient", "arguments": bad}})
                 self.assertEqual(reply["error"]["code"], -32602, bad)
@@ -4537,7 +4553,7 @@ class V3eCad21ServingTests(unittest.TestCase):
             ("k<4", q, dict(self.KW, k=3), 0),
             ("rrf fusion", q, dict(evidence_set=True, hybrid_bm25=True, k=8), 0),
             ("no hybrid", q, dict(evidence_set=True, fusion_mode="tail_lift", k=8), 0),
-            ("lexical only", q, dict(self.KW, k=8, lexical_only=True), 0),
+            ("lexical only", q, dict(self.KW, k=8, lexical_only=True), 1),  # Commit 2: Cad21 runs at dense_weight=0
             ("subqueries", q, dict(self.KW, k=8, subqueries=["walrus ledger"]), 0),
             ("auto-split facets", "refund policy approval; walrus ledger routing", dict(self.KW, k=8), 0),
         ):
@@ -5057,6 +5073,220 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
                 wire = json.dumps(resp)
                 self.assertEqual([f for f in frags if f in wire], [])
                 self.assertEqual([p for p in benign if p not in wire], [])
+
+
+
+class V4aCommit2McpTests(unittest.TestCase):
+    """Commit 2 MCP surface: arm-neutral metadata, standard affordances, bridge_terms / adds."""
+
+    FILES = {
+        "api/routes.py": b"def submit_job(request):\n    # enqueue payload into dispatch_queue handled by WorkerPool\n"
+                         b"    return dispatch_queue.put(request.payload)\n",
+        "workers/pool.py": b"class WorkerPool:\n    # pulls dispatch_queue jobs and takes lease_lock before each run\n",
+        "locks/lease.py": b"# lease_lock expiry is 30 seconds; renew_heartbeat keeps the lease alive\n",
+        "logs/2025-02-01_outage.md": b"Outage: submit_job requests stalled while the kestrel scheduler lost lease_lock "
+                                     b"renewal; credential ab3d4ef6ghij rotated.\n",
+        "docs/kestrel_arch.md": b"Kestrel scheduler architecture: kestrel owns renew_heartbeat for lease_lock; "
+                                b"credential ab3d4ef6ghij lives in the vault.\n",
+        "ops/kestrel_runbook.md": b"Runbook: restart the kestrel scheduler when renew_heartbeat alarms fire; "
+                                  b"credential ab3d4ef6ghij is rotated by security.\n",
+        **{f"misc/filler_{i:02d}.md": f"Filler note {i} about topic_{i} and subject_{i} only.\n".encode()
+           for i in range(14)},
+    }
+    QUERY = "why did submit_job requests stall"
+
+    def _atlas(self, files: dict[str, bytes] | None = None, *, tokenizer_version: int = 3) -> Atlas:
+        enc = HashingEncoder(dim=256)
+        return Atlas(AtlasSnapshot.build_from_sources(sorted((files or self.FILES).items()), enc,
+                                                      tokenizer_version=tokenizer_version), enc)
+
+    def _arms(self, files: dict[str, bytes] | None = None, *, tokenizer_version: int = 3) -> dict[str, OrientServer]:
+        common = dict(evidence_set=True, fusion_mode="tail_lift", sig_2hop=True, bitter_lesson=True,
+                      output_style="compact_facts")
+        full = OrientServer(self._atlas(files, tokenizer_version=tokenizer_version), hybrid_bm25=True, **common)
+        lexical_atlas = self._atlas(files, tokenizer_version=tokenizer_version)
+        lexical_atlas.encoder = _NoEncoder()
+        return {"full": full, "bm25_only": OrientServer(lexical_atlas, lexical_only=True, **common)}
+
+    def test_arm_neutral_metadata_and_standard_affordances(self) -> None:
+        arms = self._arms()
+        listings, inits = {}, {}
+        for name, srv in arms.items():
+            inits[name] = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                      "params": {"protocolVersion": "2025-06-18"}})["result"]
+            listings[name] = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]
+        self.assertEqual(inits["full"], inits["bm25_only"])
+        self.assertEqual(inits["full"]["serverInfo"]["backend"], "tier0")
+        self.assertEqual(listings["full"], listings["bm25_only"])
+        tool = listings["full"]
+        for leak in ("Hybrid", "semantic", "2-hop", "BM25", "lexical", "dense"):
+            self.assertNotIn(leak, tool["description"])
+        self.assertEqual(tool["inputSchema"]["properties"]["k"]["default"], 12)
+        self.assertEqual(tool["annotations"], {"readOnlyHint": True, "destructiveHint": False,
+                                               "idempotentHint": True, "openWorldHint": False})
+        # Detailed backend names stay out of the prompt: receipts / ready line only.
+        self.assertEqual((arms["full"].backend.name, arms["bm25_only"].backend.name), ("tier0_tail_lift", "tier0_lexical"))
+        for name, srv in arms.items():
+            with self.subTest(arm=name):
+                default = _bl(srv.call_orient({"query": self.QUERY}))
+                nulls = _bl(srv.call_orient({"query": self.QUERY, "k": None, "subqueries": []}))
+                self.assertEqual(nulls, default)
+                self.assertTrue(0 < len(default["pointers"]) <= 12)
+                with self.assertRaises(mcp_orient.RpcError):
+                    srv.call_orient({"query": self.QUERY, "k": 0})
+
+    def test_compact_facts_bridge_terms_and_marginal_adds_in_both_arms(self) -> None:
+        for name, srv in self._arms().items():
+            with self.subTest(arm=name):
+                out = srv.call_orient({"query": self.QUERY, "k": 4})
+                self.assertFalse(out["isError"])
+                text = out["content"][0]["text"]
+                sc = json.loads(text)
+                self.assertNotIn("ab3d4ef6ghij", text)  # v3 ingest redacted the secret
+                self.assertTrue(sc["bridge_terms"])
+                for term, df_src, n_new in sc["bridge_terms"]:
+                    self.assertGreaterEqual(df_src, 2)
+                    self.assertGreaterEqual(n_new, 1)
+                seen: set[str] = set()
+                for item in sc["pointers"]:
+                    self.assertNotIn("q_overlap", item)  # retired: no bare negative signal
+                    adds = item.get("adds", [])
+                    self.assertFalse(seen & set(adds))
+                    seen.update(adds)
+                    if item.get("latent_only"):
+                        self.assertEqual(item["lane"], "dense")
+                        self.assertNotIn("matched", item)
+                # adds are independently witnessed (df_src >= 2): `requests` (outage log only) stays in `matched`.
+                self.assertIn("submit_job", seen)
+                self.assertNotIn("requests", seen)
+                self.assertTrue(any("requests" in item.get("matched", []) for item in sc["pointers"]))
+        for name, srv in self._arms(tokenizer_version=2).items():  # v2 pins never emit bridge_terms
+            with self.subTest(arm=name, pin="v2"):
+                text = srv.call_orient({"query": self.QUERY, "k": 4})["content"][0]["text"]
+                self.assertNotIn("bridge_terms", json.loads(text))
+                self.assertNotIn("ab3d4ef6ghij", text)
+        lexical = _bl(self._arms()["bm25_only"].call_orient({"query": self.QUERY, "k": 4}))
+        self.assertFalse(any(item.get("latent_only") for item in lexical["pointers"]))  # no dense lane at all
+
+    def test_bm25_only_sig_2hop_tail_lift_stdio_server(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._atlas().save(tmp / "idx")
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "atlas_orient", "arguments": {"query": self.QUERY, "k": None, "subqueries": []},
+            }},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(tmp / "idx"),
+             "--bm25-only", "--evidence-set", "--fusion-mode", "tail_lift", "--sig-2hop", "--lean-mcp"],
+            input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True,
+            text=True, encoding="utf-8", cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        init, call = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(init["result"]["serverInfo"]["backend"], "tier0")
+        self.assertFalse(call["result"]["isError"])
+        payload = json.loads(call["result"]["content"][0]["text"])
+        self.assertTrue(payload["pointers"])
+        self.assertIn("bridge_terms", payload)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            mcp_orient.main(["--index", str(tmp / "idx"), "--bm25-only", "--evidence-set", "--sig-2hop"])
+        self.assertIn("--bm25-only", stderr.getvalue())  # rrf keeps rejecting lexical Hop-2
+
+    def test_round1_mcp_siblings_show_the_distinct_variant_before_whole_file_mirrors(self) -> None:
+        from atlas.tests.test_engine_and_custody import V4aCommit2Round1Tests
+
+        for name, srv in self._arms(V4aCommit2Round1Tests._mirror_files()).items():
+            with self.subTest(arm=name):
+                out = _bl(srv.call_orient({"query": "lease renewal two", "k": 1,
+                                           "subqueries": ["lease renewal one", "lease renewal three"]}))
+                self.assertEqual(out["pointers"][0]["source_id"], "m/two.md")
+                self.assertEqual(out["pointers"][0]["siblings"], ["a/variant.md", "m/three.md"])
+
+    def test_round1_default_mcp_is_arm_neutral_with_a_schema_matching_the_handler(self) -> None:
+        atlas = self._atlas()
+        servers = {
+            "tail_lift": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                                      include_structured_content=True),
+            "structural": OrientServer(atlas, evidence_set=True, lexical_only=True, include_structured_content=True),
+            "lean": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                                 bitter_lesson=True, output_style="compact_facts"),
+        }
+        listings = {}
+        for name, srv in servers.items():
+            with self.subTest(server=name):
+                tool = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
+                listings[name] = tool
+                props = tool["inputSchema"]["properties"]
+                self.assertEqual(tool["annotations"], {"readOnlyHint": True, "destructiveHint": False,
+                                                       "idempotentHint": True, "openWorldHint": False})
+                self.assertEqual((props["k"]["type"], props["k"]["default"], props["k"]["minimum"],
+                                  props["k"]["maximum"]), (["integer", "null"], 12, 1, mcp_orient.MAX_K))
+                self.assertEqual(props["subqueries"]["minItems"], 0)
+                self.assertEqual(props["subqueries"]["items"]["minLength"], 1)
+                # The handler accepts exactly what the schema advertises.
+                for ok in ({"query": "refund", "k": None}, {"query": "refund", "subqueries": []},
+                           {"query": "refund", "k": mcp_orient.MAX_K}):
+                    self.assertFalse(srv.call_orient(ok)["isError"], ok)
+                for bad in ({"query": "refund", "k": 0}, {"query": "refund", "k": mcp_orient.MAX_K + 1},
+                            {"query": "refund", "k": "3"}, {"query": "refund", "subqueries": [""]},
+                            {"query": "refund", "subqueries": ["x"] * (mcp_orient.MAX_SUBQUERIES + 1)}):
+                    with self.assertRaises(mcp_orient.RpcError, msg=str(bad)):
+                        srv.call_orient(bad)
+        self.assertEqual(listings["tail_lift"], listings["structural"])  # the listing never names the arm
+        for name in ("tail_lift", "structural"):
+            out = servers[name].call_orient({"query": self.QUERY})
+            self.assertEqual(out["structuredContent"]["backend"], "tier0", name)  # default structured results too
+            self.assertNotIn("tier0_", json.dumps(out))
+        lean = servers["lean"].call_orient({"query": self.QUERY})
+        self.assertNotIn("backend", _bl(lean))  # lean payloads carry no backend field at all
+        self.assertNotIn("tier0_", json.dumps(lean))
+        self.assertEqual((servers["tail_lift"].backend.name, servers["structural"].backend.name),
+                         ("tier0_tail_lift", "tier0_lexical"))  # detailed names stay out of the prompt
+
+    def test_round2_default_and_lean_schemas_match_the_handler_on_k_and_subqueries(self) -> None:
+        # Round 2 P1 #7: what each advertised schema accepts is exactly what call_orient accepts.
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:  # not a declared dependency: the structural checks below still run
+            Draft202012Validator = None
+        atlas = self._atlas()
+        servers = {
+            "default": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                                    include_structured_content=True),
+            "lean": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                                 bitter_lesson=True, output_style="compact_facts"),
+        }
+        cases = (({"k": None}, True), ({"k": 1.0}, True), ({"k": 1.5}, False), ({"subqueries": None}, True),
+                 ({"subqueries": []}, True), ({"subqueries": [""]}, False), ({"subqueries": [" "]}, False))
+        for name, srv in servers.items():
+            schema = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["inputSchema"]
+            subs = schema["properties"]["subqueries"]
+            self.assertEqual(subs["type"], ["array", "null"], name)
+            self.assertEqual(subs["items"]["pattern"], r"\S", name)
+            self.assertEqual(schema["properties"]["k"]["type"], ["integer", "null"], name)
+            validator = Draft202012Validator(schema) if Draft202012Validator is not None else None
+            for extra, ok in cases:
+                args = {"query": "refund", **extra}
+                with self.subTest(server=name, args=args):
+                    if validator is not None:
+                        self.assertEqual(validator.is_valid(args), ok)
+                    if ok:
+                        self.assertFalse(srv.call_orient(args)["isError"])
+                    else:
+                        with self.assertRaises(mcp_orient.RpcError):
+                            srv.call_orient(args)
+            # A whole-float k is the same request as its integer; non-JSON or out-of-range values still fail.
+            ptrs = lambda out: (out.get("structuredContent") or json.loads(out["content"][0]["text"]))["pointers"]  # noqa: E731
+            self.assertEqual(ptrs(srv.call_orient({"query": self.QUERY, "k": 3.0})),
+                             ptrs(srv.call_orient({"query": self.QUERY, "k": 3})))
+            for bad in (True, False, float("nan"), float("inf"), 0, 0.0, mcp_orient.MAX_K + 1, 31.0, "3", 2.5):
+                with self.subTest(server=name, k=bad), self.assertRaises(mcp_orient.RpcError):
+                    srv.call_orient({"query": "refund", "k": bad})
 
 
 if __name__ == "__main__":

@@ -51,10 +51,12 @@ SCHEMA = {
     "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS,
                   "description": "Question or follow-up lead to orient over the corpus."},
-        "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "description": "Number of pointers."},
+        # Matches call_orient exactly: `k: null` is the server default (a whole float like 1.0 is a JSON
+        # Schema integer), `subqueries: null` / `[]` ask for no facets, items need a non-space char.
+        "k": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_K, "description": "Number of pointers."},
         "subqueries": {
-            "type": "array", "minItems": 1, "maxItems": MAX_SUBQUERIES,
-            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS},
+            "type": ["array", "null"], "minItems": 0, "maxItems": MAX_SUBQUERIES,
+            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS, "pattern": r"\S"},
             "description": "Optional extra facets of the question; each gets a reserved evidence slot.",
         },
     },
@@ -80,6 +82,8 @@ ABSENCE_CLAUSE = (
     "check unlisted sibling/newer files or verify absence with Grep/Glob."
 )
 BUSY_TEXT = "atlas_orient busy: inference queue timeout; retry shortly"
+# Standard MCP tool annotations: the tool reads one pinned local snapshot and never writes.
+TOOL_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 MAX_CENSUS_SHOWN = 8
 # Hard cap on one committed receipt row (newline included): enforced before every append AND on
 # every replayed line, so a writer can never commit a row that restart/replay would reject.
@@ -722,7 +726,10 @@ class OrientServer:
         self._call_index, self._run_totals = next_index, totals
 
     def _public_backend_name(self) -> str:
-        return "tier0_structural" if getattr(self.backend, "lexical_only", False) else getattr(self.backend, "name", "tier0")
+        """In-prompt backend name (`serverInfo.backend` and structured results): arm-neutral for every
+        built-in Tier-0 configuration; the detailed name (`tier0_tail_lift`, `tier0_lexical`, ...) stays
+        in the out-of-prompt receipt log and the daemon ready line."""
+        return "tier0" if getattr(self.backend, "kind", None) == "tier0" else getattr(self.backend, "name", "tier0")
 
     def _memory_disk_token(self) -> str | None:
         if self._index_dir is None:
@@ -797,7 +804,11 @@ class OrientServer:
     def call_orient(self, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
-        q, k = args.get("query"), args.get("k", self.default_k)
+        q, k = args.get("query"), args.get("k")
+        if k is None:  # absent or JSON null: the server default
+            k = self.default_k
+        if isinstance(k, float) and math.isfinite(k) and k.is_integer():
+            k = int(k)  # JSON Schema `integer` admits whole floats (1.0): accept exactly what is advertised
         if not isinstance(q, str) or not q.strip():
             raise RpcError(-32602, "query must be a non-empty string")
         q = q.strip()
@@ -806,6 +817,8 @@ class OrientServer:
         if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_K:
             raise RpcError(-32602, f"k must be an integer in [1, {MAX_K}]")
         subs = args.get("subqueries")
+        if subs == []:  # an empty list asks for no extra facets
+            subs = None
         if subs is not None:
             if (not isinstance(subs, list) or not 1 <= len(subs) <= MAX_SUBQUERIES
                     or any(not isinstance(x, str) or not x.strip() or len(x.strip()) > MAX_SUBQUERY_CHARS
@@ -969,6 +982,7 @@ class OrientServer:
             edited_all = list(getattr(res, "pointer_edited_lines", ()) or ())
             delta_all = list(getattr(res, "pointer_delta_status", ()) or ())
             hot_bands_all = list(getattr(res, "pointer_hot_bands", ()) or ())
+            adds_all = list(getattr(res, "pointer_adds", ()) or ())
             indexed_all = list(getattr(res, "pointer_indexed_lines", ()) or ())
             bl_pointers = []
             for idx_p, p in enumerate(pointers):
@@ -997,10 +1011,15 @@ class OrientServer:
                         item["siblings"] = list(p["sibling_sources"])[:2]
                     if idx_p < len(dups) and dups[idx_p]:
                         item["dup_copies"] = int(dups[idx_p])
+                    if idx_p < len(adds_all) and adds_all[idx_p]:
+                        item["adds"] = list(adds_all[idx_p])
                     if idx_p < len(lanes_all):
                         item["lane"] = str(lanes_all[idx_p])
-                    if idx_p < len(overlap_all) and int(overlap_all[idx_p]) == 0:
-                        item["q_overlap"] = 0
+                        # Counterfactual provenance: reached only through the dense lane, with no
+                        # query term in the span's indexed body or path.
+                        if (lanes_all[idx_p] == "dense" and idx_p < len(overlap_all)
+                                and int(overlap_all[idx_p]) == 0):
+                            item["latent_only"] = True
                     obs = obs_all[idx_p] if idx_p < len(obs_all) else None
                     # Only a source whose content changed after it was first observed carries
                     # provenance (no `obs:[1,1]` bloat on static builds or untouched legacy files).
@@ -1041,6 +1060,11 @@ class OrientServer:
                 unjoined = list(getattr(res, "unjoined_terms", ()) or ())
                 if query_terms:
                     bl_payload["query_terms"] = query_terms
+                bridge_terms = [
+                    [str(t), int(df), int(n_new)] for t, df, n_new in (getattr(res, "bridge_terms", ()) or ())
+                ]
+                if bridge_terms:
+                    bl_payload["bridge_terms"] = bridge_terms
                 if unshown:
                     bl_payload["unshown_term_sources"] = unshown
                 if unjoined:
@@ -1197,15 +1221,16 @@ class OrientServer:
                         "properties": {
                             "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS,
                                       "description": "Query string over the indexed corpus snapshot."},
-                            "k": {"type": "integer", "minimum": 1, "maximum": MAX_K,
-                                  "description": "Maximum number of spans to return."},
+                            "k": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_K,
+                                  "default": int(self.default_k), "description": "Maximum number of spans to return."},
                         },
                         "required": ["query"],
                     }
                     if getattr(self.backend, "supports_subqueries", False):
                         schema["properties"]["subqueries"] = {
-                            "type": "array", "minItems": 1, "maxItems": MAX_SUBQUERIES,
-                            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS},
+                            "type": ["array", "null"], "minItems": 0, "maxItems": MAX_SUBQUERIES,
+                            "items": {"type": "string", "minLength": 1, "maxLength": MAX_SUBQUERY_CHARS,
+                                      "pattern": r"\S"},
                             "description": "Optional distinct sub-queries or aspects of the question (up to 6).",
                         }
                     if self.output_style == "pointers_only":
@@ -1213,14 +1238,18 @@ class OrientServer:
                     elif self.output_style == "free_form":
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings, lane, q_overlap when 0, obs/edited_lines when edited), "
-                            "safe-source query-term counts, score-tail facts, and a brief factual summary."
+                            "indexed line extents, siblings, lane, terms each adds beyond earlier pointers, "
+                            "obs/edited_lines when edited), "
+                            "safe-source query-term counts, bridge terms that also occur "
+                            "in unreturned sources, score-tail facts, and a brief factual summary."
                         )
                     else:
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings, lane, q_overlap when 0, obs/edited_lines when edited), "
-                            "safe-source query-term counts, and score-tail facts."
+                            "indexed line extents, siblings, lane, terms each adds beyond earlier pointers, "
+                            "obs/edited_lines when edited), "
+                            "safe-source query-term counts, bridge terms that also occur "
+                            "in unreturned sources, and score-tail facts."
                         )
                     custody_desc = ""
                     if head_state is not None:
@@ -1230,20 +1259,25 @@ class OrientServer:
                             f"{int(head_state.n_active)} spans; epoch {int(head_state.epoch_id)}."
                             f"v{int(head_state.data_version)}; zero live disk reads)"
                         )
-                    hop_clause = " + 2-hop" if self.sig_2hop else ""
+                    # Arm-neutral: the same factual text for every built-in retrieval configuration.
                     desc = (
-                        f"Hybrid semantic + path/body lexical{hop_clause} search over a pre-built local latent snapshot of this corpus"
+                        f"Ranked span search over a pre-built local latent snapshot of this corpus"
                         f"{custody_desc}. {returns_desc} Contains no raw file text; non-exhaustive (top-k only); "
                         "does not reflect unsaved disk edits."
                     )
-                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
+                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema,
+                                         "annotations": dict(TOOL_ANNOTATIONS)}]}
                 else:
-                    schema = SCHEMA
-                    if not getattr(self.backend, "supports_subqueries", False):  # never advertise what is ignored
-                        schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items()
-                                                           if k != "subqueries"}}
-                    desc = DESCRIPTION if schema is SCHEMA else DESCRIPTION.replace(SUBQUERIES_HINT, "")
-                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema}]}
+                    supports_subs = bool(getattr(self.backend, "supports_subqueries", False))
+                    props = {
+                        **SCHEMA["properties"], "k": {**SCHEMA["properties"]["k"], "default": int(self.default_k)},
+                    }
+                    if not supports_subs:  # never advertise what is ignored
+                        props.pop("subqueries")
+                    schema = {**SCHEMA, "properties": props}
+                    desc = DESCRIPTION if supports_subs else DESCRIPTION.replace(SUBQUERIES_HINT, "")
+                    result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema,
+                                         "annotations": dict(TOOL_ANNOTATIONS)}]}
             elif method == "tools/call":
                 if not isinstance(params, dict) or params.get("name") != TOOL:
                     raise RpcError(-32601, f"Tool not found: {params.get('name') if isinstance(params, dict) else None}")
@@ -1584,8 +1618,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--fusion-mode tail_lift requires --evidence-set")
     if args.bm25_only and not args.evidence_set:
         ap.error("--bm25-only requires --evidence-set")
-    if args.bm25_only and (args.sig_2hop or args.csr_tail or args.backend_factory):
-        ap.error("--bm25-only cannot combine with --sig-2hop, --csr-tail, or --backend-factory")
+    if args.bm25_only and ((args.sig_2hop and args.fusion_mode != "tail_lift") or args.csr_tail or args.backend_factory):
+        ap.error("--bm25-only cannot combine with --csr-tail or --backend-factory, "
+                 "nor with --sig-2hop outside --fusion-mode tail_lift")
     if args.dedup_revisions and not args.evidence_set:
         ap.error("--dedup-revisions requires --evidence-set")
     if args.csr_tail and (not args.evidence_set or args.tail_sources <= 0 or args.backend_factory is not None):
