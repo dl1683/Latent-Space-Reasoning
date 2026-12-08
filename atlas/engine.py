@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 from dataclasses import asdict, dataclass, field, replace
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -39,8 +40,11 @@ from .transport import Transport, diffuse, select_candidates
 from .chunk import (
     TOKENIZER_VERSION_CURRENT,
     TOKENIZER_VERSION_V1,
+    TOKENIZER_VERSION_V2,
+    TOKENIZER_VERSION_V3,
     has_secret_prefix_v2,
     is_secret_like,
+    redact_text_v3,
     scan_directory_sources,
     scrub_secret_spans,
     tokenize_generic,
@@ -365,6 +369,9 @@ class _EnginePinState:
     _src_names: tuple[str, ...] = ()
     _src_safe_mask: np.ndarray | None = None
     _pos_safe_mask: np.ndarray | None = None
+    # (source_obs it was derived from, interned content identity per cartography source); keyed by
+    # object identity so a `replace(state, source_obs=...)` copy never reads a stale census.
+    _src_content_cache: tuple[Any, np.ndarray] | None = None
     _src_family_id: np.ndarray | None = None
     _family_safe_sizes: np.ndarray | None = None
     _src_max_line: np.ndarray | None = None
@@ -626,7 +633,7 @@ class _BinaryBM25:
 
             rep = max(
                 (int(p) for p in members),
-                key=lambda p: (not _secret_like_path(source_at(p)), source_at(p), -int(act[p])),
+                key=lambda p: (not _secret_like_path(source_at(p), version=self.tokenizer_version), source_at(p), -int(act[p])),
             )
             self.sha_canonical_pos[members] = rep
         self.sha_canonical_pos.setflags(write=False)
@@ -1109,10 +1116,19 @@ def _bm25f_weighted(
     return acc
 
 
-def _secret_like_path(source_id: str) -> bool:
+def _secret_like_path(source_id: str, *, version: int = TOKENIZER_VERSION_V2) -> bool:
     """True only when a path segment carries an explicit credential shape (the shared v2 matcher, so
-    code paths such as `src/auth/api_key_loader.py` or `sk_learn/metrics.py` stay visible)."""
-    return any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower()))
+    code paths such as `src/auth/api_key_loader.py` or `sk_learn/metrics.py` stay visible). On a v3
+    pin a path is ALSO withheld when v3 ingest redacted any of it (`keys/ab3d4ef6ghij.md`): the raw
+    `source_id` stays internal for custody, but no pointer may egress what the encoder never saw."""
+    if any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower())):
+        return True
+    return version >= TOKENIZER_VERSION_V3 and _v3_redacts_path(source_id)
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _v3_redacts_path(source_id: str) -> bool:
+    return redact_text_v3(source_id) != source_id
 
 
 def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray:
@@ -1499,7 +1515,7 @@ def _path_census(state: _EnginePinState, pool: Sequence[int]) -> tuple[tuple[str
     seen: dict[str, set[str]] = defaultdict(set)
     for uid in list(pool)[:_CENSUS_POOL]:
         sid = state.pointers[int(uid)].source_id
-        if not _secret_like_path(sid):
+        if not _secret_like_path(sid, version=int(state.tokenizer_version)):
             seen[_path_prefix(sid)].add(sid)
     return tuple(sorted(((p, len(s)) for p, s in seen.items()), key=lambda kv: (-kv[1], kv[0])))
 
@@ -1627,6 +1643,12 @@ def clean_clue(text: str) -> str:
     return " ".join(str(text).split())[:_MAX_CLUE_CHARS]
 
 
+def egress_clue(clue: str) -> str:
+    """The clue as it may leave the engine (prose, `latent_clue`): every lineage drops the terms the
+    strictest (v3) rules call secret-like. The hop-2 lookup itself keeps the pin's own clue."""
+    return " ".join(t for t in clue.split() if not is_secret_like(t, version=TOKENIZER_VERSION_V3))
+
+
 def hop2_query(query: str, clue: str) -> str:
     """Whole-corpus hop-2 lookup text: the question plus the (latent or control) clue."""
     return f"{query}\n{clue.strip()}"
@@ -1639,21 +1661,22 @@ def signature_clue(
     """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
     `pointers` (scrubbed `query` + `subqueries` tokens excluded), tie-broken by `(-weight, term)`.
 
-    Provenance-gated: a legacy tokenizer-v1 pin returns "" (no clue, so no hop-2 encode). On v2 every
-    term must pass `_safe_clue_term` before any weighting, sorting or truncation.
+    Provenance-gated: a legacy tokenizer-v1 pin returns "" (no clue, so no hop-2 encode). On v2+ every
+    term must pass `_safe_clue_term` under the pin's tokenizer before any weighting, sorting or truncation.
 
     On corpora of >= 20 active units, corpus-frequent boilerplate terms (live posting count above
     `max(12, 15% of active units)`) are skipped; while the live corpus is still >= 80% of the epoch,
     terms whose frozen epoch IDF implies DF above `max(12, 15% of epoch units)` are skipped too
     (catches capped postings without stale-IDF false drops after large withdrawals). If every
     candidate is skipped, the unfiltered terms are used instead."""
-    if int(state.tokenizer_version) < 2:
+    tv = int(state.tokenizer_version)
+    if tv < 2:
         return ""
-    q_toks = _query_text_terms((query, *subqueries), int(state.tokenizer_version))
+    q_toks = _query_text_terms((query, *subqueries), tv)
     agg: Counter[str] = Counter()
     for p in pointers:
         for term, w in state.sparse_signatures[p.unit_id].items():
-            if term not in q_toks and _safe_clue_term(term, version=2, min_len=3):
+            if term not in q_toks and _safe_clue_term(term, version=tv, min_len=3):
                 agg[term] += float(w)
     if not agg:
         return ""
@@ -1938,7 +1961,8 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         names = tuple(str(source_names[int(i)]) for i in active_old)
         remap = {int(old): new for new, old in enumerate(active_old.tolist())}
         pos_src = np.fromiter((remap[int(i)] for i in old_pos), dtype=np.int32, count=state.n_active)
-        src_safe = np.asarray([not _secret_like_path(sid) for sid in names], dtype=bool)
+        tv = int(state.tokenizer_version)
+        src_safe = np.asarray([not _secret_like_path(sid, version=tv) for sid in names], dtype=bool)
         pos_safe = src_safe[pos_src] if pos_src.size else np.zeros(0, dtype=bool)
         family_ids: dict[str, int] = {}
         src_family = np.fromiter(
@@ -1973,7 +1997,7 @@ def _ensure_cartography(state: _EnginePinState) -> None:
             np.cumsum(np.bincount(pos_src, minlength=len(names)), out=src_pos_off[1:])
         indexed_names = set(names)
         n_observed = int(src_safe.sum()) + sum(
-            1 for sid in state.source_obs if sid not in indexed_names and not _secret_like_path(sid)
+            1 for sid in state.source_obs if sid not in indexed_names and not _secret_like_path(sid, version=tv)
         )
         for array in (pos_src, src_safe, pos_safe, src_family, family_safe, src_max_line,
                       pos_line_start, pos_line_end, src_pos_idx, src_pos_off):
@@ -1994,13 +2018,46 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         object.__setattr__(state, "_pos_src_idx", pos_src)
 
 
+def _src_content_ids(state: _EnginePinState) -> np.ndarray:
+    """Interned content identity per cartography source: census SHA-256 of the whole file, else the
+    source path (missing digest). Built once per (pin, census object); read-only."""
+    cached = state._src_content_cache
+    obs = state.source_obs
+    if cached is not None and cached[0] is obs:
+        return cached[1]
+    ids: dict[str, int] = {}
+    out = np.zeros(len(state._src_names), dtype=np.int64)
+    for i, sid in enumerate(state._src_names):
+        entry = obs.get(sid)
+        content_sha = str(entry.get("content_sha256", "") or "") if entry is not None else ""
+        out[i] = ids.setdefault(f"content:{content_sha}" if content_sha else f"source:{sid}", len(ids))
+    out.setflags(write=False)
+    object.__setattr__(state, "_src_content_cache", (obs, out))
+    return out
+
+
+def _joint_pair_exists(content: np.ndarray, groups: np.ndarray) -> bool:
+    """True iff some pair `i, j` differs on BOTH axes (`content[i] != content[j]` and
+    `groups[i] != groups[j]`). Exact and vectorized: against row 0, a row differing on both is a
+    pair; otherwise every row shares row 0's content or group, and one row of each kind (other
+    content with group 0, other group with content 0) is a pair. So the joint criterion equals
+    ">= 2 contents AND >= 2 groups"."""
+    if content.size < 2:
+        return False
+    dc, dg = content != content[0], groups != groups[0]
+    return bool(np.any(dc & dg) or (np.any(dc) and np.any(dg)))
+
+
 def _independent_witnesses(
     state: _EnginePinState, bm25: _BinaryBM25, postings: Sequence[int] | np.ndarray,
 ) -> np.ndarray | None:
     """Safe active body postings with independent content and span provenance, else None.
 
-    Two source paths are insufficient when census SHA-256 proves they are whole-file mirrors.
-    Path postings never enter this predicate; callers supply only `_BinaryBM25.post_pos` slices.
+    Independent = two postings that differ JOINTLY on content identity (census SHA-256 of the whole
+    file, else the source path when the digest is unknown; interned per source once per pin) AND
+    exact-SHA span group (`_joint_pair_exists`). Two source paths are insufficient when census
+    SHA-256 proves they are whole-file mirrors. O(postings) numpy, no Python loop. Path postings
+    never enter this predicate; callers supply only `_BinaryBM25.post_pos` slices.
     """
     _ensure_cartography(state)
     pos = np.asarray(postings, dtype=np.int64)
@@ -2009,20 +2066,8 @@ def _independent_witnesses(
         pos = pos[state._pos_safe_mask[pos]]
     if pos.size < 2:
         return None
-    groups = bm25.sha_group[pos]
-    if not np.any(groups != groups[0]):
-        return None
-    first: str | None = None
-    for src_idx in np.unique(state._pos_src_idx[pos]):  # exits at the second distinct identity
-        sid = str(state._src_names[int(src_idx)])
-        entry = state.source_obs.get(sid)
-        content_sha = str(entry.get("content_sha256", "") or "") if entry is not None else ""
-        identity = f"content:{content_sha}" if content_sha else f"source:{sid}"
-        if first is None:
-            first = identity
-        elif identity != first:
-            return pos
-    return None
+    content = _src_content_ids(state)[state._pos_src_idx[pos]]
+    return pos if _joint_pair_exists(content, bm25.sha_group[pos]) else None
 
 
 def _source_score_tail(
@@ -3754,7 +3799,11 @@ class Atlas:
                 sig_agg[term] += w
         bm25 = self._bm25_for(state)
         clue_terms: list[str] = []
+        # Prose custody: every lineage's egress is judged by the strictest (v3) rules; the pin's own
+        # tokenization (vocab, postings, signatures) is untouched.
         for term, _weight in sig_agg.most_common():
+            if not _safe_clue_term(term, version=TOKENIZER_VERSION_V3):
+                continue
             tid = bm25.lookup.get(term)
             if tid is None:
                 continue
@@ -3876,7 +3925,7 @@ class Atlas:
             hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
             summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
             parts.append(
-                f"Signature 2-hop ({len(seeds)} hop-1 units): clue \"{clue}\"; added {added} new "
+                f"Signature 2-hop ({len(seeds)} hop-1 units): clue \"{egress_clue(clue)}\"; added {added} new "
                 f"hop-2 span(s)" + (f": {summary}." if summary else ".")
             )
         else:
@@ -3887,7 +3936,7 @@ class Atlas:
             selected_direct_seeds=direct_n,
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
             route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
-            latent_clue=clue,
+            latent_clue=egress_clue(clue),
             hop2_added=added,
         )
         return replace(
@@ -3976,7 +4025,7 @@ class Atlas:
             summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
             parts.append(
                 f"Latent 2-hop (Tier-1 g{meta.get('tier1_generation')}, {meta.get('units_used', 0)} memory "
-                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{clue}\"; added {added} new "
+                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{egress_clue(clue)}\"; added {added} new "
                 f"hop-2 span(s)" + (f": {summary}." if summary else ".")
             )
         else:
@@ -4004,7 +4053,7 @@ class Atlas:
             selected_direct_seeds=sum(r == "direct" for r in roles),
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
             route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
-            latent_clue=clue,
+            latent_clue=egress_clue(clue),
             hop2_added=added,
             deep_meta=meta,
         )
@@ -4097,8 +4146,9 @@ class Atlas:
             return result
         by_prefix = self._paths_for(state).by_prefix
         listed = {p.source_id for p in result.pointers}
+        tv = int(state.tokenizer_version)
         queues = [
-            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _secret_like_path(s))
+            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _secret_like_path(s, version=tv))
             for prefix, _ in result.path_census
         ]
         out: list[str] = []
@@ -4131,13 +4181,14 @@ class Atlas:
         _ensure_cartography(state)
         t0 = time.perf_counter()
         pool = max(k * 4, 40)
+        tv = int(state.tokenizer_version)
         lists: list[list[int]] = [
-            [p.unit_id for p in base.pointers if not _secret_like_path(p.source_id)]
+            [p.unit_id for p in base.pointers if not _secret_like_path(p.source_id, version=tv)]
         ]
         if hybrid_bm25:
             lists.append([
                 u for u in self._bm25_for(state).top(query, pool, safe_mask=state._pos_safe_mask)
-                if not _secret_like_path(state.pointers[u].source_id)
+                if not _secret_like_path(state.pointers[u].source_id, version=tv)
             ])
         fused: dict[int, float] = {}
         for ranked in lists:
@@ -4171,7 +4222,7 @@ class Atlas:
             priority = priority[:k]
         final = [
             u for u in sorted(priority, key=lambda u: (-fused[u], u))
-            if not _secret_like_path(state.pointers[u].source_id)
+            if not _secret_like_path(state.pointers[u].source_id, version=tv)
         ]
         base_roles = {p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)}
         roles = tuple(base_roles.get(u, "direct") for u in final)
@@ -5458,7 +5509,7 @@ class Atlas:
                             continue
                         canonical = int(state.active_ids[safe])
                     source_id = state.pointers[canonical].source_id
-                    if (_secret_like_path(source_id) or source_id in excluded_sources
+                    if (_secret_like_path(source_id, version=int(state.tokenizer_version)) or source_id in excluded_sources
                             or source_id in source_seen):
                         continue
                     target.append(source_id)
@@ -5654,7 +5705,7 @@ class Atlas:
                 cos = ledger.zc @ ledger.zc[idx[u]]
                 found.update(srcs[c] for c in cand if c not in chosen and cos[idx[c]] >= _NEAR_DUP_COS)
             found.discard(own)
-            safe_found = [s for s in found if not _secret_like_path(s)]
+            safe_found = [s for s in found if not _secret_like_path(s, version=int(state.tokenizer_version))]
             return tuple(sorted(safe_found, reverse=True)[:_MAX_SIBLINGS])
 
         text = (
@@ -5664,7 +5715,7 @@ class Atlas:
         )
         sig_kw: dict[str, Any] = {}
         if clue is not None:  # the bounded two-hop pass ran (a clue may still be empty)
-            sig_kw = {"latent_clue": clue, "hop2_added": len(hop2_ids)}
+            sig_kw = {"latent_clue": egress_clue(clue), "hop2_added": len(hop2_ids)}
             text += (f" Signature 2-hop ({len(seeds)} hop-1 units): added {len(hop2_ids)} new hop-2 span(s)."
                      if clue else " SIG_2HOP_NO_CLUE: no hop-2 lookup ran.")
         final_pos = [int(state.id_to_pos[u]) for u in final]

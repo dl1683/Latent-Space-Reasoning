@@ -17,10 +17,18 @@ import stat
 import sys
 from typing import Any, BinaryIO, Iterable, Mapping
 
-# Lexical tokenizer versions. v1 is the frozen legacy grammar (persisted v1/v2-format snapshots and
-# the HashingEncoder); v2 is the span-first numeric-aware grammar fixed per lineage on fresh builds.
+import numpy as np
+
+# Lexical tokenizer versions, each fixed per lineage and frozen bit-for-bit once shipped. v1 is the
+# legacy grammar (persisted v1/v2-format snapshots and the HashingEncoder); v2 is the span-first
+# numeric-aware grammar; v3 is the v2 grammar over a position-preserving custody redaction (calendar-
+# year runs kept, length-normalized random-token rule) that snapshot builds apply to WHOLE sources.
+# CURRENT is only the default for fresh builds: validators accept every SUPPORTED version.
 TOKENIZER_VERSION_V1 = 1
-TOKENIZER_VERSION_CURRENT = 2
+TOKENIZER_VERSION_V2 = 2
+TOKENIZER_VERSION_V3 = 3
+SUPPORTED_TOKENIZER_VERSIONS = (TOKENIZER_VERSION_V1, TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3)
+TOKENIZER_VERSION_CURRENT = TOKENIZER_VERSION_V3
 
 # Minimal domain-agnostic function-word stoplist for rare-term sparse signatures.
 _STOPWORDS_V1 = frozenset(
@@ -143,9 +151,9 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def _check_tokenizer_version(version: Any) -> int:
-    """Exact int 1 or 2 (bool, float, str, None, and other ints raise ValueError)."""
-    if type(version) is not int or version not in (TOKENIZER_VERSION_V1, TOKENIZER_VERSION_CURRENT):
-        raise ValueError(f"unsupported tokenizer version {version!r} (expected int 1 or 2)")
+    """Exact int in SUPPORTED_TOKENIZER_VERSIONS (bool, float, str, None, other ints raise ValueError)."""
+    if type(version) is not int or version not in SUPPORTED_TOKENIZER_VERSIONS:
+        raise ValueError(f"unsupported tokenizer version {version!r} (expected int 1, 2 or 3)")
     return version
 
 
@@ -198,6 +206,39 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
             return True
         if len(seg) >= 14 and _shannon_bits(seg) >= 3.85:
             return True
+    if version >= TOKENIZER_VERSION_V3:
+        return any(_random_token_v3(s) for s in _SEG_SPLIT_RE.split(term) if len(s) >= 12)
+    return False
+
+
+# v3 random-token rule (the fixed v1/v2 `H >= 3.85` test can never fire below 15 chars: log2(14) =
+# 3.807), so v3 ADDS this rule and keeps that one (it alone catches long letter-only random runs such
+# as `qawesirutyopldfghjcvbnzm`). One ASCII alphanumeric segment of >= 12 chars is random-like when
+# its entropy is >= 0.80 of the maximum for its length AND either (a) it mixes >= 2 digits with a
+# letter majority split into short letter/digit runs (>= 4 runs, mean run length <= 3), or (b) it
+# mixes upper and lower case into short camel pieces (>= 5 pieces, mean length <= 2.4). Words and
+# snake/camel identifiers stay searchable; the letter-majority clause keeps digit-heavy reference
+# numbers that carry vowels (`INV2024A0091E`) searchable (vowel-free ones already fall to the vowel
+# rule). Letter-only and symbol-bearing tokens are out of scope here. Case is read from the ORIGINAL
+# segment, so a lowercased term is judged by (a) alone.
+_LC_RUNS_V3 = re.compile(r"[a-z]+|[0-9]+")
+_CAMEL_PIECES_V3 = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def _random_token_v3(seg: str) -> bool:
+    n = len(seg)
+    if n < 12 or not (seg.isascii() and seg.isalnum()) or seg.isdigit():
+        return False
+    low = seg.lower()
+    if _shannon_bits(low) < 0.80 * math.log2(n):
+        return False
+    digits = sum(c.isdigit() for c in low)
+    runs = len(_LC_RUNS_V3.findall(low))
+    if 2 <= digits < n - digits and runs >= 4 and n <= 3 * runs:
+        return True
+    if seg != low and seg != seg.upper():  # both cases present
+        pieces = len(_CAMEL_PIECES_V3.findall(seg))
+        return pieces >= 5 and n <= 2.4 * pieces
     return False
 
 
@@ -250,14 +291,465 @@ def _scrub_run_v2(run: str) -> str:
     return "".join(out)
 
 
+# v3 custody redaction is POSITION-PRESERVING: every pass overwrites a dropped span in place with
+# `_FILL` (a non-word, non-space, non-connector char: later passes see a hard separator, so dropped
+# spans never fuse their neighbours), except dropped `/` path components, which are overwritten with
+# `/` (exactly the connectivity the v2 `"/".join` keeps). Every changed char is then blanked to a
+# space. The multi-line passes (PEM blocks, wrapped assignments, wrapped cards) fill with
+# `_fill_keep_nl`, and `\n` is never in the final mask, so line coordinates never move.
+_FILL = "\x00"
+_NOT_NL_RE = re.compile(r"[^\n]+")
+# A maximal run of space/tab-separated digit groups (greedy with no lookaround: linear, maximal).
+_SPACED_NUM_RUN_RE_V3 = re.compile(r"[0-9]+(?:[ \t]+[0-9]+)*")
+# v3 pass 0a: PEM private-key blocks. A BEGIN header closed by an END footer (before any further
+# BEGIN) is dropped through the footer; an unclosed header drops itself plus the line-structured
+# payload after it: lines (real or JSON-escaped `\n`) of indent + base64 chunks separated by the
+# horizontal whitespace decoders skip, an RFC 1421 header (`Proc-Type:` / `DEK-Info:`), or blank
+# (`_scan_pem_body_v3`: one forward pass, no backtracking). Headers are located once.
+# A space in a header / footer may be JSON-escaped (` `, hex case-insensitive). The label
+# loop is possessive and each atom first rejects the closing `PRIVATE KEY-----` (fixed-width
+# lookahead), so the loop never eats `PRIVATE` and no match backtracks.
+_PEM_SP_V3 = r"(?: |\\[uU]0020)"
+_PEM_TAIL_V3 = r"PRIVATE" + _PEM_SP_V3 + r"KEY-----"
+_PEM_LABEL_V3 = _PEM_SP_V3 + r"(?:(?!" + _PEM_TAIL_V3 + r")(?:[A-Z0-9]|" + _PEM_SP_V3 + r")){0,64}+" + _PEM_TAIL_V3
+_PEM_BEGIN_RE_V3 = re.compile(r"-----BEGIN" + _PEM_LABEL_V3)
+_PEM_END_RE_V3 = re.compile(r"-----END" + _PEM_LABEL_V3)
+# A payload line ends at a real line break, a JSON-escaped one (a `\n` / `\u000a` LF, optionally
+# after a `\r` / `\u000d` CR; hex case-insensitive), or a quote; never at the other JSON escapes a
+# serializer emits mid-line (`\t`, `\r`, `\u0009` / ` ` / `\u000d`, `escape_solidus` `\/`,
+# `+`), which the payload alphabet accepts. Every alternative is fixed-width and the payload loop
+# is possessive.
+_PEM_BREAK_RE_V3 = re.compile(r"\n|(?:\\r|\\u000[dD])?(?:\\n|\\u000[aA])")
+_PEM_LINE_END_RE_V3 = re.compile(_PEM_BREAK_RE_V3.pattern + r"|[\"']")
+_PEM_UWS_V3 = ("0009", "0020", "000d")  # JSON `\uXXXX` horizontal whitespace (hex lower-cased)
+_PEM_PAYLOAD_RE_V3 = re.compile(r"(?:[A-Za-z0-9+/= \t\r]|\\[tr/]|\\u[0-9A-Fa-f]{4})*+")
+_PEM_HEADERS_V3 = ("Proc-Type", "DEK-Info")
+# v3 pass 0: credential assignments. Keys: the v2 `api[_-]?key*` family plus `secret` / `password` /
+# `passwd` (optionally `_`/`-` suffixed: `client_secret`, `secret_key`, `password-hash`; never
+# `secretary` or `passwords`). Delimiter and value are separated by one bounded `[ \t\r\n]` gap: on
+# the same line (aligned `api_key:      v`), or crossing line breaks (`"api_key":\n\n  "v"`, YAML
+# `secret:\n  v`), where the value must be whole and must not itself open a mapping
+# (`secret:\n  name: x` and `secret:\n  "name": x` are kept). A value is a closed quoted string of
+# any length (backslash escapes; spanning at most 16 lines, line breaks kept), an unquoted run of
+# any length that cannot start with a quote, or (same line only) an unterminated quote, dropped
+# through the end of its line. Every value atom is unambiguous and possessive, so a value that
+# fails the wrapped mapping check never backtracks into a shorter match, and a failed attempt
+# costs O(the text it scanned).
+_ASSIGN_KEY_V3 = (
+    r"(?<![A-Za-z0-9])(?:api[_-]?key[A-Za-z0-9_\-]{0,64}|secret(?:[_-][A-Za-z0-9_\-]{0,64})?"
+    r"|passw(?:or)?d(?:[_-][A-Za-z0-9_\-]{0,64})?)[\"']?[ \t]{0,4}(?P<d>[=:])"
+)
+_ASSIGN_QUOTED_V3 = (
+    r"\"(?:\\.|[^\"\\\r\n])*+(?:\r?\n(?:\\.|[^\"\\\r\n])*+){0,15}+\""
+    r"|'(?:\\.|[^'\\\r\n])*+(?:\r?\n(?:\\.|[^'\\\r\n])*+){0,15}+'"
+)
+_ASSIGN_UNTERMINATED_V3 = r"[\"'][^\n]*+"
+_ASSIGN_UNQUOTED_V3 = r"(?![\"'])[^\s\"',;]++"
+_ASSIGN_RE_V3 = re.compile(
+    _ASSIGN_KEY_V3 + r"(?:[ \t]{0,256}(?:" + _ASSIGN_QUOTED_V3 + "|" + _ASSIGN_UNTERMINATED_V3
+    + "|(?P<su>" + _ASSIGN_UNQUOTED_V3 + r"))"
+    r"|[ \t\r]{0,64}\n[ \t\r\n]{0,256}(?:" + _ASSIGN_QUOTED_V3 + "|(?P<wu>" + _ASSIGN_UNQUOTED_V3
+    + r")(?<!:))(?![ \t]*+[:=]))",
+    re.IGNORECASE,
+)
+# A LINE-LEADING YAML key (only indent and an optional quote before it on its line, `:` delimiter;
+# `=` keys keep one token, so `api_key = v trailing prose` stays searchable) with an UNQUOTED
+# value (`su` same line, `wu` wrapped onto a more-indented line) owns the whole plain scalar: the
+# rest of the value line up to the line end, stopping early only at a `,` / `;` whose following
+# segment (up to the next `,` / `;` / line end) opens a mapping (`api_key: tok, owner: ops` stays
+# split; `password: blue, orchard` does not), and when that reaches the line end, every
+# YAML-folded continuation line indented deeper than the key that is non-blank and not a comment,
+# under the same segment rule (`_line_scalar_end_v3`): a line whose first segment opens a mapping
+# ends the scalar before it; one with a later mapping segment ends it at that `,` / `;`.
+_ASSIGN_LINE_REST_V3 = re.compile(r"[^,;\r\n]*+")
+_ASSIGN_EQ_MAPPING_V3 = re.compile(r"[^\s=]++[ \t]*+=[ \t]")
+
+
+def _opens_mapping_v3(content: str) -> bool:
+    """`content` (one line, indent stripped) opens a mapping: a `:` followed by whitespace or the
+    line end, a quoted key (`"name":x`), or a leading `key = v`. Linear: `find` scans only forward."""
+    c = content.find(":")
+    while c >= 0:
+        if c + 1 == len(content) or content[c + 1] in " \t\r" or (c and content[c - 1] in "\"'"):
+            return True
+        c = content.find(":", c + 1)
+    return _ASSIGN_EQ_MAPPING_V3.match(content) is not None
+
+
+def _line_indent_v3(text: str, pos: int) -> int | None:
+    """Indent width of the line holding `pos` if only `[ \\t]` precede `pos` on it, else None."""
+    i = pos
+    while i > 0 and text[i - 1] in " \t":
+        i -= 1
+    return pos - i if i == 0 or text[i - 1] == "\n" else None
+
+
+def _line_scalar_end_v3(text: str, pos: int, first: bool = True) -> tuple[int, bool]:
+    """Scan the `,` / `;` segments of the line from `pos`, each once (linear in the line). Returns
+    `(pos, True)` if the first segment opens a mapping (checked only when `first`), `(i, True)` for
+    the `,` / `;` at `i` before the first later segment that does, else `(end of the scan, False)`."""
+    n = len(text)
+    e = _ASSIGN_LINE_REST_V3.match(text, pos).end()
+    if first and _opens_mapping_v3(text[pos:e].lstrip(" \t")):
+        return pos, True
+    while e < n and text[e] in ",;":
+        s = _ASSIGN_LINE_REST_V3.match(text, e + 1).end()
+        if _opens_mapping_v3(text[e + 1:s].lstrip(" \t")):
+            return e, True
+        e = s
+    return e, False
+
+
+def _plain_scalar_end_v3(text: str, pos: int, key_indent: int) -> int:
+    """End of the unquoted plain scalar whose value text continues at `pos` (see `_ASSIGN_LINE_REST_V3`)."""
+    n = len(text)
+    e, hit = _line_scalar_end_v3(text, pos, first=False)
+    if hit:
+        return e
+    while True:
+        if text.startswith("\r\n", e):
+            ls = e + 2
+        elif text.startswith("\n", e):
+            ls = e + 1
+        else:
+            break
+        le = text.find("\n", ls)
+        le = n if le < 0 else le
+        cs = ls
+        while cs < le and text[cs] in " \t":
+            cs += 1
+        content = text[cs:le].rstrip("\r")
+        if cs - ls <= key_indent or not content or content[0] == "#":
+            break
+        seg, hit = _line_scalar_end_v3(text, cs)  # the same segment rule as the value line
+        if hit:
+            return e if seg == cs else seg
+        e = le
+    return e
+
+
+def _scrub_assignments_v3(text: str) -> str:
+    """v3 pass 0 (see `_ASSIGN_RE_V3`): every match is dropped (line breaks kept); a line-leading
+    unquoted value is widened to its whole plain scalar. The scan resumes strictly past each
+    (widened) span, so no text is scanned twice and the pass is linear."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (m := _ASSIGN_RE_V3.search(text, pos)) is not None:
+        end = m.end()
+        val = "su" if m.start("su") >= 0 else "wu" if m.start("wu") >= 0 else None
+        if val is not None and m.group("d") == ":" and m.group(val)[0] not in "{[":
+            ks = m.start() - (m.start() > 0 and text[m.start() - 1] in "\"'")
+            key_indent = _line_indent_v3(text, ks)
+            if key_indent is not None:
+                if val == "su":
+                    end = _plain_scalar_end_v3(text, end, key_indent)
+                else:
+                    vs = m.start("wu")
+                    v_indent = _line_indent_v3(text, vs)
+                    if v_indent is not None and v_indent > key_indent and _line_scalar_end_v3(text, vs) != (vs, True):
+                        end = _plain_scalar_end_v3(text, end, key_indent)
+        spans.append((m.start(), end))
+        pos = end
+    if not spans:
+        return text
+    out, pos = [], 0
+    for a, b in spans:
+        out.append(text[pos:a])
+        out.append(_fill_keep_nl_str(text[a:b]))
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
+# v3 pass 0c: digit runs whose separators mix `-` with spaces or wrap ONE line (`4111-1111 1111-1111`,
+# `4111 1111\n1111 1111`). Pure space/tab runs keep the exact pass-0b rule above.
+_NUM_RUN_RE_V3 = re.compile(r"[0-9]+(?:(?:[ \t\-]+(?:\r?\n[ \t]*)?|\r?\n[ \t]*)[0-9]+)*")
+_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def _fill(m: re.Match[str]) -> str:
+    return _FILL * (m.end() - m.start())
+
+
+def _fill_keep_nl_str(s: str) -> str:
+    return _NOT_NL_RE.sub(lambda m: _FILL * len(m.group(0)), s)
+
+
+def _fill_keep_nl(m: re.Match[str]) -> str:
+    return _fill_keep_nl_str(m.group(0))
+
+
+def _skip_pem_ws_v3(text: str, pos: int, end: int) -> int:
+    """First index in `[pos, end)` past horizontal whitespace, raw (`[ \\t\\r]`) or JSON-escaped
+    (`\\\\t` / `\\\\r` / `\\\\u0009` / `\\\\u0020` / `\\\\u000d`, but never the CR escape that opens
+    an escaped CRLF line break, `_PEM_BREAK_RE_V3`)."""
+    while pos < end:
+        if text[pos] in " \t\r":
+            pos += 1
+        elif text[pos] != "\\" or _PEM_BREAK_RE_V3.match(text, pos) is not None:
+            break
+        elif pos + 1 < end and text[pos + 1] in "tr":
+            pos += 2
+        elif pos + 6 <= end and text[pos + 1] == "u" and text[pos + 2:pos + 6].lower() in _PEM_UWS_V3:
+            pos += 6
+        else:
+            break
+    return pos
+
+
+def _strip_pem_ws_v3(line: str) -> str:
+    """`line` without leading/trailing raw or JSON-escaped horizontal whitespace (linear)."""
+    a = _skip_pem_ws_v3(line, 0, len(line))
+    b = len(line)
+    while b > a:
+        if line[b - 1] in " \t\r":
+            b -= 1
+        elif b - 2 >= a and line[b - 2] == "\\" and line[b - 1] in "tr":
+            b -= 2
+        elif b - 6 >= a and line.startswith("\\u", b - 6) and line[b - 4:b].lower() in _PEM_UWS_V3:
+            b -= 6
+        else:
+            break
+    return line[a:b]
+
+
+def _scan_pem_body_v3(text: str, start: int) -> int:
+    """End of the unclosed PEM payload after the BEGIN header ending at `start`.
+
+    Single forward pass, cursor strictly monotone, every char visited O(1) times: trailing raw or
+    JSON-escaped horizontal whitespace, then while a line break follows (`_PEM_BREAK_RE_V3`: literal
+    `\\n`, or a JSON-escaped LF optionally after an escaped CR), take the line up to the next line end
+    (`_PEM_LINE_END_RE_V3`) and accept it iff, stripped of that whitespace, it is blank, an RFC 1421
+    header, or base64 chunks separated by spaces/tabs, JSON-escaped `\\\\t` / `\\\\r` / `\\\\/` or
+    `\\\\uXXXX` allowed (a non-header line is cut at its first `,`, which ends the payload). Stop at
+    the first rejected line."""
+    n = len(text)
+    pos = _skip_pem_ws_v3(text, start, n)
+    stop = pos
+    while True:
+        bm = _PEM_BREAK_RE_V3.match(text, pos)
+        if bm is None:
+            return stop
+        ls = bm.end()
+        em = _PEM_LINE_END_RE_V3.search(text, ls)
+        le = em.start() if em is not None else n
+        line = _strip_pem_ws_v3(text[ls:le])
+        last = False
+        if line.startswith(_PEM_HEADERS_V3):
+            kw = _PEM_HEADERS_V3[0] if line.startswith(_PEM_HEADERS_V3[0]) else _PEM_HEADERS_V3[1]
+            ok = _strip_pem_ws_v3(line[len(kw):]).startswith(":")
+        else:
+            ok = False
+        if not ok:
+            comma = text.find(",", ls, le)
+            if comma >= 0:
+                le, last = comma, True
+                line = _strip_pem_ws_v3(text[ls:le])
+            ok = _PEM_PAYLOAD_RE_V3.fullmatch(line) is not None
+        if not ok:
+            return stop
+        stop = pos = le
+        if last:
+            return stop
+
+
+def _scrub_pem_v3(text: str) -> str:
+    """v3 pass 0a (see `_PEM_BEGIN_RE_V3`)."""
+    if "KEY-----" not in text:  # also covers a JSON-escaped `PRIVATE KEY-----`
+        return text
+    end_spans = [(em.start(), em.end()) for em in _PEM_END_RE_V3.finditer(text)]
+    end_i = 0  # monotone cursor: BEGIN matches only move forward
+    out, pos = [], 0
+    m = _PEM_BEGIN_RE_V3.search(text)
+    while m is not None:
+        nxt = _PEM_BEGIN_RE_V3.search(text, m.end())
+        while end_i < len(end_spans) and end_spans[end_i][0] < m.end():
+            end_i += 1
+        if end_i < len(end_spans) and (nxt is None or end_spans[end_i][0] < nxt.start()):
+            stop = end_spans[end_i][1]
+        else:
+            stop = _scan_pem_body_v3(text, m.end())
+        out.append(text[pos:m.start()])
+        out.append(_fill_keep_nl_str(text[m.start():stop]))
+        pos = stop
+        m = nxt if nxt is None or nxt.start() >= stop else _PEM_BEGIN_RE_V3.search(text, stop)
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _luhn_ok(digits: str) -> bool:
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        d = ord(c) - 48
+        if i % 2:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
+
+
+def _scrub_wrapped_pan_v3(m: re.Match[str]) -> str:
+    """v3 pass 0c over one digit run joined by `-` and/or single line breaks: a window of
+    consecutive groups shaped 4-4-4-4 or 4-6-5, not all calendar years, spanning at most one line
+    break (and then also Luhn-valid, so a two-column table of 4-digit numbers stays searchable) is a
+    card; every line piece of the run it touches is dropped whole (`\n` kept)."""
+    run = m.group(0)
+    if "-" not in run and "\n" not in run:
+        return run  # pure space/tab run: pass 0b already decided it
+    groups = [(g.start(), g.end()) for g in _DIGITS_RE.finditer(run)]
+    lines, ln = [], 0
+    for k, (a, _b) in enumerate(groups):
+        if k and "\n" in run[groups[k - 1][1]:a]:
+            ln += 1
+        lines.append(ln)
+    lens = [b - a for a, b in groups]
+    hit: set[int] = set()
+    for i in range(len(groups)):
+        if lens[i] != 4:
+            continue
+        for shape in ((4, 4, 4, 4), (4, 6, 5)):
+            j = i + len(shape)
+            if tuple(lens[i:j]) != shape:
+                continue
+            gs = [run[a:b] for a, b in groups[i:j]]
+            if all(len(g) == 4 and 1900 <= int(g) <= 2099 for g in gs):
+                continue
+            span = lines[j - 1] - lines[i]
+            if span == 0 and "-" not in run[groups[i][1]:groups[j - 1][0]]:
+                continue  # same-line space/tab window: pass 0b already decided it
+            if span == 0 or (span == 1 and _luhn_ok("".join(gs))):
+                hit.update(lines[i:j])
+    if not hit:
+        return run
+    first = {}
+    last = {}
+    for k, line in enumerate(lines):
+        first.setdefault(line, groups[k][0])
+        last[line] = groups[k][1]
+    chars = list(run)
+    for line in hit:
+        for p in range(first[line], last[line]):
+            if chars[p] != "\n":
+                chars[p] = _FILL
+    return "".join(chars)
+
+
+def _is_year_run_v3(run: str) -> bool:
+    """Every space/tab-separated group is a 4-digit calendar year in 1900..2099."""
+    return all(len(g) == 4 and 1900 <= int(g) <= 2099 for g in run.split())
+
+
+def _has_luhn_card_v3(groups: list[str]) -> bool:
+    """Some window of consecutive groups is shaped 4-4-4-4 or 4-6-5, not all calendar years, and
+    Luhn-valid."""
+    lens = [len(g) for g in groups]
+    for i in range(len(groups)):
+        for shape in ((4, 4, 4, 4), (4, 6, 5)):
+            gs = groups[i:i + len(shape)]
+            if (tuple(lens[i:i + len(shape)]) == shape and not _is_year_run_v3(" ".join(gs))
+                    and _luhn_ok("".join(gs))):
+                return True
+    return False
+
+
+def _scrub_spaced_pan_v3(m: re.Match[str]) -> str:
+    """v3 pass 0b over one maximal spaced digit run: a pure calendar-year run is kept whole; any
+    other run carrying a v2 spaced card shape (>= 4 four-digit groups or 4-6-5) is dropped WHOLE, so
+    no year prefix shields a card and no tail group is stranded. A run containing a tab is a TSV
+    row, dropped only if it also carries a Luhn-valid card window (`1000\t2000\t3000\t4001` stays)."""
+    run = m.group(0)
+    if _is_year_run_v3(run) or _SPACED_PAN_RE_V2.search(run) is None:
+        return run
+    if "\t" in run and not _has_luhn_card_v3(run.split()):
+        return run
+    return _FILL * len(run)
+
+
+def _scrub_num_subruns_v3(text: str) -> str:
+    return _NUM_SUBRUN_RE.sub(lambda sm: _fill(sm) if is_secret_like(sm.group(0), version=3) else sm.group(0), text)
+
+
+def _scrub_run_v3(run: str) -> str:
+    """`_scrub_run_v2` under v3 rules, same length as `run` (see `_FILL`)."""
+    if _DATE_VER_RE.fullmatch(run) or _ISO_TS_RE.fullmatch(run):
+        return run
+    if "/" in run and not _numeric_secret_v2(_ISO_TS_EMBED_RE.sub("/", run.lower())):
+        run = "/".join("/" * len(p) if p and is_secret_like(p, version=3) else p for p in run.split("/"))
+    if is_secret_like(run, version=3):
+        return _FILL * len(run)
+    out, pos = [], 0
+    for tm in _ISO_TS_EMBED_RE.finditer(run):
+        out.append(_scrub_num_subruns_v3(run[pos:tm.start()]))
+        out.append(tm.group(0))
+        pos = tm.end()
+    out.append(_scrub_num_subruns_v3(run[pos:]))
+    return "".join(out)
+
+
+def _utf32(text: str) -> np.ndarray:
+    return np.frombuffer(text.encode("utf-32-le", "surrogatepass"), dtype=np.uint32)
+
+
+def _redaction_char_mask_v3(text: str) -> np.ndarray:
+    """Bool mask over the chars of `text` that v3 custody drops (never a `\n`)."""
+    out = _scrub_pem_v3(text)
+    out = _scrub_assignments_v3(out)
+    out = _SPACED_NUM_RUN_RE_V3.sub(_scrub_spaced_pan_v3, out)
+    out = _NUM_RUN_RE_V3.sub(_scrub_wrapped_pan_v3, out)
+    out = _RUN_RE.sub(lambda m: _scrub_run_v3(m.group(0)), out)
+    out = _PREFIX_SPAN_RE_V2.sub(lambda m: _fill(m) if is_secret_like(m.group(0), version=3) else m.group(0), out)
+    out = _WIDE_SPAN_RE_V2.sub(
+        lambda m: _fill(m) if is_secret_like(m.group(0).strip(".,:/+-"), version=3) else m.group(0), out,
+    )
+    orig = _utf32(text)
+    return (orig != _utf32(out)) & (orig != 10)
+
+
+def redact_text_v3(text: str) -> str:
+    """v3 custody redaction of one text: every dropped char becomes a space (same length, same
+    lines, no fused words). Used for queries, path prefixes and `scrub_secret_spans(version=3)`."""
+    mask = _redaction_char_mask_v3(text)
+    if not mask.any():
+        return text
+    return np.where(mask, np.uint32(32), _utf32(text)).astype("<u4").tobytes().decode("utf-32-le", "surrogatepass")
+
+
+def redact_source_bytes_v3(raw: bytes) -> tuple[bytes, tuple[tuple[int, int], ...]]:
+    """Whole-source v3 redaction over raw bytes: `(redacted, intervals)`.
+
+    The source is decoded ONCE (`surrogateescape`: each invalid byte is exactly one char), so every
+    char maps to its exact UTF-8 byte width and the char mask lifts to a byte mask 1-to-1. Every byte
+    of a dropped char becomes `b" "` (`\n` is never dropped), so `len(redacted) == len(raw)`, every
+    byte offset and line boundary is preserved, and `redacted[a:b]` is the sanitized view of the raw
+    span `[a, b)`. `intervals` are the coalesced, sorted dropped byte ranges `[a, b)`. Secrets that
+    straddle any later chunk boundary are found because the whole source is scanned."""
+    text = raw.decode("utf-8", "surrogateescape")
+    mask = _redaction_char_mask_v3(text)
+    if not mask.any():
+        return bytes(raw), ()
+    if len(text) != len(raw):
+        cp = _utf32(text)
+        width = 1 + (cp >= 0x80).astype(np.int64) + (cp >= 0x800) + (cp >= 0x10000)
+        width[(cp >= 0xDC80) & (cp <= 0xDCFF)] = 1  # surrogateescape: one invalid raw byte
+        mask = np.repeat(mask, width)
+    if mask.size != len(raw):
+        raise AssertionError("v3 redaction byte map does not cover the source 1-to-1")
+    buf = np.frombuffer(raw, dtype=np.uint8).copy()
+    mask &= buf != 10
+    buf[mask] = 32
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], mask.view(np.int8), [0]))))
+    intervals = tuple((int(a), int(b)) for a, b in zip(edges[0::2], edges[1::2]))
+    return buf.tobytes(), intervals
+
+
 def scrub_secret_spans(text: str, *, version: int = TOKENIZER_VERSION_V1) -> str:
     """Remove credential-shaped spans BEFORE tokenization.
 
     v1: whitespace-delimited spans (punctuation-stripped) that are secret-like are dropped.
     v2: pass 0 drops `api_key = value` assignments and space-grouped card numbers, then three
     passes over the full text — (1) maximal connector-joined runs (secret path components only, in a
-    `/` path) and their numeric sub-runs, (2) explicit key-prefix spans, (3) wide `[\\w.,:/+-]` spans."""
+    `/` path) and their numeric sub-runs, (2) explicit key-prefix spans, (3) wide `[\\w.,:/+-]` spans.
+    v3: the same passes under v3 rules, position-preserving (`redact_text_v3`)."""
     _check_tokenizer_version(version)
+    if version == TOKENIZER_VERSION_V3:
+        return redact_text_v3(text)
     if version == TOKENIZER_VERSION_V1:
         kept = []
         for raw_tok in text.split():
@@ -292,12 +784,13 @@ def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> 
     v1 (legacy, bit-for-bit): lowercase `[a-z0-9_]+` runs longer than 2 chars minus stopwords.
     v2: v2 custody scrub, span-first extraction before lowercasing (spans mixing a non-ASCII
     letter/digit with an ASCII digit are skipped whole), one canonical token per numeric span, and 2+ char tokens or
-    bare 1-digit numerals, minus the v2 stoplist and secret-like tokens."""
+    bare 1-digit numerals, minus the v2 stoplist and secret-like tokens.
+    v3: the v2 grammar over the v3 custody redaction, judged by the v3 rules (spans keep their case)."""
     _check_tokenizer_version(version)
     if version == TOKENIZER_VERSION_V1:
         return [w for w in _TOKEN_RE_V1.findall(text.lower()) if len(w) > 2 and w not in _STOPWORDS_V1]
     out: list[str] = []
-    scrubbed = scrub_secret_spans(text, version=2)
+    scrubbed = scrub_secret_spans(text, version=version)
     # Pieces lying inside a recognized ISO date-time (`03.123456789z`) skip the secret filter: their
     # characters are calendar-constrained, and judged alone they look like random fragments. A span
     # crossing a date-time edge (`03.123456789Z,next`: `[\w.,%]` joins the `,`) is cut at that edge, so
@@ -313,19 +806,20 @@ def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> 
         while j < n_ts and ts_bounds[j][0] < m_end:
             s, e = ts_bounds[j]
             if pos < s:
-                _span_piece_tokens_v2(scrubbed[pos:s], False, out)
-            _span_piece_tokens_v2(scrubbed[max(pos, s):min(e, m_end)], True, out)
+                _span_piece_tokens_v2(scrubbed[pos:s], False, out, version)
+            _span_piece_tokens_v2(scrubbed[max(pos, s):min(e, m_end)], True, out, version)
             pos = min(e, m_end)
             if e > m_end:
                 break  # the date-time continues into the next span: keep the cursor on it
             j += 1
         if pos < m_end:
-            _span_piece_tokens_v2(scrubbed[pos:m_end], False, out)
+            _span_piece_tokens_v2(scrubbed[pos:m_end], False, out, version)
     return out
 
 
-def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str]) -> None:
-    """Append the v2 tokens of one span piece (`in_ts` = wholly inside an ISO date-time)."""
+def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str], version: int = TOKENIZER_VERSION_V2) -> None:
+    """Append the v2/v3 tokens of one span piece (`in_ts` = wholly inside an ISO date-time); v3
+    judges the whole span with its original case (`is_secret_like` lowercases for every v2 rule)."""
     orig = raw.lstrip("$€£¥").strip(".,")
     # A non-ASCII letter/digit next to an ASCII digit (`12.5K` Kelvin sign, `12.5٢`) skips the span
     # whole; an ordinary non-ASCII word (`café`) keeps its ASCII word runs exactly as v1 does.
@@ -334,14 +828,14 @@ def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str]) -> None:
     ):
         return
     body = orig.lower()
-    if not in_ts and is_secret_like(body, version=2):
+    if not in_ts and is_secret_like(body if version == TOKENIZER_VERSION_V2 else orig, version=version):
         return
     for tok in _span_tokens_v2(body):
         tok = tok.strip("_")
         if (
             (len(tok) >= 2 or (len(tok) == 1 and tok.isdigit()))
             and tok not in _STOPWORDS_V2
-            and (in_ts or not is_secret_like(tok, version=2))
+            and (in_ts or not is_secret_like(tok, version=version))
         ):
             out.append(tok)
 

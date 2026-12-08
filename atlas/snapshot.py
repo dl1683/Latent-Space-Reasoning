@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping as _MappingABC, Set as _SetABC
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace as _dc_replace
 import hashlib
 import json
 import math
@@ -39,10 +39,14 @@ import numpy as np
 from .chunk import (
     TOKENIZER_VERSION_CURRENT,
     TOKENIZER_VERSION_V1,
+    TOKENIZER_VERSION_V2,
+    TOKENIZER_VERSION_V3,
     RawUnit,
     _check_tokenizer_version,
     _is_link_or_junction,
     chunk_bytes,
+    redact_source_bytes_v3,
+    redact_text_v3,
     tokenize_generic,
 )
 from .embed import Encoder
@@ -51,12 +55,52 @@ from .wsp import fit_shrinkage_whitener
 
 FORMAT_V1 = "latent-atlas-v1"
 FORMAT_V2 = "latent-atlas-v2"
-# v3 = v2 columns + a pinned v2 lexical tokenizer. A pre-v3 reader dispatches it to `_load_v1`, which
-# fails closed (no `arrays.npz` in a clean dir; a leftover `arrays.npz` still lacks the v1 JSON keys).
+# v3 = v2 columns + an explicit pinned lexical tokenizer (int 2 or 3). A pre-v3 reader dispatches it
+# to `_load_v1`, which fails closed (no `arrays.npz` in a clean dir; a leftover `arrays.npz` still lacks
+# the v1 JSON keys); a pre-1c v3 reader refuses `tokenizer_version` 3 in its validator.
 FORMAT_V3 = "latent-atlas-v3"
 _V3_ARRAYS_DIR_RE = re.compile(r"arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}", re.ASCII)
 _V3_TRASH_ARRAYS_DIR_RE = re.compile(r"\.trash_arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}_[0-9a-f]{8}", re.ASCII)
-_FORMAT_TOKENIZER = {FORMAT_V1: TOKENIZER_VERSION_V1, FORMAT_V2: TOKENIZER_VERSION_V1, FORMAT_V3: TOKENIZER_VERSION_CURRENT}
+# Immutable format <-> tokenizer table (never derived from TOKENIZER_VERSION_CURRENT).
+_FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
+    FORMAT_V1: (TOKENIZER_VERSION_V1,),
+    FORMAT_V2: (TOKENIZER_VERSION_V1,),
+    FORMAT_V3: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
+}
+
+
+def _manifest_format_fields(tokenizer_version: int) -> dict[str, Any]:
+    """Format keys save() writes for a lineage's tokenizer: v1 keeps bit-compatible FORMAT_V2 (no
+    tokenizer key); v2 and v3 write FORMAT_V3 with their exact version (never downgraded)."""
+    if tokenizer_version == TOKENIZER_VERSION_V1:
+        return {"format": FORMAT_V2}
+    if tokenizer_version in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
+        return {"format": FORMAT_V3, "tokenizer_version": int(tokenizer_version)}
+    raise ValueError(f"no manifest format for tokenizer version {tokenizer_version!r}")
+
+
+def _sanitized_units(units: list[RawUnit], data: bytes, tokenizer_version: int) -> list[RawUnit]:
+    """Units of ONE whole source whose `text` every lexical and dense consumer reads. On v3 it is the
+    whole-source redaction sliced at each raw byte span (`redact_source_bytes_v3` is same-length), so a
+    secret straddling a chunk boundary is caught; pointers (bytes, lines, sha256) stay raw."""
+    if tokenizer_version < TOKENIZER_VERSION_V3 or not units:
+        return units
+    redacted, intervals = redact_source_bytes_v3(data)
+    if not intervals:
+        return units
+    return [
+        _dc_replace(u, text=redacted[u.byte_start:u.byte_end].decode("utf-8", errors="replace")) for u in units
+    ]
+
+
+def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: int) -> list[str]:
+    """Dense encoder inputs; on v3 the source-path context prefix is redacted separately."""
+    if not use_ctx:
+        return [u.text for u in units]
+    if tokenizer_version >= TOKENIZER_VERSION_V3:
+        paths = {sid: redact_text_v3(sid) for sid in dict.fromkeys(u.source_id for u in units)}  # once per source
+        return [f"{paths[u.source_id]}\n{u.text}" for u in units]
+    return [f"{u.source_id}\n{u.text}" for u in units]
 
 
 _TRASH_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -187,22 +231,22 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
     """`(format, tokenizer_version)` of one parsed manifest, checked BEFORE any column is opened.
 
     A keyless manifest is FORMAT_V1. FORMAT_V1 / FORMAT_V2 pin tokenizer v1 (`tokenizer_version`
-    absent or exactly int 1); FORMAT_V3 requires exactly int 2. A non-dict manifest, a non-string
-    or unknown format, a non-int (bool included) tokenizer_version, or any other pair raises
-    ValueError (fail closed)."""
+    absent or exactly int 1); FORMAT_V3 requires exactly int 2 or 3. A non-dict manifest, a
+    non-string or unknown format, a non-int (bool included) tokenizer_version, or any other pair
+    raises ValueError (fail closed)."""
     if not isinstance(meta, dict):
         raise ValueError("manifest is not a JSON object")
     fmt = meta.get("format", FORMAT_V1)
-    if not isinstance(fmt, str) or fmt not in _FORMAT_TOKENIZER:
+    if not isinstance(fmt, str) or fmt not in _FORMAT_TOKENIZERS:
         raise ValueError(f"unsupported manifest format {fmt!r}")
-    expected = _FORMAT_TOKENIZER[fmt]
+    allowed = _FORMAT_TOKENIZERS[fmt]
     if "tokenizer_version" not in meta:
         if fmt == FORMAT_V3:
             raise ValueError(f"{FORMAT_V3} manifest is missing tokenizer_version")
         _check_arrays_dir_name(fmt, meta)
-        return fmt, expected
+        return fmt, allowed[0]
     tv = meta["tokenizer_version"]
-    if type(tv) is not int or tv != expected:
+    if type(tv) is not int or tv not in allowed:
         raise ValueError(f"manifest format {fmt!r} cannot carry tokenizer_version {tv!r}")
     _check_arrays_dir_name(fmt, meta)
     return fmt, tv
@@ -1886,22 +1930,27 @@ class AtlasSnapshot:
         empties = _source_id_set("empty_sources", empty_sources)
         if set(empties) & set(source_ids):
             raise ValueError("empty_sources overlap non-empty sources")
+        if "redacted_text_provenance" in kwargs:
+            raise TypeError("build_from_sources derives redaction provenance itself")
+        tv = _check_tokenizer_version(kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_CURRENT))
         raw_units: list[RawUnit] = []
         for source_id, data in sources:
-            raw_units.extend(
+            raw_units.extend(_sanitized_units(
                 chunk_bytes(
                     source_id,
                     data,
                     min_bytes=min_bytes,
                     max_bytes=max_bytes,
                     overlap_bytes=overlap_bytes,
-                )
-            )
+                ),
+                data,
+                tv,
+            ))
         use_ctx = bool(kwargs.get("include_source_context", True))
-        texts = [f"{u.source_id}\n{u.text}" for u in raw_units] if use_ctx else [u.text for u in raw_units]
-        routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
+        routing, multivecs = encoder.encode_units(_encoder_texts(raw_units, use_ctx, tv), max_subspans=max_subspans)
         snap = cls.build_from_precomputed(
-            raw_units, routing, multivecs, encoder_id=encoder.model_id, **{**kwargs, "include_source_context": use_ctx}
+            raw_units, routing, multivecs, encoder_id=encoder.model_id,
+            redacted_text_provenance=tv >= TOKENIZER_VERSION_V3, **{**kwargs, "include_source_context": use_ctx},
         )
         # Raw bytes are known here: replace the untracked backfill with tracked entries.
         units_per_source = Counter(u.source_id for u in raw_units)
@@ -1924,9 +1973,21 @@ class AtlasSnapshot:
         multivecs: Sequence[np.ndarray],
         *,
         encoder_id: str = "precomputed",
+        redacted_text_provenance: bool = False,
         **kwargs: Any,
     ) -> "AtlasSnapshot":
-        """Build Epoch-1 AtlasSnapshot directly from precomputed unit vectors."""
+        """Build Epoch-1 AtlasSnapshot directly from precomputed unit vectors.
+
+        The lineage tokenizer defaults to v2 here (caller-encoded vectors carry no redaction
+        provenance). Tokenizer v3 fails closed unless `redacted_text_provenance` attests that every
+        unit `text` AND every vector came from whole-source `redact_source_bytes_v3` bytes."""
+        kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_V2)
+        tv = _check_tokenizer_version(kwargs["tokenizer_version"])
+        if tv >= TOKENIZER_VERSION_V3 and redacted_text_provenance is not True:
+            raise ValueError(
+                "tokenizer v3 precomputed builds require redacted_text_provenance=True "
+                "(units and vectors derived from whole-source v3 redaction)"
+            )
         routing_vecs = np.asarray(routing_vecs, dtype=np.float32)
         if routing_vecs.ndim != 2:
             raise ValueError("routing_vecs must be 2D [N, d]")
@@ -2165,18 +2226,19 @@ class AtlasSnapshot:
             staged_toks: list[tuple[str, ...]] = []
             if add_or_edit_sources:
                 assert encoder is not None
+                tv = self.tokenizer_version
                 for src_id, data in add_or_edit_sources:
-                    staged_new_units.extend(
+                    # v3: redaction is recomputed over the FULL edited source, never chunk-local.
+                    staged_new_units.extend(_sanitized_units(
                         chunk_bytes(
                             src_id, data, min_bytes=min_bytes, max_bytes=max_bytes
-                        )
-                    )
+                        ),
+                        data,
+                        tv,
+                    ))
                 if staged_new_units:
                     routing, multivecs = encoder.encode_units(
-                        [
-                            f"{u.source_id}\n{u.text}" if self.include_source_context else u.text
-                            for u in staged_new_units
-                        ],
+                        _encoder_texts(staged_new_units, self.include_source_context, tv),
                         max_subspans=max_subspans,
                     )
                     if len(routing) != len(staged_new_units) or len(multivecs) != len(staged_new_units):
@@ -2707,12 +2769,9 @@ class AtlasSnapshot:
             ).reshape(-1, _LINE_DIGEST_BYTES)
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
-            # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key);
-            # a v2-tokenizer lineage writes v3, which every pre-v3 reader refuses.
-            v3 = self.tokenizer_version == TOKENIZER_VERSION_CURRENT
-            fmt_fields: dict[str, Any] = (
-                {"format": FORMAT_V3, "tokenizer_version": TOKENIZER_VERSION_CURRENT} if v3 else {"format": FORMAT_V2}
-            )
+            # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
+            # v2 or v3 lineage writes v3 with its exact tokenizer, which every pre-v3 reader refuses.
+            fmt_fields = _manifest_format_fields(self.tokenizer_version)
             meta = {
                 **fmt_fields,
                 "arrays_dir": arrays_dir,

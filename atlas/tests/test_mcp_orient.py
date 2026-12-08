@@ -4470,6 +4470,47 @@ _V3E_SECRET_TEXTS = (  # every Rev 13 custody fixture
 )
 _V3E_SECRET_PIECES = ("4111", "1111", "3141", "2718", "1618", "1414", "keysecret", "abc123", "apikey", "456,789",
                       "deadbeef", "cafebabe", "qzvwxkjhgfdsamnbtr", "qawesirutyopldfghjcvbnzm", "european", "usd")
+# Every key whose value (or list items) a live response fills with a timing or a score, dumped from
+# real responses in all three serving modes; `*_ms` covers any future timing field.
+_NUMERIC_NOISE_KEYS = frozenset(("backend_wall_ms", "encode_ms", "orient_ms", "route_ms", "elapsed_ms", "total_ms",
+                                 "pointer_scores", "score_tail", "score", "cos"))
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _without_numeric_noise(obj: Any, key: str | None = None) -> Any:
+    """`obj` with ONLY numeric values at known timing/score keys nulled (JSON-in-string included), so
+    a substring check for secret digits never flakes on `encode_ms=1.1114` or a score `0.31415`.
+    Strings are never erased: `{"user_ms": "abc123"}` survives untouched."""
+    noisy = key is not None and (key in _NUMERIC_NOISE_KEYS or key.endswith("_ms"))
+    if isinstance(obj, dict):
+        return {k: _without_numeric_noise(v, str(k)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_without_numeric_noise(v, key) for v in obj]
+    if noisy and _is_number(obj):
+        return None
+    if isinstance(obj, str) and obj[:1] in "{[":
+        try:
+            return json.dumps(_without_numeric_noise(json.loads(obj), key))
+        except ValueError:
+            return obj
+    return obj
+
+
+class NumericNoiseHelperTests(unittest.TestCase):
+    def test_only_numeric_values_at_known_keys_are_normalized(self) -> None:
+        raw = {"user_ms": "abc123", "encode_ms": 1.4111, "score": 3, "flag_ms": True, "note": "4111 1111",
+               "pointer_scores": [0.4111, "x4111"], "nested": {"orient_ms": 7, "label": "1414"}}
+        want = {"user_ms": "abc123", "encode_ms": None, "score": None, "flag_ms": True, "note": "4111 1111",
+                "pointer_scores": [None, "x4111"], "nested": {"orient_ms": None, "label": "1414"}}
+        self.assertEqual(_without_numeric_noise(raw), want)
+        self.assertEqual(_without_numeric_noise({"user_ms": "abc123"}), {"user_ms": "abc123"})
+        channel = {"content": [{"type": "text", "text": json.dumps(raw)}]}
+        got = json.loads(_without_numeric_noise(channel)["content"][0]["text"])
+        self.assertEqual(got, want)
+        self.assertIn("abc123", json.dumps(_without_numeric_noise(channel)))
 
 
 class V3eCad21ServingTests(unittest.TestCase):
@@ -4714,7 +4755,7 @@ class V3eCad21ServingTests(unittest.TestCase):
         sources = [(sid, f"quokka ledger vault routing marker{i}\nquokka ledger vault anchor{i}\n".encode())
                    for i, sid in enumerate((*secret_paths, *benign_paths))]
         sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(6)]
-        for tv in (1, 2):
+        for tv in (1, 2, 3):
             enc = HashingEncoder(dim=64)
             atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tv), enc)
             for kw in (dict(self.KW), dict(evidence_set=True, hybrid_bm25=True), {}):
@@ -4745,7 +4786,7 @@ class V3eCad21ServingTests(unittest.TestCase):
                         resp = server.call_orient({"query": query, "k": 6})
                         self.assertFalse(resp["isError"])
                         self.assertTrue(resp["structuredContent"]["pointers"])
-                        text = json.dumps(resp)
+                        text = json.dumps(_without_numeric_noise(resp))
                         self.assertEqual([p for p in _V3E_SECRET_PIECES if p in text], [])
 
 
@@ -4765,7 +4806,7 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
 
     def test_alphabetic_suffix_stripe_key_paths_never_reach_v1_or_v2_mcp_responses(self) -> None:
         query = {"query": "quokkazephyr ledger marker rotation", "k": 6}
-        for tv in (1, 2):
+        for tv in (1, 2, 3):
             enc = HashingEncoder(dim=64)
             atlas = Atlas(AtlasSnapshot.build_from_sources(self._sources(), enc, tokenizer_version=tv), enc)
             self.assertEqual(atlas.head().payload.tokenizer_version, tv)
@@ -4900,6 +4941,73 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
         )
         self.assertGreaterEqual(res2.funnel.hop2_added, 1)
         self.assertIn("truebridge42", res2.funnel.latent_clue)
+
+
+class V4aWarmupPinReleaseTests(unittest.TestCase):
+    """Iter 18 Fix C: the warm-TCP startup warmup never pins the startup generation past `refresh()`."""
+
+    def test_warmup_helper_returns_scalars_and_releases_startup_pin_after_refresh(self) -> None:
+        import gc
+        import weakref
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        writer = Atlas(encoder=HashingEncoder(dim=64))
+        writer.maintain(add_or_edit_sources=sorted(FILES.items()), rotate_epoch=True)
+        writer.save(tmp / "idx")
+        enc = HashingEncoder(dim=64)
+        reader = Atlas.load(tmp / "idx", enc, mmap=True)
+        server = OrientServer(reader, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")
+        args = SimpleNamespace(bm25_only=False, hybrid_bm25=True, evidence_set=True, fusion_mode="tail_lift")
+        startup_ref = weakref.ref(reader.head().payload)
+        ident = mcp_orient._warmup_server(server, reader, enc, args)
+        self.assertTrue(all(v is None or type(v) in (int, str) for v in ident.values()), ident)
+        self.assertIsNotNone(startup_ref())  # still the published head
+        writer.maintain(add_or_edit_sources=[("late/new.md", b"refund policy late addition\n")])
+        writer.save(tmp / "idx")
+        self.assertTrue(reader.refresh(tmp / "idx"))
+        gc.collect()
+        self.assertIsNone(startup_ref(), "startup pin must be collectible once refresh() publishes a successor")
+        self.assertEqual(ident["data_version"], reader.head().payload.data_version - 1)  # ident outlives its pin
+        self.assertFalse(server.call_orient({"query": "refund policy", "k": 3})["isError"])
+
+
+class V4aV3PathCustodyServingTests(unittest.TestCase):
+    """Commit 1c R1 P1 #3: a path v3 ingest redacted (`keys/ab3d4ef6ghij.md`) never egresses."""
+
+    SECRET = "keys/ab3d4ef6ghij.md"
+    BENIGN = ("atlas/tests/test_v3b_provenance.py", "sec_10k_2024.md", "foo/bar_2025.json")
+
+    def test_v3_redacted_path_withheld_from_default_and_evidence_set_responses(self) -> None:
+        sources = [(sid, f"quokka ledger vault routing marker{i}\nquokka ledger vault anchor{i}\n".encode())
+                   for i, sid in enumerate((self.SECRET, *self.BENIGN))]
+        sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(6)]
+        query = "quokka ledger vault routing"
+        for tv in (2, 3):
+            enc = HashingEncoder(dim=64)
+            atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tv), enc)
+            self.assertIn(self.SECRET, atlas.snapshot.active_source_ids())  # raw id kept for custody
+            res = atlas.orient(query, k=8)
+            with self.subTest(tokenizer_version=tv, via="engine"):
+                got = {p.source_id for p in res.pointers}
+                if tv == 2:
+                    self.assertIn(self.SECRET, got)  # negative control: v2 rules emit it
+                else:
+                    self.assertNotIn(self.SECRET, got)
+                    self.assertNotIn("ab3d4ef6ghij", json.dumps(res.to_dict()))
+                    self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
+            for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
+                       dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")):
+                with self.subTest(tokenizer_version=tv, kw=sorted(kw)):
+                    server = OrientServer(atlas, include_structured_content=True, **kw)
+                    resp = server.call_orient({"query": query, "k": 8})
+                    self.assertFalse(resp["isError"])
+                    got = {p["source_id"] for p in resp["structuredContent"]["pointers"]}
+                    if tv == 2:
+                        self.assertIn(self.SECRET, got)
+                        continue
+                    self.assertNotIn("ab3d4ef6ghij", json.dumps(resp))
+                    self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
 
 
 if __name__ == "__main__":

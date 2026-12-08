@@ -1400,6 +1400,25 @@ def _proxy_main(argv: list[str]) -> int:
     return 0
 
 
+def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dict[str, Any]:
+    """Pre-warm the encoder / binary BM25 / path index and return ONLY scalar ready identity.
+
+    The startup pin and its BM25 die with this frame, before `_serve_tcp` blocks, so a later
+    `refresh()` can release the startup generation (and its Windows mmap handles)."""
+    if not args.bm25_only:
+        enc.encode_queries(["warmup"])  # pre-warm the encoder
+    head_state = atlas.head().payload
+    if args.hybrid_bm25 or args.evidence_set:
+        bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
+        if args.fusion_mode == "tail_lift":
+            bm25_warm._ensure_path_index(head_state)  # prewarm path index before ready announcement
+    snap = atlas.snapshot
+    return {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
+            "snapshot_sha256": str(snapshot_content_digest(snap)),
+            "loaded_manifest_sha256": str(head_state.loaded_manifest_sha256) or None,
+            "backend": str(getattr(server.backend, "name", "tier0"))}
+
+
 def _serve_tcp(server: OrientServer, spec: str, ready_out: Any, startup_t0: float, idle_s: float,
                ready_extra: Mapping[str, Any] | None = None) -> None:
     import socketserver
@@ -1592,8 +1611,7 @@ def main(argv: list[str] | None = None) -> int:
         from .snapshot import AtlasSnapshot
 
         enc = _NoEncoder()
-        snapshot = AtlasSnapshot.load(index, mmap=bool(args.serve_tcp))
-        atlas = Atlas(snapshot, enc, mmap=bool(args.serve_tcp))
+        atlas = Atlas(AtlasSnapshot.load(index, mmap=bool(args.serve_tcp)), enc, mmap=bool(args.serve_tcp))
     else:
         from .__main__ import verify_snapshot_encoder
         from .cli import _encoder
@@ -1627,18 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
         diversify_cad21=not args.no_diversify_cad21,
     )
     if args.serve_tcp:
-        if not args.bm25_only:
-            enc.encode_queries(["warmup"])  # pre-warm the encoder
-        if args.hybrid_bm25 or args.evidence_set:
-            head_state = atlas.head().payload
-            bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
-            if args.fusion_mode == "tail_lift":
-                bm25_warm._ensure_path_index(head_state)  # prewarm path index before ready announcement
-        snap = atlas.snapshot
-        ident = {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
-                 "snapshot_sha256": snapshot_content_digest(snap),
-                 "loaded_manifest_sha256": str(atlas.head().payload.loaded_manifest_sha256) or None,
-                 "backend": getattr(server.backend, "name", "tier0")}
+        ident = _warmup_server(server, atlas, enc, args)
         _serve_tcp(server, args.serve_tcp, out, startup_t0, args.idle_timeout_s, ready_extra=ident)
         return 0
     serve(server, sys.stdin.buffer, out)

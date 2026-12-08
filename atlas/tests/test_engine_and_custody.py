@@ -2797,7 +2797,7 @@ class V3eTokenizerV2Tests(unittest.TestCase):
     def test_strict_version_typing(self) -> None:
         from atlas.chunk import is_secret_like, scrub_secret_spans, tokenize_generic
 
-        for bad in (True, False, 2.0, "2", 0, 3, None, np.int64(2)):
+        for bad in (True, False, 2.0, "2", 0, 4, None, np.int64(2), np.int64(3)):
             with self.subTest(version=repr(bad)):
                 with self.assertRaises(ValueError):
                     tokenize_generic("alpha beta", version=bad)
@@ -2889,7 +2889,9 @@ class V3eVocabCustodyTests(unittest.TestCase):
                     clue = t.split("\n", 1)[1]
                     self.assertTrue(clue.strip())
                     _v3e_assert_clean(self, clue.split(), f"{name} Hop-2 clue")
-                _v3e_assert_clean(self, [json.dumps(res.to_dict())], f"{name} result")
+                # Floats (timings, scores) are nulled first: `encode_ms=1.2345` must never flake on "123".
+                no_floats = json.loads(json.dumps(res.to_dict()), parse_float=lambda _f: None)
+                _v3e_assert_clean(self, [json.dumps(no_floats)], f"{name} result")
 
     def test_ttl_terms_in_query_term_coverage_and_hot_bands(self) -> None:
         doc = b"session store notes\ncache TTL = 5 seconds for tokens\nunrelated trailing line\n"
@@ -4018,6 +4020,909 @@ class V4aTrashOwnershipTests(unittest.TestCase):
             fresh.save(out)
             self.assertTrue(keep.exists())
             self.assertEqual(sorted(p.name for p in out.iterdir() if p.name.startswith(".trash_")), [])
+
+
+
+class _SpyEncoder(HashingEncoder):
+    """HashingEncoder recording every dense input (routing text and every subspan derived from it)."""
+
+    def __init__(self, dim: int = 64) -> None:
+        super().__init__(dim=dim)
+        self.unit_inputs: list[str] = []
+
+    def encode_units(self, texts: Any, *, max_subspans: int = 4) -> Any:
+        from atlas.chunk import subspan_texts
+
+        for t in texts:
+            self.unit_inputs.append(t)
+            self.unit_inputs.extend(subspan_texts(t, max_subspans=max_subspans))
+        return super().encode_units(texts, max_subspans=max_subspans)
+
+
+# 47 space-free chars, then a secret whose bytes straddle a min_bytes=50 / max_bytes=64 boundary.
+_V4A_PAD = "alphabetagammadeltaepsilonzetaetathetaiotakappa"
+_V4A_CARD_SRC = (_V4A_PAD + " card 4111 1111 1111 1111 done\nclosing orchard words here\n").encode()
+_V4A_KEY_SRC = (_V4A_PAD + " api_key = hunter2secretpw done\nclosing orchard words here\n").encode()
+_V4A_CHUNK = dict(min_bytes=50, max_bytes=64)
+_V4A_LEAKS = ("4111", "1111", "hunter2secretpw", "sk_live_abcdefgh")
+
+
+def _v4a_sources(card: bytes = _V4A_CARD_SRC) -> list[tuple[str, bytes]]:
+    # pay/utf.md: multibyte + invalid UTF-8 ahead of a card exercises the char->byte width map end to end.
+    utf = "héllo wörld € 日本 ".encode() + b"\xff\xfe\xc3 " + _V4A_CARD_SRC
+    return [("pay/card.md", card), ("pay/key.md", _V4A_KEY_SRC), ("pay/utf.md", utf),
+            ("keys/sk_live_abcdefgh.md", b"rotation notes for the payment ledger\n"),
+            *_v3e_sources()]
+
+
+class V4aTokenizerV3Tests(unittest.TestCase):
+    """Commit 1c: tokenizer v3 (whole-source position-preserving redaction), explicit format dispatch."""
+
+    def test_v2_secret_fixtures_stay_scrubbed_under_v3(self) -> None:
+        from atlas.chunk import is_secret_like, scrub_secret_spans, tokenize_generic
+
+        for text in _V3E_SECRET_FIXTURES:
+            with self.subTest(text=text):
+                _v3e_assert_clean(self, tokenize_generic(text, version=3), "v3 tokens")
+                scrubbed = scrub_secret_spans(text, version=3)
+                self.assertEqual(len(scrubbed), len(text))  # position-preserving
+                self.assertFalse(any(f in scrubbed for f in _V3E_SECRET_FRAGMENTS), scrubbed)
+        for term in ("sk_live_abcdefgh", "apikey123", "deadbeefcafebabe", "qzvwxkjhgfdsamnbtr", "4111111111111111"):
+            self.assertTrue(is_secret_like(term, version=2) and is_secret_like(term, version=3), term)
+
+    def test_calendar_year_maximal_runs(self) -> None:
+        from atlas.chunk import redact_text_v3, scrub_secret_spans, tokenize_generic
+
+        for run in ("2021 2022 2023 2024 2025", "2022 2023 2024 2025 2026", "1900\t2099  2000 2001"):
+            with self.subTest(kept=run):
+                text = f"fiscal {run} totals"
+                self.assertEqual(redact_text_v3(text), text)
+                self.assertEqual(tokenize_generic(text, version=3), ["fiscal", *run.split(), "totals"])
+                # Idempotent: tokenizing the already-redacted text keeps the year column.
+                self.assertEqual(tokenize_generic(redact_text_v3(text), version=3), tokenize_generic(text, version=3))
+        self.assertEqual(tokenize_generic("fiscal 2021 2022 2023 2024 2025 totals", version=2), ["fiscal", "totals"])
+        for run in ("2019 2020 2021 2022 4111 1111 1111 1111", "4111 1111 1111 1111", "3782 822463 10005",
+                    "1899 2021 2022 2023", "2021 2022 2023 2024 2100", "12 4111 1111 1111 1111"):
+            with self.subTest(scrubbed=run):
+                text = f"card {run} end"
+                out = scrub_secret_spans(text, version=3)
+                self.assertEqual(out, "card " + " " * len(run) + " end")
+                self.assertEqual(tokenize_generic(text, version=3), ["card", "end"])
+
+    def test_v3_random_token_rule_rates_and_identifier_preservation(self) -> None:
+        import random
+        import string
+        from atlas.chunk import is_secret_like, tokenize_generic
+
+        rng = random.Random(20261208)
+        for name, alpha in (("lower", string.ascii_lowercase + string.digits),
+                            ("mixed", string.ascii_letters + string.digits)):
+            for n in (12, 14, 16, 20):
+                toks = ["".join(rng.choice(alpha) for _ in range(n)) for _ in range(2000)]
+                v2 = sum(is_secret_like(t, version=2) for t in toks) / len(toks)
+                v3 = sum(is_secret_like(t, version=3) for t in toks) / len(toks)
+                with self.subTest(alphabet=name, length=n, v2=v2, v3=v3):
+                    self.assertGreaterEqual(v3, 0.85)  # measured 0.87..0.96 on this seed
+                    self.assertGreaterEqual(v3 - v2, 0.10)  # v2: 0.49..0.78
+        keep = ("ConfigurationManager", "implementation_details", "reconciliation_schedule", "snake_case_identifier",
+                "getUserByIdAndName", "XMLHttpRequestHandler", "parseHTMLToJSONString", "sha256digest",
+                "float32tensor", "base64encoder", "iso8601timestamp", "internationalization", "uncharacteristically",
+                "2021", "1999")
+        for term in keep:
+            with self.subTest(keep=term):
+                self.assertFalse(is_secret_like(term, version=3))
+                self.assertEqual(tokenize_generic(f"see {term} today", version=3), ["see", term.lower(), "today"])
+
+    def test_redact_source_bytes_v3_byte_map_property(self) -> None:
+        import random
+        from atlas.chunk import redact_source_bytes_v3
+
+        rng = random.Random(7)
+        pieces = [b"card 4111 1111 1111 1111 ", b"api_key = hunter2secretpw ", "héllo wörld € ".encode(),
+                  b"\xff\xfe\xc3 ", b"\n", b"token sk_live_abcdefgh ", b"years 2021 2022 2023 2024 ",
+                  "日本語 テキスト ".encode(), b"plain orchard words ", b"\t", b"\xe2\x82",
+                  b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n",
+                  b'"api_key":\n  "hunter2secretpw" ', b"wrap 4111 1111\n1111 1111 ", b"mix 4111-1111 1111-1111 "]
+        for trial in range(60):
+            raw = b"".join(rng.choice(pieces) for _ in range(rng.randint(1, 30)))
+            red, intervals = redact_source_bytes_v3(raw)
+            with self.subTest(trial=trial):
+                self.assertEqual(len(red), len(raw))
+                self.assertEqual([i for i, b in enumerate(raw) if b == 10], [i for i, b in enumerate(red) if b == 10])
+                inside = np.zeros(len(raw), dtype=bool)
+                prev_end = -1
+                for a, b in intervals:
+                    self.assertTrue(prev_end < a < b <= len(raw))  # sorted, disjoint, coalesced
+                    prev_end = b
+                    inside[a:b] = True
+                for i in range(len(raw)):
+                    self.assertEqual(red[i], 32 if inside[i] else raw[i])
+                for leak in (b"4111", b"hunter2secretpw", b"abcdefgh", b"MIIEvQIB", b"PRIVATE KEY"):
+                    self.assertNotIn(leak, red)
+                if b"years" in raw:
+                    self.assertIn(b"2021 2022 2023 2024", red)
+
+    def test_cross_chunk_secrets_never_reach_lexical_or_dense_inputs(self) -> None:
+        from atlas.chunk import tokenize_generic
+
+        # Precondition: each secret really straddles a unit boundary, and chunk-local v3 would leak it.
+        for raw, needle in ((_V4A_CARD_SRC, b"4111 1111 1111 1111"), (_V4A_KEY_SRC, b"api_key = hunter2secretpw")):
+            lo = raw.index(needle)
+            units = chunk_bytes("s.md", raw, **_V4A_CHUNK)
+            self.assertTrue(any(lo < u.byte_end < lo + len(needle) for u in units), [u.text for u in units])
+            local = [t for u in units for t in tokenize_generic(u.text, version=3)]
+            self.assertTrue({"1111", "hunter2secretpw"} & set(local), local)
+        for tv in (2, 3):
+            enc = _SpyEncoder()
+            snap = AtlasSnapshot.build_from_sources(_v4a_sources(), enc, tokenizer_version=tv, **_V4A_CHUNK)
+            dense_leaks = [s for s in _V4A_LEAKS if any(s in t for t in enc.unit_inputs)]
+            lex_leaks = [s for s in _V4A_LEAKS if any(s in term for term in snap._vocab)]
+            if tv == 2:
+                self.assertTrue(dense_leaks)  # negative control: v2 encodes raw chunk text
+                continue
+            self.assertEqual((dense_leaks, lex_leaks), ([], []))
+            self._assert_raw_pointers(snap, dict(_v4a_sources()))
+            # maintain(): the edited source is re-redacted whole (a new straddling card).
+            edited = (_V4A_PAD + " card 5500 0000 0000 0004 paid\nclosing orchard words here\n").encode()
+            enc.unit_inputs.clear()
+            snap.maintain(add_or_edit_sources=[("pay/card.md", edited)], encoder=enc, **_V4A_CHUNK)
+            self.assertTrue(enc.unit_inputs)
+            self.assertFalse(any(s in t for t in enc.unit_inputs for s in ("5500", "0000", "0004")), enc.unit_inputs)
+            self.assertFalse(any(s in term for term in snap._vocab for s in ("5500", "0004")))
+            self._assert_raw_pointers(snap, {**dict(_v4a_sources()), "pay/card.md": edited})
+
+    def _assert_raw_pointers(self, snap: AtlasSnapshot, raw: dict[str, bytes]) -> None:
+        for uid in sorted(snap.active_ids):
+            p = snap.pointers[uid]
+            span = raw[p.source_id][p.byte_start:p.byte_end]
+            self.assertEqual(p.sha256, hashlib.sha256(span).hexdigest())
+            self.assertEqual(p.line_start, raw[p.source_id][:p.byte_start].count(b"\n") + 1)
+
+    def test_format_dispatch_round_trips_every_lineage(self) -> None:
+        from atlas.chunk import SUPPORTED_TOKENIZER_VERSIONS, TOKENIZER_VERSION_CURRENT
+        from atlas.snapshot import FORMAT_V2, FORMAT_V3
+
+        self.assertEqual((SUPPORTED_TOKENIZER_VERSIONS, TOKENIZER_VERSION_CURRENT), ((1, 2, 3), 3))
+        self.assertEqual(AtlasSnapshot(dim=8).tokenizer_version, 3)  # fresh-build default only
+        for tv, want in ((1, (FORMAT_V2, None)), (2, (FORMAT_V3, 2)), (3, (FORMAT_V3, 3))):
+            with self.subTest(tokenizer_version=tv), tempfile.TemporaryDirectory() as d:
+                writer = _v3e_atlas(_v4a_sources(), tokenizer_version=tv)
+                writer.save(Path(d) / "idx")
+                meta = json.loads((Path(d) / "idx" / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual((meta["format"], meta.get("tokenizer_version")), want)
+                reader = Atlas.load(Path(d) / "idx", HashingEncoder(dim=64), mmap=True)
+                self.assertEqual(reader.head().payload.tokenizer_version, tv)
+                writer.maintain(add_or_edit_sources=[("late/new.md", b"late orchard ledger addition 2024 2025\n")])
+                writer.save(Path(d) / "idx")
+                meta2 = json.loads((Path(d) / "idx" / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual((meta2["format"], meta2.get("tokenizer_version")), want)  # never downgraded
+                self.assertTrue(reader.refresh(Path(d) / "idx"))
+                self.assertEqual(reader.head().payload.tokenizer_version, tv)
+                self.assertIn("late/new.md", reader.snapshot.active_source_ids())
+                again = Atlas.load(Path(d) / "idx", HashingEncoder(dim=64))
+                again.maintain(add_or_edit_sources=[("late/two.md", b"second late orchard note\n")])
+                again.save(Path(d) / "idx")
+                self.assertEqual(Atlas.load(Path(d) / "idx", HashingEncoder(dim=64)).head().payload.tokenizer_version, tv)
+
+    def test_malformed_v3_manifests_fail_closed(self) -> None:
+        from atlas.snapshot import FORMAT_V1, FORMAT_V2, FORMAT_V3, validate_manifest_format_and_tokenizer as val
+
+        self.assertEqual(val({"format": FORMAT_V3, "tokenizer_version": 3}), (FORMAT_V3, 3))
+        self.assertEqual(val({"format": FORMAT_V3, "tokenizer_version": 2}), (FORMAT_V3, 2))
+        for bad in ({"format": FORMAT_V3, "tokenizer_version": 4}, {"format": FORMAT_V3, "tokenizer_version": 1},
+                    {"format": FORMAT_V3, "tokenizer_version": 3.0}, {"format": FORMAT_V3, "tokenizer_version": "3"},
+                    {"format": FORMAT_V3, "tokenizer_version": True}, {"format": FORMAT_V2, "tokenizer_version": 3},
+                    {"format": FORMAT_V1, "tokenizer_version": 3}, {"tokenizer_version": 3}, {"format": FORMAT_V3}):
+            with self.subTest(meta=bad), self.assertRaises(ValueError):
+                val(bad)
+        with tempfile.TemporaryDirectory() as d:
+            _v3e_atlas(_v4a_sources(), tokenizer_version=3).save(Path(d) / "idx")
+            path = Path(d) / "idx" / "manifest.json"
+            good = json.loads(path.read_text(encoding="utf-8"))
+            for change in ({"tokenizer_version": 4}, {"tokenizer_version": "3"}, {"format": FORMAT_V2}):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**good, **change}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "tokenizer_version|format"):
+                        AtlasSnapshot.load(Path(d) / "idx")
+
+    def test_precomputed_v3_fails_closed_and_v2_default_is_kept(self) -> None:
+        units = chunk_bytes("a.md", b"orchard ledger vault routing\n") + chunk_bytes("b.md", b"walrus harbor ferry\n")
+        routing, mvs = HashingEncoder(dim=16).encode_units([u.text for u in units])
+        self.assertEqual(AtlasSnapshot.build_from_precomputed(units, routing, mvs).tokenizer_version, 2)
+        with self.assertRaisesRegex(ValueError, "redacted_text_provenance"):
+            AtlasSnapshot.build_from_precomputed(units, routing, mvs, tokenizer_version=3)
+        attested = AtlasSnapshot.build_from_precomputed(
+            units, routing, mvs, tokenizer_version=3, redacted_text_provenance=True,
+        )
+        self.assertEqual(attested.tokenizer_version, 3)
+        with self.assertRaises(TypeError):
+            AtlasSnapshot.build_from_sources([("a.md", b"x y z\n")], HashingEncoder(dim=16), redacted_text_provenance=True)
+
+    def test_orient_prose_clue_terms_drop_secret_like_terms_on_v1_pins(self) -> None:
+        secret = "sk_live_quokkakey"
+        sources = [(f"pay/p{i}.md", f"walrus ledger reconciliation {secret} batch{i} note{i}\n".encode())
+                   for i in range(3)] + _v3e_sources()
+        atlas = _v3e_atlas(sources, tokenizer_version=1)
+        state = atlas.head().payload
+        self.assertTrue(any(secret in state.sparse_signatures[u] for u in state.active_ids))  # non-vacuous
+        res = atlas.orient("walrus ledger reconciliation", k=4)
+        self.assertIn("pay/p", res.orientation_text)
+        self.assertNotIn(secret, res.orientation_text)
+
+    def test_independent_witnesses_joint_pairs_and_missing_digest_fallback(self) -> None:
+        import atlas.engine as engine_mod
+
+        def witnessed(atlas: Atlas, term: str) -> bool:
+            state = atlas.head().payload
+            bm25 = atlas._bm25_for(state)
+            tid = bm25.lookup[term]
+            post = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            return engine_mod._independent_witnesses(state, bm25, post) is not None
+
+        c1 = b"quokkabeacon " + b"alpha ledger entry line " * 3 + b"\n"
+        c2 = b"quokkabeacon " + b"omega harbor ferry route " * 3 + b"\n"
+        chunk = dict(min_bytes=40, max_bytes=90)
+        # File B copied only chunk c1 of file A: (A, c2) + (B, c1) differ on BOTH axes -> independent.
+        copy = Atlas(AtlasSnapshot.build_from_sources(
+            [("a/full.md", c1 + c2), ("b/copy.md", c1), *_v3e_sources()], HashingEncoder(dim=64), **chunk,
+        ), HashingEncoder(dim=64))
+        self.assertTrue(witnessed(copy, "quokkabeacon"))
+        # Whole-file mirrors: census digest proves one content identity -> not independent.
+        mirror = Atlas(AtlasSnapshot.build_from_sources(
+            [("a/full.md", c1 + c2), ("b/mirror.md", c1 + c2), *_v3e_sources()], HashingEncoder(dim=64), **chunk,
+        ), HashingEncoder(dim=64))
+        self.assertFalse(witnessed(mirror, "quokkabeacon"))
+        # Unknown digest (precomputed build): identity falls back to the source path, so the same
+        # mirror pair counts as two identities over two span groups.
+        units = chunk_bytes("a/full.md", c1 + c2, **chunk) + chunk_bytes("b/mirror.md", c1 + c2, **chunk)
+        units += [u for sid, data in _v3e_sources() for u in chunk_bytes(sid, data)]
+        enc = HashingEncoder(dim=64)
+        routing, mvs = enc.encode_units([u.text for u in units])
+        pre = Atlas(AtlasSnapshot.build_from_precomputed(units, routing, mvs), enc)
+        self.assertEqual(pre.head().payload.source_obs["a/full.md"].get("content_sha256", ""), "")
+        self.assertTrue(witnessed(pre, "quokkabeacon"))
+        # One span group only (every posting is the same exact chunk) -> never independent.
+        same = Atlas(AtlasSnapshot.build_from_sources(
+            [("a/x.md", c1), ("b/y.md", c1), *_v3e_sources()], HashingEncoder(dim=64), **chunk,
+        ), HashingEncoder(dim=64))
+        self.assertFalse(witnessed(same, "quokkabeacon"))
+
+
+def _v4a_pem(kind: str, seed: int, n_bytes: int = 600, headers: bool = False) -> tuple[bytes, list[bytes]]:
+    """A realistic PEM private-key block (64-char base64 lines) and its payload lines."""
+    import base64
+    import random
+
+    b64 = base64.b64encode(random.Random(seed).randbytes(n_bytes))
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    head = [b"Proc-Type: 4,ENCRYPTED", b"DEK-Info: AES-128-CBC,3F17F5316E2BAC89", b""] if headers else []
+    block = b"\n".join([b"-----BEGIN " + kind + b"PRIVATE KEY-----", *head, *lines, b"-----END " + kind + b"PRIVATE KEY-----"])
+    return block, lines
+
+
+def _v4a_payload_hits(texts: Any, lines: list[bytes]) -> list[str]:
+    """Every 8-char window of every payload line found in `texts` (any case), plus PEM headers."""
+    hay = [str(t).lower() for t in texts]
+    needles = {ln[i:i + 8].decode().lower() for ln in lines for i in range(max(len(ln) - 7, 1))}
+    needles |= {"private key", "proc-type", "dek-info", "3f17f5316e2bac89"}
+    return sorted(n for n in needles if any(n in h for h in hay))
+
+
+class V4aCommit1cRound1Tests(unittest.TestCase):
+    """Commit 1c Round 1 P1 fixes: PEM blocks, wrapped credentials/cards, v3 path custody, v3 prose
+    egress on every lineage, vectorized witness predicate."""
+
+    PROSE = b"deployment rotation notes walrusbeacon\n"
+
+    def _pem_sources(self) -> tuple[list[tuple[str, bytes]], list[bytes], set[str]]:
+        pkcs8, l1 = _v4a_pem(b"", 11)
+        rsa, l2 = _v4a_pem(b"RSA ", 12, n_bytes=900, headers=True)
+        trunc, l3 = _v4a_pem(b"EC ", 13, n_bytes=120)
+        trunc = trunc[:trunc.index(b"-----END")].rstrip()  # unclosed: BEGIN + payload only
+        small, l4 = _v4a_pem(b"", 14, n_bytes=48)  # fits in one default-size unit
+        prose_words = {"deployment", "rotation", "notes", "walrusbeacon", "trailing", "orchard", "words"}
+        pem = [("ops/pkcs8.md", self.PROSE + pkcs8 + b"\ntrailing orchard words\n"),
+               ("ops/rsa.md", self.PROSE + rsa + b"\ntrailing orchard words\n"),
+               ("ops/trunc.md", self.PROSE + trunc + b"\n"),
+               ("ops/small.md", self.PROSE + small + b"\n")]
+        return pem, l1 + l2 + l3 + l4, prose_words
+
+    def test_pem_private_keys_never_reach_encoder_or_vocab_build_and_maintain(self) -> None:
+        from atlas.chunk import redact_source_bytes_v3
+
+        pem, lines, prose_words = self._pem_sources()
+        base_vocab = set(AtlasSnapshot.build_from_sources(_v3e_sources(), HashingEncoder(dim=64), tokenizer_version=3)._vocab)
+        for name, data in pem:  # every block byte (header, payload, footer) is blanked, `\n` kept
+            red, _ = redact_source_bytes_v3(data)
+            a = data.index(b"-----BEGIN")
+            b = data.index(b"PRIVATE KEY-----", data.rfind(b"-----END")) + 16 if b"-----END" in data else len(data.rstrip())
+            self.assertEqual(set(red[a:b]) - {32, 10}, set(), name)
+            self.assertEqual(red.count(b"\n"), data.count(b"\n"))
+        for chunk in (_V4A_CHUNK, {}):
+            # Precondition for the small-unit config: payload lines straddle unit boundaries.
+            if chunk:
+                units = chunk_bytes("ops/rsa.md", pem[1][1], **chunk)
+                ln = pem[1][1].index(lines[20])
+                self.assertTrue(any(ln < u.byte_end < ln + 64 for u in units))
+            for tv in (2, 3):
+                with self.subTest(chunk=bool(chunk), tokenizer_version=tv, op="build"):
+                    enc = _SpyEncoder()
+                    snap = AtlasSnapshot.build_from_sources([*pem, *_v3e_sources()], enc, tokenizer_version=tv, **chunk)
+                    hits = _v4a_payload_hits(enc.unit_inputs, lines)
+                    if tv == 2:
+                        self.assertTrue(hits)  # negative control: v2 encodes raw key bytes
+                        continue
+                    self.assertEqual(hits, [])
+                    self.assertEqual(_v4a_payload_hits(snap._vocab, lines), [])
+                    self.assertEqual(set(snap._vocab) - base_vocab - prose_words, set())
+                if tv == 3:
+                    with self.subTest(chunk=bool(chunk), op="maintain"):
+                        enc = _SpyEncoder()
+                        snap = AtlasSnapshot.build_from_sources(_v3e_sources(), enc, tokenizer_version=3, **chunk)
+                        enc.unit_inputs.clear()
+                        snap.maintain(add_or_edit_sources=pem, encoder=enc, **chunk)
+                        self.assertTrue(enc.unit_inputs)
+                        self.assertEqual(_v4a_payload_hits(enc.unit_inputs, lines), [])
+                        self.assertEqual(set(snap._vocab) - base_vocab - prose_words, set())
+
+    def test_wrapped_credentials_and_mixed_or_wrapped_cards_build_and_maintain(self) -> None:
+        from atlas.chunk import redact_text_v3, tokenize_generic
+
+        leaks = {"json": ('{\n  "api_key":\n    "hunter2secretpw",\n  "region": "east"\n}\n', ("hunter2secretpw",)),
+                 "yaml": ("service:\n  secret:\n    hunter2secretpw\n  owner: ops\n", ("hunter2secretpw",)),
+                 "aligned": ("api_key:      hunter2secretpw\n", ("hunter2secretpw",)),
+                 "blank": ('{\n  "api_key":\n\n    "hunter2secretpw"\n}\n', ("hunter2secretpw",)),
+                 "wrap": ("card on file 4111 1111\n1111 1111 thanks\n", ("4111", "1111")),
+                 "mix": ("card on file 4111-1111 1111-1111 thanks\n", ("4111", "1111"))}
+        for name, (text, pieces) in leaks.items():
+            with self.subTest(text=name):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse(any(p in out for p in pieces), out)
+                self.assertFalse(any(p in t for t in tokenize_generic(text, version=3) for p in pieces))
+        for kept in ("fiscal 2021 2022 2023 2024 totals", "fiscal\n2021\n2022\n2023\n2024\n", "fy 2021 2022\n2023 2024 end",
+                     "rows 12 345\n6789 10\n11 12\n", "dims 1024 2048\n4096 8192\n", "date 2024-01-15 2024-02-15 ok",
+                     "secret:\n  name: vault\n", "secret:\n\n  name: vault\n", "secretary: Jane\n", "phone 555-123-4567\n"):
+            with self.subTest(kept=kept):
+                self.assertEqual(redact_text_v3(kept), kept)
+        srcs = [(f"pay/{n}.md", (_V4A_PAD + " " + t).encode()) for n, (t, _p) in leaks.items()]
+        bad = ("hunter2secretpw", "4111", "1111")
+        for op in ("build", "maintain"):
+            with self.subTest(op=op):
+                enc = _SpyEncoder()
+                if op == "build":
+                    snap = AtlasSnapshot.build_from_sources([*srcs, *_v3e_sources()], enc, tokenizer_version=3, **_V4A_CHUNK)
+                else:
+                    snap = AtlasSnapshot.build_from_sources(_v3e_sources(), enc, tokenizer_version=3, **_V4A_CHUNK)
+                    enc.unit_inputs.clear()
+                    snap.maintain(add_or_edit_sources=srcs, encoder=enc, **_V4A_CHUNK)
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([s for s in bad if any(s in t for t in enc.unit_inputs)], [])
+                self.assertEqual([s for s in bad if any(s in t for t in snap._vocab)], [])
+                self._raw_pointers_exact(snap, dict(srcs))
+
+    def _raw_pointers_exact(self, snap: AtlasSnapshot, raw: dict[str, bytes]) -> None:
+        for uid in sorted(snap.active_ids):
+            p = snap.pointers[uid]
+            if p.source_id in raw:
+                span = raw[p.source_id][p.byte_start:p.byte_end]
+                self.assertEqual(p.sha256, hashlib.sha256(span).hexdigest())
+                self.assertEqual(p.line_start, raw[p.source_id][:p.byte_start].count(b"\n") + 1)
+
+    def test_v3_path_predicate_withholds_ingest_redacted_paths_only_on_v3(self) -> None:
+        from atlas.engine import _secret_like_path
+
+        self.assertFalse(_secret_like_path("keys/ab3d4ef6ghij.md"))  # v2 default: unchanged
+        self.assertFalse(_secret_like_path("keys/ab3d4ef6ghij.md", version=2))
+        self.assertTrue(_secret_like_path("keys/ab3d4ef6ghij.md", version=3))
+        for path in ("atlas/tests/test_v3b_provenance.py", "sec_10k_2024.md", "foo/bar_2025.json",
+                     "src/auth/api_key_loader.py", "sk_learn/metrics.py", "data/2024-01-15/report.md"):
+            with self.subTest(path=path):
+                self.assertFalse(_secret_like_path(path, version=3))
+
+    def test_orient_prose_never_echoes_v3_secret_terms_on_v1_and_v2_pins(self) -> None:
+        for term, secret in (("ab3d4ef6ghij", True), ("quokkamarble", False)):
+            sources = [(f"pay/p{i}.md", f"walrus ledger reconciliation {term} batch{i} note{i}\n".encode())
+                       for i in range(2)] + _v3e_sources()
+            for tv in (1, 2):
+                with self.subTest(term=term, tokenizer_version=tv):
+                    atlas = _v3e_atlas(sources, tokenizer_version=tv)
+                    state = atlas.head().payload
+                    bm25 = atlas._bm25_for(state)
+                    tid = bm25.lookup[term]  # the pin's own tokenization keeps the term
+                    post = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+                    from atlas.engine import _independent_witnesses
+                    self.assertIsNotNone(_independent_witnesses(state, bm25, post))
+                    text = atlas.orient("walrus ledger reconciliation", k=4).orientation_text
+                    self.assertIn("pay/p", text)
+                    if secret:
+                        self.assertNotIn(term, text)
+                    else:
+                        self.assertIn(term, text)  # control: the same slot echoes a benign term
+                    # Hop-2 clue echo (prose + latent_clue), default and evidence-set two-hop paths.
+                    for kw in (dict(sig_2hop=True), dict(sig_2hop=True, evidence_set=True, hybrid_bm25=True)):
+                        res = atlas.orient("walrus ledger reconciliation", k=4, **kw)
+                        dumped = json.dumps(res.to_dict()) + res.orientation_text + str(res.funnel.latent_clue)
+                        if secret:
+                            self.assertNotIn(term, dumped, kw)
+                    if not secret and tv == 2:  # control (v1 pins never form a hop-2 clue)
+                        self.assertIn(term, atlas.orient("walrus ledger reconciliation", k=4, sig_2hop=True).funnel.latent_clue)
+
+    def test_joint_pair_predicate_matches_brute_force(self) -> None:
+        import random
+        from atlas.engine import _joint_pair_exists
+
+        rng = random.Random(5)
+        for trial in range(3000):
+            n = rng.randint(0, 9)
+            c = np.array([rng.randint(0, 2) for _ in range(n)], dtype=np.int64)
+            g = np.array([rng.randint(0, 2) for _ in range(n)], dtype=np.int64)
+            brute = any(c[i] != c[j] and g[i] != g[j] for i in range(n) for j in range(i + 1, n))
+            self.assertEqual(_joint_pair_exists(c, g), brute, (c.tolist(), g.tolist()))
+
+
+def _v4a_build_and_maintain(srcs: list[tuple[str, bytes]], base: list[tuple[str, bytes]], chunk: dict):
+    """Yield `(op, encoder, snapshot)` after ingesting `srcs` by build and by maintain (v3)."""
+    for op in ("build", "maintain"):
+        enc = _SpyEncoder()
+        if op == "build":
+            snap = AtlasSnapshot.build_from_sources([*srcs, *base], enc, tokenizer_version=3, **chunk)
+        else:
+            snap = AtlasSnapshot.build_from_sources(base, enc, tokenizer_version=3, **chunk)
+            enc.unit_inputs.clear()
+            snap.maintain(add_or_edit_sources=srcs, encoder=enc, **chunk)
+        yield op, enc, snap
+
+
+class V4aCommit1cRound2Tests(unittest.TestCase):
+    """Commit 1c Round 2 P1 fixes: whitespace inside unclosed PEM payload lines, whole quoted
+    (multi-word / wrapped) credentials without erasing quoted nested keys, Luhn-gated TSV rows."""
+
+    def test_unclosed_encrypted_pkcs8_with_internal_whitespace_never_reaches_encoder_or_vocab(self) -> None:
+        import base64
+        import random
+
+        b64 = base64.b64encode(random.Random(21).randbytes(600))
+        pieces = [b64[i:i + 16] for i in range(0, len(b64), 16)]  # whitespace-free payload pieces
+        seps = (b" ", b"\t", b"  ", b" \t ")
+        lines = [b"".join(p + (seps[(i + k) % 4] if k < 3 else b"") for k, p in enumerate(pieces[i:i + 4]))
+                 for i in range(0, len(pieces), 4)]
+        head = b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+        prose = b"deployment rotation notes walrusbeacon\n"
+        pem = [("ops/lf.md", prose + head + b"\n" + b"\n".join(lines) + b"\n"),
+               ("ops/crlf.md", prose + head + b"\r\n" + b"\r\n".join(lines) + b"\r\n"),
+               ("ops/json.md", prose + b'{"key": "' + head + b"\\n" + b"\\n".join(lines) + b'\\n", "region": "east"}\n'),
+               ("ops/jcrlf.md", prose + b'{"key": "' + head + b"\\r\\n" + b"\\r\\n".join(lines) + b'"}\n')]
+        allowed = {"deployment", "rotation", "notes", "walrusbeacon", "key", "region", "east"}
+        base = _v3e_sources()
+        base_vocab = set(AtlasSnapshot.build_from_sources(base, HashingEncoder(dim=64), tokenizer_version=3)._vocab)
+        self.assertTrue(_v4a_payload_hits([pem[0][1].decode()], pieces))  # the needles do see raw payload
+        for chunk in (_V4A_CHUNK, {}):
+            enc = _SpyEncoder()
+            AtlasSnapshot.build_from_sources([*pem, *base], enc, tokenizer_version=2, **chunk)
+            self.assertTrue(_v4a_payload_hits(enc.unit_inputs, pieces))  # negative control: v2 encodes the key
+            for op, enc, snap in _v4a_build_and_maintain(pem, base, chunk):
+                with self.subTest(chunk=bool(chunk), op=op):
+                    self.assertTrue(enc.unit_inputs)
+                    self.assertEqual(_v4a_payload_hits(enc.unit_inputs, pieces), [])
+                    self.assertEqual(_v4a_payload_hits(snap._vocab, pieces), [])
+                    self.assertEqual(set(snap._vocab) - base_vocab - allowed, set())
+
+    def test_wrapped_quoted_multiword_credentials_scrubbed_and_quoted_nested_keys_kept(self) -> None:
+        from atlas.chunk import redact_text_v3, tokenize_generic
+
+        words = ("blue", "orchard", "meadow")
+        leaks = {"json": '{\n  "password":\n    "blue orchard meadow",\n  "region": "east"\n}\n',
+                 "wrapped": '"password":\n  "blue orchard meadow"\nowner: ops\n',
+                 "multiline": 'password: "blue orchard\nmeadow"\nowner: ops\n',
+                 "single": "password: 'blue orchard meadow' owner ops\n"}
+        for name, text in leaks.items():
+            with self.subTest(leak=name):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse([w for w in words if w in out], out)
+                self.assertFalse([w for w in words if any(w in t for t in tokenize_generic(text, version=3))])
+        kept = {"quoted": 'secret:\n  "name": "vaultname"\n', "json": '{"secret": {\n  "name": "vaultname"}}\n',
+                "unquoted": "secret:\n  name: vaultname\n"}
+        for name, text in kept.items():
+            with self.subTest(kept=name):
+                self.assertTrue({"name", "vaultname"} <= set(tokenize_generic(text, version=3)))
+        self.assertEqual(redact_text_v3(kept["quoted"]), kept["quoted"])
+        srcs = [(f"cfg/leak_{n}.md", (_V4A_PAD + " " + t).encode()) for n, t in leaks.items()]
+        srcs += [(f"cfg/kept_{n}.md", t.encode()) for n, t in kept.items()]
+        base = [s for s in _v3e_sources() if not any(w.encode() in s[1] for w in words)]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([w for w in words if any(w in t for t in enc.unit_inputs)], [])
+                self.assertEqual([w for w in words if any(w in t for t in snap._vocab)], [])
+                self.assertTrue({"name", "vaultname"} <= set(snap._vocab))
+                hits = {p.source_id for p in Atlas(snap, enc).orient("vaultname", k=8, empty_seed_floor=0.0).pointers}
+                self.assertTrue(hits & {f"cfg/kept_{n}.md" for n in kept}, hits)
+
+    def test_tsv_numeric_rows_kept_but_luhn_tsv_cards_and_spaced_cards_scrubbed(self) -> None:
+        from atlas.chunk import _luhn_ok, redact_text_v3, tokenize_generic
+
+        self.assertFalse(_luhn_ok("1000200030004001"))
+        self.assertFalse(_luhn_ok("4111111111111112"))
+        self.assertTrue(_luhn_ok("4111111111111111") and _luhn_ok("378282246310005"))
+        kept = "metrics 1000\t2000\t3000\t4001 end"
+        self.assertEqual(redact_text_v3(kept), kept)
+        self.assertEqual(tokenize_generic(kept, version=3), ["metrics", "1000", "2000", "3000", "4001", "end"])
+        self.assertEqual(redact_text_v3(kept + "\nnext row label\n"), kept + "\nnext row label\n")
+        scrubbed = ("4111\t1111\t1111\t1111", "3782\t822463\t10005", "2019\t2020\t4111\t1111\t1111\t1111",
+                    "4111 1111 1111 1111", "4111 1111 1111 1112", "2019 2020 2021 2022 4111 1111 1111 1111")
+        for run in scrubbed:
+            with self.subTest(scrubbed=run):
+                text = f"card {run} end"
+                self.assertEqual(redact_text_v3(text), "card " + " " * len(run) + " end")
+                self.assertEqual(tokenize_generic(text, version=3), ["card", "end"])
+        doc = "walrus ledger bridge\n" + kept + "\n" + "\n".join(f"card {r} end" for r in scrubbed) + "\n"
+        frags = ("4111", "1111", "1112", "3782", "822463", "10005")
+        for op, enc, snap in _v4a_build_and_maintain([("pay/tsv.md", doc.encode())], _v3e_sources(), _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([f for f in frags if any(f in t for t in enc.unit_inputs)], [])
+                self.assertEqual([f for f in frags if any(f in t for t in snap._vocab)], [])
+                self.assertTrue({"metrics", "1000", "2000", "3000", "4001"} <= set(snap._vocab))
+
+
+class V4aCommit1cRound3Tests(unittest.TestCase):
+    """Commit 1c Round 3 P1 fixes: unterminated and over-512-char quoted credentials, linear-time
+    unclosed PEM payload scan."""
+
+    WORDS = ("blue", "orchard", "meadow")
+
+    def test_unterminated_and_long_quoted_credentials_never_reach_encoder_or_vocab(self) -> None:
+        from atlas.chunk import redact_text_v3, tokenize_generic
+
+        leaks = {"unterminated": 'password: "blue orchard meadow\nowner: ops\n',
+                 "unterminated_single": "password: 'blue orchard meadow\nowner: ops\n",
+                 "trailing_backslash": 'password: "blue orchard meadow\\\nowner: ops\n',
+                 "long": 'password: "' + "blue " * 104 + 'orchard meadow"\nowner: ops\n',
+                 "long_wrapped": '"password":\n  "' + "blue " * 104 + 'orchard meadow"\nowner: ops\n',
+                 "long_unquoted": "password: " + "blue" * 200 + "orchardmeadow\nowner: ops\n"}
+        for name, text in leaks.items():
+            with self.subTest(leak=name):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse([w for w in self.WORDS if w in out], out[-80:])
+                self.assertTrue(out.endswith("owner: ops\n"), out[-40:])  # next line kept
+                self.assertFalse([w for w in self.WORDS if any(w in t for t in tokenize_generic(text, version=3))])
+        srcs = [(f"cfg/r3_{n}.md", (_V4A_PAD + " " + t).encode()) for n, t in leaks.items()]
+        base = [s for s in _v3e_sources() if not any(w.encode() in s[1] for w in self.WORDS)]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in enc.unit_inputs)], [])
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in snap._vocab)], [])
+                self.assertIn("owner", snap._vocab)
+
+    def test_unclosed_pem_with_adversarial_space_padding_scans_in_linear_time(self) -> None:
+        import time
+        from atlas.chunk import redact_text_v3
+
+        _block, lines = _v4a_pem(b"", 31, n_bytes=120)
+        payload = lines[0].decode()
+        for pad in (" ", "\t"):
+            for brk in ("\n", "\\n"):
+                text = "-----BEGIN PRIVATE KEY-----" + brk + payload + brk + pad * 8000 + "!malformed line\nprose tail\n"
+                with self.subTest(pad=repr(pad), brk=brk):
+                    t0 = time.perf_counter()
+                    out = redact_text_v3(text)
+                    self.assertLess(time.perf_counter() - t0, 0.2)
+                    self.assertEqual(len(out), len(text))
+                    self.assertEqual(_v4a_payload_hits([out], [lines[0]]), [])
+                    self.assertTrue(out.endswith("!malformed line\nprose tail\n"))
+
+
+class V4aCommit1cRound4Tests(unittest.TestCase):
+    """Commit 1c Round 4 P1 fixes: JSON-escaped `\\t` / `\\/` inside unclosed PEM payloads, and
+    unquoted multi-word / YAML-wrapped / YAML-folded credentials."""
+
+    WORDS = ("blue", "figbeacon", "limebeacon")
+    KEPT = {"owner": "password: x\nowner: ops\n", "nested": "secret:\n  name: vaultname\n",
+            "nested_quoted": 'secret:\n  "name": "vaultname"\n'}
+
+    def test_json_escaped_unclosed_encrypted_pem_with_tabs_and_solidus_never_reaches_encoder_or_vocab(self) -> None:
+        import base64
+        import json
+        import random
+        from atlas.chunk import redact_text_v3
+
+        b64 = base64.b64encode(random.Random(41).randbytes(600)).decode()
+        lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+        self.assertTrue(any("/" in ln for ln in lines))
+        body = ["\t" + ln[:32] + "\t" + ln[32:] + "\t" for ln in lines]
+        head = ["-----BEGIN ENCRYPTED PRIVATE KEY-----\t", "Proc-Type:\t4,ENCRYPTED",
+                "\tDEK-Info:\tAES-128-CBC,3F17F5316E2BAC89\t", ""]
+        prose = "deployment rotation notes walrusbeacon\n"
+        pem, texts = [], {}
+        for tag, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            ser = json.dumps({"key": brk.join(head + body) + brk, "region": "east"}).replace("/", "\\/")
+            self.assertIn("\\t", ser)
+            self.assertIn("\\/", ser)
+            texts[tag] = prose + ser + "\n"
+            pem.append((f"ops/json_{tag}.md", texts[tag].encode()))
+        needles = [ln.encode() for ln in lines] + [ln.replace("/", "\\/").encode() for ln in lines]
+        self.assertTrue(_v4a_payload_hits([texts["lf"]], needles))  # the needles do see raw payload
+        for tag, text in texts.items():
+            with self.subTest(redact=tag):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertEqual(_v4a_payload_hits([out], needles), [])
+                self.assertTrue(out.endswith('", "region": "east"}\n'), out[-40:])
+        allowed = {"deployment", "rotation", "notes", "walrusbeacon", "key", "region", "east"}
+        base = _v3e_sources()
+        base_vocab = set(AtlasSnapshot.build_from_sources(base, HashingEncoder(dim=64), tokenizer_version=3)._vocab)
+        for chunk in (_V4A_CHUNK, {}):
+            enc = _SpyEncoder()
+            AtlasSnapshot.build_from_sources([*pem, *base], enc, tokenizer_version=2, **chunk)
+            self.assertTrue(_v4a_payload_hits(enc.unit_inputs, needles))  # negative control: v2 encodes the key
+            for op, enc, snap in _v4a_build_and_maintain(pem, base, chunk):
+                with self.subTest(chunk=bool(chunk), op=op):
+                    self.assertTrue(enc.unit_inputs)
+                    self.assertEqual(_v4a_payload_hits(enc.unit_inputs, needles), [])
+                    self.assertEqual(_v4a_payload_hits(snap._vocab, needles), [])
+                    self.assertEqual(set(snap._vocab) - base_vocab - allowed, set())
+
+    def test_unquoted_multiword_wrapped_and_folded_credentials_scrubbed_and_neighbours_kept(self) -> None:
+        from atlas.chunk import redact_text_v3, tokenize_generic
+
+        run = " ".join(["blue"] * 110)  # > 512 chars before the trailing words
+        leaks = {"unquoted_inline_words": f"password: {run} figbeacon limebeacon\nowner: ops\n",
+                 "unquoted_wrapped_words": f"password:\n  {run} figbeacon limebeacon\nowner: ops\n",
+                 "unquoted_folded": f"password: {run}\n  {run} figbeacon limebeacon\nowner: ops\n",
+                 "unquoted_folded_crlf": f"password: {run}\r\n  {run} figbeacon limebeacon\r\nowner: ops\n",
+                 "indented_folded": f"db:\n  password: {run}\n    figbeacon limebeacon\n  owner: ops\n"}
+        for name, text in leaks.items():
+            with self.subTest(leak=name):
+                self.assertGreater(len(text), 512)
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse([w for w in self.WORDS if w in out], out[-80:])
+                self.assertTrue(out.endswith("owner: ops\n"), out[-40:])
+                self.assertFalse([w for w in self.WORDS if any(w in t for t in tokenize_generic(text, version=3))])
+        for name, text in self.KEPT.items():
+            with self.subTest(kept=name):
+                self.assertTrue(redact_text_v3(text).endswith(text.splitlines(keepends=True)[-1]))
+        for text, kept in (("api_key=v1x, other=ok\n", ", other=ok\n"), ("text api_key=tok123 keepme\n", " keepme\n"),
+                           ("api_key = tok123 keepme\n", " keepme\n")):
+            pre = "text " if text.startswith("text ") else ""
+            self.assertEqual(redact_text_v3(text), pre + " " * (len(text) - len(kept) - len(pre)) + kept)
+        srcs = [(f"cfg/r4_{n}.md", (_V4A_PAD + "\n" + t).encode()) for n, t in leaks.items()]
+        srcs += [(f"cfg/r4_kept_{n}.md", t.encode()) for n, t in self.KEPT.items()]
+        base = [s for s in _v3e_sources() if not any(w.encode() in s[1] for w in self.WORDS)]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in enc.unit_inputs)], [])
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in snap._vocab)], [])
+                self.assertTrue({"owner", "ops", "name", "vaultname"} <= set(snap._vocab))
+                hits = {p.source_id for p in Atlas(snap, enc).orient("vaultname", k=8, empty_seed_floor=0.0).pointers}
+                self.assertTrue(hits & {"cfg/r4_kept_nested.md", "cfg/r4_kept_nested_quoted.md"}, hits)
+
+    def test_assignment_and_escaped_pem_scans_are_linear_through_64k(self) -> None:
+        import time
+        from atlas.chunk import redact_text_v3
+
+        n = 65536
+        texts = {"unquoted": "password: " + "blue " * (n // 5) + "\nowner: ops\n",
+                 "quoted": 'password: "' + "blue " * (n // 5) + '"\nowner: ops\n',
+                 "lines": "password: blue figbeacon\n" * (n // 25),
+                 "nested": "secret:\n  name: vaultname\n" * (n // 26),
+                 "folded": "password: blue\n" + "  blue figbeacon\n" * (n // 17),
+                 "midline": "x api_key=blue " * (n // 15),
+                 "pem_escaped_tabs": "-----BEGIN PRIVATE KEY-----\\n" + "\\t" * (n // 2) + "!malformed\nprose tail\n"}
+        for name, text in texts.items():
+            with self.subTest(case=name):
+                t0 = time.perf_counter()
+                out = redact_text_v3(text)
+                self.assertLess(time.perf_counter() - t0, 1.0)
+                self.assertEqual(len(out), len(text))
+        self.assertTrue(redact_text_v3(texts["pem_escaped_tabs"]).endswith("!malformed\nprose tail\n"))
+
+
+class V4aCommit1cRound5Tests(unittest.TestCase):
+    """Commit 1c Round 5 P1 fixes: JSON `\\uXXXX` whitespace / line-break escapes in unclosed PEM
+    payloads, uncapped YAML-folded credentials, and inline `,` / `;` inside unquoted YAML values."""
+
+    WORDS = ("blue", "orchard", "figbeacon", "limebeacon")
+
+    def test_json_unicode_escaped_whitespace_in_unclosed_encrypted_pem_never_reaches_encoder_or_vocab(self) -> None:
+        import base64
+        import json
+        import random
+        from atlas.chunk import redact_text_v3
+
+        b64 = base64.b64encode(random.Random(51).randbytes(600)).decode()
+        lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+        body = ["\t" + ln[:32] + " " + ln[32:] + "\t" for ln in lines]
+        head = ["-----BEGIN ENCRYPTED PRIVATE KEY-----\t", "Proc-Type:\t4,ENCRYPTED",
+                "\tDEK-Info:\tAES-128-CBC,3F17F5316E2BAC89\t", ""]
+        prose = "deployment rotation notes walrusbeacon\n"
+        pem, texts = [], {}
+        for tag, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            ser = json.dumps({"key": brk.join(head + body) + brk, "region": "east"})
+            ser = ser.replace("\\t", "\\u0009")
+            self.assertIn("\\u0009", ser)
+            self.assertEqual(json.loads(ser)["key"], brk.join(head + body) + brk)  # valid JSON
+            texts[tag] = prose + ser + "\n"
+            pem.append((f"ops/json_u_{tag}.md", texts[tag].encode()))
+        # `redact_text_v3`-level variants: upper-case hex, ` ` / `\u000d`, escaped line breaks.
+        variants = {"upper_hex": ("\\u0009", "\\n"), "space_esc": ("\\u0020", "\\r\\n"),
+                    "cr_esc": ("\\u000D", "\\u000A"), "u_lf": ("\\u0009", "\\u000a"),
+                    "u_crlf": ("\\u0009", "\\u000d\\u000a"), "mixed_r_ulf": ("\\u0009", "\\r\\u000a"),
+                    "mixed_ucr_lf": ("\\u0009", "\\u000D\\n")}
+        for name, (ws, brk) in variants.items():
+            esc_head = ["-----BEGIN ENCRYPTED PRIVATE KEY-----" + ws, "Proc-Type:" + ws + "4,ENCRYPTED",
+                        ws + "DEK-Info:" + ws + "AES-128-CBC,3F17F5316E2BAC89" + ws, ""]
+            esc_body = [ws + ln[:32] + ws + ln[32:] + ws for ln in lines]
+            texts[name] = prose + '{"key": "' + brk.join(esc_head + esc_body) + brk + '", "region": "east"}\n'
+            json.loads(texts[name][len(prose):])
+        needles = [ln.encode() for ln in lines]
+        self.assertTrue(_v4a_payload_hits([texts["lf"]], needles))  # the needles do see raw payload
+        for tag, text in texts.items():
+            with self.subTest(redact=tag):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertEqual(_v4a_payload_hits([out], needles), [])
+                self.assertTrue(out.endswith('", "region": "east"}\n'), out[-40:])
+        allowed = {"deployment", "rotation", "notes", "walrusbeacon", "key", "region", "east"}
+        base = _v3e_sources()
+        base_vocab = set(AtlasSnapshot.build_from_sources(base, HashingEncoder(dim=64), tokenizer_version=3)._vocab)
+        for chunk in (_V4A_CHUNK, {}):
+            enc = _SpyEncoder()
+            AtlasSnapshot.build_from_sources([*pem, *base], enc, tokenizer_version=2, **chunk)
+            self.assertTrue(_v4a_payload_hits(enc.unit_inputs, needles))  # negative control: v2 encodes the key
+            for op, enc, snap in _v4a_build_and_maintain(pem, base, chunk):
+                with self.subTest(chunk=bool(chunk), op=op):
+                    self.assertTrue(enc.unit_inputs)
+                    self.assertEqual(_v4a_payload_hits(enc.unit_inputs, needles), [])
+                    self.assertEqual(_v4a_payload_hits(snap._vocab, needles), [])
+                    self.assertEqual(set(snap._vocab) - base_vocab - allowed, set())
+
+    def test_uncapped_folded_and_inline_comma_unquoted_credentials_scrubbed_and_neighbours_kept(self) -> None:
+        import time
+        from atlas.chunk import redact_text_v3, tokenize_generic
+
+        fold = ["  blue"] * 24
+        fold[16], fold[19] = "  figbeacon", "  limebeacon"  # continuation lines 17 and 20
+        leaks = {"folded_20": "password: blue\n" + "\n".join(fold) + "\nowner: ops\n",
+                 "folded_20_crlf": "password: blue\r\n" + "\r\n".join(fold) + "\r\nowner: ops\n",
+                 "wrapped_folded_20": "password:\n" + "\n".join(fold) + "\nowner: ops\n",
+                 "inline_comma": "password: blue, orchard, figbeacon\nowner: ops\n",
+                 "inline_semicolon": "password: blue; orchard; figbeacon\nowner: ops\n",
+                 "inline_comma_then_key": "password: blue, orchard, figbeacon, owner: ops\n",
+                 "wrapped_comma": "password:\n  blue, orchard, figbeacon\nowner: ops\n",
+                 "folded_comma": "password: blue\n  orchard, figbeacon, limebeacon\nowner: ops\n"}
+        for name, text in leaks.items():
+            with self.subTest(leak=name):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse([w for w in self.WORDS if w in out], out[-80:])
+                self.assertTrue(out.endswith("owner: ops\n"), out[-40:])
+                self.assertFalse([w for w in self.WORDS if any(w in t for t in tokenize_generic(text, version=3))])
+        kept = {"api_key: tok, owner: ops\n": ", owner: ops\n", "api_key: tok; owner: ops\n": "; owner: ops\n",
+                "api_key: tok, owner = ops\n": ", owner = ops\n",
+                "api_key = tok years 2021 2022 2023 2024\n": " years 2021 2022 2023 2024\n",
+                "api_key=v1x, other=ok\n": ", other=ok\n"}
+        for text, tail in kept.items():
+            with self.subTest(kept=text):
+                self.assertEqual(redact_text_v3(text), " " * (len(text) - len(tail)) + tail)
+        # `owner=ops` (no blank after `=`) does not open a mapping under `_opens_mapping_v3`: scrubbed.
+        self.assertNotIn("owner", redact_text_v3("api_key: tok; owner=ops\n"))
+        for text in ("password: x\nowner: ops\n", "secret:\n  name: vaultname\n", 'secret:\n  "name": "vaultname"\n'):
+            with self.subTest(kept=text):
+                self.assertTrue(redact_text_v3(text).endswith(text.splitlines(keepends=True)[-1]))
+        n = 10000
+        timed = {"folded_10k": "password: blue\n" + "  blue figbeacon\n" * n + "owner: ops\n",
+                 "folded_10k_keys": "password: blue\n" + "  secret:x\n" * n + "owner: ops\n",
+                 "commas": "password: " + "a," * (4 * n) + " b\nowner: ops\n",
+                 "semicolon_runs": "password: " + "a;" * (4 * n) + "\nowner: ops\n",
+                 "comma_lines": "password: a, b, c\n" * n}
+        for name, text in timed.items():
+            with self.subTest(timed=name):
+                t0 = time.perf_counter()
+                out = redact_text_v3(text)
+                self.assertLess(time.perf_counter() - t0, 1.0)
+                self.assertEqual(len(out), len(text))
+                self.assertNotIn("figbeacon", out)
+        self.assertTrue(redact_text_v3(timed["folded_10k"]).endswith("\nowner: ops\n"))
+        srcs = [(f"cfg/r5_{n}.md", (_V4A_PAD + "\n" + t).encode()) for n, t in leaks.items()]
+        srcs.append(("cfg/r5_kept_inline.md", b"api_key: tok, owner: ops\nsecret:\n  name: vaultname\n"))
+        base = [s for s in _v3e_sources() if not any(w.encode() in s[1] for w in self.WORDS)]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in enc.unit_inputs)], [])
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in snap._vocab)], [])
+                self.assertTrue({"owner", "ops", "name", "vaultname"} <= set(snap._vocab))
+
+
+class V4aCommit1cRound6Tests(unittest.TestCase):
+    """Commit 1c Round 6 P1 fixes: JSON `\\u0020`-escaped spaces inside PEM BEGIN / END boundaries,
+    and segment-wise `,` / `;` handling on wrapped and folded continuation lines."""
+
+    WORDS = ("orchard", "figbeacon")
+    PEM_LEAKS = ("Proc-Type", "DEK-Info", "encrypted")
+
+    def test_json_u0020_escaped_pem_boundaries_never_reach_encoder_or_vocab_build_and_maintain(self) -> None:
+        import base64
+        import json
+        import random
+        from atlas.chunk import _PEM_BEGIN_RE_V3, _PEM_END_RE_V3, redact_text_v3
+
+        sp = "\\u0020"
+        for label in ("PRIVATE", "ENCRYPTED PRIVATE", "RSA PRIVATE"):
+            for kw in ("BEGIN", "END"):
+                rx = _PEM_BEGIN_RE_V3 if kw == "BEGIN" else _PEM_END_RE_V3
+                for s in (" ", sp, "\\U0020"):
+                    with self.subTest(label=label, kw=kw, sp=s):
+                        self.assertTrue(rx.fullmatch(f"-----{kw}{s}{label.replace(' ', s)}{s}KEY-----"))
+        b64 = base64.b64encode(random.Random(61).randbytes(600)).decode()
+        lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+        head = ["-----BEGIN ENCRYPTED PRIVATE KEY-----", "Proc-Type: 4,ENCRYPTED",
+                "DEK-Info: AES-128-CBC,3F17F5316E2BAC89", ""]
+        foot = "-----END ENCRYPTED PRIVATE KEY-----"
+        prose = "deployment rotation notes walrusbeacon\n"
+        texts, pem = {}, []
+        for tag, block in (("closed", head + lines + [foot]), ("unclosed", head + lines)):
+            ser = json.dumps({"key": "\n".join(block) + "\n", "region": "east"})
+            for b in (head[0], foot):  # JSON-escape every boundary space: still valid JSON
+                ser = ser.replace(b, b.replace(" ", sp))
+            self.assertNotIn("PRIVATE KEY-----", ser)
+            self.assertEqual(json.loads(ser)["key"], "\n".join(block) + "\n")
+            texts[tag] = prose + ser + "\n"
+            pem.append((f"ops/json_u0020_{tag}.md", texts[tag].encode()))
+        needles = [ln.encode() for ln in lines]
+        self.assertTrue(_v4a_payload_hits([texts["closed"]], needles))
+        for tag, text in texts.items():
+            with self.subTest(redact=tag):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertEqual(_v4a_payload_hits([out], needles), [])
+                self.assertFalse([w for w in self.PEM_LEAKS if w.lower() in out.lower()], out)
+                self.assertTrue(out.endswith('", "region": "east"}\n'), out[-40:])
+        base = [s for s in _v3e_sources() if not any(w.lower().encode() in s[1].lower() for w in self.PEM_LEAKS)]
+        for op, enc, snap in _v4a_build_and_maintain(pem, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual(_v4a_payload_hits(enc.unit_inputs, needles), [])
+                self.assertEqual(_v4a_payload_hits(snap._vocab, needles), [])
+                for w in self.PEM_LEAKS:
+                    self.assertFalse([t for t in enc.unit_inputs if w.lower() in t.lower()], w)
+                    self.assertFalse([t for t in snap._vocab if w.lower() in t.lower()], w)
+
+    def test_wrapped_and_folded_lines_split_at_mapping_segment_build_and_maintain(self) -> None:
+        from atlas.chunk import redact_text_v3
+
+        fold = ["  blue"] * 24
+        fold[23] = "  orchard, figbeacon, owner: ops"  # continuation line 24
+        leaks = {"wrapped": ("password:\n  orchard, owner: ops\n", ", owner: ops\n"),
+                 "wrapped_words": ("password:\n  orchard figbeacon, owner: ops\n", ", owner: ops\n"),
+                 "folded_24": ("password: blue\n" + "\n".join(fold) + "\n", ", owner: ops\n"),
+                 "folded_24_crlf": ("password: blue\r\n" + "\r\n".join(fold) + "\r\n", ", owner: ops\r\n"),
+                 "folded_semicolon": ("password: blue\n  orchard; figbeacon; owner: ops\n", "; owner: ops\n")}
+        for name, (text, tail) in leaks.items():
+            with self.subTest(leak=name):
+                out = redact_text_v3(text)
+                self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+                self.assertFalse([w for w in self.WORDS if w in out], out[-80:])
+                self.assertTrue(out.endswith(tail), out[-40:])
+        for text in ("secret:\n  name: vaultname\n", 'secret:\n  "name": "vaultname"\n',
+                     "password: blue\n  name: vaultname\n", 'password: blue\n  "name": "vaultname"\n'):
+            with self.subTest(kept=text):
+                self.assertTrue(redact_text_v3(text).endswith(text.splitlines(keepends=True)[-1]))
+        srcs = [(f"cfg/r6_{n}.md", (_V4A_PAD + "\n" + t).encode()) for n, (t, _) in leaks.items()]
+        srcs.append(("cfg/r6_kept.md", b'secret:\n  name: vaultname\nsecret:\n  "name": "vaultname"\n'))
+        base = [s for s in _v3e_sources() if not any(w.encode() in s[1] for w in self.WORDS)]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, base, _V4A_CHUNK):
+            with self.subTest(op=op):
+                self.assertTrue(enc.unit_inputs)
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in enc.unit_inputs)], [])
+                self.assertEqual([w for w in self.WORDS if any(w in t for t in snap._vocab)], [])
+                self.assertTrue({"owner", "ops", "name", "vaultname"} <= set(snap._vocab))
 
 
 if __name__ == "__main__":
