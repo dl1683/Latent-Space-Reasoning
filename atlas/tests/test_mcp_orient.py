@@ -2157,6 +2157,9 @@ class _TcpDaemonBase(unittest.TestCase):
         self.assertGreater(ready["warm_startup_ms"], 0)
         # generation binding: the daemon reports the in-memory digest of the exact snapshot it loaded
         self.assertEqual(ready["snapshot_sha256"], mcp_orient.snapshot_content_digest(atlas.snapshot))
+        # ...and the exact manifest bytes that load was parsed from (A->B->A swaps stay detectable)
+        self.assertEqual(ready["loaded_manifest_sha256"],
+                         hashlib.sha256((self.tmp / "idx" / "manifest.json").read_bytes()).hexdigest())
         self.assertEqual((ready["epoch_id"], ready["data_version"]),
                          (atlas.snapshot.epoch_id, atlas.snapshot.data_version))
         self.port = ready["port"]
@@ -2552,14 +2555,14 @@ class McpDefaultsTests(unittest.TestCase):
 class TailLiftAndBitterLessonTests(unittest.TestCase):
     """Covers tail_lift BM25F fusion, rare-anchor 2-hop, uncovered_terms, and zero-prescription MCP mode."""
 
-    def _build_atlas(self, files: dict[str, bytes]) -> Atlas:
+    def _build_atlas(self, files: dict[str, bytes], *, tokenizer_version: int = 2) -> Atlas:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, raw in files.items():
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(raw)
-            return Atlas.build_directory(root, encoder=HashingEncoder(dim=256))
+            return Atlas.build_directory(root, encoder=HashingEncoder(dim=256), tokenizer_version=tokenizer_version)
 
     def _hot_atlas(self, terms: list[str], decoys: int = 0) -> Atlas:
         encoder = HashingEncoder(dim=64)
@@ -2615,13 +2618,16 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         files["rev/helios_2026.md"] = (common + "External exports for HeliosZeta are PROHIBITED ($0).\n").encode()
         atlas = self._build_atlas(files)
 
+        # Hop-2 mechanism in isolation: the Cad21 set-cover fill (default on) is a separate selector.
         res_no2 = atlas.orient(
             "What settlement throughput applies to Project AlphaX9?",
             k=4, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=False, max_per_source=1, fusion_mode="tail_lift",
+            diversify_cad21=False,
         )
         res2 = atlas.orient(
             "What settlement throughput applies to Project AlphaX9?",
             k=4, steps=0, evidence_set=True, hybrid_bm25=True, sig_2hop=True, max_per_source=1, fusion_mode="tail_lift",
+            diversify_cad21=False,
         )
         self.assertIn("registry/alpha.md", {p.source_id for p in res2.pointers})
         self.assertIn("rules/kestrel.md", {p.source_id for p in res2.pointers})
@@ -3237,9 +3243,9 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 f"seedquartz dense decoy {i} with unrelated terminology_{i}.\n"
             ).encode()
         atlas = self._build_atlas(files)
-        res = atlas.orient(
+        res = atlas.orient(  # Hop-2 mechanism in isolation (Cad21 fill off)
             "seedquartz", k=4, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
-            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8,
+            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8, diversify_cad21=False,
         )
         clue = (res.funnel.latent_clue or "").lower()
         self.assertIn("bridgefalcon", clue)
@@ -3476,13 +3482,13 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             f"Bm25Only99 quiet ledger notation line {i:02d} with separate target prose.\n"
             for i in range(1, 70)
         ]
-        atlas = self._build_atlas({
+        atlas = self._build_atlas({  # v1 fixture: its 2-digit line numbers stay out of BM25 length
             "aaa/target.md": "".join(hot_lines).encode(),
             "zzz/other.md": (
                 b"Bm25Only99 supplies independent secondary evidence with many additional words "
                 b"to weaken its lexical rank.\n"
             ),
-        })
+        }, tokenizer_version=1)
         state = atlas.head().payload
         target_positions = [
             p for p, u in enumerate(state.active_ids)
@@ -3912,7 +3918,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(bm25, "path_postings", path_postings(bm25.path_postings)))
             if not expand:  # toggles ONLY subquery rare-term expansion; pool/scores/facets/fill unchanged
                 stack.enter_context(mock.patch.object(
-                    engine_mod, "_rare_reserve_terms", side_effect=lambda q, s=(): whole_only(q, ())))
+                    engine_mod, "_rare_reserve_terms", side_effect=lambda q, s=(), v=1: whole_only(q, (), v)))
             return atlas.orient(self._RARE_QUERY, subqueries=self._RARE_SUBS, k=k, evidence_set=True,
                                 hybrid_bm25=True, fusion_mode="tail_lift", max_per_source=1)
 
@@ -3953,7 +3959,8 @@ class V3dChannelAndContractTests(unittest.TestCase):
 
         self._rare_run(atlas, 8, path_postings=_Spy)
         self.assertEqual({key for key, n in recorded if n == 0},  # dense-reserve path exclusion: get(term)
-                         {"alpha", "storage", "policy"})  # unchanged: whole query only
+                         {"alpha", "storage", "policy", "beta", "deployment", "zircon77",  # whole query AND
+                          "gamma", "rollout", "pathquartz88"})  # every subquery (scrubbed canonical terms)
         self.assertTrue({"zircon77", "pathquartz88"} <= {key for key, n in recorded if n == 1})  # rare reserve
 
         atlas.maintain(withdraw_sources=["w/body.md"])
@@ -4130,6 +4137,495 @@ class V3eDenseCacheTests(unittest.TestCase):
         _, _, counts = self._orient(atlas, "refund policy approval", dict(evidence_set=True, hybrid_bm25=True,
                                                                          lexical_only=True))
         self.assertEqual(sum(counts.values()), 0)
+
+    def _cad21_spy(self) -> list[int]:
+        """Counts `cand_term_matrix` builds (built strictly behind the Cad21 structural gate)."""
+        from atlas.engine import _BinaryBM25
+
+        calls: list[int] = []
+        real = _BinaryBM25.cand_term_matrix
+        patcher = mock.patch.object(_BinaryBM25, "cand_term_matrix", autospec=True,
+                                    side_effect=lambda *a, **kw: (calls.append(1), real(*a, **kw))[1])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_active_cad21_and_non_residual_anchor_keep_one_gemv_per_vector(self) -> None:
+        from atlas.engine import _EnginePinState
+
+        atlas = self._atlas()
+        calls = self._cad21_spy()
+        real_center = _EnginePinState.center_vector
+        real_ev = Atlas._evidence_once
+        foreign = HashingEncoder(dim=64).encode_queries(["walrus ledger routing escalation"])[0]
+
+        def non_residual(self_, *a, **kw):  # a whole-query anchor that is NOT any facet / residual row
+            return real_ev(self_, *a, **{**kw, "q_anchor": foreign, "residual": False})
+
+        for anchor in ("default", "non_residual"):
+            for qn, q, extra in (self.QUERIES[0], self.QUERIES[3]):
+                for cn, kw in self.CONFIGS[4:]:
+                    with self.subTest(anchor=anchor, query=qn, config=cn), contextlib.ExitStack() as stack:
+                        if anchor == "non_residual":
+                            stack.enter_context(mock.patch.object(Atlas, "_evidence_once", autospec=True,
+                                                                  side_effect=non_residual))
+                        calls.clear()
+                        cached, cached_hex, counts = self._orient(atlas, q, {**kw, **extra})
+                        self.assertEqual(len(calls), 1, "Cad21 is active on a single-facet hybrid tail_lift call")
+                        self.assertEqual(max(counts.values()), 1, "one Z @ q_cent per distinct vector")
+                        if anchor == "non_residual":
+                            state = atlas.head().payload
+                            self.assertEqual(counts[real_center(state, foreign).tobytes()], 1)  # a cache miss, once
+                        with mock.patch.object(_EnginePinState, "center_vector", autospec=True,
+                                               side_effect=lambda st, x: real_center(st, x).view(_FreshKeyVector)):
+                            ref, ref_hex, _ = self._orient(atlas, q, {**kw, **extra})
+                        self.assertEqual(cached_hex, ref_hex)
+                        self.assertEqual(cached, ref)
+
+    def test_cad21_pin_retry_rebuilds_its_term_matrix_on_the_new_pin(self) -> None:
+        for anchor in ("default", "non_residual"):
+            with self.subTest(anchor=anchor):
+                self._pin_retry(anchor)
+            self.doCleanups()  # unpatch before the next anchor mode re-patches the same attributes
+
+    def _pin_retry(self, anchor: str) -> None:
+        atlas = self._atlas()
+        calls = self._cad21_spy()
+        real = Atlas._orient_once
+        seen: list[int] = []
+        kw = dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")
+        if anchor == "non_residual":  # a whole-query anchor that is NOT any facet / residual row
+            foreign = HashingEncoder(dim=64).encode_queries(["walrus ledger routing escalation"])[0]
+            real_ev = Atlas._evidence_once
+            patcher = mock.patch.object(Atlas, "_evidence_once", autospec=True, side_effect=lambda s_, *a, **k: real_ev(
+                s_, *a, **{**k, "q_anchor": foreign, "residual": False}))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def spy(self_, query, q_raw, state, **okw):
+            seen.append(id(state))
+            if len(seen) == 1:
+                t = threading.Thread(target=lambda: atlas.maintain(
+                    add_or_edit_sources=[("late/refund_late.md", b"refund policy approval manager late entry\n")]))
+                t.start()
+                t.join(30)
+                self.assertFalse(t.is_alive())
+            self.assertFalse(okw["precomputed_dense"].flags.writeable)
+            return real(self_, query, q_raw, state, **okw)
+
+        with mock.patch.object(Atlas, "_orient_once", autospec=True, side_effect=spy):
+            res = atlas.orient("refund policy approval manager", k=8, **kw)
+        self.assertEqual(len(set(seen)), 2)
+        self.assertEqual(len(calls), 2)  # one Cad21 term matrix per attempt, never reused across pins
+        self.assertFalse(res.partial)
+        fresh = atlas.orient("refund policy approval manager", k=8, **kw)
+        self.assertEqual(_strip_timing(res.to_dict()), _strip_timing(fresh.to_dict()))
+        self.assertIn("late/refund_late.md", {p.source_id for p in res.pointers})
+
+
+_V3E_SECRET_TEXTS = (  # every Rev 13 custody fixture
+    "note(ref_4111111111111111european)", "note(ref.4111.1111.1111.1111usd2)", "note(ref.v4111.1111.1111.1111)",
+    "note(ref.4111.1111.1111.1111usd)", "note(ref_4111-1111-1111-1111)", "note(ref.4111.1111.1111.1111)",
+    "note(ref.4111--1111-1111-1111)", "note(ref_4111_1111_1111_1111)", "note(api-4111-1111-1111-1111)",
+    "v4111.1111.1111.1111", "note(ref:4111-1111-1111-1111)", "note(3141.2718.1618.1414)", "note(api-keysecret)",
+    "note(sk-live-abc123)", "apikey123", "123,456,789,012", "deadbeefcafebabe", "qzvwxkjhgfdsamnbtr",
+    "qawesirutyopldfghjcvbnzm",
+)
+_V3E_SECRET_PIECES = ("4111", "1111", "3141", "2718", "1618", "1414", "keysecret", "abc123", "apikey", "456,789",
+                      "deadbeef", "cafebabe", "qzvwxkjhgfdsamnbtr", "qawesirutyopldfghjcvbnzm", "european", "usd")
+
+
+class V3eCad21ServingTests(unittest.TestCase):
+    """Rev 13 Item 2: Cad21 gate/order/fallback, CLI -> server -> backend -> pin switch, receipt stamping."""
+
+    KW = dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")
+
+    def _atlas(self) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=V3eDenseCacheTests._sources(None), rotate_epoch=True)
+        return atlas
+
+    def _spy_matrix(self) -> list[int]:
+        return V3eDenseCacheTests._cad21_spy(self)
+
+    def test_structural_gate(self) -> None:
+        atlas = self._atlas()
+        calls = self._spy_matrix()
+        q = "refund policy approval manager"
+        for label, query, kw, want in (
+            ("active", q, dict(self.KW, k=8), 1),
+            ("k=4 boundary", q, dict(self.KW, k=4), 1),
+            ("switched off", q, dict(self.KW, k=8, diversify_cad21=False), 0),
+            ("k<4", q, dict(self.KW, k=3), 0),
+            ("rrf fusion", q, dict(evidence_set=True, hybrid_bm25=True, k=8), 0),
+            ("no hybrid", q, dict(evidence_set=True, fusion_mode="tail_lift", k=8), 0),
+            ("lexical only", q, dict(self.KW, k=8, lexical_only=True), 0),
+            ("subqueries", q, dict(self.KW, k=8, subqueries=["walrus ledger"]), 0),
+            ("auto-split facets", "refund policy approval; walrus ledger routing", dict(self.KW, k=8), 0),
+        ):
+            with self.subTest(case=label):
+                calls.clear()
+                atlas.orient(query, **kw)
+                self.assertEqual(len(calls), want)
+
+    def test_top2_order_coverage_decay_and_switch_effect(self) -> None:
+        import numpy as np
+
+        from atlas import engine as engine_mod
+
+        atlas = self._atlas()
+        changed = False
+        for q in ("refund policy approval manager", "walrus ledger routing escalation",
+                  "incident priority escalation quokka", "budget deadline zephyr w12"):
+            ws: list[np.ndarray] = []
+            real = engine_mod._bm25f_weighted
+            with self.subTest(query=q), mock.patch.object(
+                    engine_mod, "_bm25f_weighted",
+                    side_effect=lambda cb, cp, h, w, **kw: (ws.append(np.array(w)), real(cb, cp, h, w, **kw))[1]):
+                on = atlas.orient(q, k=8, **self.KW)
+            off = atlas.orient(q, k=8, diversify_cad21=False, **self.KW)
+            on_ids, off_ids = [p.unit_id for p in on.pointers], [p.unit_id for p in off.pointers]
+            changed = changed or on_ids != off_ids
+            # Emitted order: admitted Top-2 by (-total, u), then interleaved admission order (no hop-2 here).
+            self.assertNotIn("hop2", on.pointer_roles)
+            key = [(-s, u) for s, u in zip(on.pointer_scores, on_ids)]
+            self.assertEqual(key[:2], sorted(key[:2]))
+            self.assertEqual(off_ids, [u for _, u in sorted((-s, u) for s, u in zip(off.pointer_scores, off_ids))])
+            self.assertEqual(on_ids[0], off_ids[0])  # the facet winner is untouched by the selector
+            self.assertTrue(set(on_ids[:2]) <= set(off_ids))  # Top-2 = facet winner + pooled reference
+            # Labels describe the unit, never the selector that admitted it.
+            off_meta = {u: (r, ln) for u, r, ln in zip(off_ids, off.pointer_roles, off.pointer_lanes)}
+            for u, r, ln in zip(on_ids, on.pointer_roles, on.pointer_lanes):
+                if u in off_meta:
+                    self.assertEqual((r, ln), off_meta[u])
+            # Decayed weights: max(floor, gamma ** coverage), coverage already counts the admitted Top-2,
+            # and coverage only grows across the shared cadence.
+            self.assertTrue(ws)
+            allowed = {max(0.05, 0.25 ** c) for c in range(64)}
+            self.assertTrue(np.any(ws[0] < 1.0))
+            for w in ws:
+                self.assertTrue(all(float(x) in allowed for x in w))
+            for w0, w1 in zip(ws, ws[1:]):
+                self.assertTrue(np.all(w1 <= w0))
+        self.assertTrue(changed, "Cad21 must change selection or order on at least one real query")
+
+    def test_exhausted_decayed_pick_falls_back_to_pooled_fill(self) -> None:
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=[
+            (f"d/doc{i}.md", f"refund policy approval line {i}\nmanager note {i}\n".encode()) for i in range(6)
+        ], rotate_epoch=True)
+        for extra in ({}, {"max_per_source": 1}):
+            with self.subTest(**extra):
+                on = atlas.orient("refund policy approval manager", k=8, **self.KW, **extra)
+                off = atlas.orient("refund policy approval manager", k=8, diversify_cad21=False, **self.KW, **extra)
+                self.assertEqual(len(on.pointers), 6)  # every unit admitted: no shortfall from an empty pick
+                self.assertEqual({p.unit_id for p in on.pointers}, {p.unit_id for p in off.pointers})
+                self.assertFalse(on.partial)
+
+    def test_cli_server_backend_and_pin_callback_switch(self) -> None:
+        ap = mcp_orient._build_parser()
+        self.assertFalse(ap.parse_args(["--index", "x"]).no_diversify_cad21)
+        self.assertTrue(ap.parse_args(["--index", "x", "--no-diversify-cad21"]).no_diversify_cad21)
+        atlas = self._atlas()
+        server_kw = dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")
+        self.assertTrue(OrientServer(atlas, **server_kw).backend.diversify_cad21)
+        self.assertTrue(AtlasBackend(atlas).diversify_cad21)
+        seen: list[bool] = []
+        real_ev = Atlas._evidence_once
+
+        def spy(self_, *a, **kw):
+            seen.append(kw["diversify_cad21"])
+            return real_ev(self_, *a, **kw)
+
+        call = {"query": "refund policy approval manager", "k": 8}
+        for flag in (True, False):
+            server = OrientServer(atlas, diversify_cad21=flag, **server_kw)
+            self.assertIs(server.backend.diversify_cad21, flag)
+            seen.clear()
+            with mock.patch.object(Atlas, "_evidence_once", autospec=True, side_effect=spy):
+                self.assertFalse(server.call_orient(call)["isError"])
+            self.assertEqual(seen, [flag])  # reaches `_evidence_once` inside the pinned read callback
+        # End to end: the stdio CLI with/without the flag matches the in-process server pointers.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        atlas.save(tmp / "idx")
+        loaded = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "atlas_orient", "arguments": call}}
+        got = {}
+        for flag in (True, False):
+            extra = [] if flag else ["--no-diversify-cad21"]
+            proc = subprocess.run(
+                [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", str(tmp / "idx"), "--encoder", "hash",
+                 "--evidence-set", "--hybrid-bm25", "--fusion-mode", "tail_lift", *extra],
+                input=json.dumps(req) + "\n", capture_output=True, text=True, encoding="utf-8", cwd=REPO_ROOT,
+                env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            reply = json.loads(proc.stdout.splitlines()[0])["result"]
+            got[flag] = [p["unit_id"] for p in reply["structuredContent"]["pointers"]]
+            ref = OrientServer(loaded, diversify_cad21=flag, **server_kw).call_orient(call)["structuredContent"]
+            self.assertEqual(got[flag], [p["unit_id"] for p in ref["pointers"]])
+        self.assertNotEqual(got[True], got[False])
+
+    def test_receipt_rows_stamp_the_accepted_pins_manifest(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        writer = self._atlas()
+        writer.save(tmp / "idx")
+        sha_a = hashlib.sha256((tmp / "idx" / "manifest.json").read_bytes()).hexdigest()
+        reader = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        server = OrientServer(reader, receipt_path=tmp / "receipts.jsonl", run_id="v3e-receipts", **self.KW)
+        call = {"query": "refund policy approval manager", "k": 4}
+        self.assertFalse(server.call_orient(call)["isError"])
+        writer.maintain(add_or_edit_sources=[("late/new.md", b"refund policy late addition\n")])
+        writer.save(tmp / "idx")
+        sha_b = hashlib.sha256((tmp / "idx" / "manifest.json").read_bytes()).hexdigest()
+        self.assertNotEqual(sha_a, sha_b)
+        self.assertTrue(reader.refresh(tmp / "idx"))
+        self.assertFalse(server.call_orient(call)["isError"])
+        rows = [json.loads(ln) for ln in (tmp / "receipts.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["loaded_manifest_sha256"] for r in rows], [sha_a, sha_b])
+        self.assertTrue(all(r["pin_identity"].startswith("epoch:") for r in rows))
+        unsaved = OrientServer(self._atlas(), receipt_path=tmp / "mem.jsonl", run_id="v3e-mem", **self.KW)
+        unsaved.call_orient(call)
+        row = json.loads((tmp / "mem.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertIsNone(row["loaded_manifest_sha256"])  # never loaded from disk: no manifest to bind
+
+    def test_maintain_persist_dir_receipts_stamp_the_new_committed_manifest(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._atlas().save(tmp / "idx")
+        sha_a = hashlib.sha256((tmp / "idx" / "manifest.json").read_bytes()).hexdigest()
+        atlas = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        server = OrientServer(atlas, receipt_path=tmp / "receipts.jsonl", run_id="v3e-persist", **self.KW)
+        call = {"query": "refund policy approval manager", "k": 4}
+        self.assertFalse(server.call_orient(call)["isError"])
+        atlas.maintain(add_or_edit_sources=[("late/new.md", b"refund policy late addition\n")],
+                       persist_dir=tmp / "idx")
+        sha_b = hashlib.sha256((tmp / "idx" / "manifest.json").read_bytes()).hexdigest()
+        self.assertNotEqual(sha_a, sha_b)
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, sha_b)  # never the pre-save digest
+        self.assertFalse(server.call_orient(call)["isError"])
+        atlas.maintain(add_or_edit_sources=[("late/mem.md", b"refund policy memory only\n")])
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")  # in-memory: no manifest to bind
+        resp = server.call_orient(call)  # disk-backed: the unpersisted pin is never released
+        self.assertEqual(resp["structuredContent"]["pointers"], [])
+        self.assertTrue(resp["structuredContent"]["partial"])
+        rows = [json.loads(ln) for ln in (tmp / "receipts.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r.get("loaded_manifest_sha256") for r in rows], [sha_a, sha_b, None])
+        self.assertEqual((rows[2]["event"], rows[2]["abort_reason"]), ("stale_aborted", "unpersisted_pin"))
+
+    def test_disk_backed_server_refuses_an_unpersisted_in_memory_pin(self) -> None:
+        # Codex probe: fixed disk token + in-memory maintain() -> the disk token still matches, but
+        # the accepted pin carries an empty manifest digest; nothing from it may be emitted.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._atlas().save(tmp / "idx")
+        token = (tmp / "idx" / "manifest.json").read_bytes()
+        atlas = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=[("late/unpersisted.md", b"refund policy quokkazephyr pointer\n")])
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")
+        self.assertEqual((tmp / "idx" / "manifest.json").read_bytes(), token)  # disk token unchanged
+        query = {"query": "refund policy quokkazephyr", "k": 4}
+        for bitter in (False, True):
+            with self.subTest(bitter_lesson=bitter):
+                server = OrientServer(atlas, receipt_path=tmp / f"r{bitter}.jsonl", run_id="unpersisted",
+                                      bitter_lesson=bitter, include_structured_content=True, **self.KW)
+                self.assertIsNotNone(server._index_dir)
+                with mock.patch.object(server.backend, "orient", wraps=server.backend.orient) as spy:
+                    resp = server.call_orient(query)
+                self.assertEqual(spy.call_count, 1)  # fail closed at once: a retry routes on the same pin
+                self.assertEqual(resp["structuredContent"]["pointers"], [])
+                self.assertNotIn("late/unpersisted.md", json.dumps(resp))
+                row = json.loads((tmp / f"r{bitter}.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual((row["event"], row["abort_reason"]), ("stale_aborted", "unpersisted_pin"))
+        # A pin whose digest names a DIFFERENT manifest than the checked disk bytes also fails closed.
+        fresh = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        object.__setattr__(fresh.head().payload, "loaded_manifest_sha256", "0" * 64)
+        server = OrientServer(fresh, receipt_path=tmp / "mm.jsonl", run_id="mismatch", **self.KW)
+        self.assertEqual(server.call_orient({"query": "refund policy", "k": 4})["structuredContent"]["pointers"], [])
+        row = json.loads((tmp / "mm.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["abort_reason"], "pin_manifest_mismatch")
+        # Persisting the same change (Atlas.save stamps the head) makes the pin servable again.
+        atlas.save(tmp / "idx")
+        resp = OrientServer(atlas, **self.KW).call_orient(query)
+        self.assertIn("late/unpersisted.md", [p["source_id"] for p in resp["structuredContent"]["pointers"]])
+
+    def test_save_then_serve_stamps_the_head_and_serves_from_disk(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        atlas = self._atlas()
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")
+        atlas.save(tmp / "idx")
+        sha = hashlib.sha256((tmp / "idx" / "manifest.json").read_bytes()).hexdigest()
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, sha)
+        server = OrientServer(atlas, index_dir=tmp / "idx", receipt_path=tmp / "r.jsonl", run_id="saved", **self.KW)
+        self.assertTrue(server.call_orient({"query": "refund policy approval manager", "k": 4})
+                        ["structuredContent"]["pointers"])
+        row = json.loads((tmp / "r.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["loaded_manifest_sha256"], sha)
+        # Exporting the same Atlas to a second directory B must leave A's serving digest intact.
+        atlas.save(tmp / "export_b")
+        self.assertEqual(atlas.head().payload.loaded_manifest_sha256, sha)
+        self.assertTrue(server.call_orient({"query": "refund policy approval manager", "k": 4})
+                        ["structuredContent"]["pointers"])
+
+    def test_hyphenated_pk_rk_credential_paths_never_reach_v1_or_v2_responses(self) -> None:
+        secret_paths = ("keys/pk-test-51Habc9.md", "keys/rk-live-77xyzQ.md", "pk-live-abcd1234/notes.md")
+        benign_paths = ("models/pk_id.md", "solvers/rk_step_size.md", "src/auth/api_key_loader.py")
+        # Distinct bodies: no exact-SHA alias group, so every path is judged as its own pointer.
+        sources = [(sid, f"quokka ledger vault routing marker{i}\nquokka ledger vault anchor{i}\n".encode())
+                   for i, sid in enumerate((*secret_paths, *benign_paths))]
+        sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(6)]
+        for tv in (1, 2):
+            enc = HashingEncoder(dim=64)
+            atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tv), enc)
+            for kw in (dict(self.KW), dict(evidence_set=True, hybrid_bm25=True), {}):
+                for bitter in (False, True):
+                    with self.subTest(tokenizer_version=tv, kw=sorted(kw), bitter_lesson=bitter):
+                        server = OrientServer(atlas, bitter_lesson=bitter, include_structured_content=True, **kw)
+                        resp = server.call_orient({"query": "quokka ledger vault routing", "k": 8})
+                        text = json.dumps(resp)
+                        self.assertEqual([p for p in secret_paths if p in text], [])
+                        got = {p["source_id"] for p in resp["structuredContent"]["pointers"]}
+                        self.assertEqual(got & set(benign_paths), set(benign_paths), got)
+
+    def test_secret_fixtures_absent_from_compact_and_legacy_responses(self) -> None:
+        doc = ("walrus ledger bridge\n" + "\n".join(f"walrus ledger {t} quokka" for t in _V3E_SECRET_TEXTS)).encode()
+        atlas = Atlas(encoder=HashingEncoder(dim=64))
+        atlas.maintain(add_or_edit_sources=[
+            ("pay/walrus.md", doc + b"\n"),
+            ("pay/quokka.md", b"quokka zephyr routing table\nzephyr anchor rollout\n"),
+            ("ops/zephyr.md", b"zephyr rollout deployment plan\nrollout window\n"),
+            *((f"misc/f{i}.md", f"filler topic{i} ledger refund policy approval\n".encode()) for i in range(12)),
+        ], rotate_epoch=True)
+        for query in ("walrus ledger quokka", "walrus ledger " + " ".join(_V3E_SECRET_TEXTS)):
+            for fusion in ("tail_lift", "rrf"):
+                for compact in (False, True):
+                    with self.subTest(query=query[:20], fusion=fusion, compact=compact):
+                        server = OrientServer(atlas, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                                              fusion_mode=fusion, compact=compact, tail_sources=3)
+                        resp = server.call_orient({"query": query, "k": 6})
+                        self.assertFalse(resp["isError"])
+                        self.assertTrue(resp["structuredContent"]["pointers"])
+                        text = json.dumps(resp)
+                        self.assertEqual([p for p in _V3E_SECRET_PIECES if p in text], [])
+
+
+class V3eExecReviewV2ServingTests(unittest.TestCase):
+    """Alphabetic-suffix Stripe-key paths in v1/v2 lineages and both MCP modes; abort responses
+    never leak an unpublished generation's identity or counts."""
+
+    KW = dict(evidence_set=True, hybrid_bm25=True)
+    SECRET_PATHS = ("keys/sk_live_abcdefgh.md", "keys/rk_test_abcdefgh.md")
+
+    @staticmethod
+    def _sources() -> list[tuple[str, bytes]]:
+        shared = b"quokkazephyr ledger marker rotation\n"
+        filler = [(f"misc/f{i:02d}.md", f"orchard pruning topic{i} season\n".encode()) for i in range(12)]
+        return [("keys/sk_live_abcdefgh.md", shared), ("keys/rk_test_abcdefgh.md", shared),
+                ("ops/quokka.md", b"quokkazephyr ledger marker rotation public\n"), *filler]
+
+    def test_alphabetic_suffix_stripe_key_paths_never_reach_v1_or_v2_mcp_responses(self) -> None:
+        query = {"query": "quokkazephyr ledger marker rotation", "k": 6}
+        for tv in (1, 2):
+            enc = HashingEncoder(dim=64)
+            atlas = Atlas(AtlasSnapshot.build_from_sources(self._sources(), enc, tokenizer_version=tv), enc)
+            self.assertEqual(atlas.head().payload.tokenizer_version, tv)
+            for bitter in (False, True):
+                with self.subTest(tokenizer_version=tv, bitter_lesson=bitter):
+                    resp = OrientServer(atlas, bitter_lesson=bitter, include_structured_content=True,
+                                        **self.KW).call_orient(query)
+                    wire = json.dumps(resp, ensure_ascii=False)
+                    self.assertIn("ops/quokka.md", wire)  # positive control: the public twin surfaces
+                    for path in self.SECRET_PATHS:
+                        self.assertNotIn(path, wire)
+                    self.assertNotIn("abcdefgh", wire)
+
+    def test_pointers_only_and_compact_facts_abort_never_leak_unpublished_metadata(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        enc = HashingEncoder(dim=64)
+        Atlas(AtlasSnapshot.build_from_sources(self._sources(), enc), enc).save(tmp / "idx")
+        atlas = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
+        disk = atlas.head().payload
+        disk_ident = (int(disk.epoch_id), int(disk.data_version), int(disk.n_active))
+        atlas.maintain(add_or_edit_sources=[(f"late/unpub{i}.md", f"quokkazephyr unpublished {i}\n".encode())
+                                            for i in range(5)])
+        head = atlas.head().payload
+        self.assertEqual(head.loaded_manifest_sha256, "")
+        unpub = (int(head.data_version), int(head.n_active))
+        self.assertNotEqual((disk_ident[1], disk_ident[2]), unpub)  # the rejected pin really differs
+        query = {"query": "quokkazephyr unpublished", "k": 4}
+        for style in ("pointers_only", "compact_facts", "free_form"):
+            with self.subTest(output_style=style):
+                server = OrientServer(atlas, bitter_lesson=True, output_style=style,
+                                      receipt_path=tmp / f"{style}.jsonl", run_id=style, **self.KW)
+                self.assertIsNotNone(server._index_dir)
+                resp = server.call_orient(query)
+                payload = _bl(resp)
+                row = json.loads((tmp / f"{style}.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual((row["event"], row["abort_reason"]), ("stale_aborted", "unpersisted_pin"))
+                self.assertEqual(payload["pointers"], [])
+                snap = payload["snapshot"]
+                self.assertTrue(snap["partial"])
+                self.assertNotIn("late/unpub", resp["content"][0]["text"])
+                for key in ("source_count", "unit_count"):
+                    self.assertNotIn(key, snap)
+                if style == "pointers_only":
+                    self.assertEqual({k: snap[k] for k in ("epoch_id", "data_version", "n_sources", "n_units")},
+                                     dict.fromkeys(("epoch_id", "data_version", "n_sources", "n_units")))
+                else:
+                    self.assertTrue(snap["generation_changed"])
+                    for key in ("epoch_id", "data_version", "n_sources", "n_units"):
+                        self.assertNotIn(key, snap)
+        # Control: an abort on a server whose live head IS the adopted disk generation keeps the
+        # published identity (never the rejected pin's).
+        fresh = OrientServer(Atlas.load(tmp / "idx", HashingEncoder(dim=64)), bitter_lesson=True,
+                             output_style="pointers_only", **self.KW)
+        snap = _bl(fresh._stale_generation_response())["snapshot"]
+        self.assertEqual((snap["epoch_id"], snap["data_version"], snap["n_units"]), disk_ident)
+
+    def test_cad21_early_rare_anchor_still_seeds_hop2(self) -> None:
+        """Early-selected rare anchors seed Hop-2 when Cad21 admits them before the reserve, without
+        crowding out reserve-admitted rare anchors for another rare query term."""
+        enc = HashingEncoder(dim=64)
+        base_sources = [
+            ("decoys/d0.md", b"platform billing report summary overview decoybridge99 alpha\n"),
+            ("decoys/d1.md", b"platform billing report summary overview decoybridge99 beta\n"),
+            ("decoys/d2.md", b"platform billing report summary overview gamma\n"),
+            ("decoys/d3.md", b"platform billing report summary overview delta\n"),
+            ("hop/anchor.md", b"rareentity77 links directly to truebridge42 specification\n"),
+            ("hop/target.md", b"truebridge42 settlement ceiling equals nine million credits\n"),
+        ]
+        base_sources += [(f"filler/f{i}.md", f"unrelated archival topic{i} orchard\n".encode()) for i in range(18)]
+        # Case 1 (k=9): Cad21 selects hop/anchor.md before the reserve loop; Hop-2 must still seed from it.
+        atlas = Atlas(AtlasSnapshot.build_from_sources(base_sources, enc, tokenizer_version=2), enc)
+        res = atlas.orient(
+            "platform billing report summary overview rareentity77",
+            k=9, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+        )
+        self.assertGreaterEqual(res.funnel.hop2_added, 1)
+        self.assertIn("hop2", res.pointer_roles)
+        self.assertIn("truebridge42", res.funnel.latent_clue)
+        self.assertIn("hop/target.md", {p.source_id for p in res.pointers})
+        # Case 2 (k=8): earlyrare55 (df=2, sorted before rareentity77 df=2) has two early non-bridging
+        # matches; under single-list recording they fill both Hop-2 seed slots and crowd out the
+        # reserve-admitted hop/anchor.md, whereas secondary rare_covered preserves hop/anchor.md.
+        extra = [
+            ("early/e0.md", b"platform billing report summary overview earlyrare55 note0\n"),
+            ("early/e1.md", b"platform billing report summary overview earlyrare55 note1\n"),
+            ("filler/r_extra.md", b"rareentity77 " + b"archival ledger memo padding entry " * 8 + b"\n"),
+        ]
+        atlas2 = Atlas(AtlasSnapshot.build_from_sources(base_sources + extra, enc, tokenizer_version=2), enc)
+        res2 = atlas2.orient(
+            "platform billing report summary overview earlyrare55 rareentity77",
+            k=8, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+        )
+        self.assertGreaterEqual(res2.funnel.hop2_added, 1)
+        self.assertIn("truebridge42", res2.funnel.latent_clue)
 
 
 if __name__ == "__main__":

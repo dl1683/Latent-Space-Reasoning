@@ -145,8 +145,10 @@ class AtlasBackend:
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
         evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
         csr_tail: bool = False, lexical_only: bool = False, fusion_mode: str = "rrf",
+        diversify_cad21: bool = True,
     ) -> None:
         self.atlas = atlas
+        self.diversify_cad21 = bool(diversify_cad21)
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop)
         self.evidence_set = evidence_set
@@ -188,6 +190,7 @@ class AtlasBackend:
             extra["lexical_only"] = True
         if self.fusion_mode != "rrf":
             extra["fusion_mode"] = self.fusion_mode
+        extra["diversify_cad21"] = self.diversify_cad21  # Cad21 set-cover fill (single-facet tail_lift only)
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
             query, k=k, n_seeds=max(8, int(k)), sig_2hop=self.sig_2hop, hop2_quota=hop2_quota,
@@ -266,6 +269,7 @@ class OrientServer:
         output_style: str = "compact_facts",
         index_dir: str | Path | None = None,
         include_structured_content: bool | None = None,
+        diversify_cad21: bool = True,
     ) -> None:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
@@ -289,10 +293,12 @@ class OrientServer:
         # across receipt writing or socket I/O. Waiters give up after orient_wait_s.
         self._orient_lock = threading.Lock()
         self.orient_wait_s = max(0.0, float(orient_wait_s))
+        self.diversify_cad21 = bool(diversify_cad21)
         self.backend = backend if backend is not None else AtlasBackend(
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
             csr_tail=csr_tail, lexical_only=lexical_only, fusion_mode=fusion_mode,
+            diversify_cad21=self.diversify_cad21,
         )
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
@@ -627,6 +633,9 @@ class OrientServer:
             "source_manifest_id": tier1_receipt.get("source_manifest_id") if tier1_receipt else None,
             "pin_identity": tier1_receipt.get("pin_identity") if tier1_receipt else
                 f"epoch:{d['epoch_id']}:data:{d['data_version']}",
+            # Manifest the ACCEPTED pin was loaded from (None = never loaded): an A->B->A swap is
+            # visible per call even when (epoch, data_version) repeat.
+            "loaded_manifest_sha256": getattr(result, "loaded_manifest_sha256", None) or None,
             "admitted_items": admitted,
             "used_items": used,
             "reader_invocations": tier1_receipt["reader_invocations"] if tier1_receipt else 0,
@@ -663,7 +672,8 @@ class OrientServer:
         Restart-compatible schema-v1 row with no manifest token, discarded path/source/unit ID,
         backend exception text, query text, or query digest."""
         if backend_invocations not in (0, 1, 2) or abort_reason not in (
-            "refresh_failed", "manifest_unreadable", "generation_changed",
+            "refresh_failed", "manifest_unreadable", "generation_changed", "unpersisted_pin",
+            "pin_manifest_mismatch",
         ):
             raise AssertionError("invalid stale-abort receipt fields")
         with self._receipt_lock:
@@ -754,19 +764,26 @@ class OrientServer:
         """Brand-new empty partial answer: no pointer or content from any generation is released."""
         note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
         if self.bitter_lesson and self.output_style == "pointers_only":
-            # pointers_only keeps its exact snapshot contract. The identity/counts are those of
-            # the last ADOPTED in-memory head (which the disk may already have moved past);
-            # `partial` + zero pointers mark the answer as aborted.
+            # pointers_only keeps its exact snapshot keys. A disk-backed server emits the identity/
+            # counts ONLY when the live head pin IS the last adopted on-disk generation (its manifest
+            # digest equals the adopted disk token); a rejected pin (an unpersisted in-memory
+            # maintain(), or a digest that mismatches the disk) never leaks its unpublished
+            # epoch/version/counts and yields null identity. An in-memory server (no index dir)
+            # serves its head directly, so nothing there is unpublished. `partial` + zero pointers
+            # mark the answer as aborted.
             from .engine import _ensure_cartography
 
             ident: dict[str, Any] = {"epoch_id": None, "data_version": None, "n_sources": None, "n_units": None}
             with contextlib.suppress(Exception):
                 head_state = self.atlas.head().payload
-                _ensure_cartography(head_state)
-                ident = {
-                    "epoch_id": int(head_state.epoch_id), "data_version": int(head_state.data_version),
-                    "n_sources": int(head_state._src_safe_mask.sum()), "n_units": int(head_state.n_active),
-                }
+                pin_sha = str(getattr(head_state, "loaded_manifest_sha256", "") or "")
+                adopted = self._adopted_disk_token
+                if self._index_dir is None or (pin_sha and adopted is not None and f"sha256:{pin_sha}" == adopted):
+                    _ensure_cartography(head_state)
+                    ident = {
+                        "epoch_id": int(head_state.epoch_id), "data_version": int(head_state.data_version),
+                        "n_sources": int(head_state._src_safe_mask.sum()), "n_units": int(head_state.n_active),
+                    }
             payload: dict[str, Any] = {"pointers": [], "snapshot": {
                 **ident, "partial": True, "top_k_only": True, "live_disk": False,
             }}
@@ -838,6 +855,17 @@ class OrientServer:
                     stale = disk_now != generation
                     if stale:
                         abort_reason = "manifest_unreadable" if disk_now is None else "generation_changed"
+                    else:
+                        # The ACCEPTED pin must be exactly the checked on-disk manifest: an in-memory
+                        # maintain() leaves an unpersisted pin (empty digest) the disk token cannot
+                        # vouch for. A retry would route on the same live pin, so fail closed now.
+                        res0 = call[0] if isinstance(call, tuple) and len(call) == 2 else None
+                        pin_sha = str(getattr(res0, "loaded_manifest_sha256", "") or "")
+                        if not pin_sha or f"sha256:{pin_sha}" != disk_now:
+                            stale = True
+                            abort_reason = "unpersisted_pin" if not pin_sha else "pin_manifest_mismatch"
+                            del call
+                            break
                 if not stale:
                     break
                 del call
@@ -1507,6 +1535,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--csr-tail", action="store_true", help="blend a one-hop token-CSR frontier into the source tail")
     ap.add_argument("--fusion-mode", default="rrf", choices=("rrf", "tail_lift"),
                     help="Tier-0 evidence-set fusion mode (rrf or tail_lift with BM25F + rare-anchor 2-hop)")
+    ap.add_argument("--no-diversify-cad21", action="store_true",
+                    help="disable the Cad21 single-facet set-cover fill (tail_lift ablation control)")
     ap.add_argument("--lean-mcp", "--bitter-lesson", dest="bitter_lesson", action="store_true",
                     help="lean factual MCP description and compact lossless JSON payload")
     ap.add_argument("--output-style", default="compact_facts", choices=("compact_facts", "free_form", "pointers_only"),
@@ -1599,6 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
         lexical_only=args.bm25_only, fusion_mode=args.fusion_mode,
         bitter_lesson=args.bitter_lesson, output_style=args.output_style,
         include_structured_content=True if args.structured_content else None,
+        diversify_cad21=not args.no_diversify_cad21,
     )
     if args.serve_tcp:
         if not args.bm25_only:
@@ -1611,6 +1642,7 @@ def main(argv: list[str] | None = None) -> int:
         snap = atlas.snapshot
         ident = {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
                  "snapshot_sha256": snapshot_content_digest(snap),
+                 "loaded_manifest_sha256": str(atlas.head().payload.loaded_manifest_sha256) or None,
                  "backend": getattr(server.backend, "name", "tier0")}
         _serve_tcp(server, args.serve_tcp, out, startup_t0, args.idle_timeout_s, ready_extra=ident)
         return 0

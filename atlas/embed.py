@@ -134,7 +134,7 @@ class HashingEncoder:
 
     def _embed_one(self, text: str) -> np.ndarray:
         vec = np.zeros(self._dim, dtype=np.float32)
-        toks = tokenize_generic(text)
+        toks = tokenize_generic(text, version=1)  # pinned: `hash-v1` vectors never change with the lexical tokenizer
         if not toks:
             toks = [text.lower().strip()[:32] or "_empty_"]
         for t in toks:

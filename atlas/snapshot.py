@@ -26,6 +26,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import threading
@@ -35,12 +36,67 @@ import uuid
 
 import numpy as np
 
-from .chunk import RawUnit, chunk_bytes, tokenize_generic
+from .chunk import (
+    TOKENIZER_VERSION_CURRENT,
+    TOKENIZER_VERSION_V1,
+    RawUnit,
+    _check_tokenizer_version,
+    chunk_bytes,
+    tokenize_generic,
+)
 from .embed import Encoder
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .wsp import fit_shrinkage_whitener
 
+FORMAT_V1 = "latent-atlas-v1"
 FORMAT_V2 = "latent-atlas-v2"
+# v3 = v2 columns + a pinned v2 lexical tokenizer. A pre-v3 reader dispatches it to `_load_v1`, which
+# fails closed (no `arrays.npz` in a clean dir; a leftover `arrays.npz` still lacks the v1 JSON keys).
+FORMAT_V3 = "latent-atlas-v3"
+_V3_ARRAYS_DIR_RE = re.compile(r"arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}", re.ASCII)
+_FORMAT_TOKENIZER = {FORMAT_V1: TOKENIZER_VERSION_V1, FORMAT_V2: TOKENIZER_VERSION_V1, FORMAT_V3: TOKENIZER_VERSION_CURRENT}
+
+
+def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
+    """`(format, tokenizer_version)` of one parsed manifest, checked BEFORE any column is opened.
+
+    A keyless manifest is FORMAT_V1. FORMAT_V1 / FORMAT_V2 pin tokenizer v1 (`tokenizer_version`
+    absent or exactly int 1); FORMAT_V3 requires exactly int 2. A non-dict manifest, a non-string
+    or unknown format, a non-int (bool included) tokenizer_version, or any other pair raises
+    ValueError (fail closed)."""
+    if not isinstance(meta, dict):
+        raise ValueError("manifest is not a JSON object")
+    fmt = meta.get("format", FORMAT_V1)
+    if not isinstance(fmt, str) or fmt not in _FORMAT_TOKENIZER:
+        raise ValueError(f"unsupported manifest format {fmt!r}")
+    expected = _FORMAT_TOKENIZER[fmt]
+    if "tokenizer_version" not in meta:
+        if fmt == FORMAT_V3:
+            raise ValueError(f"{FORMAT_V3} manifest is missing tokenizer_version")
+        _check_arrays_dir_name(fmt, meta)
+        return fmt, expected
+    tv = meta["tokenizer_version"]
+    if type(tv) is not int or tv != expected:
+        raise ValueError(f"manifest format {fmt!r} cannot carry tokenizer_version {tv!r}")
+    _check_arrays_dir_name(fmt, meta)
+    return fmt, tv
+
+
+def _check_arrays_dir_name(fmt: str, meta: Mapping[str, Any]) -> None:
+    """A present FORMAT_V2 / FORMAT_V3 `arrays_dir` must be ONE plain directory name under the atlas
+    root: no slash or backslash separator, no `..` / `.`, no drive or absolute spelling (ValueError)."""
+    if fmt not in (FORMAT_V2, FORMAT_V3) or "arrays_dir" not in meta:
+        return
+    name = meta["arrays_dir"]
+    if not isinstance(name, str):
+        raise ValueError(f"manifest arrays_dir {name!r} is not a string")
+    if (
+        "/" in name or "\\" in name or ":" in name or ".." in name or name.strip() in ("", ".")
+        or os.path.isabs(name) or "\x00" in name
+    ):
+        raise ValueError(f"manifest arrays_dir {name!r} escapes the atlas directory")
+
+
 _MMAP_MIN_BYTES = 1 << 16
 
 
@@ -260,6 +316,14 @@ def _disk_key(directory: str | Path) -> str:
     return os.path.normcase(str(Path(directory).resolve()))
 
 
+def _owns_serving_digest(snap: Any, directory: str | Path) -> bool:
+    """True when saving `snap` into `directory` may re-stamp its serving manifest digest: the
+    snapshot has never been loaded from or saved to a disk directory, or `directory` matches
+    that owning directory."""
+    owner = getattr(snap, "_serving_digest_dir", None) or getattr(snap, "_loaded_dir", None)
+    return owner is None or _disk_key(owner) == _disk_key(directory)
+
+
 def _read_published_arrays(final: Path) -> tuple[str | None, dict[str, float], bool]:
     """(arrays_dir, retained {dir: superseded_ts}, readable) of the published manifest.
 
@@ -278,24 +342,31 @@ def _read_published_arrays(final: Path) -> tuple[str | None, dict[str, float], b
 def _parse_published_arrays(raw: bytes | None) -> tuple[str | None, dict[str, float], str | None, bool]:
     """`_read_published_arrays` over manifest bytes already read (None = absent manifest).
 
-    Returns `(arrays_dir, retained, superseded_dir, readable)`. A v2 manifest missing a valid
-    non-empty string `arrays_dir` is treated as unreadable (fail closed).
+    Returns `(arrays_dir, retained, superseded_dir, readable)`. A manifest failing
+    `validate_manifest_format_and_tokenizer`, a v2 manifest missing a valid non-empty string
+    `arrays_dir`, or a v3 manifest whose `arrays_dir` is not exactly a writer-minted name is
+    treated as unreadable (fail closed). Keyless and explicit v1 manifests stay readable.
     """
     if raw is None:
         return None, {}, None, True
     try:
         meta = json.loads(raw.decode("utf-8"))
+        fmt, _tv = validate_manifest_format_and_tokenizer(meta)
     except ValueError:
         return None, {}, None, False
-    if not isinstance(meta, dict):
-        return None, {}, None, False
-    fmt = meta.get("format")
-    prev = meta.get("arrays_dir")
-    if fmt == FORMAT_V2:
-        if not isinstance(prev, str) or not prev.strip():
+    if fmt == FORMAT_V1:
+        # FORMAT_V1 (keyless or explicit) has no column-set directory: its `arrays_dir` is ignored
+        # whole BEFORE any type check, whatever its value (None, int, list, dict, `../escape`), so
+        # save() never touches an untrusted path and a stray key never makes the manifest unreadable.
+        prev = None
+    else:
+        prev = meta.get("arrays_dir")
+        if fmt == FORMAT_V3:
+            if not isinstance(prev, str) or _V3_ARRAYS_DIR_RE.fullmatch(prev) is None:
+                return None, {}, None, False
+        elif not isinstance(prev, str) or not prev.strip():  # FORMAT_V2
             return None, {}, None, False
-    elif prev is not None and not isinstance(prev, str):
-        return None, {}, None, False
+
     def _norm_arrays_name(val: Any) -> str | None:
         if not isinstance(val, str) or not val.strip():
             return None
@@ -746,8 +817,11 @@ class AtlasSnapshot:
         whiten: bool = False,
         whiten_shrinkage: str | float = "oas",
         include_source_context: bool = True,
+        tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
     ) -> None:
         self.dim = int(dim)
+        # Lexical tokenizer pinned for this lineage's whole life (vocab, postings, query terms).
+        self._tokenizer_version: int = _check_tokenizer_version(tokenizer_version)
         # Encode units as "{source_id}\n{text}" so every chunk carries its source identity
         self.include_source_context = bool(include_source_context)
         self.encoder_id = str(encoder_id)
@@ -842,6 +916,9 @@ class AtlasSnapshot:
         # forks, save() and load() (legacy manifests: ""). Readers only enforce monotonic
         # (epoch_id, data_version) within one lineage; an in-place rebuild starts a new one.
         self.lineage_id: str = uuid.uuid4().hex
+        # Bare sha256 hex of the exact manifest bytes this instance was loaded from ("" = never loaded).
+        self._loaded_manifest_sha256: str = ""
+        self._serving_digest_dir: str | None = None
 
         # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
         # so concurrent readers of a frozen view never observe a half-built cache.
@@ -866,6 +943,11 @@ class AtlasSnapshot:
     @property
     def active_ids(self) -> _ActiveView:
         return _ActiveView(self)
+
+    @property
+    def tokenizer_version(self) -> int:
+        """Lexical tokenizer version fixed at construction (read-only)."""
+        return int(self._tokenizer_version)
 
     @property
     def _active_line_hashes(self) -> dict[str, tuple[bytes, ...]]:
@@ -1763,7 +1845,7 @@ class AtlasSnapshot:
 
         # Tokenize & freeze epoch IDF table (record common terms as 0.0 so they never act as novel)
         t = time.perf_counter()
-        tok_lists = [tuple(tokenize_generic(u.text)) for u in units]
+        tok_lists = [tuple(tokenize_generic(u.text, version=snap.tokenizer_version)) for u in units]
         df: Counter[str] = Counter()
         for ts in tok_lists:
             for w in set(ts):
@@ -1919,6 +2001,8 @@ class AtlasSnapshot:
         """Apply maintenance to a private candidate; callers own rollback."""
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        # The in-memory state no longer IS the loaded manifest; save() re-stamps the committed digest.
+        self._loaded_manifest_sha256 = ""
         add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in add_or_edit_sources))
         empty_ids = _source_id_set("empty_sources", empty_sources)
         withdraw_ids = set(_source_id_set("withdraw_sources", withdraw_sources))
@@ -1965,7 +2049,9 @@ class AtlasSnapshot:
                     staged_X_new = (routing / norms).astype(np.float32)
                     staged_Z_new = self.center_matrix(staged_X_new)
                     staged_mv_quant = [quantize_multivec(mv) for mv in multivecs]
-                    staged_toks = [tuple(tokenize_generic(u.text)) for u in staged_new_units]
+                    staged_toks = [
+                        tuple(tokenize_generic(u.text, version=self.tokenizer_version)) for u in staged_new_units
+                    ]
 
             provenance = self._plan_provenance(
                 add_or_edit_sources, empty_ids, withdraw_ids,
@@ -2209,6 +2295,9 @@ class AtlasSnapshot:
         Shared containers are rebound (never cleared in place) so frozen views of the
         previous epoch stay intact.
         """
+        # A rotated epoch is no longer any manifest on disk (apply_whitening has no other clear):
+        # never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
+        self._loaded_manifest_sha256 = ""
         self.epoch_id += 1
         if bump_version:
             self.data_version += 1
@@ -2480,8 +2569,14 @@ class AtlasSnapshot:
             ).reshape(-1, _LINE_DIGEST_BYTES)
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
+            # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key);
+            # a v2-tokenizer lineage writes v3, which every pre-v3 reader refuses.
+            v3 = self.tokenizer_version == TOKENIZER_VERSION_CURRENT
+            fmt_fields: dict[str, Any] = (
+                {"format": FORMAT_V3, "tokenizer_version": TOKENIZER_VERSION_CURRENT} if v3 else {"format": FORMAT_V2}
+            )
             meta = {
-                "format": FORMAT_V2,
+                **fmt_fields,
                 "arrays_dir": arrays_dir,
                 **self._params(),
                 "epoch_id": self.epoch_id,
@@ -2603,6 +2698,14 @@ class AtlasSnapshot:
                         shutil.rmtree(adir, ignore_errors=True)
                     raise
                 bases[key] = new_token
+                # This snapshot now IS the generation just committed: its exact manifest bytes. A
+                # snapshot loaded from directory A keeps A's serving digest when it is saved to a
+                # different directory B (a backup/export); only a save to its own loaded directory
+                # (or of a never-loaded snapshot) re-stamps it.
+                if _owns_serving_digest(self, out):
+                    self._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
+                    if getattr(self, "_serving_digest_dir", None) is None and getattr(self, "_loaded_dir", None) is None:
+                        self._serving_digest_dir = str(out.resolve())
                 if prev_dir is not None:
                     # Record the predecessor's supersession time AFTER the swap succeeded.
                     with contextlib.suppress(OSError):
@@ -2678,6 +2781,12 @@ class AtlasSnapshot:
         root = Path(directory)
         raw_meta = (root / "manifest.json").read_bytes()
         meta = json.loads(raw_meta.decode("utf-8"))
+        # Fail closed on the format/tokenizer pair BEFORE any column (or arrays.npz) is opened.
+        fmt, tv = validate_manifest_format_and_tokenizer(meta)
+        if fmt == FORMAT_V3 and (
+            not isinstance(meta.get("arrays_dir"), str) or _V3_ARRAYS_DIR_RE.fullmatch(meta["arrays_dir"]) is None
+        ):
+            raise ValueError(f"{FORMAT_V3} manifest arrays_dir is not a writer-minted column set")
         snap = cls(
             dim=meta["dim"],
             encoder_id=meta["encoder_id"],
@@ -2695,12 +2804,13 @@ class AtlasSnapshot:
             whiten_shrinkage=meta.get("whiten_shrinkage", "oas"),
             # Older manifests predate source-context encoding; keep them bit-compatible.
             include_source_context=bool(meta.get("include_source_context", False)),
+            tokenizer_version=tv,
         )
         snap.epoch_id = int(meta["epoch_id"])
         snap.data_version = int(meta["data_version"])
         snap.epoch_unit_count = int(meta["epoch_unit_count"])
         snap._retired_in_epoch = int(meta["retired_in_epoch"])
-        if meta.get("format") == FORMAT_V2:
+        if fmt in (FORMAT_V2, FORMAT_V3):
             anchors = snap._load_v2(root, meta, mmap=mmap)
             has_moments = bool(meta.get("has_moments", True))
         else:
@@ -2713,6 +2823,7 @@ class AtlasSnapshot:
         # Bare sha256 hex of the exact manifest bytes this load parsed (generation pinning).
         snap._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
         snap._loaded_dir = str(root.resolve())
+        snap._serving_digest_dir = snap._loaded_dir
         snap._restore_moments(anchors, has_moments)
         return snap
 

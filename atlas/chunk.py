@@ -5,9 +5,11 @@ prose, source code, personal logs, configs, and regulatory filings.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import functools
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -15,8 +17,13 @@ import stat
 import sys
 from typing import Any, BinaryIO, Iterable, Mapping
 
+# Lexical tokenizer versions. v1 is the frozen legacy grammar (persisted v1/v2-format snapshots and
+# the HashingEncoder); v2 is the span-first numeric-aware grammar fixed per lineage on fresh builds.
+TOKENIZER_VERSION_V1 = 1
+TOKENIZER_VERSION_CURRENT = 2
+
 # Minimal domain-agnostic function-word stoplist for rare-term sparse signatures.
-_STOPWORDS = frozenset(
+_STOPWORDS_V1 = frozenset(
     """
     a an the is are was were be been being of in to for on at by with from as or
     and that this these those it its he she they them his her their what which
@@ -26,8 +33,95 @@ _STOPWORDS = frozenset(
     have has had all any some each other more there here out up down off
     """.split()
 )
+# v2 keeps polarity / direction / boundary words: they flip or bound the meaning of a query.
+_STOPWORDS_V2 = _STOPWORDS_V1 - frozenset(
+    ("not", "no", "nor", "up", "down", "off", "over", "under", "before", "after", "against")
+)
 
-_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_TOKEN_RE_V1 = re.compile(r"[a-z0-9_]+")
+# v2 span grammar: spans are extracted BEFORE lowercasing (so non-ASCII letters/digits that
+# lowercase into ASCII never smuggle in), then each whole span is classified once.
+_SPAN_RE_V2 = re.compile(r"[$€£¥]?[\w.,%]+")
+_GROUPED_FULL_V2 = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?(?:[a-z_]+)?%?", re.ASCII)
+_DOTTED_FULL_V2 = re.compile(r"[a-z_]*[0-9]+(?:\.[0-9]+){1,2}(?:[a-z_]+)?%?", re.ASCII)
+_SIMPLE_FULL_V2 = re.compile(r"[a-z0-9_]+%?", re.ASCII)
+_FALLBACK_ASCII_V2 = re.compile(r"[a-z0-9_]+", re.ASCII)
+
+# Credential custody (shared by every lexical consumer; engine re-exports these).
+_HEX_RUN = re.compile(r"[0-9a-f]+")
+_SECRET_PREFIXES = ("sk_", "sk-", "pk_", "pk-", "rk_", "rk-", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia")
+_SECRET_PREFIX_RE = re.compile(r"(?:^|_|[^\w])(?:sk[_-]|pk[_-]|rk[_-]|ghp_|gho_|ghs_|xoxb_|xoxp_|akia)")
+# v2 credential SHAPES (one matcher for terms, spans and paths): Stripe-like `sk|pk|rk_live_` /
+# `_test_` + ANY key character (`sk_live_abcdefgh`, `sk_test_utils`: the v1 path protection), `sk-live` / `sk-test`, `sk-` + >= 10 key chars, hyphenated
+# `pk-` / `rk-` + >= 4 key chars (`pk-test-...`, `rk-live-...`: the v1 path protection), GitHub/Slack/AWS prefixes, and `api[_-]?key` only with an assignment + value, a glued >= 3-char alnum
+# value, or a `_`/`-` digit-bearing suffix of >= 6 chars. Plain identifiers (`sk_learn`, `pk_id`,
+# `rk_step_size`, `rk_test.py`, `api_key_loader`) never match. Every quantifier is bounded, so a hostile run of
+# repeated prefixes stays linear.
+_SECRET_PREFIX_RE_V2 = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:sk|pk|rk)_(?:live|test)_[a-z0-9]"
+    r"|sk-(?:live|test)(?![a-z0-9])"
+    r"|sk-[a-z0-9_\-]{10}"
+    r"|[pr]k-[a-z0-9_\-]{4}"
+    r"|gh[pos]_|xox[bp]_|akia"
+    r"|api[_-]?key(?:[a-z0-9_\-]{0,64}[ \t]{0,4}[=:][ \t]{0,4}[^\s=:]|[a-z0-9]{3}|[_-](?=[a-z0-9]{0,64}[0-9])[a-z0-9]{6})"
+    r")",
+    re.IGNORECASE,
+)
+# v2 pass 0: `api_key = value` style assignments (the `=` never joins a run, so it is matched on text).
+_API_KEY_ASSIGN_RE_V2 = re.compile(
+    r"(?<![A-Za-z0-9])api[_-]?key[A-Za-z0-9_\-]{0,64}[\"']?[ \t]{0,4}[=:][ \t]{0,4}[\"']?[^\s\"',;]{1,512}[\"']?",
+    re.IGNORECASE,
+)
+# v2 pass 0: space/tab-grouped card numbers: a whole run of >= 4 four-digit groups (a 4-digit number
+# before a card never shifts the window and strands its tail; a row of 4+ years goes too) or 4-6-5,
+# with ANY run of spaces/tabs between groups (`4111  1111`, `4111\t\t1111`). Separators and digits are
+# disjoint and the group repeat is bounded, so a hostile long run is consumed in linear time. Only a
+# word character blocks the left edge: a CSV/JSON delimiter (`,` `;` `(` `"` `'` `.`) right before the
+# card never shields it (`col,4111 1111  1111\t1111,next`).
+_SPACED_PAN_RE_V2 = re.compile(
+    r"(?<![A-Za-z0-9_])[0-9]{4}(?:(?:[ \t]+[0-9]{4}){3,15}|[ \t]+[0-9]{6}[ \t]+[0-9]{5})(?![A-Za-z0-9_])"
+)
+# Structured numerics exempt from the >= 12-digit card rule: dotted-quad IPv4 (octets 0..255) and ISO
+# date-times (`YYYY-MM-DD` then `T`, `:` or `-`, then `HH:MM[:SS[.f{1,9}]]`, then optional `Z` or
+# `[+-]HH:MM`). `_ISO_TS_EMBED_RE` finds the same shape inside a longer run/span, anchored on both
+# sides so no glued digit or letter rides the exemption; every scrub pass and the v2 tokenizer exempt
+# exactly those calendar-constrained characters and judge the rest of the span as usual.
+_IPV4_RE = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
+_ISO_TS_PATTERN = (
+    r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[t:\-]"
+    r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
+    r"(?:z|[+\-](?:[01][0-9]|2[0-3]):[0-5][0-9])?"
+)
+_ISO_TS_RE = re.compile(_ISO_TS_PATTERN, re.ASCII | re.IGNORECASE)
+_ISO_TS_EMBED_RE = re.compile(r"(?<![A-Za-z0-9])" + _ISO_TS_PATTERN + r"(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE)
+
+
+def has_secret_prefix_v2(text: str) -> bool:
+    """True when `text` carries a v2 credential shape (see `_SECRET_PREFIX_RE_V2`)."""
+    return _SECRET_PREFIX_RE_V2.search(text) is not None
+
+
+# The ONE explicitly supported calendar-version shape (vYYYY.MM.DD[.n] / vYYYY.MMDD.n[.n]): its digit
+# groups would otherwise sum past the 12-digit card-number rule.
+_DATE_VER_RE = re.compile(
+    r"v(?:19|20)[0-9]{2}\.(?:(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])"
+    r"|(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])\.[0-9]{1,4})(?:\.[0-9]{1,6})?",
+    re.ASCII | re.IGNORECASE,
+)
+_SEG_SPLIT_RE = re.compile(r"[=_/\-:.,]+")
+# v2 scrubber pass 1: maximal connector-joined runs, and inside them the numeric sub-runs
+# (one >= 12-digit segment, or connector-grouped digits) with an attached `v` and full suffix.
+_RUN_RE = re.compile(r"[A-Za-z0-9_]+(?:[._\-:,/]+[A-Za-z0-9_]+)*")
+_NUM_SUBRUN_RE = re.compile(
+    r"(?:^|(?<=[._\-:,/]))(?:v(?=[0-9]))?(?:[0-9]{12,}|[0-9]+(?:[._\-:,/]+[0-9]+)+)[A-Za-z0-9]*(?=$|(?=[._\-:,/]))",
+    re.IGNORECASE,
+)
+_PREFIX_SPAN_RE_V2 = re.compile(
+    r"(?<![A-Za-z0-9_])(?:sk[_-]|pk[_-]|rk[_-]|ghp_|gho_|ghs_|xoxb_|xoxp_|akia|api[_-]?key)[A-Za-z0-9_\-]*",
+    re.IGNORECASE,
+)
+_WIDE_SPAN_RE_V2 = re.compile(r"[$€£¥]?[\w.,:/+\-]+")
 
 
 @dataclass(frozen=True)
@@ -48,9 +142,208 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def tokenize_generic(text: str) -> list[str]:
-    """Domain-agnostic lowercase alphanumeric/underscore tokenization."""
-    return [w for w in _TOKEN_RE.findall(text.lower()) if len(w) > 2 and w not in _STOPWORDS]
+def _check_tokenizer_version(version: Any) -> int:
+    """Exact int 1 or 2 (bool, float, str, None, and other ints raise ValueError)."""
+    if type(version) is not int or version not in (TOKENIZER_VERSION_V1, TOKENIZER_VERSION_CURRENT):
+        raise ValueError(f"unsupported tokenizer version {version!r} (expected int 1 or 2)")
+    return version
+
+
+def _shannon_bits(seg: str) -> float:
+    n = float(len(seg))
+    return -sum((cnt / n) * math.log2(cnt / n) for cnt in Counter(seg).values())
+
+
+def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
+    """Credential-shaped or high-entropy: key prefixes, long hex runs, or random-looking segments.
+
+    v2 matches credential SHAPES instead of bare prefixes (`_SECRET_PREFIX_RE_V2`: Stripe-like
+    `sk|pk|rk_live_` / `_test_` + any key character, `sk-` + >= 10 chars, `api[_-]?key` only with a value), rejects card-like
+    numerics (all-digit segments summing to >= 12 digits, after an optional leading `v` and trailing
+    letter-led suffix) except the `_DATE_VER_RE` calendar version, dotted-quad IPv4 and ISO date-times,
+    and treats a long hex run as secret only when it carries a-f letters or reaches 12 characters (so
+    <= 11-digit integers stay searchable)."""
+    _check_tokenizer_version(version)
+    low = term.lower()
+    if version == TOKENIZER_VERSION_V1:
+        if low.startswith(_SECRET_PREFIXES) or _SECRET_PREFIX_RE.search(low) is not None:
+            return True
+        for seg in _SEG_SPLIT_RE.split(low):
+            if not seg:
+                continue
+            if seg.startswith(_SECRET_PREFIXES):
+                return True
+            if len(seg) >= 8 and _HEX_RUN.fullmatch(seg):
+                return True
+            if len(seg) >= 10 and sum(c in "aeiouy" for c in seg) < 0.2 * len(seg):
+                return True
+            if len(seg) >= 14 and _shannon_bits(seg) >= 3.85:
+                return True
+        return False
+    if has_secret_prefix_v2(low):
+        return True
+    if _DATE_VER_RE.fullmatch(low) or _ISO_TS_RE.fullmatch(low):
+        return False
+    # An embedded ISO date-time is exempt; the rest of the term is still judged (masked to a separator).
+    if "-" in low:
+        low = _ISO_TS_EMBED_RE.sub("/", low)
+    if _numeric_secret_v2(low):
+        return True
+    for seg in (s for s in _SEG_SPLIT_RE.split(low) if s):
+        if not seg.isascii():  # `geschäftsführer`: its ASCII runs are judged alone (pass 1, per token)
+            continue
+        if len(seg) >= 8 and _HEX_RUN.fullmatch(seg) and (any(c in "abcdef" for c in seg) or len(seg) >= 12):
+            return True
+        if not seg.isdigit() and len(seg) >= 10 and sum(c in "aeiouy" for c in seg) < 0.2 * len(seg):
+            return True
+        if len(seg) >= 14 and _shannon_bits(seg) >= 3.85:
+            return True
+    return False
+
+
+def _strip_alnum_suffix(s: str) -> str:
+    """`s` minus its trailing letter-led `[a-z][a-z0-9]*` suffix (the LEFTMOST letter of the maximal
+    trailing `[a-z0-9]` run starts it), in strictly linear time (a regex `[a-z][a-z0-9]*$` retries
+    from every letter of a long run: quadratic)."""
+    i = len(s)
+    while i > 0 and ("a" <= s[i - 1] <= "z" or "0" <= s[i - 1] <= "9"):
+        i -= 1
+    for j in range(i, len(s)):
+        if "a" <= s[j] <= "z":
+            return s[:j]
+    return s
+
+
+def _numeric_secret_v2(low: str) -> bool:
+    """v2 card rule on a lowercased term: all-digit segments (after an optional leading `v` and the
+    trailing letter-led suffix) summing to >= 12 digits, except IPv4 / ISO date-time shapes."""
+    body = _strip_alnum_suffix(low[1:] if (low.startswith("v") and len(low) > 1 and low[1].isdigit()) else low)
+    num_segs = [s for s in _SEG_SPLIT_RE.split(body) if s]
+    if not (num_segs and all(s.isdigit() for s in num_segs) and sum(len(s) for s in num_segs) >= 12):
+        return False
+    return not (_IPV4_RE.fullmatch(low) or _ISO_TS_RE.fullmatch(low))
+
+
+def _scrub_num_subruns_v2(text: str) -> str:
+    return _NUM_SUBRUN_RE.sub(lambda sm: "" if is_secret_like(sm.group(0), version=2) else sm.group(0), text)
+
+
+def _scrub_run_v2(run: str) -> str:
+    """v2 pass 1 over one maximal connector-joined run: keep a calendar version or ISO date-time
+    whole; drop a card-like numeric run whole; in a `/` path drop only the secret-like components;
+    drop any other secret-like run whole; then drop the secret-like numeric sub-runs of what is left
+    (sub-runs may span `/`, so grouped digits across path components never leak), never cutting into
+    an embedded ISO date-time."""
+    if _DATE_VER_RE.fullmatch(run) or _ISO_TS_RE.fullmatch(run):
+        return run
+    if "/" in run and not _numeric_secret_v2(_ISO_TS_EMBED_RE.sub("/", run.lower())):
+        parts = run.split("/")
+        run = "/".join("" if p and is_secret_like(p, version=2) else p for p in parts)
+    if is_secret_like(run, version=2):
+        return ""
+    out, pos = [], 0
+    for tm in _ISO_TS_EMBED_RE.finditer(run):
+        out.append(_scrub_num_subruns_v2(run[pos:tm.start()]))
+        out.append(tm.group(0))
+        pos = tm.end()
+    out.append(_scrub_num_subruns_v2(run[pos:]))
+    return "".join(out)
+
+
+def scrub_secret_spans(text: str, *, version: int = TOKENIZER_VERSION_V1) -> str:
+    """Remove credential-shaped spans BEFORE tokenization.
+
+    v1: whitespace-delimited spans (punctuation-stripped) that are secret-like are dropped.
+    v2: pass 0 drops `api_key = value` assignments and space-grouped card numbers, then three
+    passes over the full text — (1) maximal connector-joined runs (secret path components only, in a
+    `/` path) and their numeric sub-runs, (2) explicit key-prefix spans, (3) wide `[\\w.,:/+-]` spans."""
+    _check_tokenizer_version(version)
+    if version == TOKENIZER_VERSION_V1:
+        kept = []
+        for raw_tok in text.split():
+            cleaned = raw_tok.strip(".,;:!?()[]{}<>\"'`")
+            if cleaned and is_secret_like(cleaned, version=1):
+                continue
+            kept.append(raw_tok)
+        return " ".join(kept)
+    pass0 = _SPACED_PAN_RE_V2.sub("", _API_KEY_ASSIGN_RE_V2.sub("", text))
+    pass1 = _RUN_RE.sub(lambda m: _scrub_run_v2(m.group(0)), pass0)
+    pass2 = _PREFIX_SPAN_RE_V2.sub(
+        lambda m: "" if is_secret_like(m.group(0), version=2) else m.group(0), pass1,
+    )
+    return _WIDE_SPAN_RE_V2.sub(
+        lambda m: "" if is_secret_like(m.group(0).strip(".,:/+-"), version=2) else m.group(0), pass2,
+    )
+
+
+def _span_tokens_v2(body: str) -> list[str]:
+    """Classify one lowercased ASCII span: grouped numeric (commas dropped, ONE canonical token),
+    dotted numeric/version, simple word, else the ASCII word runs of a malformed span."""
+    if _GROUPED_FULL_V2.fullmatch(body):
+        return [body.replace(",", "")]
+    if _DOTTED_FULL_V2.fullmatch(body) or _SIMPLE_FULL_V2.fullmatch(body):
+        return [body]
+    return _FALLBACK_ASCII_V2.findall(body)
+
+
+def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> list[str]:
+    """Domain-agnostic lexical tokenization.
+
+    v1 (legacy, bit-for-bit): lowercase `[a-z0-9_]+` runs longer than 2 chars minus stopwords.
+    v2: v2 custody scrub, span-first extraction before lowercasing (spans mixing a non-ASCII
+    letter/digit with an ASCII digit are skipped whole), one canonical token per numeric span, and 2+ char tokens or
+    bare 1-digit numerals, minus the v2 stoplist and secret-like tokens."""
+    _check_tokenizer_version(version)
+    if version == TOKENIZER_VERSION_V1:
+        return [w for w in _TOKEN_RE_V1.findall(text.lower()) if len(w) > 2 and w not in _STOPWORDS_V1]
+    out: list[str] = []
+    scrubbed = scrub_secret_spans(text, version=2)
+    # Pieces lying inside a recognized ISO date-time (`03.123456789z`) skip the secret filter: their
+    # characters are calendar-constrained, and judged alone they look like random fragments. A span
+    # crossing a date-time edge (`03.123456789Z,next`: `[\w.,%]` joins the `,`) is cut at that edge, so
+    # the date-time piece and its neighbour are each judged alone. Both lists are position-sorted and
+    # disjoint, so one advancing cursor (`ts_idx`) keeps the whole pass linear.
+    ts_bounds = [(tm.start(), tm.end()) for tm in _ISO_TS_EMBED_RE.finditer(scrubbed)]
+    ts_idx, n_ts = 0, len(ts_bounds)
+    for m in _SPAN_RE_V2.finditer(scrubbed):
+        m_start, m_end = m.span()
+        while ts_idx < n_ts and ts_bounds[ts_idx][1] <= m_start:
+            ts_idx += 1
+        pos, j = m_start, ts_idx
+        while j < n_ts and ts_bounds[j][0] < m_end:
+            s, e = ts_bounds[j]
+            if pos < s:
+                _span_piece_tokens_v2(scrubbed[pos:s], False, out)
+            _span_piece_tokens_v2(scrubbed[max(pos, s):min(e, m_end)], True, out)
+            pos = min(e, m_end)
+            if e > m_end:
+                break  # the date-time continues into the next span: keep the cursor on it
+            j += 1
+        if pos < m_end:
+            _span_piece_tokens_v2(scrubbed[pos:m_end], False, out)
+    return out
+
+
+def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str]) -> None:
+    """Append the v2 tokens of one span piece (`in_ts` = wholly inside an ISO date-time)."""
+    orig = raw.lstrip("$€£¥").strip(".,")
+    # A non-ASCII letter/digit next to an ASCII digit (`12.5K` Kelvin sign, `12.5٢`) skips the span
+    # whole; an ordinary non-ASCII word (`café`) keeps its ASCII word runs exactly as v1 does.
+    if not orig or (
+        any(not ch.isascii() and ch.isalnum() for ch in orig) and any("0" <= ch <= "9" for ch in orig)
+    ):
+        return
+    body = orig.lower()
+    if not in_ts and is_secret_like(body, version=2):
+        return
+    for tok in _span_tokens_v2(body):
+        tok = tok.strip("_")
+        if (
+            (len(tok) >= 2 or (len(tok) == 1 and tok.isdigit()))
+            and tok not in _STOPWORDS_V2
+            and (in_ts or not is_secret_like(tok, version=2))
+        ):
+            out.append(tok)
 
 
 def _find_split_point(data: bytes, start: int, target_end: int, min_end: int) -> int:

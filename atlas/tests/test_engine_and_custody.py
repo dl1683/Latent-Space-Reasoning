@@ -2481,5 +2481,1032 @@ class EdgeEconomicsPinTests(unittest.TestCase):
         np.testing.assert_array_equal(cached_z, cached_before)
 
 
+# --------------------------------------------------------------------------- Track A V3e-Retrieval (Rev 13)
+
+_V3E_SECRET_FIXTURES: dict[str, list[str]] = {
+    "note(ref_4111111111111111european)": ["note", "ref"],
+    "note(ref.4111.1111.1111.1111usd2)": ["note", "ref"],
+    "note(ref.v4111.1111.1111.1111)": ["note", "ref"],
+    "note(ref.4111.1111.1111.1111usd)": ["note", "ref"],
+    "note(ref_4111-1111-1111-1111)": ["note", "ref"],
+    "note(ref.4111.1111.1111.1111)": ["note", "ref"],
+    "note(ref.4111--1111-1111-1111)": ["note", "ref"],
+    "note(ref_4111_1111_1111_1111)": ["note", "ref"],
+    "note(api-4111-1111-1111-1111)": ["note", "api"],
+    "v4111.1111.1111.1111": [],
+    "note(ref:4111-1111-1111-1111)": ["note", "ref"],
+    "note(3141.2718.1618.1414)": ["note"],
+    "note(api-keysecret)": ["note"],
+    "note(sk-live-abc123)": ["note"],
+    "apikey123": [],
+    "123,456,789,012": [],
+    "deadbeefcafebabe": [],
+    "qzvwxkjhgfdsamnbtr": [],
+    "qawesirutyopldfghjcvbnzm": [],
+}
+# Every secret piece of the fixtures above (the filler corpora never contain these substrings).
+_V3E_SECRET_FRAGMENTS = (
+    "4111", "1111", "3141", "2718", "1618", "1414", "keysecret", "abc123", "apikey", "deadbeef", "cafebabe",
+    "qzvwxkjhgfdsamnbtr", "qawesirutyopldfghjcvbnzm", "european", "usd", "live", "123", "456", "789", "012",
+)
+_V3E_PRESENCE: dict[str, list[str]] = {
+    "v2025.12.07.0001": ["v2025", "12", "07", "0001"],
+    "v2025.1207.1234.0001": ["v2025", "1207", "1234", "0001"],
+    "v2025.12.07": ["v2025.12.07"],
+    "12.5K": [],  # Kelvin sign: a span with a non-ASCII alphanumeric is skipped whole
+    "12.5٢": [],  # Arabic-Indic digit
+    "1,234%5": ["1", "234", "5"],
+    "100%%": ["100"],
+    "item1,234": ["item1", "234"],
+    "$1,250M.": ["1250m"],
+    "$4.2B.": ["4.2b"],
+    "-7%": ["7%"],
+    "v2.1.0-rc1": ["v2.1.0", "rc1"],
+    "TTL = 5": ["ttl", "5"],
+}
+_V3E_FILLER = (
+    "ledger vault routing quota", "refund policy approval manager", "walrus harbor ferry schedule",
+    "zephyr rollout deployment window", "quokka bridge anchor rollout", "orchard pruning season",
+)
+_V3E_SECRET_DOC = ("walrus ledger bridge\n" + "\n".join(
+    f"walrus ledger {f} quokka" for f in _V3E_SECRET_FIXTURES) + "\n").encode()
+
+
+def _v3e_sources(extra: Any = ()) -> list[tuple[str, bytes]]:
+    filler = [(f"misc/f{i:02d}.md", f"{_V3E_FILLER[i % 6]} topic{i}\nshared marker beacon\n".encode())
+              for i in range(14)]
+    return list(extra) + filler
+
+
+def _v3e_atlas(sources: list[tuple[str, bytes]], tokenizer_version: int = 2) -> Atlas:
+    enc = HashingEncoder(dim=64)
+    return Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tokenizer_version), enc)
+
+
+def _v3e_assert_clean(test: unittest.TestCase, terms: Any, where: str) -> None:
+    bad = sorted(str(t) for t in terms if any(f in str(t) for f in _V3E_SECRET_FRAGMENTS))
+    test.assertEqual(bad, [], f"secret fragments leaked into {where}")
+
+
+class V3eTokenizerV2Tests(unittest.TestCase):
+    """Rev 13 Item 1: span-first v2 tokenizer, 3-pass scrubber, strict version typing, v1 parity."""
+
+    def test_v2_presence_token_lists(self) -> None:
+        from atlas.chunk import tokenize_generic
+
+        for text, want in _V3E_PRESENCE.items():
+            with self.subTest(text=text):
+                self.assertEqual(tokenize_generic(text), want)
+                self.assertEqual(tokenize_generic(text, version=2), want)
+
+    def test_v2_secret_fixture_token_lists_and_scrub(self) -> None:
+        from atlas.chunk import scrub_secret_spans, tokenize_generic
+
+        for text, want in _V3E_SECRET_FIXTURES.items():
+            with self.subTest(text=text):
+                self.assertEqual(tokenize_generic(text, version=2), want)
+                scrubbed = scrub_secret_spans(text, version=2)
+                self.assertFalse(any(f in scrubbed for f in _V3E_SECRET_FRAGMENTS), scrubbed)
+                self.assertEqual(tokenize_generic(scrubbed, version=2), want)
+
+    def test_strict_version_typing(self) -> None:
+        from atlas.chunk import is_secret_like, scrub_secret_spans, tokenize_generic
+
+        for bad in (True, False, 2.0, "2", 0, 3, None, np.int64(2)):
+            with self.subTest(version=repr(bad)):
+                with self.assertRaises(ValueError):
+                    tokenize_generic("alpha beta", version=bad)
+                with self.assertRaises(ValueError):
+                    is_secret_like("alpha", version=bad)
+                with self.assertRaises(ValueError):
+                    scrub_secret_spans("alpha beta", version=bad)
+                with self.assertRaises(ValueError):
+                    AtlasSnapshot(dim=8, tokenizer_version=bad)
+
+    def test_v1_bit_parity_and_hashing_encoder_pin(self) -> None:
+        import re as _re
+
+        from atlas import embed as embed_mod
+        from atlas.chunk import _STOPWORDS_V1, is_secret_like, tokenize_generic
+
+        self.assertTrue(is_secret_like("12500000", version=1))  # v1 behaviour is frozen
+        self.assertFalse(is_secret_like("12500000", version=2))  # a plain count is not a secret on v2
+        for text in [*_V3E_PRESENCE, *_V3E_SECRET_FIXTURES, "Note(DeadBeef) the cat_dog over 42 ab"]:
+            legacy = [t for t in _re.findall(r"[a-z0-9_]+", text.lower()) if len(t) > 2 and t not in _STOPWORDS_V1]
+            self.assertEqual(tokenize_generic(text, version=1), legacy, text)
+        self.assertEqual(tokenize_generic("note(deadbeef)", version=1), ["note", "deadbeef"])
+        seen: list[Any] = []
+        real = embed_mod.tokenize_generic
+        with patch.object(embed_mod, "tokenize_generic",
+                          side_effect=lambda t, **kw: (seen.append(kw.get("version")), real(t, **kw))[1]):
+            HashingEncoder(dim=32).encode_queries(["v2.1.0-rc1 TTL = 5 note(deadbeef)"])
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {1})  # hash-v1 vectors never move with the lexical tokenizer
+
+
+class V3eVocabCustodyTests(unittest.TestCase):
+    """Persisted v2 vocab presence/absence across build, add/edit, Hop-2 clue inputs, withdrawal, reload."""
+
+    VERSION_DOC = (b"release v2025.12.07.0001 shipped\nbuild v2025.1207.1234.0001 tagged\n"
+                   b"hotfix v2025.12.07 promoted\n")
+
+    def test_version_strings_present_in_persisted_v2_vocab(self) -> None:
+        want = {"v2025", "12", "07", "0001", "1207", "1234", "v2025.12.07"}
+        atlas = _v3e_atlas(_v3e_sources([("rel/notes.md", self.VERSION_DOC)]))
+        self.assertTrue(want <= set(atlas.snapshot._vocab))
+        with tempfile.TemporaryDirectory() as d:
+            atlas.save(d)
+            loaded = AtlasSnapshot.load(d)
+            self.assertEqual(loaded.tokenizer_version, 2)
+            self.assertTrue(want <= set(loaded._vocab))
+        control = _v3e_atlas(_v3e_sources([("rel/notes.md", self.VERSION_DOC)]), tokenizer_version=1)
+        self.assertTrue({"07", "12", "v2025.12.07"}.isdisjoint(control.snapshot._vocab))  # v1 lineage unchanged
+
+    def test_secret_fixtures_absent_across_lifecycle(self) -> None:
+        control = _v3e_atlas(_v3e_sources([("pay/walrus.md", _V3E_SECRET_DOC)]), tokenizer_version=1)
+        self.assertIn("4111", control.snapshot._vocab)  # the fixture is a real leak on the legacy tokenizer
+        atlas = _v3e_atlas(_v3e_sources([("pay/walrus.md", _V3E_SECRET_DOC)]))
+        _v3e_assert_clean(self, atlas.snapshot._vocab, "build vocab")
+        self.assertIn("walrus", atlas.snapshot._vocab)
+        atlas.maintain(add_or_edit_sources=[
+            ("pay/walrus.md", _V3E_SECRET_DOC + b"walrus ledger edited note(ref.4111.1111.1111.1111) tail\n"),
+            ("pay/added.md", ("quokka harbor\n" + " ".join(reversed(list(_V3E_SECRET_FIXTURES))) + "\n").encode()),
+        ])
+        _v3e_assert_clean(self, atlas.snapshot._vocab, "add/edit vocab")
+        state = atlas.head().payload
+        _v3e_assert_clean(self, atlas._bm25_for(state).lookup.keys(), "BM25 lookup")
+        _v3e_assert_clean(self, {t for u in state.active_ids.tolist() for t in state.sparse_signatures[int(u)]}, "sparse signatures")
+        atlas.maintain(withdraw_sources=["pay/added.md"])
+        _v3e_assert_clean(self, atlas.snapshot._vocab, "post-withdrawal vocab")
+        with tempfile.TemporaryDirectory() as d:
+            atlas.save(d)
+            loaded = Atlas.load(d, HashingEncoder(dim=64))
+            _v3e_assert_clean(self, loaded.snapshot._vocab, "reloaded vocab")
+            self.assertEqual(loaded.head().payload.tokenizer_version, 2)
+
+    def test_hop2_encoder_clue_inputs_never_carry_secret_pieces(self) -> None:
+        from atlas import engine as engine_mod
+
+        atlas = _v3e_atlas(_v3e_sources([
+            ("pay/walrus.md", _V3E_SECRET_DOC),
+            ("pay/quokka.md", b"quokka zephyr routing table\nzephyr anchor rollout\n"),
+            ("ops/zephyr.md", b"zephyr rollout deployment plan\nrollout window\n"),
+        ]))
+        real = engine_mod._encode_hop2_query
+        for name, kw in (("tail_lift", dict(fusion_mode="tail_lift")), ("signature", {})):
+            texts: list[str] = []
+            with self.subTest(route=name), patch.object(
+                    engine_mod, "_encode_hop2_query", side_effect=lambda e, t: (texts.append(t), real(e, t))[1]):
+                res = atlas.orient("walrus ledger refund", k=6, evidence_set=True, hybrid_bm25=True,
+                                   sig_2hop=True, **kw)
+                self.assertTrue(texts, "the Hop-2 route must actually encode a clue")
+                for t in texts:
+                    clue = t.split("\n", 1)[1]
+                    self.assertTrue(clue.strip())
+                    _v3e_assert_clean(self, clue.split(), f"{name} Hop-2 clue")
+                _v3e_assert_clean(self, [json.dumps(res.to_dict())], f"{name} result")
+
+    def test_ttl_terms_in_query_term_coverage_and_hot_bands(self) -> None:
+        doc = b"session store notes\ncache TTL = 5 seconds for tokens\nunrelated trailing line\n"
+        for tv in (2, 1):
+            with self.subTest(tokenizer_version=tv):
+                atlas = _v3e_atlas(_v3e_sources([("cfg/cache.md", doc)]), tokenizer_version=tv)
+                res = atlas.orient("TTL = 5", k=4, evidence_set=True, hybrid_bm25=True)
+                cov = {t: (c, n) for t, c, n in res.query_term_coverage}
+                self.assertIn("ttl", cov)
+                self.assertEqual("5" in cov, tv == 2)  # single digits are terms only on v2
+                if tv == 2:
+                    self.assertEqual(cov["5"], (1, 1))
+                    i = [p.source_id for p in res.pointers].index("cfg/cache.md")
+                    self.assertIn(2, {ln for a, b in res.pointer_hot_bands[i] for ln in range(a, b + 1)})
+
+
+class V3eManifestFormatTests(unittest.TestCase):
+    """Rev 13 Item 1C: format/tokenizer validation, parser, identity, load ordering, Tier-1 and refresh."""
+
+    def _saved(self, d: str | Path, tokenizer_version: int = 2) -> tuple[Atlas, Path, dict]:
+        atlas = _v3e_atlas(_v3e_sources([("rel/notes.md", V3eVocabCustodyTests.VERSION_DOC)]), tokenizer_version)
+        atlas.save(d)
+        meta = json.loads((Path(d) / "manifest.json").read_text(encoding="utf-8"))
+        return atlas, Path(d), meta
+
+    def test_validate_manifest_format_and_tokenizer_matrix(self) -> None:
+        from atlas.snapshot import FORMAT_V1, FORMAT_V2, FORMAT_V3, validate_manifest_format_and_tokenizer as val
+
+        self.assertEqual(val({}), (FORMAT_V1, 1))
+        self.assertEqual(val({"format": FORMAT_V1}), (FORMAT_V1, 1))
+        self.assertEqual(val({"format": FORMAT_V1, "tokenizer_version": 1}), (FORMAT_V1, 1))
+        self.assertEqual(val({"format": FORMAT_V2}), (FORMAT_V2, 1))
+        self.assertEqual(val({"format": FORMAT_V2, "tokenizer_version": 1}), (FORMAT_V2, 1))
+        self.assertEqual(val({"format": FORMAT_V3, "tokenizer_version": 2}), (FORMAT_V3, 2))
+        for bad in ([], "x", None, {"format": 3}, {"format": "latent-atlas-v9"}, {"format": None},
+                    {"format": FORMAT_V3}, {"format": FORMAT_V3, "tokenizer_version": 1},
+                    {"format": FORMAT_V3, "tokenizer_version": True}, {"format": FORMAT_V3, "tokenizer_version": 2.0},
+                    {"format": FORMAT_V3, "tokenizer_version": "2"}, {"format": FORMAT_V2, "tokenizer_version": 2},
+                    {"format": FORMAT_V2, "tokenizer_version": True}, {"tokenizer_version": 2},
+                    {"format": FORMAT_V1, "tokenizer_version": None}):
+            with self.subTest(meta=repr(bad)), self.assertRaises(ValueError):
+                val(bad)
+
+    def test_parse_published_arrays_fail_closed_matrix(self) -> None:
+        from atlas.snapshot import _parse_published_arrays
+
+        def readable(meta: Any) -> bool:
+            return _parse_published_arrays(json.dumps(meta).encode())[3]
+
+        good = "arrays_e1_v3_0123abcd"
+        self.assertTrue(_parse_published_arrays(None)[3])
+        self.assertTrue(readable({"epoch_id": 1}))  # keyless V1
+        self.assertTrue(readable({"format": "latent-atlas-v1"}))
+        self.assertTrue(readable({"format": "latent-atlas-v2", "arrays_dir": "arrays_custom"}))
+        self.assertEqual(_parse_published_arrays(json.dumps(
+            {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": good}).encode())[0], good)
+        for bad in ({"format": "latent-atlas-v2", "arrays_dir": "   "}, {"format": "latent-atlas-v2"},
+                    {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": "arrays_custom"},
+                    {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": "arrays_e1_v3_0123ABCD"},
+                    {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": good + "/../x"},
+                    {"format": "latent-atlas-v3", "tokenizer_version": 2, "arrays_dir": f" {good}"},
+                    {"format": "latent-atlas-v3", "tokenizer_version": 2},
+                    {"format": "latent-atlas-v3", "arrays_dir": good},
+                    {"format": "latent-atlas-v3", "tokenizer_version": True, "arrays_dir": good},
+                    {"format": "latent-atlas-v2", "tokenizer_version": 2, "arrays_dir": "arrays_custom"}, [1, 2]):
+            with self.subTest(meta=bad):
+                self.assertFalse(readable(bad))
+
+    def test_v3_round_trip_identity_and_v2_keyless_compat(self) -> None:
+        from atlas.engine import _manifest_identity
+        from atlas.snapshot import _V3_ARRAYS_DIR_RE
+
+        q = "release v2025.12.07 hotfix"
+        with tempfile.TemporaryDirectory() as d2, tempfile.TemporaryDirectory() as d1:
+            atlas, root, meta = self._saved(d2, 2)
+            self.assertEqual((meta["format"], meta["tokenizer_version"]), ("latent-atlas-v3", 2))
+            self.assertIsNotNone(_V3_ARRAYS_DIR_RE.fullmatch(meta["arrays_dir"]))
+            ident = _manifest_identity(root)
+            self.assertEqual((len(ident), ident[5]), (6, 2))
+            loaded = Atlas.load(root, HashingEncoder(dim=64))
+            sha = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(loaded.head().payload.tokenizer_version, 2)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha)
+            a, b = (x.orient(q, k=4, evidence_set=True, hybrid_bm25=True) for x in (atlas, loaded))
+            self.assertEqual([p.unit_id for p in a.pointers], [p.unit_id for p in b.pointers])
+            self.assertEqual([float(s).hex() for s in a.pointer_scores], [float(s).hex() for s in b.pointer_scores])
+            # The saver's serving pin carries the digest it just committed (Atlas.save stamps the head).
+            self.assertEqual((a.loaded_manifest_sha256, b.loaded_manifest_sha256), (sha, sha))
+            self.assertNotIn("loaded_manifest_sha256", b.to_dict())  # prompt payload is unchanged
+            # A v1 lineage keeps writing keyless latent-atlas-v2 manifests that old readers understand.
+            _, root1, meta1 = self._saved(d1, 1)
+            self.assertEqual(meta1["format"], "latent-atlas-v2")
+            self.assertNotIn("tokenizer_version", meta1)
+            self.assertEqual(_manifest_identity(root1)[5], 1)
+            self.assertEqual(AtlasSnapshot.load(root1).tokenizer_version, 1)
+
+    def test_keyless_v1_dispatches_to_legacy_reader_with_tokenizer_v1(self) -> None:
+        class _Stop(Exception):
+            pass
+
+        seen: list[int] = []
+
+        def legacy(self_: AtlasSnapshot, root_: Path, meta_: dict) -> None:
+            seen.append(self_.tokenizer_version)
+            raise _Stop
+
+        with tempfile.TemporaryDirectory() as d:
+            _, root, meta = self._saved(d, 1)
+            for fmt in (None, "latent-atlas-v1"):
+                m = {k: v for k, v in meta.items() if k != "format"}
+                if fmt is not None:
+                    m["format"] = fmt
+                (root / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+                with patch.object(AtlasSnapshot, "_load_v1", autospec=True, side_effect=legacy), \
+                        patch.object(AtlasSnapshot, "_load_v2", autospec=True, side_effect=AssertionError):
+                    with self.assertRaises(_Stop):
+                        AtlasSnapshot.load(root)
+        self.assertEqual(seen, [1, 1])
+
+    def test_load_rejects_bad_pairs_before_any_column_opens(self) -> None:
+        from atlas.engine import _manifest_identity
+
+        with tempfile.TemporaryDirectory() as d:
+            _, root, meta = self._saved(d, 2)
+            for change in ({"tokenizer_version": 1}, {"tokenizer_version": "2"}, {"tokenizer_version": True},
+                           {"tokenizer_version": None}, {"format": "latent-atlas-v2"},
+                           {"arrays_dir": "arrays_custom"}, {"format": "latent-atlas-v7"}):
+                bad = {**meta, **change}
+                if "tokenizer_version" in change and change["tokenizer_version"] is None:
+                    bad.pop("tokenizer_version")
+                (root / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+                with self.subTest(change=change), \
+                        patch.object(AtlasSnapshot, "_load_v1", autospec=True, side_effect=AssertionError), \
+                        patch.object(AtlasSnapshot, "_load_v2", autospec=True, side_effect=AssertionError), \
+                        patch.object(np, "load", side_effect=AssertionError):
+                    with self.assertRaises(ValueError):
+                        AtlasSnapshot.load(root)
+                    if "arrays_dir" not in change:
+                        with self.assertRaises(ValueError):
+                            _manifest_identity(root)
+
+    def test_old_reader_legacy_path_fails_closed_on_v3(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            _, root, meta = self._saved(d, 2)
+            self.assertFalse((root / "arrays.npz").exists())
+
+            def old_reader() -> None:  # pre-V3 dispatch: anything not latent-atlas-v2 went to _load_v1
+                AtlasSnapshot(dim=meta["dim"], encoder_id=meta["encoder_id"])._load_v1(root, meta)
+
+            with self.assertRaises(FileNotFoundError):  # clean V3 dir: no legacy arrays at all
+                old_reader()
+            np.savez(root / "arrays.npz", mu_epoch=np.zeros(meta["dim"], dtype=np.float32))
+            with self.assertRaises(KeyError):  # a leftover arrays.npz still lacks the v1 JSON keys
+                old_reader()
+
+    def test_sync_tier1_checks_tokenizer_on_both_fences(self) -> None:
+        from atlas import engine as engine_mod
+        from atlas.kv_reader import KvBankStore
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as kd:
+            _, root, _ = self._saved(Path(d) / "idx", 2)
+            snap = AtlasSnapshot.load(root)
+            tier0 = (int(snap.epoch_id), int(snap.data_version))
+            base = snap.__dict__["_disk_bases"][engine_mod._disk_key(root)]
+            self.assertTrue(engine_mod._tier0_disk_matches(root, tier0, base, 2))
+            self.assertFalse(engine_mod._tier0_disk_matches(root, tier0, base, 1))
+            fp = hashlib.sha256(b"v3e-tier1").hexdigest()
+            calls: list[int] = []
+            real = engine_mod._tier0_disk_matches
+
+            def spy(*a: Any) -> bool:
+                calls.append(int(a[3]))
+                return real(*a)
+
+            with patch.object(engine_mod, "_tier0_disk_matches", side_effect=spy):
+                rep = engine_mod.sync_tier1(snap, KvBankStore(Path(kd) / "kv", fingerprint=fp), None, tier0_dir=root)
+            self.assertEqual(calls, [2, 2])  # early fence AND commit fence carry the lineage's tokenizer
+            self.assertFalse(rep["tier0_changed"])
+            snap._tokenizer_version = 1  # an in-memory view whose tokenizer disagrees with disk
+            rep = engine_mod.sync_tier1(snap, KvBankStore(Path(kd) / "kv2", fingerprint=fp), None, tier0_dir=root)
+            self.assertEqual((rep["tier0_changed"], rep["published"]), (True, False))
+
+    def test_refresh_refuses_in_lineage_tokenizer_change_and_replaces_warm_bm25(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            _, root, _ = self._saved(Path(d) / "idx", 1)
+            reader = Atlas.load(root, HashingEncoder(dim=64))
+            self.assertTrue(reader.orient("release hotfix", k=4, evidence_set=True, hybrid_bm25=True).pointers)
+            old_bm25 = reader._bm25_for(reader.head().payload)
+            self.assertEqual(old_bm25.tokenizer_version, 1)
+            self._saved(root, 2)  # an in-place v2 rebuild (fresh lineage) lands on disk
+            head = reader.head()
+            with self.assertRaisesRegex(ValueError, "tokenizer_version"):
+                reader.refresh(root)
+            self.assertIs(reader.head(), head)
+            self.assertTrue(reader.refresh(root, allow_lineage_reset=True))
+            state = reader.head().payload
+            self.assertEqual(state.tokenizer_version, 2)
+            new_bm25 = reader._bm25_for(state)
+            self.assertIsNot(new_bm25, old_bm25)
+            self.assertEqual(new_bm25.tokenizer_version, 2)
+            res = reader.orient("v2025.12.07", k=4, evidence_set=True, hybrid_bm25=True)
+            self.assertIn("v2025.12.07", {t for t, _c, _n in res.query_term_coverage})
+            self.assertEqual(res.pointers[0].source_id, "rel/notes.md")
+
+    def test_refresh_reset_decision_comes_from_each_observation_only(self) -> None:
+        from atlas import engine as engine_mod
+
+        with tempfile.TemporaryDirectory() as d:
+            _, root, _ = self._saved(Path(d) / "idx", 1)
+            reader = Atlas.load(root, HashingEncoder(dim=64))
+            cur = reader.head().payload
+            ident = engine_mod._manifest_identity(root)
+            # Race 1: the pre-load read sees a foreign lineage (a sanctioned reset), but the generation
+            # actually loaded is the SAME lineage with another tokenizer: refuse, never adopt.
+            same_lineage = AtlasSnapshot.load(root)
+            same_lineage._tokenizer_version = 2
+            same_lineage.data_version = int(cur.data_version) + 1
+            with patch.object(engine_mod, "_manifest_identity", return_value=(*ident[:4], "foreign-lineage", 2)), \
+                    patch.object(AtlasSnapshot, "load", return_value=same_lineage):
+                with self.assertRaisesRegex(ValueError, "tokenizer_version"):
+                    reader.refresh(root, allow_lineage_reset=True)
+            self.assertIs(reader.head().payload, cur)
+            # Race 2: the pre-load read is an ordinary same-lineage successor, but a fresh v2 lineage
+            # landed before the load: the LOADED generation decides, and it is adopted as a reset.
+            self._saved(Path(d) / "other", 2)
+            fresh = AtlasSnapshot.load(Path(d) / "other")
+            successor = (int(cur.epoch_id), int(cur.data_version) + 1, *ident[2:5], 1)
+            real_adopt = Atlas._adopt_and_publish
+            with patch.object(engine_mod, "_manifest_identity", return_value=successor), \
+                    patch.object(AtlasSnapshot, "load", return_value=fresh), \
+                    patch.object(Atlas, "_adopt_and_publish", autospec=True, side_effect=real_adopt) as adopt:
+                self.assertTrue(reader.refresh(root, allow_lineage_reset=True))
+            self.assertTrue(adopt.call_args.kwargs["allow_lineage_reset"])
+            self.assertEqual(reader.head().payload.tokenizer_version, 2)
+
+
+class V3eBm25fParityTests(unittest.TestCase):
+    """`cand_term_matrix` + `_bm25f_weighted(ones)` reproduce `scores_bm25f` to 0 ULP."""
+
+    def _bm25(self, tokenizer_version: int) -> Any:
+        atlas = _v3e_atlas(_v3e_sources([
+            ("walrus/ledger.md", b"walrus ledger walrus rollout\nledger audit\n"),
+            ("walrus/harbor.md", b"harbor ferry walrus\n"),
+            ("pay/notes.md", b"note(deadbeef) refund approval\nnote rollout\n"),
+            ("ops/kestrel/plan.md", b"deployment window plan\n"),
+        ]), tokenizer_version)
+        self._keep = atlas  # the BM25 path index reads its pin through a weakref: keep the pin alive
+        return atlas._bm25_for(atlas.head().payload)
+
+    def test_zero_ulp_parity(self) -> None:
+        from atlas.engine import _bm25f_weighted
+
+        cases = (
+            (2, "audit approval", "body-only"),
+            (2, "kestrel", "path-only"),
+            (2, "walrus ledger rollout kestrel", "combined"),
+            (2, "walrus walrus ledger walrus", "repeated-term"),
+            (2, "qqqnothere zzznothere", "0-hit"),
+            (1, "note(deadbeef) refund", "v1 note(deadbeef)"),
+            (1, "walrus ledger rollout kestrel", "v1 combined"),
+        )
+        for tv, query, label in cases:
+            bm25 = self._bm25(tv)
+            cand = np.arange(bm25.n, dtype=np.int64)
+            for coord in (0.15, 0.0):
+                with self.subTest(case=label, coord=coord):
+                    full = bm25.scores_bm25f(query, coord_weight=coord)
+                    for pos in (cand, cand[::2][::-1]):  # all rows, and an unsorted subset
+                        terms, cb, cp, h, posts = bm25.cand_term_matrix(query, pos)
+                        self.assertEqual(len(posts), len(terms))
+                        hits = h.sum(axis=1).astype(np.int32)
+                        got = _bm25f_weighted(cb, cp, hits, np.ones(len(terms)), coord_weight=coord)
+                        self.assertEqual([float(x).hex() for x in got], [float(x).hex() for x in full[pos]])
+                    terms, cb, cp, h, _ = bm25.cand_term_matrix(query, cand)
+                    if label == "0-hit":
+                        self.assertFalse(np.any(full) or np.any(h))
+                    elif label == "path-only":
+                        self.assertTrue(np.any(cp) and not np.any(cb))
+                    elif label == "body-only":
+                        self.assertTrue(np.any(cb) and not np.any(cp))
+                    elif label == "repeated-term":
+                        self.assertEqual(terms, ["walrus", "ledger"])  # de-duplicated, query order
+                    else:
+                        self.assertTrue(np.any(h.sum(axis=1) >= 2))  # the coordination factor is exercised
+
+
+class V3eHop2GateTests(unittest.TestCase):
+    """Rev 13 Item 3: provenance-gated Hop-2 clues, `_safe_clue_term`, and subquery exclusion."""
+
+    SRC = [
+        ("pay/walrus.md", b"walrus ledger bridge quokka\nquokka anchor marker\n"),
+        ("pay/quokka.md", b"quokka zephyr routing table\nzephyr anchor rollout\n"),
+        ("ops/zephyr.md", b"zephyr rollout deployment plan\nrollout window\n"),
+    ]
+
+    def test_safe_clue_term(self) -> None:
+        from atlas.engine import _safe_clue_term
+
+        for term, ok in (("quokka", True), ("ab", False), ("123", False), ("v12", True), ("x9z", True),
+                         ("deadbeefcafebabe", False), ("qzvwxkjhgfdsamnbtr", False), ("apikey123", False)):
+            with self.subTest(term=term):
+                self.assertEqual(_safe_clue_term(term, version=2, min_len=3), ok)
+
+    def test_v1_pins_and_empty_clues_never_encode_hop2(self) -> None:
+        from atlas import engine as engine_mod
+
+        for tv in (1, 2):
+            atlas = _v3e_atlas(_v3e_sources(self.SRC), tv)
+            state = atlas.head().payload
+            ptrs = list(atlas.orient("walrus ledger", k=4).pointers)
+            self.assertEqual(engine_mod.signature_clue(state, ptrs, "walrus ledger") == "", tv == 1)
+            bm25 = atlas._bm25_for(state)
+            seeds = [p.unit_id for p in ptrs]
+            if tv == 1:
+                self.assertEqual(engine_mod._hop2_tail_lift_gate(state, bm25, seeds, set(), 2, 6), "")
+            for q2, sig, s in ((0, 6, seeds), (2, 0, seeds), (2, 6, [])):
+                self.assertEqual(engine_mod._hop2_tail_lift_gate(state, bm25, s, set(), q2, sig), "")
+            for kw in (dict(fusion_mode="tail_lift"), {}):
+                route = kw.get("fusion_mode", "signature")
+                with self.subTest(tokenizer_version=tv, route=route), \
+                        patch.object(engine_mod, "_encode_hop2_query", wraps=engine_mod._encode_hop2_query) as enc:
+                    atlas.orient("walrus ledger", k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True, **kw)
+                    if tv == 1:
+                        self.assertEqual(enc.call_count, 0)
+                    else:
+                        self.assertGreaterEqual(enc.call_count, 1)
+                with self.subTest(tokenizer_version=tv, route=route, empty_clue=True), \
+                        patch.object(engine_mod, "_encode_hop2_query", wraps=engine_mod._encode_hop2_query) as enc, \
+                        patch.object(engine_mod, "_hop2_tail_lift_gate", return_value=""), \
+                        patch.object(engine_mod, "signature_clue", return_value=""):
+                    atlas.orient("walrus ledger", k=6, evidence_set=True, hybrid_bm25=True, sig_2hop=True, **kw)
+                    self.assertEqual(enc.call_count, 0)
+
+    def test_clues_exclude_query_and_subquery_terms(self) -> None:
+        from atlas import engine as engine_mod
+
+        atlas = _v3e_atlas(_v3e_sources(self.SRC), 2)
+        state = atlas.head().payload
+        ptrs = list(atlas.orient("walrus ledger quokka zephyr", k=6).pointers)
+        base = engine_mod.signature_clue(state, ptrs, "walrus ledger").split()
+        self.assertTrue({"quokka", "zephyr"} & set(base))
+        sub = engine_mod.signature_clue(state, ptrs, "walrus ledger", subqueries=("Quokka", "zephyr-rollout")).split()
+        self.assertTrue(sub)
+        self.assertTrue({"quokka", "zephyr", "rollout", "walrus", "ledger"}.isdisjoint(sub))
+        texts: list[str] = []
+        real = engine_mod._encode_hop2_query
+        with patch.object(engine_mod, "_encode_hop2_query",
+                          side_effect=lambda e, t: (texts.append(t), real(e, t))[1]):
+            for kw in (dict(fusion_mode="tail_lift"), {}):
+                atlas.orient("walrus ledger", subqueries=["quokka marker"], k=6, evidence_set=True,
+                             hybrid_bm25=True, sig_2hop=True, **kw)
+        self.assertTrue(texts)
+        for t in texts:
+            clue = set(t.split("\n", 1)[1].split())
+            self.assertTrue({"quokka", "marker", "walrus", "ledger"}.isdisjoint(clue), t)
+
+
+# --------------------------------------------------------------------------- Rev 13 review fixes (Iteration 13)
+
+class V3eReview13FixTests(unittest.TestCase):
+    """Linear suffix strip, v2 scrubber precision, manifest-digest freshness, arrays_dir guard, clue cap."""
+
+    def test_strip_alnum_suffix_is_linear_and_matches_regex_semantics(self) -> None:
+        import random
+        import re as _re
+
+        from atlas.chunk import _strip_alnum_suffix, is_secret_like, scrub_secret_spans
+
+        ref = _re.compile(r"[a-z][a-z0-9]*\Z")
+        rng = random.Random(13)
+        cases = ["", "a", "_", "4111usd", "4111.1111usd2", "v2025", "12ab3", "ab_", "_ab", "1a2b", "a" * 50 + "_"]
+        cases += ["".join(rng.choice("ab09_.-") for _ in range(rng.randint(0, 24))) for _ in range(3000)]
+        for s in cases:
+            self.assertEqual(_strip_alnum_suffix(s), ref.sub("", s, count=1), s)
+        hostile = "a" * 16384 + "_"
+        for fn in (_strip_alnum_suffix, lambda t: is_secret_like(t, version=2),
+                   lambda t: scrub_secret_spans(t, version=2)):
+            t0 = perf_counter()
+            fn(hostile)
+            self.assertLess(perf_counter() - t0, 0.1)
+
+    def test_v2_keeps_code_identifiers_paths_and_structured_numerics(self) -> None:
+        from atlas.chunk import is_secret_like, scrub_secret_spans, tokenize_generic
+        from atlas.engine import _secret_like_path
+
+        for text, want in (
+            ("src/auth/api_key_loader.py", ["src", "auth", "api_key_loader", "py"]),
+            ("sk_learn.metrics", ["sk_learn", "metrics"]),
+            ("pk_id", ["pk_id"]),
+            ("user.pk_field", ["user", "pk_field"]),
+            ("rk_step_size", ["rk_step_size"]),
+            ("192.168.100.250", ["192", "168", "100", "250"]),
+            ("2026-12-07:23:42:32", ["2026", "12", "07", "23", "42", "32"]),
+            ("2026-12-07-23:42:32", ["2026", "12", "07", "23", "42", "32"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scrub_secret_spans(text, version=2), text)
+                self.assertFalse(is_secret_like(text.lower(), version=2))
+                self.assertEqual(tokenize_generic(text, version=2), want)
+        self.assertEqual(scrub_secret_spans("2026-12-07T23:42:32", version=2), "2026-12-07T23:42:32")
+        self.assertFalse(is_secret_like("2026-12-07t23:42:32", version=2))
+        self.assertTrue(is_secret_like("999.999.999.999", version=2))  # not an IPv4: still card-like
+        for path in ("src/auth/api_key_loader.py", "sk_learn/metrics.py", "models/pk_id.sql",
+                     "solvers/rk_test.py"):
+            self.assertFalse(_secret_like_path(path), path)
+        self.assertTrue(_secret_like_path("tests/sk_test_utils.py"))  # `sk_test_` is a Stripe test-key prefix
+        self.assertFalse(is_secret_like("pk_test", version=2))
+        self.assertTrue(is_secret_like("sk_" + "test_" + "4ec39hqlyjwdarjtt1zdp7dc", version=2))
+        for path in ("notes/report_sk-live-example.md", "private_sk-live/LICENSE", "keys/ghp_abc/x.md"):
+            self.assertTrue(_secret_like_path(path), path)
+        # A secret path component is dropped alone; grouped digits across `/` still go whole.
+        self.assertEqual(scrub_secret_spans("config/sk_live_abc123/settings.py", version=2), "config//settings.py")
+        self.assertEqual(scrub_secret_spans("4111/1111/1111/1111", version=2), "")
+        self.assertNotIn("1111", scrub_secret_spans("ref/4111/1111/1111/1111", version=2))
+
+    def test_v2_spaced_pan_and_credential_shapes_are_scrubbed(self) -> None:
+        from atlas.chunk import scrub_secret_spans, tokenize_generic
+
+        for text, want in (
+            ("card 4111 1111 1111 1111 exp", ["card", "exp"]),
+            ("4111 1111 1111 1111", []),
+            ("amex 3782 822463 10005 end", ["amex", "end"]),
+            ("key sk-1234567890abcdef1234 end", ["key", "end"]),
+            ("token ghp_abcdefghijklmnop1234 end", ["token", "end"]),
+            ("aws AKIAIOSFODNN7EXAMPLE end", ["aws", "end"]),
+            ("cfg api_key=secret123456 end", ["cfg", "end"]),
+            ("cfg api_key: hunter2bear end", ["cfg", "end"]),
+            ("note(sk_live_abc123)", ["note"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tokenize_generic(text, version=2), want)
+        self.assertEqual(scrub_secret_spans("4111 1111 1111 1111", version=2), "")
+        for secret in ("1111", "1234567890", "abcdefghijklmnop", "IOSFODNN7", "secret123456", "hunter2bear", "10005"):
+            for text in ("card 4111 1111 1111 1111 exp", "key sk-1234567890abcdef1234 end",
+                         "token ghp_abcdefghijklmnop1234 end", "aws AKIAIOSFODNN7EXAMPLE end",
+                         "cfg api_key=secret123456 end", "cfg api_key: hunter2bear end", "amex 3782 822463 10005 end"):
+                self.assertNotIn(secret, scrub_secret_spans(text, version=2))
+        # The whole 4-digit-group run goes: a leading 4-digit number never strands the card's tail, and a
+        # spaced form of a fixture is scrubbed like its dotted form (known trade-off: 4+ spaced years too).
+        self.assertEqual(tokenize_generic("exp 2026 4111 1111 1111 1111", version=2), ["exp"])
+        self.assertEqual(tokenize_generic("note 3141 2718 1618 1414", version=2), ["note"])
+        self.assertEqual(tokenize_generic("fy 2024 2023 2022", version=2), ["fy", "2024", "2023", "2022"])
+        self.assertNotIn("hunter2bear", scrub_secret_spans('{"api_key": "hunter2bear"}', version=2))
+        hostile = " ".join(["1111"] * 20000) + "1"
+        t0 = perf_counter()
+        scrub_secret_spans(hostile, version=2)
+        self.assertLess(perf_counter() - t0, 1.0)
+
+    def test_v2_non_ascii_words_match_v1_and_mixed_digit_spans_are_skipped(self) -> None:
+        from atlas.chunk import tokenize_generic
+
+        for text in ("café", "Müller", "São Paulo", "Geschäftsführer"):
+            with self.subTest(text=text):
+                self.assertEqual(tokenize_generic(text, version=2), tokenize_generic(text, version=1))
+                self.assertNotEqual(tokenize_generic(text, version=2), [])
+        self.assertEqual(tokenize_generic("café", version=2), ["caf"])
+        self.assertEqual(tokenize_generic("12.5K", version=2), [])  # Kelvin sign next to ASCII digits
+        self.assertEqual(tokenize_generic("12.5٢", version=2), [])  # Arabic-Indic digit
+
+    def test_all_rev13_secret_fixtures_still_pass(self) -> None:
+        from atlas.chunk import scrub_secret_spans, tokenize_generic
+
+        self.assertEqual(len(_V3E_SECRET_FIXTURES), 19)
+        for text, want in _V3E_SECRET_FIXTURES.items():
+            with self.subTest(text=text):
+                self.assertEqual(tokenize_generic(text, version=2), want)
+                scrubbed = scrub_secret_spans(text, version=2)
+                self.assertFalse(any(f in scrubbed for f in _V3E_SECRET_FRAGMENTS), scrubbed)
+
+    def test_save_and_maintain_keep_the_loaded_manifest_digest_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            atlas = _v3e_atlas(_v3e_sources())
+            atlas.save(root)
+            sha_a = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(atlas.snapshot._loaded_manifest_sha256, sha_a)  # (a) save() stamps the committed bytes
+            loaded = Atlas.load(root, HashingEncoder(dim=64))
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_a)
+            # (b) persist_dir publishes the NEW committed digest, never the pre-mutation one.
+            loaded.maintain(add_or_edit_sources=[("late/a.md", b"walrus harbor late addition\n")], persist_dir=root)
+            sha_b = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            self.assertNotEqual(sha_a, sha_b)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_b)
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, sha_b)
+            res = loaded.orient("walrus harbor", k=4, evidence_set=True, hybrid_bm25=True)
+            self.assertEqual(res.loaded_manifest_sha256, sha_b)
+            # (c) in-memory maintain clears it: the live state is no longer any manifest on disk.
+            loaded.maintain(add_or_edit_sources=[("late/b.md", b"walrus harbor memory only\n")])
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, "")
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, "")
+            self.assertEqual(loaded.orient("walrus harbor", k=4).loaded_manifest_sha256, "")
+
+    def test_format_v2_and_v3_arrays_dir_traversal_is_rejected(self) -> None:
+        from atlas.snapshot import (
+            FORMAT_V2, FORMAT_V3, _parse_published_arrays, validate_manifest_format_and_tokenizer as val,
+        )
+
+        good = "arrays_e1_v3_0123abcd"
+        self.assertEqual(val({"format": FORMAT_V2, "arrays_dir": "arrays_custom"}), (FORMAT_V2, 1))
+        for bad in ("../escape", "..", "a/b", "a\\b", "C:x", "/abs", "\\\\srv\\share", ".", "x\x00"):
+            for meta in ({"format": FORMAT_V2, "arrays_dir": bad},
+                         {"format": FORMAT_V3, "tokenizer_version": 2, "arrays_dir": bad}):
+                with self.subTest(meta=meta):
+                    with self.assertRaises(ValueError):
+                        val(meta)
+                    self.assertFalse(_parse_published_arrays(json.dumps(meta).encode())[3])
+        self.assertTrue(_parse_published_arrays(json.dumps(
+            {"format": FORMAT_V3, "tokenizer_version": 2, "arrays_dir": good}).encode())[3])
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "idx"
+            _v3e_atlas(_v3e_sources(), tokenizer_version=1).save(root)  # a v1 lineage writes FORMAT_V2
+            meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["format"], FORMAT_V2)
+            meta["arrays_dir"] = "../escape"
+            (root / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+            t0 = perf_counter()
+            with self.assertRaises(ValueError):
+                AtlasSnapshot.load(root)
+            self.assertLess(perf_counter() - t0, 5.0)  # fails closed at once, no retry loop
+
+    def test_hop2_tail_lift_clue_is_bounded_by_the_clue_cap(self) -> None:
+        from types import SimpleNamespace
+
+        from atlas import engine as engine_mod
+
+        anchors = [(0.0, 0, "x" * 300), (0.0, 1, "walrus"), *((0.0, i, f"term{i:03d}" + "q" * 40) for i in range(2, 12))]
+        with patch.object(engine_mod, "_select_tail_lift_hop2_anchors", return_value=anchors):
+            clue = engine_mod._hop2_tail_lift_gate(SimpleNamespace(tokenizer_version=2), None, [1], set(), 2, 12)
+        self.assertLessEqual(len(clue), engine_mod._MAX_CLUE_CHARS)
+        self.assertNotIn("x" * 10, clue)  # an over-cap term is skipped, never cut
+        self.assertTrue(clue.startswith("walrus "))
+        self.assertTrue(set(clue.split()) <= {t for _, _, t in anchors})
+
+    def test_cand_term_matrix_uses_candidate_norms_with_exact_parity(self) -> None:
+        from atlas.engine import _bm25f_weighted
+
+        atlas = _v3e_atlas(_v3e_sources([("pay/walrus.md", b"walrus ledger bridge quokka\nquokka marker\n")]))
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        bm25._ensure_path_index()
+        cand = np.asarray([5, 0, 3, 11, 2], dtype=np.int64)
+        full_b, full_p = bm25._bm25f_field_norms(0.75)
+        sub_b, sub_p = bm25._bm25f_field_norms(0.75, cand)
+        self.assertEqual([x.hex() for x in sub_b.tolist()], [x.hex() for x in full_b[cand].tolist()])
+        self.assertEqual([x.hex() for x in sub_p.tolist()], [x.hex() for x in full_p[cand].tolist()])
+        for q in ("walrus ledger quokka", "shared marker beacon topic3", "misc refund"):
+            terms, cb, cp, h, _ = bm25.cand_term_matrix(q, cand)
+            got = _bm25f_weighted(cb, cp, h.sum(axis=1).astype(np.int32), np.ones(len(terms)))
+            want = bm25.scores_bm25f(q)[cand]
+            self.assertEqual([float(x).hex() for x in got], [float(x).hex() for x in want], q)
+
+
+# --------------------------------------------------------------------------- Rev 14 review fixes (Iteration 14)
+
+class V3eReview14FixTests(unittest.TestCase):
+    """Hyphenated pk-/rk- paths, multi-space PANs, pin digest on save/whitening, Hop-2 over-cap
+    fallback, V1 predecessor arrays_dir, and ISO nanosecond timestamps."""
+
+    def test_hyphenated_pk_rk_shapes_are_secret_and_snake_case_identifiers_stay(self) -> None:
+        from atlas.chunk import has_secret_prefix_v2, is_secret_like, tokenize_generic
+        from atlas.engine import _secret_like_path
+
+        for path in ("keys/pk-test-51Habc9.md", "keys/rk-live-77xyzQ.md", "pk-live-abcd/x.md", "a\\rk-test-wxyz.py",
+                     "cfg/pk-1234.json"):
+            with self.subTest(path=path):
+                self.assertTrue(_secret_like_path(path))
+                self.assertTrue(has_secret_prefix_v2(path.lower()))
+        for path in ("models/pk_id.py", "orm/user.pk_field.py", "solvers/rk_step_size.py", "tests/rk_test.py",
+                     "sk_learn.metrics", "src/auth/api_key_loader.py", "net/network-config.md",
+                     "ui/dark-mode.css", "pk-x/a.md"):
+            with self.subTest(path=path):
+                self.assertFalse(_secret_like_path(path))
+        self.assertTrue(is_secret_like("pk-test-abc1", version=2))
+        self.assertEqual(tokenize_generic("pk-test-abc1 rk-live-xyz9 pk_id rk_step_size", version=2),
+                         ["pk_id", "rk_step_size"])
+
+    def test_multi_space_and_tab_grouped_pans_never_reach_the_v2_vocabulary(self) -> None:
+        from atlas.chunk import scrub_secret_spans, tokenize_generic
+
+        texts = ("card 4111  1111  1111  1111 ok", "tab 4111\t\t1111\t1111\t1111 end",
+                 "mixed 4111 \t 1111  1111\t\t1111 done", "amex 3782  822463\t\t10005 fin")
+        for text in texts:
+            with self.subTest(text=text):
+                toks = tokenize_generic(text, version=2)
+                self.assertEqual(len(toks), 2, toks)
+                self.assertFalse(any(ch.isdigit() for t in toks for ch in t), toks)
+                scrubbed = scrub_secret_spans(text, version=2)
+                self.assertFalse(any(f in scrubbed for f in ("4111", "1111", "3782", "822463", "10005")), scrubbed)
+        doc = ("walrus ledger bridge\n" + "\n".join(f"walrus ledger {t} quokka" for t in texts) + "\n").encode()
+        atlas = _v3e_atlas(_v3e_sources([("pay/cards.md", doc)]))
+        frags = ("4111", "1111", "3782", "822463", "10005")
+        live = list(atlas.head().payload.vocab)
+        self.assertIn("walrus", live)
+        self.assertEqual([t for t in live if any(f in t for f in frags)], [])
+        with tempfile.TemporaryDirectory() as d:
+            atlas.save(d)
+            persisted = list(AtlasSnapshot.load(d)._vocab)
+            self.assertIn("walrus", persisted)
+            self.assertEqual([t for t in persisted if any(f in t for f in frags)], [])
+
+    def test_atlas_save_stamps_the_committed_digest_on_the_serving_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            atlas = _v3e_atlas(_v3e_sources())
+            self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")
+            pin_before = atlas.head()
+            atlas.save(root)
+            sha_a = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(atlas.head().payload.loaded_manifest_sha256, sha_a)
+            self.assertIs(atlas.head(), pin_before)  # same pinned content: no successor pin / cache churn
+            self.assertEqual(atlas.orient("walrus harbor", k=4).loaded_manifest_sha256, sha_a)
+            atlas.maintain(add_or_edit_sources=[("late/a.md", b"walrus harbor late addition\n")])
+            self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")
+            atlas.save(root)
+            sha_b = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            self.assertNotEqual(sha_a, sha_b)
+            self.assertEqual(atlas.head().payload.loaded_manifest_sha256, sha_b)  # never the stale sha_a
+            self.assertEqual(atlas.orient("walrus harbor", k=4).loaded_manifest_sha256, sha_b)
+
+    def test_apply_whitening_never_stamps_the_pre_rotation_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _v3e_atlas(_v3e_sources()).save(root)
+            sha = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+            loaded = Atlas.load(root, HashingEncoder(dim=64))
+            epoch = loaded.head().payload.epoch_id
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha)
+            loaded.apply_whitening()
+            self.assertEqual(loaded.head().payload.epoch_id, epoch + 1)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, "")
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, "")
+            self.assertEqual(loaded.orient("walrus harbor", k=4).loaded_manifest_sha256, "")
+            snap = AtlasSnapshot.load(root)  # the snapshot-level rotation path clears it too
+            self.assertEqual(snap._loaded_manifest_sha256, sha)
+            snap.apply_whitening()
+            self.assertEqual(snap._loaded_manifest_sha256, "")
+            loaded.save(root)  # persisting the rotation re-stamps the committed digest
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256,
+                             hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest())
+
+    def test_format_v1_predecessor_arrays_dir_is_ignored_and_never_touched_on_save(self) -> None:
+        import os
+
+        from atlas.snapshot import _parse_published_arrays
+
+        v1 = {"arrays_dir": "../escape", "epoch_id": 1, "data_version": 1}
+        self.assertEqual(_parse_published_arrays(json.dumps(v1).encode()), (None, {}, None, True))
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            escape, root = base / "escape", base / "idx"
+            escape.mkdir()
+            root.mkdir()
+            os.utime(escape, (1_000_000, 1_000_000))
+            (root / "manifest.json").write_text(json.dumps(v1), encoding="utf-8")
+            _v3e_atlas(_v3e_sources()).save(root)
+            self.assertEqual(escape.stat().st_mtime, 1_000_000)  # os.utime never reached ../escape
+            meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("superseded_dir", meta)
+            self.assertNotIn("escape", json.dumps(meta.get("retained_arrays", {})))
+            self.assertTrue(escape.is_dir())
+
+    def test_iso_nanosecond_timestamps_survive_every_scrub_pass_and_the_tokenizer(self) -> None:
+        from atlas.chunk import is_secret_like, scrub_secret_spans, tokenize_generic
+
+        ts = "2025-12-07T14:02:03.123456789Z"
+        for text, want in (
+            (ts, ["2025", "12", "07t14", "02", "03.123456789z"]),
+            (f"logged {ts} ok", ["logged", "2025", "12", "07t14", "02", "03.123456789z", "ok"]),
+            (f"logs/{ts}", ["logs", "2025", "12", "07t14", "02", "03.123456789z"]),
+            ("at 2025-12-07T14:02:03.123456789+05:30", ["2025", "12", "07t14", "02", "03.123456789", "05", "30"]),
+            ("2025-12-07T14:02:03.123456789-05:00", ["2025", "12", "07t14", "02", "03.123456789", "05", "00"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scrub_secret_spans(text, version=2), text)
+                self.assertEqual(tokenize_generic(text, version=2), want)
+        self.assertFalse(is_secret_like(ts, version=2))
+        self.assertFalse(is_secret_like(f"logs/{ts}", version=2))
+        # The exemption covers ONLY the calendar-constrained characters: glued card digits still go.
+        for text in ("x 2025-12-07T14:02:03.1234567894111111111111 y", "4111-1111-1111-1111-2025-12-07T14:02:03Z",
+                     "2025-12-07T14:02:03Z_4111111111111111", "ref 4111.1111.1111.1111/2025-12-07T14:02:03.5Z"):
+            with self.subTest(text=text):
+                scrubbed = scrub_secret_spans(text, version=2)
+                self.assertNotIn("4111", scrubbed)
+                self.assertNotIn("1111", scrubbed)
+                self.assertFalse(any("4111" in t or "1111" in t for t in tokenize_generic(text, version=2)))
+
+    def test_hop2_over_cap_bridge_fills_before_ordinary_over_cap_picks(self) -> None:
+        # A fixed valid clue whose ONLY eligible occurrence sits in a source already at cap 1: it
+        # must enter through the post-fill Hop-2 fallback, never be displaced by an ordinary
+        # over-cap fill pick from the same source.
+        from atlas import engine as engine_mod
+
+        def para(words: list[str]) -> str:
+            return " ".join(words[i % len(words)] for i in range(110)) + ".\n\n"
+
+        main = (para(["walrus", "ledger", "harbor", "manifest", "audit"])
+                + para(["zebrafinch", "plumage", "songbird", "aviary", "molting"])
+                + para(["walrus", "ledger", "harbor", "audit", "routing"])).encode()
+        sources = [("svc/main.md", main), ("ops/t.md", b"walrus ledger harbor tally\n"),
+                   ("ops/u.md", b"walrus ledger quota sheet\n"),
+                   *((f"misc/f{i}.md", f"orchard pruning topic{i} season\n".encode()) for i in range(10))]
+        atlas = _v3e_atlas(sources)
+        state = atlas.head().payload
+        main_units = sorted((state.pointers[u].byte_start, u) for u in state.active_ids.tolist()
+                            if state.pointers[u].source_id == "svc/main.md")
+        self.assertEqual(len(main_units), 3)
+        bridge_start = main_units[1][0]
+        self.assertIn(b"zebrafinch", main[bridge_start:main_units[2][0]])
+        with patch.object(engine_mod, "_hop2_tail_lift_gate", return_value="zebrafinch plumage"):
+            res = atlas.orient("walrus ledger harbor audit", k=4, evidence_set=True, hybrid_bm25=True,
+                               fusion_mode="tail_lift", sig_2hop=True, max_per_source=1)
+        got = [(p.source_id, p.byte_start, role) for p, role in zip(res.pointers, res.pointer_roles)]
+        self.assertEqual(len(got), 4, got)
+        self.assertEqual(got[-1], ("svc/main.md", bridge_start, "hop2"), got)
+        self.assertEqual([g for g in got if g[0] == "svc/main.md" and g[1] == main_units[0][0]], [], got)
+
+
+# --------------------------------------------------------------------------- Execution diff re-review v2 fixes
+
+class V3eExecReviewV2FixTests(unittest.TestCase):
+    """Delimiter-adjacent grouped PANs, alphabetic Stripe-key suffixes, save-to-other-dir digest,
+    nanosecond ISO timestamps before punctuation (linear time), and V1 non-string arrays_dir."""
+
+    def test_csv_delimited_grouped_pans_never_reach_the_v2_vocabulary(self) -> None:
+        from atlas.chunk import scrub_secret_spans, tokenize_generic
+
+        frags = ("4111", "1111", "3411", "111111", "11111")
+        texts = ("col,4111 1111  1111\t1111,next", "col,3411 111111  11111,next",
+                 "row;4111\t1111 1111  1111;tail", 'json["4111 1111 1111 1111"]end',
+                 "ref(3411  111111\t11111)done", "qty,42,4111 1111\t1111 1111,next")
+        for text in texts:
+            with self.subTest(text=text):
+                toks = tokenize_generic(text, version=2)
+                self.assertFalse([t for t in toks if any(ch.isdigit() for ch in t) and t != "42"], toks)
+                self.assertTrue(toks, toks)  # the neighbouring words survive
+                scrubbed = scrub_secret_spans(text, version=2)
+                self.assertFalse(any(f in scrubbed for f in frags), scrubbed)
+        self.assertEqual(tokenize_generic("col,4111 1111  1111\t1111,next", version=2), ["col", "next"])
+        self.assertEqual(tokenize_generic("col,3411 111111  11111,next", version=2), ["col", "next"])
+        doc = ("walrus ledger bridge\n" + "\n".join(f"walrus,{t},quokka" for t in texts) + "\n").encode()
+        atlas = _v3e_atlas(_v3e_sources([("pay/cards.csv", doc)]))
+        live = list(atlas.head().payload.vocab)
+        self.assertIn("walrus", live)
+        self.assertEqual([t for t in live if any(f in t for f in frags)], [])
+        with tempfile.TemporaryDirectory() as d:
+            atlas.save(d)
+            persisted = list(AtlasSnapshot.load(d)._vocab)
+            self.assertIn("quokka", persisted)
+            self.assertEqual([t for t in persisted if any(f in t for f in frags)], [])
+
+    def test_alphabetic_suffix_stripe_keys_are_secret_and_code_names_stay(self) -> None:
+        from atlas.chunk import has_secret_prefix_v2, is_secret_like, scrub_secret_spans, tokenize_generic
+        from atlas.engine import _secret_like_path
+
+        for term in ("sk_live_abcdefgh", "rk_test_abcdefgh", "pk_live_abcdefgh", "sk_test_utils",
+                     "pk_test_x", "rk_live_q"):
+            with self.subTest(term=term):
+                self.assertTrue(has_secret_prefix_v2(term))
+                self.assertTrue(is_secret_like(term, version=2))
+                self.assertEqual(scrub_secret_spans(f"a {term} b", version=2).split(), ["a", "b"])
+        for path in ("docs/sk_live_abcdefgh.md", "keys/rk_test_abcdefgh.md", "pk_live_abcdefgh/x.md",
+                     "tests/sk_test_utils.py"):
+            self.assertTrue(_secret_like_path(path), path)
+        for path in ("sk_learn.metrics", "sk_learn/metrics.py", "models/pk_id.sql", "orm/user.pk_field.py",
+                     "solvers/rk_step_size.py", "tests/rk_test.py", "src/auth/api_key_loader.py"):
+            self.assertFalse(_secret_like_path(path), path)
+        self.assertFalse(is_secret_like("pk_test", version=2))
+        self.assertEqual(tokenize_generic("sk_live_abcdefgh rk_test_abcdefgh sk_learn pk_id rk_step_size", version=2),
+                         ["sk_learn", "pk_id", "rk_step_size"])
+
+    def test_save_to_a_second_dir_keeps_the_loaded_dirs_serving_digest(self) -> None:
+        from atlas.mcp_orient import OrientServer
+
+        with tempfile.TemporaryDirectory() as d:
+            dir_a, dir_b, dir_c = Path(d) / "a", Path(d) / "b", Path(d) / "c"
+            _v3e_atlas(_v3e_sources()).save(dir_a)
+            sha_a = hashlib.sha256((dir_a / "manifest.json").read_bytes()).hexdigest()
+            loaded = Atlas.load(dir_a, HashingEncoder(dim=64))
+            loaded_dir = loaded.snapshot._loaded_dir
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_a)
+            loaded.save(dir_b)  # a backup/export to a DIFFERENT directory
+            sha_b = hashlib.sha256((dir_b / "manifest.json").read_bytes()).hexdigest()
+            self.assertNotEqual(sha_a, sha_b)
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, sha_a)
+            self.assertEqual(loaded.snapshot._loaded_dir, loaded_dir)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_a)
+            self.assertEqual(loaded.orient("walrus harbor", k=4).loaded_manifest_sha256, sha_a)
+            # Serving against A still releases pointers (no pin_manifest_mismatch abort).
+            resp = OrientServer(loaded, evidence_set=True, hybrid_bm25=True).call_orient(
+                {"query": "shared marker beacon", "k": 4})
+            self.assertTrue(resp["structuredContent"]["pointers"])
+            self.assertNotIn("ORIENTATION_ABORTED", json.dumps(resp))
+            # AtlasSnapshot.save to another dir leaves the snapshot-level digest untouched too.
+            snap = AtlasSnapshot.load(dir_a)
+            snap.save(Path(d) / "snap_b")
+            self.assertEqual(snap._loaded_manifest_sha256, sha_a)
+            # Saving back into A itself still re-stamps.
+            loaded.maintain(add_or_edit_sources=[("late/a.md", b"walrus harbor late addition\n")])
+            loaded.save(dir_a)
+            sha_a2 = hashlib.sha256((dir_a / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_a2)
+            # maintain(persist_dir=C) from an A-loaded atlas binds to no manifest (fail closed): never A's
+            # now-stale digest, and never C's (the serving directory is still A).
+            loaded.maintain(add_or_edit_sources=[("late/c.md", b"walrus harbor elsewhere\n")], persist_dir=dir_c)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, "")
+
+    def test_nanosecond_iso_timestamp_before_punctuation_keeps_its_fraction_in_linear_time(self) -> None:
+        from atlas.chunk import tokenize_generic
+
+        self.assertEqual(tokenize_generic("2025-12-07T14:02:03.123456789Z,next", version=2),
+                         ["2025", "12", "07t14", "02", "03.123456789z", "next"])
+        for tail in (",next", ";next", ")next", ".next", '"next'):
+            with self.subTest(tail=tail):
+                toks = tokenize_generic(f"2025-12-07T14:02:03.123456789Z{tail}", version=2)
+                self.assertIn("03.123456789z", toks)
+                self.assertIn("next", toks)
+        # Two date-times joined by a comma in ONE span each keep their fractional seconds.
+        self.assertEqual(tokenize_generic("2025-12-07T14:02:03.5Z,2025-12-08T01:02:03.25Z", version=2),
+                         ["2025", "12", "07t14", "02", "03.5z", "2025", "12", "08t01", "02", "03.25z"])
+        # A secret glued after the timestamp's punctuation is still judged alone and dropped.
+        self.assertNotIn("sk_live_abcdefgh", tokenize_generic("2025-12-07T14:02:03Z,sk_live_abcdefgh", version=2))
+        text = " ".join(f"2025-12-{i % 28 + 1:02d}T14:02:03.{i:09d}Z,ev{i}" for i in range(2000))
+        toks = tokenize_generic(text, version=2)  # warm-up
+        self.assertEqual(sum(t.endswith("z") and "." in t for t in toks), 2000)
+        best = float("inf")
+        for _ in range(3):
+            t0 = perf_counter()
+            tokenize_generic(text, version=2)
+            best = min(best, perf_counter() - t0)
+        self.assertLess(best, 0.2)
+
+    def test_format_v1_non_string_arrays_dir_is_ignored_before_type_checks(self) -> None:
+        from atlas.snapshot import _parse_published_arrays
+
+        for val in (123, None, [1, 2], {"x": 1}, "../escape", True, 1.5):
+            for base in ({"epoch_id": 1, "data_version": 1}, {"format": "latent-atlas-v1"}):
+                meta = {**base, "arrays_dir": val}
+                with self.subTest(meta=meta):
+                    self.assertEqual(_parse_published_arrays(json.dumps(meta).encode()), (None, {}, None, True))
+        # V2 still fails closed on a non-string arrays_dir.
+        self.assertFalse(_parse_published_arrays(b'{"format":"latent-atlas-v2","arrays_dir":123}')[3])
+
+
 if __name__ == "__main__":
     unittest.main()

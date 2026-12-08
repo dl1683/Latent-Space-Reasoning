@@ -36,7 +36,15 @@ import numpy as np
 
 from .transport import Transport, diffuse, select_candidates
 
-from .chunk import scan_directory_sources, tokenize_generic
+from .chunk import (
+    TOKENIZER_VERSION_CURRENT,
+    TOKENIZER_VERSION_V1,
+    has_secret_prefix_v2,
+    is_secret_like,
+    scan_directory_sources,
+    scrub_secret_spans,
+    tokenize_generic,
+)
 from .custody import Pin, Publication
 from .embed import Encoder, HashingEncoder, is_versioned_encoder_id
 from .kv_reader import (
@@ -55,9 +63,11 @@ from .snapshot import (
     _disk_key,
     _disk_manifest_token,
     _manifest_token_from_bytes,
+    _owns_serving_digest,
     _save_lock,
     dequantize_multivec,
     effective_df_cap,
+    validate_manifest_format_and_tokenizer,
 )
 
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
@@ -150,6 +160,9 @@ class OrientationResult:
     pointer_delta_status: tuple[str, ...] = ()  # source census delta: "initial" | "exact" | "unknown" | ""
     n_observed_sources: int | None = None  # safe active sources incl. observed empty files
     n_indexed_sources: int | None = None  # safe active sources with indexed units
+    # Bare sha256 of the manifest the ACCEPTED pin was loaded from ("" = never loaded); receipt
+    # provenance only, deliberately absent from to_dict() / the planner payload.
+    loaded_manifest_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out = self._base_dict()
@@ -344,6 +357,8 @@ class _EnginePinState:
     n_active_sources: int = 0  # pin-consistent distinct active source count, computed once at publish
     # Read-only view of the frozen active-only source census (entries are never mutated in place).
     source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+    tokenizer_version: int = TOKENIZER_VERSION_V1  # the lineage's lexical tokenizer (vocab / postings / queries)
+    loaded_manifest_sha256: str = ""  # bare sha256 of the manifest this pin's snapshot was loaded from
     _pos_src_idx: np.ndarray | None = None
     _pos_line_start: np.ndarray | None = None
     _pos_line_end: np.ndarray | None = None
@@ -540,6 +555,15 @@ def _ro_view(array: np.ndarray) -> np.ndarray:
 
 
 _RRF_K = 60.0
+# Cad21_g25_f05: single-facet interleaved set-cover fill (pooled, pooled, decayed cadence) with term
+# weights max(floor, gamma ** coverage) and a mild max-cosine dense damping.
+_CAD21_GAMMA, _CAD21_FLOOR, _CAD21_ALPHA_COS = 0.25, 0.05, 0.35
+
+
+def _sorted_contains(arr: np.ndarray, value: int) -> bool:
+    """Membership probe on an ascending position array."""
+    i = int(np.searchsorted(arr, value))
+    return i < arr.size and int(arr[i]) == int(value)
 
 
 class _BinaryBM25:
@@ -547,6 +571,7 @@ class _BinaryBM25:
 
     def __init__(self, state: _EnginePinState) -> None:
         self.n = state.n_active
+        self.tokenizer_version = int(state.tokenizer_version)  # every lexical consumer of this pin uses it
         v = max(int(state.vocab_len), 1)
         self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
         act = np.asarray(state.active_ids, dtype=np.int64)  # ACTIVE ids only: tombstones never enter
@@ -630,7 +655,7 @@ class _BinaryBM25:
                 pos_sids.append(sid)
                 ptoks = tok_cache.get(sid)
                 if ptoks is None:
-                    ptoks = tuple(dict.fromkeys(tokenize_generic(sid)))
+                    ptoks = tuple(dict.fromkeys(tokenize_generic(sid, version=self.tokenizer_version)))
                     tok_cache[sid] = ptoks
                 if sid not in src_seen:
                     src_seen.add(sid)
@@ -660,7 +685,7 @@ class _BinaryBM25:
         return _distinct_first(order, self.sha_group, m)
 
     def query_tids(self, query: str) -> set[int]:
-        return {self.lookup[t] for t in tokenize_generic(query) if t in self.lookup}
+        return {self.lookup[t] for t in tokenize_generic(query, version=self.tokenizer_version) if t in self.lookup}
 
     def overlaps(self, pos: int, tids: Iterable[int]) -> bool:
         """True iff active position `pos` holds any of `tids` in the FULL postings (never a truncated top list)."""
@@ -722,6 +747,53 @@ class _BinaryBM25:
         )
         return ranked
 
+    def _bm25f_query_terms(self, query: str) -> list[str]:
+        """Canonical BM25F query terms: secret-scrubbed, tokenized with this pin's tokenizer, first
+        occurrence order, kept by `_keep_query_term` (a no-op on v1, whose tokens are >= 3 chars)."""
+        v = self.tokenizer_version
+        return [
+            t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query, version=v), version=v))
+            if _keep_query_term(t, v)
+        ]
+
+    def _bm25f_field_norms(
+        self, b: float, pos: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-position (body, path) BM25 length norms (needs the path index); `pos` restricts them to
+        those active positions (the same element-wise expression, so values are bit-identical)."""
+        dl = self.dl if pos is None else self.dl[pos]
+        path_dl = self.path_dl if pos is None else self.path_dl[pos]
+        body_norm = 1.0 - b + b * dl / max(self.avgdl, 1e-9)
+        path_norm = 1.0 - b + b * path_dl / max(self.path_avgdl, 1e-9)
+        return body_norm, path_norm
+
+    def _bm25f_term_weights(self, term: str) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """`(body positions, path positions, convex body IDF, convex source-level path IDF)` of one
+        term; both position arrays are the FULL ascending postings (needs the path index)."""
+        rsj_scale = max(math.log(float(self.n) + 1.0), 1.0)
+        src_scale = max(math.log(float(self.n_distinct_sources) + 1.0), 1.0)
+        tid = self.lookup.get(term)
+        b_idx = self.post_pos[self.off[tid]: self.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
+        p_idx = self.path_postings.get(term, np.zeros(0, dtype=np.int64))
+        df_b = int(b_idx.size)
+        idf_body = math.log(1.0 + (self.n - df_b + 0.5) / (df_b + 0.5)) if df_b else 0.0
+        w_idf_body = idf_body * (1.0 + idf_body / rsj_scale) if df_b else 0.0
+        sdf = self.path_src_df.get(term, 0)
+        if sdf > 0 and p_idx.size:
+            idf_path = math.log(1.0 + (self.n_distinct_sources - sdf + 0.5) / (sdf + 0.5)) * (rsj_scale / src_scale)
+            w_idf_path = idf_path * (1.0 + idf_path / rsj_scale)
+        else:
+            w_idf_path = 0.0
+        return b_idx, p_idx, w_idf_body, w_idf_path
+
+    @staticmethod
+    def _bm25f_field_contrib(
+        w_idf: float, norm: np.ndarray, tf_scale: float, k1: float, delta: float,
+    ) -> np.ndarray:
+        """Saturated one-field contribution `w_idf * ((k1 + 1) tf / (k1 + tf) + delta)`, tf = scale / norm."""
+        tf = tf_scale / np.maximum(norm, 1e-6)
+        return w_idf * (((k1 + 1.0) * tf) / (k1 + tf) + delta)
+
     def scores_bm25f(
         self,
         query: str,
@@ -734,45 +806,76 @@ class _BinaryBM25:
     ) -> np.ndarray:
         """Field-aware BM25F over active body + source_id path postings with convex IDF & multi-term coordination."""
         out = np.zeros(self.n, dtype=np.float64)
-        q_terms = list(dict.fromkeys(tokenize_generic(_scrub_secret_spans(query))))
+        q_terms = self._bm25f_query_terms(query)
         if not q_terms or self.n == 0:
             return out
         self._ensure_path_index()
-        rsj_scale = max(math.log(float(self.n) + 1.0), 1.0)
-        src_scale = max(math.log(float(self.n_distinct_sources) + 1.0), 1.0)
-        body_norm = 1.0 - b + b * self.dl / max(self.avgdl, 1e-9)
-        path_norm = 1.0 - b + b * self.path_dl / max(self.path_avgdl, 1e-9)
+        body_norm, path_norm = self._bm25f_field_norms(b)
         term_hits = np.zeros(self.n, dtype=np.int32)
         for term in q_terms:
-            tid = self.lookup.get(term)
-            b_idx = self.post_pos[self.off[tid]: self.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
-            p_idx = self.path_postings.get(term, np.zeros(0, dtype=np.int64))
+            b_idx, p_idx, w_idf_body, w_idf_path = self._bm25f_term_weights(term)
             if b_idx.size == 0 and p_idx.size == 0:
                 continue
             if b_idx.size and p_idx.size:
                 union_idx = np.union1d(b_idx, p_idx)
             else:
                 union_idx = b_idx if b_idx.size else p_idx
-            df_b = int(b_idx.size)
-            idf_body = math.log(1.0 + (self.n - df_b + 0.5) / (df_b + 0.5)) if df_b else 0.0
-            w_idf_body = idf_body * (1.0 + idf_body / rsj_scale) if df_b else 0.0
-            sdf = self.path_src_df.get(term, 0)
-            if sdf > 0 and p_idx.size:
-                idf_path = math.log(1.0 + (self.n_distinct_sources - sdf + 0.5) / (sdf + 0.5)) * (rsj_scale / src_scale)
-                w_idf_path = idf_path * (1.0 + idf_path / rsj_scale)
-            else:
-                w_idf_path = 0.0
             if b_idx.size:
-                tf_b = 1.0 / np.maximum(body_norm[b_idx], 1e-6)
-                out[b_idx] += w_idf_body * (((k1 + 1.0) * tf_b) / (k1 + tf_b) + delta)
+                out[b_idx] += self._bm25f_field_contrib(w_idf_body, body_norm[b_idx], 1.0, k1, delta)
             if p_idx.size:
-                tf_p = path_weight / np.maximum(path_norm[p_idx], 1e-6)
-                out[p_idx] += w_idf_path * (((k1 + 1.0) * tf_p) / (k1 + tf_p) + delta)
+                out[p_idx] += self._bm25f_field_contrib(w_idf_path, path_norm[p_idx], path_weight, k1, delta)
             term_hits[union_idx] += 1
         if coord_weight > 0.0:
             extra = np.maximum(term_hits - 1, 0)
             out *= np.where(term_hits >= 2, 1.0 + coord_weight * np.log1p(extra), 1.0)
         return out
+
+    def cand_term_matrix(
+        self,
+        query: str,
+        cand_pos: Sequence[int] | np.ndarray,
+        *,
+        k1: float = 1.2,
+        b: float = 0.75,
+        delta: float = 0.0,
+        path_weight: float = 2.0,
+    ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
+        """Per-candidate, per-query-term BM25F field contributions for active positions `cand_pos`.
+
+        Returns `(q_terms, C_body, C_path, H, term_postings)`: `C_body[m, t]` / `C_path[m, t]` are
+        exactly the body / path increments `scores_bm25f` adds for term `t` at `cand_pos[m]`, `H` the
+        body-or-path hit mask, and `term_postings[t]` the term's full `(body, path)` postings. Each
+        sorted posting is probed with `np.searchsorted`. `_bm25f_weighted(C_body, C_path, hits, ones)`
+        reproduces `scores_bm25f(query)[cand_pos]` to 0 ULP (same terms, same body-then-path
+        accumulation order, same coordination factor)."""
+        cand = np.asarray(cand_pos, dtype=np.int64).reshape(-1)
+        q_terms = self._bm25f_query_terms(query)
+        m_rows, n_terms = int(cand.size), len(q_terms)
+        c_body = np.zeros((m_rows, n_terms), dtype=np.float64)
+        c_path = np.zeros((m_rows, n_terms), dtype=np.float64)
+        hit_mask = np.zeros((m_rows, n_terms), dtype=bool)
+        term_postings: list[tuple[np.ndarray, np.ndarray]] = []
+        if not n_terms or self.n == 0:
+            empty = np.zeros(0, dtype=np.int64)
+            return q_terms, c_body, c_path, hit_mask, [(empty, empty) for _ in q_terms]
+        self._ensure_path_index()
+        body_norm, path_norm = self._bm25f_field_norms(b, cand)  # M candidate rows, never all N
+        for ti, term in enumerate(q_terms):
+            b_idx, p_idx, w_idf_body, w_idf_path = self._bm25f_term_weights(term)
+            term_postings.append((b_idx, p_idx))
+            for post, out_mat, w_idf, norm, scale in (
+                (b_idx, c_body, w_idf_body, body_norm, 1.0),
+                (p_idx, c_path, w_idf_path, path_norm, path_weight),
+            ):
+                if not post.size or not m_rows:
+                    continue
+                at = np.searchsorted(post, cand)
+                hit = (at < post.size) & (post[np.minimum(at, post.size - 1)] == cand)
+                rows = np.flatnonzero(hit)
+                if rows.size:
+                    out_mat[rows, ti] = self._bm25f_field_contrib(w_idf, norm[rows], scale, k1, delta)
+                    hit_mask[rows, ti] = True
+        return q_terms, c_body, c_path, hit_mask, term_postings
 
     def query_match_facts(
         self,
@@ -789,9 +892,10 @@ class _BinaryBM25:
         pos_set = set(pos_list)
         matched_map: dict[int, list[str]] = {p: [] for p in pos_set}
         zero_hits: list[str] = []
-        safe_q = _scrub_secret_spans(query)
-        for term in dict.fromkeys(tokenize_generic(safe_q)):
-            if len(term) < 2 or _secret_like(term):
+        v = self.tokenizer_version
+        safe_q = _scrub_secret_spans(query, version=v)
+        for term in dict.fromkeys(tokenize_generic(safe_q, version=v)):
+            if not _keep_query_term(term, v) or _secret_like(term, version=v):
                 continue
             tid = self.lookup.get(term)
             b_idx = self.post_pos[self.off[tid]: self.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
@@ -836,9 +940,10 @@ class _BinaryBM25:
         self._ensure_path_index(state)
         _ensure_cartography(state)
         final = np.asarray([int(p) for p in final_pos], dtype=np.int64)
+        v = self.tokenizer_version
         terms = [
-            t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query)))
-            if len(t) >= 2 and not _secret_like(t)
+            t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query, version=v), version=v))
+            if _keep_query_term(t, v) and not _secret_like(t, version=v)
         ]
         stats: dict[str, tuple[int, int, np.ndarray, set[int]]] = {}
         for term in terms:
@@ -953,58 +1058,61 @@ def _esc_prose(text: str) -> str:
 
 
 _TERM_SHAPE = re.compile(r"[a-z][a-z_]{1,22}[a-z]")
-_HEX_RUN = re.compile(r"[0-9a-f]+")
-_SECRET_PREFIXES = ("sk_", "sk-", "pk_", "pk-", "rk_", "rk-", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia")
-_SECRET_PREFIX_RE = re.compile(r"(?:^|_|[^\w])(?:sk[_-]|pk[_-]|rk[_-]|ghp_|gho_|ghs_|xoxb_|xoxp_|akia)")
+# Credential custody lives in `atlas.chunk` (one implementation for build, maintain and query time);
+# these names stay importable from the engine. Both default to the legacy v1 rules.
+_secret_like = is_secret_like
+_scrub_secret_spans = scrub_secret_spans
 
 
-def _secret_like(term: str) -> bool:
-    """Credential-shaped or high-entropy: key prefixes, long hex runs, or random-looking segments."""
-    low = term.lower()
-    if low.startswith(_SECRET_PREFIXES) or _SECRET_PREFIX_RE.search(low) is not None:
-        return True
-    for seg in re.split(r"[=_/\-:.,]+", low):
-        if not seg:
-            continue
-        if seg.startswith(_SECRET_PREFIXES):
-            return True
-        if len(seg) >= 8 and _HEX_RUN.fullmatch(seg):
-            return True
-        if len(seg) >= 10 and sum(c in "aeiouy" for c in seg) < 0.2 * len(seg):
-            return True
-        if len(seg) >= 14:
-            n = float(len(seg))
-            entropy = -sum((cnt / n) * math.log2(cnt / n) for cnt in Counter(seg).values())
-            if entropy >= 3.85:
-                return True
-    return False
+def _keep_query_term(term: str, version: int) -> bool:
+    """A scoreable query term: 2+ chars, or (v2+) a bare 1-digit numeral."""
+    return len(term) >= 2 or (version >= 2 and term.isdigit())
 
 
-def _scrub_secret_spans(text: str) -> str:
-    """Remove whitespace-delimited credential-shaped spans BEFORE tokenization."""
-    kept = []
-    for raw_tok in text.split():
-        cleaned = raw_tok.strip(".,;:!?()[]{}<>\"'`")
-        if cleaned and _secret_like(cleaned):
-            continue
-        kept.append(raw_tok)
-    return " ".join(kept)
+def _safe_clue_term(term: str, *, version: int = TOKENIZER_VERSION_CURRENT, min_len: int = 3) -> bool:
+    """Hop-2 clue custody: >= `min_len` chars, at least one ASCII letter, never secret-like."""
+    return len(term) >= min_len and any("a" <= c <= "z" for c in term) and not is_secret_like(term, version=version)
 
 
-def _rare_reserve_terms(query: str, subqueries: Sequence[str] = ()) -> list[str]:
+def _rare_reserve_terms(
+    query: str, subqueries: Sequence[str] = (), version: int = TOKENIZER_VERSION_V1,
+) -> list[str]:
     """Candidate terms for the tail_lift rare-term reserve: the whole query plus every requested
-    subquery, secret-scrubbed, first-occurrence order. Only the rare reserve uses this; the
-    dense-reserve path exclusion stays whole-query-only."""
-    terms = (t for text in (query, *subqueries) for t in tokenize_generic(_scrub_secret_spans(text)))
-    return [t for t in dict.fromkeys(terms) if len(t) >= 2 and not _secret_like(t)]
+    subquery, secret-scrubbed, first-occurrence order, 2+ chars (never a bare 1-digit numeral)."""
+    terms = (
+        t for text in (query, *subqueries)
+        for t in tokenize_generic(_scrub_secret_spans(text, version=version), version=version)
+    )
+    return [t for t in dict.fromkeys(terms) if len(t) >= 2 and not _secret_like(t, version=version)]
+
+
+def _query_text_terms(texts: Iterable[str], version: int) -> set[str]:
+    """Every scrubbed token of `texts` under `version` (Hop-2 clue / zero-overlap exclusion set)."""
+    return {
+        t for text in texts
+        for t in tokenize_generic(_scrub_secret_spans(text, version=version), version=version)
+    }
+
+
+def _bm25f_weighted(
+    c_body: np.ndarray, c_path: np.ndarray, hits: np.ndarray, w: np.ndarray, coord_weight: float = 0.15,
+) -> np.ndarray:
+    """Term-weighted BM25F rows from `_BinaryBM25.cand_term_matrix` columns: body then path per term,
+    in query-term order, then the raw-hit coordination factor (`scores_bm25f` at w = ones)."""
+    acc = np.zeros(c_body.shape[0], dtype=np.float64)
+    for t in range(c_body.shape[1]):
+        acc += c_body[:, t] * w[t]
+        acc += c_path[:, t] * w[t]
+    if coord_weight > 0.0:
+        extra = np.maximum(hits - 1, 0)
+        acc *= np.where(hits >= 2, 1.0 + coord_weight * np.log1p(extra), 1.0)
+    return acc
 
 
 def _secret_like_path(source_id: str) -> bool:
-    """True only when a path segment carries an explicit credential prefix."""
-    for seg in re.split(r"[/\\]+", source_id.lower()):
-        if seg.startswith(_SECRET_PREFIXES) or _SECRET_PREFIX_RE.search(seg) is not None:
-            return True
-    return False
+    """True only when a path segment carries an explicit credential shape (the shared v2 matcher, so
+    code paths such as `src/auth/api_key_loader.py` or `sk_learn/metrics.py` stay visible)."""
+    return any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower()))
 
 
 def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray:
@@ -1296,6 +1404,8 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             raw_x=raw_x,
             n_active_sources=int(np.unique(p_src[active_ids]).size) if active_ids.size else 0,
             source_obs=MappingProxyType(frozen.source_census),
+            tokenizer_version=int(frozen.tokenizer_version),
+            loaded_manifest_sha256=str(getattr(snapshot, "_loaded_manifest_sha256", "")),
         )
 
 
@@ -1315,21 +1425,27 @@ def hop2_query(query: str, clue: str) -> str:
 
 
 def signature_clue(
-    state: _EnginePinState, pointers: Sequence[Pointer], query: str, *, n_terms: int = 12
+    state: _EnginePinState, pointers: Sequence[Pointer], query: str, *, n_terms: int = 12,
+    subqueries: Sequence[str] = (),
 ) -> str:
     """Zero-LLM latent clue: the top `n_terms` rare-IDF sparse-signature terms aggregated over
-    `pointers` (query tokens excluded), tie-broken by `(-weight, term)`.
+    `pointers` (scrubbed `query` + `subqueries` tokens excluded), tie-broken by `(-weight, term)`.
+
+    Provenance-gated: a legacy tokenizer-v1 pin returns "" (no clue, so no hop-2 encode). On v2 every
+    term must pass `_safe_clue_term` before any weighting, sorting or truncation.
 
     On corpora of >= 20 active units, corpus-frequent boilerplate terms (live posting count above
     `max(12, 15% of active units)`) are skipped; while the live corpus is still >= 80% of the epoch,
     terms whose frozen epoch IDF implies DF above `max(12, 15% of epoch units)` are skipped too
     (catches capped postings without stale-IDF false drops after large withdrawals). If every
     candidate is skipped, the unfiltered terms are used instead."""
-    q_toks = set(tokenize_generic(query))
+    if int(state.tokenizer_version) < 2:
+        return ""
+    q_toks = _query_text_terms((query, *subqueries), int(state.tokenizer_version))
     agg: Counter[str] = Counter()
     for p in pointers:
         for term, w in state.sparse_signatures[p.unit_id].items():
-            if term not in q_toks:
+            if term not in q_toks and _safe_clue_term(term, version=2, min_len=3):
                 agg[term] += float(w)
     n_act = state.n_active
     if n_act >= 20:
@@ -1352,16 +1468,99 @@ def signature_clue(
     return " ".join(t for t, _ in top)
 
 
-def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str, str]:
-    """(epoch_id, data_version, encoder_id, manifest token, lineage_id) from ONE manifest read."""
+def _encode_hop2_query(encoder: Encoder, text2: str) -> np.ndarray:
+    """The ONE evidence-set Hop-2 query encode (tail_lift and signature routes share it)."""
+    return encoder.encode_queries([text2])[0]
+
+
+def _select_tail_lift_hop2_anchors(
+    state: _EnginePinState, bm25: "_BinaryBM25", tl_seeds: Sequence[int], q_tok_set: set[str], sig_terms: int,
+) -> list[tuple[float, int, str]]:
+    """Rare bridge-anchor terms of the tail_lift Hop-2 seeds, ranked `(-bits, df, term)`.
+
+    A term must pass `_safe_clue_term` (v2 custody) and be absent from `q_tok_set` BEFORE any
+    ranking; it must have >= 2 distinct safe exact-SHA witnesses in >= 2 safe sources, and carry
+    >= 2 bits of family-relative (or corpus) surprise."""
+    v = int(state.tokenizer_version)
+    anchor_terms: list[tuple[float, int, str]] = []
+    seen_anc: set[str] = set()
+    n_safe_sources = max(int(np.count_nonzero(state._src_safe_mask)), 1)
+    for su in tl_seeds:
+        t_arr = state.token_ids_for(su)
+        if t_arr is None:
+            continue
+        seed_pos = int(state.id_to_pos[su])
+        seed_src = int(state._pos_src_idx[seed_pos])
+        family_id = int(state._src_family_id[seed_src])
+        family_size = int(state._family_safe_sizes[family_id])
+        seed_anc: list[tuple[float, int, str]] = []
+        for tid_i in t_arr.tolist():
+            term_s = str(bm25.vocab[tid_i])
+            if term_s in seen_anc or term_s in q_tok_set or not _safe_clue_term(term_s, version=v, min_len=3):
+                continue
+            a, b = int(bm25.off[tid_i]), int(bm25.off[tid_i + 1])
+            postings = bm25.post_pos[a:b]
+            safe_postings = postings[state._pos_safe_mask[postings]]
+            # Repeated chunks, exact aliases, and secret-only hits are not independent witnesses.
+            if np.unique(bm25.sha_group[safe_postings]).size < 2:
+                continue
+            source_ids = np.unique(state._pos_src_idx[safe_postings])
+            if source_ids.size < 2:
+                continue
+            df_corpus = int(source_ids.size)
+            df_family = int(np.count_nonzero(state._src_family_id[source_ids] == family_id))
+            p_corpus = df_corpus / n_safe_sources
+            if family_size >= 4:
+                if df_family / family_size >= 0.40:
+                    continue
+                bits_br = -math.log2((df_family + 3.0 * p_corpus) / (family_size + 3.0))
+            else:
+                bits_br = -math.log2(max(p_corpus, 1e-9))
+            if bits_br < 2.0:
+                continue
+            seed_anc.append((bits_br, df_corpus, term_s))
+        seed_anc.sort(key=lambda x: (-x[0], x[1], x[2]))
+        for bits_br, df_corpus, term_s in seed_anc[: max(2, int(sig_terms) // max(len(tl_seeds), 1))]:
+            if term_s not in seen_anc:
+                seen_anc.add(term_s)
+                anchor_terms.append((bits_br, df_corpus, term_s))
+    anchor_terms.sort(key=lambda x: (-x[0], x[1], x[2]))
+    return anchor_terms
+
+
+def _hop2_tail_lift_gate(
+    state: _EnginePinState, bm25: "_BinaryBM25", tl_seeds: Sequence[int], q_tok_set: set[str],
+    q2: int, sig_terms: int,
+) -> str:
+    """The tail_lift Hop-2 clue, or "" (then no Hop-2 encode runs): provenance-gated to tokenizer-v2
+    pins, needs spare Hop-2 slots, seeds and clue terms."""
+    if int(state.tokenizer_version) < 2 or int(q2) <= 0 or int(sig_terms) <= 0 or not tl_seeds:
+        return ""
+    anchors = _select_tail_lift_hop2_anchors(state, bm25, tl_seeds, q_tok_set, sig_terms)
+    # Whole terms only, bounded by the clue cap (a long term is skipped, never cut mid-token).
+    kept: list[str] = []
+    used = 0
+    for _, _, t in anchors[: max(int(sig_terms), 0)]:
+        need = len(t) + (1 if kept else 0)
+        if used + need <= _MAX_CLUE_CHARS:
+            kept.append(t)
+            used += need
+    return clean_clue(" ".join(kept))
+
+
+def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str, str, int]:
+    """(epoch_id, data_version, encoder_id, manifest token, lineage_id, tokenizer_version) from ONE
+    manifest read; the format/tokenizer pair is validated fail-closed (ValueError)."""
     raw = (Path(atlas_dir) / "manifest.json").read_bytes()
     meta = json.loads(raw.decode("utf-8"))
+    _fmt, tokenizer_version = validate_manifest_format_and_tokenizer(meta)
     return (
         int(meta["epoch_id"]),
         int(meta["data_version"]),
         str(meta.get("encoder_id", "")),
         _manifest_token_from_bytes(raw),
         str(meta.get("lineage_id", "")),
+        int(tokenizer_version),
     )
 
 
@@ -1372,15 +1571,19 @@ def _same_generation(disk_token: str | None, base: str | None) -> bool:
 
 
 def _tier0_disk_matches(
-    tier0_dir: str | Path, tier0: tuple[int, int], expected_base: str | None
+    tier0_dir: str | Path, tier0: tuple[int, int], expected_base: str | None, expected_tokenizer_version: int,
 ) -> bool:
-    """True iff `tier0_dir/manifest.json` matches BOTH `(epoch_id, data_version)` AND the exact
-    unified manifest token captured at sync start (catches in-place rebuilds & refreshes)."""
+    """True iff `tier0_dir/manifest.json` matches `(epoch_id, data_version)`, the exact unified
+    manifest token captured at sync start (catches in-place rebuilds & refreshes), AND the
+    snapshot's lexical tokenizer version."""
     try:
-        ep, dv, _enc, token, _lineage = _manifest_identity(tier0_dir)
+        ep, dv, _enc, token, _lineage, disk_tv = _manifest_identity(tier0_dir)
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    return (ep, dv) == tier0 and expected_base is not None and token == expected_base
+    return (
+        (ep, dv) == tier0 and expected_base is not None and token == expected_base
+        and disk_tv == int(expected_tokenizer_version)
+    )
 
 
 def _cap_per_source(sources: Iterable[str], limit: int, max_per_source: int) -> list[int]:
@@ -1776,10 +1979,11 @@ def _pointer_line_facts(
     pos_src = state._pos_src_idx
     q_terms: list[tuple[int, float]] = []
     if bm25 is not None and query is not None:
-        terms = dict.fromkeys(tokenize_generic(_scrub_secret_spans(query)))
+        v = bm25.tokenizer_version
+        terms = dict.fromkeys(tokenize_generic(_scrub_secret_spans(query, version=v), version=v))
         eligible_terms: list[tuple[str, int, float]] = []
         for term in terms:
-            if len(term) < 2 or _secret_like(term) or term not in bm25.lookup:
+            if not _keep_query_term(term, v) or _secret_like(term, version=v) or term not in bm25.lookup:
                 continue
             tid = int(bm25.lookup[term])
             eligible_terms.append((term, tid, float(bm25.idf(tid))))
@@ -2154,12 +2358,13 @@ def sync_tier1(
         active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
         ptrs = {str(uid): snapshot._pointer_at(uid) for uid in active}
         tier0 = (int(snapshot.epoch_id), int(snapshot.data_version))
+        tier0_tv = int(snapshot.tokenizer_version)
         start_base = (
             start_state_ref.get("_disk_bases", {}).get(_disk_key(Path(tier0_dir)))
             if tier0_dir is not None
             else None
         )
-        early_stale = tier0_dir is not None and not _tier0_disk_matches(tier0_dir, tier0, start_base)
+        early_stale = tier0_dir is not None and not _tier0_disk_matches(tier0_dir, tier0, start_base, tier0_tv)
     if early_stale:
         head = kv_store.refresh()
         return {
@@ -2264,7 +2469,7 @@ def sync_tier1(
             or (int(snapshot.epoch_id), int(snapshot.data_version)) != tier0
         )
         if tier0_dir is not None and not tier0_changed:
-            tier0_changed = not _tier0_disk_matches(tier0_dir, tier0, start_base)
+            tier0_changed = not _tier0_disk_matches(tier0_dir, tier0, start_base, tier0_tv)
         fresh_revocations = {units_map[key].source_sha256 for key in stale} - revoked - live_bindings
         if fresh_revocations and not tier0_changed:
             kv_store.revoke(fresh_revocations, reason="sync_tier1: stale or foreign binding")
@@ -2360,11 +2565,16 @@ class Atlas:
         encoder: Encoder | None = None,
         exclude_paths: Iterable[str] = (),
         expected_root: str | Path | None = None,
+        tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
         **snapshot_kwargs: Any,
     ) -> "Atlas":
+        """Fresh atlas over `root_dir`; `tokenizer_version` pins the lineage's lexical tokenizer (v1 and
+        v2 controls share this exact build path: same scan, chunking, epoch rotation and centering)."""
         enc = encoder or HashingEncoder(dim=256)
         scan = scan_directory_sources(str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root)
-        snap = AtlasSnapshot.build_from_sources(scan.sources, enc, empty_sources=scan.empty, **snapshot_kwargs)
+        snap = AtlasSnapshot.build_from_sources(
+            scan.sources, enc, empty_sources=scan.empty, tokenizer_version=tokenizer_version, **snapshot_kwargs,
+        )
         return cls(snap, enc)
 
     @classmethod
@@ -2458,7 +2668,24 @@ class Atlas:
         """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
         lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation)."""
         with self._maintenance_lock:
-            return self.snapshot.save(atlas_dir, before_replace=before_replace)
+            owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
+            out = self.snapshot.save(atlas_dir, before_replace=before_replace)
+            # The serving pin now mirrors the manifest bytes just committed: stamp their digest on the
+            # head (same epoch/data_version only; the pinned content is unchanged, so no successor pin,
+            # cache or session churn). Results copy the digest at construction, so each answer carries
+            # exactly one consistent value. A save to a directory OTHER than the one this atlas was
+            # loaded from (a backup/export) leaves the serving digest bound to the loaded directory.
+            if not owns_digest:
+                return out
+            head = self._publication.head().payload
+            digest = str(self.snapshot._loaded_manifest_sha256)
+            if (
+                digest and head.loaded_manifest_sha256 != digest
+                and (int(head.epoch_id), int(head.data_version))
+                == (int(self.snapshot.epoch_id), int(self.snapshot.data_version))
+            ):
+                object.__setattr__(head, "loaded_manifest_sha256", digest)
+            return out
 
     def _tier1_store(self) -> KvBankStore | None:
         """Attached Tier-1 store, or an existing bank reopened from `kv_dir` (no model needed)."""
@@ -2608,6 +2835,12 @@ class Atlas:
                 disk_unchanged = bool(disk_now is not None and live_base is not None and disk_now == live_base)
             publication.abort_commit(seq, disk_unchanged=disk_unchanged)
             raise
+        # The pin was captured before save(): stamp the digest of the manifest bytes save() just
+        # committed (never the pre-mutation digest). `replacement` is not yet published, so this
+        # one-time write on the frozen payload is invisible to every reader.
+        object.__setattr__(
+            replacement.payload, "loaded_manifest_sha256", str(candidate._loaded_manifest_sha256),
+        )
         previous_state = self.snapshot.__dict__
         self.snapshot._adopt_mutable(candidate)
         try:
@@ -2681,7 +2914,8 @@ class Atlas:
         Returns False (no array reload) when the on-disk `(epoch_id, data_version)` and committed
         generation (`_same_generation`) equal the published pin's, True after adopting another
         generation (a same-version in-place rebuild included). Fails closed (`ValueError`) on an encoder
-        mismatch or any version regression. A jump of more than one epoch is refused
+        mismatch, any version regression, or a lexical tokenizer change that is not a sanctioned
+        lineage reset (a tokenizer is fixed per lineage). A jump of more than one epoch is refused
         (non-successor pin) unless `allow_epoch_jump`; either way failure leaves the reader
         untouched. Monotonic `(epoch_id, data_version)` is enforced within one build lineage;
         with `allow_lineage_reset`, a different on-disk `lineage_id` (a fresh in-place rebuild,
@@ -2692,8 +2926,8 @@ class Atlas:
         with self._maintenance_lock:
             expected = self._publication.head()
             current = (expected.payload.epoch_id, expected.payload.data_version)
+            cur_tv = int(expected.payload.tokenizer_version)
             cur_lineage = str(self.snapshot.__dict__.get("lineage_id", ""))
-            lineage_reset = False
             no_encoder = bool(getattr(self.encoder, "is_no_encoder", False))  # --bm25-only readers
             enc_id = "" if no_encoder else str(self.encoder.model_id)
             enc_dim = 0 if no_encoder else int(self.encoder.dim)
@@ -2703,8 +2937,10 @@ class Atlas:
 
             def _check(
                 epoch_id: int, data_version: int, disk_encoder: str, disk_token: str, disk_lineage: str,
-            ) -> bool:
-                nonlocal lineage_reset
+                disk_tv: int,
+            ) -> tuple[bool, bool]:
+                """`(adopt, is_reset)` for ONE observed generation; every call decides both from its
+                own inputs only (the pre-load and post-load observations never share state)."""
                 # Versioned profiles (encoder or snapshot) require an exact id; legacy ids may be blank.
                 strict_id = versioned or is_versioned_encoder_id(disk_encoder)
                 if not no_encoder and disk_encoder != enc_id and (strict_id or disk_encoder):
@@ -2712,19 +2948,23 @@ class Atlas:
                         f"refresh: {atlas_dir} encoder_id {disk_encoder!r} != attached encoder {enc_id!r}"
                     )
                 if allow_lineage_reset and disk_lineage != cur_lineage:
-                    lineage_reset = True  # a fresh rebuild: its versions restart, adopt it whole
-                    return True
+                    return True, True  # a fresh rebuild: its versions (and tokenizer) restart, adopt it whole
+                if int(disk_tv) != cur_tv:
+                    raise ValueError(
+                        f"refresh: {atlas_dir} tokenizer_version {disk_tv} != the published lineage's "
+                        f"{cur_tv} (a lexical tokenizer is fixed per lineage)"
+                    )
                 if epoch_id < current[0] or data_version < current[1]:
                     raise ValueError(
                         f"refresh: on-disk Tier 0 e{epoch_id}.v{data_version} is older than "
                         f"the published e{current[0]}.v{current[1]}"
                     )
                 if (epoch_id, data_version) != current:
-                    return True
+                    return True, False
                 # Same (epoch, data_version): only skip reload if it is the same committed generation.
-                return bool(disk_token) and not _same_generation(disk_token, cur_base)
+                return bool(disk_token) and not _same_generation(disk_token, cur_base), False
 
-            if not _check(*_manifest_identity(atlas_dir)):
+            if not _check(*_manifest_identity(atlas_dir))[0]:
                 if self._publication.is_fenced:
                     # The disk holds exactly the generation the live head mirrors: a fenced
                     # writer whose commit never landed must not stay fenced forever.
@@ -2734,9 +2974,13 @@ class Atlas:
             if not no_encoder and int(fresh.dim) != enc_dim:
                 raise ValueError(f"refresh: {atlas_dir} dim={fresh.dim} != attached encoder dim={enc_dim} (fail-closed)")
             fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
-            # A save may land between the manifest read and the load: re-check what was loaded.
-            if not _check(int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base,
-                          str(fresh.__dict__.get("lineage_id", ""))):
+            # A save may land between the manifest read and the load: re-check what was loaded, and
+            # take the reset decision from the LOADED generation only (never from the pre-load read).
+            fresh_adopt, fresh_is_reset = _check(
+                int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base,
+                str(fresh.__dict__.get("lineage_id", "")), int(fresh.tokenizer_version),
+            )
+            if not fresh_adopt:
                 if self._publication.is_fenced:
                     self._publication.lift_fence(expected)
                 return False
@@ -2746,7 +2990,7 @@ class Atlas:
                 fresh._lock = self.snapshot._lock  # adopt as a mutable fork of the live snapshot
                 self._adopt_and_publish(
                     fresh, expected, replacement, allow_epoch_jump=allow_epoch_jump,
-                    allow_lineage_reset=lineage_reset, clear_fence=True,
+                    allow_lineage_reset=fresh_is_reset, clear_fence=True,
                 )
             self._prune_sessions(replacement.version)
             return True
@@ -2830,7 +3074,7 @@ class Atlas:
                 dense_scores[pos] = -np.inf
 
         # Sparse posting match (bounded, zero raw source reads)
-        q_toks = tokenize_generic(query)
+        q_toks = tokenize_generic(query, version=int(state.tokenizer_version))
         q_sig = state.compute_sparse_sig(q_toks)
         lex_hits: dict[int, float] = defaultdict(float)
         df_cap = effective_df_cap(len(state.active_ids), state.posting_df_cap)
@@ -3603,7 +3847,8 @@ class Atlas:
         scored = []
         for term in state.sparse_signatures[uid]:
             tid = bm25.lookup.get(term)
-            if tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term) or _secret_like(term):
+            if (tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term)
+                    or _secret_like(term, version=bm25.tokenizer_version)):
                 continue
             scored.append((-bm25.idf(tid), term))
         return tuple(t for _, t in sorted(scored)[:top])
@@ -3633,6 +3878,7 @@ class Atlas:
         csr_tail: bool = False,
         lexical_only: bool = False,
         fusion_mode: str = "rrf",
+        diversify_cad21: bool = True,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -3648,7 +3894,15 @@ class Atlas:
         `sig_2hop` adds up to `min(hop2_quota, k - selected)` NEW canonical pointers (role "hop2") from ONE
         graph-free lookup on `query + signature_clue(top hop1_seeds selected units)`, inside the same pin;
         it never changes the requested facets' RRF scores, and runs no encode/lookup without spare slots
-        or clue terms."""
+        or clue terms.
+
+        `diversify_cad21` (Cad21_g25_f05) applies only to a single-facet hybrid tail_lift request with
+        k >= 4: after the facet winner and the incumbent residual, the pooled Top-2 reference is
+        frozen and admitted, then every general-fill pick on one shared counter with `% 3 == 1` uses
+        the decayed set-cover score over the frozen post-collapse eligible rows (per-term BM25F weights
+        max(0.05, 0.25 ** coverage), coverage updated on every admission; dense z-score damped by
+        max cosine), falling back to the pooled pick. Emitted order: the admitted Top-2 by total,
+        then the rest by total, then hop-2."""
         if lexical_only and csr_tail:
             raise ValueError("csr_tail is not supported in lexical_only mode")
         if fusion_mode not in ("rrf", "tail_lift"):
@@ -3783,6 +4037,7 @@ class Atlas:
                 for i, t in enumerate(base_texts)
             ]
             if tail_lift:
+                cad21_zd_all: np.ndarray | None = None
                 # Scale-free RSJ surprise unit: log(N + 1) nats = 1 full unique-document bit-cliff,
                 # invariant to how many docs match common query words (unlike std(lex_all) which collapses
                 # when common query terms hit 60+ decoys).
@@ -3793,6 +4048,8 @@ class Atlas:
                     d_mean = float(dense_all.mean()) if dense_all.size else 0.0
                     d_std = max(float(dense_all.std()), 1e-6) if dense_all.size else 1.0
                     z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
+                    if i == 0:
+                        cad21_zd_all = z_dense  # Cad21 dense lane (single-facet requests only)
                     if hybrid_bm25:
                         lex_all = bm25.scores_bm25f(text)
                         z_lex = np.where(lex_all > 0.0, 2.0 * (lex_all / rsj_unit), 0.0)
@@ -4039,15 +4296,17 @@ class Atlas:
             return token_overlap(u1, u2) >= 0.50
 
         if tail_lift and hybrid_bm25:
+            # Revision equivalence compares the matched terms of EVERY requested facet text.
             _, _cand_q_matches = bm25.query_match_facts(
-                query, [int(state.id_to_pos[u]) for u in cand], max_matched_per_pos=None
+                " ".join(texts) if len(texts) >= 2 else query,
+                [int(state.id_to_pos[u]) for u in cand], max_matched_per_pos=None,
             )
             _cand_q_set: dict[int, frozenset[str]] = {u: frozenset(m) for u, m in zip(cand, _cand_q_matches)}
         else:
             _cand_q_set = {}
         revision_vetoed = _revision_veto(query, subqueries) or (
             tail_lift and any(
-                re.search(r"\d", _scrub_secret_spans(text)) is not None
+                re.search(r"\d", _scrub_secret_spans(text, version=bm25.tokenizer_version)) is not None
                 for text in (query, *subqueries)
             )
         )
@@ -4150,6 +4409,41 @@ class Atlas:
         chosen: set[int] = set()
         chosen_groups: set[int] = set()
         src_count: Counter[str] = Counter()
+        # Cad21 state (bound below only when the selector is active).
+        cad21_active = False
+        general_fill_picks = 0  # ONE counter shared by every general-fill phase
+        admitted_top2: list[int] = []
+        # tail_lift near-duplicate penalty, kept incrementally: row i turns True once ANY selected unit
+        # passes penalty()'s exact scalar test against it (cos >= _NEAR_DUP_COS, then same source or
+        # token overlap 1.0), so each admission costs O(M d) instead of re-scanning every selected unit.
+        # The vectorized cosines only prefilter: a rounding-error band (2 (d + 1) eps |z_i| |z_j|) keeps
+        # every row the scalar product could pass, and the scalar product decides.
+        tl_redundant: np.ndarray | None = None
+        if tail_lift and not lexical_only:
+            tl_redundant = np.zeros(len(cand), dtype=bool)
+            tl_norm = np.linalg.norm(np.asarray(zc, dtype=np.float64), axis=1)
+            tl_tol = 2.0 * (zc.shape[1] + 1) * float(np.finfo(zc.dtype).eps)
+
+        def tl_mark_redundant(j: int, sims: np.ndarray) -> None:
+            v = cand[j]
+            band = _NEAR_DUP_COS - tl_tol * tl_norm * tl_norm[j]
+            for i in np.flatnonzero(~tl_redundant & (sims >= band)).tolist():
+                u = cand[i]
+                if u in chosen or float(zc[i] @ zc[j]) < _NEAR_DUP_COS:
+                    continue
+                if srcs[u] == srcs[v] or token_overlap(u, v) >= 1.0:
+                    tl_redundant[i] = True
+
+        def cad21_cover(u: int) -> None:
+            """Per-query-term coverage after admitting `u`: its matrix row, else its full postings."""
+            r = cad21_row.get(u)
+            if r is not None:
+                cad21_cov[:] += cad21_h[r]
+                return
+            p = int(state.id_to_pos[u])
+            for ti, (b_post, p_post) in enumerate(cad21_posts):
+                if _sorted_contains(b_post, p) or _sorted_contains(p_post, p):
+                    cad21_cov[ti] += 1
 
         def take(u: int) -> None:
             nonlocal max_cos
@@ -4158,11 +4452,16 @@ class Atlas:
             chosen_groups.add(grp(u))
             src_count[srcs[u]] += 1
             if not lexical_only:
-                max_cos = np.maximum(max_cos, zc @ zc[idx[u]])
+                sims = zc @ zc[idx[u]]
+                max_cos = np.maximum(max_cos, sims)
+                if tl_redundant is not None:
+                    tl_mark_redundant(idx[u], sims)
+            if cad21_active:
+                cad21_cover(u)
 
         def admit(u: int) -> None:
             """take() for a unit no lane scored (hop-2): extend the cosine bookkeeping first."""
-            nonlocal zc, rc, max_cos
+            nonlocal zc, rc, max_cos, tl_redundant, tl_norm
             if lexical_only:
                 raise RuntimeError("lexical-only hop-2 admission is disabled")
             if u not in idx:
@@ -4172,6 +4471,9 @@ class Atlas:
                 max_cos = np.append(max_cos, max((float(zc[idx[s]] @ z) for s in chosen), default=-1.0))
                 zc = np.vstack([zc, z[None, :]])
                 rc = np.vstack([rc, state.raw_for(u)[None, :]]) if use_raw else zc
+                if tl_redundant is not None:  # admitted at once, so never penalized itself
+                    tl_redundant = np.append(tl_redundant, False)
+                    tl_norm = np.append(tl_norm, float(np.linalg.norm(np.asarray(z, dtype=np.float64))))
             take(u)
 
         def under_cap(u: int) -> bool:
@@ -4187,12 +4489,9 @@ class Atlas:
                     return 0.72 if any(token_overlap(u, v) >= 0.50 for v in selected) else 1.0
                 if tail_lift:
                     # Preserve distinct-file revision deltas (1-line flips / localized edits with distinct SHA & tokens);
-                    # only damp redundant same-source chunks or near-identical same-vocab copies.
-                    for v in selected:
-                        if float(zc[idx[u]] @ zc[idx[v]]) >= _NEAR_DUP_COS:
-                            if srcs[u] == srcs[v] or token_overlap(u, v) >= 1.0:
-                                return 0.72
-                    return 1.0
+                    # only damp redundant same-source chunks or near-identical same-vocab copies (kept
+                    # incrementally in `tl_redundant` by take()).
+                    return 0.72 if tl_redundant[idx[u]] else 1.0
                 if not use_raw:
                     return 0.72 if max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0
                 for v in selected:
@@ -4234,6 +4533,50 @@ class Atlas:
             None if tail_lift else prebonus_pos,
             k,
         )
+        cad21_eligible = bool(
+            diversify_cad21 and tail_lift and hybrid_bm25 and not lexical_only and k >= 4
+            and len(texts) == 1 and len(explicit_merged) == 1
+        )
+        if cad21_eligible:  # the term matrix is built strictly behind the structural gate
+            # Frozen post-collapse, statically eligible fused rows ONLY (never residual-only units).
+            cad21_units = sorted(
+                u for u in explicit_total
+                if u in idx and grp(u) not in collapsed_groups and u not in collapsed_members
+                and state._pos_safe_mask[int(state.id_to_pos[u])]
+            )
+            cad21_pos = np.asarray([int(state.id_to_pos[u]) for u in cad21_units], dtype=np.int64)
+            cad21_terms, cad21_cb, cad21_cp, cad21_h, cad21_posts = bm25.cand_term_matrix(query, cad21_pos)
+            cad21_active = bool(len(cad21_units) > 0 and len(cad21_terms) > 0 and np.any(cad21_h))
+            if cad21_active:
+                cad21_hits = cad21_h.sum(axis=1).astype(np.int32)
+                cad21_row = {u: i for i, u in enumerate(cad21_units)}
+                cad21_cand_rows = np.asarray([idx[u] for u in cad21_units], dtype=np.int64)
+                cad21_zd = np.asarray(cad21_zd_all)[cad21_pos].astype(np.float64)  # gather M rows, then cast
+                cad21_cov = np.zeros(len(cad21_terms), dtype=np.int32)
+
+        def cad21_dec_scores() -> dict[int, float]:
+            """Decayed set-cover score of every frozen Cad21 row under the current coverage."""
+            w = np.maximum(_CAD21_FLOOR, np.power(_CAD21_GAMMA, cad21_cov))
+            dec_lex = _bm25f_weighted(cad21_cb, cad21_cp, cad21_hits, w)
+            dec_z_lex = np.where(dec_lex > 0.0, 2.0 * (dec_lex / rsj_unit), 0.0)
+            mc = max_cos[cad21_cand_rows]
+            dec_z_dense = cad21_zd * np.maximum(0.0, 1.0 - _CAD21_ALPHA_COS * np.maximum(0.0, mc))
+            dec_scores = dec_z_lex + dec_z_dense
+            return {u: float(dec_scores[i]) for i, u in enumerate(cad21_units)}
+
+        def general_fill(*, capped: bool) -> int | None:
+            """One general-fill pick: the pooled fused pick, except that with Cad21 active a pick whose
+            shared counter is `% 3 == 1` takes the decayed set-cover pick (pooled fallback)."""
+            nonlocal general_fill_picks
+            if not cad21_active:
+                return best(explicit_total, capped=capped)
+            u = best(cad21_dec_scores(), capped=capped) if general_fill_picks % 3 == 1 else None
+            if u is None:
+                u = best(explicit_total, capped=capped)
+            if u is not None:
+                general_fill_picks += 1
+            return u
+
         facet_winners: list[int] = []
         for fi, m in explicit_merged[: min(k, len(explicit_merged))]:  # one reserved slot per requested facet
             u = best(m, capped=True, penalize=False, mags=mag_f[fi])
@@ -4242,6 +4585,8 @@ class Atlas:
             if u is not None:
                 take(u)
                 facet_winners.append(u)
+        if cad21_active:
+            admitted_top2 = list(facet_winners[:1])
         for fi, m in merged:  # the orthogonal residual: at most ONE spare slot, never a requested facet's
             if fi is None and len(selected) < k and (u := best(m, capped=True, penalize=False)) is not None:
                 take(u)
@@ -4249,19 +4594,29 @@ class Atlas:
         # ensures multi-term fused winners occupy the top slots while leaving dedicated tail slots
         # for uncovered genuinely-rare entities (df <= 20), zero-overlap dense hits, and 2-hop bridges.
         rare_admitted: list[int] = []
+        rare_covered: list[int] = []
         if tail_lift and hybrid_bm25 and len(selected) < k:
             bm25._ensure_path_index(state)
-            q_terms_unique = [t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query))) if len(t) >= 2 and not _secret_like(t)]
+            tv = bm25.tokenizer_version
             df_rare_cap = min(20, max(6, int(0.005 * max(bm25.n, 1))))
             max_rare_slots = min(2, max(1, k // 4))
             q2_reserve = min(int(hop2_quota), 2) if (sig_2hop and hop1_seeds > 0 and sig_terms > 0) else 0
             dense_reserve = 1 if k >= 4 else 0
             main_cap = max(len(selected), k - max_rare_slots - q2_reserve - dense_reserve)
-            while len(selected) < main_cap and (u := best(explicit_total, capped=True)) is not None:
+            if cad21_active:
+                # Freeze the post-residual pooled Top-2 reference and admit it before any decayed pick.
+                ref_top2 = best(explicit_total, capped=True)
+                if ref_top2 is None:
+                    ref_top2 = best(explicit_total, capped=False)
+                if ref_top2 is not None:
+                    take(ref_top2)
+                    admitted_top2.append(ref_top2)
+                    general_fill_picks = 1
+            while len(selected) < main_cap and (u := general_fill(capped=True)) is not None:
                 take(u)
             rsj_u = max(math.log(float(bm25.n) + 1.0), 1.0)
             rare_q_posts: list[tuple[int, str, np.ndarray]] = []
-            for qt in _rare_reserve_terms(query, subqueries or ()):
+            for qt in _rare_reserve_terms(query, subqueries or (), tv):
                 tid = bm25.lookup.get(qt)
                 b_idx = bm25.post_pos[bm25.off[tid]: bm25.off[tid + 1]] if tid is not None else np.zeros(0, dtype=np.int64)
                 p_idx = bm25.path_postings.get(qt, np.zeros(0, dtype=np.int64))
@@ -4275,9 +4630,15 @@ class Atlas:
             covered_pos = {int(state.id_to_pos[u]) for u in selected}
             rare_added = 0
             for df_qt, _qt, u_idx in rare_q_posts:
+                u_pos_set = set(u_idx.tolist())
+                already = [u for u in selected if int(state.id_to_pos[u]) in u_pos_set]
+                if already:
+                    # Keep at most one early-selected anchor per rare term as secondary fallback
+                    # behind reserve-admitted anchors so early matches cannot crowd out a reserve bridge.
+                    if already[0] not in rare_covered:
+                        rare_covered.append(already[0])
+                    continue
                 if rare_added >= max_rare_slots or len(selected) >= k - q2_reserve:
-                    break
-                if any(int(p) in covered_pos for p in u_idx.tolist()):
                     continue
                 # Pick directly from the actual posting positions (preserving path-only term matches!)
                 # while deduplicating by SHA group and enforcing under_cap on the returned source.
@@ -4320,13 +4681,21 @@ class Atlas:
                     rare_added += 1
             # Zero-overlap semantic reserve (works even when steps == 0 -> protects terminology_drift / GOAL.md:21):
             if dense_reserve > 0 and len(selected) < k - q2_reserve and state.n_active:
-                q_tids_all = bm25.query_tids(query)
+                # Zero overlap = no scrubbed canonical term of the query OR any subquery, in body or path.
+                dense_excl_terms = [
+                    t for t in dict.fromkeys(
+                        t_ for text in (query, *(subqueries or ()))
+                        for t_ in tokenize_generic(_scrub_secret_spans(text, version=tv), version=tv)
+                    )
+                    if _keep_query_term(t, tv) and not _secret_like(t, version=tv)
+                ]
                 path_hit_pos: set[int] = set()
-                for qt_p in q_terms_unique:
+                for qt_p in dense_excl_terms:
                     p_arr = bm25.path_postings.get(qt_p)
                     if p_arr is not None and p_arr.size:
                         path_hit_pos.update(p_arr.tolist())
-                d_all_q0 = dense_scores(vecs[0])
+                anchor_vec = vecs[0] if q_anchor is None else q_anchor  # the whole query, never a clause
+                d_all_q0 = dense_scores(anchor_vec)
                 dm0 = float(d_all_q0.mean())
                 ds0 = max(float(d_all_q0.std()), 1e-6)
                 zd0 = (d_all_q0 - dm0) / ds0
@@ -4334,8 +4703,10 @@ class Atlas:
                 dense_elig = state._pos_safe_mask & (zd0 >= 2.2)
                 if path_hit_pos:
                     dense_elig[np.fromiter(path_hit_pos, dtype=np.int64)] = False
-                for tid in q_tids_all:
-                    dense_elig[bm25.post_pos[bm25.off[tid]:bm25.off[tid + 1]]] = False
+                for qt_b in dense_excl_terms:
+                    tid = bm25.lookup.get(qt_b)
+                    if tid is not None:
+                        dense_elig[bm25.post_pos[bm25.off[tid]:bm25.off[tid + 1]]] = False
                 seen_dense_groups: set[int] = set()
                 for pos_d in d_ord0.tolist():
                     if float(zd0[pos_d]) < 2.2:
@@ -4419,6 +4790,7 @@ class Atlas:
                 take(u)
         n_cand = len(cand)  # hop-2 admissions below extend `cand` but never the census
         clue, seeds, hop2_ids, h2_score, ranked2 = None, [], [], {}, []
+        ranked2_over: list[int] = []  # tail_lift bridges with NO under-cap occurrence: post-fill fallback only
         h2_raw_scores: dict[int, float] = {}
         h2_fused = np.zeros(state.n_active, dtype=np.float64)
         hop2_encode_ms = 0.0
@@ -4439,61 +4811,22 @@ class Atlas:
                 # If unique/rare query entities were admitted via the rare-term reserve, seed Hop-2
                 # strictly from those entity anchors (+ slot 1 only when rare_admitted is empty)
                 # so common-word decoys' df=2 tokens cannot outvote the query entity's bridge token.
+                # Seed Hop-2 from reserve-admitted rare anchors first, then early-selected rare anchors,
+                # falling back to selected[:2] only when no rare query term matched at all.
+                tl_rare = rare_admitted + [u for u in rare_covered if u not in rare_admitted]
                 tl_seeds = (
-                    list(rare_admitted[: min(int(hop1_seeds), 2)])
-                    if rare_admitted
+                    list(tl_rare[: min(int(hop1_seeds), 2)])
+                    if tl_rare
                     else list(selected[: min(int(hop1_seeds), 2)])
                 )
-                q_tok_set = set(tokenize_generic(query))
-                anchor_terms: list[tuple[float, int, str]] = []
-                seen_anc: set[str] = set()
-                n_safe_sources = max(int(np.count_nonzero(state._src_safe_mask)), 1)
-                for su in tl_seeds:
-                    t_arr = state.token_ids_for(su)
-                    if t_arr is None:
-                        continue
-                    seed_pos = int(state.id_to_pos[su])
-                    seed_src = int(state._pos_src_idx[seed_pos])
-                    family_id = int(state._src_family_id[seed_src])
-                    family_size = int(state._family_safe_sizes[family_id])
-                    seed_anc: list[tuple[float, int, str]] = []
-                    for tid_i in t_arr.tolist():
-                        term_s = str(bm25.vocab[tid_i])
-                        if term_s in seen_anc or term_s in q_tok_set or len(term_s) < 3 or _secret_like(term_s):
-                            continue
-                        a, b = int(bm25.off[tid_i]), int(bm25.off[tid_i + 1])
-                        postings = bm25.post_pos[a:b]
-                        safe_postings = postings[state._pos_safe_mask[postings]]
-                        # Repeated chunks, exact aliases, and secret-only hits are not independent witnesses.
-                        if np.unique(bm25.sha_group[safe_postings]).size < 2:
-                            continue
-                        source_ids = np.unique(state._pos_src_idx[safe_postings])
-                        if source_ids.size < 2:
-                            continue
-                        df_corpus = int(source_ids.size)
-                        df_family = int(np.count_nonzero(state._src_family_id[source_ids] == family_id))
-                        p_corpus = df_corpus / n_safe_sources
-                        if family_size >= 4:
-                            if df_family / family_size >= 0.40:
-                                continue
-                            bits_br = -math.log2((df_family + 3.0 * p_corpus) / (family_size + 3.0))
-                        else:
-                            bits_br = -math.log2(max(p_corpus, 1e-9))
-                        if bits_br < 2.0:
-                            continue
-                        seed_anc.append((bits_br, df_corpus, term_s))
-                    seed_anc.sort(key=lambda x: (-x[0], x[1], x[2]))
-                    for bits_br, df_corpus, term_s in seed_anc[: max(2, int(sig_terms) // max(len(tl_seeds), 1))]:
-                        if term_s not in seen_anc:
-                            seen_anc.add(term_s)
-                            anchor_terms.append((bits_br, df_corpus, term_s))
-                anchor_terms.sort(key=lambda x: (-x[0], x[1], x[2]))
-                clue = " ".join(t for _, _, t in anchor_terms[: max(int(sig_terms), 0)])
+                # Scrubbed query + subquery tokens never become clue terms (v1 pins: no clue at all).
+                q_tok_set = _query_text_terms((query, *subqueries), bm25.tokenizer_version)
+                clue = _hop2_tail_lift_gate(state, bm25, tl_seeds, q_tok_set, q2, sig_terms)
                 if clue:
                     rsj_u_h2 = max(math.log(float(bm25.n) + 1.0), 1.0)
                     text2 = hop2_query(query, clue)
                     encode_t0 = time.perf_counter()
-                    text2_vec = self.encoder.encode_queries([text2])[0]
+                    text2_vec = _encode_hop2_query(self.encoder, text2)
                     hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
                     h2_lex = bm25.scores_bm25f(clue)
                     z_h2_lex = np.where(h2_lex > 0.0, 2.0 * (h2_lex / rsj_u_h2), 0.0)
@@ -4520,26 +4853,41 @@ class Atlas:
                     h2_order = h2_hit[np.lexsort((state.active_ids[h2_hit], -h2_fused[h2_hit]))]
                     seen_h2_groups: set[int] = set()
                     ranked2_hits: list[tuple[int, int]] = []
+                    over_hits: list[tuple[int, int]] = []
                     for pos_i in h2_order.tolist():
                         g = int(bm25.sha_group[pos_i])
                         if g in seen_h2_groups:
                             continue
                         seen_h2_groups.add(g)
                         cap_pos = best_safe_occ(g, h2_fused, h2_elig_mask, check_cap=True)
-                        if cap_pos is None:
+                        if cap_pos is not None:
+                            ranked2_hits.append((int(state.active_ids[cap_pos]), cap_pos))
                             continue
-                        c = int(state.active_ids[cap_pos])
-                        ranked2_hits.append((c, cap_pos))
-                    ranked2_hits.sort(key=lambda item: (
-                        -float(h2_fused[item[1]]),
-                        state._src_names[int(state._pos_src_idx[item[1]])],
-                        -item[0],
-                    ))
+                        # No under-cap occurrence: never dropped, only deferred to the over-cap
+                        # fallback (after capped fill, before ordinary over-cap fill).
+                        over_pos = best_safe_occ(g, h2_fused, h2_elig_mask)
+                        if over_pos is not None:
+                            over_hits.append((int(state.active_ids[over_pos]), over_pos))
+
+                    def h2_rank_key(item: tuple[int, int]) -> tuple[float, str, int]:
+                        return (
+                            -float(h2_fused[item[1]]),
+                            state._src_names[int(state._pos_src_idx[item[1]])],
+                            -item[0],
+                        )
+
+                    ranked2_hits.sort(key=h2_rank_key)
+                    over_hits.sort(key=h2_rank_key)
                     for c, cap_pos in ranked2_hits[: max(pool, q2 * 4)]:
                         ranked2.append(c)
                         h2_raw_scores[c] = float(h2_fused[cap_pos])
+                    for c, over_pos in over_hits[: max(pool, q2 * 4)]:
+                        ranked2_over.append(c)
+                        h2_raw_scores[c] = float(h2_fused[over_pos])
 
-                    def gated_h2_unit(c: int) -> int | None:
+                    def gated_h2_unit(c: int, *, capped: bool = True) -> int | None:
+                        """Best safe eligible occurrence of `c`'s exact-SHA group (an under-cap one
+                        first); `capped=False` (post-fill fallback) admits an over-cap occurrence."""
                         g = grp(c)
                         if g in chosen_groups or g in collapsed_groups:
                             return None
@@ -4549,12 +4897,15 @@ class Atlas:
                         u = int(state.active_ids[safe])
                         srcs.setdefault(u, state.pointers[u].source_id)
                         if not under_cap(u):
-                            safe = best_safe_occ(g, h2_fused, h2_elig_mask, check_cap=True)
-                            if safe is None:
+                            in_cap = best_safe_occ(g, h2_fused, h2_elig_mask, check_cap=True)
+                            if in_cap is not None:
+                                u = int(state.active_ids[in_cap])
+                                srcs.setdefault(u, state.pointers[u].source_id)
+                            elif capped:
                                 return None
-                            u = int(state.active_ids[safe])
-                            srcs.setdefault(u, state.pointers[u].source_id)
-                        return u if u not in chosen and under_cap(u) else None
+                        if u in chosen:
+                            return None
+                        return u if (not capped or under_cap(u)) else None
 
                     for c in ranked2:
                         if len(hop2_ids) >= q2:
@@ -4567,7 +4918,9 @@ class Atlas:
                         hop2_ids.append(c)
                         h2_score[c] = float(h2_fused[int(state.id_to_pos[c])])
             else:
-                clue = clean_clue(signature_clue(state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms))
+                clue = clean_clue(signature_clue(
+                    state, [state.pointers[u] for u in seeds], query, n_terms=sig_terms, subqueries=subqueries,
+                ))
                 if clue:  # ONE encode + ONE graph-free dense lookup on z_matrix; no encode without clue terms
                     text2 = hop2_query(query, clue)
                     _, lookup2 = self._two_hop_lookups(
@@ -4575,7 +4928,7 @@ class Atlas:
                         **{key: v for key, v in orient_kw.items() if key not in ("n_seeds", "steps", "transport_quota")},
                     )
                     encode_t0 = time.perf_counter()
-                    text2_vec = self.encoder.encode_queries([text2])[0]
+                    text2_vec = _encode_hop2_query(self.encoder, text2)
                     hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
                     if collapsed_members:
                         collapsed_group_arr = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
@@ -4637,14 +4990,16 @@ class Atlas:
                         break
                 if not progressed:
                     break
-        while len(selected) < k and (u := best(explicit_total, capped=True)) is not None:
+        while len(selected) < k and (u := general_fill(capped=True)) is not None:
             take(u)
-        if ranked2 and len(hop2_ids) < q2 and len(selected) < k:
-            for rank, c in enumerate(ranked2, start=1):
+        if (ranked2 or ranked2_over) and len(hop2_ids) < q2 and len(selected) < k:
+            # Over-cap hop-2 fallback: qualifying bridges (now over cap, or never under it) outrank
+            # ordinary over-cap fill picks below.
+            for rank, c in enumerate(ranked2 + ranked2_over, start=1):
                 if len(hop2_ids) >= q2 or len(selected) >= k:
                     break
                 if tail_lift:
-                    c = gated_h2_unit(c)
+                    c = gated_h2_unit(c, capped=False)
                     if c is None:
                         continue
                 else:
@@ -4658,7 +5013,7 @@ class Atlas:
                     float(h2_fused[int(state.id_to_pos[c])]) if tail_lift
                     else 1.0 / (_RRF_K + rank)
                 )
-        while len(selected) < k and (u := best(explicit_total, capped=False)) is not None:
+        while len(selected) < k and (u := general_fill(capped=False)) is not None:
             take(u)  # soft cap: over-cap candidates only fill leftover slots
 
         h2_set = set(hop2_ids)
@@ -4670,6 +5025,12 @@ class Atlas:
             fw_set = set(facet_winners)
             rest = sorted((u for u in selected if u not in h2_set and u not in fw_set), key=lambda u: (-total[u], u))
             final = list(facet_winners) + rest + hop2_ids
+        elif cad21_active:
+            top2 = sorted(admitted_top2, key=lambda u: (-total[u], u))
+            top2_set = set(top2)
+            # Preserve interleaved admission order for slots after Top-2 so decayed picks stay early (@3/@6).
+            rest = [u for u in selected if u not in h2_set and u not in top2_set]
+            final = top2 + rest + hop2_ids
         else:
             final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
         base_roles: dict[int, str] = {}
@@ -5124,6 +5485,7 @@ class Atlas:
         csr_tail: bool = False,
         lexical_only: bool = False,
         fusion_mode: str = "rrf",
+        diversify_cad21: bool = True,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -5181,6 +5543,10 @@ class Atlas:
 
         `center_multivec` (opt-in, default off) scores frontier multivector MaxSim in the pinned epoch-
         centered (and, when fitted, whitened) space on both sides instead of raw multivector . raw query.
+
+        `diversify_cad21` (default on) enables the Cad21 single-facet set-cover fill of a hybrid
+        tail_lift evidence set (see `_evidence_once`); False restores the pooled fill exactly.
+        `result.loaded_manifest_sha256` carries the accepted pin's manifest identity (not in to_dict()).
         """
         started = time.perf_counter()
         if tail_sources < 0:
@@ -5251,7 +5617,7 @@ class Atlas:
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds,
                 hop2_quota=0 if lexical_only else hop2_quota, sig_terms=sig_terms,
                 tail_sources=tail_sources, dedup_revisions=dedup_revisions, csr_tail=csr_tail,
-                lexical_only=lexical_only, fusion_mode=fusion_mode,
+                lexical_only=lexical_only, fusion_mode=fusion_mode, diversify_cad21=diversify_cad21,
             )
         elif deep:
             store = self._tier1_store()
@@ -5369,6 +5735,7 @@ class Atlas:
             read.value,
             encode_ms=initial_encode_ms + extra_encode_ms,
             funnel=replace(read.value.funnel, route_ms=total_route_ms),
+            loaded_manifest_sha256=str(read.pin.payload.loaded_manifest_sha256),
         )
         if not evidence:
             result = self._with_pin_facts(
