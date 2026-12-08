@@ -1124,6 +1124,214 @@ def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray
     return order[np.sort(first)[:m]]
 
 
+def _dense_sha_seed_positions(
+    dense: np.ndarray, sha_group: np.ndarray, top_d: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact stable-argsort SHA representatives, with only the seed prefix fully sorted.
+
+    A group's representative maximizes `(score, -active_position)`; NaN ranks below every
+    numeric score, including -inf. The remaining representatives stay available for the
+    source-capped window, which can select beyond the initial seed cutoff.
+    """
+    dense = np.asarray(dense)
+    groups = np.asarray(sha_group, dtype=np.int64)
+    n = dense.size
+    empty = np.zeros(0, dtype=np.int64)
+    if not n:
+        return empty, empty
+    positions = np.arange(n, dtype=np.int64)
+    numeric = ~np.isnan(dense)
+    rank_scores = np.where(numeric, dense, -np.inf)
+    group_best = np.full(int(groups.max()) + 1, -np.inf, dtype=dense.dtype)
+    np.maximum.at(group_best, groups, rank_scores)
+
+    no_pos = np.iinfo(np.int64).max
+    winners = np.full(group_best.size, no_pos, dtype=np.int64)
+    tied = numeric & (dense == group_best[groups])
+    np.minimum.at(winners, groups[tied], positions[tied])
+    nan_fallback = ~numeric & (winners[groups] == no_pos)
+    np.minimum.at(winners, groups[nan_fallback], positions[nan_fallback])
+    reps = winners[winners != no_pos]
+
+    rep_scores = np.where(np.isnan(dense[reps]), -np.inf, dense[reps])
+    limit = min(max(int(top_d), 0), reps.size)
+
+    def rank_order(candidates: np.ndarray) -> np.ndarray:
+        scores = np.where(np.isnan(dense[candidates]), -np.inf, dense[candidates])
+        nan_rank = np.isnan(dense[candidates]).astype(np.int8)
+        return candidates[np.lexsort((candidates, nan_rank, -scores))]
+
+    if limit == reps.size:
+        ordered = rank_order(reps)
+        return ordered, ordered
+    if limit == 0:
+        return empty, reps
+
+    cutoff = np.partition(rep_scores, reps.size - limit)[reps.size - limit]
+    strict = reps[rep_scores > cutoff]
+    tied_reps = reps[rep_scores == cutoff]
+    need = limit - strict.size
+    regular = tied_reps[~np.isnan(dense[tied_reps])]
+    nan_reps = tied_reps[np.isnan(dense[tied_reps])]
+    regular_take = min(need, regular.size)
+    chosen_regular = (
+        np.partition(regular, regular_take - 1)[:regular_take]
+        if 0 < regular_take < regular.size else regular[:regular_take]
+    )
+    nan_take = need - regular_take
+    chosen_nan = (
+        np.partition(nan_reps, nan_take - 1)[:nan_take]
+        if 0 < nan_take < nan_reps.size else nan_reps[:nan_take]
+    )
+    top = rank_order(np.concatenate((strict, chosen_regular, chosen_nan)))
+    selected = np.zeros(n, dtype=bool)
+    selected[top] = True
+    return top, np.concatenate((top, reps[~selected[reps]]))
+
+
+def _dense_reserve_order(scores: np.ndarray, active_ids: np.ndarray) -> np.ndarray:
+    """Exact legacy `(-score, unit_id)` order over `~(score < 2.2)`.
+
+    The negated comparison deliberately retains NaN, which remains last under lexsort. Such a row
+    cannot supply an eligible occurrence; any numeric eligible alias of its SHA group sorts first.
+    """
+    scores = np.asarray(scores)
+    candidates = np.flatnonzero(~(scores < 2.2))
+    return candidates[np.lexsort((np.asarray(active_ids)[candidates], -scores[candidates]))]
+
+
+class _SlotLedger:
+    """Per-attempt evidence admission state; ranking maps and policy stay in their lanes."""
+
+    def __init__(
+        self,
+        state: _EnginePinState,
+        cand: list[int],
+        idx: dict[int, int],
+        zc: np.ndarray | None,
+        rc: np.ndarray | None,
+        srcs: dict[int, str],
+        grp: Callable[[int], int],
+        token_overlap: Callable[[int, int], float],
+        *,
+        lexical_only: bool,
+        tail_lift: bool,
+        use_raw: bool,
+        max_per_source: int | None,
+    ) -> None:
+        self.state = state
+        self.cand = cand
+        self.idx = idx
+        self.zc = zc
+        self.rc = rc
+        self.srcs = srcs
+        self.grp = grp
+        self.token_overlap = token_overlap
+        self.lexical_only = lexical_only
+        self.tail_lift = tail_lift
+        self.use_raw = use_raw
+        self.max_per_source = max_per_source
+        self.selected: list[int] = []
+        self.chosen: set[int] = set()
+        self.chosen_groups: set[int] = set()
+        self.src_counts: Counter[str] = Counter()
+        self.max_cos = np.full(len(cand), -1.0)
+        self.tl_redundant: np.ndarray | None = None
+        self.tl_norm: np.ndarray | None = None
+        self.tl_tol = 0.0
+        if tail_lift and not lexical_only:
+            assert zc is not None
+            self.tl_redundant = np.zeros(len(cand), dtype=bool)
+            self.tl_norm = np.linalg.norm(np.asarray(zc, dtype=np.float64), axis=1)
+            self.tl_tol = 2.0 * (zc.shape[1] + 1) * float(np.finfo(zc.dtype).eps)
+        self.cad21_active = False
+        self.cad21_row: dict[int, int] = {}
+        self.cad21_posts: list[tuple[np.ndarray, np.ndarray]] = []
+        self.cad21_cov = np.zeros(0, dtype=np.int32)
+        self.cad21_h = np.zeros((0, 0), dtype=np.int32)
+
+    def configure_cad21(
+        self,
+        *,
+        active: bool,
+        row: dict[int, int],
+        posts: list[tuple[np.ndarray, np.ndarray]],
+        cov: np.ndarray,
+        hits: np.ndarray,
+    ) -> None:
+        """Bind frozen Cad21 matrices; only their coverage state changes on admission."""
+        self.cad21_active = active
+        self.cad21_row = row
+        self.cad21_posts = posts
+        self.cad21_cov = cov
+        self.cad21_h = hits
+
+    def under_cap(self, u: int) -> bool:
+        self.srcs.setdefault(u, self.state.pointers[u].source_id)
+        return self.max_per_source is None or self.src_counts[self.srcs[u]] < self.max_per_source
+
+    def _mark_tail_redundant(self, j: int, sims: np.ndarray) -> None:
+        assert self.zc is not None and self.tl_redundant is not None and self.tl_norm is not None
+        v = self.cand[j]
+        band = _NEAR_DUP_COS - self.tl_tol * self.tl_norm * self.tl_norm[j]
+        for i in np.flatnonzero(~self.tl_redundant & (sims >= band)).tolist():
+            u = self.cand[i]
+            if u in self.chosen or float(self.zc[i] @ self.zc[j]) < _NEAR_DUP_COS:
+                continue
+            if self.srcs[u] == self.srcs[v] or self.token_overlap(u, v) >= 1.0:
+                self.tl_redundant[i] = True
+
+    def _cad21_cover(self, u: int) -> None:
+        """Per-query-term coverage after admitting `u`: its matrix row, else full postings."""
+        r = self.cad21_row.get(u)
+        if r is not None:
+            self.cad21_cov[:] += self.cad21_h[r]
+            return
+        p = int(self.state.id_to_pos[u])
+        for ti, (b_post, p_post) in enumerate(self.cad21_posts):
+            if _sorted_contains(b_post, p) or _sorted_contains(p_post, p):
+                self.cad21_cov[ti] += 1
+
+    def take(self, u: int) -> None:
+        """Admit an existing candidate and update every admission-only data structure."""
+        self.selected.append(u)
+        self.chosen.add(u)
+        self.chosen_groups.add(self.grp(u))
+        self.src_counts[self.srcs[u]] += 1
+        if not self.lexical_only:
+            assert self.zc is not None
+            sims = self.zc @ self.zc[self.idx[u]]
+            self.max_cos = np.maximum(self.max_cos, sims)
+            if self.tl_redundant is not None:
+                self._mark_tail_redundant(self.idx[u], sims)
+        if self.cad21_active:
+            self._cad21_cover(u)
+
+    def admit(self, u: int) -> None:
+        """Admit an off-pool reserve/hop-2 unit, extending cosine arrays exactly once."""
+        if self.lexical_only:
+            raise RuntimeError("lexical-only hop-2 admission is disabled")
+        assert self.zc is not None
+        self.srcs.setdefault(u, self.state.pointers[u].source_id)
+        if u not in self.idx:
+            self.idx[u] = len(self.cand)
+            self.cand.append(u)
+            z = self.state.z_for(u)
+            self.max_cos = np.append(
+                self.max_cos,
+                max((float(self.zc[self.idx[s]] @ z) for s in self.chosen), default=-1.0),
+            )
+            self.zc = np.vstack([self.zc, z[None, :]])
+            self.rc = np.vstack([self.rc, self.state.raw_for(u)[None, :]]) if self.use_raw else self.zc
+            if self.tl_redundant is not None:  # admitted at once, so never penalized itself
+                assert self.tl_norm is not None
+                self.tl_redundant = np.append(self.tl_redundant, False)
+                self.tl_norm = np.append(
+                    self.tl_norm, float(np.linalg.norm(np.asarray(z, dtype=np.float64)))
+                )
+        self.take(u)
+
+
 _TIE_BAND = 0.98  # near-tie: within 2% of the best score
 _BRIDGE_SLOTS, _BRIDGE_REL, _BRIDGE_DIFFUSED_REL = 2, 0.75, 0.50
 _CLAUSE_SPLIT = re.compile(r"[;\n]")
@@ -3099,10 +3307,8 @@ class Atlas:
         top_d = min(max(n_seeds * 4, 32), n_act)
         sha_reps: np.ndarray | None = None
         if sha_group is not None:
-            dense_order = np.argsort(-dense_scores, kind="stable")
-            # Compute the full representative stream once; the initial and capped windows share its prefix.
-            sha_reps = _distinct_first(dense_order, sha_group, n_act)
-            d_idx = sha_reps[:top_d]
+            # The initial prefix is rank-ordered; every representative remains available to source caps.
+            d_idx, sha_reps = _dense_sha_seed_positions(dense_scores, sha_group, top_d)
         elif top_d < n_act:
             d_idx = np.argpartition(-dense_scores, top_d - 1)[:top_d]
         else:
@@ -4268,7 +4474,6 @@ class Atlas:
                 dmag = zc @ np.stack([state.center_vector(vecs[i]) for i in range(len(texts))]).T
                 mag_f = [{u: float(dmag[idx[u], i]) for u in cand} for i in range(len(texts))]
                 mag_all = {u: float(dmag[idx[u]].max()) for u in cand}
-        max_cos = np.full(len(cand), -1.0)
         srcs = {u: state.pointers[u].source_id for u in cand}
         collapsed_members: set[int] = set()
         collapsed_groups: set[int] = set()
@@ -4405,80 +4610,29 @@ class Atlas:
                 canon_of(rep)
         collapsed_members = {u for u in collapsed_members if grp(u) not in winning_groups}
         collapsed_groups -= winning_groups
-        selected: list[int] = []
-        chosen: set[int] = set()
-        chosen_groups: set[int] = set()
-        src_count: Counter[str] = Counter()
-        # Cad21 state (bound below only when the selector is active).
+        ledger = _SlotLedger(
+            state, cand, idx, zc, rc, srcs, grp, token_overlap,
+            lexical_only=lexical_only, tail_lift=tail_lift, use_raw=use_raw,
+            max_per_source=max_per_source,
+        )
+        # Aliases of ledger state keep the ranking code readable; admissions go through take()/admit().
+        selected = ledger.selected
+        chosen = ledger.chosen
+        chosen_groups = ledger.chosen_groups
+        # Cad21 policy stays below; its per-admission coverage update belongs to the ledger.
         cad21_active = False
         general_fill_picks = 0  # ONE counter shared by every general-fill phase
         admitted_top2: list[int] = []
-        # tail_lift near-duplicate penalty, kept incrementally: row i turns True once ANY selected unit
-        # passes penalty()'s exact scalar test against it (cos >= _NEAR_DUP_COS, then same source or
-        # token overlap 1.0), so each admission costs O(M d) instead of re-scanning every selected unit.
-        # The vectorized cosines only prefilter: a rounding-error band (2 (d + 1) eps |z_i| |z_j|) keeps
-        # every row the scalar product could pass, and the scalar product decides.
-        tl_redundant: np.ndarray | None = None
-        if tail_lift and not lexical_only:
-            tl_redundant = np.zeros(len(cand), dtype=bool)
-            tl_norm = np.linalg.norm(np.asarray(zc, dtype=np.float64), axis=1)
-            tl_tol = 2.0 * (zc.shape[1] + 1) * float(np.finfo(zc.dtype).eps)
-
-        def tl_mark_redundant(j: int, sims: np.ndarray) -> None:
-            v = cand[j]
-            band = _NEAR_DUP_COS - tl_tol * tl_norm * tl_norm[j]
-            for i in np.flatnonzero(~tl_redundant & (sims >= band)).tolist():
-                u = cand[i]
-                if u in chosen or float(zc[i] @ zc[j]) < _NEAR_DUP_COS:
-                    continue
-                if srcs[u] == srcs[v] or token_overlap(u, v) >= 1.0:
-                    tl_redundant[i] = True
-
-        def cad21_cover(u: int) -> None:
-            """Per-query-term coverage after admitting `u`: its matrix row, else its full postings."""
-            r = cad21_row.get(u)
-            if r is not None:
-                cad21_cov[:] += cad21_h[r]
-                return
-            p = int(state.id_to_pos[u])
-            for ti, (b_post, p_post) in enumerate(cad21_posts):
-                if _sorted_contains(b_post, p) or _sorted_contains(p_post, p):
-                    cad21_cov[ti] += 1
 
         def take(u: int) -> None:
-            nonlocal max_cos
-            selected.append(u)
-            chosen.add(u)
-            chosen_groups.add(grp(u))
-            src_count[srcs[u]] += 1
-            if not lexical_only:
-                sims = zc @ zc[idx[u]]
-                max_cos = np.maximum(max_cos, sims)
-                if tl_redundant is not None:
-                    tl_mark_redundant(idx[u], sims)
-            if cad21_active:
-                cad21_cover(u)
+            ledger.take(u)
 
         def admit(u: int) -> None:
-            """take() for a unit no lane scored (hop-2): extend the cosine bookkeeping first."""
-            nonlocal zc, rc, max_cos, tl_redundant, tl_norm
-            if lexical_only:
-                raise RuntimeError("lexical-only hop-2 admission is disabled")
-            if u not in idx:
-                idx[u] = len(cand)
-                cand.append(u)
-                z = state.z_for(u)
-                max_cos = np.append(max_cos, max((float(zc[idx[s]] @ z) for s in chosen), default=-1.0))
-                zc = np.vstack([zc, z[None, :]])
-                rc = np.vstack([rc, state.raw_for(u)[None, :]]) if use_raw else zc
-                if tl_redundant is not None:  # admitted at once, so never penalized itself
-                    tl_redundant = np.append(tl_redundant, False)
-                    tl_norm = np.append(tl_norm, float(np.linalg.norm(np.asarray(z, dtype=np.float64))))
-            take(u)
+            """take() for a unit no lane scored (rare/dense reserve or hop-2)."""
+            ledger.admit(u)
 
         def under_cap(u: int) -> bool:
-            srcs.setdefault(u, state.pointers[u].source_id)
-            return max_per_source is None or src_count[srcs[u]] < max_per_source
+            return ledger.under_cap(u)
 
         def best(scores: Mapping[int, float], *, capped: bool, penalize: bool = True,
                  mags: Mapping[int, float] = mag_all) -> int | None:
@@ -4491,11 +4645,11 @@ class Atlas:
                     # Preserve distinct-file revision deltas (1-line flips / localized edits with distinct SHA & tokens);
                     # only damp redundant same-source chunks or near-identical same-vocab copies (kept
                     # incrementally in `tl_redundant` by take()).
-                    return 0.72 if tl_redundant[idx[u]] else 1.0
+                    return 0.72 if ledger.tl_redundant[idx[u]] else 1.0
                 if not use_raw:
-                    return 0.72 if max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0
+                    return 0.72 if ledger.max_cos[idx[u]] >= _NEAR_DUP_COS else 1.0
                 for v in selected:
-                    similarity = float(rc[idx[u]] @ rc[idx[v]])
+                    similarity = float(ledger.rc[idx[u]] @ ledger.rc[idx[v]])
                     if similarity >= 0.90 or (
                             similarity >= 0.80 and _parent_dir(srcs[u]) == _parent_dir(srcs[v])):
                         return 0.72
@@ -4523,14 +4677,17 @@ class Atlas:
         for _, m in explicit_merged:
             for u, sc_ in m.items():
                 explicit_total[u] += sc_
-        prebonus_pos = np.asarray([int(state.id_to_pos[u]) for u in cand], dtype=np.int64)
-        prebonus_explicit = np.zeros(state.n_active, dtype=np.float64)
-        for u, score in explicit_total.items():
-            prebonus_explicit[int(state.id_to_pos[u])] = float(score)
+        prebonus_pos: np.ndarray | None = None
+        prebonus_explicit: np.ndarray | None = None
+        if not tail_lift:
+            prebonus_pos = np.asarray([int(state.id_to_pos[u]) for u in cand], dtype=np.int64)
+            prebonus_explicit = np.zeros(state.n_active, dtype=np.float64)
+            for u, score in explicit_total.items():
+                prebonus_explicit[int(state.id_to_pos[u])] = float(score)
         frozen_score_tail = _source_score_tail(
             state,
             occ_fused_total if tail_lift else prebonus_explicit,
-            None if tail_lift else prebonus_pos,
+            prebonus_pos,
             k,
         )
         cad21_eligible = bool(
@@ -4553,13 +4710,16 @@ class Atlas:
                 cad21_cand_rows = np.asarray([idx[u] for u in cad21_units], dtype=np.int64)
                 cad21_zd = np.asarray(cad21_zd_all)[cad21_pos].astype(np.float64)  # gather M rows, then cast
                 cad21_cov = np.zeros(len(cad21_terms), dtype=np.int32)
+                ledger.configure_cad21(
+                    active=True, row=cad21_row, posts=cad21_posts, cov=cad21_cov, hits=cad21_h,
+                )
 
         def cad21_dec_scores() -> dict[int, float]:
             """Decayed set-cover score of every frozen Cad21 row under the current coverage."""
-            w = np.maximum(_CAD21_FLOOR, np.power(_CAD21_GAMMA, cad21_cov))
+            w = np.maximum(_CAD21_FLOOR, np.power(_CAD21_GAMMA, ledger.cad21_cov))
             dec_lex = _bm25f_weighted(cad21_cb, cad21_cp, cad21_hits, w)
             dec_z_lex = np.where(dec_lex > 0.0, 2.0 * (dec_lex / rsj_unit), 0.0)
-            mc = max_cos[cad21_cand_rows]
+            mc = ledger.max_cos[cad21_cand_rows]
             dec_z_dense = cad21_zd * np.maximum(0.0, 1.0 - _CAD21_ALPHA_COS * np.maximum(0.0, mc))
             dec_scores = dec_z_lex + dec_z_dense
             return {u: float(dec_scores[i]) for i, u in enumerate(cad21_units)}
@@ -4689,28 +4849,25 @@ class Atlas:
                     )
                     if _keep_query_term(t, tv) and not _secret_like(t, version=tv)
                 ]
-                path_hit_pos: set[int] = set()
+                path_hit_pos = np.zeros(state.n_active, dtype=bool)
                 for qt_p in dense_excl_terms:
                     p_arr = bm25.path_postings.get(qt_p)
                     if p_arr is not None and p_arr.size:
-                        path_hit_pos.update(p_arr.tolist())
+                        path_hit_pos[p_arr] = True
                 anchor_vec = vecs[0] if q_anchor is None else q_anchor  # the whole query, never a clause
                 d_all_q0 = dense_scores(anchor_vec)
                 dm0 = float(d_all_q0.mean())
                 ds0 = max(float(d_all_q0.std()), 1e-6)
                 zd0 = (d_all_q0 - dm0) / ds0
-                d_ord0 = np.lexsort((state.active_ids, -zd0))
+                d_ord0 = _dense_reserve_order(zd0, state.active_ids)
                 dense_elig = state._pos_safe_mask & (zd0 >= 2.2)
-                if path_hit_pos:
-                    dense_elig[np.fromiter(path_hit_pos, dtype=np.int64)] = False
+                dense_elig[path_hit_pos] = False
                 for qt_b in dense_excl_terms:
                     tid = bm25.lookup.get(qt_b)
                     if tid is not None:
                         dense_elig[bm25.post_pos[bm25.off[tid]:bm25.off[tid + 1]]] = False
                 seen_dense_groups: set[int] = set()
                 for pos_d in d_ord0.tolist():
-                    if float(zd0[pos_d]) < 2.2:
-                        break
                     g_d = int(bm25.sha_group[pos_d])
                     if g_d in seen_dense_groups:
                         continue
@@ -4792,7 +4949,7 @@ class Atlas:
         clue, seeds, hop2_ids, h2_score, ranked2 = None, [], [], {}, []
         ranked2_over: list[int] = []  # tail_lift bridges with NO under-cap occurrence: post-fill fallback only
         h2_raw_scores: dict[int, float] = {}
-        h2_fused = np.zeros(state.n_active, dtype=np.float64)
+        h2_fused: np.ndarray | None = None
         hop2_encode_ms = 0.0
         # hop2_quota_eff: never more than k - 1 (hop-1 keeps a slot) nor more than the spare slots left
         q2 = (min(int(hop2_quota), max(0, k - 1), max(0, k - len(selected)))
@@ -5298,7 +5455,7 @@ class Atlas:
                     srcs[c] for c in cand if c not in chosen and token_overlap(u, c) >= 0.50
                 )
             else:
-                cos = zc @ zc[idx[u]]
+                cos = ledger.zc @ ledger.zc[idx[u]]
                 found.update(srcs[c] for c in cand if c not in chosen and cos[idx[c]] >= _NEAR_DUP_COS)
             found.discard(own)
             safe_found = [s for s in found if not _secret_like_path(s)]
@@ -5336,9 +5493,11 @@ class Atlas:
             query, final_pos, safe_only=True,
         )
         ptr_matched = tuple(matched_terms_list)
-        h2_score_arr = np.zeros(state.n_active, dtype=np.float64)
-        for u, score in h2_score.items():
-            h2_score_arr[int(state.id_to_pos[u])] = float(score)
+        h2_score_arr: np.ndarray | None = None
+        if not tail_lift:
+            h2_score_arr = np.zeros(state.n_active, dtype=np.float64)
+            for u, score in h2_score.items():
+                h2_score_arr[int(state.id_to_pos[u])] = float(score)
         ptr_hot_bands, ptr_indexed_lines = _pointer_line_facts(
             state, ptrs, final_pos, lane_score_arr, bm25.sha_group,
             hop2_ids=h2_set if tail_lift else set(),

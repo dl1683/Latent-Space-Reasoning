@@ -1123,6 +1123,80 @@ _WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo l
 class TestSourceCappedSeeding(unittest.TestCase):
     """Exact source-capped dense seeding, uncapped bit-identity, and opt-in centered multivector MaxSim."""
 
+    def test_dense_sha_partition_matches_legacy_argsort_and_capped_overflow(self) -> None:
+        from atlas.engine import _dense_sha_seed_positions, _source_capped_dense_positions
+
+        rng = np.random.default_rng(20261208)
+        for trial in range(300):
+            n = int(rng.integers(1, 97))
+            dense = (rng.integers(-5, 6, size=n) / 4.0).astype(np.float32)
+            if trial % 3 == 0:
+                dense[rng.random(n) < 0.15] = -np.inf
+            if trial % 4 == 0:
+                dense[rng.random(n) < 0.15] = np.nan
+            groups = rng.integers(0, max(1, n // 2 + 1), size=n)
+            src = rng.integers(0, max(1, n // 3 + 1), size=n)
+            top_d = int(rng.integers(1, n + 1))
+
+            legacy_order = np.argsort(-dense, kind="stable")
+            _, first = np.unique(groups[legacy_order], return_index=True)
+            legacy_reps = legacy_order[np.sort(first)]
+            got, reps = _dense_sha_seed_positions(dense, groups, top_d)
+            np.testing.assert_array_equal(got, legacy_reps[:top_d], err_msg=f"trial={trial}")
+            self.assertEqual(set(reps.tolist()), set(legacy_reps.tolist()), trial)
+
+            for cap in (1, 2, 3):
+                legacy_scores = np.zeros_like(dense)
+                legacy_scores[legacy_reps] = dense[legacy_reps]
+                new_scores = np.zeros_like(dense)
+                new_scores[reps] = dense[reps]
+                expected = _source_capped_dense_positions(
+                    legacy_scores, src, int(src.max()) + 1, top_d, cap,
+                )
+                actual = _source_capped_dense_positions(
+                    new_scores, src, int(src.max()) + 1, top_d, cap,
+                )
+                np.testing.assert_array_equal(actual, expected, err_msg=f"trial={trial}, cap={cap}")
+
+        # Numeric -inf outranks NaN, while an all-NaN group keeps its lowest active position.
+        dense = np.array([np.nan, -np.inf, np.nan, -np.inf, np.nan], dtype=np.float32)
+        groups = np.array([0, 0, 1, 2, 2])
+        got, reps = _dense_sha_seed_positions(dense, groups, 3)
+        np.testing.assert_array_equal(got, [1, 3, 2])
+        self.assertEqual(set(reps.tolist()), {1, 2, 3})
+
+    def test_dense_reserve_matches_filtered_legacy_lexsort_with_nonfinite_scores(self) -> None:
+        from atlas.engine import _dense_reserve_order
+
+        rng = np.random.default_rng(20261209)
+        for trial in range(300):
+            n = int(rng.integers(1, 97))
+            scores = (rng.integers(-8, 13, size=n) / 4.0).astype(np.float32)
+            if trial % 3 == 0:
+                scores[rng.random(n) < 0.12] = -np.inf
+            if trial % 4 == 0:
+                scores[rng.random(n) < 0.12] = np.nan
+            active_ids = np.arange(n, dtype=np.int64) * 3 + 7
+            candidates = np.flatnonzero(~(scores < 2.2))
+            expected = candidates[np.lexsort((active_ids[candidates], -scores[candidates]))]
+            got = _dense_reserve_order(scores, active_ids)
+            np.testing.assert_array_equal(got, expected, err_msg=f"trial={trial}")
+            # 2fdc36f8 walked the full lexsort and broke at the first score < 2.2: that walk is
+            # always a prefix of the filtered order, and only NaN rows (never dense-eligible) extend it.
+            legacy: list[int] = []
+            for p in np.lexsort((active_ids, -scores)).tolist():
+                if float(scores[p]) < 2.2:
+                    break
+                legacy.append(p)
+            self.assertEqual(got[: len(legacy)].tolist(), legacy, trial)
+            self.assertTrue(np.isnan(scores[got[len(legacy):]]).all(), trial)
+
+        scores = np.array([np.nan, 2.2, 2.3, -np.inf, np.nan, 2.3])
+        active_ids = np.array([50, 40, 30, 20, 10, 5])
+        np.testing.assert_array_equal(
+            _dense_reserve_order(scores, active_ids), [5, 2, 1, 4, 0],
+        )
+
     def test_capped_positions_match_brute_force(self) -> None:
         from atlas.engine import _source_capped_dense_positions as capped
 
@@ -1642,6 +1716,121 @@ def _track_a_atlas(
     snap.whiten = True
     snap._zcache = None
     return Atlas(snap, enc)
+
+
+class TestSlotLedger(unittest.TestCase):
+    def _ledger(self, max_per_source: int | None = 1):
+        from atlas.engine import _SlotLedger
+
+        atlas = _track_a_atlas(
+            raw={
+                "u0": [1.0, 0.0], "u1": [1.0, 0.0],
+                "u2": [0.8, 0.2], "u3": [-1.0, 0.0],
+            },
+            z={
+                "u0": [1.0, 0.0], "u1": [1.0, 0.0],
+                "u2": [0.8, 0.2], "u3": [-1.0, 0.0],
+            },
+            source_ids={"u0": "a/shared.txt", "u1": "b/one.txt",
+                        "u2": "a/shared.txt", "u3": "c/off_pool.txt"},
+        )
+        state = atlas.head().payload
+        cand = [0, 1]
+        idx = {u: i for i, u in enumerate(cand)}
+        zc = np.stack([state.z_for(u) for u in cand])
+        rc = np.stack([state.raw_for(u) for u in cand])
+        srcs = {u: state.pointers[u].source_id for u in cand}
+        ledger = _SlotLedger(
+            state, cand, idx, zc, rc, srcs, lambda u: u, lambda _u, _v: 1.0,
+            lexical_only=False, tail_lift=True, use_raw=True, max_per_source=max_per_source,
+        )
+        return ledger
+
+    def test_off_pool_rare_dense_and_hop2_admissions_extend_bookkeeping(self) -> None:
+        for lane, uid in (("rare", 2), ("dense", 3), ("hop2", 2)):
+            with self.subTest(lane=lane):
+                ledger = self._ledger()
+                ledger.take(0)
+                old_zc = ledger.zc.copy()
+                old_max_cos = ledger.max_cos.copy()
+                ledger.admit(uid)
+                self.assertEqual(ledger.selected, [0, uid])
+                self.assertEqual(ledger.chosen, {0, uid})
+                self.assertEqual(ledger.chosen_groups, {0, uid})
+                self.assertEqual(ledger.cand, [0, 1, uid])
+                self.assertEqual(ledger.idx[uid], 2)
+                self.assertEqual(ledger.zc.shape, (3, 2))
+                self.assertEqual(ledger.rc.shape, (3, 2))
+                self.assertEqual(ledger.max_cos.shape, (3,))
+                self.assertEqual(ledger.tl_redundant.tolist(), [False, True, False])
+                np.testing.assert_array_equal(ledger.zc[:2], old_zc)
+                np.testing.assert_array_equal(ledger.max_cos[:2], old_max_cos)
+                self.assertFalse(ledger.tl_redundant[2])
+
+    def test_capped_and_uncapped_fill_and_cad21_coverage(self) -> None:
+        capped = self._ledger(max_per_source=1)
+        capped.take(0)
+        self.assertFalse(capped.under_cap(2))
+        self.assertTrue(capped.under_cap(1))
+        self.assertTrue(capped.under_cap(3))
+        capped.take(1)
+        self.assertEqual(capped.src_counts, {"a/shared.txt": 1, "b/one.txt": 1})
+
+        uncapped = self._ledger(max_per_source=None)
+        uncapped.take(0)
+        self.assertTrue(uncapped.under_cap(2))
+
+        covered = self._ledger()
+        covered.configure_cad21(
+            active=True, row={0: 0, 1: 1},
+            posts=[(np.array([2]), np.zeros(0, dtype=np.int64)),
+                   (np.zeros(0, dtype=np.int64), np.array([3]))],
+            cov=np.zeros(2, dtype=np.int32), hits=np.eye(2, dtype=np.int32),
+        )
+        covered.take(0)
+        np.testing.assert_array_equal(covered.cad21_cov, [1, 0])
+        covered.admit(2)
+        np.testing.assert_array_equal(covered.cad21_cov, [2, 0])
+        covered.admit(3)
+        np.testing.assert_array_equal(covered.cad21_cov, [2, 1])
+
+    def test_pin_retry_constructs_an_independent_ledger(self) -> None:
+        import atlas.engine as engine
+
+        atlas = _track_a_atlas(
+            raw={"a": [1.0, 0.0], "b": [0.0, 1.0]},
+            z={"a": [1.0, 0.0], "b": [0.0, 1.0]},
+        )
+        original = atlas._evidence_once
+        real_ledger = engine._SlotLedger
+        ledgers = []
+        attempts = 0
+
+        def ledger_spy(*args, **kwargs):
+            ledger = real_ledger(*args, **kwargs)
+            ledgers.append(ledger)
+            return ledger
+
+        def churn_after_first_attempt(*args, **kwargs):
+            nonlocal attempts
+            result = original(*args, **kwargs)
+            attempts += 1
+            if attempts == 1:
+                atlas.maintain(add_or_edit_sources=[("c.txt", b"new controlled evidence")])
+            return result
+
+        atlas._evidence_once = churn_after_first_attempt  # type: ignore[method-assign]
+        with patch.object(engine, "_SlotLedger", side_effect=ledger_spy):
+            result = atlas.orient(
+                "controlled evidence", k=2, evidence_set=True, steps=0, empty_seed_floor=0.0,
+            )
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(ledgers), 2)
+        self.assertIsNot(ledgers[0], ledgers[1])
+        self.assertIsNot(ledgers[0].selected, ledgers[1].selected)
+        self.assertIsNot(ledgers[0].chosen, ledgers[1].chosen)
+        self.assertFalse(result.partial)
+        self.assertEqual({p.unit_id for p in result.pointers}, set(ledgers[1].selected))
 
 
 class TrackASelectionTests(unittest.TestCase):
