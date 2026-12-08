@@ -229,6 +229,7 @@ CUDA_VISIBLE_DEVICES="" python -m pytest atlas/tests/test_mcp_orient.py atlas/te
 
 ## Repository Map & Further Reading
 
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — First-principles architecture guide: measured costs and token savings, corpus scale, how Latent Atlas differs from chunk-based RAG, exact retrieval/centering/maintenance equations, consumer-hardware encoder showdown, failure analysis, and long-term research path.
 - [`atlas/`](atlas/) — Self-contained Latent Atlas implementation (`engine.py`, `snapshot.py`, `chunk.py`, `mcp_orient.py`, `custody.py`, `__main__.py`, and full unit/custody test suite under `atlas/tests/`).
 - [`GOAL.md`](GOAL.md) — Long-term mission (one multimodal model reasoning in persistent latent space over a whole changing corpus).
 - [`LESSONS.md`](LESSONS.md) — Empirical findings and falsified dead ends from earlier iterations.
