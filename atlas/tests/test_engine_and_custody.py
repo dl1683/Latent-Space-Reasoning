@@ -4925,5 +4925,253 @@ class V4aCommit1cRound6Tests(unittest.TestCase):
                 self.assertTrue({"owner", "ops", "name", "vaultname"} <= set(snap._vocab))
 
 
+# Commit 1c.1 Gate C2-4 path custody fixtures (synthetic shapes, no corpus filenames).
+_C14_BENIGN_PATHS = (
+    "runs/run_deadbeef/summary.md", "builds/commit_a1b2c3d4/changelog.md",
+    "logs/2024-03-15/trace_123456789012.log", "tickets/INC001234567890/postmortem.md",
+    "archive/2024_01_15_123456/audit.md", "src/uuid_550e8400-e29b-41d4-a716-446655440000.json",
+    "sec/10-K/2024-01-25_0001373715-24-000030.pdf.txt",
+)
+_C14_SECRET_PATHS = (
+    "keys/ab3d4ef6ghij.md", "keys/sk_live_abc123.txt", "secrets/ghp_1234567890abcdef.env",
+    "secrets/api_key=hunter2.txt",
+)
+_C14_SECRET_FRAGMENTS = ("ab3d4ef6ghij", "sk_live_abc123", "ghp_1234567890abcdef", "hunter2")
+_C14_SEC_PATH = _C14_BENIGN_PATHS[-1]
+
+
+class V4aCommit1c1HotfixTests(unittest.TestCase):
+    """Commit 1c.1: v3 path custody judged per component (benign operational / filing paths stay
+    visible, dates survive), multi-token clue egress, zero-UTF32 clean-source fast path."""
+
+    def test_v3_path_rule_truth_table_and_invariant(self) -> None:
+        from atlas.chunk import is_secret_path_v3, redact_path_v3
+        from atlas.engine import _secret_like_path
+
+        extra_benign = ("src/auth/api_key_loader.py", "sk_learn/metrics.py", "data/2024-01-15/report.md",
+                        "sec_10k_2024.md", "maps/asia_pacific.md", "notes/2021-2022-2023-2024.md",
+                        "blobs/3f786850e387550fdab836ed7d6dc881de23001b.bin", "win\\logs\\2024-03-15\\run.log")
+        extra_secret = ("tests/sk_test_utils.py", "keys/4111-1111-1111-1111.txt", "keys/xoxb-1234567890-abcdef.txt",
+                        "cfg/access_token=abc.txt", "win\\keys\\ab3d4ef6ghij.md")
+        for path in (*_C14_BENIGN_PATHS, *extra_benign, *_C14_SECRET_PATHS, *extra_secret):
+            secret = path in _C14_SECRET_PATHS or path in extra_secret
+            with self.subTest(path=path):
+                red = redact_path_v3(path)
+                self.assertEqual(is_secret_path_v3(path), secret)
+                self.assertEqual(is_secret_path_v3(path), red != path)  # ingest and serving never disagree
+                self.assertEqual(_secret_like_path(path, version=3), secret)
+                self.assertEqual(len(red), len(path))
+                if secret:
+                    self.assertEqual([f for f in _C14_SECRET_FRAGMENTS if f in red], [])
+        for path in _C14_BENIGN_PATHS:  # v2 rule unchanged
+            self.assertFalse(_secret_like_path(path, version=2), path)
+
+    def test_v3_benign_paths_indexed_with_dates_and_encoded_verbatim(self) -> None:
+        from atlas.chunk import tokenize_generic, tokenize_path
+
+        self.assertTrue({"2024", "01", "25", "0001373715", "000030"} <= set(tokenize_path(_C14_SEC_PATH, version=3)))
+        self.assertTrue({"2024", "01", "15"} <= set(tokenize_path("archive/2024_01_15_123456/audit.md", version=3)))
+        self.assertIn("api_key_loader", tokenize_path("src/auth/api_key_loader.py", version=3))  # joined form kept
+        self.assertNotIn("2024", tokenize_generic(_C14_SEC_PATH, version=3))  # the old v3 path view lost the date
+        for tv in (1, 2):
+            self.assertEqual(tokenize_path(_C14_SEC_PATH, version=tv), tokenize_generic(_C14_SEC_PATH, version=tv))
+        srcs = [(sid, f"quokka ledger vault routing marker{i}\n".encode())
+                for i, sid in enumerate((*_C14_BENIGN_PATHS, *_C14_SECRET_PATHS))]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, _v3e_sources(), {}):
+            with self.subTest(op=op):
+                self.assertTrue(any(t.startswith(_C14_SEC_PATH + "\n") for t in enc.unit_inputs))
+                for sid in _C14_BENIGN_PATHS:
+                    self.assertTrue(any(t.startswith(sid + "\n") for t in enc.unit_inputs), sid)
+                self.assertEqual([f for f in _C14_SECRET_FRAGMENTS if any(f in t for t in enc.unit_inputs)], [])
+                enc_q = HashingEncoder(dim=64)
+                atlas = Atlas(snap, enc_q)
+                state = atlas.head().payload
+                bm25 = atlas._bm25_for(state)
+                bm25._ensure_path_index(state)
+                sec_pos = {i for i, s in enumerate(bm25._pos_source_ids) if s == _C14_SEC_PATH}
+                self.assertTrue(sec_pos)
+                self.assertTrue(sec_pos <= set(bm25.path_postings["2024"].tolist()))
+                self.assertEqual([f for f in _C14_SECRET_FRAGMENTS if any(f in t for t in bm25.path_postings)], [])
+                got = {p.source_id for p in atlas.orient("quokka ledger vault routing", k=16).pointers}
+                self.assertEqual(got & set(_C14_BENIGN_PATHS), set(_C14_BENIGN_PATHS), got)
+                self.assertEqual(got & set(_C14_SECRET_PATHS), set())
+
+    def test_egress_clue_redacts_multi_token_secrets_and_deep_meta_clue(self) -> None:
+        from unittest import mock
+        from atlas.engine import egress_clue
+
+        for clue in ("4111 1111 1111 1111", "api_key = hunter2", "password: CorrectHorseBattery",
+                     "-----BEGIN PRIVATE KEY-----"):
+            with self.subTest(clue=clue):
+                self.assertEqual(egress_clue(clue), "")
+        self.assertEqual(egress_clue("zebrafish_reconciler ledger"), "zebrafish_reconciler ledger")
+        self.assertEqual(egress_clue("ledger ab3d4ef6ghij walrus"), "ledger walrus")
+
+        srcs = [(f"misc/f{i}.md", f"walrus ledger reconciliation note{i}\nshared beacon\n".encode()) for i in range(8)]
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(srcs, enc, tokenizer_version=3), enc)
+        atlas.kv_store = mock.Mock(**{"revoked.return_value": set()})
+        raw = "zebrafish api_key = hunter2 password: CorrectHorseBattery 4111 1111 1111 1111"
+        fake = {"status": "ok", "clue": raw, "unit_keys_used": [], "units_used": 1, "composed_tokens": 3,
+                "tier1_generation": 1}
+        q = "walrus ledger"
+        with mock.patch("atlas.engine.latent_hop_clue", return_value=fake):
+            res = atlas._orient_deep_once(
+                q, enc.encode_queries([q])[0], atlas.head().payload, k=4, n_seeds=4, alpha=0.5, frontier_cap=64,
+                edge_budget=None, empty_seed_floor=0.0, drop_warn_threshold=0.5, hop1_seeds=2, hop2_quota=2,
+                max_new_tokens=4, max_composed_tokens=64, checkpoint_fn=None,
+            )
+        self.assertEqual(res.funnel.deep_meta["clue"], "zebrafish")
+        self.assertEqual(res.funnel.latent_clue, "zebrafish")
+        self.assertEqual(fake["clue"], raw)  # the Tier-1 meta dict is not mutated
+        dumped = json.dumps(res.to_dict()) + res.orientation_text
+        for frag in ("hunter2", "CorrectHorseBattery", "4111"):
+            self.assertNotIn(frag, dumped)
+
+    def test_clean_source_redaction_never_builds_utf32(self) -> None:
+        from atlas import chunk
+
+        clean = "Quarterly ledger review 2024-01-25 filing 0001373715\ncafé notes walrus\n"
+        with patch("atlas.chunk._utf32", side_effect=AssertionError("UTF-32 built for a clean source")):
+            self.assertEqual(chunk.redact_source_bytes_v3(clean.encode()), (clean.encode(), ()))
+            self.assertEqual(chunk.redact_text_v3(clean), clean)
+            self.assertEqual(chunk._redaction_char_mask_v3(clean).size, 0)
+        dirty = "prefix café\napi_key=hunter2\ncard 4111-1111-1111-1111 tail\n".encode()  # no raw space dropped
+        red, intervals = chunk.redact_source_bytes_v3(dirty)
+        byte_mask = [a != b for a, b in zip(dirty, red)]
+        runs, i = [], 0
+        while i < len(byte_mask):  # brute-force run boundaries of the byte diff
+            if byte_mask[i]:
+                j = i
+                while j < len(byte_mask) and byte_mask[j]:
+                    j += 1
+                runs.append((i, j))
+                i = j
+            else:
+                i += 1
+        self.assertTrue(runs)
+        self.assertEqual(intervals, tuple(runs))
+        self.assertEqual(len(red), len(dirty))
+        self.assertNotIn(b"hunter2", red)
+
+
+_C11_PAN_PATHS = ("keys/4111111111111111.txt", "keys/4111_1111_1111_1111.txt", "keys/4111.1111.1111.1111.txt")
+
+
+class V4aCommit1c1Round1Tests(unittest.TestCase):
+    """Commit 1c.1 Round 1: compact / `_` / `.`-joined card numbers in file names are withheld, and
+    `_orient_deep_once` redacts the full Tier-1 clue before the char cap without mutating the reader's dict."""
+
+    def test_compact_underscore_and_dot_pan_paths_withheld_benign_paths_visible(self) -> None:
+        from atlas.chunk import is_secret_path_v3, redact_path_v3
+        from atlas.engine import _secret_like_path
+
+        extra_secret = ("k/378282246310005.txt", "k/5500000000000004.txt", "k/6011000990139424.txt",
+                        "k/3782_822463_10005.md", "k/2221000000000009.md")
+        extra_benign = ("k/4111111111111112.txt", "k/1701234567890123.log", "k/2024011512345678901.log",
+                        "k/2024_0115_1230_4500.log", "k/2024.01.15.123456.md", "notes/2021_2022_2023_2024.md",
+                        "ip/192.168.10.1.log")
+        for path in (*_C11_PAN_PATHS, *extra_secret, *_C14_BENIGN_PATHS, *extra_benign):
+            secret = path in _C11_PAN_PATHS or path in extra_secret
+            with self.subTest(path=path):
+                self.assertEqual(is_secret_path_v3(path), secret)
+                self.assertEqual(is_secret_path_v3(path), redact_path_v3(path) != path)
+                self.assertEqual(_secret_like_path(path, version=3), secret)
+
+        srcs = [(sid, f"quokka ledger vault routing marker{chr(97 + i)}\n".encode())
+                for i, sid in enumerate((*_C14_BENIGN_PATHS, *_C11_PAN_PATHS))]
+        for op, enc, snap in _v4a_build_and_maintain(srcs, _v3e_sources(), {}):
+            with self.subTest(op=op):
+                self.assertEqual([t for t in enc.unit_inputs if "1111" in t], [])
+                atlas = Atlas(snap, HashingEncoder(dim=64))
+                state = atlas.head().payload
+                bm25 = atlas._bm25_for(state)
+                bm25._ensure_path_index(state)
+                self.assertEqual([t for t in bm25.path_postings if "1111" in t], [])
+                for kw in ({}, {"evidence_set": True}, {"evidence_set": True, "lexical_only": True}):
+                    res = atlas.orient("quokka ledger vault routing", k=16, **kw)
+                    got = {p.source_id for p in res.pointers}
+                    self.assertEqual(got & set(_C11_PAN_PATHS), set(), kw)
+                    if not kw:
+                        self.assertEqual(got & set(_C14_BENIGN_PATHS), set(_C14_BENIGN_PATHS), got)
+                    dumped = json.dumps(res.to_dict()) + res.orientation_text
+                    self.assertNotIn("1111", dumped, kw)  # pointers, census, siblings, prose
+
+    def test_deep_once_redacts_full_clue_before_cap_and_never_mutates_tier1_meta(self) -> None:
+        from unittest import mock
+
+        raw = "alpha " * 42 + "4111 1111 1111 1111"  # the card straddles the 256-char cap
+        self.assertEqual(raw.index("4111"), 252)
+        srcs = [(f"misc/f{i}.md", f"walrus ledger reconciliation note{chr(97 + i)}\nshared beacon\n".encode())
+                for i in range(8)]
+        q = "walrus ledger"
+        for tv in (1, 2, 3):
+            for revoke in (False, True):
+                with self.subTest(tv=tv, revoke=revoke):
+                    enc = HashingEncoder(dim=64)
+                    atlas = Atlas(AtlasSnapshot.build_from_sources(srcs, enc, tokenizer_version=tv), enc)
+                    tier1: dict = {}
+
+                    def reader(_store, _reader, seeds, _query, **_kw):
+                        tier1.update({"status": "ok", "clue": raw, "unit_keys_used": [str(p.unit_id) for p in seeds],
+                                      "units_used": len(seeds), "composed_tokens": 9, "tier1_generation": 1})
+                        atlas.kv_store = mock.Mock(**{"revoked.return_value":
+                                                      {p.binding_sha256 for p in seeds} if revoke else set()})
+                        return tier1
+
+                    with mock.patch("atlas.engine.latent_hop_clue", side_effect=reader):
+                        res = atlas._orient_deep_once(
+                            q, enc.encode_queries([q])[0], atlas.head().payload, k=4, n_seeds=4, alpha=0.5,
+                            frontier_cap=64, edge_budget=None, empty_seed_floor=0.0, drop_warn_threshold=0.5,
+                            hop1_seeds=2, hop2_quota=2, max_new_tokens=4, max_composed_tokens=64, checkpoint_fn=None,
+                        )
+                    self.assertTrue(tier1)
+                    snapshot_before = {"status": "ok", "clue": raw, "units_used": tier1["units_used"],
+                                       "composed_tokens": 9, "tier1_generation": 1,
+                                       "unit_keys_used": tier1["unit_keys_used"]}
+                    self.assertEqual(tier1, snapshot_before)  # the reader's dict object is untouched
+                    meta = res.funnel.deep_meta
+                    self.assertIsNot(meta, tier1)
+                    want = "" if revoke else " ".join(["alpha"] * 42)
+                    self.assertEqual(res.funnel.latent_clue, want)
+                    self.assertEqual(meta["clue"], want)
+                    self.assertEqual(meta["status"], "revoked" if revoke else "ok")
+                    dumped = json.dumps(res.to_dict()) + res.orientation_text
+                    self.assertNotIn("4111", dumped)
+                    self.assertNotIn("1111", dumped)
+
+    def test_deep_once_redacts_unicode_whitespace_pan_straddling_cap(self) -> None:
+        from unittest import mock
+
+        srcs = [(f"misc/f{i}.md", f"walrus ledger reconciliation note{chr(97 + i)}\nshared beacon\n".encode())
+                for i in range(8)]
+        q = "walrus ledger"
+        for sep in (" ", " "):
+            raw = "alpha " * 42 + sep.join(["4111", "1111", "1111", "1111"])
+            self.assertEqual(raw.index("4111"), 252)
+            for tv in (1, 2, 3):
+                with self.subTest(sep=hex(ord(sep)), tv=tv):
+                    enc = HashingEncoder(dim=64)
+                    atlas = Atlas(AtlasSnapshot.build_from_sources(srcs, enc, tokenizer_version=tv), enc)
+
+                    def reader(_store, _reader, seeds, _query, **_kw):
+                        atlas.kv_store = mock.Mock(**{"revoked.return_value": set()})
+                        return {"status": "ok", "clue": raw, "unit_keys_used": [str(p.unit_id) for p in seeds],
+                                "units_used": len(seeds), "composed_tokens": 9, "tier1_generation": 1}
+
+                    with mock.patch("atlas.engine.latent_hop_clue", side_effect=reader):
+                        res = atlas._orient_deep_once(
+                            q, enc.encode_queries([q])[0], atlas.head().payload, k=4, n_seeds=4, alpha=0.5,
+                            frontier_cap=64, edge_budget=None, empty_seed_floor=0.0, drop_warn_threshold=0.5,
+                            hop1_seeds=2, hop2_quota=2, max_new_tokens=4, max_composed_tokens=64, checkpoint_fn=None,
+                        )
+                    want = " ".join(["alpha"] * 42)
+                    self.assertEqual(res.funnel.latent_clue, want)
+                    self.assertEqual(res.funnel.deep_meta["clue"], want)
+                    dumped = json.dumps(res.to_dict()) + res.orientation_text
+                    self.assertNotIn("4111", dumped)
+                    self.assertNotIn("1111", dumped)
+
+
 if __name__ == "__main__":
     unittest.main()

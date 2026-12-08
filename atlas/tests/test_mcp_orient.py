@@ -5009,6 +5009,55 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
                     self.assertNotIn("ab3d4ef6ghij", json.dumps(resp))
                     self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
 
+    def test_v3_benign_operational_and_filing_paths_served_credential_paths_withheld(self) -> None:
+        """Commit 1c.1 Gate C2-4: SHAs, UUIDs, ticket / accession / timestamp ids and dates never
+        blackhole a v3 path; credential-shaped paths stay out of pointers, siblings, census, tools/list."""
+        from atlas.chunk import is_secret_path_v3
+
+        benign = ("runs/run_deadbeef/summary.md", "builds/commit_a1b2c3d4/changelog.md",
+                  "logs/2024-03-15/trace_123456789012.log", "tickets/INC001234567890/postmortem.md",
+                  "archive/2024_01_15_123456/audit.md", "src/uuid_550e8400-e29b-41d4-a716-446655440000.json",
+                  "sec/10-K/2024-01-25_0001373715-24-000030.pdf.txt",
+                  "keys/README.md", "secrets/rotation_policy.md")  # visible neighbours of the withheld paths
+        secret = ("keys/ab3d4ef6ghij.md", "keys/sk_live_abc123.txt", "secrets/ghp_1234567890abcdef.env",
+                  "secrets/api_key=hunter2.txt")
+        frags = ("ab3d4ef6ghij", "sk_live_abc123", "ghp_1234567890abcdef", "hunter2")
+        sources = [(sid, f"quokka ledger vault routing marker{i}\nquokka ledger vault anchor{i}\n".encode())
+                   for i, sid in enumerate((*benign, *secret))]
+        sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(6)]
+        query = "quokka ledger vault routing"
+        self.assertEqual([p for p in benign if is_secret_path_v3(p)], [])
+        self.assertEqual([p for p in secret if not is_secret_path_v3(p)], [])
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=3), enc)
+        self.assertTrue(set(secret) <= set(atlas.snapshot.active_source_ids()))  # raw ids kept for custody
+        res = atlas.orient(query, k=16)
+        got = {p.source_id for p in res.pointers}
+        self.assertEqual(got & set(benign), set(benign), got)
+        egress = json.dumps(res.to_dict()) + res.orientation_text + json.dumps(
+            [res.path_census, res.sibling_sources, res.unlisted_siblings])
+        self.assertEqual([f for f in frags if f in egress], [])
+        census = dict(res.path_census)
+        self.assertEqual((census.get("keys"), census.get("secrets")), (1, 1), res.path_census)  # visible only
+        small = atlas.orient(query, k=1)  # most matched-prefix sources are now unlisted siblings
+        self.assertTrue(small.unlisted_siblings)
+        self.assertEqual(set(small.unlisted_siblings) & set(secret), set(), small.unlisted_siblings)
+        by_date = atlas.orient("2024", k=4, evidence_set=True, hybrid_bm25=True, lexical_only=True,
+                               fusion_mode="tail_lift")  # the path field alone carries `2024`
+        self.assertIn("sec/10-K/2024-01-25_0001373715-24-000030.pdf.txt", {p.source_id for p in by_date.pointers})
+        for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
+                   dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift"),
+                   dict(bitter_lesson=True, output_style="compact_facts")):
+            with self.subTest(kw=sorted(kw)):
+                server = OrientServer(atlas, include_structured_content=True, **kw)
+                tools = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                self.assertEqual([f for f in frags if f in json.dumps(tools)], [])
+                resp = server.call_orient({"query": query, "k": 16})
+                self.assertFalse(resp["isError"])
+                wire = json.dumps(resp)
+                self.assertEqual([f for f in frags if f in wire], [])
+                self.assertEqual([p for p in benign if p not in wire], [])
+
 
 if __name__ == "__main__":
     unittest.main()

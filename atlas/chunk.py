@@ -688,7 +688,8 @@ def _utf32(text: str) -> np.ndarray:
 
 
 def _redaction_char_mask_v3(text: str) -> np.ndarray:
-    """Bool mask over the chars of `text` that v3 custody drops (never a `\n`)."""
+    """Bool mask over the chars of `text` that v3 custody drops (never a `\n`). EMPTY when no pass
+    changed anything: a clean text allocates no UTF-32 copy."""
     out = _scrub_pem_v3(text)
     out = _scrub_assignments_v3(out)
     out = _SPACED_NUM_RUN_RE_V3.sub(_scrub_spaced_pan_v3, out)
@@ -698,6 +699,8 @@ def _redaction_char_mask_v3(text: str) -> np.ndarray:
     out = _WIDE_SPAN_RE_V2.sub(
         lambda m: _fill(m) if is_secret_like(m.group(0).strip(".,:/+-"), version=3) else m.group(0), out,
     )
+    if out == text:
+        return np.zeros(0, dtype=bool)
     orig = _utf32(text)
     return (orig != _utf32(out)) & (orig != 10)
 
@@ -734,9 +737,121 @@ def redact_source_bytes_v3(raw: bytes) -> tuple[bytes, tuple[tuple[int, int], ..
     buf = np.frombuffer(raw, dtype=np.uint8).copy()
     mask &= buf != 10
     buf[mask] = 32
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], mask.view(np.int8), [0]))))
+    edge = np.zeros(1, dtype=np.int8)  # int8 sentinels: the boundary diff never promotes to int64
+    edges = np.flatnonzero(np.diff(np.concatenate((edge, mask.view(np.int8), edge))))
     intervals = tuple((int(a), int(b)) for a, b in zip(edges[0::2], edges[1::2]))
     return buf.tobytes(), intervals
+
+
+# v3 PATH custody (source_ids). The body rules misfire on file names (accession numbers, timestamps,
+# ticket ids, git SHAs and UUIDs are not credentials), so a path is judged per component (split on
+# `/` and `\`). A component is withheld WHOLE (blanked to spaces, same length) only when it carries
+# an explicit credential shape: the v2 prefix matcher, the provider shapes below (path-only, so body
+# redaction is unchanged), a credential assignment, a PEM header, a 4-4-4-4 / 4-6-5 digit run joined
+# by `-` / `_` / `.` / spaces that is not all calendar years nor led by a `YYYY` + `MMDD` stamp, a
+# compact 13..19-digit card (`_path_compact_pan_v3`), or an ASCII alphanumeric sub-token (split on
+# every other char) that is v3-random (`_random_token_v3`) and not 8..40 pure hex. Other digit-only
+# runs (dates, accession / ticket / timestamp ids), pure hex (SHAs, content hashes, UUID groups) and
+# ordinary names never withhold a path. `is_secret_path_v3(p) == (redact_path_v3(p) != p)` by construction.
+_PATH_PARTS_RE = re.compile(r"([/\\])")
+_PATH_CRED_RE_V3 = re.compile(
+    r"(?<![A-Za-z0-9])(?:github_pat_[A-Za-z0-9_]{10}|xox[abprs]-[A-Za-z0-9\-]{6}|AIza[0-9A-Za-z_\-]{20}"
+    r"|glpat-[0-9A-Za-z_\-]{10}|ASIA[0-9A-Z]{12}|eyJ[A-Za-z0-9_\-]{8,4096}+\.[A-Za-z0-9_\-]{8})"
+)
+_PATH_ASSIGN_RE_V3 = re.compile(
+    r"(?<![A-Za-z0-9])(?:api[_-]?key[A-Za-z0-9_\-]{0,64}|(?:secret|passw(?:or)?d|token)(?:[_-][A-Za-z0-9_\-]{0,64})?)"
+    r"[\"']?[ \t]{0,4}[=:][ \t]{0,4}[^\s=:]",
+    re.IGNORECASE,
+)
+_PATH_NUM_RUN_RE_V3 = re.compile(r"[0-9]+(?:[ \t\-_.]+[0-9]+)*")
+_PATH_DIGITS_RE = re.compile(r"(?<![0-9])[0-9]{13,19}(?![0-9])")
+_PATH_IIN_RE = re.compile(r"[3-6]|2(?:22[1-9]|2[3-9][0-9]|[3-6][0-9]{2}|7[01][0-9]|720)")
+_PATH_ALNUM_RE = re.compile(r"[A-Za-z0-9]+")
+_PATH_HEX_RE = re.compile(r"[0-9A-Fa-f]{8,40}")
+_PATH_HEX_FULL_RE = re.compile(r"[0-9A-Fa-f]+")
+
+
+def _date_led_v3(groups: list[str]) -> bool:
+    """The window opens with a `YYYY` (1900..2099) then `MMDD` stamp (`2024_0115_1230_4500`)."""
+    return 1900 <= int(groups[0]) <= 2099 and 1 <= int(groups[1][:2]) <= 12 and 1 <= int(groups[1][2:4]) <= 31
+
+
+def _path_pan_v3(comp: str) -> bool:
+    """`comp` holds a 4-4-4-4 / 4-6-5 window of `-` / `_` / `.` / space-joined digit groups that is
+    neither all calendar years nor date-led (`YYYY_MM_DD_...` never forms the shape at all)."""
+    for m in _PATH_NUM_RUN_RE_V3.finditer(comp):
+        groups = _DIGITS_RE.findall(m.group(0))
+        lens = tuple(len(g) for g in groups)
+        for i in range(len(groups)):
+            for shape in ((4, 4, 4, 4), (4, 6, 5)):
+                gs = groups[i:i + len(shape)]
+                if lens[i:i + len(shape)] == shape and not _is_year_run_v3(" ".join(gs)) and not _date_led_v3(gs):
+                    return True
+    return False
+
+
+def _path_compact_pan_v3(comp: str) -> bool:
+    """`comp` holds a maximal 13..19-digit run with a card IIN (`3`..`6`, or Mastercard `2221`..`2720`)
+    that is Luhn-valid and not inside a lettered hex token (a hash). The IIN rejects a leading `0`
+    (`0001373715...`), a `19xx` / `20xx` `YYYYMMDD` stamp and today's `1...` epoch / snowflake ids;
+    Luhn rejects 9 in 10 of the rest (`4111111111111112` is not a card number)."""
+    for m in _PATH_DIGITS_RE.finditer(comp):
+        a, b = m.span()
+        while a and comp[a - 1].isascii() and comp[a - 1].isalnum():
+            a -= 1
+        while b < len(comp) and comp[b].isascii() and comp[b].isalnum():
+            b += 1
+        tok = comp[a:b]
+        if not tok.isdigit() and _PATH_HEX_FULL_RE.fullmatch(tok) is not None:
+            continue
+        if _PATH_IIN_RE.match(m.group(0)) is not None and _luhn_ok(m.group(0)):
+            return True
+    return False
+
+
+def _secret_path_component_v3(comp: str) -> bool:
+    if not comp.strip():
+        return False
+    if (has_secret_prefix_v2(comp) or _PATH_CRED_RE_V3.search(comp) is not None
+            or _PATH_ASSIGN_RE_V3.search(comp) is not None or _PEM_BEGIN_RE_V3.search(comp) is not None
+            or _path_pan_v3(comp) or _path_compact_pan_v3(comp)):
+        return True
+    return any(_random_token_v3(t) and _PATH_HEX_RE.fullmatch(t) is None for t in _PATH_ALNUM_RE.findall(comp))
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def redact_path_v3(source_id: str) -> str:
+    """v3 path custody redaction (see `_secret_path_component_v3`): every credential-bearing path
+    component becomes spaces (same length); separators and benign components are kept verbatim.
+    The ONE path view v3 ingest encodes and indexes."""
+    parts = _PATH_PARTS_RE.split(source_id)  # components at even indices, separators at odd
+    hit = [i % 2 == 0 and _secret_path_component_v3(p) for i, p in enumerate(parts)]
+    if not any(hit):
+        return source_id
+    return "".join(" " * len(p) if h else p for p, h in zip(parts, hit))
+
+
+def is_secret_path_v3(source_id: str) -> bool:
+    """A v3 pin withholds `source_id` from every egress exactly when v3 ingest redacted any of it."""
+    return redact_path_v3(source_id) != source_id
+
+
+def tokenize_path(source_id: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> list[str]:
+    """Path-field tokens of one source_id. v1/v2: `tokenize_generic` (bit-for-bit). v3: the v2
+    grammar over `redact_path_v3`, with no further secret filter (the path rule already blanked every
+    credential component, and a visible path egresses verbatim in pointers anyway), and every
+    `_`-joined token also emits its `_` pieces, so a filing date joined to an accession number
+    (`2024-01-25_0001373715-...`) or a `2024_01_15_123456` stamp keeps `2024` / `01` / `25` searchable."""
+    _check_tokenizer_version(version)
+    if version < TOKENIZER_VERSION_V3:
+        return tokenize_generic(source_id, version=version)
+    out: list[str] = []
+    for tok in _grammar_tokens(redact_path_v3(source_id), version, judge=False):
+        out.append(tok)
+        if "_" in tok:
+            out.extend(p for p in tok.split("_")
+                       if (len(p) >= 2 or (len(p) == 1 and p.isdigit())) and p not in _STOPWORDS_V2)
+    return out
 
 
 def scrub_secret_spans(text: str, *, version: int = TOKENIZER_VERSION_V1) -> str:
@@ -789,8 +904,12 @@ def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> 
     _check_tokenizer_version(version)
     if version == TOKENIZER_VERSION_V1:
         return [w for w in _TOKEN_RE_V1.findall(text.lower()) if len(w) > 2 and w not in _STOPWORDS_V1]
+    return _grammar_tokens(scrub_secret_spans(text, version=version), version)
+
+
+def _grammar_tokens(scrubbed: str, version: int, *, judge: bool = True) -> list[str]:
+    """The v2/v3 span grammar over already-scrubbed text (`judge=False`: no per-span secret filter)."""
     out: list[str] = []
-    scrubbed = scrub_secret_spans(text, version=version)
     # Pieces lying inside a recognized ISO date-time (`03.123456789z`) skip the secret filter: their
     # characters are calendar-constrained, and judged alone they look like random fragments. A span
     # crossing a date-time edge (`03.123456789Z,next`: `[\w.,%]` joins the `,`) is cut at that edge, so
@@ -806,19 +925,20 @@ def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> 
         while j < n_ts and ts_bounds[j][0] < m_end:
             s, e = ts_bounds[j]
             if pos < s:
-                _span_piece_tokens_v2(scrubbed[pos:s], False, out, version)
+                _span_piece_tokens_v2(scrubbed[pos:s], not judge, out, version)
             _span_piece_tokens_v2(scrubbed[max(pos, s):min(e, m_end)], True, out, version)
             pos = min(e, m_end)
             if e > m_end:
                 break  # the date-time continues into the next span: keep the cursor on it
             j += 1
         if pos < m_end:
-            _span_piece_tokens_v2(scrubbed[pos:m_end], False, out, version)
+            _span_piece_tokens_v2(scrubbed[pos:m_end], not judge, out, version)
     return out
 
 
 def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str], version: int = TOKENIZER_VERSION_V2) -> None:
-    """Append the v2/v3 tokens of one span piece (`in_ts` = wholly inside an ISO date-time); v3
+    """Append the v2/v3 tokens of one span piece (`in_ts` = exempt from the secret filter: wholly
+    inside an ISO date-time, or a `_grammar_tokens(judge=False)` path); v3
     judges the whole span with its original case (`is_secret_like` lowercases for every v2 rule)."""
     orig = raw.lstrip("$€£¥").strip(".,")
     # A non-ASCII letter/digit next to an ASCII digit (`12.5K` Kelvin sign, `12.5٢`) skips the span

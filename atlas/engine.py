@@ -20,7 +20,6 @@ import contextlib
 import dataclasses
 from dataclasses import asdict, dataclass, field, replace
 import datetime
-import functools
 import hashlib
 import json
 import math
@@ -44,10 +43,12 @@ from .chunk import (
     TOKENIZER_VERSION_V3,
     has_secret_prefix_v2,
     is_secret_like,
+    is_secret_path_v3,
     redact_text_v3,
     scan_directory_sources,
     scrub_secret_spans,
     tokenize_generic,
+    tokenize_path,
 )
 from .custody import Pin, Publication
 from .embed import Encoder, HashingEncoder, is_versioned_encoder_id
@@ -662,7 +663,7 @@ class _BinaryBM25:
                 pos_sids.append(sid)
                 ptoks = tok_cache.get(sid)
                 if ptoks is None:
-                    ptoks = tuple(dict.fromkeys(tokenize_generic(sid, version=self.tokenizer_version)))
+                    ptoks = tuple(dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version)))
                     tok_cache[sid] = ptoks
                 if sid not in src_seen:
                     src_seen.add(sid)
@@ -1119,16 +1120,12 @@ def _bm25f_weighted(
 def _secret_like_path(source_id: str, *, version: int = TOKENIZER_VERSION_V2) -> bool:
     """True only when a path segment carries an explicit credential shape (the shared v2 matcher, so
     code paths such as `src/auth/api_key_loader.py` or `sk_learn/metrics.py` stay visible). On a v3
-    pin a path is ALSO withheld when v3 ingest redacted any of it (`keys/ab3d4ef6ghij.md`): the raw
-    `source_id` stays internal for custody, but no pointer may egress what the encoder never saw."""
-    if any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower())):
-        return True
-    return version >= TOKENIZER_VERSION_V3 and _v3_redacts_path(source_id)
-
-
-@functools.lru_cache(maxsize=1 << 16)
-def _v3_redacts_path(source_id: str) -> bool:
-    return redact_text_v3(source_id) != source_id
+    pin it is exactly `is_secret_path_v3`: withheld iff v3 ingest redacted any of the path
+    (`keys/ab3d4ef6ghij.md`), so the raw `source_id` stays internal for custody and no pointer
+    egresses what the encoder never saw, while dates, accession / ticket ids, SHAs and UUIDs stay visible."""
+    if version >= TOKENIZER_VERSION_V3:
+        return is_secret_path_v3(source_id)
+    return any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower()))
 
 
 def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray:
@@ -1644,9 +1641,18 @@ def clean_clue(text: str) -> str:
 
 
 def egress_clue(clue: str) -> str:
-    """The clue as it may leave the engine (prose, `latent_clue`): every lineage drops the terms the
-    strictest (v3) rules call secret-like. The hop-2 lookup itself keeps the pin's own clue."""
-    return " ".join(t for t in clue.split() if not is_secret_like(t, version=TOKENIZER_VERSION_V3))
+    """The clue as it may leave the engine (prose, `latent_clue`, `deep_meta["clue"]`): every lineage
+    first applies the whole-text v3 redaction (multi-token shapes: spaced cards, `api_key = v`,
+    `password: v`, PEM headers), then drops the terms the strictest (v3) rules call secret-like. The
+    hop-2 lookup itself keeps the pin's own clue.
+
+    Two passes: the first keeps line structure (PEM / YAML blocks); the second runs on the FULL,
+    untruncated text after Unicode whitespace (`\\u00a0`, `\\u2009`, ...) is collapsed to ASCII
+    spaces, so a shape separated by exotic whitespace is scrubbed before any later char cap."""
+    norm = " ".join(redact_text_v3(clue).split())
+    return " ".join(
+        t for t in redact_text_v3(norm).split() if not is_secret_like(t, version=TOKENIZER_VERSION_V3)
+    )
 
 
 def hop2_query(query: str, clue: str) -> str:
@@ -3983,14 +3989,18 @@ class Atlas:
         if hop1_seeds > 0 and not seeds:
             meta: dict[str, Any] = {"status": "hop1_empty", "seed_units": 0, "units_loaded": 0, "clue": ""}
         else:
-            meta = latent_hop_clue(
+            meta = dict(latent_hop_clue(  # own copy: the Tier-1 reader's dict is never mutated
                 self.kv_store, self.kv_reader, seeds, query, max_new_tokens=max_new_tokens,
                 max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
-            )
+            ))
         status = meta["status"]
-        clue = ""
+        clue = out_clue = ""
         if status in ("ok", "partial_memory"):
-            clue = clean_clue(meta.get("clue", ""))
+            raw_clue = meta.get("clue", "")
+            clue = clean_clue(raw_clue)
+            # Egress view: redact the FULL raw clue before the char cap (a secret straddling the cap
+            # never leaves a partial prefix), then once more after it (the cap cannot form a new shape).
+            out_clue = egress_clue(clean_clue(egress_clue(str(raw_clue))))
         hop2: OrientationResult | None = None
         hop2_encode_ms = 0.0
         if clue:
@@ -4012,12 +4022,13 @@ class Atlas:
                 meta["status"] = status
                 meta["clue"] = ""
                 meta.setdefault("error", "binding revoked before release")
-                clue, hop2 = "", None
+                clue, out_clue, hop2 = "", "", None
         ptrs, roles, scores, added = merge_two_hop(
             hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
         )
         meta["hop2_selected"] = sum(r == "hop2" for r in roles)
         meta["hop1_kept"] = len(ptrs) - meta["hop2_selected"]
+        meta["clue"] = out_clue  # never the unfiltered Tier-1 clue
 
         parts = [hop1.orientation_text]
         if clue:
@@ -4025,7 +4036,7 @@ class Atlas:
             summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
             parts.append(
                 f"Latent 2-hop (Tier-1 g{meta.get('tier1_generation')}, {meta.get('units_used', 0)} memory "
-                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{egress_clue(clue)}\"; added {added} new "
+                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{out_clue}\"; added {added} new "
                 f"hop-2 span(s)" + (f": {summary}." if summary else ".")
             )
         else:
@@ -4053,7 +4064,7 @@ class Atlas:
             selected_direct_seeds=sum(r == "direct" for r in roles),
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
             route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
-            latent_clue=egress_clue(clue),
+            latent_clue=out_clue,
             hop2_added=added,
             deep_meta=meta,
         )

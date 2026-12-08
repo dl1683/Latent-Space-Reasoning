@@ -45,8 +45,8 @@ from .chunk import (
     _check_tokenizer_version,
     _is_link_or_junction,
     chunk_bytes,
+    redact_path_v3,
     redact_source_bytes_v3,
-    redact_text_v3,
     tokenize_generic,
 )
 from .embed import Encoder
@@ -94,11 +94,11 @@ def _sanitized_units(units: list[RawUnit], data: bytes, tokenizer_version: int) 
 
 
 def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: int) -> list[str]:
-    """Dense encoder inputs; on v3 the source-path context prefix is redacted separately."""
+    """Dense encoder inputs; on v3 the source-path context prefix is the `redact_path_v3` view."""
     if not use_ctx:
         return [u.text for u in units]
     if tokenizer_version >= TOKENIZER_VERSION_V3:
-        paths = {sid: redact_text_v3(sid) for sid in dict.fromkeys(u.source_id for u in units)}  # once per source
+        paths = {sid: redact_path_v3(sid) for sid in dict.fromkeys(u.source_id for u in units)}  # once per source
         return [f"{paths[u.source_id]}\n{u.text}" for u in units]
     return [f"{u.source_id}\n{u.text}" for u in units]
 
