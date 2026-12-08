@@ -5497,8 +5497,9 @@ class V4aCommit2Tests(unittest.TestCase):
                 # when independently witnessed (df_src >= 2).
                 flat = [t for a in res.pointer_adds for t in a]
                 self.assertEqual(len(flat), len(set(flat)))
-                self.assertTrue({"database", "pool_size"} <= set(flat), flat)
-                self.assertFalse({"frankfurt", "sandbox", "virginia"} & set(flat), flat)
+                # Commit 2.1: adds are non-query bridge terms only (query words stay in `matched`).
+                self.assertFalse({"database", "pool_size", "frankfurt", "sandbox", "virginia"} & set(flat), flat)
+                self.assertTrue(set(flat) <= {t for t, _, _ in res.bridge_terms}, flat)
         res = atlas.orient("checkout virginia datacenter", k=1, lexical_only=True, **kw)
         self.assertEqual(res.pointers[0].source_id, "config/prod_us_copy.yaml")
         self.assertEqual(res.sibling_sources[0][:2], ("config/staging.yaml", "config/prod_eu.yaml"))
@@ -5544,8 +5545,10 @@ class V4aCommit2Tests(unittest.TestCase):
                                if term in (state.vocab[int(t)] for t in state.token_ids_for(int(u)))}
                     self.assertEqual(len(holders - returned), n_new, term)
                 terms = [t for t, _, _ in res.bridge_terms]
-                reach = [n for _, _, n in res.bridge_terms]
-                self.assertEqual(reach, sorted(reach, reverse=True))  # ranked by new safe-source reach
+                # Commit 2.1: bridge terms keep the anchors' surprise order (-bits, df, term), not reach.
+                anchor_order = [t for _, _, t in _select_tail_lift_hop2_anchors(
+                    state, bm25, [int(p.unit_id) for p in res.pointers], set(), 999)]
+                self.assertEqual(terms, [t for t in anchor_order if t in terms])
                 self.assertTrue({"kestrel", "renew_heartbeat", "lease_lock"} & set(terms), terms)
                 wire = json.dumps(res.to_dict())
                 self.assertNotIn(_V3_ONLY_SECRET, json.dumps([res.bridge_terms, res.pointer_adds]))
@@ -5628,8 +5631,9 @@ class V4aCommit2Round1Tests(unittest.TestCase):
                     self.assertTrue(outage and "zorbix" in outage[0], outage)
                     if tv == 2:  # Round 2 P1 #1: v1/v2 pins emit no adds at all
                         self.assertEqual(flat, set())
-                    else:
-                        self.assertIn("submit_job", flat)  # routes.py + outage log: independently witnessed
+                    else:  # Commit 2.1: adds carry non-query bridge terms only; query words stay in matched
+                        self.assertTrue(flat and flat <= {t for t, _, _ in res.bridge_terms}, flat)
+                        self.assertNotIn("submit_job", flat)
                     for term, df_src, _n in res.bridge_terms:
                         self.assertGreaterEqual(df_src, 2)
                         self.assertNotIn(term, ("the", "and", "for", "with", "while"))
@@ -5975,3 +5979,266 @@ class V4aCommit2Round2Tests(unittest.TestCase):
             with self.subTest(lam=lam):
                 self.assertEqual(V4aCommit2Round1Tests._controlled_hop2(atlas, z, lam),
                                  [("zz/kestrel.md", 0, 12.0), ("logs/outage.md", 0, 11.16)])
+
+
+_C21_WORDS = (
+    "amber", "birch", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper",
+    "kelp", "lagoon", "marble", "nectar", "onyx", "pebble", "quartz", "raven", "sierra", "tundra",
+    "umber", "velvet", "willow", "xenon", "yarrow", "zinnia", "acorn", "basalt", "cobalt", "dune",
+    "egret", "flint", "grove", "heron", "iris", "jade", "koala", "lotus", "mesa", "nova",
+)
+
+
+class V4aCommit21Tests(unittest.TestCase):
+    """Track A V4a Commit 2.1 (Iter 20 pre-gate polish): CPU-pinned CLI orient, fail-closed dense
+    tail_lift without BM25F, surprise-ordered source-capped bridges, non-query emitted-only adds,
+    body-only coverage, and the dense same-file hot band."""
+
+    _atlas = staticmethod(V4aCommit2Tests._atlas)
+
+    def test_cli_orient_pins_the_encoder_to_cpu_even_with_cuda_available(self) -> None:
+        import contextlib
+        import io
+
+        import torch
+
+        from atlas import __main__ as main_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "idx"
+            self._atlas(_C23_FILES, tokenizer_version=3).save(idx)
+            real = main_mod._infer_encoder_from_manifest
+            with patch.object(torch.cuda, "is_available", return_value=True), \
+                    patch.object(main_mod, "_infer_encoder_from_manifest", wraps=real) as spy, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["orient", str(idx), _C23_QUERY, "--k", "2", "--json"]), 0)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(spy.call_args.kwargs.get("device"), "cpu")
+
+    def test_dense_tail_lift_without_bm25f_fails_closed(self) -> None:
+        import contextlib
+        import io
+
+        from atlas.mcp_orient import AtlasBackend
+
+        atlas = self._atlas(_C23_FILES, tokenizer_version=3)
+        kw = dict(k=3, evidence_set=True, fusion_mode="tail_lift")
+        for bad in ({}, dict(dense_weight=1.0), dict(dense_weight=0.5)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                atlas.orient(_C23_QUERY, **kw, **bad)
+        for ok in (dict(hybrid_bm25=True), dict(lexical_only=True), dict(dense_weight=0.0)):
+            with self.subTest(ok=ok):
+                self.assertTrue(atlas.orient(_C23_QUERY, **kw, **ok).pointers)
+        with self.assertRaises(ValueError):
+            AtlasBackend(atlas, evidence_set=True, fusion_mode="tail_lift")
+        AtlasBackend(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True)
+        AtlasBackend(atlas, evidence_set=True, fusion_mode="tail_lift", lexical_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "idx"
+            atlas.save(idx)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                cli_main(["orient", str(idx), _C23_QUERY, "--evidence-set", "--fusion-mode", "tail_lift"])
+
+    def _bridge_atlas(self) -> Atlas:
+        """40 single-file folders (corpus-relative surprise): `boilerplatex` in 10 sources (2 bits,
+        over the sqrt(40) -> 7 source cap), `midlinkz` in 6, `rarelinkz` in 3; d00 + d01 match the query."""
+        files: dict[str, bytes] = {}
+        for i, w in enumerate(_C21_WORDS):
+            body = f"{w} {w}note archive entry {i} plain filler text"
+            body += " boilerplatex" if i < 10 else ""
+            body += " midlinkz" if i < 6 else ""
+            body += " rarelinkz" if i in (0, 20, 30) else ""
+            files[f"d{i:02d}/{w}.md"] = (body + "\n").encode()
+        files["d00/amber.md"] = b"quasarq report amber boilerplatex rarelinkz midlinkz\n"
+        files["d01/birch.md"] = b"quasarq birch boilerplatex midlinkz\n"
+        return self._atlas(files, tokenizer_version=3)
+
+    def test_bridge_terms_keep_surprise_order_under_the_source_df_cap(self) -> None:
+        atlas = self._bridge_atlas()
+        for arm in (dict(lexical_only=True), dict(hybrid_bm25=True, dense_weight=0.0)):
+            with self.subTest(arm=arm):
+                res = atlas.orient("quasarq report", k=2, evidence_set=True, fusion_mode="tail_lift",
+                                   max_per_source=1, **arm)
+                self.assertEqual([p.source_id for p in res.pointers], ["d00/amber.md", "d01/birch.md"])
+                terms = [t for t, _, _ in res.bridge_terms]
+                # Widespread boilerplate (10 sources > the 7-source cap) never surfaces, and the rarer
+                # term leads even though `midlinkz` reaches more new sources (the old reach order).
+                self.assertNotIn("boilerplatex", terms)
+                self.assertEqual(terms, ["rarelinkz", "midlinkz"])
+                self.assertEqual([n for _, _, n in res.bridge_terms], [2, 4])
+
+    def test_adds_are_non_query_bridges_and_truncated_terms_stay_eligible(self) -> None:
+        from atlas import engine as engine_module
+
+        atlas = self._bridge_atlas()
+        kw = dict(k=2, evidence_set=True, fusion_mode="tail_lift", max_per_source=1, lexical_only=True)
+        res = atlas.orient("quasarq report", **kw)
+        self.assertEqual(res.pointer_adds, (("rarelinkz", "midlinkz"), ()))
+        with patch.object(engine_module, "_ADDS_MAX", 1):
+            cut = atlas.orient("quasarq report", **kw)
+        # (a) `midlinkz` is truncated from pointer 0, so pointer 1 (which also holds it) still adds it.
+        self.assertEqual(cut.pointer_adds, (("rarelinkz",), ("midlinkz",)))
+        # (b) adds never repeat a matched query term.
+        for adds, matched in zip(cut.pointer_adds, cut.pointer_matched_terms):
+            self.assertTrue(matched)
+            self.assertFalse(set(adds) & (set(matched) | {"quasarq", "report"}))
+
+    def test_filename_only_query_term_stays_uncovered_under_tail_lift(self) -> None:
+        files = {
+            "reports/alpha_summary.md": b"quarterly revenue summary for the fiscal year\n",
+            "notes/alpha_details.md": b"alpha cohort details and retention metrics\n",
+        }
+        files.update({f"misc/{w}.md": f"{w} unrelated filler {i}\n".encode() for i, w in enumerate(_C21_WORDS[:10])})
+        atlas = self._atlas(files, tokenizer_version=3)
+        q = "alpha quarterly revenue"
+        for arm in (dict(lexical_only=True), dict(hybrid_bm25=True)):
+            with self.subTest(arm=arm):
+                res = atlas.orient(q, k=1, evidence_set=True, fusion_mode="tail_lift", max_per_source=1, **arm)
+                self.assertEqual([p.source_id for p in res.pointers], ["reports/alpha_summary.md"])
+                self.assertIn(("alpha", 2, 0), res.query_term_coverage)  # corpus df still counts the path hit
+                self.assertEqual(dict(res.unshown_term_sources)["alpha"], ("notes/alpha_details.md",))
+                self.assertIn({"term": "alpha", "df": 2, "top_sources": ("notes/alpha_details.md",)},
+                              list(res.uncovered_terms))
+        # A filename-only term never lists the returned file as its own unshown source.
+        del files["notes/alpha_details.md"]
+        tl = dict(k=1, evidence_set=True, fusion_mode="tail_lift", max_per_source=1, lexical_only=True)
+        only = self._atlas(files, tokenizer_version=3).orient(q, **tl)
+        self.assertIn(("alpha", 1, 1), only.query_term_coverage)  # nothing unshown to point to
+        self.assertEqual((only.uncovered_terms, only.unshown_term_sources), ((), ()))
+        files["archive/alpha_old.md"] = b"legacy notes about the prior fiscal period\n"
+        other = self._atlas(files, tokenizer_version=3).orient(q, **tl)
+        self.assertIn(("alpha", 2, 0), other.query_term_coverage)
+        self.assertEqual(dict(other.unshown_term_sources)["alpha"], ("archive/alpha_old.md",))
+        # Legacy rrf keeps its body-or-path coverage exactly.
+        rrf = atlas.orient(q, k=1, evidence_set=True, hybrid_bm25=True, max_per_source=1)
+        self.assertEqual([p.source_id for p in rrf.pointers], ["reports/alpha_summary.md"])
+        self.assertIn(("alpha", 2, 1), rrf.query_term_coverage)
+        self.assertEqual(rrf.uncovered_terms, ())
+
+    def test_dense_only_same_file_span_enters_hot_bands_only_when_dense_weight_positive(self) -> None:
+        from atlas import engine as engine_module
+        from atlas.engine import _EnginePinState
+
+        q = "quokkaq wombatq dingoq emuq"
+        for n_lines, unit_i, want in ((120, 4, (69, 85)), (40, 2, (35, 37))):
+            lines = [f"{q + ' ' if i == 2 else ''}line {i:03d} topic{i // 10} filler words for chunking stability here.\n"
+                     for i in range(1, n_lines + 1)]
+            files = {"notes/long.md": "".join(lines).encode()}
+            files.update({f"misc{i}/f{i}.md": f"unrelated filler document number {i} about gardening{i}\n".encode()
+                          for i in range(12)})
+            atlas = self._atlas(files, tokenizer_version=3)
+            state = atlas.head().payload
+            target = [pos for pos, u in enumerate(state.active_ids)
+                      if state.pointers[int(u)].source_id == "notes/long.md"][unit_i]
+
+            def one_hot_dense(self_state, _v, target=target):
+                """Query vector whose dense column is one-hot on `target` (raw z ~ sqrt(n - 1) >= 2)."""
+                z = np.asarray(self_state.z_matrix, dtype=np.float64)
+                e = np.zeros(z.shape[0])
+                e[target] = 1.0
+                return np.linalg.lstsq(z, e, rcond=None)[0].astype(np.float32)
+
+            real_facts = engine_module._pointer_line_facts
+            seen_dense: list[object] = []
+
+            def spy(*a, **k):
+                seen_dense.append(k.get("dense_z"))
+                return real_facts(*a, **k)
+
+            for lam in (1.0, 0.0):
+                with self.subTest(lines=n_lines, lam=lam), \
+                        patch.object(_EnginePinState, "center_vector", new=one_hot_dense), \
+                        patch.object(engine_module, "_pointer_line_facts", side_effect=spy):
+                    seen_dense.clear()
+                    res = atlas.orient(q, k=1, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                                       dense_weight=lam, max_per_source=1)
+                    p = res.pointers[0]
+                    self.assertEqual((p.source_id, p.line_start, p.line_end), ("notes/long.md", 1, 17))
+                    bands = res.pointer_hot_bands[0]
+                    self.assertLessEqual(sum(b - a + 1 for a, b in bands), n_lines // 2)  # half-file budget
+                    if lam > 0.0:
+                        self.assertEqual(bands, ((1, 17), want))
+                        self.assertIsNotNone(seen_dense[0])
+                    else:  # lam == 0: dense-blind, no dense band and no dense array handed over
+                        self.assertEqual(bands, ((1, 17),))
+                        self.assertIsNone(seen_dense[0])
+                        enc, atlas.encoder = atlas.encoder, _RaisingEncoder(dim=256)
+                        try:  # and no query encode at all
+                            blind = atlas.orient(q, k=1, evidence_set=True, fusion_mode="tail_lift",
+                                                 hybrid_bm25=True, dense_weight=0.0, max_per_source=1)
+                        finally:
+                            atlas.encoder = enc
+                        self.assertEqual(blind.pointer_hot_bands, res.pointer_hot_bands)
+
+    def test_tail_lift_never_lists_a_returned_file_as_its_own_unshown_source(self) -> None:
+        lines = [f"{'quarterly revenue ' if i == 2 else ''}{'zebraq ' if i == 45 else ''}"
+                 f"line {i:03d} topic{i // 10} filler words for chunking stability here.\n" for i in range(1, 61)]
+        files = {"notes/f.md": "".join(lines).encode()}
+        files.update({f"misc{i}/f{i}.md": f"unrelated filler document number {i} about gardening{i}\n".encode()
+                      for i in range(12)})
+        q = "quarterly revenue zebraq"
+        for extra, want in ((None, None), ("other/g.md", ("other/g.md",))):
+            if extra:
+                files[extra] = b"zebraq appears in this other unreturned file\n"
+            atlas = self._atlas(files, tokenizer_version=3)
+            state = atlas.head().payload
+            f_pos = sorted(
+                (pos for pos, u in enumerate(state.active_ids) if state.pointers[int(u)].source_id == "notes/f.md"),
+                key=lambda pos: state.pointers[int(state.active_ids[pos])].line_start,
+            )
+            first = state.pointers[int(state.active_ids[f_pos[0]])]
+            self.assertFalse(first.line_start <= 45 <= first.line_end)  # `zebraq` sits in a NON-returned span
+            coverage, unshown, _, uncovered = atlas._bm25_for(state).query_term_coverage(
+                q, [f_pos[0]], state, body_only=True,
+            )
+            with self.subTest(extra=extra):
+                self.assertEqual(coverage["zebraq"][1], 0)  # the returned span really misses it
+                self.assertEqual(unshown.get("zebraq"), want)
+                for entry in uncovered:
+                    self.assertNotIn("notes/f.md", entry["top_sources"])
+
+    def test_dense_hot_band_respects_the_file_wide_union_of_returned_pointers(self) -> None:
+        from atlas.engine import _HOT_BAND_DENSE_Z, _add_dense_hot_bands
+
+        spans = [(1, 10), (11, 20), (21, 30), (31, 40), (36, 44), (45, 60)]
+        positions = np.arange(len(spans), dtype=np.int64)
+        ls_arr = np.asarray([a for a, _ in spans], dtype=np.int64)
+        le_arr = np.asarray([b for _, b in spans], dtype=np.int64)
+        valid = np.ones(len(spans), dtype=bool)
+        state = SimpleNamespace(_src_max_line=np.asarray([60]), _pos_safe_mask=np.ones(len(spans), dtype=bool))
+        # (36, 44) is the hottest dense span but overlaps pointer 2's primary (31, 40).
+        dense_z = np.asarray([0.0, 0.0, 0.0, 0.0, _HOT_BAND_DENSE_Z + 3, _HOT_BAND_DENSE_Z + 1])
+        out = _add_dense_hot_bands(
+            state, [0, 3], [((1, 10),), ((31, 40),)], dense_z,
+            lambda _src: (positions, ls_arr, le_arr, valid), np.zeros(len(spans), dtype=np.int64),
+        )
+        self.assertEqual(out[1], ((31, 40),))
+        self.assertEqual(out[0], ((1, 10), (45, 54)))  # budget 30 - 20 already shown = 10 lines
+        merged: list[list[int]] = []
+        for a, b in sorted(band for bands in out for band in bands):
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        self.assertLessEqual(sum(b - a + 1 for a, b in merged), 30)
+        for a, b in out[0][1:]:
+            self.assertFalse(a <= 40 and b >= 31)
+
+    def test_dense_weight_must_be_a_finite_non_negative_number(self) -> None:
+        atlas = self._atlas(_C23_FILES, tokenizer_version=3)
+        state = atlas.head().payload
+        vecs = atlas.encoder.encode_queries([_C23_QUERY])
+        orient_kw = dict(
+            n_seeds=8, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384, transport_quota=6,
+            empty_seed_floor=0.05, drop_warn_threshold=0.35, center_multivec=False,
+        )
+        for bad in (-0.5, float("nan"), float("inf"), True):
+            with self.subTest(bad=bad, entry="_evidence_once"), self.assertRaises(ValueError):
+                atlas._evidence_once(
+                    _C23_QUERY, [], vecs, state, k=2, hybrid_bm25=False, folder_diversity=False,
+                    max_per_source=None, residual=False, orient_kw=orient_kw, fusion_mode="tail_lift",
+                    dense_weight=bad,
+                )
+            with self.subTest(bad=bad, entry="orient"), self.assertRaises(ValueError):
+                atlas.orient(_C23_QUERY, k=2, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                             dense_weight=bad)

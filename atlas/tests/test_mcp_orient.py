@@ -4552,14 +4552,19 @@ class V3eCad21ServingTests(unittest.TestCase):
             ("switched off", q, dict(self.KW, k=8, diversify_cad21=False), 0),
             ("k<4", q, dict(self.KW, k=3), 0),
             ("rrf fusion", q, dict(evidence_set=True, hybrid_bm25=True, k=8), 0),
-            ("no hybrid", q, dict(evidence_set=True, fusion_mode="tail_lift", k=8), 0),
+            ("no hybrid", q, dict(evidence_set=True, fusion_mode="tail_lift", k=8), None),  # Commit 2.1: fails closed
             ("lexical only", q, dict(self.KW, k=8, lexical_only=True), 1),  # Commit 2: Cad21 runs at dense_weight=0
             ("subqueries", q, dict(self.KW, k=8, subqueries=["walrus ledger"]), 0),
             ("auto-split facets", "refund policy approval; walrus ledger routing", dict(self.KW, k=8), 0),
         ):
             with self.subTest(case=label):
                 calls.clear()
-                atlas.orient(query, **kw)
+                if want is None:
+                    with self.assertRaises(ValueError):
+                        atlas.orient(query, **kw)
+                    want = 0
+                else:
+                    atlas.orient(query, **kw)
                 self.assertEqual(len(calls), want)
 
     def test_top2_order_coverage_decay_and_switch_effect(self) -> None:
@@ -5135,6 +5140,27 @@ class V4aCommit2McpTests(unittest.TestCase):
                 with self.assertRaises(mcp_orient.RpcError):
                     srv.call_orient({"query": self.QUERY, "k": 0})
 
+    def test_commit_2_1_tail_lift_wire_drops_lane_and_dense_lane_needs_bm25f(self) -> None:
+        # Commit 2.1: no `lane` arm tell on the tail_lift wire (pointer_lanes stays on the result);
+        # legacy rrf keeps the key exactly.
+        for name, srv in self._arms().items():
+            with self.subTest(arm=name):
+                out = srv.call_orient({"query": self.QUERY, "k": 4})
+                items = _bl(out)["pointers"]
+                self.assertTrue(items)
+                self.assertFalse(any("lane" in item for item in items), items)
+                desc = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]
+                self.assertNotIn("lane", json.dumps(desc))
+                res = srv.backend.orient(self.QUERY, k=4, hop2_quota=3, max_per_source=1)[0]
+                self.assertEqual(len(res.pointer_lanes), len(res.pointers))
+        rrf = OrientServer(self._atlas(), evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        self.assertTrue(all("lane" in item for item in _bl(rrf.call_orient({"query": self.QUERY, "k": 4}))["pointers"]))
+        # Commit 2.1: a dense tail_lift lane without BM25F fails closed at every entry point.
+        with self.assertRaises(ValueError):
+            OrientServer(self._atlas(), evidence_set=True, fusion_mode="tail_lift")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mcp_orient.main(["--index", "unused", "--evidence-set", "--fusion-mode", "tail_lift"])
+
     def test_compact_facts_bridge_terms_and_marginal_adds_in_both_arms(self) -> None:
         for name, srv in self._arms().items():
             with self.subTest(arm=name):
@@ -5150,15 +5176,16 @@ class V4aCommit2McpTests(unittest.TestCase):
                 seen: set[str] = set()
                 for item in sc["pointers"]:
                     self.assertNotIn("q_overlap", item)  # retired: no bare negative signal
+                    self.assertNotIn("lane", item)  # Commit 2.1: no lex/hybrid arm tell on the tail_lift wire
                     adds = item.get("adds", [])
                     self.assertFalse(seen & set(adds))
+                    self.assertFalse(set(adds) & set(item.get("matched", [])))  # Commit 2.1
                     seen.update(adds)
                     if item.get("latent_only"):
-                        self.assertEqual(item["lane"], "dense")
                         self.assertNotIn("matched", item)
-                # adds are independently witnessed (df_src >= 2): `requests` (outage log only) stays in `matched`.
-                self.assertIn("submit_job", seen)
-                self.assertNotIn("requests", seen)
+                # Commit 2.1: adds are non-query bridge terms only; query words stay in `matched`.
+                self.assertTrue(seen and seen <= {t for t, _, _ in sc["bridge_terms"]}, seen)
+                self.assertFalse({"submit_job", "requests"} & seen)
                 self.assertTrue(any("requests" in item.get("matched", []) for item in sc["pointers"]))
         for name, srv in self._arms(tokenizer_version=2).items():  # v2 pins never emit bridge_terms
             with self.subTest(arm=name, pin="v2"):

@@ -85,6 +85,8 @@ BUSY_TEXT = "atlas_orient busy: inference queue timeout; retry shortly"
 # Standard MCP tool annotations: the tool reads one pinned local snapshot and never writes.
 TOOL_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 MAX_CENSUS_SHOWN = 8
+# Fail closed: a dense tail_lift lane without BM25F would silently drop the lexical lane.
+_TAIL_LIFT_NEEDS_BM25F = "fusion_mode='tail_lift' with a dense lane requires hybrid_bm25=True (or lexical_only=True)"
 # Hard cap on one committed receipt row (newline included): enforced before every append AND on
 # every replayed line, so a writer can never commit a row that restart/replay would reject.
 _MAX_RECEIPT_LINE_BYTES = 1_048_576
@@ -170,6 +172,8 @@ class AtlasBackend:
         self.folder_diversity = folder_diversity
         if self.fusion_mode == "tail_lift" and not self.evidence_set:
             raise ValueError("fusion_mode='tail_lift' requires evidence_set=True")
+        if self.fusion_mode == "tail_lift" and not self.lexical_only and not self.hybrid_bm25:
+            raise ValueError(_TAIL_LIFT_NEEDS_BM25F)
         self.name = (
             "tier0_lexical" if self.lexical_only
             else ("tier0_tail_lift" if (self.fusion_mode == "tail_lift" and self.evidence_set)
@@ -984,6 +988,7 @@ class OrientServer:
             hot_bands_all = list(getattr(res, "pointer_hot_bands", ()) or ())
             adds_all = list(getattr(res, "pointer_adds", ()) or ())
             indexed_all = list(getattr(res, "pointer_indexed_lines", ()) or ())
+            wire_lane_free = getattr(self.backend, "fusion_mode", "rrf") == "tail_lift"
             bl_pointers = []
             for idx_p, p in enumerate(pointers):
                 item: dict[str, Any] = {
@@ -1014,7 +1019,10 @@ class OrientServer:
                     if idx_p < len(adds_all) and adds_all[idx_p]:
                         item["adds"] = list(adds_all[idx_p])
                     if idx_p < len(lanes_all):
-                        item["lane"] = str(lanes_all[idx_p])
+                        # Commit 2.1: tail_lift drops the wire `lane` (a lex/hybrid arm tell between
+                        # dense weights); legacy rrf keeps it. `pointer_lanes` stays on the result.
+                        if not wire_lane_free:
+                            item["lane"] = str(lanes_all[idx_p])
                         # Counterfactual provenance: reached only through the dense lane, with no
                         # query term in the span's indexed body or path.
                         if (lanes_all[idx_p] == "dense" and idx_p < len(overlap_all)
@@ -1233,12 +1241,13 @@ class OrientServer:
                                       "pattern": r"\S"},
                             "description": "Optional distinct sub-queries or aspects of the question (up to 6).",
                         }
+                    lane_desc = "" if getattr(self.backend, "fusion_mode", "rrf") == "tail_lift" else "lane, "
                     if self.output_style == "pointers_only":
                         returns_desc = "Returns top-k ranked pointers (source_id, exact line/byte spans, sha256) and snapshot metadata."
                     elif self.output_style == "free_form":
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings, lane, terms each adds beyond earlier pointers, "
+                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
                             "obs/edited_lines when edited), "
                             "safe-source query-term counts, bridge terms that also occur "
                             "in unreturned sources, score-tail facts, and a brief factual summary."
@@ -1246,7 +1255,7 @@ class OrientServer:
                     else:
                         returns_desc = (
                             "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            "indexed line extents, siblings, lane, terms each adds beyond earlier pointers, "
+                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
                             "obs/edited_lines when edited), "
                             "safe-source query-term counts, bridge terms that also occur "
                             "in unreturned sources, and score-tail facts."
@@ -1618,6 +1627,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--fusion-mode tail_lift requires --evidence-set")
     if args.bm25_only and not args.evidence_set:
         ap.error("--bm25-only requires --evidence-set")
+    if args.fusion_mode == "tail_lift" and not args.bm25_only and not args.hybrid_bm25:
+        ap.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
     if args.bm25_only and ((args.sig_2hop and args.fusion_mode != "tail_lift") or args.csr_tail or args.backend_factory):
         ap.error("--bm25-only cannot combine with --csr-tail or --backend-factory, "
                  "nor with --sig-2hop outside --fusion-mode tail_lift")

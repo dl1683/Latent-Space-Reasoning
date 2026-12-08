@@ -605,6 +605,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--fusion-mode tail_lift requires --evidence-set")
         if args.bm25_only and not args.evidence_set:
             parser.error("--bm25-only requires --evidence-set")
+        if args.fusion_mode == "tail_lift" and args.evidence_set and not (args.bm25_only or args.hybrid_bm25):
+            parser.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
         if args.bm25_only and args.sig_2hop and args.fusion_mode != "tail_lift":
             parser.error("--bm25-only --sig-2hop requires --fusion-mode tail_lift")
         if args.dedup_revisions and not args.evidence_set:
@@ -690,7 +692,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "orient":
-        enc = None if args.bm25_only else _infer_encoder_from_manifest(args.atlas_dir, args.encoder)
+        # Tier-0 orient is a CPU query encode: never touch CUDA outside the audited GPU gate (MCP parity).
+        enc = None if args.bm25_only else _infer_encoder_from_manifest(args.atlas_dir, args.encoder, device="cpu")
         reader = None
         try:
             if args.deep:

@@ -1417,9 +1417,8 @@ class V3bFixPassTests(unittest.TestCase):
     # 9. pointer projection ---------------------------------------------------------------
     def test_true_lane_attribution(self) -> None:
         atlas = _build()
-        tl = atlas.orient("beta zephyr routing", k=3, evidence_set=True, fusion_mode="tail_lift")
-        self.assertTrue(tl.pointers)
-        self.assertFalse({"hybrid", "lex"} & set(tl.pointer_lanes))  # dense-only tail_lift
+        with self.assertRaises(ValueError):  # Commit 2.1: dense tail_lift without BM25F fails closed
+            atlas.orient("beta zephyr routing", k=3, evidence_set=True, fusion_mode="tail_lift")
         lex = atlas.orient("beta zephyr routing", k=3, evidence_set=True, lexical_only=True)
         self.assertTrue(lex.pointers)
         self.assertEqual(set(lex.pointer_lanes), {"lex"})

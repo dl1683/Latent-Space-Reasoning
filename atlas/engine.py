@@ -951,16 +951,25 @@ class _BinaryBM25:
         final_pos: Sequence[int],
         state: _EnginePinState,
         score_arr: np.ndarray | None = None,
+        *,
+        body_only: bool = False,
     ) -> tuple[
         dict[str, tuple[int, int]],
         dict[str, tuple[str, ...]],
         tuple[str, ...],
         tuple[dict[str, Any], ...],
     ]:
-        """Project body/path postings onto safe sources without a document-frequency cutoff."""
+        """Project body/path postings onto safe sources without a document-frequency cutoff.
+
+        `body_only` (tail_lift): a returned span covers a term only through its BODY postings (a
+        filename hit never suppresses `uncovered`), and unshown `top_sources` are body holders outside
+        the returned sources (a term held only by returned files lists no unshown source; a
+        filename-only term points past the returned sources, and counts as covered when only returned
+        sources hold it); the corpus count and `unjoined` (filename-only period hits) stay on body + path."""
         self._ensure_path_index(state)
         _ensure_cartography(state)
         final = np.asarray([int(p) for p in final_pos], dtype=np.int64)
+        final_src = np.unique(state._pos_src_idx[final]) if final.size else np.zeros(0, dtype=np.int64)
         v = self.tokenizer_version
         terms = [
             t for t in dict.fromkeys(tokenize_generic(_scrub_secret_spans(query, version=v), version=v))
@@ -977,16 +986,30 @@ class _BinaryBM25:
                 union = b_idx if b_idx.size else p_idx
             safe_union = union[state._pos_safe_mask[union]] if union.size else union
             corpus = int(np.unique(state._pos_src_idx[safe_union]).size) if safe_union.size else 0
-            if final.size and safe_union.size:
-                indices = np.searchsorted(safe_union, final)
-                valid = indices < safe_union.size
-                indices_clipped = np.minimum(indices, safe_union.size - 1)
-                valid &= safe_union[indices_clipped] == final
-                top = final[valid]
-            else:
-                top = np.zeros(0, dtype=np.int64)
-            in_top = int(np.unique(state._pos_src_idx[top]).size) if top.size else 0
-            stats[term] = (corpus, in_top, safe_union, set(top.tolist()))
+
+            def in_final(arr: np.ndarray) -> np.ndarray:
+                if not (final.size and arr.size):
+                    return np.zeros(0, dtype=np.int64)
+                indices = np.searchsorted(arr, final)
+                valid = indices < arr.size
+                valid &= arr[np.minimum(indices, arr.size - 1)] == final
+                return final[valid]
+
+            top = in_final(safe_union)  # body or path: `unjoined` keeps filename-only period hits
+            shown = safe_union
+            top_cover = top
+            if body_only:
+                body = b_idx[state._pos_safe_mask[b_idx]] if b_idx.size else np.zeros(0, dtype=np.int64)
+                top_cover = in_final(body)
+                # Unshown top_sources are body holders outside every returned source: a returned file
+                # is never listed as its own unshown source, even when another of its spans holds the term.
+                shown = body[~np.isin(state._pos_src_idx[body], final_src)]
+                if not body.size:  # filename-only everywhere: point past the returned sources only
+                    shown = safe_union[~np.isin(state._pos_src_idx[safe_union], final_src)]
+                    if not shown.size:
+                        top_cover = top  # only returned files hold it (in their names): nothing unshown
+            in_top = int(np.unique(state._pos_src_idx[top_cover]).size) if top_cover.size else 0
+            stats[term] = (corpus, in_top, shown, set(top.tolist()))
         ordered = sorted(
             terms,
             key=lambda t: (
@@ -1037,14 +1060,14 @@ class _BinaryBM25:
             return tuple(out)
 
         unshown = {
-            t: top_sources(t) for t in selected
-            if stats[t][0] > 0 and stats[t][1] == 0
+            t: srcs for t in selected
+            if stats[t][0] > 0 and stats[t][1] == 0 and (srcs := top_sources(t))
         }
         unshown = dict(list(unshown.items())[:4])
         non_digit = {t for t in terms if not any(c.isdigit() for c in t)}
         unjoined: list[str] = []
         for term in terms:
-            if not any(c.isdigit() for c in term) or stats[term][1] <= 0:
+            if not any(c.isdigit() for c in term) or not stats[term][3]:
                 continue
             top_positions = stats[term][3]
             if top_positions and all(
@@ -2325,13 +2348,15 @@ def _bridge_facts(
     Bridge terms: up to 8
     non-query, non-stopword terms of the returned pointers that pass the Hop-2 anchor custody
     (`_select_tail_lift_hop2_anchors`: v3 `_safe_clue_term`, >= 2 independent v3-safe witnesses,
-    >= 2 bits of surprise, raw-DF boilerplate cap) plus the v3 clue + egress checks, ranked by the
-    number of safe sources holding them that no returned pointer comes from (`n_new_src >= 1`).
+    >= 2 bits of surprise, raw-DF boilerplate cap) plus the v3 clue + egress checks, kept in the
+    anchors' surprise order `(-bits, df, term)` when held by >= 1 safe source no returned pointer
+    comes from (`n_new_src >= 1`) and, on corpora with >= 12 v3-safe sources, by at most
+    `clamp(ceil(sqrt(n_safe_sources)), 6, 64)` safe sources (widespread boilerplate never leads).
 
-    Adds: per pointer in display order, the witnessed terms it holds (body or path) that no earlier
-    pointer holds. A term is witnessed iff it passes v3 clue + egress custody and its v3-safe BODY
-    postings have independent witnesses (`df_src >= 2`), so `adds` never emits a single-source
-    literal; a query term held by one source only (or only in paths) stays in `pointer_matched_terms`."""
+    Adds: per pointer in display order, the emitted non-query bridge terms it holds (body or path)
+    that no earlier pointer EMITTED (a term cut by the `_ADDS_MAX` truncation stays eligible later).
+    Bridge terms are independently witnessed (`df_src >= 2`), so `adds` never emits a single-source
+    literal, and never repeats a query term (those stay in `pointer_matched_terms`)."""
     ptrs = result.pointers
     v = int(bm25.tokenizer_version)
     if v < TOKENIZER_VERSION_V3 or int(state.tokenizer_version) < TOKENIZER_VERSION_V3:
@@ -2357,6 +2382,8 @@ def _bridge_facts(
 
     bridge: list[tuple[str, int, int]] = []
     q_tok = _query_text_terms((query_text,), v)
+    n_safe_sources = int(np.count_nonzero(src_v3_safe))
+    max_src_df = min(max(6, math.ceil(math.sqrt(n_safe_sources))), 64) if n_safe_sources >= 12 else None
     returned_src = np.unique(state._pos_src_idx[np.asarray(positions, dtype=np.int64)])
     anchors = _select_tail_lift_hop2_anchors(
         state, bm25, units, q_tok, _BRIDGE_TERMS_MAX * len(units),
@@ -2369,19 +2396,18 @@ def _bridge_facts(
         if witnesses is None:
             continue
         sources = np.unique(state._pos_src_idx[witnesses])
+        if max_src_df is not None and int(sources.size) > max_src_df:
+            continue  # corpus-relative boilerplate cap on safe-source DF
         n_new = int(np.count_nonzero(~np.isin(sources, returned_src)))
         if n_new >= 1:
             bridge.append((term, int(sources.size), n_new))
-    bridge.sort(key=lambda item: (-item[2], item[1], item[0]))
-    bridge = bridge[:_BRIDGE_TERMS_MAX]
-    # Query terms: pin-version then v3 span scrubbing, then the same custody + witness rule as bridges.
+            if len(bridge) >= _BRIDGE_TERMS_MAX:
+                break
+    # Adds: non-query bridge terms only, so `adds` never repeats a `matched` query term.
     safe_q = _scrub_secret_spans(_scrub_secret_spans(query_text, version=v), version=TOKENIZER_VERSION_V3)
-    terms = [
-        t for t in dict.fromkeys(tokenize_generic(safe_q, version=v))
-        if _keep_query_term(t, v) and not _secret_like(t, version=v) and egress_ok(t)
-        and v3_witnesses(t) is not None
-    ]
-    terms += [t for t, _, _ in bridge if t not in terms]
+    query_terms = set(q_tok) | set(tokenize_generic(safe_q, version=v))
+    query_terms.update(t for m in result.pointer_matched_terms for t in m)
+    terms = [t for t, _, _ in bridge if t not in query_terms]
     postings: list[tuple[np.ndarray, np.ndarray]] = []
     for term in terms:
         tid = bm25.lookup.get(term)
@@ -2392,8 +2418,9 @@ def _bridge_facts(
     for pos in positions:
         held = [t for t, (b_idx, p_idx) in zip(terms, postings)
                 if _sorted_contains(b_idx, pos) or _sorted_contains(p_idx, pos)]
-        adds.append(tuple(t for t in held if t not in covered)[:_ADDS_MAX])
-        covered.update(held)
+        emitted = tuple(t for t in held if t not in covered)[:_ADDS_MAX]
+        adds.append(emitted)
+        covered.update(emitted)  # a truncated term stays eligible for a later pointer
     return replace(result, bridge_terms=tuple(bridge), pointer_adds=tuple(adds))
 
 
@@ -2678,8 +2705,13 @@ def _pointer_line_facts(
     collapsed_groups: set[int] | None = None,
     query: str | None = None,
     bm25: _BinaryBM25 | None = None,
+    dense_z: np.ndarray | None = None,
 ) -> tuple[tuple[tuple[tuple[int, int], ...], ...], tuple[int, ...]]:
-    """Return primary and complementary hot bands in line order, with exact V3b fallback."""
+    """Return primary and complementary hot bands in line order, with exact V3b fallback.
+
+    `dense_z` (tail_lift with dense_weight > 0 only; None never reads dense) adds at most ONE dense
+    band per returned source: its highest non-returned span with raw dense z >= `_HOT_BAND_DENSE_Z`
+    that overlaps no chosen band, clipped to what is left of the half-file line budget."""
     _ensure_cartography(state)
     hop2_ids = hop2_ids or set()
     collapsed_groups = collapsed_groups or set()
@@ -2866,7 +2898,64 @@ def _pointer_line_facts(
         chosen = [primary_band, *extras]
         chosen.sort(key=lambda band: (int(band[0]), int(band[1])))
         all_bands.append(tuple((int(band[0]), int(band[1])) for band in chosen))
+    if dense_z is not None:
+        all_bands = _add_dense_hot_bands(
+            state, final_pos, all_bands, dense_z, source_term_facts, pos_src,
+        )
     return tuple(all_bands), tuple(indexed)
+
+
+_HOT_BAND_DENSE_Z = 2.0
+
+
+def _add_dense_hot_bands(
+    state: _EnginePinState,
+    final_pos: Sequence[int],
+    all_bands: list[tuple[tuple[int, int], ...]],
+    dense_z: np.ndarray,
+    source_term_facts: Callable[[int], tuple[np.ndarray, ...]],
+    pos_src: np.ndarray,
+) -> list[tuple[tuple[int, int], ...]]:
+    """One extra dense-only band per returned source (first pointer of that source in display order).
+
+    The half-file budget and the no-overlap rule hold FILE-WIDE: both use the merged union of the
+    bands of every returned pointer from that source, not just the pointer receiving the band."""
+    returned = {int(p) for p in final_pos}
+    done_src: set[int] = set()
+    out = list(all_bands)
+    for i, primary_pos in enumerate(final_pos):
+        bands = out[i]
+        src_idx = int(pos_src[int(primary_pos)])
+        if not bands or src_idx in done_src:
+            continue
+        done_src.add(src_idx)
+        file_bands: list[tuple[int, int]] = []
+        for a, b in sorted(
+            (int(a), int(b)) for j, p in enumerate(final_pos)
+            if int(pos_src[int(p)]) == src_idx for a, b in out[j]
+        ):
+            if file_bands and a <= file_bands[-1][1] + 1:
+                file_bands[-1] = (file_bands[-1][0], max(file_bands[-1][1], b))
+            else:
+                file_bands.append((a, b))
+        left = int(state._src_max_line[src_idx]) // 2 - sum(b - a + 1 for a, b in file_bands)
+        if left <= 0:
+            continue
+        positions, ls_arr, le_arr, valid_arr = source_term_facts(src_idx)[:4]
+        best: tuple[float, int, int] | None = None
+        for j in np.flatnonzero(valid_arr & state._pos_safe_mask[positions]):
+            pos_j, ls, le = int(positions[j]), int(ls_arr[j]), int(le_arr[j])
+            z = float(dense_z[pos_j])
+            if pos_j in returned or z < _HOT_BAND_DENSE_Z or any(ls <= b and le >= a for a, b in file_bands):
+                continue
+            if best is None or (-z, ls, le) < (-best[0], best[1], best[2]):
+                best = (z, ls, le)
+        if best is None:
+            continue
+        _z, ls, le = best
+        le = min(le, ls + min(left, _HOT_BAND_MAX_LINES) - 1)
+        out[i] = tuple(sorted((*bands, (ls, le))))
+    return out
 
 
 def merge_two_hop(
@@ -4671,11 +4760,17 @@ class Atlas:
         if fusion_mode not in ("rrf", "tail_lift"):
             raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf' or 'tail_lift'")
         tail_lift = fusion_mode == "tail_lift"
+        if dense_weight is not None and (
+            isinstance(dense_weight, bool) or not math.isfinite(float(dense_weight)) or float(dense_weight) < 0.0
+        ):
+            raise ValueError("dense_weight must be a finite number >= 0")
         lam = 0.0 if lexical_only else float(dense_weight)
         if not tail_lift and lam != 1.0 and not lexical_only:
             raise ValueError("dense_weight applies to fusion_mode='tail_lift' only")
         legacy_lex = lexical_only and not tail_lift  # rank-RRF binary-BM25 control
         dense_on = lam > 0.0 if tail_lift else not lexical_only
+        if tail_lift and dense_on and not hybrid_bm25:
+            raise ValueError("fusion_mode='tail_lift' with dense_weight > 0 requires hybrid_bm25=True")
         lex_on = hybrid_bm25 or (tail_lift and not dense_on)
         if not dense_on and csr_tail:
             raise ValueError("csr_tail is not supported in lexical_only mode")
@@ -4772,6 +4867,7 @@ class Atlas:
         lexical_scores: list[np.ndarray] = []
         floor = float(orient_kw.get("empty_seed_floor", 0.0))
         cad21_zd_all: np.ndarray | None = None
+        tl_dense_z: np.ndarray | None = None  # tail_lift lam > 0 only: max raw per-facet dense z (hot_bands)
         rsj_unit = max(math.log(float(state.n_active) + 1.0), 1.0)
 
         def lexical_base(text: str, ranked: Sequence[int], raw_scores: np.ndarray) -> OrientationResult:
@@ -4840,6 +4936,7 @@ class Atlas:
                     d_mean = float(dense_all.mean()) if dense_all.size else 0.0
                     d_std = max(float(dense_all.std()), 1e-6) if dense_all.size else 1.0
                     z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
+                    tl_dense_z = z_dense if tl_dense_z is None else np.maximum(tl_dense_z, z_dense)
                     if lam != 1.0:
                         z_dense = lam * z_dense
                     if i == 0:
@@ -6162,6 +6259,7 @@ class Atlas:
                     lane_score_arr[pos_u] = float(total.get(u, 0.0))
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
             query, final_pos, state, score_arr=occ_fused_total if tail_lift else lane_score_arr,
+            body_only=tail_lift,
         )
         query_text = " ".join((query, *subqueries))
         zero_hit_terms, matched_terms_list = bm25.query_match_facts(
@@ -6179,6 +6277,7 @@ class Atlas:
             hop2_scores=h2_fused if tail_lift else h2_score_arr,
             collapsed_groups=collapsed_groups,
             query=query_text, bm25=bm25,
+            dense_z=tl_dense_z if tail_lift and dense_on else None,
         )
         # Legacy extra-span view remains available; compact MCP emits the merged hot bands below.
         by_src_cand: dict[str, list[int]] = defaultdict(list)
@@ -6387,7 +6486,8 @@ class Atlas:
         tail_lift evidence set (see `_evidence_once`); False restores the pooled fill exactly.
 
         `dense_weight` (tail_lift evidence sets only; default 1.0, `lexical_only` = 0.0) scales the
-        dense lane of the ONE tail_lift path. At 0.0 the call is dense-blind: no query encode, no
+        dense lane of the ONE tail_lift path; any weight > 0 requires `hybrid_bm25` (fail-closed, never a
+        silent BM25F drop). At 0.0 the call is dense-blind: no query encode, no
         z_matrix read, and `sig_2hop` runs a purely lexical Hop-2. tail_lift evidence results also carry
         `bridge_terms` and `pointer_adds` (see `_bridge_facts`).
         `result.loaded_manifest_sha256` carries the accepted pin's manifest identity (not in to_dict()).
@@ -6414,6 +6514,10 @@ class Atlas:
             raise ValueError(
                 "lexical_only=True cannot combine with deep or csr_tail, nor with sig_2hop outside fusion_mode='tail_lift'"
             )
+        if dense_weight is not None and (
+            isinstance(dense_weight, bool) or not math.isfinite(float(dense_weight)) or float(dense_weight) < 0.0
+        ):
+            raise ValueError("dense_weight must be a finite number >= 0")
         if dense_weight is not None:
             if not tail_lift:
                 raise ValueError("dense_weight requires evidence_set=True and fusion_mode='tail_lift'")
@@ -6423,6 +6527,9 @@ class Atlas:
                 raise ValueError("lexical_only=True fixes dense_weight=0.0")
         lam = 0.0 if lexical_only else (1.0 if dense_weight is None else float(dense_weight))
         dense_blind = lexical_only or (tail_lift and lam == 0.0)
+        if tail_lift and not dense_blind and not hybrid_bm25:
+            # Fail closed: a dense tail_lift lane never silently drops BM25F (lam == 0 keeps it on).
+            raise ValueError("fusion_mode='tail_lift' with dense_weight > 0 requires hybrid_bm25=True")
         if dense_blind and csr_tail:
             raise ValueError("csr_tail needs the dense lane (dense_weight > 0)")
         if deep and sig_2hop:
