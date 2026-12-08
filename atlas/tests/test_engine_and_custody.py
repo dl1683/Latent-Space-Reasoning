@@ -6242,3 +6242,172 @@ class V4aCommit21Tests(unittest.TestCase):
             with self.subTest(bad=bad, entry="orient"), self.assertRaises(ValueError):
                 atlas.orient(_C23_QUERY, k=2, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
                              dense_weight=bad)
+
+
+# Commit 3.0 monotonic path credential withholding. `_C30_LEGACY_ASSIGN_RE` is a LITERAL copy of the
+# 76f48499 per-component path assignment matcher (never imported, so the oracle is not tautological).
+_C30_LEGACY_ASSIGN_RE = __import__("re").compile(
+    r"(?<![A-Za-z0-9])(?:api[_-]?key[A-Za-z0-9_\-]{0,64}|(?:secret|passw(?:or)?d|token)(?:[_-][A-Za-z0-9_\-]{0,64})?)"
+    r"[\"']?[ \t]{0,4}[=:][ \t]{0,4}[^\s=:]",
+    __import__("re").IGNORECASE,
+)
+# (path, canary): each canary is an ordinary word the 76f48499 writer left visible in the path.
+_C30_SECRET_PATHS = (
+    ("cfg/password=" + " " * 8 + "orchardlantern.md", "orchardlantern"),
+    ("cfg/password:" + " " * 64 + "meadowbriar.md", "meadowbriar"),
+    ("cfg/api_key=" + " " * 200 + "copperheron.md", "copperheron"),
+    ("cfg/secret=" + "\t" * 8 + "willowtorch.md", "willowtorch"),
+    ("cfg/passwd" + " " * 8 + "= harborquill.md", "harborquill"),
+    ("cfg/token= lindenspire.md", "lindenspire"),
+    ("configs/password=/basaltcove/val.md", "basaltcove"),
+    ("configs/password=secret/thistlemoor.txt", "thistlemoor"),
+    ("vault/api_key=abc/fernwhistle.md", "fernwhistle"),
+)
+_C30_BENIGN_PATHS = (
+    "docs/auth/overview.md", "posts/password_guide.md", "src/auth/api_key_loader.py", "secret/notes.md",
+    "token/readme.md", "docs/token_bucket.md", "cfg/routing_notes.md", "win\\secret\\notes.md",
+    "docs/token/=guide.md", "https://example.org/token/:guide.md",
+)
+_C30_CANARIES = tuple(c for _, c in _C30_SECRET_PATHS)
+
+
+def _c30_legacy_writer():
+    """Context manager: path custody exactly as the 76f48499 writer shipped it (the whole-path
+    assignment pass off), with the `redact_path_v3` cache cleared on entry and exit."""
+    import contextlib
+    import re
+
+    from atlas import chunk
+
+    @contextlib.contextmanager
+    def ctx():
+        chunk.redact_path_v3.cache_clear()
+        try:
+            with patch.object(chunk, "_PATH_ASSIGN_TAIL_RE_V3", re.compile(r"(?!)")):
+                yield
+        finally:
+            chunk.redact_path_v3.cache_clear()
+
+    return ctx()
+
+
+class V4aCommit30PathWithholdingTests(unittest.TestCase):
+    """Commit 3.0: path credential assignments are withheld for any padding, Unicode whitespace, or
+    value crossing `/` / `\\`, every later component is blanked, and the rule is a strict superset of
+    the 76f48499 writer's (a reader upgrade never exposes a source_id an earlier writer withheld)."""
+
+    def test_aligned_padded_and_cross_separator_assignments_withheld(self) -> None:
+        from atlas.chunk import is_secret_path_v3, redact_path_v3
+        from atlas.engine import _secret_like_path
+
+        with _c30_legacy_writer():  # precondition: every fixture except the last two leaked at 76f48499
+            leaked = [p for p, c in _C30_SECRET_PATHS if c in redact_path_v3(p)]
+        self.assertEqual(leaked, [p for p, _ in _C30_SECRET_PATHS])
+        for path, canary in _C30_SECRET_PATHS:
+            with self.subTest(path=path):
+                red = redact_path_v3(path)
+                self.assertTrue(is_secret_path_v3(path))
+                self.assertTrue(_secret_like_path(path, version=3))
+                self.assertEqual(len(red), len(path))
+                self.assertNotIn(canary, red)
+                self.assertEqual(red.strip(" /\\"), path.split("/", 1)[0])  # only the leading folder survives
+        for path in (*_C30_BENIGN_PATHS, *_C14_BENIGN_PATHS):
+            with self.subTest(benign=path):
+                self.assertFalse(is_secret_path_v3(path))
+                self.assertEqual(redact_path_v3(path), path)
+                self.assertFalse(_secret_like_path(path, version=3))
+
+    def test_path_rule_withholds_every_same_line_assignment_the_body_rule_drops(self) -> None:
+        from atlas.chunk import is_secret_path_v3, redact_text_v3
+
+        for key in ("password", "api_key", "secret", "client_secret"):
+            for pre in ("", " ", "\t" * 4):
+                for post in (0, 1, 4, 5, 8, 64, 200, 256):
+                    for delim in ("=", ":"):
+                        a = f"{key}{pre}{delim}{' ' * post}orchardvalue"
+                        if "orchardvalue" in redact_text_v3(a):
+                            continue
+                        with self.subTest(key=key, pre=len(pre), post=post, delim=delim):
+                            self.assertTrue(is_secret_path_v3(f"cfg/{a}.md"))
+
+    def test_withholding_is_monotonic_over_the_76f48499_writer(self) -> None:
+        import itertools
+
+        from atlas.chunk import _PATH_PARTS_RE, redact_path_v3
+
+        keys = ("api_key", "APIKEY_prod", "secret", "client_secret", "password", "passwd", "access_token")
+        grid = [
+            f"{head}{k}{q}{ws * pre}{d}{ws * post}{v}{tail}"
+            for k, q, ws, pre, d, post, v, (head, tail) in itertools.product(
+                keys, ("", '"'), (" ", "\t"), (0, 4, 5, 300), ("=", ":"), (0, 4, 5, 64, 300),
+                ("hunterword", "", "/x", "=v"), (("cfg/", ".md"), ("", "/a/b.md")))
+        ]
+        paths = [*grid, *(p for p, _ in _C30_SECRET_PATHS), *_C30_BENIGN_PATHS, *_C14_BENIGN_PATHS,
+                 *_C14_SECRET_PATHS, *_C11_PAN_PATHS, "keys/xoxb-1234567890-abcdef.txt"]
+        with _c30_legacy_writer():
+            old = {p: redact_path_v3(p) for p in paths}
+        added = 0
+        for p in paths:
+            new = redact_path_v3(p)
+            old_blank = {i for i, (a, b) in enumerate(zip(p, old[p])) if a != b}
+            new_blank = {i for i, (a, b) in enumerate(zip(p, new)) if a != b}
+            self.assertLessEqual(old_blank, new_blank, p)  # every char the old writer blanked stays blanked
+            comps = _PATH_PARTS_RE.split(p)[0::2]
+            for comp in comps:  # literal legacy oracle: an old assignment component is withheld now
+                if _C30_LEGACY_ASSIGN_RE.search(comp) is not None:
+                    self.assertNotIn(comp, new.split("/"), p)
+            if old[p] == p:
+                added += new != p
+            if p in _C30_BENIGN_PATHS or p in _C14_BENIGN_PATHS:
+                self.assertEqual((old[p], new), (p, p))  # ordinary paths stay allowed under both
+        self.assertGreater(added, 1000)  # the tightened cases are real, not vacuous
+
+    def _sources(self) -> list[tuple[str, bytes]]:
+        shared = b"kestrel routing ledger quorum notes\nshared beacon orchard\n"
+        srcs = [(p, shared if i == 0 else f"kestrel routing ledger quorum entry{chr(97 + i)}\n".encode())
+                for i, (p, _) in enumerate(_C30_SECRET_PATHS)]
+        srcs += [("docs/auth/overview.md", shared),  # exact-SHA alias of the first secret path
+                 ("cfg/routing_notes.md", b"kestrel routing ledger quorum folder sibling\n"),
+                 ("posts/password_guide.md", b"kestrel routing ledger quorum guide\n")]
+        return srcs
+
+    def _assert_withheld_everywhere(self, atlas: Atlas, where: str) -> None:
+        from atlas.mcp_orient import OrientServer
+
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        bm25._ensure_path_index(state)
+        terms = [*bm25.path_postings, *bm25.path_src_df]
+        self.assertEqual([c for c in _C30_CANARIES if any(c in t for t in terms)], [], where)
+        self.assertFalse(any(s for s, _ in _C30_SECRET_PATHS if s in state._src_names
+                             and state._src_safe_mask[state._src_names.index(s)]), where)
+        q = "kestrel routing ledger quorum"
+        modes = ({}, {"evidence_set": True}, {"evidence_set": True, "lexical_only": True},
+                 {"evidence_set": True, "fusion_mode": "tail_lift", "max_per_source": 1, "hybrid_bm25": True})
+        for kw in modes:
+            res = atlas.orient(q, k=16, **kw)
+            got = {p.source_id for p in res.pointers}
+            self.assertEqual(got & {p for p, _ in _C30_SECRET_PATHS}, set(), (where, kw))
+            self.assertIn("docs/auth/overview.md", got, (where, kw))  # the safe SHA alias egresses
+            dumped = json.dumps(res.to_dict()) + res.orientation_text
+            self.assertEqual([c for c in _C30_CANARIES if c in dumped], [], (where, kw))
+        wire = json.dumps(OrientServer(atlas).call_orient({"query": q}))
+        self.assertEqual([c for c in _C30_CANARIES if c in wire], [], where)
+        self.assertIn("docs/auth/overview.md", wire, where)
+
+    def test_new_writer_withholds_on_every_surface(self) -> None:
+        for op, enc, snap in _v4a_build_and_maintain(self._sources(), _v3e_sources(), {}):
+            with self.subTest(op=op):
+                self.assertEqual([c for c in _C30_CANARIES if any(c in t for t in enc.unit_inputs)], [])
+                self.assertTrue(any(t.startswith("docs/auth/overview.md\n") for t in enc.unit_inputs))
+                self._assert_withheld_everywhere(Atlas(snap, HashingEncoder(dim=64)), op)
+
+    def test_reader_upgrade_withholds_what_an_old_writer_indexed(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            with _c30_legacy_writer():
+                enc = _SpyEncoder()
+                snap = AtlasSnapshot.build_from_sources([*self._sources(), *_v3e_sources()], enc, tokenizer_version=3)
+                # precondition: the old writer put the canaries into the dense path prefix
+                self.assertTrue(all(any(c in t for t in enc.unit_inputs) for c in _C30_CANARIES[:-2]))
+                Atlas(snap, HashingEncoder(dim=64)).save(Path(d) / "old")
+            self._assert_withheld_everywhere(Atlas.load(Path(d) / "old", HashingEncoder(dim=64)), "upgraded reader")

@@ -745,7 +745,8 @@ def redact_source_bytes_v3(raw: bytes) -> tuple[bytes, tuple[tuple[int, int], ..
 
 # v3 PATH custody (source_ids). The body rules misfire on file names (accession numbers, timestamps,
 # ticket ids, git SHAs and UUIDs are not credentials), so a path is judged per component (split on
-# `/` and `\`). A component is withheld WHOLE (blanked to spaces, same length) only when it carries
+# `/` and `\`), plus ONE whole-path credential-assignment pass (`_PATH_ASSIGN_TAIL_RE_V3`, below).
+# A component is withheld WHOLE (blanked to spaces, same length) only when it carries
 # an explicit credential shape: the v2 prefix matcher, the provider shapes below (path-only, so body
 # redaction is unchanged), a credential assignment, a PEM header, a 4-4-4-4 / 4-6-5 digit run joined
 # by `-` / `_` / `.` / spaces that is not all calendar years nor led by a `YYYY` + `MMDD` stamp, a
@@ -761,6 +762,20 @@ _PATH_CRED_RE_V3 = re.compile(
 _PATH_ASSIGN_RE_V3 = re.compile(
     r"(?<![A-Za-z0-9])(?:api[_-]?key[A-Za-z0-9_\-]{0,64}|(?:secret|passw(?:or)?d|token)(?:[_-][A-Za-z0-9_\-]{0,64})?)"
     r"[\"']?[ \t]{0,4}[=:][ \t]{0,4}[^\s=:]",
+    re.IGNORECASE,
+)
+# Whole-path assignment pass (fails closed): a credential key, then any run (unbounded, possessive)
+# of whitespace (Unicode included) or quotes within the same component, then `=` / `:`. No value is
+# required: in a path the value's extent is ambiguous. It may be padded past any fixed gap
+# (`password=        v`, a superset of the body rule's same-line `[ \t]{0,256}`), empty, or
+# continue across `/` / `\` (`password=/secret/val`, base64 `api_key=abc/def`). Path separators are
+# NOT matched before `=` / `:`, so benign paths like `docs/token/=guide.md` stay visible. On a hit
+# the key's component and EVERY later component are blanked. Every `_PATH_ASSIGN_RE_V3` match is
+# also a match here, so the rule only ever ADDS withheld paths and blanked chars to what the
+# 76f48499 v3 writer withheld: upgrading a reader never exposes a source_id an earlier writer withheld.
+_PATH_ASSIGN_TAIL_RE_V3 = re.compile(
+    r"(?<![A-Za-z0-9])(?:api[_-]?key[A-Za-z0-9_\-]{0,64}|(?:secret|passw(?:or)?d|token)(?:[_-][A-Za-z0-9_\-]{0,64})?)"
+    r"[\s\"']*+[=:]",
     re.IGNORECASE,
 )
 _PATH_NUM_RUN_RE_V3 = re.compile(r"[0-9]+(?:[ \t\-_.]+[0-9]+)*")
@@ -822,10 +837,19 @@ def _secret_path_component_v3(comp: str) -> bool:
 @functools.lru_cache(maxsize=1 << 16)
 def redact_path_v3(source_id: str) -> str:
     """v3 path custody redaction (see `_secret_path_component_v3`): every credential-bearing path
-    component becomes spaces (same length); separators and benign components are kept verbatim.
+    component becomes spaces (same length), as does every component after a credential-assignment key
+    (`_PATH_ASSIGN_TAIL_RE_V3`); separators and benign components are kept verbatim.
     The ONE path view v3 ingest encodes and indexes."""
     parts = _PATH_PARTS_RE.split(source_id)  # components at even indices, separators at odd
     hit = [i % 2 == 0 and _secret_path_component_v3(p) for i, p in enumerate(parts)]
+    tail = _PATH_ASSIGN_TAIL_RE_V3.search(source_id)
+    if tail is not None:  # blank the key's component through the end of the path
+        end = 0
+        for i, p in enumerate(parts):
+            end += len(p)
+            if i % 2 == 0 and end > tail.start():
+                hit[i::2] = [True] * len(hit[i::2])
+                break
     if not any(hit):
         return source_id
     return "".join(" " * len(p) if h else p for p, h in zip(parts, hit))
