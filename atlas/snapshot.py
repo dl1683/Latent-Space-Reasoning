@@ -45,6 +45,8 @@ from .chunk import (
     _check_tokenizer_version,
     _is_link_or_junction,
     chunk_bytes,
+    has_secret_prefix_v2,
+    is_secret_path_v3,
     redact_path_v3,
     redact_source_bytes_v3,
     tokenize_generic,
@@ -616,6 +618,11 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
 # ----------------------------------------------------------------------
 
 _LINE_DIGEST_BYTES = 16
+# Line fingerprints hash v3-REDACTED bytes (same length, LF offsets preserved 1-to-1), never raw
+# bytes; manifests without `line_hash_version` carry legacy raw digests (version 1), which are never
+# compared against redacted ones nor re-saved. Withheld paths (`is_withheld_path`) keep no digests.
+_LINE_HASH_VERSION_REDACTED = 2
+_NUL_RUN_RE = re.compile(rb"\x00*")
 # Transaction-wide delta budget: past either bound, further edited sources in the same
 # maintain() degrade to delta_status="unknown" (never a stalled maintenance call).
 _MYERS_TXN_MAX_SOURCES = 500
@@ -635,6 +642,70 @@ def _line_hashes_lf(raw: bytes) -> tuple[bytes, ...]:
     if parts[-1]:
         lines.append(parts[-1])
     return tuple(hashlib.blake2b(line, digest_size=_LINE_DIGEST_BYTES).digest() for line in lines)
+
+
+def is_withheld_path(source_id: str) -> bool:
+    """THE path-custody rule for every lineage: v2 credential shape on any path segment OR v3 redaction.
+
+    Serving (`engine._is_public_secret_path`) and persistence (line digests, census edit provenance)
+    share this one predicate, so no path withheld from egress keeps a fingerprint or edit history."""
+    return is_secret_path_v3(source_id) or any(
+        has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower())
+    )
+
+
+def _scrub_secret_census(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Reset edit-provenance fields for withheld secret-path entries; internal custody fields stay intact."""
+    first_v = entry.get("first_observed_v")
+    return {
+        **entry,
+        "last_content_change_v": first_v,
+        "revision_count": 0,
+        "delta_status": "unknown" if first_v is None else "initial",
+        "changed_line_intervals": (),
+    }
+
+
+def _parse_line_hash_version(raw: Any) -> int:
+    """Validate `line_hash_version`: accepts integer 1 (legacy raw) or 2 (redacted); rejects all else."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > _LINE_HASH_VERSION_REDACTED:
+        raise ValueError(f"Unsupported line_hash_version={raw!r} (expected 1..{_LINE_HASH_VERSION_REDACTED})")
+    return raw
+
+
+def _redacted_line_hashes(raw: bytes) -> tuple[bytes, ...]:
+    """`_line_hashes_lf` over v3-redacted bytes with each dropped interval collapsed to a fixed
+    length-independent sentinel (`\\n` is never dropped), so rotating a secret—including to a
+    different byte length—never changes a line digest (version 2).
+
+    The redactor fills dropped chars with NUL before diffing, so a raw NUL inside (or at the edge
+    of) a credential is invisible to its mask and splits one redaction into several intervals. Every
+    NUL run touching a dropped interval is therefore absorbed into it (NUL is never `\\n`, so line
+    coordinates never move) and touching intervals coalesce: a secret's digest never depends on
+    where, or whether, it contains NUL bytes."""
+    if not raw:
+        return ()
+    redacted, intervals = redact_source_bytes_v3(raw)
+    if not intervals:
+        return _line_hashes_lf(redacted.replace(b"\x00", b"\x00\x00"))
+    merged: list[list[int]] = []
+    for a, b in intervals:
+        lo = merged[-1][1] if merged else 0
+        gap = redacted[lo:a]
+        a -= len(gap) - len(gap.rstrip(b"\x00"))  # the gaps are disjoint: O(len(raw)) in total
+        b = _NUL_RUN_RE.match(redacted, b).end()
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    parts: list[bytes] = []
+    pos = 0
+    for a, b in merged:
+        parts.append(redacted[pos:a].replace(b"\x00", b"\x00\x00"))
+        parts.append(b"\x00R")
+        pos = b
+    parts.append(redacted[pos:].replace(b"\x00", b"\x00\x00"))
+    return _line_hashes_lf(b"".join(parts))
 
 
 def _bounded_myers_changed_intervals(
@@ -1080,6 +1151,9 @@ class AtlasSnapshot:
 
         # Live drift diagnostics (additive sum of raw endpoint-local x_i)
         self._live_x_sum: np.ndarray = np.zeros(self.dim, dtype=np.float64)
+        # INT8 raw rows built/quantized in-process are canonical by construction; a lazy FORMAT_V4
+        # load clears this until `_ensure_raw_q8_validated` has scanned every raw row once.
+        self._raw_q8_validated: bool = True
         self._retired_in_epoch: int = 0
 
         # Columnar unit table (append-only unit_ids; retired units masked inactive)
@@ -1201,14 +1275,33 @@ class AtlasSnapshot:
         adir = self.__dict__.get("_line_hashes_file")
         if adir is None:
             return {}
+        if _parse_line_hash_version(self.__dict__.get("_line_hashes_file_version", 1)) < _LINE_HASH_VERSION_REDACTED:
+            return {}  # legacy raw digests: never compared with redacted ones (edits report "unknown")
         try:
             off = np.load(adir / "line_hash_off.npy", allow_pickle=False)
             digests = np.load(adir / "line_hashes.npy", allow_pickle=False)
         except FileNotFoundError:
-            return {}
+            if not adir.exists():  # whole set pruned past its grace window
+                return {}
+            raise ValueError(f"incomplete line-hash sidecar in {adir.name} "
+                             "(line_hash_off.npy and line_hashes.npy must both exist)") from None
+        sources = tuple(self.__dict__.get("_line_hashes_sources", ()))
+        if len(set(sources)) != len(sources):
+            raise ValueError("line_hash_sources contains duplicate source ids")
+        if off.dtype != np.int64 or off.shape != (len(sources) + 1,):
+            raise ValueError(f"line_hash_off must be int64 of shape ({len(sources) + 1},) "
+                             f"(got {off.dtype} {off.shape})")
+        if int(off[0]) != 0 or not np.all(off[1:] >= off[:-1]):
+            raise ValueError("line_hash_off must start at 0 and be non-decreasing")
+        if digests.dtype != np.uint8 or digests.ndim != 2 or digests.shape[1] != _LINE_DIGEST_BYTES:
+            raise ValueError(f"line_hashes must be uint8 of shape (N, {_LINE_DIGEST_BYTES}) "
+                             f"(got {digests.dtype} {digests.shape})")
+        if int(off[-1]) != int(digests.shape[0]):
+            raise ValueError(f"line_hash_off[-1]={int(off[-1])} != {int(digests.shape[0])} digest rows")
         return {
             str(sid): tuple(bytes(r) for r in digests[int(off[i]) : int(off[i + 1])])
-            for i, sid in enumerate(self.__dict__.get("_line_hashes_sources", ()))
+            for i, sid in enumerate(sources)
+            if not is_withheld_path(str(sid))
         }
 
     def active_source_ids(self) -> set[str]:
@@ -1286,6 +1379,30 @@ class AtlasSnapshot:
         for a in range(0, ids.shape[0], _DECODE_CHUNK_ROWS):
             total += np.sum(self._decode_x_rows(ids[a : a + _DECODE_CHUNK_ROWS]), axis=0, dtype=np.float64)
         return total
+
+    def _ensure_raw_q8_validated(self) -> None:
+        """Once per lazily loaded FORMAT_V4 instance, before any write path (maintain / whitening /
+        save): validate EVERY raw INT8 row `0.._n` (tombstones and retired rows included) in bounded
+        4096-row chunks, and check the persisted `_live_x_sum` against the canonical float64 sum of
+        the active rows. Raises ValueError on corrupt codes or a rigged sum; the flag is set only on
+        full success. Read-only serving never calls this (no raw_x_q8 scan)."""
+        if not (self._is_q8 and self.dense_loaded) or self.__dict__.get("_raw_q8_validated", True):
+            return
+        n, active = self._n, self._active
+        total = np.zeros(self.dim, dtype=np.float64)
+        for a in range(0, n, _DECODE_CHUNK_ROWS):
+            b = min(a + _DECODE_CHUNK_ROWS, n)
+            q, inv = np.asarray(self._X[a:b]), np.asarray(self._X_inv[a:b])
+            validate_unit_int8_chunk(q, inv)
+            act = np.asarray(active[a:b], dtype=bool)
+            if act.any():
+                total += np.sum(dequantize_unit_int8(q[act], inv[act], dtype=np.float64), axis=0, dtype=np.float64)
+        tol = max(1e-4, 1e-5 * self._n_active)
+        err = float(np.linalg.norm(total - np.asarray(self._live_x_sum, dtype=np.float64))) if self.dim else 0.0
+        if not err <= tol:
+            raise ValueError(f"{FORMAT_V4} live_x_sum does not match the active raw rows "
+                             f"(l2 err={err:.3g} > {tol:.3g}; corrupt or rigged)")
+        self.__dict__["_raw_q8_validated"] = True
 
     @property
     def _mv_q(self) -> _RaggedView:
@@ -1521,6 +1638,9 @@ class AtlasSnapshot:
             self._X.setflags(write=False)
             if self._X_inv is not None:
                 self._X_inv.setflags(write=False)
+            self._Zb.setflags(write=False)
+            if self.__dict__.get("_Zb_inv") is not None:
+                self._Zb_inv.setflags(write=False)
             self._shared = set(_COW_FIELDS)
             self._plist_shared = True
             self._owned_terms = set()
@@ -2155,7 +2275,8 @@ class AtlasSnapshot:
                 snap.next_occurrence_id, v, v, hashlib.sha256(data).hexdigest(), len(data),
                 units_per_source.get(sid, 0), 0, "initial",
             )
-            snap._active_line_hashes[sid] = _line_hashes_lf(data)
+            if not is_withheld_path(sid):  # a withheld path keeps no line digests at all
+                snap._active_line_hashes[sid] = _redacted_line_hashes(data)
             snap.next_occurrence_id += 1
         return snap
 
@@ -2342,6 +2463,7 @@ class AtlasSnapshot:
         if not self.dense_loaded:
             raise ValueError("apply_whitening: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         with self._lock:
+            self._ensure_raw_q8_validated()
             candidate = self._fork_mutable()
             candidate.whiten = True
             candidate.whiten_shrinkage = shrinkage
@@ -2374,6 +2496,7 @@ class AtlasSnapshot:
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
         with self._lock:
+            self._ensure_raw_q8_validated()  # persist the clean-scan flag even if maintenance is a no-op
             candidate = self._fork_mutable()
             report = candidate._maintain_in_place(
                 add_or_edit_sources=add_or_edit_sources,
@@ -2411,6 +2534,7 @@ class AtlasSnapshot:
         """Apply maintenance to a private candidate; callers own rollback."""
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        self._ensure_raw_q8_validated()  # never extend a lazily loaded, unscanned INT8 raw column
         # The in-memory state no longer IS the loaded manifest; save() re-stamps the committed digest.
         self._loaded_manifest_sha256 = ""
         add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in add_or_edit_sources))
@@ -2645,13 +2769,17 @@ class AtlasSnapshot:
         items = [(sid, bytes(data)) for sid, data in add_or_edit_sources] + [(sid, b"") for sid in empty_ids]
         for sid, data in items:
             sha = hashlib.sha256(data).hexdigest()
-            lines = _line_hashes_lf(data)
+            # Secret paths keep no digests and no edit-provenance side channels (raw sha stays
+            # internal custody only); every other source fingerprints its v3-redacted bytes.
+            secret = is_withheld_path(sid)
+            lines = () if secret else _redacted_line_hashes(data)
             n_units = int(units_per_source.get(sid, 0))
             prev = census.get(sid)
             indexed = bool(s2u.get(sid))
             if prev is None and not indexed:  # fresh appearance (or re-add after withdrawal)
                 updates[sid] = _census_entry(occ, next_v, next_v, sha, len(data), n_units, 0, "initial")
-                line_updates[sid] = lines
+                if not secret:
+                    line_updates[sid] = lines
                 occ += 1
                 continue
             if prev is None:  # indexed but untracked: should not survive backfill, stay honest anyway
@@ -2663,11 +2791,19 @@ class AtlasSnapshot:
                 same = bool(data) and indexed and int(prev["byte_len"]) == len(data) and (
                     self._ver_names[int(self._p_ver[s2u[sid][0]])] == sha[:16]
                 )
+            # A secret path's edit, or a benign source whose redacted lines are unchanged (secret-only
+            # rotation), records the new raw sha but never bumps revision / last change / intervals.
+            if not same and (secret or (prev["content_sha256"] and sid in fingerprints()
+                                        and fingerprints()[sid] == lines)):
+                base_entry = _scrub_secret_census(prev) if secret else prev
+                updates[sid] = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
+                continue
             if same:
-                entry = {**prev, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
+                base_entry = _scrub_secret_census(prev) if secret else prev
+                entry = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
                 if entry != census.get(sid):
                     updates[sid] = entry
-                if fingerprints().get(sid) != lines:
+                if not secret and fingerprints().get(sid) != lines:
                     line_updates[sid] = lines
                 continue
             if not data:
@@ -2767,7 +2903,7 @@ class AtlasSnapshot:
         if self._is_q8:
             X_act = self._decode_x_rows(active_arr)  # canonical float64 X_hat (validated)
             self._fit_epoch_center(X_act)
-            self._live_x_sum = self._recompute_live_x_sum(active_arr)
+            self._live_x_sum = np.sum(X_act, axis=0, dtype=np.float64)  # reuse: no second decode
         else:
             X_act = np.asarray(self._X[active_arr], dtype=np.float32)
             self._fit_epoch_center(X_act)
@@ -2903,6 +3039,7 @@ class AtlasSnapshot:
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            self._ensure_raw_q8_validated()  # never re-publish unscanned INT8 raw rows / live sum
             n = self._n
             n_vocab, n_src, n_ver = self._name_table_lens()
             vocab = self._vocab[:n_vocab]  # private copy; extended locally if needed
@@ -2977,7 +3114,9 @@ class AtlasSnapshot:
                     "z_epoch_q8": self._Zb[:n],
                     "z_epoch_inv": self._Zb_inv[:n],
                     # Persisted so a read-only V4 load never decodes (scans) raw_x_q8.
-                    "live_x_sum": np.asarray(self._live_x_sum, dtype=np.float64).reshape(self.dim),
+                    # Exact zeros for an empty active set (withdraw-all leaves float64 residue).
+                    "live_x_sum": (np.asarray(self._live_x_sum, dtype=np.float64).reshape(self.dim)
+                                   if self._n_active else np.zeros(self.dim, dtype=np.float64)),
                 }
             else:
                 dense_cols = {"raw_x": self._X[:n], "z_epoch": self._Zb[:n]}
@@ -3017,8 +3156,9 @@ class AtlasSnapshot:
                 )
             if self.whiten_w0 is not None:
                 arrays["whiten_w0"] = np.asarray(self.whiten_w0, dtype=np.float32)
-            # Active-only line fingerprints (never predecessor text or withdrawn sources).
-            line_sources = sorted(self._active_line_hashes)
+            # Active-only redacted line fingerprints (never predecessor text, withdrawn sources, or
+            # secret paths -- even ones carried in from an older sidecar).
+            line_sources = sorted(sid for sid in self._active_line_hashes if not is_withheld_path(sid))
             line_rows = [self._active_line_hashes[sid] for sid in line_sources]
             line_off = np.zeros(len(line_sources) + 1, dtype=np.int64)
             np.cumsum([len(r) for r in line_rows], out=line_off[1:])
@@ -3051,11 +3191,15 @@ class AtlasSnapshot:
                 "provenance_schema": int(self.provenance_schema),
                 "next_occurrence_id": int(self.next_occurrence_id),
                 "source_census": {
-                    sid: {**e, "changed_line_intervals": [list(iv) for iv in e["changed_line_intervals"]]}
+                    sid: {
+                        **(_scrub_secret_census(e) if is_withheld_path(sid) else e),
+                        "changed_line_intervals": [] if is_withheld_path(sid) else [list(iv) for iv in e["changed_line_intervals"]],
+                    }
                     for sid, e in sorted(self.source_census.items())
                 },
                 "retired_occurrences": [[int(o), int(v)] for o, v in self.retired_occurrences],
                 "line_hash_sources": line_sources,
+                "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
             final = out / "manifest.json"
             # One writer per directory across threads and processes: column write, manifest
@@ -3301,6 +3445,15 @@ class AtlasSnapshot:
             not isinstance(meta.get("arrays_dir"), str) or _V3_ARRAYS_DIR_RE.fullmatch(meta["arrays_dir"]) is None
         ):
             raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
+        # Any explicit line_hash_version is validated here, independent of sidecar presence.
+        lh_version = _parse_line_hash_version(meta.get("line_hash_version", 1))
+        lh_sources = meta.get("line_hash_sources")
+        if "line_hash_sources" in meta and not (
+            isinstance(lh_sources, list) and all(isinstance(s, str) for s in lh_sources)
+        ):
+            raise ValueError("line_hash_sources must be a list of source-id strings")
+        if lh_version >= _LINE_HASH_VERSION_REDACTED and "line_hash_sources" not in meta:
+            raise ValueError(f"line_hash_version={lh_version} manifest is missing line_hash_sources")
         snap = cls(
             dim=meta["dim"],
             encoder_id=meta["encoder_id"],
@@ -3378,8 +3531,13 @@ class AtlasSnapshot:
             self.whiten_alpha = None if alpha is None else float(alpha)
             lam = meta.get("whiten_lambda")
             self.whiten_lambda = None if lam is None else float(lam)
-        self._active = np.array(col("active"), dtype=np.bool_)
+        active = col("active")
+        if active.dtype != np.bool_ or tuple(active.shape) != (n,):
+            raise ValueError(f"active.npy must be bool of shape ({n},) (got {active.dtype} {tuple(active.shape)})")
+        self._active = np.array(active, dtype=np.bool_)
         self._n_active = int(self._active.sum())
+        if "n_active" in meta and int(meta["n_active"]) != self._n_active:
+            raise ValueError(f"active.npy holds {self._n_active} active units != manifest n_active={meta['n_active']}")
         if load_dense and self._is_q8:
             self._load_v4_dense(col, n)
         elif load_dense:
@@ -3456,6 +3614,7 @@ class AtlasSnapshot:
             self.__dict__["_line_hash_store"] = None
             self._line_hashes_file = adir
             self._line_hashes_sources = tuple(str(sid) for sid in meta["line_hash_sources"])
+            self.__dict__["_line_hashes_file_version"] = _parse_line_hash_version(meta.get("line_hash_version", 1))
 
         if load_dense and (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
@@ -3491,8 +3650,15 @@ class AtlasSnapshot:
             validate_unit_int8_chunk(z_q[a : a + _DECODE_CHUNK_ROWS], z_inv[a : a + _DECODE_CHUNK_ROWS])
         if not np.all(np.isfinite(live)):
             raise ValueError(f"{FORMAT_V4} live_x_sum must be finite")
+        # Cheap O(d) bounds (every canonical raw row has norm <= 1); the exact row-sum check is
+        # deferred to `_ensure_raw_q8_validated` on the first write path.
+        if self._n_active == 0 and not np.all(live == 0.0):
+            raise ValueError(f"{FORMAT_V4} live_x_sum must be exactly zero with no active units")
+        if self._n_active > 0 and not float(np.linalg.norm(live)) <= self._n_active * (1.0 + 1e-4):
+            raise ValueError(f"{FORMAT_V4} live_x_sum norm exceeds n_active={self._n_active} (corrupt)")
         self._X, self._X_inv, self._Zb, self._Zb_inv = raw_q, raw_inv, z_q, z_inv
         self._live_x_sum = np.array(live, dtype=np.float64)
+        self._raw_q8_validated = False  # raw_x_q8 payload not yet scanned
 
     def _load_v1(
         self, root: Path, meta: dict[str, Any], *, load_dense: bool = True

@@ -1024,8 +1024,9 @@ class OrientServer:
                         if not wire_lane_free:
                             item["lane"] = str(lanes_all[idx_p])
                         # Counterfactual provenance: reached only through the dense lane, with no
-                        # query term in the span's indexed body or path.
-                        if (lanes_all[idx_p] == "dense" and idx_p < len(overlap_all)
+                        # query term in the span's indexed body or path. Lane-free wires (tail_lift,
+                        # every style) omit it too: it would be a dense-arm tell.
+                        if (not wire_lane_free and lanes_all[idx_p] == "dense" and idx_p < len(overlap_all)
                                 and int(overlap_all[idx_p]) == 0):
                             item["latent_only"] = True
                     obs = obs_all[idx_p] if idx_p < len(obs_all) else None
@@ -1265,7 +1266,7 @@ class OrientServer:
                         top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
                         custody_desc = (
                             f" ({int(head_state._src_safe_mask.sum())} files across {top_dirs}; "
-                            f"{int(head_state.n_active)} spans; epoch {int(head_state.epoch_id)}."
+                            f"{int(head_state.public_n_units)} spans; epoch {int(head_state.epoch_id)}."
                             f"v{int(head_state.data_version)}; zero live disk reads)"
                         )
                     # Arm-neutral: the same factual text for every built-in retrieval configuration.
@@ -1295,7 +1296,9 @@ class OrientServer:
                 except RpcError:
                     raise
                 except Exception as exc:  # tool-execution failure, not a protocol error
-                    result = self._mcp_tool_result(f"atlas_orient failed: {exc}", is_error=True)
+                    # Opaque, arm-neutral wire text; the diagnostic goes to the operator's stderr only.
+                    sys.stderr.write(f"atlas_orient internal error: {type(exc).__name__}: {exc}\n")
+                    result = self._mcp_tool_result("atlas_orient failed: internal error", is_error=True)
             else:
                 raise RpcError(-32601, f"Method not found: {method}")
             return {"jsonrpc": "2.0", "id": mid, "result": result}

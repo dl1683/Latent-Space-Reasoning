@@ -243,18 +243,23 @@ def int8_cosine_scores(
     *,
     row_ids: np.ndarray | None = None,
     force_numpy: bool = False,
+    _skip_inv_check: bool = False,
 ) -> np.ndarray:
     """`(Q[i] * inv_norm[i]) . query` for every row (or `row_ids`, in caller order) as float32 [N].
 
     Equals the dot of each unit-norm stored row with the raw query: the query is unit-normalized
     in float64 (safe for subnormal and huge finite queries), scored, then rescaled by its norm.
-    Raises ValueError on malformed inputs and OverflowError if the float32 output overflows."""
+    Raises ValueError on malformed inputs and OverflowError if the float32 output overflows.
+
+    `_skip_inv_check` (private) skips only the O(N) finite / `>= 0` scan of `inv_norm`; it is for a
+    caller holding an already-validated, read-only column (an engine pin). Shapes and dtypes are
+    always checked."""
     if not isinstance(Q, np.ndarray) or Q.ndim != 2 or Q.dtype != np.int8 or Q.shape[1] < 1:
         raise ValueError("Q must be a 2D int8 array with at least one column")
     if (not isinstance(inv_norm, np.ndarray) or inv_norm.ndim != 1 or inv_norm.dtype != np.float32
             or inv_norm.shape[0] != Q.shape[0]):
         raise ValueError("inv_norm must be a 1D float32 array aligned with Q's rows")
-    if not np.all(np.isfinite(inv_norm)) or not np.all(inv_norm >= 0):
+    if not _skip_inv_check and (not np.all(np.isfinite(inv_norm)) or not np.all(inv_norm >= 0)):
         raise ValueError("inv_norm must be finite and >= 0")
     q = np.asarray(query)
     D = int(Q.shape[1])

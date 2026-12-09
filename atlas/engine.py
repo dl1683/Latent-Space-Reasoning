@@ -75,6 +75,7 @@ from .snapshot import (
     _save_lock,
     dequantize_multivec,
     effective_df_cap,
+    is_withheld_path,
     validate_manifest_format_and_tokenizer,
 )
 
@@ -450,7 +451,14 @@ class _EnginePinState:
 
     @property
     def n_active(self) -> int:
+        """Internal active-position count (every per-position array length), withheld rows included."""
         return len(self.active_ids)
+
+    @property
+    def public_n_units(self) -> int:
+        """Public corpus unit count: active units of sources that pass path custody (never withheld)."""
+        _ensure_cartography(self)
+        return int(np.count_nonzero(self._pos_safe_mask))
 
     def center_vector(self, x: np.ndarray) -> np.ndarray:
         return self.center_rows(np.asarray(x, dtype=np.float32)[None, :])[0]
@@ -486,7 +494,9 @@ class _EnginePinState:
         """Dense scores of the (already centered) query against every active position, or `pos_ids`
         in caller order: the INT8 cosine kernel for INT8 pins, exactly `z_matrix @ q` for FP32 pins."""
         if self.z_q8 is not None:
-            return int8_cosine_scores(self.z_q8, self.z_inv, np.asarray(q), row_ids=pos_ids)
+            # The pin's inv column was validated when stored/loaded and is read-only: skip the O(N) rescan.
+            return int8_cosine_scores(self.z_q8, self.z_inv, np.asarray(q), row_ids=pos_ids,
+                                      _skip_inv_check=not self.z_inv.flags.writeable)
         Z = self.z_matrix
         return Z @ q if pos_ids is None else Z[pos_ids] @ q
 
@@ -726,7 +736,7 @@ class _BinaryBM25:
 
             rep = max(
                 (int(p) for p in members),
-                key=lambda p: (not _secret_like_path(source_at(p), version=self.tokenizer_version), source_at(p), -int(act[p])),
+                key=lambda p: (not _is_public_secret_path(source_at(p), self.tokenizer_version), source_at(p), -int(act[p])),
             )
             self.sha_canonical_pos[members] = rep
         self.sha_canonical_pos.setflags(write=False)
@@ -1243,6 +1253,28 @@ def _secret_like_path(source_id: str, *, version: int = TOKENIZER_VERSION_V2) ->
     return any(has_secret_prefix_v2(seg) for seg in re.split(r"[/\\]+", source_id.lower()))
 
 
+def _is_public_secret_path(source_id: str, version: int) -> bool:
+    """Public-egress path custody for every lineage: the pin's own version rule OR the v3 rule.
+
+    `_secret_like_path` stays version-specific; every public eligibility path (cartography masks,
+    observed-only sources, census, siblings, SHA representatives, fusion) reads this union, so a
+    v1/v2 pin never surfaces a path v3 ingest would withhold. Lexical tokenization is untouched.
+    The union is version-independent and IS `snapshot.is_withheld_path`, the rule persistence uses
+    to drop line digests and edit provenance, so serving and storage can never disagree."""
+    return is_withheld_path(source_id)
+
+
+def _safe_dense_stats(scores: np.ndarray, safe: np.ndarray) -> tuple[float, float] | None:
+    """(mean, max(std, 1e-6)) of dense `scores` over custody-safe rows only; None if no row is safe.
+
+    All-safe pins keep the exact full-array reductions (bit-identical to the unmasked statistics);
+    withheld rows never shift the standardization of the rows that can egress."""
+    if scores.size == 0 or not safe.any():
+        return None
+    vals = scores if safe.all() else scores[safe]
+    return float(vals.mean()), max(float(vals.std()), 1e-6)
+
+
 def _distinct_first(order: np.ndarray, groups: np.ndarray, m: int) -> np.ndarray:
     """First (best-ranked) position of each of the first `m` distinct groups in `order`."""
     order = np.asarray(order, dtype=np.int64)
@@ -1660,7 +1692,7 @@ def _path_census(state: _EnginePinState, pool: Sequence[int]) -> tuple[tuple[str
     seen: dict[str, set[str]] = defaultdict(set)
     for uid in list(pool)[:_CENSUS_POOL]:
         sid = state.pointers[int(uid)].source_id
-        if not _secret_like_path(sid, version=int(state.tokenizer_version)):
+        if not _is_public_secret_path(sid, int(state.tokenizer_version)):
             seen[_path_prefix(sid)].add(sid)
     return tuple(sorted(((p, len(s)) for p, s in seen.items()), key=lambda kv: (-kv[1], kv[0])))
 
@@ -1820,6 +1852,17 @@ def egress_clue(clue: str) -> str:
     return " ".join(
         t for t in redact_text_v3(norm).split() if not is_secret_like(t, version=TOKENIZER_VERSION_V3)
     )
+
+
+def _vocab_clue_egress(state: _EnginePinState, bm25: "_BinaryBM25", clue: str) -> str:
+    """`egress_clue` for a clue built from pin vocabulary (signature / tail_lift Hop-2): v3+ pins only.
+
+    v1/v2 pins never ran whole-source v3 assignment redaction, so a partial v2 scrub
+    (`api_key: blue <word>`) can leave a trailing value word in the vocabulary that no term-level
+    check recognises; their clue still drives the internal hop-2 lookup but never egresses."""
+    if int(state.tokenizer_version) < TOKENIZER_VERSION_V3 or int(bm25.tokenizer_version) < TOKENIZER_VERSION_V3:
+        return ""
+    return egress_clue(clue)
 
 
 def hop2_query(query: str, clue: str) -> str:
@@ -2153,7 +2196,7 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         remap = {int(old): new for new, old in enumerate(active_old.tolist())}
         pos_src = np.fromiter((remap[int(i)] for i in old_pos), dtype=np.int32, count=state.n_active)
         tv = int(state.tokenizer_version)
-        src_safe = np.asarray([not _secret_like_path(sid, version=tv) for sid in names], dtype=bool)
+        src_safe = np.asarray([not _is_public_secret_path(sid, tv) for sid in names], dtype=bool)
         pos_safe = src_safe[pos_src] if pos_src.size else np.zeros(0, dtype=bool)
         family_ids: dict[str, int] = {}
         src_family = np.fromiter(
@@ -2188,7 +2231,7 @@ def _ensure_cartography(state: _EnginePinState) -> None:
             np.cumsum(np.bincount(pos_src, minlength=len(names)), out=src_pos_off[1:])
         indexed_names = set(names)
         n_observed = int(src_safe.sum()) + sum(
-            1 for sid in state.source_obs if sid not in indexed_names and not _secret_like_path(sid, version=tv)
+            1 for sid in state.source_obs if sid not in indexed_names and not _is_public_secret_path(sid, tv)
         )
         for array in (pos_src, src_safe, pos_safe, src_family, family_safe, src_max_line,
                       pos_line_start, pos_line_end, src_pos_idx, src_pos_off):
@@ -2410,8 +2453,15 @@ def _src_v3_safe_mask(state: _EnginePinState, bm25: "_BinaryBM25") -> np.ndarray
     cannot locate a value next to its key, so a source is safe only if its path passes
     `_secret_like_path(..., version=3)` AND no body posting of it holds a credential-key token (a
     vocabulary term `t` for which the v3 scrubber's key rule `_ASSIGN_KEY_V3` matches `t + ":"`:
-    `password`, `client_secret`, `api_key`, ...). Cost: a v1/v2 source that merely mentions
-    `password` never witnesses. Cached read-only on the pin, like `_src_lex_rank`."""
+    `password`, `client_secret`, `api_key`, ...), and it does not hold both hyphen-split pieces of an
+    `api-key...` key (`api` / `<x>_api` AND a `key...` token). Cost: a v1/v2 source that merely
+    mentions `password` (or both `api` and `key`) never witnesses. Known OPEN gap (v2 pins): wherever
+    the v2 scrubber deletes the key itself -- a glued key (`apikeyprod:`, `api-keysecret:`) or an
+    `api_key` assignment it removes with only the FIRST value token (`api_key: blue <word>`,
+    `api_key = "blue <word>"`) -- no key token is left to screen on, so a trailing value word can
+    survive. Hence every vocabulary egress (neighborhood prose terms, `pointer_terms`, bridge terms,
+    adds) is v3+ only; on v1/v2 pins this mask only screens internal Hop-2 seeding. Cached read-only
+    on the pin, like `_src_lex_rank`."""
     _ensure_cartography(state)
     if int(state.tokenizer_version) >= TOKENIZER_VERSION_V3:
         return state._src_safe_mask
@@ -2421,11 +2471,26 @@ def _src_v3_safe_mask(state: _EnginePinState, bm25: "_BinaryBM25") -> np.ndarray
             (not _secret_like_path(sid, version=TOKENIZER_VERSION_V3) for sid in state._src_names),
             dtype=bool, count=len(state._src_names),
         )
+        # Legacy tokenizers cut `api-key...` at the hyphen into `api` (or `<x>_api`) + `key...`, so a
+        # source holding BOTH pieces is masked as if it held the joined key.
+        has_left = np.zeros(len(mask), dtype=bool)
+        has_right = np.zeros(len(mask), dtype=bool)
         for term, tid in bm25.lookup.items():
-            if _CRED_KEY_RE_V3.search(f"{term}:") is not None:
-                post = np.asarray(bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])], dtype=np.int64)
-                post = post[(post >= 0) & (post < state.n_active)]
-                mask[state._pos_src_idx[post]] = False
+            whole = _CRED_KEY_RE_V3.search(f"{term}:") is not None
+            left = term == "api" or term.endswith("_api")
+            right = term.startswith("key")
+            if not (whole or left or right):
+                continue
+            post = np.asarray(bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])], dtype=np.int64)
+            srcs = state._pos_src_idx[post[(post >= 0) & (post < state.n_active)]]
+            if whole:
+                mask[srcs] = False
+            if left:
+                has_left[srcs] = True
+            if right:
+                has_right[srcs] = True
+        mask &= ~(has_left & has_right)
+        mask &= state._src_safe_mask  # never wider than the pin's public path custody
         mask.setflags(write=False)
         object.__setattr__(state, "_src_v3_safe", mask)
     return mask
@@ -3708,6 +3773,7 @@ class Atlas:
                 raise ValueError("persist_dir must differ from the Tier-1 KV bank directory")
             expected = self._publication.head()
             with self.snapshot._lock:
+                self.snapshot._ensure_raw_q8_validated()  # retain validated bit across no-op maintenance
                 candidate = self.snapshot._fork_mutable()
                 report = candidate._maintain_in_place(
                     add_or_edit_sources=add_or_edit_sources,
@@ -3997,7 +4063,8 @@ class Atlas:
         id_to_pos = state.id_to_pos
 
         n_act = state.n_active
-        if n_act == 0:
+        n_pub = state.public_n_units  # reported corpus size; `n_act` stays the array length
+        if n_act == 0 or n_pub == 0:
             dt = (time.perf_counter() - t0) * 1000.0
             res = OrientationResult(
                 query=query,
@@ -4102,7 +4169,7 @@ class Atlas:
                 query=query,
                 orientation_text=(
                     f"INSUFFICIENT_SIGNAL: No active Atlas units cleared the seed threshold "
-                    f"(max_seed={max_seed_score:.3f} < {empty_seed_floor:.3f}) across {n_act} units. "
+                    f"(max_seed={max_seed_score:.3f} < {empty_seed_floor:.3f}) across {n_pub} units. "
                     f"Try rephrasing with broader concepts or verify corpus coverage."
                 ),
                 pointers=(),
@@ -4112,7 +4179,7 @@ class Atlas:
                 partial=False,
                 epoch_id=pinned_epoch,
                 data_version=pinned_ver,
-                funnel=FunnelTelemetry(n_act, 0, 0, 0, 0.0, 0, 0, 0, dt),
+                funnel=FunnelTelemetry(n_pub, 0, 0, 0, 0.0, 0, 0, 0, dt),
                 active_source_count=int(state._src_safe_mask.sum()),
             )
             return res
@@ -4339,28 +4406,37 @@ class Atlas:
             f"{_esc_prose(src)} ({cnt})" for src, cnt in bridge_srcs.most_common(4)
         )
         # Surface top shared rare corpus signals from selected latent signatures (latent-only!)
+        bm25 = self._bm25_for(state)
+        # Prose custody: v3+ pins only (like `_bridge_facts`). v1/v2 pins never ran whole-source v3
+        # assignment redaction, so a partial v2 scrub (`api_key: blue <word>`) can leave a trailing
+        # value word in the vocabulary; they emit no neighborhood terms. On v3+ pins proposing units
+        # and independent witnesses both count only sources passing `_src_v3_safe_mask` BEFORE any
+        # ranking, and every term passes the v3 clue + egress checks.
+        clue_ok = (int(state.tokenizer_version) >= TOKENIZER_VERSION_V3
+                   and int(bm25.tokenizer_version) >= TOKENIZER_VERSION_V3)
+        src_v3_safe = _src_v3_safe_mask(state, bm25) if clue_ok else None
         sig_agg: Counter[str] = Counter()
-        for uid in selected_sorted[:8]:
+        for uid in (selected_sorted[:8] if src_v3_safe is not None else ()):
+            if not src_v3_safe[int(state._pos_src_idx[int(id_to_pos[uid])])]:
+                continue  # a v3-masked source never proposes prose terms
             for term, w in state.sparse_signatures[uid].items():
                 sig_agg[term] += w
-        bm25 = self._bm25_for(state)
         clue_terms: list[str] = []
-        # Prose custody: every lineage's egress is judged by the strictest (v3) rules; the pin's own
-        # tokenization (vocab, postings, signatures) is untouched.
         for term, _weight in sig_agg.most_common():
-            if not _safe_clue_term(term, version=TOKENIZER_VERSION_V3):
+            if not (_safe_clue_term(term, version=TOKENIZER_VERSION_V3) and _egress_safe_term(term)):
                 continue
             tid = bm25.lookup.get(term)
             if tid is None:
                 continue
             postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            postings = postings[src_v3_safe[state._pos_src_idx[postings]]] if postings.size else postings
             if _independent_witnesses(state, bm25, postings) is not None:
                 clue_terms.append(term)
                 if len(clue_terms) >= 6:
                     break
 
         parts: list[str] = [
-            f"Atlas e{pinned_epoch}.v{pinned_ver} ({n_act} active units): "
+            f"Atlas e{pinned_epoch}.v{pinned_ver} ({n_pub} active units): "
             f"surfaced {len(ptrs)} candidate spans "
             f"({sum(r == 'direct' for r in roles)} direct, "
             f"{sum(r == 'bridge' for r in roles)} cross-doc bridges; hash-pinned)."
@@ -4377,7 +4453,7 @@ class Atlas:
 
         dt = (time.perf_counter() - t0) * 1000.0
         funnel = FunnelTelemetry(
-            n_active_units=n_act,
+            n_active_units=n_pub,
             n_seeds=len(seed_weights),
             frontier_size=len(tr.frontier),
             edges_examined=tr.edges_examined,
@@ -4442,9 +4518,9 @@ class Atlas:
         )
         hop1 = self._orient_once(query, q_raw, state, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
-        clue = clean_clue(signature_clue(
-            state, seeds, query, n_terms=sig_terms, bm25=self._bm25_for(state),
-        ))
+        bm25 = self._bm25_for(state)
+        clue = clean_clue(signature_clue(state, seeds, query, n_terms=sig_terms, bm25=bm25))
+        out_clue = _vocab_clue_egress(state, bm25, clue)
         hop2: OrientationResult | None = None
         hop2_encode_ms = 0.0
         if clue:
@@ -4461,7 +4537,7 @@ class Atlas:
         direct_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "direct")
         direct_summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in direct_srcs.most_common(4))
         parts = [
-            f"Atlas e{state.epoch_id}.v{state.data_version} ({state.n_active} active units): "
+            f"Atlas e{state.epoch_id}.v{state.data_version} ({state.public_n_units} active units): "
             f"surfaced {len(ptrs)} candidate spans "
             f"({direct_n} direct, {hop2_n} hop-2; hash-pinned)."
         ]
@@ -4470,8 +4546,9 @@ class Atlas:
         if clue:
             hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
             summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
+            shown = f'clue "{out_clue}"' if out_clue else "clue withheld (pre-v3 tokenizer pin)"
             parts.append(
-                f"Signature 2-hop ({len(seeds)} hop-1 units): clue \"{egress_clue(clue)}\"; added {added} new "
+                f"Signature 2-hop ({len(seeds)} hop-1 units): {shown}; added {added} new "
                 f"hop-2 span(s)" + (f": {summary}." if summary else ".")
             )
         else:
@@ -4482,7 +4559,7 @@ class Atlas:
             selected_direct_seeds=direct_n,
             selected_diffused_bridges=sum(r == "bridge" for r in roles),
             route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
-            latent_clue=egress_clue(clue),
+            latent_clue=out_clue,
             hop2_added=added,
         )
         return replace(
@@ -4573,7 +4650,7 @@ class Atlas:
         parts = [hop1.orientation_text]
         if clue:
             hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
-            summary = ", ".join(f"{src} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
+            summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
             parts.append(
                 f"Latent 2-hop (Tier-1 g{meta.get('tier1_generation')}, {meta.get('units_used', 0)} memory "
                 f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{out_clue}\"; added {added} new "
@@ -4699,7 +4776,7 @@ class Atlas:
         listed = {p.source_id for p in result.pointers}
         tv = int(state.tokenizer_version)
         queues = [
-            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _secret_like_path(s, version=tv))
+            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _is_public_secret_path(s, tv))
             for prefix, _ in result.path_census
         ]
         out: list[str] = []
@@ -4734,12 +4811,12 @@ class Atlas:
         pool = max(k * 4, 40)
         tv = int(state.tokenizer_version)
         lists: list[list[int]] = [
-            [p.unit_id for p in base.pointers if not _secret_like_path(p.source_id, version=tv)]
+            [p.unit_id for p in base.pointers if not _is_public_secret_path(p.source_id, tv)]
         ]
         if hybrid_bm25:
             lists.append([
                 u for u in self._bm25_for(state).top(query, pool, safe_mask=state._pos_safe_mask)
-                if not _secret_like_path(state.pointers[u].source_id, version=tv)
+                if not _is_public_secret_path(state.pointers[u].source_id, tv)
             ])
         fused: dict[int, float] = {}
         for ranked in lists:
@@ -4773,7 +4850,7 @@ class Atlas:
             priority = priority[:k]
         final = [
             u for u in sorted(priority, key=lambda u: (-fused[u], u))
-            if not _secret_like_path(state.pointers[u].source_id, version=tv)
+            if not _is_public_secret_path(state.pointers[u].source_id, tv)
         ]
         base_roles = {p.unit_id: r for p, r in zip(base.pointers, base.pointer_roles)}
         roles = tuple(base_roles.get(u, "direct") for u in final)
@@ -4817,14 +4894,25 @@ class Atlas:
 
         Never emits raw rare tokens: a term must be in the signature, occur in >= 2 active units
         (even on 1-unit snapshots a df==1 literal can be a secret), and be identifier/word shaped
-        (3..24 chars, letters with optional internal `_`, no digits, not credential/high-entropy)."""
+        (3..24 chars, letters with optional internal `_`, no digits, not credential/high-entropy).
+        Egress custody matches the prose clue: v3+ pins only (v1/v2 pins return `()`, fail-closed like
+        `_bridge_facts`); the unit's source and every independent witness must pass `_src_v3_safe_mask`,
+        and each term must pass `_egress_safe_term` (strictest v3 rules)."""
+        if (int(state.tokenizer_version) < TOKENIZER_VERSION_V3
+                or int(bm25.tokenizer_version) < TOKENIZER_VERSION_V3):
+            return ()
+        src_v3_safe = _src_v3_safe_mask(state, bm25)
+        pos = int(state.id_to_pos[uid]) if 0 <= int(uid) < len(state.id_to_pos) else -1
+        if pos < 0 or not src_v3_safe[int(state._pos_src_idx[pos])]:
+            return ()  # a v3-masked source never proposes pointer terms
         scored = []
         for term in state.sparse_signatures[uid]:
             tid = bm25.lookup.get(term)
             if (tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term)
-                    or _secret_like(term, version=bm25.tokenizer_version)):
+                    or _secret_like(term, version=bm25.tokenizer_version) or not _egress_safe_term(term)):
                 continue
             postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+            postings = postings[src_v3_safe[state._pos_src_idx[postings]]] if postings.size else postings
             if _independent_witnesses(state, bm25, postings) is None:
                 continue
             scored.append((-bm25.idf(tid), term))
@@ -5011,7 +5099,7 @@ class Atlas:
                     f"Binary-BM25 matched {len(ranked)} distinct active unit(s)."
                     if ranked else (
                         f"INSUFFICIENT_SIGNAL: No active Atlas units cleared the seed threshold "
-                        f"(max_seed=0.000 < {floor:.3f}) across {state.n_active} units. "
+                        f"(max_seed=0.000 < {floor:.3f}) across {state.public_n_units} units. "
                         f"Try rephrasing with broader concepts or verify corpus coverage."
                     )
                 ),
@@ -5023,7 +5111,7 @@ class Atlas:
                 epoch_id=state.epoch_id,
                 data_version=state.data_version,
                 funnel=FunnelTelemetry(
-                    state.n_active, len(ranked), len(ranked), 0, 0.0,
+                    state.public_n_units, len(ranked), len(ranked), 0, 0.0,
                     len(ranked), len(ranked), 0, 0.0,
                 ),
                 active_source_count=int(state._src_safe_mask.sum()),
@@ -5063,9 +5151,15 @@ class Atlas:
                 fused_all = z_lex
                 if dense_on:
                     dense_all = dense_scores(vecs[i])
-                    d_mean = float(dense_all.mean()) if dense_all.size else 0.0
-                    d_std = max(float(dense_all.std()), 1e-6) if dense_all.size else 1.0
-                    z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
+                    # Standardize over custody-safe rows only; withheld rows contribute z = 0.
+                    stats = _safe_dense_stats(dense_all, state._pos_safe_mask)
+                    if stats is None:
+                        z_dense = np.zeros(dense_all.shape, dtype=np.float64)
+                    else:
+                        d_mean, d_std = stats
+                        z_dense = np.maximum(0.0, (dense_all - d_mean) / d_std)
+                        if not state._pos_safe_mask.all():
+                            z_dense = np.where(state._pos_safe_mask, z_dense, 0.0).astype(z_dense.dtype, copy=False)
                     tl_dense_z = z_dense if tl_dense_z is None else np.maximum(tl_dense_z, z_dense)
                     if lam != 1.0:
                         z_dense = lam * z_dense
@@ -5111,11 +5205,13 @@ class Atlas:
                     for rank, uid in enumerate(ranked, start=1):
                         sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
                 lanes.append((i, sc))
-        if residual and dense_on and state.n_active and bases[0].pointers:  # never after a primary abstention
+        if (residual and dense_on and state.n_active and bases[0].pointers  # never after a primary abstention
+                and state._pos_safe_mask.any()):  # the residual axis is only ever a safe row
             anchor_vec = vecs[0] if q_anchor is None else q_anchor  # whole query, never a clause
             q_cent = state.center_vector(anchor_vec)
             dense = dense_scores(anchor_vec)
-            v_top = state.z_at_pos(int(np.argmax(dense)))
+            safe_dense = dense if state._pos_safe_mask.all() else np.where(state._pos_safe_mask, dense, -np.inf)
+            v_top = state.z_at_pos(int(np.argmax(safe_dense)))
             if state.z_q8 is not None:  # decoded INT8 row: renormalize before the projection
                 vt_norm = float(np.linalg.norm(v_top.astype(np.float64)))
                 v_top = (v_top / np.float32(vt_norm)).astype(np.float32) if vt_norm > 0.0 else v_top
@@ -5200,7 +5296,7 @@ class Atlas:
                 partial=any(b.partial for b in bases),
                 warnings=("UNCOVERED_FACET",),
                 funnel=replace(
-                    bases[0].funnel, n_active_units=state.n_active, dropped_mass_total=max_drop,
+                    bases[0].funnel, n_active_units=state.public_n_units, dropped_mass_total=max_drop,
                     route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0),
                 ),
                 zero_hit_terms=zh_empty,
@@ -5702,9 +5798,15 @@ class Atlas:
                         path_hit_pos[p_arr] = True
                 anchor_vec = vecs[0] if q_anchor is None else q_anchor  # the whole query, never a clause
                 d_all_q0 = dense_scores(anchor_vec)
-                dm0 = float(d_all_q0.mean())
-                ds0 = max(float(d_all_q0.std()), 1e-6)
-                zd0 = (d_all_q0 - dm0) / ds0
+                # Safe-row statistics; withheld rows sort out of the reserve entirely (z = -inf).
+                stats0 = _safe_dense_stats(d_all_q0, state._pos_safe_mask)
+                if stats0 is None:
+                    zd0 = np.full(d_all_q0.shape, -np.inf, dtype=np.float64)
+                else:
+                    dm0, ds0 = stats0
+                    zd0 = (d_all_q0 - dm0) / ds0
+                    if not state._pos_safe_mask.all():
+                        zd0 = np.where(state._pos_safe_mask, zd0, -np.inf).astype(zd0.dtype, copy=False)
                 d_ord0 = _dense_reserve_order(zd0, state.active_ids)
                 dense_elig = state._pos_safe_mask & (zd0 >= 2.2)
                 dense_elig[path_hit_pos] = False
@@ -5853,9 +5955,15 @@ class Atlas:
                         text2_vec = _encode_hop2_query(self.encoder, text2)
                         hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
                         h2_den = state.score_dense(state.center_vector(text2_vec))
-                        hd_m = float(h2_den.mean()) if h2_den.size else 0.0
-                        hd_s = max(float(h2_den.std()), 1e-6) if h2_den.size else 1.0
-                        z_h2_den = np.maximum(0.0, (h2_den - hd_m) / hd_s)
+                        h2_stats = _safe_dense_stats(h2_den, state._pos_safe_mask)
+                        if h2_stats is None:
+                            z_h2_den = np.zeros(h2_den.shape, dtype=np.float64)
+                        else:
+                            hd_m, hd_s = h2_stats
+                            z_h2_den = np.maximum(0.0, (h2_den - hd_m) / hd_s)
+                            if not state._pos_safe_mask.all():
+                                z_h2_den = np.where(state._pos_safe_mask, z_h2_den, 0.0).astype(
+                                    z_h2_den.dtype, copy=False)
                         h2_fused = z_h2_lex + (0.5 * lam) * z_h2_den
                     # ONE admission floor for every dense weight: lam only moves h2_fused, never the gate.
                     h2_elig_mask &= h2_fused >= 2.0
@@ -6143,7 +6251,7 @@ class Atlas:
                             continue
                         canonical = int(state.active_ids[safe])
                     source_id = state.pointers[canonical].source_id
-                    if (_secret_like_path(source_id, version=int(state.tokenizer_version)) or source_id in excluded_sources
+                    if (_is_public_secret_path(source_id, int(state.tokenizer_version)) or source_id in excluded_sources
                             or source_id in source_seen):
                         continue
                     target.append(source_id)
@@ -6358,7 +6466,7 @@ class Atlas:
             groups = (variants, mirrors) if tail_lift else (variants | mirrors,)
             ordered = [
                 s for group in groups for s in sorted(group, reverse=True)
-                if s != own and not _secret_like_path(s, version=tv)
+                if s != own and not _is_public_secret_path(s, tv)
             ]
             return tuple(ordered[:_MAX_SIBLINGS])
 
@@ -6369,7 +6477,7 @@ class Atlas:
         )
         sig_kw: dict[str, Any] = {}
         if clue is not None:  # the bounded two-hop pass ran (a clue may still be empty)
-            sig_kw = {"latent_clue": egress_clue(clue), "hop2_added": len(hop2_ids)}
+            sig_kw = {"latent_clue": _vocab_clue_egress(state, bm25, clue), "hop2_added": len(hop2_ids)}
             text += (f" Signature 2-hop ({len(seeds)} hop-1 units): added {len(hop2_ids)} new hop-2 span(s)."
                      if clue else " SIG_2HOP_NO_CLUE: no hop-2 lookup ran.")
         final_pos = [int(state.id_to_pos[u]) for u in final]

@@ -526,7 +526,7 @@ class LegacyMigrationTests(unittest.TestCase):
             snap.save(d)
             meta = _manifest(d)
             for key in ("provenance_schema", "next_occurrence_id", "source_census", "retired_occurrences",
-                        "line_hash_sources"):
+                        "line_hash_sources", "line_hash_version"):  # pre-v3b manifests carry neither
                 meta.pop(key, None)
             (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
             self._check_legacy(d)
@@ -829,11 +829,14 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         srv.call_orient(self._Q)
         committed = self.receipts.read_bytes()
         torn = lambda: _FaultyAppend(self.receipts, keep=20)  # noqa: E731
-        with mock.patch.object(srv, "_open_receipt_append", side_effect=torn):
+        err_buf = io.StringIO()
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=torn), \
+                contextlib.redirect_stderr(err_buf):
             reply = self._tool_call(srv)
             self._abort(srv)  # the stale writer swallows the same failure
         self.assertTrue(reply["isError"])
-        self.assertIn("disk full", reply["content"][0]["text"])
+        self.assertEqual(reply["content"][0]["text"], "atlas_orient failed: internal error")
+        self.assertIn("disk full", err_buf.getvalue())
         self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back to the previous size
         self.assertIsNone(srv._receipt_tainted_offset)
         self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
@@ -852,11 +855,14 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         torn = self.receipts.read_bytes()
         self.assertEqual(torn[:len(committed)], committed)
         self.assertGreater(len(torn), len(committed))
-        with mock.patch.object(srv, "_truncate_receipt", side_effect=OSError("locked")):
+        err_buf = io.StringIO()
+        with mock.patch.object(srv, "_truncate_receipt", side_effect=OSError("locked")), \
+                contextlib.redirect_stderr(err_buf):
             blocked = self._tool_call(srv)
             self._abort(srv)
         self.assertTrue(blocked["isError"])
-        self.assertIn("unrepaired torn tail", blocked["content"][0]["text"])
+        self.assertEqual(blocked["content"][0]["text"], "atlas_orient failed: internal error")
+        self.assertIn("unrepaired torn tail", err_buf.getvalue())
         self.assertEqual(self.receipts.read_bytes(), torn)  # nothing appended onto the torn tail
         self.assertEqual(srv._call_index, 1)
         self.assertFalse(srv.call_orient(self._Q)["isError"])  # repair succeeds, appends resume
@@ -898,8 +904,12 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
                 mock.patch.object(srv, "_receipt_size", side_effect=size):
             self.assertTrue(self._tool_call(srv)["isError"])
         self.assertEqual(srv._receipt_tainted_offset, len(committed))  # rollback ran but stayed unverified
-        with mock.patch.object(srv, "_receipt_size", side_effect=OSError("stat failed")):
-            self.assertIn("unrepaired torn tail", self._tool_call(srv)["content"][0]["text"])
+        err_buf = io.StringIO()
+        with mock.patch.object(srv, "_receipt_size", side_effect=OSError("stat failed")), \
+                contextlib.redirect_stderr(err_buf):
+            blocked = self._tool_call(srv)
+        self.assertEqual(blocked["content"][0]["text"], "atlas_orient failed: internal error")
+        self.assertIn("unrepaired torn tail", err_buf.getvalue())
         self.assertFalse(srv.call_orient(self._Q)["isError"])
         self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
 
@@ -919,10 +929,13 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
                 self.stream.flush()
                 return len(data) - 1
 
-        with mock.patch.object(srv, "_open_receipt_append", side_effect=lambda: _ShortWrite(self.receipts)):
+        err_buf = io.StringIO()
+        with mock.patch.object(srv, "_open_receipt_append", side_effect=lambda: _ShortWrite(self.receipts)), \
+                contextlib.redirect_stderr(err_buf):
             reply = self._tool_call(srv)
         self.assertTrue(reply["isError"])
-        self.assertIn("short write", reply["content"][0]["text"])
+        self.assertEqual(reply["content"][0]["text"], "atlas_orient failed: internal error")
+        self.assertIn("short write", err_buf.getvalue())
         self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back: no delimiter-less row
         self.assertIsNone(srv._receipt_tainted_offset)
         self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
@@ -3258,6 +3271,276 @@ class V3eReceiptReplayTests(unittest.TestCase):
             mk_reader.assert_not_called()
             self.assertFalse((idx / "HEAD").exists())
             self.assertFalse((idx / "tier1.json").exists())
+
+
+class Commit3cRedactedLineHashTests(unittest.TestCase):
+    """Line fingerprints hash v3-redacted bytes (version 2); secret paths keep none; legacy raw
+    digests are never compared; a malformed sidecar fails closed."""
+
+    SECRET_PATH = "keys/sk-abcDEF1234567890abcdef.txt"
+    NOTES = "n/notes.md"
+
+    def _notes(self, secret: bytes, line3: bytes = b"third notes line") -> bytes:
+        return b"notes quokka header\napi_key = \"" + secret + b"\"\n" + line3 + b"\n"
+
+    def _atlas(self) -> Atlas:
+        srcs = _sources() + [(self.SECRET_PATH, b"leaked credential body\n"),
+                             (self.NOTES, self._notes(b"ab3d4ef6ghij7k8l9m0n"))]
+        return Atlas(AtlasSnapshot.build_from_sources(srcs, ENC), ENC)
+
+    def test_secret_path_keeps_no_digests_or_edit_provenance(self) -> None:
+        atlas = self._atlas()
+        snap = atlas.snapshot
+        self.assertNotIn(self.SECRET_PATH, snap._active_line_hashes)
+        self.assertIn(self.SECRET_PATH, snap.source_census)  # internal custody only
+        before = dict(snap.source_census[self.SECRET_PATH])
+        atlas.maintain(add_or_edit_sources=[(self.SECRET_PATH, b"rotated credential body\nmore\n")])
+        after = snap.source_census[self.SECRET_PATH]
+        self.assertNotEqual(after["content_sha256"], before["content_sha256"])
+        for key in ("last_content_change_v", "revision_count", "delta_status", "changed_line_intervals"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertNotIn(self.SECRET_PATH, snap._active_line_hashes)
+        with tempfile.TemporaryDirectory() as d:
+            atlas.save(d)
+            meta = _manifest(Path(d))
+            self.assertEqual(meta["line_hash_version"], 2)
+            self.assertNotIn(self.SECRET_PATH, meta["line_hash_sources"])
+            self.assertIn(self.NOTES, meta["line_hash_sources"])
+
+    def test_v2_only_withheld_path_keeps_no_digests_or_edit_history(self) -> None:
+        """Commit 3c R2 P0: persistence applies the same v2 U v3 rule serving does."""
+        from atlas import engine as engine_mod
+        from atlas.chunk import is_secret_path_v3
+
+        v2_only = "keys/İsk_live_abcdef123456/x.md"
+        self.assertFalse(is_secret_path_v3(v2_only))  # precondition: only the v2 rule catches it
+        self.assertTrue(engine_mod._is_public_secret_path(v2_only, 3))  # serving withholds it
+        for tv in (2, 3):
+            with self.subTest(tokenizer_version=tv):
+                srcs = _sources() + [(v2_only, b"line one\nline two\nline three\n")]
+                atlas = Atlas(AtlasSnapshot.build_from_sources(srcs, ENC, tokenizer_version=tv), ENC)
+                snap = atlas.snapshot
+                self.assertNotIn(v2_only, snap._active_line_hashes)
+                before = dict(snap.source_census[v2_only])
+                atlas.maintain(add_or_edit_sources=[(v2_only, b"line one\nline TWO EDITED\nline three\n")])
+                after = snap.source_census[v2_only]
+                self.assertNotEqual(after["content_sha256"], before["content_sha256"])
+                for key in ("last_content_change_v", "revision_count", "delta_status", "changed_line_intervals"):
+                    self.assertEqual(after[key], before[key], key)
+                self.assertNotIn(v2_only, snap._active_line_hashes)
+                with tempfile.TemporaryDirectory() as d:
+                    atlas.save(d)
+                    meta = _manifest(Path(d))
+                    self.assertNotIn(v2_only, meta["line_hash_sources"])
+                    entry = meta["source_census"][v2_only]
+                    self.assertEqual((entry["revision_count"], entry["changed_line_intervals"]), (0, []))
+                    self.assertNotIn(v2_only, AtlasSnapshot.load(d)._active_line_hashes)
+
+    def test_secret_only_rotation_in_benign_file_emits_no_edit(self) -> None:
+        atlas = self._atlas()
+        snap = atlas.snapshot
+        self.assertEqual(snap._active_line_hashes[self.NOTES],
+                         snap_mod._redacted_line_hashes(self._notes(b"ab3d4ef6ghij7k8l9m0n")))
+        before = dict(snap.source_census[self.NOTES])
+        for replacement in (b"zz9y8x7w6v5u4t3s2r1q", b"zz9y8x7w6v5u4t3s2r1q_extra_longer_rotated_value_99"):
+            atlas.maintain(add_or_edit_sources=[(self.NOTES, self._notes(replacement))])
+            after = dict(snap.source_census[self.NOTES])
+            self.assertNotEqual(after["content_sha256"], before["content_sha256"])
+            for key in ("last_content_change_v", "revision_count", "delta_status", "changed_line_intervals"):
+                self.assertEqual(after[key], before[key], key)
+        v_before = snap.data_version
+        atlas.maintain(add_or_edit_sources=[(self.NOTES, self._notes(b"zz9y8x7w6v5u4t3s2r1q", b"third EDITED"))])
+        edited = snap.source_census[self.NOTES]
+        self.assertEqual((edited["delta_status"], edited["changed_line_intervals"], edited["revision_count"]),
+                         ("exact", ((3, 3),), 1))
+        self.assertEqual(edited["last_content_change_v"], v_before + 1)
+
+    def test_nul_bytes_inside_secret_never_split_the_redaction_digest(self) -> None:
+        # The redactor's fill char is NUL, so a raw NUL inside or at the edge of a credential is
+        # unmasked and splits one interval in two; the digest must not depend on it.
+        base = snap_mod._redacted_line_hashes(self._notes(b"ab3d4ef6ghij7k8l9m0n"))
+        for secret in (b"ab3d4ef6\x00hij7k8l9m0n", b"zz9y8x7w6\x00v5u4t3s2r1", b"\x00zz9y8x7w6v5u4t3s2r1",
+                       b"zz9y8x7w6v5u4t3s2r1\x00", b"zz9\x00y8x7\x00\x00w6v5u4t3s2r1q_longer"):
+            self.assertEqual(snap_mod._redacted_line_hashes(self._notes(secret)), base, secret)
+        # A NUL outside any secret still counts as an edit.
+        self.assertNotEqual(snap_mod._redacted_line_hashes(self._notes(b"ab3d4ef6ghij7k8l9m0n", b"third\x00line")),
+                            base)
+        atlas = self._atlas()
+        snap = atlas.snapshot
+        before = dict(snap.source_census[self.NOTES])
+        atlas.maintain(add_or_edit_sources=[(self.NOTES, self._notes(b"ab3d4ef6\x00hij7k8l9m0n"))])
+        after = dict(snap.source_census[self.NOTES])
+        self.assertNotEqual(after["content_sha256"], before["content_sha256"])
+        for key in ("last_content_change_v", "revision_count", "delta_status", "changed_line_intervals"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_legacy_raw_digests_report_unknown_and_resave_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _build().save(d)
+            meta = _manifest(d)
+            meta.pop("line_hash_version")
+            (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+            snap = AtlasSnapshot.load(d)
+            self.assertEqual(snap._active_line_hashes, {})  # raw v1 digests are never compared
+            atlas = Atlas(snap, ENC)
+            atlas.maintain(add_or_edit_sources=[(
+                "b/beta.md", b"beta zephyr routing\nsecond beta EDITED\nthird beta line\nfourth beta line\n")])
+            b = snap.source_census["b/beta.md"]
+            self.assertEqual((b["delta_status"], b["changed_line_intervals"]), ("unknown", ()))
+            snap.save(d)
+            meta = _manifest(d)
+            self.assertEqual(meta["line_hash_version"], 2)
+            self.assertEqual(meta["line_hash_sources"], ["b/beta.md"])  # unmarked v1 entries dropped
+            again = Atlas(AtlasSnapshot.load(d), ENC)
+            again.maintain(add_or_edit_sources=[(
+                "b/beta.md", b"beta zephyr routing\nsecond beta EDITED\nthird beta CHANGED\nfourth beta line\n")])
+            self.assertEqual(again.snapshot.source_census["b/beta.md"]["changed_line_intervals"], ((3, 3),))
+
+    def test_legacy_secret_path_edit_history_never_resaved(self) -> None:
+        """Commit 3c R1 P0: edit history a legacy manifest carries for a secret path is scrubbed on
+        every resave (plain, and after an edit through the secret branch)."""
+        keys = ("last_content_change_v", "revision_count", "delta_status", "changed_line_intervals")
+        atlas = self._atlas()
+        atlas.maintain(add_or_edit_sources=[(self.NOTES, self._notes(b"ab3d4ef6ghij7k8l9m0n", b"third EDITED"))])
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / "legacy"
+            atlas.save(legacy)
+            meta = _manifest(legacy)
+            clean = {k: meta["source_census"][self.SECRET_PATH][k] for k in keys}
+            meta.pop("line_hash_version")
+            meta["source_census"][self.SECRET_PATH].update(
+                last_content_change_v=meta["data_version"], revision_count=3, delta_status="exact",
+                changed_line_intervals=[[1, 1]])
+            (legacy / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+            snap = AtlasSnapshot.load(legacy)
+            self.assertEqual(snap.source_census[self.SECRET_PATH]["revision_count"], 3)  # history loaded
+            plain = Path(td) / "plain"
+            snap.save(plain)
+            Atlas(snap, ENC).maintain(add_or_edit_sources=[(self.SECRET_PATH, b"rotated credential body\nmore\n")])
+            edited = Path(td) / "edited"
+            snap.save(edited)
+            for d in (plain, edited):
+                with self.subTest(resave=d.name):
+                    meta = _manifest(d)
+                    self.assertEqual({k: meta["source_census"][self.SECRET_PATH][k] for k in keys}, clean)
+                    self.assertNotIn(self.SECRET_PATH, meta["line_hash_sources"])
+                    self.assertEqual(meta["line_hash_version"], 2)
+
+    def test_unsupported_line_hash_version_fails_closed_at_load(self) -> None:
+        """Commit 3c R1 P1: only integer line_hash_version 1 or 2 loads; never re-stamped as 2."""
+        for bad in (3, 99, 0, -1, "2", True, 2.0, None):
+            with self.subTest(line_hash_version=bad), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                _build().save(d)
+                meta = _manifest(d)
+                meta["line_hash_version"] = bad
+                (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    AtlasSnapshot.load(d)
+
+    def test_invalid_line_hash_version_fails_closed_at_load(self) -> None:
+        for drop_sidecar in (False, True):
+            for bad in (3, 0, -1, True, "2", 2.0, None):
+                with self.subTest(drop_sidecar=drop_sidecar, version=bad), tempfile.TemporaryDirectory() as td:
+                    d = Path(td)
+                    _build().save(d)
+                    meta = _manifest(d)
+                    meta["line_hash_version"] = bad
+                    if drop_sidecar:
+                        meta.pop("line_hash_sources")
+                    (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "line_hash_version"):
+                        AtlasSnapshot.load(d)
+
+    def test_malformed_sidecar_fails_closed(self) -> None:
+        def arrays(d: Path) -> Path:
+            return d / _manifest(d)["arrays_dir"]
+
+        def edit_off(fn):
+            def apply(d: Path) -> None:
+                off = np.load(arrays(d) / "line_hash_off.npy")
+                np.save(arrays(d) / "line_hash_off.npy", fn(off))
+            return apply
+
+        def edit_digests(fn):
+            def apply(d: Path) -> None:
+                dig = np.load(arrays(d) / "line_hashes.npy")
+                np.save(arrays(d) / "line_hashes.npy", fn(dig))
+            return apply
+
+        def dup_sources(d: Path) -> None:
+            meta = _manifest(d)
+            meta["line_hash_sources"][1] = meta["line_hash_sources"][0]
+            (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        def nonmonotonic(off: np.ndarray) -> np.ndarray:
+            off = off.copy()
+            off[1], off[2] = off[2], off[1]
+            return off
+
+        cases = {
+            "duplicate_sources": dup_sources,
+            "off_int32": edit_off(lambda o: o.astype(np.int32)),
+            "off_shape": edit_off(lambda o: o[:-1]),
+            "off_start": edit_off(lambda o: o + 1),
+            "off_nonmonotonic": edit_off(nonmonotonic),
+            "off_tail": edit_off(lambda o: np.concatenate([o[:-1], o[-1:] - 1])),
+            "digests_dtype": edit_digests(lambda g: g.astype(np.int16)),
+            "digests_width": edit_digests(lambda g: g[:, :8].copy()),
+            "digests_1d": edit_digests(lambda g: g.reshape(-1)),
+        }
+        for name, tamper in cases.items():
+            with self.subTest(tamper=name), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                _build().save(d)
+                tamper(d)
+                snap = AtlasSnapshot.load(d)
+                with self.assertRaises(ValueError):
+                    snap._active_line_hashes
+
+    def test_missing_or_malformed_sidecar_metadata_fails_closed_at_load(self) -> None:
+        """Commit 3c R3 P1: a redacted-version manifest without `line_hash_sources` never loads (its
+        corrupt offsets would go unread and save would publish an empty, valid-looking sidecar)."""
+        def corrupt_off(d: Path) -> None:
+            adir = d / _manifest(d)["arrays_dir"]
+            np.save(adir / "line_hash_off.npy", np.load(adir / "line_hash_off.npy") + 7)
+
+        for name, edit in (("missing", lambda m: m.pop("line_hash_sources")),
+                           ("not_list", lambda m: m.__setitem__("line_hash_sources", "a/alpha.md")),
+                           ("non_str", lambda m: m.__setitem__("line_hash_sources", [1, 2]))):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                _build().save(d)
+                corrupt_off(d)
+                meta = _manifest(d)
+                self.assertEqual(meta["line_hash_version"], 2)
+                edit(meta)
+                (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "line_hash_sources"):
+                    AtlasSnapshot.load(d)
+                with self.assertRaisesRegex(ValueError, "line_hash_sources"):
+                    Atlas.load(d, ENC)
+
+    def test_incomplete_sidecar_fails_closed_and_is_never_republished(self) -> None:
+        """Commit 3c R2 P1: one sidecar file missing is corruption, not a pruned (empty) sidecar."""
+        for missing in ("line_hashes.npy", "line_hash_off.npy"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td, \
+                    tempfile.TemporaryDirectory() as out:
+                d = Path(td)
+                _build().save(d)
+                (d / _manifest(d)["arrays_dir"] / missing).unlink()
+                snap = AtlasSnapshot.load(d)
+                with self.assertRaisesRegex(ValueError, "incomplete line-hash sidecar"):
+                    snap._active_line_hashes
+                with self.assertRaisesRegex(ValueError, "incomplete line-hash sidecar"):
+                    Atlas(AtlasSnapshot.load(d), ENC).save(out)
+                self.assertFalse((Path(out) / "manifest.json").exists())
+                head = _manifest(d)["arrays_dir"]
+                with self.assertRaisesRegex(ValueError, "incomplete line-hash sidecar"):
+                    Atlas.load(d, ENC).maintain(
+                        add_or_edit_sources=[("a/alpha.md", b"alpha EDITED\n")], persist_dir=d)
+                self.assertEqual(_manifest(d)["arrays_dir"], head)  # nothing republished
 
 
 if __name__ == "__main__":

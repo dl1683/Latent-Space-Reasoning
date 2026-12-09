@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 import shutil
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -2279,10 +2280,13 @@ class OrientLockTests(unittest.TestCase):
                 return super().orient(query, **kwargs)
 
         server, _ = self._server(Flaky, orient_wait_s=0.05)
-        reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "atlas_orient", "arguments": {"query": "refund policy", "k": 2}}})
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "atlas_orient", "arguments": {"query": "refund policy", "k": 2}}})
         self.assertTrue(reply["result"]["isError"])
-        self.assertIn("backend exploded", reply["result"]["content"][0]["text"])
+        self.assertEqual(reply["result"]["content"][0]["text"], "atlas_orient failed: internal error")
+        self.assertIn("backend exploded", err_buf.getvalue())
         self.assertFalse(server._orient_lock.locked())
         self.assertFalse(server.call_orient({"query": "refund policy", "k": 2})["isError"])
 
@@ -3579,11 +3583,16 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 f"seedquartz dense decoy {i} with unrelated terminology_{i}.\n"
             ).encode()
         atlas = self._build_atlas(files)
-        res = atlas.orient(  # Hop-2 mechanism in isolation (Cad21 fill off)
-            "seedquartz", k=4, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
-            fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8, diversify_cad21=False,
-        )
-        clue = (res.funnel.latent_clue or "").lower()
+        import atlas.engine as engine_mod
+        real_gate, clues = engine_mod._hop2_tail_lift_gate, []
+        with mock.patch.object(engine_mod, "_hop2_tail_lift_gate",
+                               side_effect=lambda *a: clues.append(real_gate(*a)) or clues[-1]):
+            res = atlas.orient(  # Hop-2 mechanism in isolation (Cad21 fill off)
+                "seedquartz", k=4, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                fusion_mode="tail_lift", max_per_source=1, hop1_seeds=2, sig_terms=8, diversify_cad21=False,
+            )
+        self.assertEqual(res.funnel.latent_clue, "")  # v2 pin: the vocabulary clue drives Hop-2 but never egresses
+        clue = " ".join(clues).lower()  # the internal Hop-2 clue
         self.assertIn("bridgefalcon", clue)
         self.assertNotIn("boilerplate", clue)
         roles = {p.source_id: role for p, role in zip(res.pointers, res.pointer_roles)}
@@ -4160,11 +4169,16 @@ class V3dChannelAndContractTests(unittest.TestCase):
                 server._orient_lock.release()
             self.assertEqual(busy, {"content": [{"type": "text", "text": "atlas_orient busy: inference queue timeout"}],
                                     "isError": True})
-            with mock.patch.object(server.backend, "orient", side_effect=RuntimeError("backend exploded")):
+            err = io.StringIO()
+            with (mock.patch.object(server.backend, "orient", side_effect=RuntimeError("backend exploded")),
+                  contextlib.redirect_stderr(err)):
                 failed = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                         "params": {"name": "atlas_orient", "arguments": call}})["result"]
-            self.assertEqual(failed, {"content": [{"type": "text", "text": "atlas_orient failed: backend exploded"}],
+            # Commit 3c: opaque wire text; the exception detail reaches the operator's stderr only.
+            self.assertEqual(failed, {"content": [{"type": "text", "text": "atlas_orient failed: internal error"}],
                                       "isError": True})
+            self.assertNotIn("exploded", json.dumps(failed))
+            self.assertIn("RuntimeError: backend exploded", err.getvalue())
             for bad in ({"query": ""}, {"query": "x", "k": 999}, {"query": "x", "subqueries": [""]}):  # Commit 2: [] is valid
                 reply = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                        "params": {"name": "atlas_orient", "arguments": bad}})
@@ -4997,14 +5011,19 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
         base_sources += [(f"filler/f{i}.md", f"unrelated archival topic{i} orchard\n".encode()) for i in range(18)]
         # Case 1 (k=9): Cad21 selects hop/anchor.md before the reserve loop; Hop-2 must still seed from it.
         atlas = Atlas(AtlasSnapshot.build_from_sources(base_sources, enc, tokenizer_version=2), enc)
-        res = atlas.orient(
-            "platform billing report summary overview rareentity77",
-            k=9, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
-            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
-        )
+        import atlas.engine as engine_mod
+        real_gate, clues = engine_mod._hop2_tail_lift_gate, []
+        with mock.patch.object(engine_mod, "_hop2_tail_lift_gate",
+                               side_effect=lambda *a: clues.append(real_gate(*a)) or clues[-1]):
+            res = atlas.orient(
+                "platform billing report summary overview rareentity77",
+                k=9, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+            )
         self.assertGreaterEqual(res.funnel.hop2_added, 1)
         self.assertIn("hop2", res.pointer_roles)
-        self.assertIn("truebridge42", res.funnel.latent_clue)
+        self.assertIn("truebridge42", " ".join(clues))  # internal Hop-2 clue
+        self.assertEqual(res.funnel.latent_clue, "")  # v2 pin: never egresses
         self.assertIn("hop/target.md", {p.source_id for p in res.pointers})
         self.assertEqual(res.funnel.hop2_added, 1)
         released = atlas.orient(
@@ -5050,13 +5069,17 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
             ("filler/r_extra.md", b"rareentity77 " + b"archival ledger memo padding entry " * 8 + b"\n"),
         ]
         atlas2 = Atlas(AtlasSnapshot.build_from_sources(base_sources + extra, enc, tokenizer_version=2), enc)
-        res2 = atlas2.orient(
-            "platform billing report summary overview earlyrare55 rareentity77",
-            k=8, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
-            fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
-        )
+        clues2: list[str] = []
+        with mock.patch.object(engine_mod, "_hop2_tail_lift_gate",
+                               side_effect=lambda *a: clues2.append(real_gate(*a)) or clues2[-1]):
+            res2 = atlas2.orient(
+                "platform billing report summary overview earlyrare55 rareentity77",
+                k=8, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
+                fusion_mode="tail_lift", max_per_source=1, diversify_cad21=True,
+            )
         self.assertGreaterEqual(res2.funnel.hop2_added, 1)
-        self.assertIn("truebridge42", res2.funnel.latent_clue)
+        self.assertIn("truebridge42", " ".join(clues2))  # internal Hop-2 clue
+        self.assertEqual(res2.funnel.latent_clue, "")  # v2 pin: never egresses
 
 
 class V4aWarmupPinReleaseTests(unittest.TestCase):
@@ -5106,12 +5129,10 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
             res = atlas.orient(query, k=8)
             with self.subTest(tokenizer_version=tv, via="engine"):
                 got = {p.source_id for p in res.pointers}
-                if tv == 2:
-                    self.assertIn(self.SECRET, got)  # negative control: v2 rules emit it
-                else:
-                    self.assertNotIn(self.SECRET, got)
-                    self.assertNotIn("ab3d4ef6ghij", json.dumps(res.to_dict()))
-                    self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
+                # Commit 3c: public serving enforces the conservative v2 U v3 path-custody union on v2 pins too.
+                self.assertNotIn(self.SECRET, got)
+                self.assertNotIn("ab3d4ef6ghij", json.dumps(res.to_dict()))
+                self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
             for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
                        dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")):
                 with self.subTest(tokenizer_version=tv, kw=sorted(kw)):
@@ -5119,11 +5140,62 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
                     resp = server.call_orient({"query": query, "k": 8})
                     self.assertFalse(resp["isError"])
                     got = {p["source_id"] for p in resp["structuredContent"]["pointers"]}
-                    if tv == 2:
-                        self.assertIn(self.SECRET, got)
-                        continue
+                    self.assertNotIn(self.SECRET, got)
                     self.assertNotIn("ab3d4ef6ghij", json.dumps(resp))
                     self.assertEqual(got & set(self.BENIGN), set(self.BENIGN), got)
+
+    def test_v2_only_credential_path_withheld_on_v3_pin(self) -> None:
+        """Commit 3c R1 P0: the v2 path rule stays in the public union on v3 pins, so an `İ`-led
+        credential path v3 ingest leaves unredacted never egresses via orient() or MCP."""
+        from atlas import engine as engine_mod
+        from atlas.chunk import is_secret_path_v3
+
+        secret, frag = "keys/\u0130sk_live_abcdef123456/x.md", "sk_live_abcdef123456"
+        self.assertFalse(is_secret_path_v3(secret))  # precondition: only the v2 rule catches it
+        sources = [(sid, f"quokka ledger vault routing marker{i}\nquokka ledger vault anchor{i}\n".encode())
+                   for i, sid in enumerate((secret, *self.BENIGN))]
+        sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(6)]
+        query = "quokka ledger vault routing"
+
+        def egress() -> list[str]:
+            enc = HashingEncoder(dim=64)  # fresh pin: cartography masks are cached per state
+            atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=3), enc)
+            res = atlas.orient(query, k=8)
+            out = [json.dumps(res.to_dict()) + res.orientation_text]
+            for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
+                       dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift"),
+                       dict(bitter_lesson=True, output_style="compact_facts")):
+                resp = OrientServer(atlas, include_structured_content=True, **kw).call_orient({"query": query, "k": 8})
+                self.assertFalse(resp["isError"])
+                out.append(json.dumps(resp))
+            return out
+
+        def pre_fix(sid: str, version: int) -> bool:  # the reviewed union: v3 rule twice on v3 pins
+            return engine_mod._secret_like_path(sid, version=version) or is_secret_path_v3(sid)
+
+        with mock.patch.object(engine_mod, "_is_public_secret_path", pre_fix):
+            self.assertTrue(any(frag in blob for blob in egress()), "negative control: pre-fix union must leak")
+        self.assertEqual([i for i, blob in enumerate(egress()) if frag in blob], [])
+
+    def test_all_withheld_snapshot_orients_like_an_empty_one(self) -> None:
+        """Commit 3c R1 P1: zero public units read identically whether or not withheld rows exist."""
+        enc = HashingEncoder(dim=64)
+        empty = Atlas(encoder=enc)
+        withheld = Atlas(AtlasSnapshot.build_from_sources(
+            [(self.SECRET, b"quokka ledger vault\n"), ("secrets/ghp_1234567890abcdef.env", b"quokka vault\n")],
+            enc, tokenizer_version=3), enc)
+        self.assertEqual(len(withheld.snapshot.active_source_ids()), 2)  # internal rows exist
+        for query in ("quokka ledger vault", "orchard"):
+            with self.subTest(query=query):
+                a, b = empty.orient(query, k=4), withheld.orient(query, k=4)
+                self.assertEqual((b.pointers, b.active_source_count, b.funnel.n_active_units), ((), 0, 0))
+                self.assertEqual(a.orientation_text, b.orientation_text)
+                for kw in ({}, dict(bitter_lesson=True, output_style="compact_facts")):
+                    texts = []
+                    for atlas in (empty, withheld):
+                        t = OrientServer(atlas, **kw).call_orient({"query": query, "k": 4})["content"][0]["text"]
+                        texts.append(re.sub(r'(epoch(?:_id)?"?[=:]|data_version"?[=:])\s*\d+', r"\1N", t))
+                    self.assertEqual(texts[0], texts[1], kw)
 
     def test_v3_benign_operational_and_filing_paths_served_credential_paths_withheld(self) -> None:
         """Commit 1c.1 Gate C2-4: SHAs, UUIDs, ticket / accession / timestamp ids and dates never
@@ -5276,8 +5348,7 @@ class V4aCommit2McpTests(unittest.TestCase):
                     self.assertFalse(seen & set(adds))
                     self.assertFalse(set(adds) & set(item.get("matched", [])))  # Commit 2.1
                     seen.update(adds)
-                    if item.get("latent_only"):
-                        self.assertNotIn("matched", item)
+                    self.assertNotIn("latent_only", item)  # Commit 3c: a dense-arm tell on lane-free wires
                 # Commit 2.1: adds are non-query bridge terms only; query words stay in `matched`.
                 self.assertTrue(seen and seen <= {t for t, _, _ in sc["bridge_terms"]}, seen)
                 self.assertFalse({"submit_job", "requests"} & seen)
@@ -5289,6 +5360,28 @@ class V4aCommit2McpTests(unittest.TestCase):
                 self.assertNotIn("ab3d4ef6ghij", text)
         lexical = _bl(self._arms()["bm25_only"].call_orient({"query": self.QUERY, "k": 4}))
         self.assertFalse(any(item.get("latent_only") for item in lexical["pointers"]))  # no dense lane at all
+
+    def test_latent_only_suppressed_on_tail_lift_but_emitted_on_rrf(self) -> None:
+        import dataclasses
+
+        atlas = self._atlas()
+        base = atlas.orient(self.QUERY, k=1, evidence_set=True, hybrid_bm25=True, fusion_mode="rrf")
+        self.assertTrue(base.pointers)
+        n = len(base.pointers)
+        fake = dataclasses.replace(base, pointer_lanes=("dense",) * n, pointer_q_overlap=(0,) * n)
+        rrf_srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,
+                               fusion_mode="rrf", output_style="compact_facts")
+        rrf_srv.atlas.orient = lambda *a, **kw: fake
+        rrf_out = json.loads(rrf_srv.call_orient({"query": "nooverlapterm", "k": 1})["content"][0]["text"])
+        self.assertTrue(rrf_out["pointers"][0].get("latent_only"), "positive control: RRF must emit latent_only")
+        for style in ("compact_facts", "free_form"):
+            with self.subTest(style=style):
+                tl_srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,
+                                      fusion_mode="tail_lift", output_style=style)
+                tl_srv.atlas.orient = lambda *a, **kw: fake
+                tl_out = json.loads(tl_srv.call_orient({"query": "nooverlapterm", "k": 1})["content"][0]["text"])
+                self.assertTrue(tl_out["pointers"], style)
+                self.assertNotIn("latent_only", tl_out["pointers"][0], f"tail_lift ({style}) leaked latent_only")
 
     def test_bm25_only_sig_2hop_tail_lift_stdio_server(self) -> None:
         tmp = Path(tempfile.mkdtemp())

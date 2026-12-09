@@ -4421,33 +4421,38 @@ class V4aCommit1cRound1Tests(unittest.TestCase):
                 self.assertFalse(_secret_like_path(path, version=3))
 
     def test_orient_prose_never_echoes_v3_secret_terms_on_v1_and_v2_pins(self) -> None:
+        """v1/v2 pins are fail-closed: no vocabulary term (secret-shaped or benign) reaches prose,
+        `pointer_terms` or `latent_clue`; the same benign slot still echoes on a v3 pin."""
+        from atlas.engine import _independent_witnesses
+
+        two_hop = (dict(sig_2hop=True), dict(sig_2hop=True, evidence_set=True, hybrid_bm25=True))
         for term, secret in (("ab3d4ef6ghij", True), ("quokkamarble", False)):
             sources = [(f"pay/p{i}.md", f"walrus ledger reconciliation {term} batch{i} note{i}\n".encode())
                        for i in range(2)] + _v3e_sources()
-            for tv in (1, 2):
+            for tv in (1, 2, 3):
+                if secret and tv == 3:
+                    continue  # v3 ingest redacts the secret-shaped term itself
                 with self.subTest(term=term, tokenizer_version=tv):
                     atlas = _v3e_atlas(sources, tokenizer_version=tv)
                     state = atlas.head().payload
                     bm25 = atlas._bm25_for(state)
                     tid = bm25.lookup[term]  # the pin's own tokenization keeps the term
                     post = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
-                    from atlas.engine import _independent_witnesses
-                    self.assertIsNotNone(_independent_witnesses(state, bm25, post))
+                    self.assertIsNotNone(_independent_witnesses(state, bm25, post))  # witnessed: not vacuous
                     text = atlas.orient("walrus ledger reconciliation", k=4).orientation_text
                     self.assertIn("pay/p", text)
-                    if secret:
+                    if tv < 3:
                         self.assertNotIn(term, text)
                     else:
-                        self.assertIn(term, text)  # control: the same slot echoes a benign term
-                    # Hop-2 clue echo (prose + latent_clue), default and evidence-set two-hop paths.
-                    for kw in (dict(sig_2hop=True), dict(sig_2hop=True, evidence_set=True, hybrid_bm25=True)):
+                        self.assertIn(term, text)  # control: the same slot echoes a benign term on v3
+                    # Hop-2 clue echo (prose + latent_clue + pointer_terms), default and evidence-set paths.
+                    for kw in two_hop:
                         res = atlas.orient("walrus ledger reconciliation", k=4, **kw)
                         dumped = json.dumps(res.to_dict()) + res.orientation_text + str(res.funnel.latent_clue)
-                        if secret:
+                        if tv < 3:
                             self.assertNotIn(term, dumped, kw)
-                    if not secret and tv == 2:  # control (v1 pins never form a hop-2 clue)
+                    if tv == 3:  # control (v1/v2 pins never egress a hop-2 clue)
                         self.assertIn(term, atlas.orient("walrus ledger reconciliation", k=4, sig_2hop=True).funnel.latent_clue)
-
     def test_joint_pair_predicate_matches_brute_force(self) -> None:
         import random
         from atlas.engine import _joint_pair_exists
@@ -5388,9 +5393,13 @@ class V4aCommit2Tests(unittest.TestCase):
                 atlas.orient(q, sig_2hop=False, **kw)
                 no_hop2_gemv = _CountingMatrix.calls
                 _CountingMatrix.calls = 0
-                with patch.object(engine_module, "_encode_hop2_query", wraps=engine_module._encode_hop2_query) as spy:
+                real_gate, gate_clues = engine_module._hop2_tail_lift_gate, []
+                with patch.object(engine_module, "_encode_hop2_query", wraps=engine_module._encode_hop2_query) as spy, \
+                        patch.object(engine_module, "_hop2_tail_lift_gate",
+                                     side_effect=lambda *a: gate_clues.append(real_gate(*a)) or gate_clues[-1]):
                     res = atlas.orient(q, sig_2hop=True, **kw)
-                self.assertTrue(res.funnel.latent_clue)  # a clue existed: the skip, not a missing clue
+                self.assertTrue(any(gate_clues))  # an internal clue existed: the skip, not a missing clue
+                self.assertEqual(res.funnel.latent_clue, "")  # v2 pin: the clue never egresses
                 self.assertEqual(spy.call_count, expect_calls)
                 self.assertEqual(_CountingMatrix.calls - no_hop2_gemv, expect_calls)
                 self.assertEqual(res.funnel.hop2_added, expect_calls)
@@ -5914,8 +5923,19 @@ class V4aCommit2Round2Tests(unittest.TestCase):
         everyone = [int(u) for u in state.active_ids]
         anchors = lambda: {t for _, _, t in engine_module._select_tail_lift_hop2_anchors(  # noqa: E731
             state, bm25, everyone, set(), 999)}
-        with patch.object(engine_module, "_src_v3_safe_mask", side_effect=lambda st, _b: st._src_safe_mask):
-            self.assertIn("zephyrlink", anchors())  # v2 path custody alone counts the keys/ witness
+        # Commit 3c: `_src_safe_mask` / `_pos_safe_mask` themselves enforce the v2 U v3 path union, so the
+        # negative control bypasses both rules on a fresh (uncached-cartography) pin.
+        v2_only = lambda sid, v: engine_module._secret_like_path(sid, version=v)  # noqa: E731
+        with patch.object(engine_module, "_is_public_secret_path", side_effect=v2_only):
+            raw_atlas = V4aCommit2Tests._atlas(files, tokenizer_version=2)
+            raw_state = raw_atlas.head().payload
+            engine_module._ensure_cartography(raw_state)
+            raw_bm25 = raw_atlas._bm25_for(raw_state)
+            all_safe = np.ones_like(raw_state._src_safe_mask, dtype=bool)
+            with patch.object(engine_module, "_src_v3_safe_mask", side_effect=lambda _st, _b: all_safe):
+                raw = {t for _, _, t in engine_module._select_tail_lift_hop2_anchors(
+                    raw_state, raw_bm25, [int(u) for u in raw_state.active_ids], set(), 999)}
+        self.assertIn("zephyrlink", raw)  # negative control without v3 path custody
         self.assertNotIn("zephyrlink", anchors())
         self.assertIn("kestrel", anchors())
 
@@ -5956,18 +5976,45 @@ class V4aCommit2Round2Tests(unittest.TestCase):
             for lam in (0.0, 1.0):
                 with self.subTest(q=q, lam=lam):
                     seen: list[list[int]] = []
+                    internal: list[str] = []
                     with patch.object(engine_module, "_hop2_tail_lift_gate",
-                                      side_effect=lambda st, b, s, *a: (seen.append(list(s)), real_gate(st, b, s, *a))[1]):
+                                      side_effect=lambda st, b, s, *a: (seen.append(list(s)),
+                                                                        internal.append(real_gate(st, b, s, *a)))[1]
+                                      or internal[-1]):
                         res = atlas.orient(q, k=4, sig_2hop=True, dense_weight=lam, hybrid_bm25=True, **self._TL)
                     self.assertTrue(seen)
+                    self.assertEqual(res.funnel.latent_clue, "")  # v2 pin: the clue never egresses
                     seeds = {u for s in seen for u in s}
-                    clue = set(res.funnel.latent_clue.split())
+                    clue = set(" ".join(internal).split())  # the internal Hop-2 clue the seeds proposed
                     if from_masked:
-                        self.assertTrue(seeds and seeds <= set(masked), (seeds, masked))
+                        # Commit 3c withholds v3-unsafe paths from candidate seeds on v2 pins too; any
+                        # remaining password-bearing seed (deploy/quill_env.md) still must not emit `orchard`.
+                        self.assertNotIn(by_src["keys/ab3d4ef6ghij.md"][0], seeds)
+                        self.assertIn(by_src["deploy/quill_env.md"][0], seeds)
                         self.assertNotIn("orchard", clue)
                     else:
                         self.assertTrue(seeds & set(benign), (seeds, benign))
                         self.assertIn("orchard", clue)
+
+    def test_r3_p0_hyphen_split_api_key_values_never_egress_on_legacy_pins(self) -> None:
+        # v1/v2 cut `api-key` at the hyphen into `api` + `key`; a padded value escapes the v2 scrubber
+        # and sits in two sources, so only the split-piece screen keeps it out of every egress field.
+        value = "copperheronvale"
+        for tv in (1, 2):
+            for key in ("api-key", "my_api-key", "X-Api-Key-Prod"):
+                files = {**_C23_FILES,
+                         "cfg/a.md": f"kestrel deploy config\n{key}:          {value}\nkestrel lease\n".encode(),
+                         "cfg/b.md": f"kestrel staging config\n{key}:          {value}\nkestrel lease\n".encode()}
+                atlas = V4aCommit2Tests._atlas(files, tokenizer_version=tv)
+                state = atlas.head().payload
+                self.assertIn(value, atlas._bm25_for(state).lookup)  # the value IS in the legacy vocab
+                for q in ("kestrel deploy config", "kestrel staging config lease"):
+                    for kw in (dict(), dict(sig_2hop=True, evidence_set=True, fusion_mode="tail_lift",
+                                            hybrid_bm25=True, max_per_source=1)):
+                        with self.subTest(tv=tv, key=key, q=q, hop2=bool(kw)):
+                            res = atlas.orient(q, k=6, **kw)
+                            egress = json.dumps(res.to_dict(), default=str) + res.orientation_text
+                            self.assertNotIn(value, egress + str(res.funnel.latent_clue))
 
     def test_p1_4_over_cap_fallback_ranks_both_lists_as_one_pool(self) -> None:
         # zz/kestrel.md@0 (12.0) fills zz's cap in the capped pass, so zz@921 (4.46) stays in `ranked2`
@@ -7317,3 +7364,121 @@ class Commit3bInt8ServingTests(unittest.TestCase):
             self.assertIn("mine.txt", final.active_source_ids())
             self.assertNotIn("peer.txt", final.active_source_ids())  # not in corpus: retired by the sync
             self.assertEqual(_manifest(idx)["format"], "latent-atlas-v4")
+
+
+class Commit3cV4IntegrityTests(unittest.TestCase):
+    """Lazy FORMAT_V4 loads: O(d) live-sum bounds at load, one full raw-row scan before any write."""
+
+    def _saved(self, td: str, *, withdraw: int = 2) -> tuple[Path, HashingEncoder]:
+        enc = HashingEncoder(dim=32, seed=17)
+        atlas = _q8_atlas(enc, 20)
+        atlas.maintain(withdraw_sources=[f"doc_{i:02d}.txt" for i in range(withdraw)])  # tombstones, no rotation
+        d = Path(td) / "idx"
+        atlas.save(d)
+        return d, enc
+
+    @staticmethod
+    def _adir(d: Path) -> Path:
+        return d / _manifest(d)["arrays_dir"]
+
+    def test_fresh_build_is_validated_and_lazy_load_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, enc = self._saved(td)
+            snap = AtlasSnapshot.load(d)
+            self.assertFalse(snap._raw_q8_validated)
+            self.assertTrue(_q8_atlas(enc, 4).snapshot._raw_q8_validated)
+            self.assertFalse(snap._fork_mutable()._raw_q8_validated)  # the flag travels with forks
+            snap.save(Path(td) / "copy")
+            self.assertTrue(snap._raw_q8_validated)
+
+    def test_corrupt_tombstone_blocks_write_paths_but_not_serving(self) -> None:
+        for mmap in (False, True):
+            with self.subTest(mmap=mmap), tempfile.TemporaryDirectory() as td:
+                d, enc = self._saved(td)
+                adir = self._adir(d)
+                active = np.load(adir / "active.npy")
+                dead = int(np.flatnonzero(~active)[0])
+                raw = np.load(adir / "raw_x_q8.npy")
+                raw[dead, 0] = -128  # a retired row: no decode ever touches it
+                np.save(adir / "raw_x_q8.npy", raw)
+                atlas = Atlas.load(d, enc, mmap=mmap)
+                self.assertTrue(atlas.orient("ledger beta_1", k=3).pointers)  # serving never scans raw_x_q8
+                with self.assertRaises(ValueError):
+                    atlas.maintain(add_or_edit_sources=[("new.txt", b"fresh ledger record for beta_1\n")])
+                with self.assertRaises(ValueError):
+                    atlas.snapshot.apply_whitening()
+                with self.assertRaises(ValueError):
+                    atlas.snapshot.save(Path(td) / "copy")
+                self.assertFalse(atlas.snapshot._raw_q8_validated)
+                del atlas
+                gc.collect()
+
+    def test_rigged_live_sum_is_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, enc = self._saved(td)
+            adir = self._adir(d)
+            live = np.load(adir / "live_x_sum.npy")
+            n_active = int(np.load(adir / "active.npy").sum())
+            rigged = live.copy()
+            rigged[0] += 0.5  # inside the norm bound: only the full scan sees it
+            np.save(adir / "live_x_sum.npy", rigged)
+            atlas = Atlas.load(d, enc)
+            self.assertTrue(atlas.orient("ledger beta_1", k=3).pointers)
+            with self.assertRaisesRegex(ValueError, "live_x_sum"):
+                atlas.snapshot.save(Path(td) / "copy")
+            with self.assertRaisesRegex(ValueError, "live_x_sum"):
+                atlas.maintain(withdraw_sources=["doc_05.txt"])
+            del atlas
+            gc.collect()
+            over = np.zeros_like(live)
+            over[0] = n_active * 1.01  # beyond any sum of n_active unit rows
+            np.save(adir / "live_x_sum.npy", over)
+            with self.assertRaisesRegex(ValueError, "norm"):
+                AtlasSnapshot.load(d)
+
+    def test_empty_active_set_requires_exact_zero_live_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, enc = self._saved(td, withdraw=20)  # every source withdrawn without a rotation
+            adir = self._adir(d)
+            self.assertFalse(np.load(adir / "live_x_sum.npy").any())  # residue never persisted
+            AtlasSnapshot.load(d)
+            tiny = np.zeros(32)
+            tiny[3] = 1e-12
+            np.save(adir / "live_x_sum.npy", tiny)
+            with self.assertRaisesRegex(ValueError, "zero"):
+                AtlasSnapshot.load(d)
+
+    def test_malformed_active_mask_fails_closed_at_load(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, _ = self._saved(td)
+            adir = self._adir(d)
+            active = np.load(adir / "active.npy")
+            dead = int(np.flatnonzero(~active)[0])
+            flipped = active.copy()
+            flipped[dead] = True  # in-length tombstone revival: disagrees with the manifest n_active
+            for bad, msg in ((np.append(active, True), "shape"), (active.astype(np.int8), "bool"),
+                             (active[:-1], "shape"), (flipped, "n_active")):
+                with self.subTest(msg=msg, n=len(bad)):
+                    np.save(adir / "active.npy", bad)
+                    for load_dense in (True, False):
+                        with self.assertRaisesRegex(ValueError, msg):
+                            AtlasSnapshot.load(d, load_dense=load_dense)
+            np.save(adir / "active.npy", active)
+            AtlasSnapshot.load(d)
+
+    def test_rotation_reuses_decoded_rows_and_freeze_locks_z(self) -> None:
+        enc = HashingEncoder(dim=32, seed=17)
+        atlas = _q8_atlas(enc, 12)
+        snap = atlas.snapshot
+        with patch.object(AtlasSnapshot, "_recompute_live_x_sum", side_effect=AssertionError("second decode")):
+            atlas.apply_whitening()
+        snap = atlas.snapshot
+        act = np.flatnonzero(snap._active[: snap._n])
+        np.testing.assert_allclose(snap._live_x_sum, snap._recompute_live_x_sum(act), atol=1e-9)
+        view = snap.freeze()
+        self.assertFalse(snap._Zb.flags.writeable)
+        self.assertFalse(snap._Zb_inv.flags.writeable)
+        z_before = np.array(view._Zb[: view._n])
+        atlas.maintain(add_or_edit_sources=[("new.txt", b"fresh ledger record for beta_1\n")], rotate_epoch=True)
+        np.testing.assert_array_equal(view._Zb[: view._n], z_before)  # the frozen view never moved
+        self.assertTrue(atlas.orient("ledger beta_1", k=3).pointers)
