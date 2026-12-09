@@ -53,6 +53,7 @@ from .chunk import (
     tokenize_path,
 )
 from .custody import Pin, Publication
+from .quant import Int8UnitRows, dequantize_unit_int8, int8_cosine_scores, validate_unit_int8_chunk
 from .embed import Encoder, HashingEncoder, validate_encoder_for_snapshot
 from .kv_reader import (
     BankConflict,
@@ -281,7 +282,34 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
 
 def _is_readonly_f32_memmap(array: np.ndarray) -> bool:
     """True for a read-only float32 memory map of an immutable generation column file."""
-    return isinstance(array, np.memmap) and array.dtype == np.float32 and not array.flags.writeable
+    return _is_readonly_memmap(array, np.float32)
+
+
+def _is_readonly_memmap(array: Any, dtype: Any) -> bool:
+    """True for a read-only `dtype` memory map (or a view of one) of an immutable generation file."""
+    if not isinstance(array, np.ndarray) or array.dtype != np.dtype(dtype) or array.flags.writeable:
+        return False
+    base: Any = array
+    while base is not None:
+        if isinstance(base, np.memmap):
+            return True
+        base = getattr(base, "base", None)
+        if base is not None and not isinstance(base, np.ndarray):
+            return False
+    return False
+
+
+def _pin_column(view: np.ndarray, dtype: Any, cached: Any) -> np.ndarray:
+    """Read-only pin copy policy for one dense column: zero-copy for an immutable mmap, adopt a private
+    owned array, otherwise copy (never alias a live snapshot cache)."""
+    if _is_readonly_memmap(view, dtype):
+        return view
+    if view.flags.owndata and view.dtype == np.dtype(dtype) and cached is not view:
+        view.setflags(write=False)
+        return view
+    out = np.array(view, dtype=dtype, copy=True)
+    out.setflags(write=False)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +325,10 @@ class _DeferredRawRows:
         idx = int(uid)
         if idx < 0 or idx >= self.n:
             raise IndexError(idx)
+        if getattr(self.frozen, "dense_storage", "fp32") == "int8":
+            q, inv = self.frozen._X[idx], self.frozen._X_inv[idx : idx + 1]
+            validate_unit_int8_chunk(q, inv)  # lazily, on every decode (fail closed)
+            return dequantize_unit_int8(q, inv[0])
         return np.array(self.frozen._X[idx], dtype=np.float32, copy=True)
 
     def materialize(self) -> np.ndarray:
@@ -307,7 +339,10 @@ class _DeferredRawRows:
             cached = self._cached
             if cached is None:
                 backing = self.frozen._X
-                if _is_readonly_f32_memmap(backing):
+                if getattr(self.frozen, "dense_storage", "fp32") == "int8":
+                    # FP32 compatibility decode (validated); never used by INT8 serving paths.
+                    cached = self.frozen._decode_x_rows(np.arange(self.n), dtype=np.float32)
+                elif _is_readonly_f32_memmap(backing):
                     cached = backing[: self.n]  # immutable generation file: zero-copy view
                 else:
                     cached = np.array(backing[: self.n], dtype=np.float32, copy=True)
@@ -385,6 +420,12 @@ class _EnginePinState:
     tokenizer_version: int = TOKENIZER_VERSION_V1  # the lineage's lexical tokenizer (vocab / postings / queries)
     loaded_manifest_sha256: str = ""  # bare sha256 of the manifest this pin's snapshot was loaded from
     dense_loaded: bool = True  # False: BM25-only (`load_dense=False`) pin with no dense rows at all
+    # INT8 (FORMAT_V4) pins: active-position unit-norm codes + float32 inv norms (read-only; zero-copy
+    # over an all-active mmapped generation). `z_matrix` is then an `Int8UnitRows` decoding view that is
+    # never materialized on serving paths: every full-matrix product goes through `score_dense`.
+    dense_storage: str = "fp32"
+    z_q8: np.ndarray | None = None
+    z_inv: np.ndarray | None = None
     # The frozen snapshot generation this pin reads (keeps zero-copy mmap views' owner alive).
     _generation: Any = field(default=None, repr=False, compare=False)
     _pos_src_idx: np.ndarray | None = None
@@ -431,7 +472,32 @@ class _EnginePinState:
         ok = norms.astype(np.float64) >= 1e-8
         out = X.copy()
         out[ok] = diff[ok] / norms[ok][:, None]
+        if self.dense_storage == "int8" and (~ok).any():
+            # INT8 snapshots' fallback: unit-normalized x (a zero row stays zero), like AtlasSnapshot.
+            xb = X[~ok]
+            xn = np.linalg.norm(xb.astype(np.float64), axis=1)
+            fb = np.zeros_like(xb)
+            nz = xn > 0.0
+            fb[nz] = xb[nz] / xn[nz].astype(np.float32)[:, None]
+            out[~ok] = fb
         return out
+
+    def score_dense(self, q: np.ndarray, *, pos_ids: np.ndarray | None = None) -> np.ndarray:
+        """Dense scores of the (already centered) query against every active position, or `pos_ids`
+        in caller order: the INT8 cosine kernel for INT8 pins, exactly `z_matrix @ q` for FP32 pins."""
+        if self.z_q8 is not None:
+            return int8_cosine_scores(self.z_q8, self.z_inv, np.asarray(q), row_ids=pos_ids)
+        Z = self.z_matrix
+        return Z @ q if pos_ids is None else Z[pos_ids] @ q
+
+    def z_at_pos(self, pos: int) -> np.ndarray:
+        """Read-only centered row at one active position (INT8 pins: a fresh decode)."""
+        if self.z_q8 is not None:
+            z = dequantize_unit_int8(self.z_q8[int(pos)], self.z_inv[int(pos)])
+        else:
+            z = self.z_matrix[int(pos)]
+        z.setflags(write=False)
+        return z
 
     def compute_sparse_sig(self, tokens: Sequence[str]) -> dict[str, float]:
         if not tokens:
@@ -464,11 +530,10 @@ class _EnginePinState:
         if uid < 0 or uid >= len(self.id_to_pos):
             raise IndexError(uid)
         pos = int(self.id_to_pos[uid])
-        if pos < 0 or pos >= len(self.z_matrix):
+        n_rows = len(self.z_q8) if self.z_q8 is not None else len(self.z_matrix)
+        if pos < 0 or pos >= n_rows:
             raise KeyError(uid)
-        z = self.z_matrix[pos]
-        z.setflags(write=False)
-        return z
+        return self.z_at_pos(pos)
 
     @property
     def has_raw(self) -> bool:
@@ -1631,7 +1696,16 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
         active_ids = _ro_view(active_view)
-        if _is_readonly_f32_memmap(z_view):
+        q8 = getattr(frozen, "dense_storage", "fp32") == "int8"
+        z_q8 = z_inv = None
+        if q8:
+            cache = snapshot._zcache
+            z_q8 = _pin_column(z_view, np.int8, None if cache is None else cache[3])
+            z_inv = _pin_column(
+                frozen._z_inv_view(), np.float32, None if cache is None or len(cache) < 6 else cache[5],
+            )
+            z_matrix = Int8UnitRows(z_q8, z_inv)  # decoding view: never a full FP32 materialization
+        elif _is_readonly_f32_memmap(z_view):
             # All rows active over an immutable read-only generation map: zero-copy (the view owns a
             # reference to the mapping; `_generation` pins the frozen snapshot for the pin's lifetime).
             # Tombstoned generations never reach here: `_z_views` gathers active positions instead.
@@ -1716,6 +1790,9 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             tokenizer_version=int(frozen.tokenizer_version),
             loaded_manifest_sha256=str(getattr(snapshot, "_loaded_manifest_sha256", "")),
             dense_loaded=bool(getattr(frozen, "dense_loaded", True)),
+            dense_storage="int8" if q8 else "fp32",
+            z_q8=z_q8,
+            z_inv=z_inv,
             _generation=frozen,
         )
 
@@ -3915,7 +3992,6 @@ class Atlas:
         pinned_epoch = state.epoch_id
         pinned_ver = state.data_version
         active_ids_arr = state.active_ids
-        Z = state.z_matrix
         excluded = frozenset(exclude_units or ())
         active_set = state.active_set if not excluded else state.active_set - excluded
         id_to_pos = state.id_to_pos
@@ -3941,7 +4017,9 @@ class Atlas:
         # 1. Compute hybrid seed scores: epoch-centered dense + capped rare-IDF sparse
         q_cent = state.center_vector(q_raw)
         # [n_act]; a caller-cached column is copied so the -inf masking never touches the cache.
-        dense_scores = Z @ q_cent if precomputed_dense is None else np.array(precomputed_dense, copy=True)
+        dense_scores = (
+            state.score_dense(q_cent) if precomputed_dense is None else np.array(precomputed_dense, copy=True)
+        )
         dense_scores[~state._pos_safe_mask] = -np.inf
         for uid in excluded:
             pos = int(id_to_pos[uid])
@@ -4900,7 +4978,7 @@ class Atlas:
             key = q_cent.tobytes()
             col = dense_cache.get(key)
             if col is None:
-                col = state.z_matrix @ q_cent
+                col = state.score_dense(q_cent)
                 col.setflags(write=False)
                 dense_cache[key] = col
             return col
@@ -5037,12 +5115,15 @@ class Atlas:
             anchor_vec = vecs[0] if q_anchor is None else q_anchor  # whole query, never a clause
             q_cent = state.center_vector(anchor_vec)
             dense = dense_scores(anchor_vec)
-            v_top = state.z_matrix[int(np.argmax(dense))]
+            v_top = state.z_at_pos(int(np.argmax(dense)))
+            if state.z_q8 is not None:  # decoded INT8 row: renormalize before the projection
+                vt_norm = float(np.linalg.norm(v_top.astype(np.float64)))
+                v_top = (v_top / np.float32(vt_norm)).astype(np.float32) if vt_norm > 0.0 else v_top
             r = q_cent - float(q_cent @ v_top) * v_top
             r_norm = float(np.linalg.norm(r))
             if r_norm >= 0.20:
                 r = r / r_norm
-                r_scores = state.z_matrix @ r
+                r_scores = state.score_dense(r)
                 lex = {
                     u for u in (
                         bm25.top(query, pool, distinct=True, safe_mask=state._pos_safe_mask)
@@ -5771,7 +5852,7 @@ class Atlas:
                         encode_t0 = time.perf_counter()
                         text2_vec = _encode_hop2_query(self.encoder, text2)
                         hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
-                        h2_den = state.z_matrix @ state.center_vector(text2_vec)
+                        h2_den = state.score_dense(state.center_vector(text2_vec))
                         hd_m = float(h2_den.mean()) if h2_den.size else 0.0
                         hd_s = max(float(h2_den.std()), 1e-6) if h2_den.size else 1.0
                         z_h2_den = np.maximum(0.0, (h2_den - hd_m) / hd_s)

@@ -21,7 +21,7 @@ from typing import Any
 
 from .__main__ import (
     _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
-    _onnx_encoder, verify_snapshot_encoder,
+    _onnx_encoder, default_build_dim, manifest_dense_storage, verify_snapshot_encoder,
 )
 from .chunk import _IGNORE_DIRS, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
@@ -31,8 +31,12 @@ from .embed import (
 from .engine import Atlas
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
-from .snapshot import _os_unlock, _try_os_lock
+from .snapshot import (
+    _ABSENT_MANIFEST_TOKEN, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict, _disk_key, _os_unlock, _read_manifest_bytes,
+    _try_os_lock,
+)
 import contextlib
+import hashlib
 import threading
 import time
 
@@ -71,10 +75,11 @@ def _cli_maintain_lock(index: Path, timeout_s: float = 120.0):
         tlock.release()
 
 
-def _encoder(index: Path, name: str, onnx_model: Path | None = None) -> Encoder:
+def _encoder(index: Path, name: str, onnx_model: Path | None = None, dim: int | None = None) -> Encoder:
     """Existing index: restore and strictly verify its exact encoder_id (the centralized read-side
-    rule). New index: bge, nomic, qwen, harrier or hashing. `onnx_model` selects the torch-free BGE
-    ONNX CPU encoder (BGE only, fail-closed); everything else is pinned to `device="cpu"`."""
+    rule). New index: bge, nomic, qwen, harrier or hashing, at `dim` or the encoder's default (native
+    384 for BGE incl. ONNX, harrier native, else 256). `onnx_model` selects the torch-free BGE ONNX CPU
+    encoder (BGE only, fail-closed); everything else is pinned to `device="cpu"`."""
     if onnx_model is not None and name not in ("auto", "bge"):
         raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {name}.")
     manifest = index / "manifest.json"
@@ -100,11 +105,36 @@ def _encoder(index: Path, name: str, onnx_model: Path | None = None) -> Encoder:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
     if onnx_model is not None:
-        return _onnx_encoder(Path(onnx_model), 256, None)
+        return _onnx_encoder(Path(onnx_model), default_build_dim("onnx") if dim is None else int(dim), None)
     resolved = _auto_encoder_name() if name == "auto" else _ENCODERS[name]
-    if resolved == "harrier":  # pinned to its native width; never the 256-d default
+    if resolved == "harrier" and dim is None:  # pinned to its native width; never the 256-d default
         return _make_encoder(resolved, dim=HARRIER_NATIVE_DIM, device="cpu")
-    return _make_encoder(resolved, device="cpu")
+    return _make_encoder(resolved, dim=default_build_dim(resolved) if dim is None else int(dim), device="cpu")
+
+
+def _pin_index_settings(index: Path, args: argparse.Namespace) -> bytes | None:
+    """Pinned manifest bytes of an existing index (None for a new one). An explicit `--dense-storage` /
+    `--dim` that conflicts with the index fails closed HERE: before any lockfile, scan or encoder load."""
+    raw = _read_manifest_bytes(index / "manifest.json")
+    if raw is None:
+        return None
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+        if not isinstance(meta, dict) or "dim" not in meta:
+            raise ValueError("manifest missing required 'dim'")
+    except ValueError as exc:
+        raise SystemExit(f"Malformed atlas manifest at {index / 'manifest.json'}: {exc}") from exc
+    want = getattr(args, "dense_storage", None)
+    have = manifest_dense_storage(meta)
+    if want is not None and want != have:
+        raise SystemExit(
+            f"--dense-storage {want} conflicts with the existing index ({have}); rebuild the index to change it "
+            "(fail-closed)"
+        )
+    dim = getattr(args, "dim", None)
+    if dim is not None and dim != meta["dim"]:
+        raise SystemExit(f"--dim {dim} conflicts with the existing index (dim={meta['dim']!r}) (fail-closed)")
+    return raw
 
 
 def _is_qwen(enc: Encoder) -> bool:
@@ -173,9 +203,13 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"corpus_dir {corpus} is not a directory")
     if index == corpus or corpus.is_relative_to(index):
         raise SystemExit(f"--index ({index}) must not equal or contain corpus_dir ({corpus})")
+    _pin_index_settings(index, args)  # fast fail: before the lockfile is created or anything is scanned
     index.mkdir(parents=True, exist_ok=True)
     with _cli_maintain_lock(index):
-        enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None))
+        # Authoritative pin under the lock: a maintain that waited sees the holder's publication and
+        # re-checks its explicit settings against THAT generation (never a stale pre-lock read).
+        pinned_raw = _pin_index_settings(index, args)
+        enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None), getattr(args, "dim", None))
         if (index / "manifest.json").exists():
             try:  # write-side custody before any scan/encode (e.g. a read-only legacy ONNX attach)
                 meta = json.loads((index / "manifest.json").read_text(encoding="utf-8"))
@@ -214,12 +248,22 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
                 verify_snapshot_encoder(atlas.snapshot, enc)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
+            # The loaded generation (whose CAS token save() publishes against) must be the pinned one
+            # the dim / dense-storage settings were checked on.
+            if pinned_raw is None or atlas.snapshot._loaded_manifest_sha256 != hashlib.sha256(pinned_raw).hexdigest():
+                raise SystemExit(f"maintain: {index} changed concurrently; retry")
             indexed = {
                 sid: atlas.snapshot._pointer_at(uids[0]).source_version
                 for sid, uids in atlas.snapshot.source_to_units.items() if uids
             }
         else:
-            atlas, indexed = Atlas(encoder=enc), {}
+            fresh = AtlasSnapshot(
+                dim=enc.dim, encoder_id=enc.model_id, dense_storage=getattr(args, "dense_storage", None) or "fp32",
+            )
+            # First publication CAS: save() refuses if a peer (e.g. `build`, which does not take the
+            # CLI maintenance lock) creates the manifest after the absence observed above.
+            fresh.__dict__.setdefault("_disk_bases", {})[_disk_key(index)] = _ABSENT_MANIFEST_TOKEN
+            atlas, indexed = Atlas(fresh, enc), {}
         snap = atlas.snapshot
         if args.salient or existing_bank is not None:
             # Fail closed before mutating or saving the Atlas if the encoder does not support --salient.
@@ -236,15 +280,23 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         report = None
         saved = False
         if changed or gone or empties:
-            first = snap._n_active == 0
+            # Only a never-fitted epoch (fresh bootstrap / empty build) rotates on first ingest; an epoch
+            # whose live rows were all withdrawn keeps its frozen center and restored moment anchors.
+            first = snap._n_active == 0 and snap.epoch_unit_count == 0
             before = (snap.epoch_id, snap.data_version)
-            report = atlas.maintain(
-                add_or_edit_sources=changed, withdraw_sources=gone, empty_sources=empties,
-                rotate_epoch=first and bool(changed), persist_dir=index,
-            )
+            try:
+                report = atlas.maintain(
+                    add_or_edit_sources=changed, withdraw_sources=gone, empty_sources=empties,
+                    rotate_epoch=first and bool(changed), persist_dir=index,
+                )
+            except SnapshotConflict as exc:
+                raise SystemExit(f"maintain: {index} changed concurrently; retry ({exc})") from exc
             saved = (report.epoch_id, report.data_version) != before
         if not saved and not manifest_exists:
-            atlas.save(index)
+            try:
+                atlas.save(index)
+            except SnapshotConflict as exc:
+                raise SystemExit(f"maintain: {index} was created concurrently; retry ({exc})") from exc
             saved = True
         salient_info = None
         if args.salient or existing_bank is not None:
@@ -382,6 +434,10 @@ def main(argv: list[str] | None = None) -> int:
     p_m.add_argument("--encoder", **enc_kw)
     p_m.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_m.add_argument("--salient", action="store_true", default=False, help=sal_help)
+    p_m.add_argument("--dim", type=int, default=None,
+                     help="routing width for a NEW index (default: 384 for bge/--onnx-model, else 256)")
+    p_m.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,
+                     help="dense columns for a NEW index (default fp32); an existing index keeps its own")
 
     p_o = sub.add_parser("orient", help="Orient a question over the snapshot (no raw reads)")
     p_o.add_argument("query")

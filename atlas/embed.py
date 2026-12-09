@@ -820,16 +820,28 @@ class OnnxCpuEncoder:
         self._tok = None
 
 
+BGE_NATIVE_DIM = 384
+
+
+def validate_bge_dim(dim: Any) -> int:
+    """A BGE-small routing width: an int in 1..384 (384 = native, no projection); ValueError otherwise."""
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or not 1 <= int(dim) <= BGE_NATIVE_DIM:
+        raise ValueError(f"BGE dim must be an integer in 1..{BGE_NATIVE_DIM} (got {dim!r})")
+    return int(dim)
+
+
 def make_bge_onnx_encoder(
     onnx_path: str | Path,
     *,
-    dim: int = 256,
+    dim: int = BGE_NATIVE_DIM,
     tokenizer_path: str | Path | None = None,
     batch_size: int = 16,
     threads: int = ONNX_MAX_THREADS,
 ) -> OnnxCpuEncoder:
-    """BGE-small ONNX CPU encoder; tokenizer from `tokenizer_path`, a sibling `tokenizer.json`, or
-    the cached bge-small snapshot (fail-closed if none)."""
+    """BGE-small ONNX CPU encoder (native 384-d by default; `dim` in 1..384 selects the legacy QR
+    projection); tokenizer from `tokenizer_path`, a sibling `tokenizer.json`, or the cached bge-small
+    snapshot (fail-closed if none)."""
+    dim = validate_bge_dim(dim)
     onnx_p = Path(onnx_path)
     if tokenizer_path is None:
         sibling = onnx_p.parent / "tokenizer.json"

@@ -891,5 +891,111 @@ class CliCpuPinTests(_TmpCase):
         self.assertEqual(make.call_args.kwargs.get("device"), "cpu")
 
 
+class BgeNativeDimDefaultTests(_TmpCase):
+    """Commit 3b: new BGE builds (PyTorch and ONNX) default to the native 384-d; existing indexes inherit."""
+
+    _Stop = CliCpuPinTests._Stop
+    _calls = CliCpuPinTests._calls
+    WORDS = OnnxCpuEncoderTests.WORDS
+    _tiny_model = OnnxCpuEncoderTests._tiny_model
+
+    def test_onnx_factory_defaults_to_native_384_and_validates_dim(self) -> None:
+        from atlas.embed import BGE_NATIVE_DIM, make_bge_onnx_encoder, validate_bge_dim
+
+        onnx_path, tok_path, _emb, _vocab = self._tiny_model()
+        enc = make_bge_onnx_encoder(onnx_path, tokenizer_path=tok_path)
+        self.assertEqual((enc.dim, BGE_NATIVE_DIM), (384, 384))
+        self.assertIsNone(enc._proj)  # native width: no projection
+        self.assertEqual(make_bge_onnx_encoder(onnx_path, tokenizer_path=tok_path, dim=1).dim, 1)
+        for bad in (0, 385, -1, True, 2.5, "384"):
+            with self.subTest(dim=bad):
+                with self.assertRaises(ValueError):
+                    make_bge_onnx_encoder(onnx_path, tokenizer_path=tok_path, dim=bad)
+                with self.assertRaises(ValueError):
+                    validate_bge_dim(bad)
+
+    def test_torch_bge_rejects_out_of_range_dim(self) -> None:
+        from atlas.__main__ import _make_encoder
+
+        for bad in (0, 385):
+            with self.assertRaises(SystemExit):
+                _make_encoder("bge", dim=bad, device="cpu")
+
+    def test_build_resolves_dim_after_the_encoder(self) -> None:
+        from atlas.__main__ import default_build_dim
+
+        self.assertEqual([default_build_dim(n) for n in ("bge", "onnx", "hash", "nomic", "qwen", "harrier")],
+                         [384, 384, 256, 256, 256, 256])
+        corpus = self.root / "corpus"
+        corpus.mkdir()
+        (corpus / "a.txt").write_text("alpha ledger", encoding="utf-8")
+        new = lambda name: str(self.root / name)  # noqa: E731
+        for argv, want in (
+            (["build", str(corpus), "--out", new("n1"), "--encoder", "bge"], 384),
+            (["build", str(corpus), "--out", new("n2"), "--encoder", "bge", "--dim", "128"], 128),
+            (["build", str(corpus), "--out", new("n3"), "--encoder", "nomic"], 256),
+            (["build", str(corpus), "--out", new("n4")], 256),  # default hash encoder
+        ):
+            with self.subTest(argv=argv):
+                (call,) = self._calls("_make_encoder", argv)
+                self.assertEqual(call.kwargs.get("dim"), want)
+        (call,) = self._calls("make_bge_onnx_encoder",
+                              ["build", str(corpus), "--out", new("n5"), "--onnx-model", str(self.root / "m.onnx")])
+        self.assertEqual(call.kwargs.get("dim"), 384)
+        # An existing 256-d index inherits its manifest dim on an in-place rebuild; a conflicting --dim fails closed.
+        idx = self.root / "idx"
+        atlas = Atlas(encoder=HashingEncoder(dim=256, seed=1))
+        atlas.maintain(add_or_edit_sources=[("a.txt", b"alpha ledger")], rotate_epoch=True)
+        atlas.save(idx)
+        (call,) = self._calls("_make_encoder", ["build", str(corpus), "--out", str(idx), "--encoder", "bge"])
+        self.assertEqual(call.kwargs.get("dim"), 256)
+        (call,) = self._calls("make_bge_onnx_encoder",
+                              ["build", str(corpus), "--out", str(idx), "--onnx-model", str(self.root / "m.onnx")])
+        self.assertEqual(call.kwargs.get("dim"), 256)
+        with self.assertRaisesRegex(SystemExit, "conflicts with the existing index"):
+            self._calls("_make_encoder",
+                        ["build", str(corpus), "--out", str(idx), "--encoder", "bge", "--dim", "384"])
+
+    def test_lab_onnx_native_384_int8_build_and_orient(self) -> None:
+        from atlas.embed import make_bge_onnx_encoder
+        from atlas.snapshot import AtlasSnapshot
+
+        if not LAB_ONNX.is_file():
+            self.skipTest(f"lab ONNX export absent: {LAB_ONNX}")
+        enc = make_bge_onnx_encoder(LAB_ONNX)
+        self.assertEqual(enc.dim, 384)
+        self.assertIn(":d=384:", enc.model_id)
+        docs = [("refund.md", b"Refunds are issued to the original card within five business days."),
+                ("quota.md", b"API quota resets at midnight UTC and is enforced per project."),
+                ("vault.md", b"Secrets are stored in the vault and rotated every thirty days.")]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(docs, enc, dense_storage="int8"), enc)
+        state = atlas.head().payload
+        self.assertEqual((state.dense_storage, state.z_q8.shape), ("int8", (3, 384)))
+        res = atlas.orient("when do refunds reach my card", k=1)
+        self.assertEqual([p.source_id for p in res.pointers], ["refund.md"])
+
+    def test_dogfood_cli_new_index_defaults(self) -> None:
+        for target, kwargs in (("_make_encoder", {}), ("_onnx_encoder", {"onnx_model": self.root / "m.onnx"})):
+            with self.subTest(target=target), mock.patch.object(cli, target, side_effect=self._Stop) as m:
+                with self.assertRaises(self._Stop):
+                    cli._encoder(self.root / "fresh", "bge", **kwargs)
+                args = m.call_args
+                self.assertEqual(args.kwargs.get("dim", args.args[1] if len(args.args) > 1 else None), 384)
+        with mock.patch.object(cli, "_make_encoder", side_effect=self._Stop) as m:
+            with self.assertRaises(self._Stop):
+                cli._encoder(self.root / "fresh", "hashing")
+            self.assertEqual(m.call_args.kwargs.get("dim"), 256)
+        with mock.patch.object(cli, "_make_encoder", side_effect=self._Stop) as m:
+            with self.assertRaises(self._Stop):
+                cli._encoder(self.root / "fresh", "bge", dim=64)
+            self.assertEqual(m.call_args.kwargs.get("dim"), 64)
+        # An existing index is restored from its manifest (dim 256 here), never the new-build default.
+        idx = self.root / "idx"
+        atlas = Atlas(encoder=HashingEncoder(dim=256, seed=1))
+        atlas.maintain(add_or_edit_sources=[("a.txt", b"alpha ledger")], rotate_epoch=True)
+        atlas.save(idx)
+        self.assertEqual(cli._encoder(idx, "auto").dim, 256)
+
+
 if __name__ == "__main__":
     unittest.main()

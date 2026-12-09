@@ -6644,3 +6644,676 @@ class Commit3aZeroCopyMmapPinTests(unittest.TestCase):
                     "--evidence-set", "--bm25-only", "--onnx-model", str(Path(td) / "model.onnx"),
                 ])
             self.assertNotEqual(cm.exception.code, 0)
+
+
+# ---------------------------------------------------------------------------
+# Commit 3b: FORMAT_V4 unit-norm INT8 dense storage
+# ---------------------------------------------------------------------------
+
+_V4_DENSE_FILES = frozenset({
+    "raw_x_q8.npy", "raw_x_inv.npy", "z_epoch_q8.npy", "z_epoch_inv.npy", "live_x_sum.npy",
+    "mu_epoch.npy", "mv_off.npy", "mv_q.npy", "mv_s.npy", "moment_anchors.npy", "moment_bandwidth.npy",
+})
+
+
+def _q8_atlas(enc: HashingEncoder, n: int = 40) -> Atlas:
+    atlas = Atlas(AtlasSnapshot(dim=enc.dim, encoder_id=enc.model_id, dense_storage="int8"), enc)
+    atlas.maintain(add_or_edit_sources=_corpus(n), rotate_epoch=True)
+    return atlas
+
+
+def _precomputed_q8(vecs: np.ndarray, **kw) -> AtlasSnapshot:
+    from atlas.chunk import RawUnit
+
+    units = [
+        RawUnit(source_id=f"s{i}.txt", source_version=f"{i:016x}", byte_start=0, byte_end=10,
+                sha256="0" * 64, text=f"unit {i} body text")
+        for i in range(len(vecs))
+    ]
+    mv = [np.asarray(v, dtype=np.float32)[None, :] for v in vecs]
+    enc = HashingEncoder(dim=len(vecs[0]))
+    return AtlasSnapshot.build_from_precomputed(
+        units, np.asarray(vecs, np.float32), mv, dense_storage="int8", encoder_id=enc.model_id, **kw,
+    )
+
+
+def _manifest(d: Path) -> dict:
+    return json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _rewrite_manifest(d: Path, **changes) -> None:
+    meta = _manifest(d)
+    for k, v in changes.items():
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+class Commit3bInt8StorageTests(unittest.TestCase):
+    """FORMAT_V4: dual-channel INT8 columns, centering contract, exact withdrawal, strict custody."""
+
+    QUERIES = ("ledger beta_1", "vault tk_2_1 marker", "telemetry subsystem mk_3")
+
+    def test_default_storage_stays_fp32_v3(self) -> None:
+        enc = HashingEncoder(dim=32, seed=3)
+        snap = AtlasSnapshot.build_from_sources(_corpus(12), enc)
+        self.assertEqual((snap.dense_storage, snap._X.dtype, snap._X_inv), ("fp32", np.float32, None))
+        with tempfile.TemporaryDirectory() as td:
+            snap.save(td)
+            meta = _manifest(Path(td))
+            self.assertEqual(meta["format"], "latent-atlas-v3")
+            self.assertNotIn("dense_storage", meta)
+        with self.assertRaises(ValueError):
+            AtlasSnapshot(dim=8, dense_storage="fp16")
+        with self.assertRaises(ValueError):  # FORMAT_V4 has no tokenizer-v1 lineage
+            AtlasSnapshot(dim=8, dense_storage="int8", tokenizer_version=1)
+
+    def test_build_save_mmap_load_zero_copy_and_tombstone_alignment(self) -> None:
+        enc = HashingEncoder(dim=32, seed=7)  # 40 x 32 B codes: far below the 64 KiB mmap threshold
+        writer = _q8_atlas(enc)
+        fp32 = Atlas(encoder=enc)
+        fp32.maintain(add_or_edit_sources=_corpus(40), rotate_epoch=True)
+        snap = writer.snapshot
+        self.assertEqual((snap._X.dtype, snap._X_inv.dtype, snap._Zb.dtype, snap._Zb_inv.dtype),
+                         (np.int8, np.float32, np.int8, np.float32))
+        for q in self.QUERIES:  # INT8 routing reproduces the FP32 top pointer
+            self.assertEqual(writer.orient(q, k=3).pointers[0].source_id, fp32.orient(q, k=3).pointers[0].source_id)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            meta = _manifest(d)
+            self.assertEqual((meta["format"], meta["dense_storage"], meta["tokenizer_version"]),
+                             ("latent-atlas-v4", "int8", snap.tokenizer_version))
+            names = {p.name for p in (d / meta["arrays_dir"]).iterdir()}
+            self.assertTrue({"raw_x_q8.npy", "raw_x_inv.npy", "z_epoch_q8.npy", "z_epoch_inv.npy",
+                             "live_x_sum.npy"} <= names)
+            self.assertFalse({"raw_x.npy", "z_epoch.npy"} & names)
+            reader = Atlas.load(d, enc, mmap=True)
+            rs = reader.snapshot
+            self.assertIsInstance(rs._Zb, np.memmap)
+            self.assertIsInstance(rs._Zb_inv, np.memmap)
+            state = reader.head().payload
+            self.assertEqual(state.dense_storage, "int8")
+            self.assertTrue(np.shares_memory(state.z_q8, rs._Zb))
+            self.assertTrue(np.shares_memory(state.z_inv, rs._Zb_inv))
+            self.assertFalse(state.z_q8.flags.writeable or state.z_inv.flags.writeable)
+            replaced = replace(state, epoch_id=state.epoch_id)  # never materializes an FP32 z_matrix
+            self.assertIs(replaced.z_q8, state.z_q8)
+            np.testing.assert_array_equal(rs._live_x_sum, snap._live_x_sum)
+            ref = Atlas.load(d, enc)
+            for q in self.QUERIES:
+                self.assertEqual(_pointer_rows(reader.orient(q, k=6)), _pointer_rows(ref.orient(q, k=6)))
+                self.assertEqual(_pointer_rows(reader.orient(q, k=6)), _pointer_rows(writer.orient(q, k=6)))
+                ev = dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", sig_2hop=True)
+                self.assertEqual(_pointer_rows(reader.orient(q, k=6, **ev)), _pointer_rows(ref.orient(q, k=6, **ev)))
+
+            gone = ["doc_03.txt", "doc_17.txt", "doc_33.txt"]
+            tomb = Atlas.load(d, enc, mmap=True)
+            tomb.maintain(withdraw_sources=gone)
+            ref.maintain(withdraw_sources=gone)
+            ts, rf = tomb.head().payload, ref.head().payload
+            self.assertEqual(len(ts.z_q8), len(ts.active_ids))
+            self.assertEqual(len(ts.z_inv), len(ts.active_ids))
+            for uid in sorted(ts.active_ids):
+                pos = int(ts.id_to_pos[uid])
+                np.testing.assert_array_equal(ts.z_q8[pos], np.asarray(rs._Zb[uid]))
+                self.assertEqual(ts.z_inv[pos], rs._Zb_inv[uid])
+                np.testing.assert_array_equal(ts.z_for(uid), rf.z_for(uid))
+                np.testing.assert_array_equal(ts.raw_for(uid), rf.raw_for(uid))
+            for q in self.QUERIES:
+                self.assertEqual(_pointer_rows(tomb.orient(q, k=6)), _pointer_rows(ref.orient(q, k=6)))
+            del reader, tomb, ref, state, replaced, ts, rf, rs
+            gc.collect()
+
+    def test_old_pin_outlives_save_and_generation_is_reclaimed(self) -> None:
+        enc = HashingEncoder(dim=32, seed=9)
+        writer = _q8_atlas(enc, 30)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            old_dir = _manifest(d)["arrays_dir"]
+            reader = Atlas.load(d, enc, mmap=True)
+            pin = reader.head()
+            self.assertTrue(np.shares_memory(pin.payload.z_q8, reader.snapshot._Zb))
+            expected = np.array(pin.payload.z_q8, copy=True)
+            uids = sorted(pin.payload.active_ids)
+            expected_z = {u: np.array(pin.payload.z_for(u), copy=True) for u in uids[:5]}
+            with patch("atlas.snapshot._ARRAYS_GRACE_S", 0.0):
+                writer.maintain(add_or_edit_sources=[("late/one.txt", b"first late ledger note")])
+                writer.save(d)
+                self.assertTrue(reader.refresh(d))
+                writer.maintain(add_or_edit_sources=[("late/two.txt", b"second late ledger note")])
+                writer.save(d)
+                np.testing.assert_array_equal(pin.payload.z_q8, expected)
+                if sys.platform == "win32":
+                    self.assertTrue((d / old_dir / "z_epoch_q8.npy").exists())
+                for u in uids[:5]:
+                    np.testing.assert_array_equal(pin.payload.z_for(u), expected_z[u])
+                del pin
+                gc.collect()
+                writer.maintain(add_or_edit_sources=[("late/three.txt", b"third late ledger note")])
+                writer.save(d)
+            self.assertFalse((d / old_dir).exists(), "released V4 generation was not reclaimed")
+            del reader
+            gc.collect()
+
+    def test_centering_edge_cases(self) -> None:
+        rng = np.random.default_rng(11)
+        v = rng.standard_normal(48).astype(np.float32)
+        v /= np.linalg.norm(v)
+        cases = {
+            "singleton": v[None, :],
+            "duplicates": np.stack([v, v, v]),
+            "sub_lsb": np.stack([v, v + np.float32(1e-9), v - np.float32(1e-9)]),
+        }
+        for name, X in cases.items():
+            for whiten in (False, True):
+                with self.subTest(case=name, whiten=whiten):
+                    snap = _precomputed_q8(X, whiten=whiten)
+                    self.assertFalse(snap.mu_epoch.any())
+                    self.assertIsNone(snap.whiten_w0)
+                    atlas = Atlas(snap, HashingEncoder(dim=48))
+                    state = atlas.head().payload
+                    score = float(state.score_dense(state.center_vector(v))[0])
+                    self.assertGreater(score, 0.999)  # FP32 query against its own INT8 row
+                    np.testing.assert_allclose(state.z_for(0), v, atol=2e-2)
+                    self.assertFalse(snap.center_vector(np.zeros(48, np.float32)).any())
+                    self.assertFalse(state.center_rows(np.zeros((1, 48), np.float32)).any())
+                    np.testing.assert_allclose(np.linalg.norm(snap.center_vector(3 * v)), 1.0, atol=1e-6)
+        # A zero vector among real rows stays a zero code row and everything stays finite.
+        X = np.stack([v, np.zeros(48, np.float32), rng.standard_normal(48).astype(np.float32)])
+        snap = _precomputed_q8(X)
+        self.assertEqual(float(snap._X_inv[1]), 0.0)
+        self.assertTrue(snap.mu_epoch.any())
+        self.assertTrue(np.isfinite(snap._z_epoch).all())
+        # Non-degenerate whitened epoch fits on the canonical X_hat rows.
+        Xw = rng.standard_normal((30, 48)).astype(np.float32)
+        snap = _precomputed_q8(Xw, whiten=True)
+        self.assertIsNotNone(snap.whiten_w0)
+        X_hat = snap._decode_x_rows(np.arange(30))
+        np.testing.assert_allclose(snap.mu_epoch, X_hat.mean(axis=0), atol=1e-7)
+
+    def test_center_multivec_singleton_scores_its_unit(self) -> None:
+        enc = HashingEncoder(dim=64, seed=5)
+        atlas = Atlas(AtlasSnapshot(dim=64, encoder_id=enc.model_id, dense_storage="int8"), enc)
+        atlas.maintain(add_or_edit_sources=[("only.txt", b"singleton vault ledger record marker")], rotate_epoch=True)
+        self.assertFalse(atlas.snapshot.mu_epoch.any())
+        for cm in (False, True):
+            res = atlas.orient("singleton vault ledger record marker", k=1, center_multivec=cm)
+            self.assertEqual([p.source_id for p in res.pointers], ["only.txt"])
+        state = atlas.head().payload
+        q = enc.encode_queries(["singleton vault ledger record marker"])[0]
+        d = enc.encode_units(["only.txt\nsingleton vault ledger record marker"], max_subspans=1)[0][0]
+        self.assertGreater(float(state.score_dense(state.center_vector(d))[0]), 0.999)
+        self.assertTrue(np.isfinite(state.score_dense(state.center_vector(q))).all())
+
+    def test_exact_withdrawal_zero_reset_and_same_epoch_readd_after_reload(self) -> None:
+        enc = HashingEncoder(dim=32, seed=13)
+        live = _q8_atlas(enc, 24)
+        snap = live.snapshot
+        act = np.flatnonzero(snap._active[: snap._n])
+        np.testing.assert_allclose(snap._live_x_sum, snap._recompute_live_x_sum(act), atol=1e-12)
+        names = [sid for sid, _ in _corpus(24)]
+        live.maintain(withdraw_sources=names[:10])
+        act = np.flatnonzero(snap._active[: snap._n])
+        np.testing.assert_allclose(snap._live_x_sum, snap._recompute_live_x_sum(act), atol=1e-12)
+        live.maintain(withdraw_sources=names[10:])
+        self.assertEqual(snap._n_active, 0)
+        self.assertFalse(snap._live_x_sum.any())  # exactly zero, not rounding residue
+        epoch, anchors = snap.epoch_id, np.array(snap.moment_map.anchors, copy=True)
+        readd = [("back/a.txt", b"ledger beta_1 returning record"), ("back/b.txt", b"vault tk_2_1 again")]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            live.save(d)
+            loaded = Atlas.load(d, enc)
+            ls = loaded.snapshot
+            self.assertIsNotNone(ls.moment_map)
+            self.assertIsNotNone(ls.moments)  # empty forest bound to the restored epoch map
+            np.testing.assert_array_equal(ls.moment_map.anchors, anchors)
+            self.assertFalse(ls._live_x_sum.any())
+            loaded.maintain(add_or_edit_sources=readd)
+            live.maintain(add_or_edit_sources=readd)
+            self.assertEqual((ls.epoch_id, snap.epoch_id), (epoch, epoch))
+            a, b = _moment_state(ls), _moment_state(snap)
+            self.assertEqual(a["paths"], b["paths"])  # both track exactly the re-added units
+            self.assertEqual(set(a["paths"]), {str(u) for u in np.flatnonzero(ls._active[: ls._n])})
+            for block_id, st in a["blocks"].items():  # <= 1e-5 moment parity vs the never-saved writer
+                other = b["blocks"][block_id]
+                np.testing.assert_allclose(st[0], other[0], atol=1e-5)
+                np.testing.assert_allclose(st[1], other[1], atol=1e-5)
+                self.assertEqual(st[2], other[2])
+            np.testing.assert_allclose(ls._live_x_sum, snap._live_x_sum, atol=1e-12)
+            for q in self.QUERIES:
+                self.assertEqual(_pointer_rows(loaded.orient(q, k=2)), _pointer_rows(live.orient(q, k=2)))
+
+    def test_cli_maintain_readds_after_full_withdrawal_without_rotation(self) -> None:
+        from atlas import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus, idx = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            for sid, data in _corpus(12):
+                (corpus / sid).write_bytes(data)
+            argv = ["maintain", str(corpus), "--index", str(idx), "--encoder", "hashing", "--dense-storage", "int8"]
+            with patch("sys.stdout"):
+                self.assertEqual(cli.main(argv), 0)
+            meta = _manifest(idx)
+            self.assertEqual(meta["format"], "latent-atlas-v4")
+            epoch = meta["epoch_id"]
+            anchors = np.load(idx / meta["arrays_dir"] / "moment_anchors.npy")
+            for p in corpus.iterdir():
+                p.unlink()
+            with patch("sys.stdout"):
+                self.assertEqual(cli.main(argv[:-2]), 0)  # flag omitted: the index keeps int8
+            self.assertEqual(_manifest(idx)["n_active"], 0)
+            (corpus / "back.txt").write_bytes(b"Record back covers ledger subsystem beta_1 again.")
+            with patch("sys.stdout"):
+                self.assertEqual(cli.main(argv[:-2]), 0)
+            meta = _manifest(idx)
+            self.assertEqual((meta["format"], meta["epoch_id"], meta["n_active"]), ("latent-atlas-v4", epoch, 1))
+            np.testing.assert_array_equal(np.load(idx / meta["arrays_dir"] / "moment_anchors.npy"), anchors)
+
+    def _saved_v4(self, td: str) -> tuple[Path, HashingEncoder]:
+        enc = HashingEncoder(dim=32, seed=17)
+        d = Path(td) / "idx"
+        _q8_atlas(enc, 20).save(d)
+        return d, enc
+
+    def test_strict_v4_manifest_validation(self) -> None:
+        cases = {
+            "missing_tokenizer": dict(tokenizer_version=None),
+            "bool_tokenizer": dict(tokenizer_version=True),
+            "tokenizer_v1": dict(tokenizer_version=1),
+            "missing_dense_storage": dict(dense_storage=None),
+            "fp32_dense_storage": dict(dense_storage="fp32"),
+            "non_minted_arrays_dir": dict(arrays_dir="arrays_custom"),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                d, enc = self._saved_v4(td)
+                _rewrite_manifest(d, **change)
+                with self.assertRaises(ValueError):
+                    AtlasSnapshot.load(d)
+                with self.assertRaises(ValueError):
+                    AtlasSnapshot.load(d, load_dense=False)
+        with tempfile.TemporaryDirectory() as td:  # int8 claimed by a v3 manifest
+            enc = HashingEncoder(dim=32, seed=17)
+            d = Path(td) / "v3"
+            AtlasSnapshot.build_from_sources(_corpus(8), enc).save(d)
+            _rewrite_manifest(d, dense_storage="int8")
+            with self.assertRaises(ValueError):
+                AtlasSnapshot.load(d)
+            # a save over the forged manifest treats the predecessor as unreadable: no prune, no crash
+            from atlas.snapshot import _parse_published_arrays
+            self.assertFalse(_parse_published_arrays((d / "manifest.json").read_bytes())[3])
+
+    def test_v4_column_tampering_fails_closed(self) -> None:
+        def tamper_inv(adir: Path) -> None:
+            inv = np.load(adir / "z_epoch_inv.npy")
+            inv[0] = 1.0
+            np.save(adir / "z_epoch_inv.npy", inv)
+
+        def tamper_127_0(adir: Path) -> None:
+            q, inv = np.load(adir / "z_epoch_q8.npy"), np.load(adir / "z_epoch_inv.npy")
+            q[0] = 0
+            q[0, 0] = 127
+            inv[0] = 1.0
+            np.save(adir / "z_epoch_q8.npy", q)
+            np.save(adir / "z_epoch_inv.npy", inv)
+
+        def drop_live(adir: Path) -> None:
+            (adir / "live_x_sum.npy").unlink()
+
+        def bad_live(adir: Path) -> None:
+            np.save(adir / "live_x_sum.npy", np.full(32, np.nan))
+
+        def wrong_dtype(adir: Path) -> None:
+            np.save(adir / "z_epoch_q8.npy", np.load(adir / "z_epoch_q8.npy").astype(np.int16))
+
+        def fortran(adir: Path) -> None:
+            np.save(adir / "raw_x_q8.npy", np.asfortranarray(np.load(adir / "raw_x_q8.npy")))
+
+        def neg_raw_inv(adir: Path) -> None:
+            inv = np.load(adir / "raw_x_inv.npy")
+            inv[2] = -1.0
+            np.save(adir / "raw_x_inv.npy", inv)
+
+        for fn in (tamper_inv, tamper_127_0, drop_live, bad_live, wrong_dtype, fortran, neg_raw_inv):
+            for mmap in (False, True):
+                with self.subTest(tamper=fn.__name__, mmap=mmap), tempfile.TemporaryDirectory() as td:
+                    d, enc = self._saved_v4(td)
+                    fn(d / _manifest(d)["arrays_dir"])
+                    failed = False
+                    try:
+                        AtlasSnapshot.load(d, mmap=mmap)
+                    except (ValueError, FileNotFoundError):
+                        failed = True  # the traceback (and its half-open Windows maps) dies with the block
+                    self.assertTrue(failed, f"{fn.__name__} was accepted")
+                    gc.collect()
+
+    def test_raw_rows_are_lazy_and_validated_on_decode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, enc = self._saved_v4(td)
+            adir = d / _manifest(d)["arrays_dir"]
+            raw = np.load(adir / "raw_x_q8.npy")
+            raw[0, 0] = -128  # corrupt payload: only a decode can see it
+            np.save(adir / "raw_x_q8.npy", raw)
+            from atlas.snapshot import _MMAP_MIN_BYTES
+
+            self.assertLess((adir / "raw_x_q8.npy").stat().st_size, _MMAP_MIN_BYTES)  # a SMALL V4 column
+            real_load = np.load
+            for mmap in (False, True):
+                with self.subTest(mmap=mmap):
+                    load_modes: list = []
+
+                    def recording_load(file, *args, **kwargs):
+                        if Path(str(file)).name == "raw_x_q8.npy":
+                            load_modes.append(kwargs.get("mmap_mode"))
+                        return real_load(file, *args, **kwargs)
+
+                    with patch("atlas.snapshot.validate_unit_int8_chunk", wraps=__import__(
+                            "atlas.quant", fromlist=["x"]).validate_unit_int8_chunk) as spy, \
+                            patch("atlas.snapshot.np.load", side_effect=recording_load):
+                        atlas = Atlas.load(d, enc, mmap=mmap)
+                    # mmap=True opens raw_x_q8 lazily (no eager read) even below the mmap size floor.
+                    self.assertEqual(load_modes, ["r"] if mmap else [None])
+                    self.assertEqual(isinstance(atlas.snapshot._X, np.memmap), mmap)
+                    x_ptr = np.asarray(atlas.snapshot._X).ctypes.data
+                    seen = [np.asarray(c.args[0]).ctypes.data for c in spy.call_args_list]
+                    spy.reset_mock()  # drop the recorded memmap slices (Windows cleanup)
+                    del spy
+                    self.assertTrue(seen)  # z_epoch chunks were validated eagerly ...
+                    self.assertNotIn(x_ptr, seen)  # ... raw_x_q8 never was
+                    self.assertTrue(atlas.orient("ledger beta_1", k=3).pointers)
+                    state = atlas.head().payload
+                    with self.assertRaises(ValueError):
+                        state.raw_for(0)
+                    state.raw_for(1)  # an intact row still decodes
+                    with self.assertRaises(ValueError):
+                        atlas.maintain(withdraw_sources=[state.pointers[0].source_id])
+                    with self.assertRaises(ValueError):
+                        atlas.apply_whitening()
+                    del atlas, state
+                    gc.collect()
+
+    def test_load_dense_false_skips_every_v4_dense_column(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d, enc = self._saved_v4(td)
+            real_load = np.load
+            opened: list[str] = []
+
+            def guarded(file, *args, **kwargs):
+                opened.append(Path(str(file)).name)
+                if Path(str(file)).name in _V4_DENSE_FILES:
+                    raise RuntimeError(f"dense column opened: {file}")
+                return real_load(file, *args, **kwargs)
+
+            with patch("atlas.snapshot.np.load", side_effect=guarded):
+                snap = AtlasSnapshot.load(d, load_dense=False, mmap=True)
+            self.assertTrue(opened)
+            self.assertFalse(snap.dense_loaded)
+            self.assertEqual((snap._X.dtype, snap._X.shape[0], snap._Zb_inv.shape), (np.int8, 0, (0,)))
+            reader = Atlas.load(d, __import__("atlas.mcp_orient", fromlist=["_NoEncoder"])._NoEncoder(),
+                                load_dense=False)
+            res = reader.orient("ledger beta_1", k=3, evidence_set=True, lexical_only=True)
+            self.assertTrue(res.pointers)
+
+    def test_cli_dense_storage_build_inherit_and_conflict(self) -> None:
+        from atlas import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            for sid, data in _corpus(10):
+                (corpus / sid).write_bytes(data)
+            with patch("sys.stdout"):
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--dense-storage", "int8"]), 0)
+            self.assertEqual(_manifest(out)["format"], "latent-atlas-v4")
+            with patch("sys.stdout"):  # in-place rebuild without the flag inherits int8
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out)]), 0)
+            self.assertEqual(_manifest(out)["format"], "latent-atlas-v4")
+            pinned = (out / "manifest.json").read_bytes()
+            for flags in (["--dense-storage", "fp32"], ["--dim", "64"]):
+                with self.subTest(conflict=flags), \
+                        patch.object(Atlas, "build_directory", side_effect=AssertionError("scanned")), \
+                        patch("atlas.__main__._make_encoder", side_effect=AssertionError("encoder built")), \
+                        patch("atlas.__main__._infer_encoder_from_manifest", side_effect=AssertionError("encoder")):
+                    with self.assertRaises(SystemExit):  # fails closed before any scan / encode / write
+                        cli_main(["build", str(corpus), "--out", str(out), *flags])
+                self.assertEqual((out / "manifest.json").read_bytes(), pinned)
+            with patch("sys.stdout"):  # matching explicit flags proceed
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--dense-storage", "int8",
+                                           "--dim", str(_manifest(out)["dim"])]), 0)
+            self.assertEqual(_manifest(out)["format"], "latent-atlas-v4")
+            lock = out / ".atlas-cli-maintain.lock"
+            self.assertFalse(lock.exists())
+            before = (out / "manifest.json").read_bytes()
+            with patch("atlas.cli.scan_directory_sources", side_effect=AssertionError("scanned")):
+                with self.assertRaises(SystemExit):
+                    cli.main(["maintain", str(corpus), "--index", str(out), "--encoder", "hashing",
+                              "--dense-storage", "fp32"])
+                with self.assertRaises(SystemExit):
+                    cli.main(["maintain", str(corpus), "--index", str(out), "--encoder", "hashing", "--dim", "64"])
+            self.assertFalse(lock.exists(), "conflicting --dense-storage created the maintenance lockfile")
+            self.assertEqual((out / "manifest.json").read_bytes(), before)
+            (corpus / "extra.txt").write_bytes(b"Record extra covers vault subsystem beta_2.")
+            with patch("sys.stdout"):  # matching / omitted flag proceeds and stays int8
+                self.assertEqual(cli.main(["maintain", str(corpus), "--index", str(out), "--encoder", "hashing",
+                                           "--dense-storage", "int8"]), 0)
+            meta = _manifest(out)
+            self.assertEqual((meta["format"], meta["dense_storage"]), ("latent-atlas-v4", "int8"))
+            self.assertIn("extra.txt", AtlasSnapshot.load(out).active_source_ids())
+
+    def test_cli_build_rebuild_carries_the_pinned_manifest_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            for sid, data in _corpus(8):
+                (corpus / sid).write_bytes(data)
+            with patch("sys.stdout"):
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--dense-storage", "int8"]), 0)
+            real_build = Atlas.build_directory.__func__
+
+            def racing_build(cls, *args, **kwargs):
+                atlas = real_build(cls, *args, **kwargs)
+                _rewrite_manifest(out, peer_marker=1)  # a concurrent publication after the pinned read
+                return atlas
+
+            with patch.object(Atlas, "build_directory", classmethod(racing_build)):
+                with self.assertRaises(SystemExit):
+                    cli_main(["build", str(corpus), "--out", str(out)])
+            self.assertEqual(_manifest(out)["peer_marker"], 1)
+
+
+    def test_cli_build_rebuild_inherits_encoder_seed_dim_and_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            for sid, data in _corpus(8):
+                (corpus / sid).write_bytes(data)
+            enc = HashingEncoder(dim=48, seed=17)  # non-default seed AND dim: neither is a CLI default
+            _q8_atlas(enc, 6).save(out)
+            with patch("sys.stdout"):  # omitted --encoder / --dim / --dense-storage
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out)]), 0)
+            meta = _manifest(out)
+            self.assertEqual((meta["encoder_id"], meta["dim"], meta["format"], meta["dense_storage"]),
+                             (enc.model_id, 48, "latent-atlas-v4", "int8"))
+            self.assertEqual(AtlasSnapshot.load(out).active_source_ids(), {sid for sid, _ in _corpus(8)})
+
+    def test_first_publication_refuses_a_concurrently_created_manifest(self) -> None:
+        from atlas import cli
+
+        peer = b'{"peer_marker": 1}'
+
+        def plant(d: Path) -> None:
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "manifest.json").write_bytes(peer)
+
+        def staged(d: Path) -> list[str]:
+            return sorted(p.name for p in d.iterdir() if p.is_dir())
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus = Path(td) / "corpus"
+            corpus.mkdir()
+            for sid, data in _corpus(8):
+                (corpus / sid).write_bytes(data)
+
+            # build: absence is observed before the scan; a peer creates the index during it.
+            out = Path(td) / "built"
+            real_build = Atlas.build_directory.__func__
+
+            def racing_build(cls, *args, **kwargs):
+                atlas = real_build(cls, *args, **kwargs)
+                plant(out)
+                return atlas
+
+            with patch.object(Atlas, "build_directory", classmethod(racing_build)):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(["build", str(corpus), "--out", str(out)])
+            self.assertIn("changed during the rebuild", str(ctx.exception))
+            self.assertEqual((out / "manifest.json").read_bytes(), peer)
+            self.assertEqual(staged(out), [])  # refused before any column set was staged
+
+            # cli maintain: absence is observed under the CLI lock, which `build` never takes.
+            index = Path(td) / "maintained"
+            real_scan = cli._scan_corpus
+
+            def racing_scan(*args, **kwargs):
+                res = real_scan(*args, **kwargs)
+                plant(index)
+                return res
+
+            with patch("atlas.cli._scan_corpus", side_effect=racing_scan):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(["maintain", str(corpus), "--index", str(index), "--encoder", "hashing"])
+            self.assertIn("concurrently", str(ctx.exception))
+            self.assertEqual((index / "manifest.json").read_bytes(), peer)
+            self.assertEqual(staged(index), [])
+
+            # Without a race both first publications still succeed.
+            with patch("sys.stdout"):
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(Path(td) / "ok_build")]), 0)
+                self.assertEqual(cli.main(["maintain", str(corpus), "--index", str(Path(td) / "ok_maint"),
+                                           "--encoder", "hashing"]), 0)
+
+
+class Commit3bInt8ServingTests(unittest.TestCase):
+    """Every full-matrix serving product runs through the INT8 kernel; edge cases of V4 lifecycles."""
+
+    def test_all_four_dense_products_use_the_int8_kernel(self) -> None:
+        from atlas import engine as engine_module
+        from atlas.quant import Int8UnitRows
+
+        seed = b"Quarterly vendor escrow settlement report with zephyrlink reconciliation.\n"
+        files = {
+            "a/escrow_report.md": seed,
+            "b/escrow_report_v2.md": seed.replace(b"report", b"report draft"),
+            "c/zephyr_notes.md": b"Notes on zephyrlink routing hardware.\n",
+            **{f"misc/filler_{i}.md": f"Unrelated filler {i} about gardening_{i}.\n".encode() for i in range(10)},
+        }
+        enc = HashingEncoder(dim=256)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc, tokenizer_version=2,
+                                                       dense_storage="int8"), enc)
+        state = atlas.head().payload
+        self.assertIsInstance(state.z_matrix, Int8UnitRows)
+        sites: list[str] = []
+        real_score = engine_module._EnginePinState.score_dense
+
+        def spy(self_state, q, *, pos_ids=None):
+            f = sys._getframe(1)
+            import linecache
+
+            sites.append(f"{f.f_code.co_name}:{linecache.getline(f.f_code.co_filename, f.f_lineno).strip()}")
+            return real_score(self_state, q, pos_ids=pos_ids)
+
+        def no_fp32(*_a, **_k):
+            raise AssertionError("full FP32 z_matrix materialized on a serving path")
+
+        q = "vendor escrow settlement"
+        with patch.object(engine_module._EnginePinState, "score_dense", spy), \
+                patch.object(Int8UnitRows, "__array__", no_fp32), \
+                patch.object(engine_module, "int8_cosine_scores", wraps=engine_module.int8_cosine_scores) as kern, \
+                patch.object(engine_module._DeferredRawRows, "row", autospec=True,
+                             side_effect=engine_module._DeferredRawRows.row) as raw_rows:
+            atlas.orient(q, k=4)
+            atlas.orient(q, k=4, evidence_set=True, hybrid_bm25=True, dedup_revisions=True)
+            res = atlas.orient(q, k=4, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
+                               max_per_source=1, sig_2hop=True)
+        self.assertEqual(res.funnel.hop2_added, 1)
+        self.assertIn("c/zephyr_notes.md", {p.source_id for p in res.pointers})
+        self.assertTrue(any(s.startswith("_orient_once:") for s in sites), sites)
+        self.assertTrue(any(s.startswith("dense_scores:") for s in sites), sites)  # facet cache
+        self.assertTrue(any("score_dense(r)" in s for s in sites), sites)  # residual pass
+        self.assertTrue(any("text2_vec" in s for s in sites), sites)  # tail-lift Hop-2
+        self.assertGreaterEqual(kern.call_count, len(sites))
+        self.assertGreater(raw_rows.call_count, 0)  # revision dedup decodes raw rows lazily
+
+    def test_empty_v4_index_saves_loads_and_orients(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            with patch("sys.stdout"):
+                self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--dense-storage", "int8"]), 0)
+            meta = _manifest(out)
+            self.assertEqual((meta["format"], meta["n_units"]), ("latent-atlas-v4", 0))
+            with patch("sys.stdout"):
+                self.assertEqual(cli_main(["orient", str(out), "anything", "--json"]), 0)
+            enc = HashingEncoder(dim=256)
+            for mmap in (False, True):
+                reader = Atlas.load(out, enc, mmap=mmap)
+                self.assertEqual(reader.head().payload.z_q8.shape, (0, 256))
+                self.assertEqual(reader.orient("anything", k=3).pointers, ())
+                reader.maintain(add_or_edit_sources=[("new.txt", b"ledger beta_1 marker")], rotate_epoch=True)
+                self.assertEqual([p.source_id for p in reader.orient("ledger beta_1", k=1).pointers], ["new.txt"])
+                del reader
+                gc.collect()
+
+    def test_frozen_view_is_isolated_from_rotation_and_whitening(self) -> None:
+        enc = HashingEncoder(dim=32, seed=21)
+        atlas = _q8_atlas(enc, 30)
+        snap = atlas.snapshot
+        view = snap.freeze()
+        pin = atlas.head().payload
+        before = {k: np.array(getattr(view, k)[: view._n], copy=True) for k in ("_X", "_X_inv", "_Zb", "_Zb_inv")}
+        pin_before = (np.array(pin.z_q8, copy=True), np.array(pin.z_inv, copy=True))
+        snap.maintain(rotate_epoch=True)
+        snap.apply_whitening()
+        snap.maintain(withdraw_sources=["doc_04.txt"],
+                      add_or_edit_sources=[("doc_05.txt", b"edited ledger record")], encoder=enc)
+        self.assertIsNotNone(snap.whiten_w0)
+        for k, arr in before.items():
+            np.testing.assert_array_equal(getattr(view, k)[: view._n], arr)
+        np.testing.assert_array_equal(pin.z_q8, pin_before[0])
+        np.testing.assert_array_equal(pin.z_inv, pin_before[1])
+        self.assertFalse(np.array_equal(snap._Zb[: view._n], before["_Zb"]))  # the live side did change
+
+    def test_cli_maintain_waiting_on_the_lock_adopts_the_holders_publication(self) -> None:
+        from atlas import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus, idx = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            for sid, data in _corpus(6):
+                (corpus / sid).write_bytes(data)
+            argv = ["maintain", str(corpus), "--index", str(idx), "--encoder", "hashing", "--dense-storage", "int8"]
+            with patch("sys.stdout"):
+                self.assertEqual(cli.main(argv), 0)
+            real_lock = cli._cli_maintain_lock
+
+            @__import__("contextlib").contextmanager
+            def racing_lock(index, *a, **k):
+                # A peer publishes after this call's pre-lock pin, before it gets the lock.
+                peer = Atlas.load(idx, HashingEncoder(dim=256))
+                peer.maintain(add_or_edit_sources=[("peer.txt", b"peer ledger note")], persist_dir=idx)
+                with real_lock(index, *a, **k):
+                    yield
+
+            (corpus / "mine.txt").write_bytes(b"my vault note")
+            with patch.object(cli, "_cli_maintain_lock", racing_lock), patch("sys.stdout"):
+                self.assertEqual(cli.main(argv), 0)
+            final = AtlasSnapshot.load(idx)
+            self.assertIn("mine.txt", final.active_source_ids())
+            self.assertNotIn("peer.txt", final.active_source_ids())  # not in corpus: retired by the sync
+            self.assertEqual(_manifest(idx)["format"], "latent-atlas-v4")

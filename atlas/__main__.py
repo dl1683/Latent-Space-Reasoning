@@ -17,6 +17,7 @@ output only when a Tier-1 flag is passed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from collections.abc import Mapping
 import hashlib
 import json
@@ -37,11 +38,16 @@ from .embed import (
     discover_default_qwen_embedding_snapshot,
     make_bge_onnx_encoder,
     make_harrier_encoder,
+    validate_bge_dim,
     validate_encoder_for_snapshot,
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
-from .snapshot import AtlasSnapshot, _disk_key, _read_manifest_bytes, _save_lock
+from .snapshot import (
+    _ABSENT_MANIFEST_TOKEN, DENSE_STORAGE_MODES, FORMAT_V4, AtlasSnapshot, SnapshotConflict, _disk_key,
+    _manifest_token_from_bytes,
+    _read_manifest_bytes, _save_lock,
+)
 
 # Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
 QWEN_PROFILE_VERSION = "v1"
@@ -151,6 +157,10 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
             raise SystemExit("Local nomic-embed-text-v1.5 snapshot not found in HF cache.")
         return LocalTransformerEncoder(snap, dim=dim, matryoshka=True, **dev)
     if name == "bge":
+        try:
+            dim = validate_bge_dim(dim)
+        except ValueError as exc:
+            raise SystemExit(f"bge encoder: {exc}") from exc
         snap = discover_default_bge_snapshot()
         if snap is None:
             raise SystemExit("Local bge-small-en-v1.5 snapshot not found in HF cache.")
@@ -183,8 +193,24 @@ def _onnx_encoder(onnx_model: Path, dim: int, enc_id: str | None) -> Encoder:
             f"--onnx-model cannot serve manifest encoder_id {enc_id!r} (fail-closed): rebuild the index "
             "with --onnx-model, or query it with the encoder that built it."
         )
-    enc: Encoder = make_bge_onnx_encoder(onnx_model, dim=dim)
+    try:
+        enc: Encoder = make_bge_onnx_encoder(onnx_model, dim=dim)
+    except ValueError as exc:
+        if "BGE dim" not in str(exc):
+            raise
+        raise SystemExit(f"--onnx-model: {exc}") from exc
     return enc if enc_id is None else _checked(enc, enc_id, dim)
+
+
+def default_build_dim(encoder_name: str) -> int:
+    """`--dim` default for a NEW index, resolved after the encoder is chosen: BGE (PyTorch or ONNX)
+    builds at its native 384; every other encoder keeps the historical 256."""
+    return 384 if encoder_name in ("bge", "onnx") else 256
+
+
+def manifest_dense_storage(meta: Mapping[str, Any] | None) -> str:
+    """Dense storage a parsed manifest pins ("int8" for FORMAT_V4, else "fp32")."""
+    return "int8" if isinstance(meta, Mapping) and meta.get("format") == FORMAT_V4 else "fp32"
 
 
 def _infer_encoder_from_manifest(
@@ -225,13 +251,13 @@ def _infer_encoder_from_manifest(
     if override == "qwen" or (override is None and "qwen" in enc_id.lower()):
         return _qwen_from_manifest(enc_id, dim, device)
     if override == "hash":  # restore the manifest's seed (never the default) and check id + dim
-        m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
+        m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(-?\d+)", enc_id)
         if m_hash:
             return _checked(HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2))), enc_id, dim)
         return _checked(HashingEncoder(dim=dim), enc_id, dim)
     if override:
         return _checked(_make_encoder(override, dim=dim, device=device), enc_id, dim)
-    m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(\d+)", enc_id)
+    m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(-?\d+)", enc_id)
     if m_hash:
         return HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2)))
     if enc_id == "hash-v1":
@@ -571,7 +597,10 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--out", type=Path, required=True)
     p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None,
                          help="default: hash (bge when --onnx-model is given)")
-    p_build.add_argument("--dim", type=int, default=256)
+    p_build.add_argument("--dim", type=int, default=None,
+                         help="routing width (default: the existing index's; new: 384 for bge/--onnx-model, else 256)")
+    p_build.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,
+                         help="dense columns (default: the existing index's; new builds: fp32)")
     p_build.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
@@ -648,18 +677,58 @@ def main(argv: list[str] | None = None) -> int:
             # Same guard as Atlas.maintain: Tier-1 revocation/sync run under the Tier-0 writer
             # lock, so a co-located bank would self-deadlock on the shared directory lock.
             raise ValueError("--out must differ from the Tier-1 KV bank directory (--kv-dir)")
+        # In-place rebuild over an existing index: ONE pinned manifest read supplies the inherited
+        # dim / dense storage, and its exact-bytes CAS token is carried through publication.
+        pinned_raw = _read_manifest_bytes(args.out / "manifest.json")
+        pinned_meta: dict[str, Any] | None = None
+        if pinned_raw is not None:
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(pinned_raw.decode("utf-8"))
+                pinned_meta = parsed if isinstance(parsed, dict) else None
+        inherited_dim = pinned_meta.get("dim") if pinned_meta is not None else None
+        if isinstance(inherited_dim, bool) or not isinstance(inherited_dim, int):
+            inherited_dim = None
+        if pinned_meta is not None:
+            # An in-place rebuild never silently changes the pinned generation's settings: conflicting
+            # explicit flags fail closed here, before any scan, encode, or write.
+            pinned_storage = manifest_dense_storage(pinned_meta)
+            if args.dense_storage is not None and args.dense_storage != pinned_storage:
+                raise SystemExit(
+                    f"build: --dense-storage {args.dense_storage} conflicts with the existing index at "
+                    f"{args.out} ({pinned_storage}); build into a new --out to change storage."
+                )
+            if args.dim is not None and inherited_dim is not None and int(args.dim) != inherited_dim:
+                raise SystemExit(
+                    f"build: --dim {args.dim} conflicts with the existing index at {args.out} (dim "
+                    f"{inherited_dim}); build into a new --out to change the dimension."
+                )
+
+        def build_dim(encoder_name: str) -> int:
+            if args.dim is not None:
+                return int(args.dim)
+            return inherited_dim if inherited_dim is not None else default_build_dim(encoder_name)
+
+        dense_storage = args.dense_storage or (
+            manifest_dense_storage(pinned_meta) if pinned_meta is not None else "fp32"
+        )
         # CPU pin (orient/MCP parity): the CLI never auto-launches an unguarded CUDA encode.
         if args.onnx_model is not None:
             if args.encoder not in (None, "auto", "bge"):
                 raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {args.encoder}.")
-            enc = _onnx_encoder(args.onnx_model, args.dim, None)
-        elif args.encoder == "auto":
-            if (args.out / "manifest.json").exists():
-                enc = _infer_encoder_from_manifest(args.out, None, device="cpu")
+            enc = _onnx_encoder(args.onnx_model, build_dim("onnx"), None)
+        elif args.encoder == "auto" or (args.encoder is None and pinned_meta is not None):
+            # Omitted `--encoder` on an existing index restores ITS encoder + seed (never the default
+            # hash seed), resolved from exactly the pinned manifest bytes.
+            if pinned_meta is not None:
+                enc = _infer_encoder_from_manifest(args.out, None, device="cpu", meta=pinned_meta)
+            elif pinned_raw is not None:  # present but not a JSON object: nothing to infer from
+                raise SystemExit(f"build: {args.out}/manifest.json is unparseable; cannot infer --encoder auto.")
             else:
-                enc = _make_encoder(_auto_encoder_name(), dim=args.dim, device="cpu")
+                name = _auto_encoder_name()
+                enc = _make_encoder(name, dim=build_dim(name), device="cpu")
         else:
-            enc = _make_encoder(args.encoder or "hash", dim=args.dim, device="cpu")
+            name = args.encoder or "hash"
+            enc = _make_encoder(name, dim=build_dim(name), device="cpu")
         tier1 = args.deep or args.kv_model is not None
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
@@ -678,23 +747,32 @@ def main(argv: list[str] | None = None) -> int:
                 sources = scan.sources
                 atlas = Atlas(
                     AtlasSnapshot.build_from_sources(
-                        sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments
+                        sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments,
+                        dense_storage=dense_storage,
                     ),
                     enc,
                 )
             else:
                 atlas = Atlas.build_directory(
                     corpus_p, encoder=enc, exclude_paths=excl, expected_root=corpus_p,
-                    enable_moments=not args.no_moments,
+                    enable_moments=not args.no_moments, dense_storage=dense_storage,
                 )
         except (OSError, ValueError) as exc:
             raise SystemExit(f"build: {exc}") from exc
+        # Publish only over the exact generation the inherited settings came from; a first build
+        # publishes only while the manifest is still absent (a concurrent creator wins, we retry).
+        atlas.snapshot.__dict__.setdefault("_disk_bases", {})[_disk_key(args.out)] = (
+            _ABSENT_MANIFEST_TOKEN if pinned_raw is None else _manifest_token_from_bytes(pinned_raw)
+        )
         revoked: list[dict[str, Any] | None] = [None]
 
         def revoke_before_swap(_token: str) -> None:
             revoked[0] = _revoke_replaced(args.out, atlas.snapshot, kv_dir)
 
-        manifest = atlas.save(args.out, before_replace=revoke_before_swap)
+        try:
+            manifest = atlas.save(args.out, before_replace=revoke_before_swap)
+        except SnapshotConflict as exc:
+            raise SystemExit(f"build: {args.out} changed during the rebuild; retry ({exc})") from exc
         replaced = revoked[0]
         rep = atlas.snapshot.drift_report()
         out: dict[str, Any] = {
@@ -962,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
         meta = json.loads((args.atlas_dir / "manifest.json").read_text(encoding="utf-8"))
         out = {
             "format": meta.get("format"),
+            "dense_storage": manifest_dense_storage(meta),
             "encoder_id": meta.get("encoder_id"),
             "dim": meta.get("dim"),
             "epoch_id": meta.get("epoch_id"),

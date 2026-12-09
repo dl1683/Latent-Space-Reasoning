@@ -51,6 +51,7 @@ from .chunk import (
 )
 from .embed import Encoder, validate_encoder_for_snapshot
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
+from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
 from .wsp import fit_shrinkage_whitener
 
 FORMAT_V1 = "latent-atlas-v1"
@@ -61,17 +62,29 @@ FORMAT_V2 = "latent-atlas-v2"
 FORMAT_V3 = "latent-atlas-v3"
 _V3_ARRAYS_DIR_RE = re.compile(r"arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}", re.ASCII)
 _V3_TRASH_ARRAYS_DIR_RE = re.compile(r"\.trash_arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8}_[0-9a-f]{8}", re.ASCII)
+# v4 = v3 lineage rules + dual-channel unit-norm INT8 dense columns (`raw_x_q8`/`raw_x_inv`,
+# `z_epoch_q8`/`z_epoch_inv`) and a persisted `live_x_sum`; `"dense_storage": "int8"` is required.
+FORMAT_V4 = "latent-atlas-v4"
+DENSE_STORAGE_MODES = ("fp32", "int8")
 # Immutable format <-> tokenizer table (never derived from TOKENIZER_VERSION_CURRENT).
 _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
     FORMAT_V1: (TOKENIZER_VERSION_V1,),
     FORMAT_V2: (TOKENIZER_VERSION_V1,),
     FORMAT_V3: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
+    FORMAT_V4: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
 }
+_V4_DENSE_FILES = ("raw_x_q8", "raw_x_inv", "z_epoch_q8", "z_epoch_inv", "live_x_sum")
+_DECODE_CHUNK_ROWS = 4096
 
 
-def _manifest_format_fields(tokenizer_version: int) -> dict[str, Any]:
+def _manifest_format_fields(tokenizer_version: int, dense_storage: str = "fp32") -> dict[str, Any]:
     """Format keys save() writes for a lineage's tokenizer: v1 keeps bit-compatible FORMAT_V2 (no
-    tokenizer key); v2 and v3 write FORMAT_V3 with their exact version (never downgraded)."""
+    tokenizer key); v2 and v3 write FORMAT_V3 with their exact version (never downgraded). INT8
+    dense storage writes FORMAT_V4 + `dense_storage` (v2 / v3 tokenizers only)."""
+    if dense_storage == "int8":
+        if tokenizer_version not in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
+            raise ValueError(f"{FORMAT_V4} requires tokenizer v2 or v3 (got {tokenizer_version!r})")
+        return {"format": FORMAT_V4, "tokenizer_version": int(tokenizer_version), "dense_storage": "int8"}
     if tokenizer_version == TOKENIZER_VERSION_V1:
         return {"format": FORMAT_V2}
     if tokenizer_version in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
@@ -240,9 +253,17 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
     if not isinstance(fmt, str) or fmt not in _FORMAT_TOKENIZERS:
         raise ValueError(f"unsupported manifest format {fmt!r}")
     allowed = _FORMAT_TOKENIZERS[fmt]
+    if fmt == FORMAT_V4:
+        if meta.get("dense_storage") != "int8":
+            raise ValueError(f"{FORMAT_V4} manifest requires dense_storage 'int8' (got {meta.get('dense_storage')!r})")
+        adir = meta.get("arrays_dir")
+        if not isinstance(adir, str) or _V3_ARRAYS_DIR_RE.fullmatch(adir) is None:
+            raise ValueError(f"{FORMAT_V4} manifest arrays_dir is not a writer-minted column set")
+    elif "dense_storage" in meta:
+        raise ValueError(f"manifest format {fmt!r} cannot carry dense_storage {meta['dense_storage']!r}")
     if "tokenizer_version" not in meta:
-        if fmt == FORMAT_V3:
-            raise ValueError(f"{FORMAT_V3} manifest is missing tokenizer_version")
+        if fmt in (FORMAT_V3, FORMAT_V4):
+            raise ValueError(f"{fmt} manifest is missing tokenizer_version")
         _check_arrays_dir_name(fmt, meta)
         return fmt, allowed[0]
     tv = meta["tokenizer_version"]
@@ -255,7 +276,7 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
 def _check_arrays_dir_name(fmt: str, meta: Mapping[str, Any]) -> None:
     """A present FORMAT_V2 / FORMAT_V3 `arrays_dir` must be ONE plain directory name under the atlas
     root: no slash or backslash separator, no `..` / `.`, no drive or absolute spelling (ValueError)."""
-    if fmt not in (FORMAT_V2, FORMAT_V3) or "arrays_dir" not in meta:
+    if fmt not in (FORMAT_V2, FORMAT_V3, FORMAT_V4) or "arrays_dir" not in meta:
         return
     name = meta["arrays_dir"]
     if not isinstance(name, str):
@@ -313,13 +334,14 @@ def _topk_dot_indices(
             np.empty((Q.shape[0], 0), dtype=np.int64),
             np.empty((Q.shape[0], 0), dtype=np.result_type(Q.dtype, Z.dtype)),
         )
-    if k_d >= n_cols:
+    # `Z[0:n_cols]` is a no-copy view of an ndarray and a bounded decode of an INT8 row view.
+    if k_d >= n_cols and (n_cols <= col_block or isinstance(Z, np.ndarray)):
         indices = np.broadcast_to(
             np.arange(n_cols, dtype=np.int64)[None, :], (Q.shape[0], n_cols)
         )
-        return indices, Q @ Z.T
+        return indices, Q @ Z[0:n_cols].T
     if n_cols <= col_block:
-        scores = Q @ Z.T
+        scores = Q @ Z[0:n_cols].T
         col_ids = np.broadcast_to(
             np.arange(n_cols, dtype=np.int64)[None, :], scores.shape
         )
@@ -362,8 +384,10 @@ def _topk_dot_indices(
 # otherwise mutate in place below the frozen unit count (copied on first write).
 # Engine pins also require _X rows below _n to remain append-only, never mutated in place.
 # Provenance containers are replaced entry-wise (inner census dicts are never mutated in place).
+# INT8 storage pairs every code column with its inv-norm column (`_X`/`_X_inv`, `_Zb`/`_Zb_inv`):
+# both detach together, so a frozen view or pin never observes a half-written row.
 _COW_FIELDS = frozenset({
-    "_X", "_active", "_Zb", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
+    "_X", "_X_inv", "_active", "_Zb", "_Zb_inv", "_p_epoch", "_p_dv", "_adj_dst", "_adj_w", "_adj_len",
     "_delta_adj", "postings", "source_to_units",
     "source_census", "_active_line_hashes", "retired_occurrences",
 })
@@ -482,6 +506,11 @@ class SnapshotConflict(RuntimeError):
     """save() refused: the directory was republished after this snapshot was loaded/saved."""
 
 
+# CAS base meaning "this writer observed NO manifest": a first publication must still find it absent
+# (real tokens are always non-empty `sha256:<hex>`), so a concurrently created index is never clobbered.
+_ABSENT_MANIFEST_TOKEN = ""
+
+
 def _disk_key(directory: str | Path) -> str:
     return os.path.normcase(str(Path(directory).resolve()))
 
@@ -531,7 +560,7 @@ def _parse_published_arrays(raw: bytes | None) -> tuple[str | None, dict[str, fl
         prev = None
     else:
         prev = meta.get("arrays_dir")
-        if fmt == FORMAT_V3:
+        if fmt in (FORMAT_V3, FORMAT_V4):
             if not isinstance(prev, str) or _V3_ARRAYS_DIR_RE.fullmatch(prev) is None:
                 return None, {}, None, False
         elif not isinstance(prev, str) or not prev.strip():  # FORMAT_V2
@@ -1000,10 +1029,17 @@ class AtlasSnapshot:
         whiten_shrinkage: str | float = "oas",
         include_source_context: bool = True,
         tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
+        dense_storage: str = "fp32",
     ) -> None:
         self.dim = int(dim)
+        if dense_storage not in DENSE_STORAGE_MODES:
+            raise ValueError(f"dense_storage must be one of {DENSE_STORAGE_MODES} (got {dense_storage!r})")
+        # "int8": unit-norm INT8 code columns + float32 inv-norm columns (FORMAT_V4 on save).
+        self.dense_storage: str = str(dense_storage)
         # Lexical tokenizer pinned for this lineage's whole life (vocab, postings, query terms).
         self._tokenizer_version: int = _check_tokenizer_version(tokenizer_version)
+        if self.dense_storage == "int8" and self._tokenizer_version not in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
+            raise ValueError("dense_storage='int8' (FORMAT_V4) requires tokenizer v2 or v3")
         # Encode units as "{source_id}\n{text}" so every chunk carries its source identity
         self.include_source_context = bool(include_source_context)
         self.encoder_id = str(encoder_id)
@@ -1051,8 +1087,17 @@ class AtlasSnapshot:
         self._n: int = 0
         self._n_active: int = 0
         self._active = np.zeros(0, dtype=np.bool_)
-        self._X = np.zeros((0, d), dtype=np.float32)  # uncentered normalized x_i
-        self._Zb = np.zeros((0, d), dtype=np.float32)  # epoch-centered z_i^{(e)}
+        if self.dense_storage == "int8":
+            # Paired columns: code row i decodes as _X[i] * _X_inv[i] (the canonical X_hat_i).
+            self._X = np.zeros((0, d), dtype=np.int8)
+            self._X_inv: np.ndarray | None = np.zeros(0, dtype=np.float32)
+            self._Zb = np.zeros((0, d), dtype=np.int8)
+            self._Zb_inv: np.ndarray | None = np.zeros(0, dtype=np.float32)
+        else:
+            self._X = np.zeros((0, d), dtype=np.float32)  # uncentered normalized x_i
+            self._Zb = np.zeros((0, d), dtype=np.float32)  # epoch-centered z_i^{(e)}
+            self._X_inv = None
+            self._Zb_inv = None
         # Pointer columns (+ interned source / source_version tables)
         self._p_src = np.zeros(0, dtype=np.int32)
         self._p_ver = np.zeros(0, dtype=np.int32)
@@ -1176,13 +1221,71 @@ class AtlasSnapshot:
 
     @property
     def _raw_x(self) -> np.ndarray:
+        if self._is_q8:  # FP32 compatibility decode (validated) of the canonical X_hat rows
+            return self._decode_x_rows(np.arange(self._n), dtype=np.float32)
         arr = self._X[: self._n]
         buf = np.ascontiguousarray(arr).tobytes()
         return np.frombuffer(buf, dtype=arr.dtype).reshape(arr.shape)
 
     @property
     def _z_epoch(self) -> np.ndarray:
+        if self._is_q8:  # FP32 compatibility decode
+            return dequantize_unit_int8(self._Zb[: self._n], self._Zb_inv[: self._n])
         return self._Zb[: self._n]
+
+    # ------------------------------------------------------------------
+    # Dense row access (FP32 columns or paired unit-norm INT8 columns)
+    # ------------------------------------------------------------------
+
+    @property
+    def _is_q8(self) -> bool:
+        return self.__dict__.get("dense_storage", "fp32") == "int8"
+
+    def _decode_x_rows(self, idx: Sequence[int] | np.ndarray, *, dtype: Any = np.float64) -> np.ndarray:
+        """Canonical raw rows `X_hat[i] = _X[i] * _X_inv[i]` (validated in <= 4096-row chunks).
+
+        float64 is the exact `_X[i].astype(float64) * float(_X_inv[i])` reconstruction every centering
+        fit and `_live_x_sum` update uses; FP32 storage returns the stored rows cast to `dtype`."""
+        ids = np.asarray(idx, dtype=np.int64).reshape(-1)
+        if not self._is_q8:
+            return np.asarray(self._X[ids], dtype=dtype)
+        out = np.empty((ids.shape[0], self.dim), dtype=dtype)
+        for a in range(0, ids.shape[0], _DECODE_CHUNK_ROWS):
+            sel = ids[a : a + _DECODE_CHUNK_ROWS]
+            q, inv = np.asarray(self._X[sel]), np.asarray(self._X_inv[sel])
+            validate_unit_int8_chunk(q, inv)
+            out[a : a + sel.shape[0]] = dequantize_unit_int8(q, inv, dtype=dtype)
+        return out
+
+    def _x_row64(self, uid: int) -> np.ndarray:
+        """One canonical raw row in float64 (the exact `_live_x_sum` add/subtract term)."""
+        if not self._is_q8:
+            return self._X[uid].astype(np.float64)
+        q, inv = self._X[uid], self._X_inv[uid : uid + 1]
+        validate_unit_int8_chunk(q, inv)
+        return q.astype(np.float64) * float(inv[0])
+
+    def _z_row(self, uid: int) -> np.ndarray:
+        """Stored centered row z_i (FP32 storage: the column row itself; INT8: its decode)."""
+        if not self._is_q8:
+            return self._Zb[uid]
+        return dequantize_unit_int8(self._Zb[uid], self._Zb_inv[uid])
+
+    def _z_rows(self) -> Any:
+        """Row-indexable centered column: the FP32 array, or a decoding INT8 view."""
+        if not self._is_q8:
+            return self._Zb
+        return Int8UnitRows(self._Zb, self._Zb_inv)
+
+    def _recompute_live_x_sum(self, active_ids: np.ndarray) -> np.ndarray:
+        """float64 sum of the canonical raw rows of `active_ids` (validated, bounded chunks)."""
+        if not self._is_q8:
+            return _sum_rows_f64(self._X, active_ids)
+        total = np.zeros(self.dim, dtype=np.float64)
+        ids = np.asarray(active_ids, dtype=np.int64)
+        for a in range(0, ids.shape[0], _DECODE_CHUNK_ROWS):
+            total += np.sum(self._decode_x_rows(ids[a : a + _DECODE_CHUNK_ROWS]), axis=0, dtype=np.float64)
+        return total
 
     @property
     def _mv_q(self) -> _RaggedView:
@@ -1256,9 +1359,12 @@ class AtlasSnapshot:
         self._active = _grow(self._active, need, False)
         dense = self.dense_loaded  # dense-free (v1 BM25-only load): no x / z / sub-span rows at all
         if dense:
-            self._own("_X")
+            self._own("_X", "_X_inv")
             self._X = _grow(self._X, need)
             self._Zb = _grow(self._Zb, need)
+            if self._is_q8:
+                self._X_inv = _grow(self._X_inv, need)
+                self._Zb_inv = _grow(self._Zb_inv, need)
         self._p_src = _grow(self._p_src, need)
         self._p_ver = _grow(self._p_ver, need)
         self._p_b0 = _grow(self._p_b0, need)
@@ -1275,7 +1381,13 @@ class AtlasSnapshot:
         self._sig_off = _grow(self._sig_off, need + 1)
         self._tok_off = _grow(self._tok_off, need + 1)
 
-        if dense:
+        if dense and self._is_q8:
+            # `x` / `z` are float rows or pre-quantized (codes, inv_norm) pairs.
+            xq, xi = x if isinstance(x, tuple) else quantize_unit_int8(np.asarray(x))
+            zq, zi = z if isinstance(z, tuple) else quantize_unit_int8(np.asarray(z))
+            self._X[uid], self._X_inv[uid] = xq, xi
+            self._Zb[uid], self._Zb_inv[uid] = zq, zi
+        elif dense:
             self._X[uid] = x
             self._Zb[uid] = z
         self._p_src[uid] = _intern(self._src_names, self._src_lookup, unit.source_id)
@@ -1337,11 +1449,15 @@ class AtlasSnapshot:
         shared = self._shared
         if not shared:
             return
+        pairs = {"_X": "_X_inv", "_X_inv": "_X", "_Zb": "_Zb_inv", "_Zb_inv": "_Zb"}
+        names = tuple(dict.fromkeys(n2 for n in names for n2 in ((n, pairs[n]) if n in pairs else (n,))))
         for name in names:
             if name not in shared:
                 continue
             shared.discard(name)
-            obj = getattr(self, name)
+            obj = getattr(self, name, None)
+            if obj is None:  # FP32 storage has no inv-norm columns
+                continue
             if name == "source_to_units":
                 new: Any = defaultdict(list, obj)
             elif isinstance(obj, dict):
@@ -1403,6 +1519,8 @@ class AtlasSnapshot:
             )
             view.__dict__.update(state)
             self._X.setflags(write=False)
+            if self._X_inv is not None:
+                self._X_inv.setflags(write=False)
             self._shared = set(_COW_FIELDS)
             self._plist_shared = True
             self._owned_terms = set()
@@ -1474,6 +1592,10 @@ class AtlasSnapshot:
             diff = diff @ self.whiten_w0
         n = float(np.linalg.norm(diff))
         if n < 1e-8:
+            if self._is_q8:  # unit-normalized x (zero vector stays zero), as INT8 rows are unit-norm
+                xf = np.asarray(x, dtype=np.float32)
+                xn = float(np.linalg.norm(xf.astype(np.float64)))
+                return (xf / np.float32(xn)).astype(np.float32) if xn > 0.0 else np.zeros_like(xf)
             return np.asarray(x, dtype=np.float32).copy()
         return (diff / n).astype(np.float32, copy=False)
 
@@ -1488,13 +1610,38 @@ class AtlasSnapshot:
         out = np.empty_like(D, dtype=np.float32)
         ok = norms >= 1e-8
         out[ok] = D[ok] / norms[ok].astype(np.float32)[:, None]
-        out[~ok] = X[~ok]
+        if self._is_q8 and (~ok).any():
+            Xb = X[~ok]
+            xn = np.linalg.norm(Xb.astype(np.float64), axis=1)
+            nz = xn > 0.0
+            fb = np.zeros_like(Xb)
+            fb[nz] = Xb[nz] / xn[nz].astype(np.float32)[:, None]
+            out[~ok] = fb
+        else:
+            out[~ok] = X[~ok]
         return out
 
     def _fit_epoch_center(self, X: np.ndarray) -> None:
-        """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X."""
-        self.mu_epoch = X.mean(axis=0).astype(np.float32)
-        self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
+        """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X.
+
+        INT8 storage passes the canonical float64 X_hat rows. A degenerate epoch (no rows, a single
+        row, identical or sub-LSB-identical rows: max_i ||X_i - mu|| < 1e-6) keeps mu_e = 0 and no
+        whitener, so centering never turns quantization noise into the routing direction."""
+        if self._is_q8:
+            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
+            n = int(X.shape[0])
+            mu64 = _sum_rows_f64(X) / n if n else np.zeros(self.dim, dtype=np.float64)
+            max_disp = 0.0
+            for a in range(0, n, _DECODE_CHUNK_ROWS):
+                blk = np.asarray(X[a : a + _DECODE_CHUNK_ROWS], dtype=np.float64) - mu64
+                max_disp = max(max_disp, float(np.max(np.linalg.norm(blk, axis=1))))
+            if n == 0 or max_disp < 1e-6:
+                self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
+                return
+            self.mu_epoch = mu64.astype(np.float32)
+        else:
+            self.mu_epoch = X.mean(axis=0).astype(np.float32)
+            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
         if self.whiten and (
             X.shape[0] >= 2
             or (
@@ -1547,12 +1694,41 @@ class AtlasSnapshot:
         return ("root", f"p{parent}", f"l{leaf}")
 
     def _z_views(self) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
-        """Return the cached (data_version, n, active_ids, Z_active, id_to_pos) tuple."""
+        """Return the cached (data_version, n, active_ids, Z_active, id_to_pos) tuple.
+
+        INT8 storage: Z_active is the active INT8 code matrix; `_z_inv_view()` is its paired
+        float32 inv-norm column (same cache entry, same active positions)."""
+        return self._z_views_full()[:5]
+
+    def _z_inv_view(self) -> np.ndarray | None:
+        """Active-position inv-norm column paired with `_z_views()[3]` (None for FP32 storage)."""
+        return self._z_views_full()[5]
+
+    def _z_views_full(self) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
         c = self._zcache
         if c is not None and c[0] == self.data_version and c[1] == self._n:
-            return c
+            return c if len(c) == 6 else (*c, None)
         n = self._n
         ids = np.flatnonzero(self._active[:n]).astype(np.int32)
+        if self._is_q8:
+            codes, inv = self._Zb, self._Zb_inv
+            if not self.dense_loaded:
+                Zq = np.zeros((0, self.dim), dtype=np.int8)
+                Zi = np.zeros(0, dtype=np.float32)
+            elif ids.size == n and not codes.flags.writeable and not inv.flags.writeable:
+                # Contiguous 0..n-1 over read-only (frozen / mmapped) backings: zero-copy views.
+                Zq, Zi = codes[:n], inv[:n]
+            elif ids.size:
+                Zq = np.ascontiguousarray(codes[ids], dtype=np.int8)
+                Zi = np.ascontiguousarray(inv[ids], dtype=np.float32)
+            else:
+                Zq = np.zeros((0, self.dim), dtype=np.int8)
+                Zi = np.zeros(0, dtype=np.float32)
+            id_to_pos = np.full(n, -1, dtype=np.int32)
+            id_to_pos[ids] = np.arange(ids.size, dtype=np.int32)
+            c6 = (self.data_version, n, ids, Zq, id_to_pos, Zi)
+            self._zcache = c6
+            return c6
         backing = self._Zb
         if not self.dense_loaded:
             Z = np.zeros((0, self.dim), dtype=np.float32)  # dense-free: no rows to expose (z_for fails closed)
@@ -1568,10 +1744,13 @@ class AtlasSnapshot:
         id_to_pos[ids] = np.arange(ids.size, dtype=np.int32)
         c = (self.data_version, n, ids, Z, id_to_pos)
         self._zcache = c
-        return c
+        return (*c, None)
 
     def _ensure_z_matrix(self) -> tuple[np.ndarray, np.ndarray]:
-        c = self._z_views()
+        """(active_ids, Z_active); INT8 storage returns an FP32 compatibility decode (materialized)."""
+        c = self._z_views_full()
+        if c[5] is not None:
+            return c[2], dequantize_unit_int8(c[3], c[5])
         return c[2], c[3]
 
     def active_frozenset(self) -> frozenset[int]:
@@ -1791,6 +1970,12 @@ class AtlasSnapshot:
         n_act = len(active_ids_arr)
         act = self._active
         Zf = self._Zb
+        col_block = 65536
+        if getattr(self, "dense_storage", "fp32") == "int8":
+            # Never multiply raw INT8 codes: decode rows on access (<= 4096-row candidate blocks).
+            Z = Int8UnitRows(Z, self._z_inv_view())
+            Zf = Int8UnitRows(self._Zb, self._Zb_inv)
+            col_block = _DECODE_CHUNK_ROWS
         voc = self._vocab
         pos_cache: dict[str, dict[int, int]] = {}
 
@@ -1816,7 +2001,7 @@ class AtlasSnapshot:
             chunk = valid_targets[b0 : b0 + batch]
             Q = Zf[chunk]  # [B, d]
             k_d = min(self.dense_candidates + 1, n_act)
-            top_idx, top_scores = _topk_dot_indices(Q, Z, k_d)
+            top_idx, top_scores = _topk_dot_indices(Q, Z, k_d, col_block=col_block)
 
             lex_top: list[tuple[np.ndarray, np.ndarray]] = []
             if use_csr:
@@ -2046,9 +2231,22 @@ class AtlasSnapshot:
         X = (routing_vecs / norms).astype(np.float32)
 
         # Freeze epoch center mu_e (+ optional shrinkage whitener W_e) and center all units
-        snap._fit_epoch_center(X)
-        snap._live_x_sum = _sum_rows_f64(X)
-        Z_all = snap.center_matrix(X)
+        x_rows: Any = X
+        z_rows: Any = None
+        if snap._is_q8:
+            # The stored codes are the single source of truth: center, sum and fit on X_hat.
+            Xq, Xi = quantize_unit_int8(X)
+            X_hat = dequantize_unit_int8(Xq, Xi, dtype=np.float64)
+            snap._fit_epoch_center(X_hat)
+            snap._live_x_sum = _sum_rows_f64(X_hat)
+            Zq, Zi = quantize_unit_int8(snap.center_matrix(X_hat))
+            Z_all = dequantize_unit_int8(Zq, Zi)  # canonical decoded z rows (moment fit)
+            x_rows, z_rows = (Xq, Xi), (Zq, Zi)
+            del X_hat
+        else:
+            snap._fit_epoch_center(X)
+            snap._live_x_sum = _sum_rows_f64(X)
+            Z_all = snap.center_matrix(X)
         timings["center_s"] = time.perf_counter() - t
 
         # Tokenize & freeze epoch IDF table (record common terms as 0.0 so they never act as novel)
@@ -2067,12 +2265,14 @@ class AtlasSnapshot:
 
         # Pre-size unit-level columns (amortized growth handles CSR payloads)
         for name, fill in (
-            ("_active", False), ("_X", 0), ("_Zb", 0), ("_p_src", 0), ("_p_ver", 0),
+            ("_active", False), ("_X", 0), ("_Zb", 0), ("_X_inv", 0), ("_Zb_inv", 0),
+            ("_p_src", 0), ("_p_ver", 0),
             ("_p_b0", 0), ("_p_b1", 0), ("_p_lstart", 0), ("_p_lend", 0), ("_p_sha", b""),
             ("_p_epoch", 0), ("_p_dv", 0),
             ("_adj_dst", -1), ("_adj_w", 0), ("_adj_len", 0),
         ):
-            setattr(snap, name, _grow(getattr(snap, name), n, fill))
+            if getattr(snap, name) is not None:  # FP32 storage has no inv-norm columns
+                setattr(snap, name, _grow(getattr(snap, name), n, fill))
         for name in ("_mv_off", "_sig_off", "_tok_off"):
             setattr(snap, name, _grow(getattr(snap, name), n + 1))
         timings["tokenize_idf_s"] = time.perf_counter() - t
@@ -2084,8 +2284,8 @@ class AtlasSnapshot:
             sig = snap._compute_sparse_sig(tok_lists[uid], allow_novel=False)
             new_uid = snap._append_unit(
                 u,
-                x=X[uid],
-                z=Z_all[uid],
+                x=X[uid] if z_rows is None else (x_rows[0][uid], x_rows[1][uid]),
+                z=Z_all[uid] if z_rows is None else (z_rows[0][uid], z_rows[1][uid]),
                 mv_q=q_mv,
                 mv_s=s_mv,
                 tok_tids=snap._token_ids(tok_lists[uid]),
@@ -2124,7 +2324,7 @@ class AtlasSnapshot:
 
     def _moment_add(self, uid: int) -> None:
         assert self.moments is not None
-        self.moments.add(str(uid), self._block_path_for(uid), self._Zb[uid], self._moment_value(uid))
+        self.moments.add(str(uid), self._block_path_for(uid), self._z_row(uid), self._moment_value(uid))
 
     # ------------------------------------------------------------------
     # Continuous Maintenance: maintain() — grow, edit, withdraw, enrich
@@ -2239,6 +2439,7 @@ class AtlasSnapshot:
             staged_Z_new: np.ndarray | None = None
             staged_mv_quant: list[tuple[np.ndarray, np.ndarray]] = []
             staged_toks: list[tuple[str, ...]] = []
+            staged_q8: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
             if add_or_edit_sources:
                 assert encoder is not None
                 tv = self.tokenizer_version
@@ -2262,7 +2463,15 @@ class AtlasSnapshot:
                         np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
                     )
                     staged_X_new = (routing / norms).astype(np.float32)
-                    staged_Z_new = self.center_matrix(staged_X_new)
+                    if self._is_q8:
+                        # Stage the canonical codes: centering, the live sum and storage all use X_hat.
+                        xq, xi = quantize_unit_int8(staged_X_new)
+                        staged_x_hat = dequantize_unit_int8(xq, xi, dtype=np.float64)
+                        zq, zi = quantize_unit_int8(self.center_matrix(staged_x_hat))
+                        staged_q8 = (xq, xi, zq, zi)
+                        staged_Z_new = staged_X_new  # unused placeholder (rows come from staged_q8)
+                    else:
+                        staged_Z_new = self.center_matrix(staged_X_new)
                     staged_mv_quant = [quantize_multivec(mv) for mv in multivecs]
                     staged_toks = [
                         tuple(tokenize_generic(u.text, version=self.tokenizer_version)) for u in staged_new_units
@@ -2297,11 +2506,11 @@ class AtlasSnapshot:
                     self._n_active -= 1
                     retired_uids.append(uid)
                     self._retired_in_epoch += 1
-                    self._live_x_sum -= self._X[uid].astype(np.float64)
+                    self._live_x_sum -= self._x_row64(uid)
 
                     # Exact moment deletion using deterministic frozen-epoch inputs
                     if self.moments is not None:
-                        self.moments.remove(str(uid), self._Zb[uid], self._moment_value(uid))
+                        self.moments.remove(str(uid), self._z_row(uid), self._moment_value(uid))
 
                     # Remove from inverted postings
                     for term, _ in self._sig_items(uid):
@@ -2314,6 +2523,9 @@ class AtlasSnapshot:
                         key = (term, src_id)
                         if self._term_source_counts[key] > 0:
                             self._term_source_counts[key] -= 1
+
+            if retired_uids and self._n_active == 0:
+                self._live_x_sum.fill(0.0)  # no live rows: drop accumulated rounding residue exactly
 
             # Track incoming neighbors for bounded local refill (vectorized reverse scan)
             if retired_uids:
@@ -2328,8 +2540,12 @@ class AtlasSnapshot:
                 next_ver = self.data_version + 1
                 self._own("source_to_units")
                 for idx, u in enumerate(staged_new_units):
-                    x_i = staged_X_new[idx]
-                    z_i = staged_Z_new[idx]
+                    if staged_q8 is not None:
+                        x_i = (staged_q8[0][idx], staged_q8[1][idx])
+                        z_i = (staged_q8[2][idx], staged_q8[3][idx])
+                    else:
+                        x_i = staged_X_new[idx]
+                        z_i = staged_Z_new[idx]
                     q_mv, s_mv = staged_mv_quant[idx]
                     toks = staged_toks[idx]
                     sig = self._compute_sparse_sig(toks)
@@ -2344,7 +2560,7 @@ class AtlasSnapshot:
                         data_version=next_ver,
                     )
                     self.source_to_units[u.source_id].append(uid)
-                    self._live_x_sum += x_i.astype(np.float64)
+                    self._live_x_sum += self._x_row64(uid)
 
                     for term, w in sig.items():
                         key = (term, u.source_id)
@@ -2544,11 +2760,18 @@ class AtlasSnapshot:
             self.idf_epoch = {}
             self.moments = None
             self.moment_map = None
+            if self._is_q8:
+                self._live_x_sum = np.zeros(self.dim, dtype=np.float64)
             return
 
-        X_act = np.asarray(self._X[active_arr], dtype=np.float32)
-        self._fit_epoch_center(X_act)
-        self._live_x_sum = X_act.sum(axis=0, dtype=np.float64)
+        if self._is_q8:
+            X_act = self._decode_x_rows(active_arr)  # canonical float64 X_hat (validated)
+            self._fit_epoch_center(X_act)
+            self._live_x_sum = self._recompute_live_x_sum(active_arr)
+        else:
+            X_act = np.asarray(self._X[active_arr], dtype=np.float32)
+            self._fit_epoch_center(X_act)
+            self._live_x_sum = X_act.sum(axis=0, dtype=np.float64)
 
         # Recompute epoch IDF on surviving units only (vectorized df over token CSR)
         idf: dict[str, float] = {}
@@ -2572,8 +2795,17 @@ class AtlasSnapshot:
         tid_parts: list[np.ndarray] = []
         w_parts: list[np.ndarray] = []
         new_sigs: dict[int, dict[str, float]] = {}
-        Z_act = self.center_matrix(X_act)
-        self._Zb[active_arr] = Z_act
+        if self._is_q8:
+            Z_act = np.empty((n, self.dim), dtype=np.float32)
+            for a in range(0, n, _DECODE_CHUNK_ROWS):
+                sel = active_arr[a : a + _DECODE_CHUNK_ROWS]
+                zq, zi = quantize_unit_int8(self.center_matrix(X_act[a : a + sel.shape[0]]))
+                self._Zb[sel], self._Zb_inv[sel] = zq, zi
+                Z_act[a : a + sel.shape[0]] = dequantize_unit_int8(zq, zi)
+            del X_act
+        else:
+            Z_act = self.center_matrix(X_act)
+            self._Zb[active_arr] = Z_act
         for u in range(n_all):
             if active_mask[u]:
                 sig = self._compute_sparse_sig(self._tokens_at(u), allow_novel=False)
@@ -2738,10 +2970,20 @@ class AtlasSnapshot:
                     pos = end
             idf_items = [(save_tid(t), v) for t, v in self.idf_epoch.items()]
 
+            if self._is_q8:
+                dense_cols: dict[str, np.ndarray] = {
+                    "raw_x_q8": self._X[:n],
+                    "raw_x_inv": self._X_inv[:n],
+                    "z_epoch_q8": self._Zb[:n],
+                    "z_epoch_inv": self._Zb_inv[:n],
+                    # Persisted so a read-only V4 load never decodes (scans) raw_x_q8.
+                    "live_x_sum": np.asarray(self._live_x_sum, dtype=np.float64).reshape(self.dim),
+                }
+            else:
+                dense_cols = {"raw_x": self._X[:n], "z_epoch": self._Zb[:n]}
             arrays: dict[str, np.ndarray] = {
                 "mu_epoch": np.asarray(self.mu_epoch, dtype=np.float32),
-                "raw_x": self._X[:n],
-                "z_epoch": self._Zb[:n],
+                **dense_cols,
                 "active": act,
                 "p_src": self._p_src[:n],
                 "p_ver": self._p_ver[:n],
@@ -2788,7 +3030,7 @@ class AtlasSnapshot:
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
             # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
             # v2 or v3 lineage writes v3 with its exact tokenizer, which every pre-v3 reader refuses.
-            fmt_fields = _manifest_format_fields(self.tokenizer_version)
+            fmt_fields = _manifest_format_fields(self.tokenizer_version, self.dense_storage)
             meta = {
                 **fmt_fields,
                 "arrays_dir": arrays_dir,
@@ -2824,10 +3066,12 @@ class AtlasSnapshot:
                 bases = self.__dict__.setdefault("_disk_bases", {})
                 # ONE authoritative manifest read drives both the CAS and predecessor retention,
                 # so a transient failure of a separate read can never drop the predecessor.
+                read_failed = False
                 try:
                     prev_raw = _read_manifest_bytes(final)
                     prev_mtime = final.stat().st_mtime if prev_raw is not None else None
                 except OSError:
+                    read_failed = True
                     on_disk, prev_mtime, (prev_dir, retained, prev_sup_dir, readable) = None, None, (None, {}, None, False)
                     prev_trash: dict[str, str] = {}
                 else:
@@ -2839,7 +3083,13 @@ class AtlasSnapshot:
                 # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
                 base = bases.get(key)
                 if base is not None:
-                    if on_disk != base:
+                    if base == _ABSENT_MANIFEST_TOKEN:
+                        if on_disk is not None or read_failed:  # unreadable: absence is unproven
+                            raise SnapshotConflict(
+                                f"{out} was created concurrently by another writer (on disk {on_disk!r}, "
+                                "expected absent manifest); reload before saving"
+                            )
+                    elif on_disk != base:
                         raise SnapshotConflict(
                             f"{out} was republished by another writer (on disk {on_disk!r}, this "
                             f"snapshot is based on {base!r}); reload before saving"
@@ -3047,10 +3297,10 @@ class AtlasSnapshot:
         meta = json.loads(raw_meta.decode("utf-8"))
         # Fail closed on the format/tokenizer pair BEFORE any column (or arrays.npz) is opened.
         fmt, tv = validate_manifest_format_and_tokenizer(meta)
-        if fmt == FORMAT_V3 and (
+        if fmt in (FORMAT_V3, FORMAT_V4) and (
             not isinstance(meta.get("arrays_dir"), str) or _V3_ARRAYS_DIR_RE.fullmatch(meta["arrays_dir"]) is None
         ):
-            raise ValueError(f"{FORMAT_V3} manifest arrays_dir is not a writer-minted column set")
+            raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
         snap = cls(
             dim=meta["dim"],
             encoder_id=meta["encoder_id"],
@@ -3069,6 +3319,7 @@ class AtlasSnapshot:
             # Older manifests predate source-context encoding; keep them bit-compatible.
             include_source_context=bool(meta.get("include_source_context", False)),
             tokenizer_version=tv,
+            dense_storage="int8" if fmt == FORMAT_V4 else "fp32",
         )
         snap.epoch_id = int(meta["epoch_id"])
         snap.data_version = int(meta["data_version"])
@@ -3076,7 +3327,7 @@ class AtlasSnapshot:
         snap._retired_in_epoch = int(meta["retired_in_epoch"])
         # The dense-free flag is passed only when set, so the dense loader keeps its plain signature.
         dense_kw: dict[str, Any] = {} if load_dense else {"load_dense": False}
-        if fmt in (FORMAT_V2, FORMAT_V3):
+        if fmt in (FORMAT_V2, FORMAT_V3, FORMAT_V4):
             anchors = snap._load_v2(root, meta, mmap=mmap, **dense_kw)
             has_moments = bool(meta.get("has_moments", True))
         else:
@@ -3109,9 +3360,9 @@ class AtlasSnapshot:
     ) -> tuple[np.ndarray, np.ndarray] | None:
         adir = root / meta["arrays_dir"]
 
-        def col(name: str) -> np.ndarray:
+        def col(name: str, *, force_mmap: bool = False) -> np.ndarray:
             path = adir / f"{name}.npy"
-            if mmap and path.stat().st_size >= _MMAP_MIN_BYTES:
+            if mmap and (force_mmap or path.stat().st_size >= _MMAP_MIN_BYTES):
                 return np.load(path, mmap_mode="r", allow_pickle=False)
             return np.load(path, allow_pickle=False)
 
@@ -3129,15 +3380,23 @@ class AtlasSnapshot:
             self.whiten_lambda = None if lam is None else float(lam)
         self._active = np.array(col("active"), dtype=np.bool_)
         self._n_active = int(self._active.sum())
-        if load_dense:
+        if load_dense and self._is_q8:
+            self._load_v4_dense(col, n)
+        elif load_dense:
             self._X = col("raw_x")
             self._Zb = col("z_epoch")
         else:
             self.dense_loaded = False
+            code_dt = np.int8 if self._is_q8 else np.float32
             for name in ("_X", "_Zb"):
-                placeholder = np.zeros((0, self.dim), dtype=np.float32)
+                placeholder = np.zeros((0, self.dim), dtype=code_dt)
                 placeholder.setflags(write=False)
                 setattr(self, name, placeholder)
+            if self._is_q8:  # none of the five V4 dense files is opened
+                for name in ("_X_inv", "_Zb_inv"):
+                    placeholder = np.zeros(0, dtype=np.float32)
+                    placeholder.setflags(write=False)
+                    setattr(self, name, placeholder)
         self._p_src = col("p_src")
         self._p_ver = col("p_ver")
         self._p_b0 = col("p_b0")
@@ -3189,7 +3448,7 @@ class AtlasSnapshot:
             ):
                 if ok:
                     self.postings.setdefault(voc[tid], {})[uid] = w
-        if load_dense and self._n_active > 0:
+        if load_dense and self._n_active > 0 and not self._is_q8:
             self._live_x_sum = _sum_rows_f64(self._X, np.flatnonzero(active_mask))
 
         if "line_hash_sources" in meta:
@@ -3201,6 +3460,39 @@ class AtlasSnapshot:
         if load_dense and (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
         return None
+
+    def _load_v4_dense(self, col: Callable[..., np.ndarray], n: int) -> None:
+        """Open and validate the FORMAT_V4 dense columns (fail closed with ValueError).
+
+        Headers (dtype / shape / C order) of all five files are checked; `raw_x_q8` payload is never
+        paged here (its rows are validated lazily on every decode). `raw_x_q8` / `raw_x_inv` and the
+        centered `z_epoch_q8` / `z_epoch_inv` pair (the serving matrix) are mmapped whenever `mmap=True`,
+        regardless of size; the z pair is validated in 4096-row chunks; `live_x_sum` replaces any
+        raw-row scan."""
+        d = self.dim
+
+        def check(arr: np.ndarray, name: str, dtype: Any, shape: tuple[int, ...]) -> np.ndarray:
+            if arr.dtype != np.dtype(dtype) or tuple(arr.shape) != shape or not arr.flags.c_contiguous:
+                raise ValueError(
+                    f"{FORMAT_V4} column {name}.npy has dtype={arr.dtype} shape={tuple(arr.shape)} "
+                    f"(expected {np.dtype(dtype)} {shape}, C order)"
+                )
+            return arr
+
+        raw_q = check(col("raw_x_q8", force_mmap=True), "raw_x_q8", np.int8, (n, d))
+        raw_inv = check(col("raw_x_inv", force_mmap=True), "raw_x_inv", np.float32, (n,))
+        z_q = check(col("z_epoch_q8", force_mmap=True), "z_epoch_q8", np.int8, (n, d))
+        z_inv = check(col("z_epoch_inv", force_mmap=True), "z_epoch_inv", np.float32, (n,))
+        live = check(col("live_x_sum"), "live_x_sum", np.float64, (d,))
+        for a in range(0, n, _DECODE_CHUNK_ROWS):
+            iv = np.asarray(raw_inv[a : a + _DECODE_CHUNK_ROWS])
+            if not np.all(np.isfinite(iv)) or np.any(iv < 0.0):
+                raise ValueError(f"{FORMAT_V4} raw_x_inv must be finite and >= 0")
+            validate_unit_int8_chunk(z_q[a : a + _DECODE_CHUNK_ROWS], z_inv[a : a + _DECODE_CHUNK_ROWS])
+        if not np.all(np.isfinite(live)):
+            raise ValueError(f"{FORMAT_V4} live_x_sum must be finite")
+        self._X, self._X_inv, self._Zb, self._Zb_inv = raw_q, raw_inv, z_q, z_inv
+        self._live_x_sum = np.array(live, dtype=np.float64)
 
     def _load_v1(
         self, root: Path, meta: dict[str, Any], *, load_dense: bool = True
@@ -3286,17 +3578,20 @@ class AtlasSnapshot:
         if not (self.enable_moments and has_moments and self.dense_loaded):
             return  # dense-free readers never even enumerate the active rows
         active = np.flatnonzero(self._active[: self._n]).tolist()
-        if not active:
-            return
         if anchors is not None:
+            # Always restore the saved epoch map, even with zero live rows: an empty forest bound
+            # to it keeps tracking later same-epoch additions (withdraw all -> save -> load -> add).
             bank, bw_arr = anchors
             self.moment_map = FixedPositiveRbfMap(
                 anchors=np.asarray(bank),
                 bandwidth=float(bw_arr[0]),
                 floor=float(bw_arr[1]),
             )
+        elif not active:
+            return
         else:
-            Z_act = np.asarray(self._Zb[active], dtype=np.float64)
+            Z_act = (dequantize_unit_int8(self._Zb[active], self._Zb_inv[active], dtype=np.float64)
+                     if self._is_q8 else np.asarray(self._Zb[active], dtype=np.float64))
             self.moment_map = FixedPositiveRbfMap.fit(
                 Z_act,
                 unit_ids=[str(u) for u in active],
@@ -3309,7 +3604,7 @@ class AtlasSnapshot:
         assert self.moment_map is not None
         forest = MomentForest(self.moment_map, value_dim=self.dim)
         for u in active:
-            forest.add(str(u), self._block_path_for(u), self._Zb[u], self._moment_value(u))
+            forest.add(str(u), self._block_path_for(u), self._z_row(u), self._moment_value(u))
         return forest
 
 
