@@ -12,6 +12,8 @@ import gc
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -276,12 +278,14 @@ class ProfileAndHarrierTests(_TmpCase):
         # A profile-less encoder cannot attach to a versioned-profile snapshot (both sides fail closed).
         with self.assertRaisesRegex(ValueError, "encoder_id"):
             Atlas.load(adir, HashingEncoder(dim=64, seed=3))
-        # Legacy (profile-less) snapshots + encoders keep their prior permissive load behaviour.
+        # Legacy (profile-less) snapshots now share the one centralized rule: exact id + dim.
         leg_dir = self.root / "atl_legacy"
         leg = Atlas(encoder=HashingEncoder(dim=32, seed=1))
         leg.maintain(add_or_edit_sources=[("a.txt", b"alpha beta")], rotate_epoch=True)
         leg.save(leg_dir)
-        Atlas.load(leg_dir, HashingEncoder(dim=64, seed=3))
+        Atlas.load(leg_dir, HashingEncoder(dim=32, seed=1))
+        with self.assertRaisesRegex(ValueError, "encoder_id"):
+            Atlas.load(leg_dir, HashingEncoder(dim=64, seed=3))
 
     def _profile_atlas(self, name: str, enc: HashingEncoder) -> Path:
         adir = self.root / name
@@ -315,12 +319,14 @@ class ProfileAndHarrierTests(_TmpCase):
         with self.assertRaisesRegex(ValueError, "encoder_id"):
             reader.refresh(adir)
         self.assertIs(reader.head(), head)
-        # Legacy (profile-less) readers still tolerate a blank on-disk encoder_id.
+        # Legacy (profile-less) readers still tolerate a blank on-disk encoder_id (read-only); the
+        # rewritten manifest bytes are a new committed generation, so it is adopted, not refused.
         legacy = HashingEncoder(dim=32, seed=11)
         ldir = self._profile_atlas("legacy", legacy)
         lreader = Atlas.load(ldir, legacy)
         blank(ldir)
-        self.assertFalse(lreader.refresh(ldir))
+        self.assertTrue(lreader.refresh(ldir))
+        self.assertEqual(lreader.snapshot.encoder_id, "")
 
     def test_profile_rejects_checkpoint_hidden_size_mismatch(self) -> None:
         path = self.snap("prof-model")
@@ -525,6 +531,364 @@ class CodexAuditRegressionTests(_TmpCase):
             with self.assertRaises(SystemExit):
                 cli.main(["maintain", str(corpus), "--index", str(idx), "--encoder", "harrier", "--salient"])
         self.assertFalse((idx / "manifest.json").exists())
+
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LAB_ONNX = REPO_ROOT / "data_local" / "_tracka_lab" / "bge_small_fp32.onnx"
+
+# Runs in a fresh interpreter: torch/transformers are blocked on sys.meta_path BEFORE any import.
+_TORCH_FREE_SCRIPT = r"""
+import importlib.abc, json, sys
+
+class _Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("torch", "transformers"):
+            raise ImportError(f"blocked heavy import: {name}")
+        return None
+
+sys.meta_path.insert(0, _Block())
+import numpy as np
+import atlas, atlas.cli, atlas.mcp_orient
+heavy_after_import = sorted(m for m in ("torch", "transformers", "onnxruntime") if m in sys.modules)
+from atlas.embed import OnnxCpuEncoder, qr_projection, _l2_normalize
+
+onnx_path, tok_path, emb_path = sys.argv[1:4]
+emb = np.load(emb_path)
+vocab = json.loads(sys.argv[4])
+texts = json.loads(sys.argv[5])
+enc = OnnxCpuEncoder(onnx_path, tok_path, dim=4, native_dim=8, batch_size=2, threads=16)
+batch = enc.encode(texts)
+singles = np.stack([enc.encode([t])[0] for t in texts])
+expected = _l2_normalize(emb[[vocab[t.split()[0]] for t in texts]] @ qr_projection(8, 4))
+so = enc.session_options
+print(json.dumps({
+    "heavy_after_import": heavy_after_import,
+    "heavy_after_encode": sorted(m for m in ("torch", "transformers") if m in sys.modules),
+    "order_err": float(np.abs(batch - expected).max()),
+    "single_err": float(np.abs(batch - singles).max()),
+    "shape": list(batch.shape),
+    "providers": enc._sess.get_providers(),
+    "intra": so.intra_op_num_threads,
+    "inter": so.inter_op_num_threads,
+    "spin_intra": so.get_session_config_entry("session.intra_op.allow_spinning"),
+    "spin_inter": so.get_session_config_entry("session.inter_op.allow_spinning"),
+    "model_id": enc.model_id,
+}))
+"""
+
+
+class OnnxCpuEncoderTests(_TmpCase):
+    """Astra P1: the ONNX CPU backend is torch-free, order-exact, CPU-only and thread-capped."""
+
+    WORDS = ("[PAD]", "[UNK]", "alpha", "beta", "gamma", "delta", "epsilon", "zeta")
+
+    def _tiny_model(self, *, seed: int = 3, name: str = "tiny.onnx") -> tuple[Path, Path, Path, dict[str, int]]:
+        import importlib.util
+
+        missing = [m for m in ("onnx", "onnxruntime", "tokenizers") if importlib.util.find_spec(m) is None]
+        if missing:
+            self.skipTest(f"optional ONNX test dependencies absent: {missing}")
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        vocab = {w: i for i, w in enumerate(self.WORDS)}
+        emb = np.random.default_rng(seed).standard_normal((len(vocab), 8)).astype(np.float32)
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["emb", "input_ids"], ["last_hidden_state"], axis=0)], "tiny",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["b", "s"])],
+            [helper.make_tensor_value_info("last_hidden_state", TensorProto.FLOAT, ["b", "s", 8])],
+            initializer=[numpy_helper.from_array(emb, "emb")],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+        onnx_path, tok_path = self.root / name, self.root / "tokenizer.json"
+        emb_path = self.root / f"{Path(name).stem}_emb.npy"
+        onnx.save(model, str(onnx_path))
+        tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+        tok.pre_tokenizer = pre_tokenizers.Whitespace()
+        tok.save(str(tok_path))
+        np.save(emb_path, emb)
+        return onnx_path, tok_path, emb_path, vocab
+
+    def test_torch_free_multilength_batch_order_and_cpu_session(self) -> None:
+        onnx_path, tok_path, emb_path, vocab = self._tiny_model()
+        texts = ["alpha", "beta gamma delta epsilon zeta", "gamma beta", "delta", "epsilon alpha beta gamma", "zeta beta"]
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _TORCH_FREE_SCRIPT, str(onnx_path), str(tok_path), str(emb_path),
+             json.dumps(vocab), json.dumps(texts)],
+            capture_output=True, text=True, encoding="utf-8", cwd=REPO_ROOT, timeout=120,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": ""},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["heavy_after_import"], [])  # import atlas / atlas.cli / atlas.mcp_orient stay light
+        self.assertEqual(out["heavy_after_encode"], [])
+        self.assertEqual(out["shape"], [len(texts), 4])
+        self.assertLess(out["order_err"], 1e-5)  # length-sorted batches scattered back to input order
+        self.assertLess(out["single_err"], 1e-5)
+        self.assertEqual(out["providers"], ["CPUExecutionProvider"])
+        self.assertEqual((out["intra"], out["inter"]), (4, 1))  # threads=16 requested, capped at 4
+        self.assertEqual((out["spin_intra"], out["spin_inter"]), ("0", "0"))
+        self.assertTrue(out["model_id"].startswith("onnx:tiny:d=4:pool=cls:"))
+
+    def test_bge_onnx_cosine_parity_with_local_transformer(self) -> None:
+        from atlas.__main__ import _make_encoder
+        from atlas.embed import discover_default_bge_snapshot, make_bge_onnx_encoder, validate_encoder_for_snapshot
+
+        if not LAB_ONNX.is_file():
+            self.skipTest(f"{LAB_ONNX} absent")
+        self.assertIsNotNone(discover_default_bge_snapshot(), "BGE HF snapshot needed for the parity reference")
+        ref = _make_encoder("bge", dim=256, device="cpu")
+        onnx_enc = make_bge_onnx_encoder(LAB_ONNX, dim=256)
+        texts = [
+            "refund",
+            "The payment gateway retries a failed refund three times before escalating.",
+            "Quarterly ledger reconciliation " * 30,
+            "vault rotation policy",
+            "overflow ledger token " * 300,  # > 512 tokens: both backends must truncate identically
+        ]
+        try:
+            for name, a, b in (
+                ("docs", onnx_enc.encode_units(texts, max_subspans=1)[0], ref.encode_units(texts, max_subspans=1)[0]),
+                ("queries", onnx_enc.encode_queries(texts), ref.encode_queries(texts)),
+            ):
+                cos = np.sum(a * b, axis=1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+                self.assertGreaterEqual(float(cos.min()), 0.9999, f"{name}: {cos}")
+        finally:
+            onnx_enc.close()
+            ref.close()
+        # Numerically close is not identity: the ONNX encoder never serves a PyTorch `hf:` snapshot.
+        for for_write in (False, True):
+            with self.assertRaises(ValueError):
+                validate_encoder_for_snapshot(ref.model_id, 256, onnx_enc, for_write=for_write)
+
+    # ---- Codex SOL review of Commit 3a: in-process batching, session, custody and TOCTOU ----
+
+    def _encoder(self, onnx_path: Path, tok_path: Path, **kw):
+        from atlas.embed import OnnxCpuEncoder
+
+        kw = {"dim": 4, "native_dim": 8, "batch_size": 2, "threads": 16, "doc_prefix": "", "query_prefix": "", **kw}
+        return OnnxCpuEncoder(onnx_path, tok_path, **kw)
+
+    @staticmethod
+    def _expected(emb: np.ndarray, vocab: dict[str, int], texts) -> np.ndarray:
+        from atlas.embed import _l2_normalize, qr_projection
+
+        return _l2_normalize(emb[[vocab[t.split()[0]] for t in texts]] @ qr_projection(8, 4))
+
+    def _record_runs(self, enc) -> list[list[list[int]]]:
+        """Per `_encode_raw` call: the non-pad token length of every row of every `sess.run` batch."""
+        enc._ensure_loaded()
+        calls: list[list[list[int]]] = []
+        real_sess, real_raw, pad = enc._sess, enc._encode_raw, enc._pad_id
+
+        class _Spy:
+            def run(self, names, feed):
+                ids = feed["input_ids"]
+                calls[-1].append([int(n) for n in (ids != pad).sum(axis=1)])
+                self.widths.append(int(ids.shape[1]))
+                return real_sess.run(names, feed)
+
+        spy = _Spy()
+        spy.widths = []
+
+        def marked(texts, prefix):
+            calls.append([])
+            return real_raw(texts, prefix)
+
+        enc._sess, enc._encode_raw = spy, marked
+        self._spy = spy
+        return calls
+
+    def _assert_longest_first(self, call: list[list[int]], true_lens: list[int]) -> None:
+        flat = [n for batch in call for n in batch]
+        self.assertEqual(flat, sorted(true_lens, reverse=True))  # unsorted input => sorting is required
+        self.assertNotEqual(true_lens, flat)  # the fixture really is out of order
+
+    def test_in_process_length_sorted_batches_restore_exact_order(self) -> None:
+        onnx_path, tok_path, emb_path, vocab = self._tiny_model()
+        emb = np.load(emb_path)
+        enc = self._encoder(onnx_path, tok_path)
+        texts = ["alpha", "beta gamma delta epsilon zeta", "gamma beta", "delta", "epsilon alpha beta gamma", "zeta beta"]
+        true_lens = [len(t.split()) for t in texts]
+        calls = self._record_runs(enc)
+        for name, fn in (("encode", enc.encode), ("encode_queries", enc.encode_queries)):
+            with self.subTest(path=name):
+                calls.clear()
+                out = fn(texts)
+                (call,) = calls
+                self._assert_longest_first(call, true_lens)
+                for batch in call:
+                    self.assertLessEqual(len(batch), 2)
+                np.testing.assert_allclose(out, self._expected(emb, vocab, texts), atol=1e-5)
+        # Each batch is padded only to its own longest row.
+        self.assertTrue(all(w <= 5 for w in self._spy.widths))
+
+        # encode_units: routing AND sub-span calls are each length-sorted and scattered back exactly.
+        from atlas.chunk import subspan_texts
+
+        long_a = " ".join(["alpha beta"] * 20)  # >= 160 chars: split into sub-spans
+        long_b = " ".join(["gamma delta epsilon zeta"] * 12)
+        unit_texts = ["delta", long_a, "beta gamma", long_b, "zeta"]
+        calls.clear()
+        routing, multivecs = enc.encode_units(unit_texts, max_subspans=4)
+        routing_call, sub_call = calls
+        self._assert_longest_first(routing_call, [len(t.split()) for t in unit_texts])
+        np.testing.assert_allclose(routing, self._expected(emb, vocab, unit_texts), atol=1e-5)
+        flat_subs = subspan_texts(long_a, max_subspans=4) + subspan_texts(long_b, max_subspans=4)
+        self.assertGreater(len(flat_subs), 2)
+        self.assertEqual(sorted((n for b in sub_call for n in b), reverse=True),
+                         [n for b in sub_call for n in b])
+        self.assertEqual(sorted(n for b in sub_call for n in b), sorted(len(t.split()) for t in flat_subs))
+        k_a = len(subspan_texts(long_a, max_subspans=4))
+        np.testing.assert_allclose(multivecs[1], self._expected(emb, vocab, flat_subs[:k_a]), atol=1e-5)
+        np.testing.assert_allclose(multivecs[3], self._expected(emb, vocab, flat_subs[k_a:]), atol=1e-5)
+        for i in (0, 2, 4):  # short units reuse their routing row
+            np.testing.assert_allclose(multivecs[i], routing[i : i + 1], atol=0)
+
+    def test_session_options_are_sequential_and_thread_capped(self) -> None:
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        import onnxruntime as ort
+
+        enc = self._encoder(onnx_path, tok_path)
+        enc.encode(["alpha beta"])
+        so = enc.session_options
+        self.assertEqual(so.execution_mode, ort.ExecutionMode.ORT_SEQUENTIAL)
+        self.assertLessEqual(so.intra_op_num_threads, 4)
+        self.assertEqual(so.inter_op_num_threads, 1)
+        self.assertEqual(enc._sess.get_providers(), ["CPUExecutionProvider"])
+
+    def test_session_runs_exactly_the_hashed_bytes(self) -> None:
+        import hashlib
+        import onnxruntime as ort
+
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        enc = self._encoder(onnx_path, tok_path)
+        bound = enc.model_id
+        with mock.patch.object(ort, "InferenceSession", wraps=ort.InferenceSession) as sess_ctor:
+            enc.encode(["alpha"])
+        (model_arg,) = sess_ctor.call_args.args
+        self.assertIsInstance(model_arg, bytes)  # never a path that could be re-opened after hashing
+        self.assertEqual(hashlib.sha256(model_arg).hexdigest(), hashlib.sha256(onnx_path.read_bytes()).hexdigest())
+        self.assertEqual(enc._onnx_sha256, hashlib.sha256(model_arg).hexdigest())
+        self.assertEqual(enc.model_id, bound)
+
+    def test_toctou_artifact_swap_after_id_bound_fails_closed(self) -> None:
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        pristine = {p: p.read_bytes() for p in (onnx_path, tok_path)}
+        other_onnx, _, _, _ = self._tiny_model(seed=11, name="other.onnx")
+        for target, swapped in ((onnx_path, other_onnx.read_bytes()), (tok_path, pristine[tok_path] + b"\n")):
+            with self.subTest(target=target.name):
+                for p, b in pristine.items():
+                    p.write_bytes(b)
+                enc = self._encoder(onnx_path, tok_path)
+                bound = enc.model_id  # id bound to the pristine digests
+                target.write_bytes(swapped)
+                with self.assertRaisesRegex(ValueError, "changed on disk after encoder id was bound"):
+                    enc.encode(["alpha"])
+                self.assertEqual(enc.model_id, bound)
+                self.assertIsNone(enc._sess)
+        # Load-first pins too: the id stays the one of the bytes actually executed, and a reload
+        # after close() over a changed file fails closed.
+        for p, b in pristine.items():
+            p.write_bytes(b)
+        ref_id = self._encoder(onnx_path, tok_path).model_id
+        enc = self._encoder(onnx_path, tok_path)
+        enc.encode(["alpha"])
+        onnx_path.write_bytes(other_onnx.read_bytes())
+        self.assertEqual(enc.model_id, ref_id)
+        self.assertNotEqual(self._encoder(onnx_path, tok_path).model_id, ref_id)
+        enc.close()
+        with self.assertRaisesRegex(ValueError, "changed on disk"):
+            enc.encode(["alpha"])
+
+    def test_onnx_model_fails_closed_on_hf_and_swapped_export_manifests(self) -> None:
+        from atlas.__main__ import _infer_encoder_from_manifest, _onnx_encoder
+        from atlas.embed import make_bge_onnx_encoder, validate_encoder_for_snapshot
+
+        fp32, _, _, _ = self._tiny_model(name="bge_fp32.onnx")
+        int8, _, _, _ = self._tiny_model(seed=11, name="bge_int8.onnx")  # stand-in for a re-quantized export
+        fp32_id = make_bge_onnx_encoder(fp32, dim=4).model_id
+        int8_id = make_bge_onnx_encoder(int8, dim=4).model_id
+        self.assertNotEqual(fp32_id, int8_id)
+        self.assertEqual(_onnx_encoder(fp32, 4, fp32_id).model_id, fp32_id)  # exact own id: served
+        hf_ids = ("hf:BAAI--bge-small-en-v1.5:d=4:pool=cls", "hf:BAAI--bge-small-en-v1.5:d=256:pool=cls", "")
+        for bad in (*hf_ids, int8_id):
+            with self.subTest(manifest_id=bad), self.assertRaises(SystemExit):
+                _onnx_encoder(fp32, 4, bad)
+            with self.subTest(manifest_id=bad, via="manifest"), self.assertRaises(SystemExit):
+                _infer_encoder_from_manifest(self.root, None, meta={"dim": 4, "encoder_id": bad}, onnx_model=fp32)
+        idx = self.root / "idx"
+        idx.mkdir()
+        for bad in (hf_ids[0], int8_id):
+            (idx / "manifest.json").write_text(json.dumps({"dim": 4, "encoder_id": bad}), encoding="utf-8")
+            with self.subTest(cli_manifest=bad), self.assertRaises(SystemExit):
+                cli._encoder(idx, "auto", fp32)
+        enc = make_bge_onnx_encoder(fp32, dim=4)
+        self.assertFalse(hasattr(enc, "legacy_compatible_ids"))
+        for sid in (hf_ids[0], int8_id):
+            for for_write in (False, True):
+                with self.assertRaises(ValueError):
+                    validate_encoder_for_snapshot(sid, 4, enc, for_write=for_write)
+
+    def test_real_fp32_and_int8_exports_never_alias(self) -> None:
+        from atlas.__main__ import _onnx_encoder
+        from atlas.embed import discover_default_bge_snapshot, make_bge_onnx_encoder
+
+        int8 = LAB_ONNX.with_name("bge_small_int8.onnx")
+        if not (LAB_ONNX.is_file() and int8.is_file()) or discover_default_bge_snapshot() is None:
+            self.skipTest("lab FP32/INT8 BGE exports or the BGE tokenizer absent")
+        fp32_id = make_bge_onnx_encoder(LAB_ONNX, dim=256).model_id
+        self.assertNotEqual(fp32_id, make_bge_onnx_encoder(int8, dim=256).model_id)
+        with self.assertRaises(SystemExit):
+            _onnx_encoder(int8, 256, fp32_id)
+
+
+class CliCpuPinTests(_TmpCase):
+    """Every CLI encoder resolution (build / maintain / orient) pins device="cpu"."""
+
+    class _Stop(Exception):
+        pass
+
+    def _calls(self, target: str, argv: list[str]) -> list:
+        from atlas import __main__ as atlas_main
+
+        with mock.patch.object(atlas_main, target, side_effect=self._Stop) as m, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(self._Stop):
+                atlas_main.main(argv)
+        return m.call_args_list
+
+    def test_build_maintain_orient_default_to_cpu(self) -> None:
+        corpus = self.root / "corpus"
+        corpus.mkdir()
+        (corpus / "a.txt").write_text("alpha ledger", encoding="utf-8")
+        idx = self.root / "idx"
+        for argv in (["build", str(corpus), "--out", str(self.root / "b1"), "--encoder", "bge"],
+                     ["build", str(corpus), "--out", str(self.root / "b2"), "--encoder", "auto"]):
+            with self.subTest(argv=argv):
+                (call,) = self._calls("_make_encoder", argv)
+                self.assertEqual(call.kwargs.get("device"), "cpu")
+        atlas = Atlas(encoder=HashingEncoder(dim=32, seed=1))
+        atlas.maintain(add_or_edit_sources=[("a.txt", b"alpha ledger")], rotate_epoch=True)
+        atlas.save(idx)
+        for argv in (["build", str(corpus), "--out", str(idx), "--encoder", "auto"],
+                     ["maintain", str(idx), "--withdraw", "a.txt"],
+                     ["orient", str(idx), "alpha"]):
+            with self.subTest(argv=argv):
+                (call,) = self._calls("_infer_encoder_from_manifest", argv)
+                self.assertEqual(call.kwargs.get("device"), "cpu")
+        # ... and the manifest resolution forwards that pin to the transformer factory.
+        from atlas import __main__ as atlas_main
+
+        with mock.patch.object(atlas_main, "_make_encoder", side_effect=self._Stop) as make:
+            with self.assertRaises(self._Stop):
+                atlas_main._infer_encoder_from_manifest(
+                    idx, "bge", device="cpu", meta={"dim": 256, "encoder_id": "hf:BAAI--bge-small:d=256:pool=cls"},
+                )
+        self.assertEqual(make.call_args.kwargs.get("device"), "cpu")
 
 
 if __name__ == "__main__":

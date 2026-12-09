@@ -1562,7 +1562,12 @@ class RefreshTests(unittest.TestCase):
             gc.collect()  # drop mmapped handles before the next save (Windows)
 
     def test_rejects_encoder_mismatch_and_regression(self) -> None:
-        other = Atlas.load(self.dir, HashingEncoder(dim=64, seed=8))
+        enc8 = HashingEncoder(dim=64, seed=8)
+        with self.assertRaisesRegex(ValueError, "encoder_id"):
+            Atlas.load(self.dir, enc8)
+        other_dir = Path(self.tmp.name) / "other_enc"
+        AtlasSnapshot.build_from_sources(_sources(), enc8).save(other_dir)
+        other = Atlas.load(other_dir, enc8)
         with self.assertRaisesRegex(ValueError, "encoder_id"):
             other.refresh(self.dir)
         old_dir = Path(self.tmp.name) / "old"

@@ -49,7 +49,7 @@ from .chunk import (
     redact_source_bytes_v3,
     tokenize_generic,
 )
-from .embed import Encoder
+from .embed import Encoder, validate_encoder_for_snapshot
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .wsp import fit_shrinkage_whitener
 
@@ -1105,6 +1105,9 @@ class AtlasSnapshot:
         # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
         # so concurrent readers of a frozen view never observe a half-built cache.
         self._zcache: tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None = None
+        # False only for a BM25-only `load(load_dense=False)` reader: raw_x / z_epoch / sub-span
+        # columns were never opened (0-row placeholders); every dense read or write fails closed.
+        self.dense_loaded = True
         self._active_fs: tuple[int, int, frozenset[int]] | None = None
 
         # Capped inverted postings: term -> {unit_id: signature weight}
@@ -1251,9 +1254,11 @@ class AtlasSnapshot:
         uid = self._n
         need = uid + 1
         self._active = _grow(self._active, need, False)
-        self._own("_X")
-        self._X = _grow(self._X, need)
-        self._Zb = _grow(self._Zb, need)
+        dense = self.dense_loaded  # dense-free (v1 BM25-only load): no x / z / sub-span rows at all
+        if dense:
+            self._own("_X")
+            self._X = _grow(self._X, need)
+            self._Zb = _grow(self._Zb, need)
         self._p_src = _grow(self._p_src, need)
         self._p_ver = _grow(self._p_ver, need)
         self._p_b0 = _grow(self._p_b0, need)
@@ -1270,8 +1275,9 @@ class AtlasSnapshot:
         self._sig_off = _grow(self._sig_off, need + 1)
         self._tok_off = _grow(self._tok_off, need + 1)
 
-        self._X[uid] = x
-        self._Zb[uid] = z
+        if dense:
+            self._X[uid] = x
+            self._Zb[uid] = z
         self._p_src[uid] = _intern(self._src_names, self._src_lookup, unit.source_id)
         self._p_ver[uid] = _intern(self._ver_names, self._ver_lookup, unit.source_version)
         self._p_b0[uid] = unit.byte_start
@@ -1286,11 +1292,12 @@ class AtlasSnapshot:
         self._adj_len[uid] = 0
 
         a = int(self._mv_off[uid])
-        m = int(mv_q.shape[0])
-        self._mvq = _grow(self._mvq, a + m)
-        self._mvs = _grow(self._mvs, a + m)
-        self._mvq[a : a + m] = mv_q
-        self._mvs[a : a + m] = mv_s
+        m = int(mv_q.shape[0]) if dense else 0
+        if m:
+            self._mvq = _grow(self._mvq, a + m)
+            self._mvs = _grow(self._mvs, a + m)
+            self._mvq[a : a + m] = mv_q
+            self._mvs[a : a + m] = mv_s
         self._mv_off[uid + 1] = a + m
 
         a = int(self._sig_off[uid])
@@ -1547,7 +1554,9 @@ class AtlasSnapshot:
         n = self._n
         ids = np.flatnonzero(self._active[:n]).astype(np.int32)
         backing = self._Zb
-        if ids.size == n and not backing.flags.writeable:
+        if not self.dense_loaded:
+            Z = np.zeros((0, self.dim), dtype=np.float32)  # dense-free: no rows to expose (z_for fails closed)
+        elif ids.size == n and not backing.flags.writeable:
             # flatnonzero proves the active ids are contiguous 0..n-1 here. A frozen,
             # already-read-only backing can be exposed as a view without enabling writes.
             Z = backing[:n]
@@ -2130,6 +2139,8 @@ class AtlasSnapshot:
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        if not self.dense_loaded:
+            raise ValueError("apply_whitening: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         with self._lock:
             candidate = self._fork_mutable()
             candidate.whiten = True
@@ -2211,6 +2222,10 @@ class AtlasSnapshot:
             raise ValueError("a source_id cannot be both added/edited/empty and withdrawn")
         if add_or_edit_sources and encoder is None:
             raise ValueError("encoder is required when adding or editing sources")
+        if not self.dense_loaded:
+            raise ValueError("maintain: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
+        if encoder is not None:
+            validate_encoder_for_snapshot(self.encoder_id, self.dim, encoder, for_write=True)
         with self._lock:
             # Avoid eagerly copying every read-only mmap column. Rewritten rows
             # detach through _own(); append-only columns detach in _grow only
@@ -2651,6 +2666,8 @@ class AtlasSnapshot:
         failure before the swap leaves the disk untouched; the staged generation is removed only
         when the manifest positively proves it unpublished.
         """
+        if not self.dense_loaded:
+            raise ValueError("save: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
         with self._lock:
@@ -2989,6 +3006,7 @@ class AtlasSnapshot:
         *,
         edge_scorer: EdgeScorerFn | None = None,
         mmap: bool = False,
+        load_dense: bool = True,
     ) -> "AtlasSnapshot":
         """Reload a persisted AtlasSnapshot (v2 columns, optionally memory-mapped; v1 fallback).
 
@@ -2996,13 +3014,19 @@ class AtlasSnapshot:
         copied into memory on the first maintain(). On Windows a mapped directory cannot
         be deleted while the snapshot is alive.
 
+        With load_dense=False (BM25-only readers) no dense column is ever read: v2/v3 `mu_epoch`,
+        `whiten_w0`, `raw_x`, `z_epoch`, sub-span `mv_off`/`mv_q`/`mv_s` and moment anchors, and
+        the v1 `arrays.npz` dense members (only `active_mask` and the adjacency CSR are read).
+        Active raw rows are not summed and moments are not rebuilt; `dense_loaded` is False and
+        maintain()/save()/whitening and dense reads fail closed.
+
         A concurrent save() may publish a new manifest and prune the column set this load
         pinned; the resulting FileNotFoundError (or a Windows sharing violation on the
         manifest swap) triggers exactly one clean retry from a fresh manifest read.
         """
         for attempt in (0, 1):
             try:
-                return cls._load_once(directory, edge_scorer=edge_scorer, mmap=mmap)
+                return cls._load_once(directory, edge_scorer=edge_scorer, mmap=mmap, load_dense=load_dense)
             except (FileNotFoundError, PermissionError):
                 if attempt:
                     raise
@@ -3016,6 +3040,7 @@ class AtlasSnapshot:
         *,
         edge_scorer: EdgeScorerFn | None,
         mmap: bool,
+        load_dense: bool = True,
     ) -> "AtlasSnapshot":
         root = Path(directory)
         raw_meta = (root / "manifest.json").read_bytes()
@@ -3049,11 +3074,13 @@ class AtlasSnapshot:
         snap.data_version = int(meta["data_version"])
         snap.epoch_unit_count = int(meta["epoch_unit_count"])
         snap._retired_in_epoch = int(meta["retired_in_epoch"])
+        # The dense-free flag is passed only when set, so the dense loader keeps its plain signature.
+        dense_kw: dict[str, Any] = {} if load_dense else {"load_dense": False}
         if fmt in (FORMAT_V2, FORMAT_V3):
-            anchors = snap._load_v2(root, meta, mmap=mmap)
+            anchors = snap._load_v2(root, meta, mmap=mmap, **dense_kw)
             has_moments = bool(meta.get("has_moments", True))
         else:
-            anchors = snap._load_v1(root, meta)
+            anchors = snap._load_v1(root, meta, **dense_kw)
             has_moments = True
         snap._load_provenance(meta)
         snap.lineage_id = str(meta.get("lineage_id", ""))
@@ -3078,7 +3105,7 @@ class AtlasSnapshot:
         self._backfill_untracked_census()
 
     def _load_v2(
-        self, root: Path, meta: dict[str, Any], *, mmap: bool
+        self, root: Path, meta: dict[str, Any], *, mmap: bool, load_dense: bool = True
     ) -> tuple[np.ndarray, np.ndarray] | None:
         adir = root / meta["arrays_dir"]
 
@@ -3090,8 +3117,11 @@ class AtlasSnapshot:
 
         n = int(meta["n_units"])
         self._n = n
-        self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
-        if (adir / "whiten_w0.npy").exists():
+        if not load_dense:  # dense-free: no centering mean, no whitening matrix is ever read
+            self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
+        else:
+            self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
+        if load_dense and (adir / "whiten_w0.npy").exists():
             self.whiten_w0 = np.array(col("whiten_w0"), dtype=np.float32)
             alpha = meta.get("whiten_alpha")
             self.whiten_alpha = None if alpha is None else float(alpha)
@@ -3099,8 +3129,15 @@ class AtlasSnapshot:
             self.whiten_lambda = None if lam is None else float(lam)
         self._active = np.array(col("active"), dtype=np.bool_)
         self._n_active = int(self._active.sum())
-        self._X = col("raw_x")
-        self._Zb = col("z_epoch")
+        if load_dense:
+            self._X = col("raw_x")
+            self._Zb = col("z_epoch")
+        else:
+            self.dense_loaded = False
+            for name in ("_X", "_Zb"):
+                placeholder = np.zeros((0, self.dim), dtype=np.float32)
+                placeholder.setflags(write=False)
+                setattr(self, name, placeholder)
         self._p_src = col("p_src")
         self._p_ver = col("p_ver")
         self._p_b0 = col("p_b0")
@@ -3112,9 +3149,12 @@ class AtlasSnapshot:
         self._p_sha = col("p_sha")
         self._p_epoch = col("p_epoch")
         self._p_dv = col("p_dv")
-        self._mv_off = col("mv_off")
-        self._mvq = col("mv_q")
-        self._mvs = col("mv_s")
+        if load_dense:
+            self._mv_off = col("mv_off")
+            self._mvq = col("mv_q")
+            self._mvs = col("mv_s")
+        else:  # empty sub-span store: every unit's multivector slice is [0:0]
+            self._mv_off = np.zeros(n + 1, dtype=np.int64)
         self._sig_off = col("sig_off")
         self._sig_tid = col("sig_tid")
         self._sig_w = col("sig_w")
@@ -3138,8 +3178,10 @@ class AtlasSnapshot:
 
         posted = np.load(adir / "sig_posted.npy", allow_pickle=False)
         voc = self._vocab
-        act_ids = np.flatnonzero(self._active[:n]).tolist()
-        for uid in act_ids:
+        active_mask = self._active[:n]
+        for uid in range(n):
+            if not active_mask[uid]:
+                continue
             self.source_to_units[self._src_names[int(self._p_src[uid])]].append(uid)
             a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
             for tid, w, ok in zip(
@@ -3147,8 +3189,8 @@ class AtlasSnapshot:
             ):
                 if ok:
                     self.postings.setdefault(voc[tid], {})[uid] = w
-        if act_ids:
-            self._live_x_sum = _sum_rows_f64(self._X, act_ids)
+        if load_dense and self._n_active > 0:
+            self._live_x_sum = _sum_rows_f64(self._X, np.flatnonzero(active_mask))
 
         if "line_hash_sources" in meta:
             # Lazy: record the immutable sidecar only; maintain()/save() materialize it.
@@ -3156,22 +3198,33 @@ class AtlasSnapshot:
             self._line_hashes_file = adir
             self._line_hashes_sources = tuple(str(sid) for sid in meta["line_hash_sources"])
 
-        if (adir / "moment_anchors.npy").exists():
+        if load_dense and (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
         return None
 
     def _load_v1(
-        self, root: Path, meta: dict[str, Any]
+        self, root: Path, meta: dict[str, Any], *, load_dense: bool = True
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        """Legacy latent-atlas-v1 (arrays.npz + JSON pointers/signatures) reader."""
+        """Legacy latent-atlas-v1 (arrays.npz + JSON pointers/signatures) reader. With
+        `load_dense=False` only `active_mask` and the adjacency CSR are read from the (lazy) npz."""
         arrs = np.load(root / "arrays.npz")
-        self.mu_epoch = arrs["mu_epoch"].astype(np.float32)
         self.idf_epoch = {k: float(v) for k, v in meta["idf_epoch"].items()}
-        raw_x = arrs["raw_x"].astype(np.float32)
-        z_ep = arrs["z_epoch"].astype(np.float32)
-        mv_offsets = arrs["mv_offsets"]
-        mv_q = arrs["mv_q"]
-        mv_s = arrs["mv_s"]
+        if load_dense:
+            self.mu_epoch = arrs["mu_epoch"].astype(np.float32)
+            raw_x = arrs["raw_x"].astype(np.float32)
+            z_ep = arrs["z_epoch"].astype(np.float32)
+            mv_offsets = arrs["mv_offsets"]
+            mv_q = arrs["mv_q"]
+            mv_s = arrs["mv_s"]
+        else:
+            self.dense_loaded = False
+            self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
+            for name in ("_X", "_Zb"):
+                placeholder = np.zeros((0, self.dim), dtype=np.float32)
+                placeholder.setflags(write=False)
+                setattr(self, name, placeholder)
+            no_x = np.zeros(0, dtype=np.float32)
+            no_q, no_s = self._mvq[:0], self._mvs[:0]
         active_mask = arrs["active_mask"]
         adj_offsets = arrs["adj_offsets"]
         adj_dst = arrs["adj_dst"]
@@ -3190,13 +3243,17 @@ class AtlasSnapshot:
                 line_start=int(pd.get("line_start", 0)),
                 line_end=int(pd.get("line_end", 0)),
             )
-            a, b = int(mv_offsets[i]), int(mv_offsets[i + 1])
+            if load_dense:
+                a, b = int(mv_offsets[i]), int(mv_offsets[i + 1])
+                x_i, z_i, q_i, s_i = raw_x[i], z_ep[i], mv_q[a:b], mv_s[a:b]
+            else:
+                x_i, z_i, q_i, s_i = no_x, no_x, no_q, no_s
             uid = self._append_unit(
                 unit,
-                x=raw_x[i],
-                z=z_ep[i],
-                mv_q=mv_q[a:b],
-                mv_s=mv_s[a:b],
+                x=x_i,
+                z=z_i,
+                mv_q=q_i,
+                mv_s=s_i,
                 tok_tids=self._token_ids(tuple(sig.keys())),
                 sig=sig,
                 data_version=int(pd["data_version"]),
@@ -3204,7 +3261,8 @@ class AtlasSnapshot:
             self._p_epoch[uid] = int(pd["epoch_id"])
             if bool(active_mask[i]):
                 self.source_to_units[pd["source_id"]].append(uid)
-                self._live_x_sum += raw_x[i].astype(np.float64)
+                if load_dense:
+                    self._live_x_sum += raw_x[i].astype(np.float64)
                 self._post_unit(uid, pd["source_id"], sig)
             else:
                 self._active[uid] = False
@@ -3217,7 +3275,7 @@ class AtlasSnapshot:
             row = {int(adj_dst[k]): float(adj_w[k]) for k in range(a, b)}
             self._set_row(i, row, to_base=True)
 
-        if "moment_anchors" in arrs.files and "moment_bandwidth" in arrs.files:
+        if load_dense and "moment_anchors" in arrs.files and "moment_bandwidth" in arrs.files:
             return arrs["moment_anchors"], arrs["moment_bandwidth"]
         return None
 
@@ -3225,8 +3283,10 @@ class AtlasSnapshot:
         self, anchors: tuple[np.ndarray, np.ndarray] | None, has_moments: bool
     ) -> None:
         """Rebuild additive moments deterministically using the exact saved anchor bank."""
+        if not (self.enable_moments and has_moments and self.dense_loaded):
+            return  # dense-free readers never even enumerate the active rows
         active = np.flatnonzero(self._active[: self._n]).tolist()
-        if not (self.enable_moments and has_moments and active):
+        if not active:
             return
         if anchors is not None:
             bank, bw_arr = anchors

@@ -4278,7 +4278,7 @@ class V4aTokenizerV3Tests(unittest.TestCase):
         units += [u for sid, data in _v3e_sources() for u in chunk_bytes(sid, data)]
         enc = HashingEncoder(dim=64)
         routing, mvs = enc.encode_units([u.text for u in units])
-        pre = Atlas(AtlasSnapshot.build_from_precomputed(units, routing, mvs), enc)
+        pre = Atlas(AtlasSnapshot.build_from_precomputed(units, routing, mvs, encoder_id=enc.model_id), enc)
         self.assertEqual(pre.head().payload.source_obs["a/full.md"].get("content_sha256", ""), "")
         self.assertTrue(witnessed(pre, "quokkabeacon"))
         # One span group only (every posting is the same exact chunk) -> never independent.
@@ -6411,3 +6411,236 @@ class V4aCommit30PathWithholdingTests(unittest.TestCase):
                 self.assertTrue(all(any(c in t for t in enc.unit_inputs) for c in _C30_CANARIES[:-2]))
                 Atlas(snap, HashingEncoder(dim=64)).save(Path(d) / "old")
             self._assert_withheld_everywhere(Atlas.load(Path(d) / "old", HashingEncoder(dim=64)), "upgraded reader")
+
+
+# ---------------------------------------------------------------------------
+# Track A V4a Commit 3a: centralized encoder custody, dense-free BM25-only, zero-copy mmap pins
+# ---------------------------------------------------------------------------
+
+_DENSE_COLUMNS = frozenset({
+    "raw_x.npy", "z_epoch.npy", "mv_off.npy", "mv_q.npy", "mv_s.npy", "moment_anchors.npy", "moment_bandwidth.npy",
+})
+
+
+def _dense_guarded_np_load():
+    """Patch `np.load` so any dense-column open raises RuntimeError (every other column loads)."""
+    real_load = np.load
+
+    def guarded(file, *args, **kwargs):
+        if Path(str(file)).name in _DENSE_COLUMNS:
+            raise RuntimeError(f"dense column opened: {file}")
+        return real_load(file, *args, **kwargs)
+
+    return patch("atlas.snapshot.np.load", side_effect=guarded)
+
+
+def _pointer_rows(res) -> list[tuple[str, int, int, float]]:
+    return [(p.source_id, int(p.byte_start), int(p.byte_end), round(float(s), 6))
+            for p, s in zip(res.pointers, res.pointer_scores)]
+
+
+class Commit3aEncoderCustodyTests(unittest.TestCase):
+    """Astra P0: no entry point attaches (read) or writes with an encoder that did not build the snapshot."""
+
+    def _saved(self, d: Path, seed: int) -> Atlas:
+        atlas = Atlas(encoder=HashingEncoder(dim=64, seed=seed))
+        atlas.maintain(add_or_edit_sources=_corpus(6), rotate_epoch=True)
+        atlas.save(d)
+        return atlas
+
+    def test_mismatched_encoder_fails_closed_at_every_entry_point(self) -> None:
+        enc1, enc2 = HashingEncoder(dim=64, seed=1), HashingEncoder(dim=64, seed=2)
+        with tempfile.TemporaryDirectory() as td:
+            d1, d2 = Path(td) / "seed1", Path(td) / "seed2"
+            self._saved(d1, 1)
+            self._saved(d2, 2)
+            snap1 = AtlasSnapshot.load(d1)
+            with self.assertRaisesRegex(ValueError, "encoder_id"):
+                Atlas(snap1, enc2)
+            with self.assertRaisesRegex(ValueError, "encoder_id"):
+                Atlas.from_loaded_snapshot(snap1, enc2)
+            with self.assertRaisesRegex(ValueError, "encoder_id"):
+                Atlas.load(d1, enc2)
+            with self.assertRaisesRegex(ValueError, "encoder_id"):
+                Atlas.load(d1, HashingEncoder(dim=32, seed=1))  # width drift changes the id too
+            Atlas(snap1, enc1)  # positive control: the exact encoder attaches
+
+            reader = Atlas.load(d1, enc1)
+            head = reader.head()
+            with self.assertRaisesRegex(ValueError, "refresh: .*encoder_id"):
+                reader.refresh(d2, allow_epoch_jump=True, allow_lineage_reset=True)
+            self.assertIs(reader.head(), head)
+
+            writer = Atlas.load(d1, enc1)
+            before = (writer.snapshot.epoch_id, writer.snapshot.data_version)
+            for bad in (enc2, _no_encoder()):
+                writer.encoder = bad  # bypasses __init__: maintain() must re-check write-side itself
+                with self.subTest(encoder=type(bad).__name__), self.assertRaises(ValueError):
+                    writer.maintain(add_or_edit_sources=[("late.txt", b"late ledger entry")])
+                self.assertEqual((writer.snapshot.epoch_id, writer.snapshot.data_version), before)
+                self.assertNotIn("late.txt", writer.snapshot.active_source_ids())
+
+
+def _no_encoder():
+    from atlas.mcp_orient import _NoEncoder
+
+    return _NoEncoder()
+
+
+class Commit3aDenseFreeBm25Tests(unittest.TestCase):
+    """Astra P1: `load_dense=False` never opens raw_x / z_epoch / sub-span columns (load AND refresh)."""
+
+    def test_bm25_only_load_orient_and_refresh_never_open_dense_columns(self) -> None:
+        from atlas.mcp_orient import OrientServer
+
+        enc = HashingEncoder(dim=64, seed=9)
+        writer = Atlas(encoder=enc)
+        writer.maintain(add_or_edit_sources=_corpus(12), rotate_epoch=True)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            with _dense_guarded_np_load():
+                with self.assertRaisesRegex(RuntimeError, "dense column opened"):
+                    Atlas.load(d, enc, mmap=True)  # control: the patch really guards a dense load
+                reader = Atlas.load(d, _no_encoder(), mmap=True, load_dense=False)
+                state = reader.head().payload
+                self.assertFalse(state.dense_loaded)
+                self.assertFalse(reader.snapshot.dense_loaded)
+                res = reader.orient("ledger beta_1", k=3, evidence_set=True, lexical_only=True)
+                self.assertTrue(res.pointers)
+                # Dense query paths fail closed with ValueError (never the stub's RuntimeError).
+                for kw in ({}, {"evidence_set": True}, {"sig_2hop": True}):
+                    with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, "load_dense=False"):
+                        reader.orient("ledger beta_1", k=3, **kw)
+                uid = int(next(iter(state.active_ids)))
+                with self.assertRaisesRegex(ValueError, "load_dense=False"):
+                    state.z_for(uid)
+                with self.assertRaisesRegex(ValueError, "load_dense=False"):
+                    state.raw_for(uid)
+                # Dense writes fail closed: encoderless reader, and a real encoder on dense-free columns.
+                with self.assertRaises(ValueError):
+                    reader.maintain(add_or_edit_sources=[("x.txt", b"x")])
+                dense_free = Atlas.load(d, enc, load_dense=False)
+                with self.assertRaisesRegex(ValueError, "load_dense=False"):
+                    dense_free.maintain(add_or_edit_sources=[("x.txt", b"x")])
+                with self.assertRaisesRegex(ValueError, "load_dense=False"):
+                    dense_free.snapshot.save(Path(td) / "copy")
+
+                # A new generation (in-memory writer: never loads from disk) is adopted dense-free,
+                # through the MCP server's own on-disk refresh.
+                server = OrientServer(reader, evidence_set=True, lexical_only=True, max_per_source=0)
+                writer.maintain(add_or_edit_sources=[("late/zebra.txt", b"zebraquartz harbor manifest entry")])
+                writer.save(d)
+                reply = server.call_orient({"query": "zebraquartz harbor", "k": 3})
+                self.assertFalse(reply["isError"], reply)
+                self.assertIn("late/zebra.txt", reader.snapshot.active_source_ids())
+                self.assertFalse(reader.head().payload.dense_loaded)
+                self.assertFalse(reader.refresh(d))  # already current: no reload
+                writer.maintain(add_or_edit_sources=[("late/yak.txt", b"yakquill orchard record")])
+                writer.save(d)
+                self.assertTrue(reader.refresh(d))  # direct refresh also stays dense-free
+                self.assertFalse(reader.head().payload.dense_loaded)
+                res = reader.orient("yakquill orchard", k=3, evidence_set=True, lexical_only=True)
+                self.assertIn("late/yak.txt", [p.source_id for p in res.pointers])
+
+
+class Commit3aZeroCopyMmapPinTests(unittest.TestCase):
+    """Astra P1: all-active mmap pins are zero-copy; pins own their generation across save/refresh."""
+
+    QUERIES = ("ledger beta_1", "vault tk_2_1 marker", "telemetry subsystem mk_3")
+
+    def _writer(self) -> tuple[Atlas, HashingEncoder]:
+        enc = HashingEncoder(dim=256, seed=7)  # 80 x 256 x 4 B > _MMAP_MIN_BYTES: z_epoch is memory-mapped
+        writer = Atlas(encoder=enc)
+        writer.maintain(add_or_edit_sources=_corpus(80), rotate_epoch=True)
+        return writer, enc
+
+    def test_all_active_pin_is_zero_copy_and_tombstones_keep_alignment(self) -> None:
+        writer, enc = self._writer()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            reader = Atlas.load(d, enc, mmap=True)
+            backing = reader.snapshot._Zb
+            self.assertIsInstance(backing, np.memmap)
+            self.assertFalse(backing.flags.writeable)
+            state = reader.head().payload
+            self.assertTrue(np.shares_memory(state.z_matrix, backing))  # zero copy
+            self.assertFalse(state.z_matrix.flags.writeable)
+            self.assertIs(state._generation.__dict__["_Zb"], backing)
+            ref = Atlas.load(d, enc)  # in-memory reference over the same generation
+            for q in self.QUERIES:
+                self.assertEqual(_pointer_rows(reader.orient(q, k=6)), _pointer_rows(ref.orient(q, k=6)))
+
+            gone = ["doc_03.txt", "doc_40.txt", "doc_77.txt"]
+            tomb = Atlas.load(d, enc, mmap=True)
+            tomb.maintain(withdraw_sources=gone)
+            ref.maintain(withdraw_sources=gone)
+            ts, rs = tomb.head().payload, ref.head().payload
+            self.assertEqual(sorted(ts.active_ids), sorted(rs.active_ids))
+            np.testing.assert_array_equal(np.asarray(ts.id_to_pos), np.asarray(rs.id_to_pos))
+            for uid in sorted(ts.active_ids):
+                np.testing.assert_array_equal(ts.z_for(uid), rs.z_for(uid))
+                np.testing.assert_array_equal(ts.z_for(uid), np.asarray(backing[int(uid)]))
+            for q in self.QUERIES:
+                self.assertEqual(_pointer_rows(tomb.orient(q, k=6)), _pointer_rows(ref.orient(q, k=6)))
+            del reader, tomb, ref, state, ts, rs, backing  # release the Windows maps before cleanup
+            gc.collect()
+
+    def test_old_pin_outlives_save_and_refresh_then_generation_is_reclaimed(self) -> None:
+        writer, enc = self._writer()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            old_dir = json.loads((d / "manifest.json").read_text(encoding="utf-8"))["arrays_dir"]
+            reader = Atlas.load(d, enc, mmap=True)
+            pin = reader.head()
+            self.assertTrue(np.shares_memory(pin.payload.z_matrix, reader.snapshot._Zb))
+            expected = np.array(pin.payload.z_matrix, copy=True)
+            uids = sorted(pin.payload.active_ids)
+            expected_raw = {uid: np.array(pin.payload.raw_for(uid), copy=True) for uid in uids[:5]}
+            with patch("atlas.snapshot._ARRAYS_GRACE_S", 0.0):
+                writer.maintain(add_or_edit_sources=[("late/one.txt", b"first late ledger note")])
+                writer.save(d)
+                self.assertTrue(reader.refresh(d))
+                self.assertIsNot(reader.head(), pin)
+                writer.maintain(add_or_edit_sources=[("late/two.txt", b"second late ledger note")])
+                writer.save(d)  # the old generation is now past grace: a prune is attempted
+                np.testing.assert_array_equal(pin.payload.z_matrix, expected)  # still readable
+                if sys.platform == "win32":  # the held pin keeps its generation mapped: prune skips it whole
+                    self.assertTrue((d / old_dir / "z_epoch.npy").exists())
+                for uid in uids[:5]:
+                    np.testing.assert_array_equal(pin.payload.z_for(uid), expected[pin.payload.id_to_pos[uid]])
+                    np.testing.assert_array_equal(pin.payload.raw_for(uid), expected_raw[uid])  # zero-copy raw rows
+                del pin
+                gc.collect()
+                writer.maintain(add_or_edit_sources=[("late/three.txt", b"third late ledger note")])
+                writer.save(d)
+            self.assertFalse((d / old_dir).exists(), "released generation was not reclaimed")
+            self.assertFalse(any(old_dir in p.name for p in d.iterdir()), "trash for the old generation lingers")
+            self.assertIn("late/three.txt", Atlas.load(d, enc).snapshot.active_source_ids())
+            del reader
+            gc.collect()
+
+    def test_snapshot_maintain_and_cli_bm25_onnx_fail_closed(self) -> None:
+        from atlas.__main__ import main as cli_main
+
+        enc1 = HashingEncoder(dim=32, seed=1)
+        enc2 = HashingEncoder(dim=32, seed=2)
+        snap = AtlasSnapshot.build_from_sources([("a.txt", b"alpha record")], enc1)
+        snap.encoder_id = "hash-v1"  # legacy unseeded id: direct snapshot maintain must still reject writes
+        with self.assertRaisesRegex(ValueError, "encoder_id"):
+            snap.maintain(add_or_edit_sources=[("b.txt", b"beta record")], encoder=enc2)
+        self.assertNotIn("b.txt", snap.active_source_ids())
+        snap.encoder_id = enc1.model_id
+        with self.assertRaisesRegex(ValueError, "encoder_id"):
+            snap.maintain(add_or_edit_sources=[("b.txt", b"beta record")], encoder=enc2)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            snap.save(d)
+            with self.assertRaises(SystemExit) as cm:
+                cli_main([
+                    "orient", str(d), "alpha",
+                    "--evidence-set", "--bm25-only", "--onnx-model", str(Path(td) / "model.onnx"),
+                ])
+            self.assertNotEqual(cm.exception.code, 0)

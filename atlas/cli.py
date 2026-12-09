@@ -21,10 +21,13 @@ from typing import Any
 
 from .__main__ import (
     _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
-    verify_snapshot_encoder,
+    _onnx_encoder, verify_snapshot_encoder,
 )
 from .chunk import _IGNORE_DIRS, scan_directory_sources, sha256_bytes, unique_sources
-from .embed import HARRIER_NATIVE_DIM, Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot
+from .embed import (
+    HARRIER_NATIVE_DIM, Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot,
+    validate_encoder_for_snapshot,
+)
 from .engine import Atlas
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
@@ -68,25 +71,36 @@ def _cli_maintain_lock(index: Path, timeout_s: float = 120.0):
         tlock.release()
 
 
-def _encoder(index: Path, name: str) -> Encoder:
-    """Existing index: restore and strictly verify its exact encoder_id. New index: bge, nomic, qwen, harrier or hashing."""
+def _encoder(index: Path, name: str, onnx_model: Path | None = None) -> Encoder:
+    """Existing index: restore and strictly verify its exact encoder_id (the centralized read-side
+    rule). New index: bge, nomic, qwen, harrier or hashing. `onnx_model` selects the torch-free BGE
+    ONNX CPU encoder (BGE only, fail-closed); everything else is pinned to `device="cpu"`."""
+    if onnx_model is not None and name not in ("auto", "bge"):
+        raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {name}.")
     manifest = index / "manifest.json"
     if manifest.exists():
         try:
             meta = json.loads(manifest.read_text(encoding="utf-8"))
             if not isinstance(meta, dict) or "dim" not in meta:
                 raise ValueError("manifest missing required 'dim'")
-            enc = _infer_encoder_from_manifest(index, None if name == "auto" else _ENCODERS[name], device="cpu")
+            onnx_kw = {} if onnx_model is None else {"onnx_model": Path(onnx_model)}
+            enc = _infer_encoder_from_manifest(index, None if name == "auto" else _ENCODERS[name], device="cpu", **onnx_kw)
             want_id = str(meta.get("encoder_id", ""))
-            if want_id and enc.model_id != want_id:
-                raise SystemExit(
-                    f"Encoder revision mismatch: manifest requires {want_id!r}, local cache resolved {enc.model_id!r}."
-                )
+            if want_id:
+                try:
+                    validate_encoder_for_snapshot(want_id, None, enc)
+                except ValueError as exc:
+                    raise SystemExit(
+                        f"Encoder revision mismatch: manifest requires {want_id!r}, local cache resolved "
+                        f"{enc.model_id!r} ({exc})."
+                    ) from exc
             return enc
         except SystemExit:
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
+    if onnx_model is not None:
+        return _onnx_encoder(Path(onnx_model), 256, None)
     resolved = _auto_encoder_name() if name == "auto" else _ENCODERS[name]
     if resolved == "harrier":  # pinned to its native width; never the 256-d default
         return _make_encoder(resolved, dim=HARRIER_NATIVE_DIM, device="cpu")
@@ -161,7 +175,13 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"--index ({index}) must not equal or contain corpus_dir ({corpus})")
     index.mkdir(parents=True, exist_ok=True)
     with _cli_maintain_lock(index):
-        enc = _encoder(index, args.encoder)
+        enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None))
+        if (index / "manifest.json").exists():
+            try:  # write-side custody before any scan/encode (e.g. a read-only legacy ONNX attach)
+                meta = json.loads((index / "manifest.json").read_text(encoding="utf-8"))
+                validate_encoder_for_snapshot(meta.get("encoder_id"), meta.get("dim"), enc, for_write=True)
+            except ValueError as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
         salient_path = index / SALIENT_FILE
         if _is_qwen(enc) and (args.salient or salient_path.exists()):
             raise SystemExit("Qwen atlases do not support --salient or an existing salient bank (fail-closed).")
@@ -291,7 +311,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
     salient_path = index / SALIENT_FILE
-    enc = _encoder(index, args.encoder)
+    enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None))
     if args.salient and _is_qwen(enc):
         raise SystemExit("Qwen atlases do not support --salient (fail-closed).")
     if args.salient and not salient_path.exists():
@@ -354,11 +374,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     enc_kw = {"choices": ("auto", *_ENCODERS), "default": "auto"}
     sal_help = f"Keep/use the persistent salient world-state bank ({SALIENT_FILE})"
+    onnx_help = "torch-free BGE ONNX CPU encoder (.onnx export; BGE manifests only)"
 
     p_m = sub.add_parser("maintain", help="Build or incrementally update the persistent snapshot")
     p_m.add_argument("corpus_dir")
     p_m.add_argument("--index", required=True, help="Atlas snapshot directory")
     p_m.add_argument("--encoder", **enc_kw)
+    p_m.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_m.add_argument("--salient", action="store_true", default=False, help=sal_help)
 
     p_o = sub.add_parser("orient", help="Orient a question over the snapshot (no raw reads)")
@@ -373,10 +395,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_o.add_argument("--sig-2hop", action=argparse.BooleanOptionalAction, default=False)
     p_o.add_argument("--encoder", **enc_kw)
+    p_o.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_o.add_argument("--json", action="store_true")
     p_o.add_argument("--salient", action="store_true", default=False, help=sal_help)
 
     args = parser.parse_args(argv)
+    if args.onnx_model is not None and args.salient:
+        parser.error("--salient uses the torch token-state encoder; cannot combine with --onnx-model")
     out = _maintain(args) if args.cmd == "maintain" else _orient(args)
     print(out if isinstance(out, str) else json.dumps(out, indent=2))
     return 0

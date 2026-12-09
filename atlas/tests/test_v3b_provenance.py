@@ -657,7 +657,7 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
 
     def _server(self, *, bm25_only: bool = False) -> OrientServer:
         if bm25_only:
-            atlas = Atlas(AtlasSnapshot.load(self.dir), _NoEncoder())
+            atlas = Atlas(AtlasSnapshot.load(self.dir, load_dense=False), _NoEncoder())
         else:
             atlas = Atlas.load(self.dir, ENC)
         return OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,

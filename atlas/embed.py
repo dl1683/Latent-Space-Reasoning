@@ -6,6 +6,11 @@ Supports:
     bge-small-en-v1.5, Qwen3-Embedding-0.6B, harrier-oss-v1-0.6b) with optional
     Matryoshka/orthogonal projection to target dimension d (default 256) and sub-span
     multivector codes E_i.
+  - OnnxCpuEncoder: torch-free ONNX Runtime CPU encoder (CLS pooling + optional seeded QR
+    projection), artifact-bound model_id.
+
+`validate_encoder_for_snapshot` is the ONE encoder/snapshot compatibility rule every entry point
+(Atlas init/load/refresh/maintain, CLI, MCP) applies.
 """
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any, Protocol, Sequence
 
 import numpy as np
@@ -43,6 +49,106 @@ class Encoder(Protocol):
 def _l2_normalize(x: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(x, axis=-1, keepdims=True)
     return (x / np.maximum(norms, 1e-12)).astype(np.float32, copy=False)
+
+
+QR_PROJECTION_SEED = 20261202  # legacy deterministic orthogonal projection seed (never change)
+BGE_DOC_PREFIX = ""
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+def qr_projection(native_dim: int, dim: int, seed: int = QR_PROJECTION_SEED) -> np.ndarray:
+    """Deterministic `(native_dim, dim)` orthonormal-column projection (the legacy BGE-256 recipe)."""
+    rng = np.random.default_rng(seed)
+    mat = rng.standard_normal((native_dim, dim)).astype(np.float32)
+    q, _ = np.linalg.qr(mat)
+    return q[:, :dim].astype(np.float32)
+
+
+def _hf_slug(path: Path) -> str:
+    """Readable HF repo slug (e.g. `BAAI--bge-small-en-v1.5@<rev12>`) for `.../snapshots/<rev>` paths."""
+    parts = path.parts
+    if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
+        return f"{parts[-3][len('models--'):]}@{path.name[:12]}"
+    return path.name
+
+
+def _encode_units_with(
+    encode_docs: Any, texts: Sequence[str], max_subspans: int, dim: int
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Shared routing + sub-span multivector plan for transformer-style encoders.
+
+    `encode_docs(list[str]) -> [N, dim]` must return rows in input order."""
+    routing = encode_docs(list(texts))
+    if max_subspans <= 1:
+        return routing, [routing[i : i + 1] for i in range(len(texts))]
+    flat_subs: list[str] = []
+    plan: list[tuple[bool, int]] = []  # (reuse_routing, count)
+    for t in texts:
+        subs = subspan_texts(t, max_subspans=max_subspans)
+        if len(subs) == 1 and subs[0] == t:
+            plan.append((True, 1))
+        else:
+            flat_subs.extend(subs)
+            plan.append((False, len(subs)))
+    sub_vecs = encode_docs(flat_subs) if flat_subs else np.zeros((0, dim), dtype=np.float32)
+    multivecs: list[np.ndarray] = []
+    pos = 0
+    for idx, (reuse_routing, c) in enumerate(plan):
+        if reuse_routing:
+            multivecs.append(routing[idx : idx + 1])
+        else:
+            multivecs.append(sub_vecs[pos : pos + c])
+            pos += c
+    return routing, multivecs
+
+
+def _is_strict_encoder(encoder: Any, encoder_id: str) -> bool:
+    """Versioned-profile and artifact-bound (ONNX) encoders never accept a blank on-disk id."""
+    return (
+        getattr(encoder, "profile", None) is not None
+        or is_versioned_encoder_id(encoder_id)
+        or encoder_id.startswith("onnx:")
+    )
+
+
+def validate_encoder_for_snapshot(
+    snapshot_encoder_id: str | None,
+    snapshot_dim: int | None,
+    encoder: Any,
+    *,
+    allow_legacy_readonly: bool = True,
+    for_write: bool = False,
+) -> None:
+    """THE encoder/snapshot compatibility rule (fail-closed `ValueError`).
+
+    Exact `model_id` + `dim` match is the default. Explicit exceptions only:
+      * encoderless readers (`encoder is None` or `encoder.is_no_encoder`): read-only;
+      * read-only (`for_write=False` and `allow_legacy_readonly`): a pre-seed legacy `hash-v1`
+        snapshot served by any `hash-v1:` encoder, or a blank on-disk id served by a non-strict
+        encoder.
+    Writes (`for_write=True`) always require the exact id: two same-width encoders (or two
+    `hash-v1` seeds) can never write into one lineage.
+    `snapshot_dim=None` checks the id only (e.g. a manifest identity read before the arrays load).
+    """
+    if encoder is None or getattr(encoder, "is_no_encoder", False):
+        if for_write:
+            raise ValueError(
+                "encoderless (BM25-only) reader cannot encode or write a snapshot (fail-closed)"
+            )
+        return
+    sid = "" if snapshot_encoder_id is None else str(snapshot_encoder_id)
+    eid = str(encoder.model_id)
+    readonly_ok = allow_legacy_readonly and not for_write
+    id_ok = (
+        sid == eid
+        or (readonly_ok and sid == "hash-v1" and eid.startswith("hash-v1:"))
+        or (readonly_ok and not sid and not _is_strict_encoder(encoder, eid))
+    )
+    if not id_ok:
+        mode = "write" if for_write else "read"
+        raise ValueError(f"Snapshot encoder_id {sid!r} != encoder {eid!r} ({mode}; fail-closed)")
+    if snapshot_dim is not None and int(snapshot_dim) != int(encoder.dim):
+        raise ValueError(f"Snapshot dim={int(snapshot_dim)} != attached encoder dim={int(encoder.dim)} (fail-closed)")
 
 
 # Sentence-Transformers pooling metadata (1_Pooling/config.json) -> our supported pooling names.
@@ -281,10 +387,7 @@ class LocalTransformerEncoder:
                 f"{self._path} has hidden_size={native_dim} (fail-closed)."
             )
         if not self._matryoshka and native_dim != self._dim:  # legacy profile=None encoders only
-            rng = np.random.default_rng(20261202)
-            mat = rng.standard_normal((native_dim, self._dim)).astype(np.float32)
-            q, _ = np.linalg.qr(mat)
-            self._proj = q[:, : self._dim].astype(np.float32)
+            self._proj = qr_projection(native_dim, self._dim)
         else:
             self._proj = None
 
@@ -301,11 +404,7 @@ class LocalTransformerEncoder:
         if self._model_id_cache is not None:
             return self._model_id_cache
         # Preserve readable HF repo slug (e.g. BAAI--bge-small-en-v1.5) when path is .../snapshots/<hash>
-        parts = self._path.parts
-        slug = self._path.name
-        if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
-            slug = f"{parts[-3][len('models--'):]}@{self._path.name[:12]}"
-        legacy = f"hf:{slug}:d={self._dim}:pool={self._pooling}"
+        legacy = f"hf:{_hf_slug(self._path)}:d={self._dim}:pool={self._pooling}"
         if self._profile is None:
             self._model_id_cache = legacy  # unchanged for existing BGE/Qwen/Nomic snapshots
             return legacy
@@ -389,28 +488,7 @@ class LocalTransformerEncoder:
     def encode_units(
         self, texts: Sequence[str], *, max_subspans: int = 4
     ) -> tuple[np.ndarray, list[np.ndarray]]:
-        routing = self._encode_raw(texts, self._doc_prefix)
-        if max_subspans <= 1:
-            return routing, [routing[i : i + 1] for i in range(len(texts))]
-        flat_subs: list[str] = []
-        plan: list[tuple[bool, int]] = []  # (reuse_routing, count)
-        for t in texts:
-            subs = subspan_texts(t, max_subspans=max_subspans)
-            if len(subs) == 1 and subs[0] == t:
-                plan.append((True, 1))
-            else:
-                flat_subs.extend(subs)
-                plan.append((False, len(subs)))
-        sub_vecs = self._encode_raw(flat_subs, self._doc_prefix) if flat_subs else np.zeros((0, self._dim), dtype=np.float32)
-        multivecs: list[np.ndarray] = []
-        pos = 0
-        for idx, (reuse_routing, c) in enumerate(plan):
-            if reuse_routing:
-                multivecs.append(routing[idx : idx + 1])
-            else:
-                multivecs.append(sub_vecs[pos : pos + c])
-                pos += c
-        return routing, multivecs
+        return _encode_units_with(lambda xs: self._encode_raw(xs, self._doc_prefix), texts, max_subspans, self._dim)
 
     def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
         return self._encode_raw(queries, self._query_prefix)
@@ -530,4 +608,239 @@ def make_harrier_encoder(
         pooling="last_token",
         checkpoint_fn=checkpoint_fn,
         profile=HARRIER_PROFILE,
+    )
+
+
+ONNX_MAX_THREADS = 4
+ONNX_MAX_BATCH = 32
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class OnnxCpuEncoder:
+    """Torch-free ONNX Runtime CPU encoder (imports only `onnxruntime` + `tokenizers`, lazily).
+
+    CLS pooling over a BERT-style export (rank-2 pre-pooled `[B, H]` or rank-3
+    `last_hidden_state`), then either native width (`dim == native_dim`) or the legacy seeded QR
+    projection (`dim < native_dim`, identical matrix to `LocalTransformerEncoder`), then L2 norm.
+    CPU safety: CPUExecutionProvider only, <= 4 intra-op threads, 1 inter-op thread, sequential
+    execution, no idle spinning; length-sorted mini-batches with exact input order restored.
+
+    `model_id` is artifact-bound (ONNX + tokenizer SHA-256 and the full encoding recipe), so a
+    different export, tokenizer, prefix or projection can never share an id; it serves only
+    snapshots built under that exact id (never a PyTorch `hf:` snapshot). The digests are pinned
+    once (by `model_id` or the first load, whichever runs first); the session and tokenizer are
+    built from the exact in-memory bytes that were hashed, and a file that changed on disk after
+    the id was bound fails closed.
+    """
+
+    def __init__(
+        self,
+        onnx_path: str | Path,
+        tokenizer_path: str | Path,
+        *,
+        dim: int = 256,
+        native_dim: int = 384,
+        pooling: str = "cls",
+        doc_prefix: str = BGE_DOC_PREFIX,
+        query_prefix: str = BGE_QUERY_PREFIX,
+        max_length: int = 512,
+        batch_size: int = 16,
+        threads: int = ONNX_MAX_THREADS,
+        projection_seed: int = QR_PROJECTION_SEED,
+        slug: str | None = None,
+    ) -> None:
+        self._onnx_path = Path(onnx_path)
+        self._tok_path = Path(tokenizer_path)
+        for what, path in (("ONNX model", self._onnx_path), ("tokenizer.json", self._tok_path)):
+            if not path.is_file():
+                raise FileNotFoundError(f"{what} not found: {path}")
+        if pooling != "cls":
+            raise ValueError(f"OnnxCpuEncoder supports pooling='cls' only (got {pooling!r})")
+        for name, val in (("dim", dim), ("native_dim", native_dim), ("max_length", max_length)):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{name} must be a positive int (got {val!r})")
+        if dim > native_dim:
+            raise ValueError(f"dim={dim} exceeds native_dim={native_dim} (no up-projection)")
+        self._dim = int(dim)
+        self._native_dim = int(native_dim)
+        self._pooling = pooling
+        self._doc_prefix = doc_prefix
+        self._query_prefix = query_prefix
+        self._max_length = int(max_length)
+        self._batch_size = min(max(1, int(batch_size)), ONNX_MAX_BATCH)
+        self._threads = min(max(1, int(threads)), ONNX_MAX_THREADS)
+        self._seed = int(projection_seed)
+        self._proj = qr_projection(native_dim, dim, self._seed) if dim != native_dim else None
+        self._slug = slug or self._onnx_path.stem
+        self._load_lock = threading.Lock()
+        self._model_id_cache: str | None = None
+        self._onnx_sha256: str | None = None  # pinned digests: the id and the executed bytes agree
+        self._tok_sha256: str | None = None
+        self._sess: Any = None
+        self._tok: Any = None
+        self._inputs: frozenset[str] = frozenset()
+        self._out_name = ""
+        self._pad_id = 0
+        self.session_options: Any = None  # the exact ort.SessionOptions used (inspectable)
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def model_id(self) -> str:
+        cached = self._model_id_cache
+        if cached is not None:
+            return cached
+        with self._load_lock:
+            if self._model_id_cache is None:
+                if self._onnx_sha256 is None or self._tok_sha256 is None:
+                    onnx_sha = _file_sha256(self._onnx_path)
+                    tok_sha = _file_sha256(self._tok_path)
+                    self._onnx_sha256, self._tok_sha256 = onnx_sha, tok_sha
+                canon = json.dumps(
+                    {
+                        "backend": "onnxruntime-cpu",
+                        "onnx_sha256": self._onnx_sha256,
+                        "tokenizer_sha256": self._tok_sha256,
+                        "pooling": self._pooling,
+                        "doc_prefix": self._doc_prefix,
+                        "query_prefix": self._query_prefix,
+                        "max_length": self._max_length,
+                        "native_dim": self._native_dim,
+                        "dim": self._dim,
+                        "projection": {"kind": "qr", "seed": self._seed} if self._proj is not None else {"kind": "none"},
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                )
+                fp12 = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:12]
+                self._model_id_cache = f"onnx:{self._slug}:d={self._dim}:pool={self._pooling}:{fp12}"
+            return self._model_id_cache
+
+    def _ensure_loaded(self) -> None:
+        if self._sess is not None:
+            return
+        with self._load_lock:
+            if self._sess is not None:
+                return
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+
+            # Hash-then-execute from ONE read under _load_lock: model_id and executed bytes cannot race.
+            onnx_bytes = self._onnx_path.read_bytes()
+            tok_bytes = self._tok_path.read_bytes()
+            onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+            tok_sha = hashlib.sha256(tok_bytes).hexdigest()
+            if self._onnx_sha256 is not None and (onnx_sha, tok_sha) != (self._onnx_sha256, self._tok_sha256):
+                raise ValueError("ONNX model or tokenizer changed on disk after encoder id was bound (fail-closed)")
+            tok = Tokenizer.from_buffer(tok_bytes)
+            tok.no_padding()
+            tok.enable_truncation(max_length=self._max_length)
+            pad = tok.token_to_id("[PAD]")
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = self._threads
+            so.inter_op_num_threads = 1
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            sess = ort.InferenceSession(onnx_bytes, sess_options=so, providers=["CPUExecutionProvider"])
+            del onnx_bytes, tok_bytes
+            inputs = frozenset(i.name for i in sess.get_inputs())
+            if "input_ids" not in inputs:
+                raise ValueError(f"ONNX model {self._onnx_path} has no 'input_ids' input (fail-closed)")
+            out = sess.get_outputs()[0]
+            width = out.shape[-1] if out.shape else None
+            if isinstance(width, int) and width != self._native_dim:
+                raise ValueError(f"ONNX output width {width} != native_dim {self._native_dim} (fail-closed)")
+            if self._onnx_sha256 is None:
+                self._onnx_sha256, self._tok_sha256 = onnx_sha, tok_sha  # pin atomically on successful load
+            self._tok, self._pad_id = tok, 0 if pad is None else int(pad)
+            self._inputs, self._out_name = inputs, out.name
+            self.session_options = so
+            self._sess = sess
+
+    def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
+        n = len(texts)
+        if n == 0:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        self._ensure_loaded()
+        encs = self._tok.encode_batch([prefix + t for t in texts])
+        lens = np.fromiter((len(e.ids) for e in encs), dtype=np.int64, count=n)
+        order = np.argsort(-lens, kind="stable")  # longest first: minimal padding per batch
+        raw = np.empty((n, self._native_dim), dtype=np.float32)
+        for b0 in range(0, n, self._batch_size):
+            sel = order[b0 : b0 + self._batch_size]
+            seq = int(lens[sel].max())
+            ids = np.full((sel.size, seq), self._pad_id, dtype=np.int64)
+            mask = np.zeros((sel.size, seq), dtype=np.int64)
+            tt = np.zeros((sel.size, seq), dtype=np.int64)
+            for r, i in enumerate(sel.tolist()):
+                e = encs[i]
+                m = len(e.ids)
+                ids[r, :m] = e.ids
+                mask[r, :m] = e.attention_mask
+                tt[r, :m] = e.type_ids
+            feed = {
+                k: v for k, v in (("input_ids", ids), ("attention_mask", mask), ("token_type_ids", tt))
+                if k in self._inputs
+            }
+            out = np.asarray(self._sess.run([self._out_name], feed)[0], dtype=np.float32)
+            if out.ndim == 3:
+                out = out[:, 0]  # CLS of last_hidden_state
+            raw[sel] = out  # scatter back: exact original input order
+        return _l2_normalize(raw @ self._proj if self._proj is not None else raw)
+
+    def encode_units(
+        self, texts: Sequence[str], *, max_subspans: int = 4
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        return _encode_units_with(lambda xs: self._encode_raw(xs, self._doc_prefix), texts, max_subspans, self._dim)
+
+    def encode_queries(self, queries: Sequence[str]) -> np.ndarray:
+        return self._encode_raw(list(queries), self._query_prefix)
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray:
+        """Document routing vectors `[N, dim]` (alias of `encode_units(...)[0]` without sub-spans)."""
+        return self._encode_raw(list(texts), self._doc_prefix)
+
+    def encode_query(self, text: str) -> np.ndarray:
+        return self.encode_queries([text])[0]
+
+    def close(self) -> None:
+        """Release the session; idempotent, and the next encode lazily reloads."""
+        self._sess = None
+        self._tok = None
+
+
+def make_bge_onnx_encoder(
+    onnx_path: str | Path,
+    *,
+    dim: int = 256,
+    tokenizer_path: str | Path | None = None,
+    batch_size: int = 16,
+    threads: int = ONNX_MAX_THREADS,
+) -> OnnxCpuEncoder:
+    """BGE-small ONNX CPU encoder; tokenizer from `tokenizer_path`, a sibling `tokenizer.json`, or
+    the cached bge-small snapshot (fail-closed if none)."""
+    onnx_p = Path(onnx_path)
+    if tokenizer_path is None:
+        sibling = onnx_p.parent / "tokenizer.json"
+        snap = None if sibling.is_file() else discover_default_bge_snapshot()
+        tokenizer_path = sibling if snap is None else snap / "tokenizer.json"
+    return OnnxCpuEncoder(
+        onnx_p,
+        tokenizer_path,
+        dim=dim,
+        native_dim=384,
+        slug="bge-small-en-v1.5",
+        batch_size=batch_size,
+        threads=threads,
     )

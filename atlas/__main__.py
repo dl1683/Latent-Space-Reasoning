@@ -35,7 +35,9 @@ from .embed import (
     discover_default_harrier_snapshot,
     discover_default_nomic_snapshot,
     discover_default_qwen_embedding_snapshot,
+    make_bge_onnx_encoder,
     make_harrier_encoder,
+    validate_encoder_for_snapshot,
 )
 from .engine import Atlas, revoke_tier1, sync_tier1
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
@@ -110,13 +112,9 @@ def _qwen_from_manifest(enc_id: str, dim: int, device: str | None) -> Encoder:
 
 
 def verify_snapshot_encoder(snap: Any, encoder: Encoder) -> None:
-    """Fail closed unless the loaded snapshot was built by exactly this encoder (id and dim)."""
-    sid, eid = str(snap.encoder_id), str(encoder.model_id)
-    legacy_hash = sid == "hash-v1" and eid.startswith("hash-v1:")
-    if sid != eid and not legacy_hash:
-        raise ValueError(f"Snapshot encoder_id {sid!r} != encoder {eid!r}")
-    if int(snap.dim) != int(encoder.dim):
-        raise ValueError(f"Snapshot dim {snap.dim} != encoder dim {encoder.dim}")
+    """Fail closed unless the loaded snapshot is servable by this encoder (the centralized
+    read-side rule) and every persisted dense column has the encoder's width."""
+    validate_encoder_for_snapshot(snap.encoder_id, snap.dim, encoder)
     for name in ("_X", "_Zb", "_unit_vecs"):
         arr = getattr(snap, name, None)
         shape = getattr(arr, "shape", None)
@@ -169,19 +167,34 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
 
 
 def _checked(enc: Encoder, enc_id: str, dim: int) -> Encoder:
-    if enc_id and enc.model_id != enc_id:
-        raise SystemExit(f"Encoder mismatch: manifest requires {enc_id!r}, resolved {enc.model_id!r}.")
-    if enc.dim != dim:
-        raise SystemExit(f"Encoder dim mismatch: manifest dim={dim}, resolved {enc.dim}.")
+    try:  # read-side rule; maintain() re-validates write-side before any encode
+        validate_encoder_for_snapshot(enc_id, dim, enc)
+    except ValueError as exc:
+        raise SystemExit(f"Encoder mismatch: manifest requires {enc_id!r} (dim={dim}): {exc}") from exc
     return enc
+
+
+def _onnx_encoder(onnx_model: Path, dim: int, enc_id: str | None) -> Encoder:
+    """BGE ONNX CPU encoder. New index (`enc_id is None`): its artifact-bound `onnx:` id. Existing
+    index: only the exact artifact-bound id it was built with; any other id (`hf:` PyTorch, another
+    ONNX export) fails closed: never served through an unverified alias."""
+    if enc_id is not None and not enc_id.startswith("onnx:"):
+        raise SystemExit(
+            f"--onnx-model cannot serve manifest encoder_id {enc_id!r} (fail-closed): rebuild the index "
+            "with --onnx-model, or query it with the encoder that built it."
+        )
+    enc: Encoder = make_bge_onnx_encoder(onnx_model, dim=dim)
+    return enc if enc_id is None else _checked(enc, enc_id, dim)
 
 
 def _infer_encoder_from_manifest(
     atlas_dir: Path, override: str | None, *, device: str | None = None, meta: Mapping[str, Any] | None = None,
+    onnx_model: Path | None = None,
 ) -> Encoder:
     """Restore the manifest's encoder; `meta` (already parsed, e.g. a generation-pinned manifest)
     replaces the read of `atlas_dir/manifest.json`, so both `auto` and explicit overrides resolve
-    dimension, seed and revision from exactly that generation."""
+    dimension, seed and revision from exactly that generation. An ONNX-built manifest requires
+    `onnx_model` (never silently falls back to a torch encoder)."""
     if meta is None:
         meta = json.loads((atlas_dir / "manifest.json").read_text(encoding="utf-8"))
     dim = meta["dim"]
@@ -190,6 +203,12 @@ def _infer_encoder_from_manifest(
     enc_id = str(meta.get("encoder_id", ""))
     if override == "auto":
         override = None
+    if onnx_model is not None:
+        if override not in (None, "bge"):
+            raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {override}.")
+        return _onnx_encoder(onnx_model, dim, enc_id)
+    if enc_id.startswith("onnx:"):
+        raise SystemExit(f"Manifest encoder_id {enc_id!r} is an ONNX encoder: pass --onnx-model (fail-closed).")
     if override == "harrier" or (override is None and "harrier" in enc_id.lower()):
         m_rev = re.search(r"@([0-9a-f]{7,40}):", enc_id)
         rev = m_rev.group(1) if m_rev else None
@@ -550,8 +569,10 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser("build", help="Build a fresh Latent Atlas from any directory")
     p_build.add_argument("corpus_dir", type=Path)
     p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default="hash")
+    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None,
+                         help="default: hash (bge when --onnx-model is given)")
     p_build.add_argument("--dim", type=int, default=256)
+    p_build.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
 
@@ -563,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     p_orient.add_argument("--steps", type=int, default=None, help="graph diffusion steps (0 = graph off)")
     p_orient.add_argument("--quota", type=int, default=None, help="graph transport quota")
     p_orient.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
+    p_orient.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     p_orient.add_argument("--json", action="store_true", dest="as_json")
     _add_tier1_flags(p_orient, deep_help="Latent two-hop orient over the Tier-1 bank (needs --kv-model)")
     p_orient.add_argument("--sig-2hop", action="store_true", dest="sig_2hop",
@@ -587,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     p_maint.add_argument("--enrich", action="store_true")
     p_maint.add_argument("--rotate", action="store_true")
     p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
+    p_maint.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")
@@ -605,6 +628,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--fusion-mode tail_lift requires --evidence-set")
         if args.bm25_only and not args.evidence_set:
             parser.error("--bm25-only requires --evidence-set")
+        if args.bm25_only and args.onnx_model is not None:
+            parser.error("--bm25-only cannot be combined with --onnx-model (dense lane is disabled)")
         if args.fusion_mode == "tail_lift" and args.evidence_set and not (args.bm25_only or args.hybrid_bm25):
             parser.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
         if args.bm25_only and args.sig_2hop and args.fusion_mode != "tail_lift":
@@ -623,13 +648,18 @@ def main(argv: list[str] | None = None) -> int:
             # Same guard as Atlas.maintain: Tier-1 revocation/sync run under the Tier-0 writer
             # lock, so a co-located bank would self-deadlock on the shared directory lock.
             raise ValueError("--out must differ from the Tier-1 KV bank directory (--kv-dir)")
-        if args.encoder == "auto":
+        # CPU pin (orient/MCP parity): the CLI never auto-launches an unguarded CUDA encode.
+        if args.onnx_model is not None:
+            if args.encoder not in (None, "auto", "bge"):
+                raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {args.encoder}.")
+            enc = _onnx_encoder(args.onnx_model, args.dim, None)
+        elif args.encoder == "auto":
             if (args.out / "manifest.json").exists():
-                enc = _infer_encoder_from_manifest(args.out, None)
+                enc = _infer_encoder_from_manifest(args.out, None, device="cpu")
             else:
-                enc = _make_encoder(_auto_encoder_name(), dim=args.dim)
+                enc = _make_encoder(_auto_encoder_name(), dim=args.dim, device="cpu")
         else:
-            enc = _make_encoder(args.encoder, dim=args.dim)
+            enc = _make_encoder(args.encoder or "hash", dim=args.dim, device="cpu")
         tier1 = args.deep or args.kv_model is not None
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
@@ -693,7 +723,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "orient":
         # Tier-0 orient is a CPU query encode: never touch CUDA outside the audited GPU gate (MCP parity).
-        enc = None if args.bm25_only else _infer_encoder_from_manifest(args.atlas_dir, args.encoder, device="cpu")
+        enc = None if args.bm25_only else _infer_encoder_from_manifest(
+            args.atlas_dir, args.encoder, device="cpu", onnx_model=args.onnx_model,
+        )
         reader = None
         try:
             if args.deep:
@@ -703,16 +735,17 @@ def main(argv: list[str] | None = None) -> int:
                 reader = _make_kv_reader(args.kv_model)
                 if store.fingerprint != reader.fingerprint:
                     raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
-                atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader)
+                atlas = Atlas.load(args.atlas_dir, encoder=enc, kv_store=store, kv_reader=reader, mmap=True)
                 verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, deep=True, hop2_quota=min(3, args.k))
             elif args.evidence_set:
                 if args.bm25_only:
                     from .mcp_orient import _NoEncoder
 
-                    atlas = Atlas(AtlasSnapshot.load(args.atlas_dir), _NoEncoder())
+                    # Dense-free: raw_x / z_epoch / sub-span columns are never opened.
+                    atlas = Atlas.load(args.atlas_dir, _NoEncoder(), mmap=True, load_dense=False)
                 else:
-                    atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                    atlas = Atlas.load(args.atlas_dir, encoder=enc, mmap=True)
                     verify_snapshot_encoder(atlas.snapshot, enc)
                 # MCP semantics: cap 1 by default, 0 = uncapped; graph knobs forwarded only when given.
                 cap = 1 if args.max_per_source is None else (args.max_per_source or None)
@@ -725,11 +758,11 @@ def main(argv: list[str] | None = None) -> int:
                     max_per_source=cap, **graph_kw,
                 )
             elif args.sig_2hop:
-                atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                atlas = Atlas.load(args.atlas_dir, encoder=enc, mmap=True)
                 verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(args.query, k=args.k, sig_2hop=True, hop2_quota=min(3, args.k))
             else:
-                atlas = Atlas.load(args.atlas_dir, encoder=enc)
+                atlas = Atlas.load(args.atlas_dir, encoder=enc, mmap=True)
                 verify_snapshot_encoder(atlas.snapshot, enc)
                 res = atlas.orient(
                     args.query, k=args.k, steps=3 if args.steps is None else args.steps,
@@ -844,7 +877,14 @@ def main(argv: list[str] | None = None) -> int:
             # an existing bank is always attached so retirements revoke automatically.
             key = (pre_meta.get("encoder_id"), pre_meta.get("dim"))
             if enc is None or key != enc_key:
-                enc, enc_key = _infer_encoder_from_manifest(args.atlas_dir, args.encoder, meta=pre_meta), key
+                enc = _infer_encoder_from_manifest(
+                    args.atlas_dir, args.encoder, device="cpu", meta=pre_meta, onnx_model=args.onnx_model,
+                )
+                try:  # write-side custody up front (e.g. a read-only legacy hash-v1 attach)
+                    validate_encoder_for_snapshot(pre_meta.get("encoder_id"), pre_meta.get("dim"), enc, for_write=True)
+                except ValueError as exc:
+                    raise SystemExit(f"maintain: {exc}") from exc
+                enc_key = key
             store = KvBankStore.open_existing(kv_pinned) if (kv_pinned / "HEAD").exists() else None
             atlas = Atlas.from_loaded_snapshot(snap, enc, kv_store=store)
             # Effective, not requested, changes: an absent withdrawal or an already-recorded empty

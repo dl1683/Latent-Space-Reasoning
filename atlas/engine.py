@@ -53,7 +53,7 @@ from .chunk import (
     tokenize_path,
 )
 from .custody import Pin, Publication
-from .embed import Encoder, HashingEncoder, is_versioned_encoder_id
+from .embed import Encoder, HashingEncoder, validate_encoder_for_snapshot
 from .kv_reader import (
     BankConflict,
     BankIntegrityError,
@@ -279,6 +279,11 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
         return len(self._active_ids)
 
 
+def _is_readonly_f32_memmap(array: np.ndarray) -> bool:
+    """True for a read-only float32 memory map of an immutable generation column file."""
+    return isinstance(array, np.memmap) and array.dtype == np.float32 and not array.flags.writeable
+
+
 @dataclass(frozen=True, slots=True)
 class _DeferredRawRows:
     """Lazy raw-row access to one immutable CoW snapshot generation."""
@@ -301,7 +306,11 @@ class _DeferredRawRows:
         with self._lock:
             cached = self._cached
             if cached is None:
-                cached = np.array(self.frozen._X[: self.n], dtype=np.float32, copy=True)
+                backing = self.frozen._X
+                if _is_readonly_f32_memmap(backing):
+                    cached = backing[: self.n]  # immutable generation file: zero-copy view
+                else:
+                    cached = np.array(backing[: self.n], dtype=np.float32, copy=True)
                 cached.setflags(write=False)
                 object.__setattr__(self, "_cached", cached)
             return cached
@@ -375,6 +384,9 @@ class _EnginePinState:
     source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
     tokenizer_version: int = TOKENIZER_VERSION_V1  # the lineage's lexical tokenizer (vocab / postings / queries)
     loaded_manifest_sha256: str = ""  # bare sha256 of the manifest this pin's snapshot was loaded from
+    dense_loaded: bool = True  # False: BM25-only (`load_dense=False`) pin with no dense rows at all
+    # The frozen snapshot generation this pin reads (keeps zero-copy mmap views' owner alive).
+    _generation: Any = field(default=None, repr=False, compare=False)
     _pos_src_idx: np.ndarray | None = None
     _pos_line_start: np.ndarray | None = None
     _pos_line_end: np.ndarray | None = None
@@ -446,6 +458,8 @@ class _EnginePinState:
         return dequantize_multivec(self.mv_q[start:end], self.mv_s[start:end])
 
     def z_for(self, uid: int) -> np.ndarray:
+        if not self.dense_loaded:
+            raise ValueError("z_for: pin was loaded with load_dense=False (BM25-only); no dense rows (fail-closed)")
         uid = int(uid)
         if uid < 0 or uid >= len(self.id_to_pos):
             raise IndexError(uid)
@@ -1617,7 +1631,12 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
         active_ids = _ro_view(active_view)
-        if (
+        if _is_readonly_f32_memmap(z_view):
+            # All rows active over an immutable read-only generation map: zero-copy (the view owns a
+            # reference to the mapping; `_generation` pins the frozen snapshot for the pin's lifetime).
+            # Tombstoned generations never reach here: `_z_views` gathers active positions instead.
+            z_matrix = z_view
+        elif (
             z_view.flags.owndata
             and z_view.dtype == np.float32
             and (snapshot._zcache is None or snapshot._zcache[3] is not z_view)
@@ -1696,6 +1715,8 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             source_obs=MappingProxyType(frozen.source_census),
             tokenizer_version=int(frozen.tokenizer_version),
             loaded_manifest_sha256=str(getattr(snapshot, "_loaded_manifest_sha256", "")),
+            dense_loaded=bool(getattr(frozen, "dense_loaded", True)),
+            _generation=frozen,
         )
 
 
@@ -3326,6 +3347,19 @@ def sync_tier1(
     }
 
 
+def _is_encoderless(encoder: Any) -> bool:
+    return encoder is None or bool(getattr(encoder, "is_no_encoder", False))
+
+
+def _check_encoderless_dense_free(snapshot: AtlasSnapshot, encoder: Any) -> None:
+    """An encoderless (BM25-only) reader only ever attaches to a dense-free snapshot."""
+    if _is_encoderless(encoder) and bool(getattr(snapshot, "dense_loaded", True)):
+        raise ValueError(
+            "encoderless / _NoEncoder reader cannot attach to a dense-loaded snapshot; "
+            "load with load_dense=False (fail-closed)"
+        )
+
+
 class Atlas:
     """Free-flowing Latent Atlas: orient(query) + maintain() only."""
 
@@ -3346,6 +3380,10 @@ class Atlas:
             snapshot = AtlasSnapshot(dim=encoder.dim, encoder_id=encoder.model_id)
         elif encoder is None:
             raise TypeError("Atlas(snapshot, encoder): an existing snapshot needs its encoder")
+        # Read-side custody: never attach an encoder that did not build this snapshot (maintain()
+        # re-checks write-side, refresh() re-checks every adopted generation).
+        validate_encoder_for_snapshot(snapshot.encoder_id, snapshot.dim, encoder)
+        _check_encoderless_dense_free(snapshot, encoder)
         self.snapshot = snapshot
         self.encoder = encoder
         # Optional co-evolved local latent reader hook (Milestone 2)
@@ -3377,6 +3415,19 @@ class Atlas:
     def head(self) -> Pin[_EnginePinState]:
         """Return the currently published immutable orientation pin."""
         return self._publication.head()
+
+    def _require_writable(self, op: str) -> None:
+        """Fail closed before any mutation, whitening or persist by a read-only reader: an
+        encoderless (BM25-only) reader or a dense-free (`load_dense=False`) snapshot."""
+        if _is_encoderless(self.encoder):
+            raise ValueError(
+                f"{op}: encoderless (BM25-only) reader cannot mutate, whiten or persist a snapshot (fail-closed)"
+            )
+        if not bool(getattr(self.snapshot, "dense_loaded", True)):
+            raise ValueError(
+                f"{op}: snapshot was loaded with load_dense=False (BM25-only); it cannot be mutated, "
+                "whitened or persisted (fail-closed)"
+            )
 
     @classmethod
     def build_directory(
@@ -3459,8 +3510,10 @@ class Atlas:
         kv_reader: NativeKvReader | None = None,
         kv_dir: str | Path | None = None,
         mmap: bool = False,
+        load_dense: bool = True,
     ) -> "Atlas":
-        snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap)
+        """`load_dense=False` opens no dense column (BM25-only readers; refresh() keeps the mode)."""
+        snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap, load_dense=load_dense)
         return cls.from_loaded_snapshot(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
 
     @classmethod
@@ -3474,15 +3527,8 @@ class Atlas:
         kv_dir: str | Path | None = None,
         mmap: bool = False,
     ) -> "Atlas":
-        """Wrap an already loaded (e.g. generation-pinned) snapshot with exactly `load()`'s
-        encoder compatibility checks."""
-        if getattr(encoder, "profile", None) is not None or is_versioned_encoder_id(str(snap.encoder_id)):
-            # Versioned-profile encoders and snapshots fail closed on both sides on any id/dim drift.
-            enc_id = str(encoder.model_id)
-            if str(snap.encoder_id) != enc_id:
-                raise ValueError(f"Snapshot encoder_id {snap.encoder_id!r} != profile encoder {enc_id!r}")
-            if int(snap.dim) != int(encoder.dim):
-                raise ValueError(f"Snapshot dim {snap.dim} != profile encoder dim {encoder.dim}")
+        """Wrap an already loaded (e.g. generation-pinned) snapshot; `__init__` applies the
+        centralized `validate_encoder_for_snapshot` check (exactly `load()`'s)."""
         return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
 
     def save(
@@ -3491,6 +3537,7 @@ class Atlas:
         """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
         lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation)."""
         with self._maintenance_lock:
+            self._require_writable("save")
             owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
             out = self.snapshot.save(atlas_dir, before_replace=before_replace)
             # The serving pin now mirrors the manifest bytes just committed: stamp their digest on the
@@ -3525,6 +3572,7 @@ class Atlas:
     ) -> None:
         """Whiten the snapshot and atomically publish a fresh orientation pin."""
         with self._maintenance_lock:
+            self._require_writable("apply_whitening")
             expected = self._publication.head()
             with self.snapshot._lock:
                 previous_state = self.snapshot.__dict__
@@ -3571,6 +3619,10 @@ class Atlas:
         the transaction with zero revocation and zero swap.
         """
         with self._maintenance_lock:
+            # Write-side custody BEFORE any encode: an encoderless reader, a read-only legacy
+            # compatibility attach, or a mismatched encoder never writes into this lineage.
+            validate_encoder_for_snapshot(self.snapshot.encoder_id, self.snapshot.dim, self.encoder, for_write=True)
+            self._require_writable("maintain")
             self.last_tier1_revocation = None
             store = self._tier1_store()
             store_root = getattr(store, "root", None)
@@ -3751,10 +3803,6 @@ class Atlas:
             current = (expected.payload.epoch_id, expected.payload.data_version)
             cur_tv = int(expected.payload.tokenizer_version)
             cur_lineage = str(self.snapshot.__dict__.get("lineage_id", ""))
-            no_encoder = bool(getattr(self.encoder, "is_no_encoder", False))  # --bm25-only readers
-            enc_id = "" if no_encoder else str(self.encoder.model_id)
-            enc_dim = 0 if no_encoder else int(self.encoder.dim)
-            versioned = getattr(self.encoder, "profile", None) is not None
             dkey = _disk_key(Path(atlas_dir))
             cur_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dkey)
 
@@ -3764,12 +3812,10 @@ class Atlas:
             ) -> tuple[bool, bool]:
                 """`(adopt, is_reset)` for ONE observed generation; every call decides both from its
                 own inputs only (the pre-load and post-load observations never share state)."""
-                # Versioned profiles (encoder or snapshot) require an exact id; legacy ids may be blank.
-                strict_id = versioned or is_versioned_encoder_id(disk_encoder)
-                if not no_encoder and disk_encoder != enc_id and (strict_id or disk_encoder):
-                    raise ValueError(
-                        f"refresh: {atlas_dir} encoder_id {disk_encoder!r} != attached encoder {enc_id!r}"
-                    )
+                try:  # the centralized rule (id only: the arrays are not loaded yet)
+                    validate_encoder_for_snapshot(disk_encoder, None, self.encoder)
+                except ValueError as exc:
+                    raise ValueError(f"refresh: {atlas_dir} {exc}") from exc
                 if allow_lineage_reset and disk_lineage != cur_lineage:
                     return True, True  # a fresh rebuild: its versions (and tokenizer) restart, adopt it whole
                 if int(disk_tv) != cur_tv:
@@ -3793,9 +3839,15 @@ class Atlas:
                     # writer whose commit never landed must not stay fenced forever.
                     self._publication.lift_fence(expected)
                 return False
-            fresh = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=self._mmap)
-            if not no_encoder and int(fresh.dim) != enc_dim:
-                raise ValueError(f"refresh: {atlas_dir} dim={fresh.dim} != attached encoder dim={enc_dim} (fail-closed)")
+            fresh = AtlasSnapshot.load(
+                atlas_dir, edge_scorer=edge_scorer, mmap=self._mmap,
+                load_dense=bool(getattr(self.snapshot, "dense_loaded", True)),  # BM25-only stays dense-free
+            )
+            try:
+                validate_encoder_for_snapshot(fresh.encoder_id, fresh.dim, self.encoder)
+                _check_encoderless_dense_free(fresh, self.encoder)
+            except ValueError as exc:
+                raise ValueError(f"refresh: {atlas_dir} {exc}") from exc
             fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
             # A save may land between the manifest read and the load: re-check what was loaded, and
             # take the reset decision from the LOADED generation only (never from the pre-load read).
@@ -6527,6 +6579,11 @@ class Atlas:
                 raise ValueError("lexical_only=True fixes dense_weight=0.0")
         lam = 0.0 if lexical_only else (1.0 if dense_weight is None else float(dense_weight))
         dense_blind = lexical_only or (tail_lift and lam == 0.0)
+        if not dense_blind and not self.head().payload.dense_loaded:
+            raise ValueError(
+                "orient: this Atlas was loaded with load_dense=False (BM25-only); dense retrieval needs "
+                "lexical_only=True or dense_weight=0.0 (fail-closed)"
+            )
         if tail_lift and not dense_blind and not hybrid_bm25:
             # Fail closed: a dense tail_lift lane never silently drops BM25F (lam == 0 keeps it on).
             raise ValueError("fusion_mode='tail_lift' with dense_weight > 0 requires hybrid_bm25=True")

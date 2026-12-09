@@ -135,7 +135,7 @@ class RpcError(Exception):
 class _NoEncoder:
     """Fail-closed encoder stub for the prompt-matched BM25-only startup mode."""
 
-    is_no_encoder = True  # Atlas.refresh() skips encoder id/dim checks for BM25-only readers
+    is_no_encoder = True  # read-only encoderless reader (validate_encoder_for_snapshot); writes fail closed
 
     def encode_queries(self, *args: Any, **kwargs: Any) -> Any:
         del args, kwargs
@@ -1580,6 +1580,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m atlas.mcp_orient", description=__doc__)
     ap.add_argument("--index", required=True)
     ap.add_argument("--encoder", default="auto", choices=("auto", "bge", "nomic", "qwen", "harrier", "hashing", "hash"))
+    ap.add_argument("--onnx-model", help="torch-free BGE ONNX CPU encoder (.onnx export; BGE manifests only)")
     ap.add_argument("--default-k", type=int, default=12)
     ap.add_argument("--max-per-source", type=int, default=1, help="soft per-source pointer cap (0 = uncapped)")
     ap.add_argument("--sig-2hop", action="store_true")
@@ -1629,6 +1630,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--bm25-only requires --evidence-set")
     if args.fusion_mode == "tail_lift" and not args.bm25_only and not args.hybrid_bm25:
         ap.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
+    if args.onnx_model and (args.bm25_only or args.encoder not in ("auto", "bge")):
+        ap.error("--onnx-model serves the BGE dense lane only; cannot combine with --bm25-only or a non-BGE --encoder")
     if args.bm25_only and ((args.sig_2hop and args.fusion_mode != "tail_lift") or args.csr_tail or args.backend_factory):
         ap.error("--bm25-only cannot combine with --csr-tail or --backend-factory, "
                  "nor with --sig-2hop outside --fusion-mode tail_lift")
@@ -1654,15 +1657,15 @@ def main(argv: list[str] | None = None) -> int:
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}")
     if args.bm25_only:
-        from .snapshot import AtlasSnapshot
-
         enc = _NoEncoder()
-        atlas = Atlas(AtlasSnapshot.load(index, mmap=bool(args.serve_tcp)), enc, mmap=bool(args.serve_tcp))
+        # Dense-free: raw_x / z_epoch / sub-span columns are never opened, and refresh() keeps the mode.
+        atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp), load_dense=False)
     else:
         from .__main__ import verify_snapshot_encoder
         from .cli import _encoder
 
-        enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder)
+        enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder,
+                       Path(args.onnx_model) if args.onnx_model else None)
         atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp))
         try:
             verify_snapshot_encoder(atlas.snapshot, enc)

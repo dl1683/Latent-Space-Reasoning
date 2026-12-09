@@ -1241,6 +1241,101 @@ class LexicalOnlyTests(unittest.TestCase):
         self.assertIn("orientation_text", empty["structuredContent"])
 
 
+    # Commit 3a: a guard that makes every dense-column open (or a torch import) fatal in the server process.
+    _GUARDED_MAIN = r"""
+import importlib.abc, sys
+from pathlib import Path
+import numpy as np
+
+DENSE = {"raw_x.npy", "z_epoch.npy", "mv_off.npy", "mv_q.npy", "mv_s.npy", "moment_anchors.npy", "moment_bandwidth.npy"}
+_real = np.load
+def _guard(f, *a, **k):
+    if Path(str(f)).name in DENSE:
+        raise RuntimeError(f"dense column opened: {f}")
+    return _real(f, *a, **k)
+
+class _Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("torch", "transformers"):
+            raise ImportError(f"blocked heavy import: {name}")
+        return None
+
+mode, argv = sys.argv[1], sys.argv[2:]
+if mode == "dense-free":
+    np.load = _guard
+    from atlas import Atlas, HashingEncoder
+    try:  # control: the guard really trips on a dense load
+        Atlas.load(argv[1], HashingEncoder(dim=64))
+    except RuntimeError:
+        pass
+    else:
+        sys.exit(3)
+else:
+    sys.meta_path.insert(0, _Block())
+from atlas import mcp_orient
+sys.exit(mcp_orient.main(argv))
+"""
+
+    def _run_guarded(self, mode: str, argv: list[str], query: str) -> list[dict]:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "atlas_orient", "arguments": {"query": query, "k": 2},
+            }},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", self._GUARDED_MAIN, mode, *argv],
+            input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True,
+            text=True, encoding="utf-8", cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": ""}, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()]
+
+    def test_bm25_only_startup_never_opens_dense_columns(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._atlas().save(tmp / "idx")
+        replies = self._run_guarded(
+            "dense-free", ["--index", str(tmp / "idx"), "--bm25-only", "--evidence-set", "--compact"],
+            "refund policy gateway",
+        )
+        self.assertEqual(len(replies), 2)
+        hit = replies[1]["result"]
+        self.assertFalse(hit["isError"], hit)
+        self.assertTrue(hit["structuredContent"]["pointers"])
+
+    def test_onnx_model_flag_rejects_bm25_only_and_non_bge_encoders(self) -> None:
+        for argv in (["--index", "x", "--onnx-model", "m.onnx", "--bm25-only", "--evidence-set"],
+                     ["--index", "x", "--onnx-model", "m.onnx", "--encoder", "qwen"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    mcp_orient.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--onnx-model", stderr.getvalue())
+
+    def test_onnx_model_stdio_server_is_torch_free(self) -> None:
+        lab = REPO_ROOT / "data_local" / "_tracka_lab" / "bge_small_fp32.onnx"
+        if not lab.is_file():
+            self.skipTest(f"{lab} absent")
+        from atlas.embed import make_bge_onnx_encoder
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        enc = make_bge_onnx_encoder(lab, dim=256)
+        atlas = Atlas(encoder=enc)
+        atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
+        atlas.save(tmp / "idx")
+        enc.close()
+        replies = self._run_guarded(
+            "torch-free", ["--index", str(tmp / "idx"), "--onnx-model", str(lab), "--hybrid-bm25"],
+            "refund policy gateway",
+        )
+        hit = replies[1]["result"]
+        self.assertFalse(hit["isError"], hit)
+        self.assertTrue(hit["structuredContent"]["pointers"])
+
+
 class Tier1TimingTests(unittest.TestCase):
     """Peer regression: inherited backend route_ms and the measured backend wall clock stay separate."""
 
