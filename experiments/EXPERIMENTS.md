@@ -11,6 +11,64 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-10 — Read-free second pointer slot (MEAN feedback) in the Atlas, dev screen
+
+**Question.** Can the Atlas surface a zero-overlap bridge before any source is opened, using only stored snapshot vectors,
+by filling its second first-round pointer slot with a dense lookup on normalize(q + v), where q is the question embedding
+and v the stored vector of its first pointer? Is any gain specific to the Atlas, or does flat hybrid search get the same
+gain from the same one-slot change?
+
+**Setup.** Same corpus, snapshot, frozen Atlas recipe, search policy and B = 8 budget as the G4 entry below. Arms: the
+unchanged Atlas-first searcher (ATLAS), ATLAS with the feedback slot (ATLAS+M), the unchanged iterative hybrid searcher
+(HYB), and HYB with the identical slot seeded from its own top result (HYB+M). The feedback pass reads no source text,
+makes no extra encoder call and uses no native call. The oracle diagnostic seeded feedback with the eligible snapshot unit
+most similar to the question by cosine similarity. An eligible unit covered at least 50% of a labeled support span with
+nonzero normalized word overlap. The diagnostic was excluded from the screen decision.
+
+This screen reused the 248-task G4 development panel, including 65 zero-overlap tasks in 49 families. A full recall change
+on one zero-overlap task moves the panel mean by 1.54 pp. ZO-recall@8 averages each task's fraction of zero-overlap
+witnesses hit at 50% or greater byte coverage. Intervals use 2,000 paired family-bootstrap draws. PROMISING requires
+observed gains of at least +5 pp over HYB+M and greater than 0 over ATLAS, an ordinary complete-set difference of at least
+−2 pp versus HYB+M, and a positive time-capped replay difference. STOP requires nonpositive gains versus HYB+M under both
+budgets. All other outcomes are INCONCLUSIVE.
+
+**Result: INCONCLUSIVE.**
+
+| Arm | ZO-recall@8 | ZO complete-set recall | Mean opens |
+|---|---|---|---|
+| ATLAS | 0.154 | 0.154 | 8.00 |
+| ATLAS+M | 0.231 | 0.231 | 8.00 |
+| HYB | 0.200 | 0.185 | 8.00 |
+| HYB+M | 0.200 | 0.200 | 8.00 |
+
+| Contrast (ZO-recall@8) | Estimate | 95% CI |
+|---|---|---|
+| ATLAS+M − ATLAS | +7.7 pp | [+1.5, +15.4] |
+| ATLAS+M − HYB+M | +3.1 pp | [0.0, +7.6] |
+| ATLAS+M − HYB | +3.1 pp | [−6.2, +12.5] |
+| ATLAS − HYB+M | −4.6 pp | [−11.1, +1.6] |
+| ATLAS − HYB | −4.6 pp | [−11.6, +1.5] |
+| HYB+M − HYB | 0.0 pp | [−7.4, +7.4] |
+| Interaction (ATLAS+M − ATLAS) − (HYB+M − HYB) | +7.7 pp | [+1.6, +14.5] |
+
+At eight opens, ATLAS+M gained +7.7 pp over ATLAS and +3.1 pp over HYB+M. The ordinary complete-set difference met the
+−2 pp guardrail at +1.6 pp (95% CI [−1.1, +4.5]). In the time-capped replay, each task used HYB+M's measured step-time sum
+as its cap. ATLAS+M retained 0.39 opens per task and scored 0.000 ZO-recall. HYB+M retained 8.00 opens per task and scored
+0.200. The difference was −20.0 pp (95% CI [−31.0, −10.4]). Warm round-zero p95 was 368.1 ms for ATLAS+M and 74.5 ms for
+HYB+M. Full uncapped wall time across the panel was 111.24 s and 53.11 s, respectively. The matched-budget gain missed +5 pp
+and the replay difference was negative, so the screen was INCONCLUSIVE.
+
+**What we learned.** After round-zero opens, each feedback arm gained five zero-overlap witness hits and lost zero versus
+its own base. One early gain per arm remained a difference at eight opens. ATLAS+M finished with five gains and zero losses
+across five tasks. HYB+M finished with three gains and three losses, leaving its aggregate ZO-recall at 0.200. The feedback
+candidate was already second on 57 Atlas tasks and 59 hybrid tasks. Each arm opened it on all 248 tasks, with zero
+byte-cap skips or verification failures. Seed-hit and seed-miss counts were 186/62 for ATLAS+M and 181/67 for HYB+M,
+including 54/11 and 50/15 zero-overlap tasks, respectively.
+
+The oracle seed matched the Atlas first pointer on 53 of 65 eligible zero-overlap tasks. With both seed units masked, the
+two rankings selected different second candidates on nine tasks and produced the same mean second-candidate zero-overlap
+coverage.
+
 ## 2026-12-10 — H1-lite: a closed-form multi-hop operator in frozen embedding space
 
 **Question.** Given a question and its dense top-1 seed paragraph, can a closed-form map of their frozen embeddings retrieve
