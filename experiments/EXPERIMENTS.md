@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-10 — orient() latency: profile and static-term privacy precompute A/B
+
+**Question.** Why is `orient()` slower than a single hybrid search call, and would reusing the privacy checks applied to
+static snapshot terms (work `maintain()` could do once at ingest) remove a material share of that cost without changing output?
+
+**Setup.** G4 Corpus P dev panel (248 questions), frozen G4 recipe, CPU only with six pinned threads on a quiet host.
+An uninstrumented pass timed `orient()` stages; a separate profiled pass attributed time by function. The A/B compared the
+unchanged engine (BASE) against a runtime wrapper that memoized seven pure privacy functions with a cache prefilled from
+the snapshot vocabulary (MEMO-WARM), three counterbalanced repeats per question. Query, subquery and assembled-clue
+scrubbing ran normally. A hard identity gate compared full unrounded results, excluding only timing fields. Rule: MATERIAL
+iff mean saving >= 40 ms with lower 95% bound > 25 ms after identity passes. Core code was not modified.
+
+**Result.** Uninstrumented `orient()` averaged 182.2 ms (p95 221.3; encode 33.1, route 79.5) versus 23.7 ms for a hybrid
+call, with two encoder passes per `orient()` call. Identity passed on 744 pairs. MEMO-WARM was 28.8 ms slower (95% CI
+27.2–30.4 ms). MATERIAL=False.
+
+**What we learned.** The A/B estimates net wrapper performance. The ingest-time effect remains unmeasured. Replay of the
+eight most frequent terms suggests ~19 ms/orient for the sampled egress chain, below the 40 ms bar. BASE averaged 186.1 ms
+with a 162.2 ms descriptive hybrid gap. The overlap in profiled timings prevents a quantitative attribution of that gap.
+
+---
+
 ## 2026-12-10 — H1q: query-side seed vectors stored at ingest, train-panel diagnostic
 
 **Question.** On H1-lite's dev panel, CONCAT had the highest observed last-hop recall@10. Can QSUM, using a query-side seed
