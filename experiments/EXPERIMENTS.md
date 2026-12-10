@@ -11,6 +11,40 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-10 — H1q: query-side seed vectors stored at ingest, train-panel diagnostic
+
+**Question.** On H1-lite's dev panel, CONCAT had the highest observed last-hop recall@10. Can QSUM, using a query-side seed
+vector precomputed by `maintain()`, recover at least half of a meaningful MEAN-to-CONCAT gap on the frozen train panel? At
+serve time, `orient()` combines the question vector with the stored seed vector without reading source text. The decision
+applies to the fixed equal-weight QSUM recipe on this panel.
+
+**Setup.** H1-lite's frozen train selection subsample: 3,000 two-hop questions in 565 families, its fold pools, dense top-1
+seeds, seed mask, exact-body targets and scorer. The replay of H1-lite's frozen CONCAT score (1,065 of 3,000 and all five
+fold recalls) passed before any new arm was computed. All arms are training-free: SINGLE (the question), MEAN
+(question + stored document vector of the seed), QSUM (question + a query-side encoding of the seed's title and text),
+QBRIDGE (descriptive: question + a query-side encoding of the seed title and up to 16 distinct non-stopword body terms
+selected by lowest document frequency in the frozen train record index) and CONCAT (question and
+seed text encoded together). No dev questions or labels were read. Rule: G = R_CONCAT − R_MEAN and
+D = R_QSUM − (R_CONCAT + R_MEAN)/2 at recall@10, 2,000 paired family-bootstrap draws. PASS iff lower95(G) >= 2 pp and
+lower95(D) > 0; FAIL iff lower95(G) >= 2 pp and upper95(D) < 0; otherwise INCONCLUSIVE. CONCAT and QSUM each truncated
+seed text on 2 of 3,000 questions.
+
+**Result: FAIL.** G = +3.9 pp [+2.2, +5.6] (the reference-gap gate was met); D = −2.6 pp [−3.5, −1.6].
+
+| Arm | recall@10 | recall@1 |
+|---|---|---|
+| SINGLE | 0.357 | 0.112 |
+| CONCAT | 0.355 | 0.095 |
+| QBRIDGE (descriptive) | 0.325 | 0.075 |
+| MEAN | 0.316 | 0.073 |
+| QSUM | 0.310 | 0.071 |
+
+**What we learned.** On the frozen train panel, QSUM scored 0.7 pp below MEAN and missed the MEAN–CONCAT midpoint by
+2.6 pp at recall@10. CONCAT scored 35.5% versus SINGLE's 35.7% (−0.2 pp). On H1-lite's dev panel, CONCAT scored 45.7% versus
+SINGLE's 31.3% (+14.4 pp). Both comparisons are descriptive. CONCAT led SINGLE by 4.1 pp on the 1,925 questions whose seed
+matched the first-hop support body and trailed by 7.9 pp on the other 1,075. The seed matched the last-hop body on 309
+questions. Two had another eligible record with that body, and 307 had none.
+
 ## 2026-12-10 — Read-free second pointer slot (MEAN feedback) in the Atlas, dev screen
 
 **Question.** Can the Atlas surface a zero-overlap bridge before any source is opened, using only stored snapshot vectors,
