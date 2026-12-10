@@ -11,6 +11,55 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-10 — H1-lite: a closed-form multi-hop operator in frozen embedding space
+
+**Question.** Given a question and its dense top-1 seed paragraph, can a closed-form map of their frozen embeddings retrieve
+the second-hop paragraph better than training-free methods that re-encode the seed text with the question? No gradient
+training, no language model.
+
+**Setup.**
+- Fit used 11,531 eligible two-hop questions from MuSiQue answerable train. The frozen exclusion rule drops a train question if
+  any support matches any dev paragraph by exact normalized-body hash or word 5-gram containment of at least 0.85 in either
+  direction. Passages shorter than five normalized tokens use exact normalized token-sequence equality. Matched train
+  non-supports are removed from all fit inputs.
+- Evaluation covered 1,252 MuSiQue dev two-hop questions in 477 families, with 21,100 candidate paragraphs, using the same
+  encoder as the Atlas. All arms masked the same dense top-1 seed from the second-hop ranking. Seed-conditioned arms used
+  that seed.
+- Arms: the question alone (SINGLE); the normalized sum of question and seed vectors (MEAN); the question re-encoded together
+  with the seed's text (CONCAT); a weighted fusion of the question and CONCAT vectors (QFUSE); a learned ridge map from the
+  question alone (QONLY); the selected ridge operator on [question; seed] (H*); and H* refitted on shuffled targets (SHUF*).
+- Five-fold family-grouped cross-validation selected the recipes on train: the operator candidates were scored on all 11,531
+  training questions, and the two C1 candidates (CONCAT, QFUSE) on one fixed 3,000-question training subsample, as the frozen
+  design specifies. The selection hash was recorded before dev questions or labels were read.
+
+**Pre-registered rule.** Metric: last-hop recall@10. POSITIVE iff H* − C1 >= +5 pp with a 95% lower bound above 0, and the
+lower bounds of H* − QONLY and H* − SHUF* are above 0. NEGATIVE iff the upper bound of H* − C1 is below 0. Otherwise UNRESOLVED.
+Paired family bootstrap, B = 2000, the same draws for every contrast.
+
+**Result.** Selected: H* = ridge on [question; seed] to the unit target embedding, at the smallest ridge strength in the grid;
+C1 = QFUSE.
+
+| Contrast | Estimate | 95% CI |
+|---|---|---|
+| H* − QFUSE (C1) | −14.7 pp | [−18.1, −11.2] |
+| H* − QONLY | +10.1 pp | [+7.3, +13.1] |
+| H* − SHUF* | +26.7 pp | [+23.0, +30.5] |
+
+**Verdict — NEGATIVE.** The upper 95% bound for H* − C1 was −11.2 pp.
+
+| Arm | recall@10 |
+|---|---|
+| CONCAT | 0.457 |
+| QFUSE | 0.414 |
+| MEAN | 0.381 |
+| SINGLE | 0.313 |
+| H* | 0.267 |
+| QONLY | 0.165 |
+| SHUF* | 0.000 |
+
+**What we learned.** On this panel, H* exceeded QONLY by 10.1 pp at recall@10. Both fitted maps scored below SINGLE. CONCAT had
+the highest observed recall@10, 14.4 pp above SINGLE. The selected H* used the smallest ridge penalty in the grid.
+
 ## 2026-12-10 — G4: Atlas-first vs blind lexical vs hybrid search on multi-hop QA (confirmatory)
 
 **Question.** At matched native-search and file-open caps, does Atlas-first retrieval improve recall of zero-overlap
