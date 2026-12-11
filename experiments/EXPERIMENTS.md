@@ -11,6 +11,29 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-11 — maintain(): incrementally maintained vs freshly rebuilt snapshot
+
+**Question.** Does `maintain()` keep a snapshot as useful as a full rebuild while files are added, edited, deleted and
+renamed, at a fraction of the rebuild cost?
+
+**Setup.** G4 Corpus P dev slice (1,536 files), frozen G4 recipe, CPU only. Three fixed-epoch change batches (16 adds, 16
+edits, 16 deletes, 4 renames each) were applied with persisted `maintain()` calls. An independent snapshot was rebuilt from
+the same final corpus. Each arm ran 245 real `orient()` calls on its own snapshot and was scored under the frozen G4
+eight-open policy with shared downstream search. Gates: maintained minus rebuilt recall non-inferior (lower 95% bound > −0.03)
+and cumulative maintenance time ≤ 0.5× rebuild. Core code was not modified.
+
+**Result.** PASS. Both arms reached 66.5% complete-set recall (245 tasks) and 40.8% zero-overlap recall (65 tasks); both
+contrasts were 0.0 with 95% CI [0, 0]. Pointer rankings were not identical (top-12 order differed on 14 tasks; mean pointer-set
+Jaccard 0.991), but recall was the same. All pointer custody checks passed, including three deletion probes. With the encoder
+warm, three maintenance calls took 16.5 s in total, 10% of the 164.8 s rebuild (20% if logged delta preparation, reader
+refresh and inventory checks are charged to each side). Peak memory was similar (~1.5 GB).
+
+**What we learned.** On this slice, incremental maintenance is as good as rebuilding and about 5–10× cheaper. Not shown:
+live `orient()` latency, end-to-end speedup, long-run drift and epoch rotation, full-corpus scaling, or any gain over blind
+or hybrid search.
+
+---
+
 ## 2026-12-10 — orient() latency: profile and static-term privacy precompute A/B
 
 **Question.** Why is `orient()` slower than a single hybrid search call, and would reusing the privacy checks applied to
