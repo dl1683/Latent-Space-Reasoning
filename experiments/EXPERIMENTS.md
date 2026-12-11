@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-11 — Change-aware orient adapter (before/after change features)
+
+**Question.** After files change, does a change-aware orient adapter, a small ridge head fitted on before/after embedding-change
+features, find the decisive post-edit evidence better than change-aware hybrid search?
+
+**Setup.** A frozen panel built from public multi-hop QA training data (24 fit families, 60 independent test cases) using
+mechanical year swaps, with material distractor edits, cosmetic edits, an addition and a withdrawal per case, applied through
+`maintain()`. Arms: RIDGE (adapter), HYB-CHG (change-aware hybrid search), FIX-DELTA (fixed change bonus), AFTER-ONLY
+(current similarity only), SHUF (shuffled-label control). Each arm got one query encode, two verified opens and a 2 KiB span cap,
+scored at equal opens and under a matched wall-time replay. Gate: RIDGE must beat HYB-CHG by at least 5 points with a lower
+95% bound above zero at both budgets. Core code was not modified.
+
+**Result.** Target gain ruled out. Under matched wall time RIDGE found the decisive span in 36/60 cases versus 46/60 for
+HYB-CHG (−16.7 points, 95% CI −31.7 to −1.7); at equal opens the difference was −1.7 points (CI −13.3 to +10.0). No custody
+failures. Descriptively, the current-similarity-only control was best (51/60 at equal opens).
+
+**What we learned.** These before/after change features do not help orientation on this panel; the fitted head picked
+different evidence and lost hits. The result is bounded to this scorer, panel and replay: other change representations,
+organic edits, whole-corpus search and live answer quality were not tested.
+
+---
+
 ## 2026-12-11 — maintain(): incrementally maintained vs freshly rebuilt snapshot
 
 **Question.** Does `maintain()` keep a snapshot as useful as a full rebuild while files are added, edited, deleted and
