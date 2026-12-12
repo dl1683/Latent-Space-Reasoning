@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Finding the entry point from a behaviour description (exploratory)
+
+**Question.** When a task describes a behaviour change in plain language rather than naming code, which method finds the function
+that changed?
+
+**Setup.** Public pytest repository. Tasks are the 24 changelog fragments added between releases 8.2.2 and 8.3.3 whose commits change
+one to six functions; truth is the functions those commits changed. Release notes, announcements and changelog files were withdrawn
+from every arm's corpus. All arms rank the same 1,712 source functions and each open reveals one function. Tasks were frozen before
+any arm ran.
+
+**Result.** On the 17 fragments that share no identifier with their target, the map's first pointer was the changed function 6
+times, against once for hybrid search and twice for symbol search (paired discordance 5-0 at the first open, exact p = 0.06). Within
+two opens the map solved 7 and hybrid 5, but the map missed one task hybrid solved, so the frozen gate failed. On the 7 anchored
+fragments hybrid and the map were level.
+
+**What we learned.** This is the first result today in which the map itself did better than search, and it is on the case the
+program predicts: finding where to start from a behaviour description. Two caveats limit it. The map-only wins coincide with code
+comments added by the same commit, so this is navigation after a change rather than discovery without textual clues; and the
+sample is one window. Replication on further windows, with a comment-masked control, is the next step.
+
+---
+
 ## 2026-12-12 — A structural table across a release change (exploratory)
 
 **Question.** Does a statement-level coverage table recorded on one release still point a harness to the right evidence after the
