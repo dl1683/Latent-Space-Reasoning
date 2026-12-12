@@ -11,6 +11,30 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Offline test coverage as a shortcut after a release change (exploratory)
+
+**Question.** Does structure compiled offline from execution (which tests run which code, recorded on an earlier release) let a
+harness reach the right evidence after a release change more cheaply than hybrid search, symbol search or the map?
+
+**Setup.** Public pytest repository, releases 8.2.2 and 8.3.3. Per-test coverage was recorded on 8.2.2 over a bounded test subset.
+Changed functions were frozen from the source diff before any coverage was read, and truth came from running the same tests on
+8.3.3. The task: name the tests that exercise a changed function. A first run on six targets was underpowered (three targets are
+executed by roughly half of all tests). One bounded replay used ten historically rare targets, counted only tests that execute the
+changed statements, and gave every arm one test per open.
+
+**Result.** In the replay the coverage table recorded on the earlier release solved all ten targets at its first open; hybrid search
+with the diff solved seven within two opens, symbol search five, the map three, and the map re-ranked by coverage four. Every
+historical target-test pair at the changed statements survived into the new release (62 of 62). The frozen rule still said no
+expansion, because hybrid and symbol search together solved nine, so the table was never uniquely necessary.
+
+**What we learned.** On this question type a cheap explicit table, refreshed in about eight minutes per release, is the strongest
+single tool, and its statement-level edges transferred across the release almost intact; function-level coverage alone did much
+worse. The embedding snapshot was the weakest arm. If persistent offline work is to lower the cost of finishing tasks here, explicit
+structure maintained over releases is the more promising form; whether it survives more churn and repays its upkeep over repeated
+use is the next question.
+
+---
+
 ## 2026-12-12 — Map lifecycle on a real code repository (feasibility)
 
 **Question.** Can the map build and incrementally maintain a snapshot over a changing public code repository, and what does each
