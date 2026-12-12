@@ -11,6 +11,30 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — A structural table across a release change (exploratory)
+
+**Question.** Does a statement-level coverage table recorded on one release still point a harness to the right evidence after the
+next release, what does keeping it current cost, and does it lower the cost of reaching that evidence over repeated tasks?
+
+**Setup.** Public pytest repository, releases 8.0.2 and 8.2.2. Twenty-one tasks (sixteen changed and five new functions) were frozen
+from 8.0.2 data only, and every ranking was logged before truth from 8.2.2 execution was read. Arms: hybrid search with the diff,
+symbol search, their interleaved union, the table maintained to 8.2.2, the stale 8.0.2 table, and the table re-ranked by the map.
+Each open reveals one test.
+
+**Result.** The stale table, never refreshed, solved 19 of 21 tasks at the first open, including all sixteen changed functions,
+against 10 for hybrid search and 7 for symbol search. Against a freshly recorded table it kept precision 0.996 and recall 0.904.
+Refreshing it cost 77% of a full re-recording, because most tests had to run again. Re-ranking by the map demoted correct table
+candidates. The frozen gate failed on refresh cost and break-even.
+
+**What we learned.** Recorded execution structure survives a release almost intact and saves most of the opens that search needs
+(modelled totals: 29 opens for the stale table versus 47 to 62 for the search arms). The frozen break-even rule compared machine
+seconds of upkeep with machine seconds of search and left out reading and agent turns, which is what cost to completion is about,
+so the economics stay open: at plausible prices per saved open the one-off recording pays back after tens of tasks on a stable
+workload. On tasks that name the changed function, a simple combination of the stale table and search leaves little headroom; the
+open question is finding the right entry point when the task does not name it.
+
+---
+
 ## 2026-12-12 — Offline test coverage as a shortcut after a release change (exploratory)
 
 **Question.** Does structure compiled offline from execution (which tests run which code, recorded on an earlier release) let a
