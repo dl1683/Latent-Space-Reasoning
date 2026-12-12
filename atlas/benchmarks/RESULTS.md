@@ -1,257 +1,115 @@
-# M1 Additive-Moment Primitive: CPU Control
+# Historical Benchmark Results
 
-Run with:
+This file consolidates historical controls and mechanism screens. Current confirmatory results and maintenance experiments live in [`experiments/EXPERIMENTS.md`](../../experiments/EXPERIMENTS.md). Historical observations do not establish a current retrieval or answer-quality advantage.
+
+The five standalone reports formerly linked here were merged into the entries below. Those reports, historical runner hashes and outputs retired from the active tree are **recoverable at commit `a1a4e8d3`**. Receipt links below name only evidence retained in the active tree; model-qualified historical receipt names remain available at that recovery pin.
+
+## Additive-moment numerical control
+
+**Scope.** 100,000 deterministic synthetic units, 128-dimensional inputs and values, 48 positive query-blind features, 16 late queries and 1,000 delete/insert updates. This tested fixed-map arithmetic, not semantic retrieval.
+
+Across three runs, initial moment construction took 2.42–2.72 s, incremental updates took 52.1–62.8 ms and full rebuild took 2.443–2.747 s. The rebuild/incremental ratio was 42.9–46.9×. Maximum query-summary error against direct weighted averaging was `1.9e-17` before and `1.5e-17` after the update; maximum incremental-versus-rebuild accumulator error was `2.12e-10`.
+
+The fp64 accumulators used 41.2 MB, or 412 bytes per active unit. That excludes vectors, IDs, hierarchy paths and all other index state. The timing excludes encoding, graph construction, source storage, pointer verification, serialization and search.
+
+Run the numerical control with:
 
 ```powershell
 python -m atlas.benchmarks.benchmark_moments --units 100000
 ```
 
-The runner compares root summaries with a direct positive-kernel weighted
-average, then applies a 1% source replacement through incremental delete/insert
-and compares the resulting moments with a complete rebuild using the same
-fixed map and hierarchy.
+## Historical joint single-hop router ablation
 
-## Protocol
+**Scope.** One shared index of 17,490 documents and 2,024 evaluable queries across three public retrieval datasets, using independently produced cached embeddings. Every arm returned ten verified source records. This was not a jointly trained encoder or a Gate 1 result.
 
-- 100,000 deterministic synthetic unit vectors, input/value dimension 128.
-- 48 query-blind RBF anchor features; unit values are normalized mixtures of
-  their key vectors and independent noise.
-- Root, 16-way parent groups, and leaves of 128 units; 832 active blocks.
-- 16 late query vectors and 1,000 delete/insert updates per run.
-- Three final-version runs with seed `20261202` on Python 3.13.14, NumPy 2.5.4, Windows 11;
-  24 logical CPUs reported. The implementation is Python/NumPy and did not use
-  a GPU.
+The 128-dimensional positive-moment route scored 0.6190 Recall@10 versus 0.6258 for the matched centroid route, a paired difference of `-0.0068` (95% CI `[-0.0112, -0.0030]`). It also took about 14× as long. Candidate-pool recall differed by `-0.0075` (`[-0.0122, -0.0031]`). Flat joint dense retrieval scored 0.7647, while an oracle partition by dataset scored 0.7729.
 
-## Results
+**Decisive contrast.** The tested additive-moment route trailed the centroid control in recall and latency. It remains an ablation rather than the default candidate router. [Retained receipt](results/joint_mteb_router_pilot.json). Original report recoverable at commit `a1a4e8d3`.
 
-| Measure | Three-run result |
-|---|---:|
-| Initial 100k-unit moment build | 2.42-2.72 s |
-| Incremental delete/insert for 1,000 units | 52.1-62.8 ms |
-| Full rebuild after the same update | 2.443-2.747 s |
-| Full-rebuild / incremental-update time ratio | 42.9-46.9x; median 43.8x |
-| Maximum query-summary error vs direct weighted average, before update | 1.9e-17 |
-| Maximum query-summary error vs direct weighted average, after update | 1.5e-17 |
-| Maximum incremental-vs-rebuild accumulator error | 2.12e-10 |
-| fp64 moment accumulator storage | 41.2 MB total; 412 bytes per active unit |
-
-The timing comparison includes feature-map evaluation for changed units and
-moment accumulation, but excludes corpus encoding, graph construction, source
-storage, pointer verification, serialization, and search. The storage figure
-counts only `T` and `u`; it excludes unit vectors, block paths, IDs, per-unit
-contribution fingerprints, and all other index state. The synthetic data tests
-numerical/update behavior, not semantic retrieval or corpus bridge recall.
-
-At the measured 412 bytes/unit, a naive linear extrapolation is about 2.06 GB
-of fp64 moment arrays for 5 million units, or about 1.03 GB if those arrays are
-stored as fp32. This is only an extrapolation for this exact hierarchy and
-feature/value shape; it excludes all other index state and is not a target
-memory estimate. It flags that accumulation precision and hierarchy shape
-need an explicit scale budget before a multi-million-unit deployment.
-
-## Interpretation
-
-This supports one narrow claim: for this hierarchy and fixed positive map,
-query-conditioned additive summaries match direct evaluation, and a 1% update
-can be applied much faster than rebuilding the moment accumulators. It does not
-show that the representation organizes useful corpus information, that the
-graph router improves candidate recall, or that an end-to-end Atlas is faster
-than a matched search system. Those require the shared pinned corpus,
-encoder/row provider, verified `open()`, and matched search controls in the M1
-gate.
-
-## Joint-corpus retrieval and diffusion pilots
-
-Two pinned single-hop retrieval studies use one joint ArguAna/NFCorpus/SciFact
-index and verified source opens:
-
-- [Positive-moment router pilot](JOINT_MTEB_ROUTER_PILOT.md): the 128d positive
-  RBF moment route was slightly below the matched centroid route and about 14×
-  slower. It remains an ablation.
-- [Bounded diffusion and hybrid-control pilot](JOINT_MTEB_DIFFUSION_PILOT.md):
-  sparse kNN diffusion recovered useful candidates beyond the centroid route,
-  but was slower than flat projected search and did not demonstrate a final
-  recall advantage over iterative dense/BM25 hybrid retrieval. The experiment
-  also adds row-degree, total-edge, partial-result, and peak-reach accounting
-  to `atlas.transport.diffuse`.
-
-Both are limited single-hop router controls with precomputed Qwen vectors. They
-do not establish Gate 1, learned joint embeddings, or end-to-end harness gains.
-
-## Test record
-
-Command:
+For a fresh reproduction with the same pinned local caches, supply a new output destination:
 
 ```powershell
-python -m unittest -v atlas.tests.test_transport atlas.tests.test_transport_budget atlas.tests.test_moments
+python -m atlas.benchmarks.joint_mteb_router --repeats 3 --output <fresh-output>
 ```
 
-Result: 14 tests passed. The moment test initially exposed a mistaken test
-expectation: it expected an empty leaf after removing one of two members. The
-test was corrected to remove both members, and the implementation now removes
-empty block accumulators rather than retaining zero-valued tombstones. Removal
-also checks a compact contribution fingerprint, so a caller that supplies
-vectors from the wrong epoch is rejected before accumulator mutation.
+## Historical joint single-hop diffusion ablation
 
-## 2026-12-02: M1 gate readout and native-KV decision
+**Scope.** The same joint index and independently produced embeddings, with bounded sparse diffusion, flat projection, centroid routing, lexical retrieval, reciprocal-rank fusion and a two-pass hybrid control. Every arm returned ten verified pointers.
 
-Independent receipt/code audit at `5426e4a` (no new model run).
-The executable M1 engine is a useful deliverable. Its navigation pilot does
-**not** yet pass the registered Gate 4a in DESIGN.md.
+Diffusion from centroid seeds reached 0.6776 Recall@10 versus 0.6258 for centroid routing, a +5.17-point paired gain (`[+4.15, +6.19]`). It recovered candidates beyond the centroid frontier, but flat projected search was stronger at 0.6984 and much faster. Two-pass hybrid reached 0.7320; diffusion after fusion reached 0.7327, with no clear final-recall advantage. Reserving two final positions for transport candidates reduced recall by 2.00 points (`[-2.97, -1.06]`).
 
-| Matched six-open MuSiQue pilot (48 questions) | Atlas one-shot | Iterative hybrid |
-|---|---:|---:|
-| Complete evidence sets | 20/48 | 18/48 |
-| Zero-overlap evidence | 5/10 | 6/10 |
-| Short-answer F1 | .2620 | .2743 |
+**Decisive contrast.** Diffusion was useful candidate expansion, not a promoted final router. Flat projected retrieval outscored centroid-seeded diffusion and ran faster. The final-recall difference between diffusion after fusion and two-pass hybrid was inconclusive. [Retained receipt](results/joint_mteb_diffusion_pilot.json). Original report recoverable at commit `a1a4e8d3`.
 
-Complete-set delta = +4.17 pp, paired 95% CI [-6.25, +16.67] pp;
-zero-overlap delta = -10 pp. The +5 pp margin and positive lower bound
-are not met. F1 delta = -.0123 (CI [-.1022, .0761]); this is not a
-noninferiority demonstration. Gate 1 q6 similarly beats hybrid by +4 pp
-(CI [-6, +14] pp), while the real graph beats shuffled by +30 pp
-(CI [+21, +39] pp). This is evidence of useful topology, not superiority
-over the strongest search control. Sources: [M1 receipt](results/gate1_gate2_receipt.json),
-[paired harness receipt](results/gate4a_harness_receipt.json).
-
-For the next authorized M1 run, fix the corpus independently of the
-question panel (the present runner unions all offered paragraphs for the
-selected questions before adding distractors). Report actual unique opens
-and bytes for every arm; hash failures must reject a span, not merely increment
-a counter. The current runner verifies one-shot Atlas pointers but then scores
-all selected IDs, and the two-step arm lacks that same check. The writer sees
-at most 900 characters per unit, so document-support recall and support
-actually visible to the writer are separate metrics. Preserve the historical
-runner/receipt; do not tune on this panel. Add the registered equal-full-search
-comparison and blinded grounded-answer audit, not just matched open counts.
-At audited code commit `5426e4a`, the engine still permitted a head change when returned IDs survived and could return its second stale attempt. A hidden bridge or enrichment could change the answer without changing those IDs; the subsequent immutable-pin integration is documented below.
-
-### Native reader: retain the promising result, qualify its scope
-
-The [native pre-RoPE KV receipt](results/wsp1_kv_graft_ladder_receipt.json)
-is a meaningful directional result: 10-slot simulated-int8 grafting yields
-6/6 single-unit and 2/2 two-unit strict answer-choice flips, versus 0/6
-without memory, 6/6 and 1/2 with the raw-text comparator. Six slots retain
-6/6 single-unit but only 1/2 multi-unit. It is stronger evidence of a
-model-compatible pathway than the learned cross-model layer-0 bridge
-(1/6 after WSP+adapters in [that pilot](results/gate3_wsp_reader_receipt.json)).
-It does not establish free-form correctness: e.g. the 10-slot second
-two-hop generation does not name the required city even though the
-forced-choice margin flips. Withdrawal needs an explicit UNKNOWN/unsupported
-test with no forced choice. The current raw comparator also uses a different
-prefix from the graft; match the exact token sequence, separator, and
-position policy for the next equivalence test.
-
-Storage: 2 x 36 layers x 8 KV heads x 128 coordinates = 73,728 int8
-bytes per slot before scales. Ten slots/unit = 737,280 bytes/unit,
-6.040 GB for 8,192 units, 3.686 TB for 5M units (decimal; payload only).
-With fp16 per-head-token scales add 1,152 bytes/slot. The current
-quantizer returns dequantized BF16 tensors, so this is projected packed
-storage, not measured RAM/disk savings. No need to optimize compression
-before a small working corpus.
-
-Decision: prioritize native same-model memory over more cross-model ridge
-fits, contingent on the existing stage authorization. For the first small
-reader panel, compare (i) ordinary full-text/prefix-cache, (ii) exactly
-matched independent native KV bank, (iii) jointly encoded native corpus
-state with writable slots. All reuse one query-blind saved pin across
-distinct late questions, same reader, byte/compute accounting, no source
-replay in the latent arms; add two continuous-state updates versus equal
-compute fixed/pause control. Track order-swap, content-swap, memory-off,
-withdrawal/UNKNOWN, and a query-blind proposed revision with rollback.
-Keep the raw pointers separate. First obtain a competent raw oracle.
-Do not infer joint encoding from independent KV concatenation: inverse
-RoPE removes the explicit key rotation but not contextual dependence of
-the underlying hidden states, and dropping/reindexing slots changes
-relative positions. [CacheBlend](https://arxiv.org/abs/2405.16444) identifies
-missing cross-chunk attention as the central cache-fusion defect;
-[KVzip](https://arxiv.org/abs/2505.23416) supplies a strong prior-art
-query-agnostic pruning comparator to value-energy selection if storage
-later becomes limiting. Neither demonstrates writable persistent reasoning.
-
-Audit checks: recomputed the deltas and byte counts directly from the
-three JSON receipts; inspected the matching runners and DESIGN gate.
-No held-out run, training, or new model qualification performed.
-
-## Public multi-hop router pilot
-
-[MuSiQue full-dev pilot](MUSIQUE_GATE1_ROUTER_PILOT.md) evaluates 2,417
-questions against a shared 21,100-paragraph corpus, with complete support
-sets, content-word zero-overlap diagnostics, equal ten-pointer budgets, an
-iterative dense/BM25 control, and eight degree-matched graph shuffles. The true
-graph improves over centroid-only routing, but loses to iterative dense/BM25
-on overall support recall and has no zero-overlap advantage over shuffled
-topology. Its capped frontier contains 62.5% of zero-overlap supports, while
-the final direct-MaxSim top 10 retains 7.6%. This is one prose-domain retrieval
-receipt, not a Gate 1 pass or evidence of persistent `orient()`/`maintain()`.
-
-Full local verification on 2026-12-02:
+For a fresh reproduction with the same pinned local caches:
 
 ```powershell
-python -m unittest -v atlas.tests.test_custody atlas.tests.test_engine_and_custody atlas.tests.test_joint_mteb_diffusion atlas.tests.test_joint_mteb_router atlas.tests.test_moments atlas.tests.test_transport atlas.tests.test_transport_budget atlas.tests.test_wsp
+python -m atlas.benchmarks.joint_mteb_diffusion --output <fresh-output>
 ```
 
-Result: 47 tests passed, including transport, diffusion, router, moment, custody,
-engine publication, and WSP. The run used the local CUDA virtual environment's
-Python because the base interpreter does not have the PyTorch dependency
-required by the WSP tests.
+## Historical full-development-corpus graph ablation
 
-## Immutable Atlas pin and custody pilot
+**Scope.** 2,417 public multi-hop questions over a shared 21,100-paragraph corpus, ten final pointers per query, iterative hybrid retrieval and eight degree-matched graph shuffles. The study independently encoded documents and queries; it did not train a joint encoder or reader.
 
-[Engine custody microbenchmark](ENGINE_CUSTODY_PIN_MICROBENCH.md) documents the
-whole-pin integration with `Publication.read()`, hidden-bridge invalidation,
-second-churn abstention, and a synthetic 2,900-unit CPU cost measurement. The
-result JSON is
-[`atlas_custody_pin_microbench.json`](results/atlas_custody_pin_microbench.json).
-This is a custody/update microbenchmark, not a retrieval-quality or scale gate.
+True graph transport scored 54.82% macro support recall versus 48.09% for centroid routing and 58.47% for iterative hybrid. True topology beat shuffled topology on macro recall by 6.30 points (`[+5.63, +7.00]`) but had no zero-overlap advantage over shuffles: 7.61% versus 8.09%, with the paired interval crossing zero.
 
-## 2026-12-02: native corpus mechanism pilot audit (pre-result)
+The funnel exposed the main loss. The capped frontier retained 62.52% of declared zero-overlap supports, while final direct top-10 selection retained 7.61%. Thus final selection discarded most low-overlap supports that transport reached. G4 later tested a separate frozen recipe under a scripted search protocol and ruled out its targeted margin over hybrid.
 
-The packed Qwen3-1.7B free-generation receipt reports 6/6 single-unit and
-2/2 two-unit successes on constructed cases. This justifies the current
-native-KV path, not real-document parity. The new corpus pilot at
-`df16fd9` is a useful independent-graft vs exact-prefix vs cross-chunk
-refresh comparison. Its 10 constructed counterfactual pairs are a
-mechanism screen; no pilot result is claimed here.
+**Decisive contrast.** True topology improved macro recall over shuffles. Iterative hybrid led the true graph on macro recall, while the centroid-only arm had the highest zero-overlap point estimate among the centroid, true-graph, and shuffled arms. [Retained receipt](results/musique_ans_dev_joint_router_pilot.json). The original report and its historical code-hash table are recoverable at commit `a1a4e8d3`; some recorded helper paths and hashes no longer match the active tree.
 
-The existing free-generation judge accepts any occurrence of the target,
-including "Not Lisbon" and "Python or Rust". Forced-choice paired accuracy
-does not establish paired free-generation accuracy. A separate read-only
-diagnostic (`python -m atlas.benchmarks.native_kv_audit RECEIPT.json`)
-reports strict normalized short-answer correctness and both-variant
-correctness, listing disagreements with the original substring judge for
-manual review. It does not replace semantic grading or change existing
-receipts. Six CPU tests pass (`python -m unittest
-atlas.tests.test_native_kv_audit`), covering negation/ambiguity, invariant
-predictions, normalization and malformed/incomplete panels.
+Use a fresh output destination for any reproduction rather than overwriting the retained receipt.
 
-Interpretation and next decision: variant-specific shuffling changes order
-as well as content, and both variants are stored in one manifest; neither
-constitutes a withdrawal or a pure content intervention. In a separately
-authorized public real-document pilot, use the same unit order and token
-position policy across variants, publish one active world per variant, and
-evaluate a source edit or withdrawal after reuse. Keep query-blind refreshed
-banks resident and validate/publish or reject their derived state as a whole;
-a cross-chunk refreshed block inherits dependencies on prior chunks, not
-only its own source digest. At serve time keep inference inside the accepted
-generation read boundary; a loaded tensor cannot be revoked by a later disk
-manifest change alone. Compare exact-prefix, independent and refreshed
-memory plus memory-off, and score free answers before any optimization.
-The present pilot computes query-blind refresh once per corpus/arm/variant
-and reuses it within that loop, but does not persist that derived bank
-across restart or implement a validated shared-world write. Do not conflate
-refresh with task-conditioned iterative latent reasoning.
+## Historical train-only corpus panel
 
-The 173-task untouched BGE code split has 110/173 complete sets for graph-free
-Atlas vs 90/173 iterative hybrid, while forced graph quota loses seven
-complete sets relative to the seed-only arm. Preserve this result and do
-not tune the split. The final independently frozen train-only MuSiQue panel
-([receipt and analysis](MUSIQUE_TRAIN_CORPUS_PANEL.md)) has a verified
-support-occurrence ceiling of 2,061/6,404 (32.18%), correcting the preliminary
-2,062 estimate, and a complete-set ceiling of 164/2,417 (6.79%). True graph
-transport beats seed-only and degree-matched topology, but loses to dense+BM25
-RRF on full support recall. The report includes unconditional and
-support-present metrics; BM25 ranking is in-memory index work, while iterative
-feedback passages are reopened and verified through OpenLedger. Neither panel
-establishes the blinded full-search Gate 4a. No reader training or answer-
-quality evaluation here.
+**Scope.** A frozen train-only corpus of 84,559 deduplicated records and 2,417 late public multi-hop queries. Only 2,061/6,404 support occurrences were present, and only 164/2,417 questions had every support present: a 6.79% complete-set availability ceiling. Every route returned ten final verified pointers.
+
+Dense-plus-lexical fusion led full macro and micro recall at 17.77% and 16.80%. True graph transport scored 15.79% and 14.69%, while centered dense scored 17.35% and 16.22%. Iterative feedback scored 17.55% macro recall but used five additional verified reads per query, so its total open count was not matched. True graph and shuffled controls each found 7/683 declared zero-overlap supports.
+
+**Decisive contrast.** Graph transport improved on centroid seeds and shuffled topology, but dense-plus-lexical fusion led final recall. G4 separately matched native-search and open caps. [Retained receipt](results/musique_train_corpus_dev_joint_router_panel.json). Original report recoverable at commit `a1a4e8d3`.
+
+Use fresh cache, source-store and output destinations for reproduction. Do not overwrite the retained receipt.
+
+## Immutable-pin custody microbenchmark
+
+**Scope.** Historical synthetic CPU measurement over 2,900 units derived from 2,000 generated sources. The pin bound active IDs, centered vectors, epoch statistics, sparse signatures and postings, graph rows, quantized multivectors and pointers into one immutable generation view.
+
+Initial pin capture took 8.61 ms; one-source withdrawal plus republish took 11.90 ms; 20 warm orientations had 1.248 ms p50 and 1.547 ms p95. Captured arrays used 2,458,720 bytes, excluding Python mappings and pointer objects. The original run reported 56 passing tests. These figures cover in-process publication and retry behavior, not semantic recall, restart durability, multi-process writers or large-corpus scale.
+
+**Decisive contrast.** A hidden-bridge change invalidated an attempt even when the returned target stayed live; a second head change produced an empty-pointer partial abstention. Current implemented custody behavior is specified in [`ARCHITECTURE.md`](../../ARCHITECTURE.md). [Retained receipt](results/atlas_custody_pin_microbench.json). Original report recoverable at commit `a1a4e8d3`.
+
+For reproduction, use a fresh output destination:
+
+```powershell
+python -m atlas.benchmarks.atlas_custody_pin_microbench `
+  --units 2000 --repeats 20 --dim 128 --output <fresh-output>
+```
+
+## Matched-open navigation and code-panel evidence
+
+An early 48-question multi-hop pilot with a nominal six-open budget found 20/48 complete evidence sets for one-shot Atlas versus 18/48 for iterative hybrid. The +4.17-point complete-set difference had a 95% CI of `[-6.25, +16.67]`; zero-overlap evidence was 5/10 versus 6/10, and short-answer F1 was 0.2620 versus 0.2743. This did not pass the registered margin or demonstrate answer-quality non-inferiority. The historical audit found asymmetric hash verification, and the scorer counted selected IDs even when verification failed. Sources: [routing receipt](results/gate1_gate2_receipt.json) and [paired harness receipt](results/gate4a_harness_receipt.json).
+
+The earlier untouched 173-task code panel found **110/173 complete sets for graph-free Atlas versus 90/173 for iterative hybrid**. Forced graph quota lost seven complete sets relative to seed-only selection. This measured evidence selection, not grounded answer quality, and the split must not be tuned. Its model-qualified receipt remains recoverable at commit `a1a4e8d3`.
+
+G4 later ruled out the targeted zero-overlap margin on its scripted prose panel: 24.5% Atlas, 25.2% hybrid and 18.0% blind lexical at eight opens. See [G4](../../experiments/EXPERIMENTS.md#2026-12-10--g4-atlas-first-vs-blind-lexical-vs-hybrid-search-on-multi-hop-qa-confirmatory).
+
+## Native-reader mechanism screens
+
+The [native state graft receipt](results/wsp1_kv_graft_ladder_receipt.json) reported 6/6 single-unit and 2/2 two-unit strict answer-choice flips with ten simulated-int8 slots, versus 0/6 without memory. The raw-text comparator reached 6/6 and 1/2. Six slots retained 6/6 single-unit but only 1/2 multi-unit flips. This supports a model-compatible mechanism on constructed cases, not free-form correctness or real-document parity.
+
+The learned cross-model layer-0 bridge reached 1/6 after weight-space adaptation in [that reader pilot](results/gate3_wsp_reader_receipt.json). Native corpus score-only and free-generation receipts also exist for constructed counterfactual pairs. Their model-qualified filenames and full provenance are recoverable at commit `a1a4e8d3`.
+
+The generation scorer accepts ambiguous target mentions, including negated or alternative-containing strings. Its reported rates require strict regrading before any free-form correctness claim. Forced-choice accuracy is not free-generation accuracy. Content and order interventions, withdrawal, memory-off controls and a competent raw oracle remain separate requirements.
+
+Projected packed storage in the ten-slot mechanism was 737,280 bytes per unit before scales, or 6.040 GB for 8,192 units. The quantizer returned dequantized tensors, so this was a payload projection rather than measured memory saving.
+
+## Earlier small-panel live pilots
+
+Historical live pilots across three harnesses measured adoption, native-search activity, token use, wall time and blind answer quality. They recorded lower token use on several panels, but answer quality was mixed or worse and panels contained only four to eight paired tasks. One later run was targeted regression verification after its tasks informed failure analysis. These results do not establish grounded-answer improvement or statistical parity. Named-client billing figures are intentionally omitted; original reports are recoverable at commit `a1a4e8d3`.
+
+## Historical verification records
+
+- The additive-moment, transport and diffusion suite reported 14 passing tests in its initial record and 47 in a later combined custody and router run.
+- The joint router report recorded 19 passing tests; the joint diffusion report recorded 25.
+- The native-generation audit added six CPU tests for negation, ambiguity, invariant predictions, normalization and malformed panels.
+- The immutable-pin report recorded 56 passing tests on 2026-12-02.
+
+These counts describe their original runs. They are not a substitute for running the current suite after cleanup.

@@ -5,56 +5,37 @@ returns verified source pointers, and leaves evidence selection and source readi
 explains the system from first principles: what is shipped, what has been measured but not shipped, what has failed,
 and which research directions remain open.
 
-Status tags distinguish those claims explicitly. **[Shipped]** describes behavior at commit `e4653aa9` on branch
-`research-review`. **[In-Flight]** describes unshipped work that is absent from the shipped code path; individual
-measurements are labeled explicitly where reported. **[Research]** describes longer-term work from
-[`GOAL.md`](GOAL.md), not implemented capability. Benchmark numbers retain their version labels (V3a, V3c, V3d,
-V3e-Systems), because panels used different builds and, in one case, a different encoder. Savings, latency, and quality
-figures are measurements from those named historical builds, not claims that every number was produced by the pinned
-commit.
+Status tags distinguish those claims explicitly. **[Shipped]** describes the historical build at commit `e4653aa9` on branch
+`research-review`. The frozen branch also supports tokenizer-versioned columnar snapshots and optional INT8 dense storage.
+Snapshot format and dense storage depend on the index lineage. The historical tokenizer supports literal-aware indexing and
+redacted line provenance. **[In-Flight]** describes unshipped work absent from the shipped code path. **[Research]** describes
+longer-term work from [`GOAL.md`](GOAL.md), not implemented capability. Historical measurements retain their scope and do not
+describe every storage mode or the current branch uniformly. Current experiments are catalogued in
+[`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
 
 ## 1. Executive Overview
 
 ### 1.1 Measured costs and savings
 
-Frontier coding and research agents spend much of a multi-document task navigating rather than reasoning: `Glob`,
-`Grep`, and shell loops across thousands of files; repeated reads of boilerplate; and rediscovery of the same structure
-on every turn. The verified V3d Corpus A measurements provide concrete examples:
-
-| Harness | Total tokens: Vanilla → Atlas | Cost: Vanilla → Atlas | Blind quality: Vanilla → Atlas |
-|---|---:|---:|---:|
-| Codex | `2.64M → 2.20M` | `$1.22 → $1.15` estimated | `58.0 → 57.0` (`1W–2T–1L`) |
-| Antigravity | `3.39M → 2.51M` | `$2.07 → $1.85` estimated | `52.5 → 52.0` (`1W–1T–2L`) |
-| Claude Code | `526k → 244k` | `$0.555 → $0.360` billed | `52.0 → 46.0` (`1W–0T–3L`) |
-
-Corpus A is an anonymized `~48,000`-span mixture of filings, release material, engineering documentation, and code.
-The separate out-of-distribution Corpus B contains `2,726` files and `108,210` spans from an anonymized mixture of
-long regulatory/financial filings, source code, and technical documents. Panel configurations and receipt links are
-catalogued in [`README.md`](README.md).
+Earlier small live panels measured downstream token use, native-search activity, wall time and blind answer quality across
+three harnesses. They recorded lower token use on several panels, but answer quality was mixed or worse and the samples were
+small. Named-client accounting figures are historical and are not reproduced here; the consolidated observations and receipt
+pointers are in [`atlas/benchmarks/RESULTS.md`](atlas/benchmarks/RESULTS.md).
 
 Latent Atlas moves corpus orientation onto local hardware:
 
 - **[Shipped] Local indexing and serving.** Indexing can run on CPU, and the built-in MCP encoder is pinned to CPU.
-  The transformer build path can select CUDA. There are **`$0` cloud model calls** inside the index at build time or
-  serve time.
+  The transformer build path can select CUDA. The index makes no remote model calls at build time or serve time.
 - **[Shipped] Explicit encoder defaults.** `python -m atlas build` defaults to `--encoder hash`.
-  `BAAI/bge-small-en-v1.5` is the quickstart recommendation and the first choice for a fresh `--encoder auto` build
-  when cached. The encoder showdown measured BGE at `29.4 ms` p50 CPU query encoding, and the historical V3e-Systems
-  warm `orient()` receipt measured `358.4 ms` p50 / `377.1 ms` p95 end-to-end over `108,210` spans (unsplit query).
-- **[Measured historical builds] Lower downstream consumption.** Across three harnesses (Claude Code, Codex,
-  Antigravity), adding Atlas cut total agent tokens by **`-14.0%` to `-53.5%`** and billed or estimated cost by
-  **`-6.1%` to `-35.0%`**. V3a panels measured blind native search calls (`Glob`, `Grep`, `run_command`) falling by
-  **`-41%` to `-88%`**.
+  A fresh `--encoder auto` build selects a cached semantic encoder when available and otherwise falls back to lexical hashing.
+  Historical warm `orient()` receipts measured `358.4 ms` p50 and `377.1 ms` p95 over `108,210` spans for one unsplit-query
+  FP32 path. Other storage modes require their own end-to-end receipts.
+- **[Measured historical builds] Lower downstream consumption.** Historical panels reported token-use reductions from
+  `14.0%` to `53.5%` and native-search reductions from `41%` to `88%`. These figures coexist with mixed or worse blind answer
+  scores and do not establish a reliable grounded-answer improvement.
 
-The savings need two qualifications:
-
-- **The encoder varies by panel.** The largest saving (`-53.5%` tokens, `-35.0%` billed, Claude Code, Corpus A, V3d)
-  used `Qwen3-Embedding-0.6B` at `d=512`, served on CPU. The out-of-distribution Corpus B panels (V3a, V3c) used
-  `bge-small-en-v1.5`.
-- **Quality is not uniformly better.** Claude Code answer quality regressed under blind dual-order grading:
-  `1W–0T–3L` on Corpus A (V3d) and `102.5 → 94.0` points (`2W–0T–6L`) on Corpus B (V3c). The panels are small (`n=4`
-  and `n=8`). The V3c Corpus B tasks also informed the failure analysis that shaped V3c, so that run is targeted
-  regression verification, not a generalization test. Section 7.1 examines the failure mechanisms.
+The current scripted comparison uses blind lexical and iterative hybrid controls. G4 ruled out its targeted zero-overlap margin
+over hybrid on one prose panel. See [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md) for the current evidence.
 
 ### 1.2 Core thesis
 
@@ -125,7 +106,7 @@ Section 7.4.
 ```mermaid
 flowchart TD
     C["Changing corpus: code, docs, filings, notes"] -->|"build"| CH["Content-defined chunking (atlas/chunk.py)"]
-    CH --> EN["Local encoder: hash default / bge-small quickstart / Qwen3"]
+    CH --> EN["Local encoder: lexical hash default / cached semantic encoder"]
     EN --> SN["Columnar snapshot latent-atlas-v2 (arrays_dir + atomically published JSON manifest)"]
     C -->|"maintain --sync"| SY["Streaming SHA-256 scan; rechunk and re-encode added/changed files; bounded Myers diff"]
     SY -->|"live-statistic update + tombstones"| SN
@@ -133,7 +114,7 @@ flowchart TD
     EG --> ST["stdio MCP server (atlas/mcp_orient.py; --lean-mcp configured here)"]
     EG --> WD["Warm TCP loopback daemon (--serve-tcp; --lean-mcp configured here)"]
     WD --- PX["Stdlib-only script-path proxy (--connect-tcp; relays daemon MCP format)"]
-    ST -->|"selected style as content[0].text JSON (--lean-mcp)"| H["Agent harness: Claude Code / Codex / Antigravity"]
+    ST -->|"selected style as content[0].text JSON (--lean-mcp)"| H["Generic agent harness"]
     PX -->|"relayed daemon MCP format"| H
     H -->|"native Read / Grep on exact spans"| C
 ```
@@ -141,9 +122,9 @@ flowchart TD
 The serving paths share the same snapshot and custody model:
 
 - **`python -m atlas build <corpus> --out <atlas_dir>`** indexes eligible files, records verified empty files, encodes
-  units, and writes a columnar snapshot. The CLI default is `--encoder hash`; BGE is the quickstart recommendation and
-  the first `--encoder auto` choice for a fresh build when cached. The README recommends keeping output outside the
-  corpus. The scanner prunes protected Atlas/KV subtrees and rejects a corpus rooted inside one.
+  units, and writes a columnar snapshot. The CLI default is `--encoder hash`; `--encoder auto` selects a cached semantic
+  backend when available and otherwise uses lexical hashing. The README recommends keeping output outside the corpus.
+  The scanner prunes protected Atlas/KV subtrees and rejects a corpus rooted inside one.
 - **`python -m atlas maintain <atlas_dir> --sync <corpus>`** reconciles the snapshot with the corpus incrementally
   (Section 5). `--withdraw <path>` removes a source explicitly.
 - **`python -m atlas.mcp_orient`** serves `atlas_orient` over MCP stdio. Each launch loads the snapshot and initializes
@@ -239,6 +220,10 @@ re-centering, lexical-lane erasure, or physical erasure of array rows.
 
 ### 3.3 On-disk columnar layout (`latent-atlas-v2`)
 
+The frozen branch supports tokenizer-versioned columnar snapshots and optional INT8 dense storage. Snapshot format and
+dense storage depend on the index lineage; the layout below describes the historical v2 path rather than every accepted
+manifest. End-to-end retrieval and latency for other storage modes require their own receipts.
+
 A snapshot is an atomically published JSON `manifest.json` plus one immutable column directory (`arrays_dir`) of
 `.npy` arrays. The mmap path maps sufficiently large columns and still materializes derived indexes; it does not keep
 the entire snapshot out of the Python heap.
@@ -286,9 +271,9 @@ new one. Accepted serving on the refreshed generation therefore stops returning 
 - **Exact dense cache.** The FP32 GEMV cache is scoped to one evidence-set pin attempt and keyed by centered-vector
   bytes for cached full-active dense scores ($Z q_{\text{cent}}$). Each cached vector is evaluated as its own GEMV
   rather than one batched GEMM, because BLAS GEMM kernels may reorder accumulation and drift by a few ULPs. (The RRF
-  path still uses a candidate-only matrix multiply for tie-breaking.) In the reported V3e-Systems comparison, consumers
-  saw **`0.0` ULP** parity against the uncached path, with `-5.4%` p50 / `-12.1%` p95 latency. That ULP result is scoped
-  to the reported comparison, not a guarantee for every BLAS or device.
+  path still uses a candidate-only matrix multiply for tie-breaking.) In the reported historical comparison, consumers
+  saw **`0.0` ULP** parity against the uncached path, with `-5.4%` p50 / `-12.1%` p95 latency. That FP32 dense-cache
+  receipt applies only to its measured path, not every BLAS, device, snapshot format or dense-storage mode.
 
 ### 4.3 `tail_lift` hybrid fusion
 
@@ -376,23 +361,14 @@ Historical-build measurements reported for this implementation, not re-measured 
 
 ### 4.6 Single-channel lean MCP wire format (`--lean-mcp`)
 
-MCP tool results may carry both human-readable `content[].text` and machine-readable `structuredContent`. Harnesses
-differ in which representation they show the model and which they bill.
+MCP tool results may carry both human-readable `content[].text` and machine-readable `structuredContent`. Earlier
+clients differed in visibility and token accounting; their named-client billing figures are historical and are not
+reproduced here.
 
-A marginal-slope billing test (V3d) compared `N=10` against `N=30` pointers. Fixed prompt overhead cancels in that
-comparison, leaving the per-pointer cost:
-
-| Harness | Dual `text + structuredContent` | `text`-only | Ratio |
-|---|---:|---:|---:|
-| Codex | `+7,387` input tokens per +20 pointers | `+3,803` | **`1.94×` double-billed** |
-| Claude Code | `+4,960` | `+4,960` | `1.00×` |
-| Antigravity | reads `content[0].text` in both modes | — | observed text visibility; no separate billing delta measured |
-
-`--lean-mcp` serializes the **selected output style** once as JSON text in `content[0].text`; a structured copy is
-opt-in through `--structured-content`. The recommended `compact_facts` style returns ranked pointers and optional index
-facts, while `free_form` adds a brief templated summary. The visibility and token-accounting statements above describe
-the measured clients and panels, not every MCP client. Legacy non-lean text omits custody fields, so legacy mode always
-carries `structuredContent`.
+With `--lean-mcp`, the server emits the selected payload as JSON text in `content[0].text`. `--structured-content`
+adds a structured copy. The recommended `compact_facts` style returns ranked pointers and optional index facts, while
+`free_form` adds a brief templated summary. Legacy non-lean text omits custody fields, so legacy mode always carries
+`structuredContent`.
 
 A proposed wire revision would attack repetition rather than information content by hoisting repeated
 `epoch_id`/`data_version` to result scope and moving compact per-pointer metadata out of band. This wire compaction is
@@ -479,55 +455,28 @@ separate from this queued compaction.
 
 ### 6.1 Corpora
 
-The two anonymized live-panel corpora and their receipt links are catalogued in [`README.md`](README.md).
+The corpus scopes are listed below. Historical pilot outcomes are summarized in [`atlas/benchmarks/RESULTS.md`](atlas/benchmarks/RESULTS.md), and original receipt metadata is recoverable at commit `a1a4e8d3`.
 
 | Corpus / Panel | Scale | Nature | Role |
 |---|---|---|---|
-| **Corpus A** | `~48,000` spans | Anonymized mixture of multi-year filings, release material, engineering documentation, and code | Main 3-harness development panel |
-| **Corpus B** | `2,726` files / `108,210` spans | Anonymized long regulatory/financial filings (up to `13,415` lines per file), source code, and technical docs | Initially out-of-distribution panel (V3a); targeted regression verification in V3c; latency/scale receipts |
+| **Corpus A** | `~48,000` spans | Anonymized mixture of multi-year filings, release material, engineering documentation, and code | Historical live development panel |
+| **Corpus B** | `2,726` files / `108,210` spans | Anonymized long regulatory/financial filings (up to `13,415` lines per file), source code, and technical docs | Initial out-of-distribution panel, later targeted regression verification and latency/scale receipts |
 | **Offline Retrieval Gate** | Six strata, `n=180`, `k=8` | Controlled multi-stratum retrieval benchmark (exact literals, zero-word-overlap drift, revisions, single-line flips, cross-file links, 2-hop bridges) | Retrieval regression gate and encoder showdown benchmark |
 | **Public Docstrings** | Public code-documentation panel | Open-source Python library docstrings | Separate code-documentation ablation panel (no uplift claimed here without a release-cleared receipt) |
 
-### 6.2 Three-harness head-to-head **[Measured historical builds]**
+### 6.2 Historical live small-panel pilots
 
-Each harness ran with full native tool access (`Read`/`Grep`/`Glob`/shell) in both arms: **Vanilla** versus **+ Latent
-Atlas**. Answers were graded blind and reference-free in both presentation orders (dual-order). W–T–L counts Atlas
-wins, ties, and vanilla wins. Claude Code and Antigravity used identical prompts in both arms. Codex (`v0.174+`, which
-defers local MCP tools behind `tool_search`) received a two-line factual catalog note naming
-`mcp__atlas__atlas_orient` in the Atlas arm only.
+Earlier live pilots ran vanilla search and Atlas-assisted search with native tool access and blind dual-order grading.
+They recorded lower token use on several panels and mixed or worse answer quality. Sample sizes were four to eight
+paired tasks, and one corpus informed the failure analysis that shaped its later run. These are targeted historical
+observations, not generalization evidence or proof of answer-quality parity. Named-client accounting figures are omitted;
+the scope and decisive contrasts are summarized in [`atlas/benchmarks/RESULTS.md`](atlas/benchmarks/RESULTS.md).
 
-**V3d, Corpus A** (`~48k` spans, `Qwen3-Embedding-0.6B` `d=512`, CPU serving, `n=4` paired, dual-order):
-
-| Harness | Total tokens | Cost (basis) | Wall time | Blind W–T–L (points) |
-|---|---:|---:|---:|---:|
-| Codex | **`-16.6%`** (`2.64M → 2.20M`) | **`-6.1%`** (`$1.22 → $1.15`, est) | `+0.7%` | `1W–2T–1L` (`58.0 → 57.0`) |
-| Antigravity | **`-25.9%`** (`3.39M → 2.51M`) | **`-10.5%`** (`$2.07 → $1.85`, est) | **`-10.4%`** | `1W–1T–2L` (`52.5 → 52.0`) |
-| Claude Code | **`-53.5%`** (`526k → 244k`) | **`-35.0%`** (`$0.555 → $0.360`, billed) | **`-43.6%`** | `1W–0T–3L` (`52.0 → 46.0`) |
-
-**V3c, Corpus B** (`2,726` files / `108,210` spans, `bge-small-en-v1.5`, `n=8` paired, dual-order, targeted regression
-verification on a corpus initially introduced as out of distribution in V3a):
-
-| Harness | Total tokens | Cost (basis) | Wall time | Blind points (W–T–L) |
-|---|---:|---:|---:|---:|
-| Antigravity | **`-24.0%`** (`-1.25M`, `8/8` fewer) | **`-12.9%`** (est, `7/8` cheaper) | **`-15.1%`** (`8/8` faster) | `101.0 → 101.5` (`3W–0T–5L`) |
-| Claude Code | **`-14.0%`** (`-94k`) | **`-13.1%`** (`$0.820 → $0.713`, billed) | **`-20.7%`** | `102.5 → 94.0` (`2W–0T–6L`) |
-
-**Native search reduction (V3a panels).** Claude Code `Glob -86%` to `-88%`, `Grep -41%` to `-43%`. Antigravity
-`run_command -79%` to `-83%`.
-
-**Reading these results honestly.** Four of the five wall-time rows were faster; Codex V3d was **`+0.7%`**. Codex moved
-`58.0 → 57.0` points (`1W–2T–1L`) on Corpus A. Antigravity moved `52.5 → 52.0` (`1W–1T–2L`) on Corpus A and
-`101.0 → 101.5` (`3W–0T–5L`) on Corpus B. These are observed point changes and W–T–L records, not evidence of parity.
-Claude Code regressed on both corpora. With `n=4`–`8`, dual-order grading mitigates position bias but does not
-establish statistical parity. Corpus B remains targeted regression verification, not a generalization test. Each
-panel's receipts are linked from [`README.md`](README.md).
-
-The next live validation therefore strengthens the controls instead of enlarging claims from these panels. It adds:
-
-1. a **vanilla-versus-vanilla grading noise-floor calibration**, to measure scoring variance without an intervention;
-2. the **already shipped `--bm25-only` local MCP control**, to isolate what persistent geometry adds beyond lexical
-   retrieval through the same interface; and
-3. a **fresh disjoint panel**, so the next result tests generalization rather than another targeted regression.
+The current scripted comparison uses blind lexical and iterative hybrid controls. The proposed live pilot uses
+prompt-matched hybrid as the primary search comparator and remains paused at review. A future run needs uncontaminated
+controls, balanced execution and judge positions, substantive answer text preserved during redaction, complete citation lines,
+and separate reporting of evidence opened and evidence cited.
+See [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md) for the scripted results.
 
 ### 6.3 Retrieval and systems receipts **[Measured at labeled builds]**
 
@@ -539,64 +488,40 @@ The next live validation therefore strengthens the controls instead of enlarging
   markers) versus `29.13 s` full build.
 - **Custody:** accepted serving after automatic generation refresh returned `0` withdrawn pointers in the measured live
   warm-daemon withdrawal test; this does not cover stale pins or physical erasure.
-- **Small-repository boundary:** in a 175-file, 2-commit Git repository, agents rationally preferred `git diff HEAD~1`
-  over Atlas (`1/4` Claude Code, `0/4` Antigravity, `2/4` Codex adoption). Atlas targets hundreds to thousands of files
+- **Small-repository boundary:** in a 175-file, 2-commit Git repository, agents often preferred `git diff HEAD~1`
+  over Atlas; adoption varied from zero to two of four runs across clients. Atlas targets hundreds to thousands of files
   and non-Git collections.
 
-### 6.4 Consumer-hardware encoder showdown
+### 6.4 Consumer-hardware encoder comparison
 
-**Why `BAAI/bge-small-en-v1.5` is the quickstart recommendation.** The CLI build default remains `--encoder hash`;
-`--encoder auto` chooses BGE first for a fresh build when it is cached. Against the two `0.6B` rows below, BGE has
-**`14.2–15.0×` lower p50 query-encoding latency**, **`10.1–10.6×` lower p95**, and **`16×` the indexing throughput**.
-Its hybrid R@8 is within about half a point of the best `0.6B` encoder, in a `~130 MB` package that needs no GPU.
+An earlier cached-encoder comparison measured dense and hybrid retrieval, CPU query latency, indexing throughput and
+resident memory across six semantic backends. Compact backends were much faster to encode and index, while the hybrid
+R@8 results occupied a narrow `0.9444`–`0.9556` band. The table used different native dimensions and an in-flight
+lexical lane, so it does not rank the frozen engine's end-to-end quality or latency.
 
-The table reports overall dense R@8 and dense R@8 on the zero-overlap `terminology_drift` stratum; hybrid R@8/R@20 with
-the repaired dual-lane tokenizer (H) **[In-Flight, not the shipped lexical lane]**; resident VRAM; CPU query encoding
-latency; CPU indexing throughput; and a quality-throughput product defined as **hybrid R@8 × CPU docs/s**. All entries
-come from the same verified showdown table.
+Three caveats remain:
 
-| Encoder | Native dim | Resident VRAM | Dense R@8 / drift | + Dual-Lane H R@8 / R@20 (drift) | CPU query p50 / p95 | CPU docs/s | Hybrid R@8 × docs/s |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`BAAI/bge-small-en-v1.5`** (quickstart) | `384d` | `214 MB` | `0.6389` / `0.9000` | **`0.9500` / `0.9611`** (`0.7000`) | **`29.4 ms` / `47.4 ms`** | **`43.2`** | **`41.1`** |
-| `Snowflake/snowflake-arctic-embed-s` | `384d` | `214 MB` | `0.6056` / `0.6333` | `0.9500` / `0.9556` (`0.7000`) | `28.7 ms` / `35.2 ms` | `44.5` | `42.3` |
-| `thenlper/gte-small` | `384d` | `214 MB` | `0.6055` / `0.8333` | `0.9444` / `0.9611` (`0.6667`) | `24.0 ms` / `28.6 ms` | `47.6` | `45.0` |
-| `nomic-ai/nomic-embed-text-v1.5` | `768d` | `774 MB` | `0.6444` / `0.8667` | `0.9500` / `0.9500` (`0.7000`) | `83.0 ms` / `102.9 ms` | `9.7` | `9.2` |
-| `Qwen/Qwen3-Embedding-0.6B` | `1024d` | `1,386 MB` | `0.7611` / `0.9333` | **`0.9556` / `0.9722`** (`0.7333`) | `418.8 ms` / `480.1 ms` | `2.7` | `2.6` |
-| `microsoft/harrier-oss-v1-0.6b` | `1024d` | `1,386 MB` | **`0.9278`** / `0.9333` | `0.9444` / `0.9667` (`0.6667`) | `440.3 ms` / `502.0 ms` | `2.7` | `2.5` |
+1. **Native dimension and metric boundary.** Query-encoding time and documents per second are not `orient()` latency,
+   and native dimensions are not the shipped projection dimension. Each storage mode needs its own receipt.
+2. **The lexical lane compresses encoder differences.** The tested lexical-only route reached `0.9222` R@8; hybrid
+   scores alone did not support a strong semantic-backend ranking.
+3. **Naive fusion can damage zero-overlap evidence.** Dense-to-hybrid drift recall moved from roughly `0.83`–`0.93`
+   to `0.67`–`0.73`, motivating explicit zero-overlap dense-slot protection rather than assuming lexical evidence always
+   helps.
 
-The BGE product **`41.1` is source-reported**. The displayed operands, `0.9500 × 43.2`, give **`41.0`** when rounded to
-one decimal place.
-
-Three caveats are essential when interpreting this comparison:
-
-1. **Native dimension and metric boundary.** BGE's `29.4 ms` is native `384d` **query encoding only**, and neither that
-   figure nor `43.2 docs/s` is end-to-end `orient()` latency. These numbers must not be conflated with the shipped CLI
-   **`--dim 256` projection**.
-2. **The lexical lane compresses encoder differences.** Dual-Lane H lexical retrieval alone reaches **`0.9222` R@8** on
-   the offline gate. All six hybrid results lie in the narrow **`0.9444`–`0.9556`** band, so this gate does not support
-   a strong encoder-quality ranking from hybrid R@8 alone.
-3. **Naive fusion can damage zero-overlap evidence.** Drift recall fell for five encoders under naive hybrid fusion and
-   rose for Snowflake (`0.6333 → 0.7000`). The dense-to-hybrid drift range was **`0.83`–`0.93` to `0.67`–`0.73`**,
-   motivating explicit **zero-overlap dense slot protection** rather than assuming lexical evidence monotonically
-   improves retrieval.
-
-`bge-small` reaches `0.9500` hybrid R@8, within `0.56 pp` of the best `0.6B` hybrid (`0.9556`,
-`Qwen3-Embedding-0.6B`); `harrier-oss-v1-0.6b` leads pure dense overall R@8 (`0.9278`). Qwen and Harrier use separate
-switches: `--encoder qwen` and `--encoder harrier`, with Harrier requiring `--dim 1024`. The transformer build path can
-select CUDA. `--encoder hash` is a zero-PyTorch lexical/morphological fallback (`numpy` + `scipy` only), not a semantic
-encoder; this description does not assert absolute zero recall on any stratum. In the same showdown, BGE's in-flight
-hybrid scored `0.9500` versus `0.9222` for lexical-only Dual-Lane H; the historical `0.9389` gate figure is reported
-separately above and comes from the shipped lexical path rather than that showdown.
+The CLI default remains `--encoder hash`, a lexical and morphological fallback rather than a semantic encoder.
+`--encoder auto` uses a cached semantic backend when available and otherwise falls back to hashing. The historical
+`0.9389` offline-gate figure came from a different lexical path and must not be pooled with this comparison.
 
 ## 7. Honest Failure Analysis, Active Upgrades, and the Long-Term Path
 
-### 7.1 Why Claude Code quality lags **[Diagnosis of shipped behavior]**
+### 7.1 Why historical live answer quality lagged **[Diagnosis of shipped behavior]**
 
-Failure analysis of the Corpus A and Corpus B panels points to three observed failure patterns in navigation and
+Failure analysis of the two historical live corpora points to three observed failure patterns in navigation and
 reading behavior:
 
-1. **Legacy tokenizer drops.** The shipped `tokenize_generic` drops short decimals and symbols (`$5M`, `98%`, `Q1`,
-   `13%`, `36%`), the negations `not` and `down`, and several path tokens. It turns `2.375x` into `375x`, losing the
+1. **Legacy tokenizer drops.** The shipped `tokenize_generic` drops short decimals, percentages, symbols and quarter
+   labels, the negations `not` and `down`, and several path tokens. It turns `2.375x` into `375x`, losing the
    exact literal. In filings and changelogs these are often *the* answer. Repairing tokenization alone lifted lexical
    R@8 from **`0.7167` to `0.9222` (`+20.55 pp`)** on the verified offline-gate comparison **[In-Flight measurement]**.
 2. **Older-vintage selection and missing-subsystem visibility.** Shipped `orient()` has no pin-cached whole-corpus
@@ -605,14 +530,14 @@ reading behavior:
 3. **Within-file early stopping.** Agents often read only the top slice of a long document even when `hot_bands` point
    farther down. The pointer was right, but the read was too shallow.
 
-**Separate research finding — unedited middle-layer cosine sidecars rejected [Research].** Separately from Claude Code's
-navigation regressions (with no causal link established by the supplied evidence), we tested unedited middle-layer
+**Separate research finding — unedited middle-layer cosine sidecars rejected [Research].** Separately from the
+historical navigation regressions (with no causal link established by the supplied evidence), we tested unedited middle-layer
 cosine sidecars to sharpen local polarity contrasts. Reported global-stability failures, including unstable paraphrase
 behavior and degraded scope/vintage controls, outweigh that local motivation: a local contrast improvement is not
-sufficient evidence for a persistent retrieval representation. These sidecars are not part of V4b and appear in
+sufficient evidence for a persistent retrieval representation. These sidecars are not part of the current path and appear in
 Section 7.3's retired dead ends.
 
-### 7.2 In-flight next: V4a and the representation path **[In-Flight / Research]**
+### 7.2 In-flight representation path **[In-Flight / Research]**
 
 The pinned build already includes **folder counts, sibling hints, some facet interleaving, and an opt-in packed INT8
 pre-RoPE KV reader**. The following items distinguish additional in-flight and proposed work from those shipped
@@ -620,7 +545,7 @@ capabilities:
 
 1. **Dual-lane tokenization [In-Flight].** Byte-exact secret scrubbing runs *before* chunking. Then two lanes operate
    over the scrubbed content: **Lane N**, Unicode-normalized words, and **Lane L**, an active-only salted-hash literal
-   lane that preserves `$5M`, `98%`, `2.375x`, `not`, and path tokens without storing them in clear. The verified
+   lane that preserves decimals, percentages, `2.375x`, `not`, and path tokens without storing them in clear. The verified
    offline-gate comparison is the `0.7167 → 0.9222` (`+20.55 pp`) lexical R@8 improvement reported in Section 7.1.
 2. **Proposed new selector.** Slot-0-protected interleaved pooling with geometric diminishing-returns set cover is a
    proposed selector upgrade, distinct from the facet interleaving already in the pinned build. It would keep the best
@@ -631,7 +556,7 @@ capabilities:
    are future work. They go beyond the pinned folder counts and sibling hints. The Section 4.6 wire compaction is also
    a proposal; no unverified token-reclamation figure or fixed topology token budget is claimed.
 
-V4b does **not** include unedited middle-layer cosine sidecars. The persistent-latent path instead emphasizes compact
+The current path does **not** include unedited middle-layer cosine sidecars. The persistent-latent path instead emphasizes compact
 storage, context-preserving representations, and direct latent reading:
 
 - **INT8 dense storage [In-Flight verification]:** a **`4×` ratio in raw element bytes** relative to FP32, before
@@ -654,7 +579,7 @@ contrast probe is not sufficient evidence for adoption.
 | Unshrunk covariance whitening | Dense retrieval degraded | Inverting a poorly estimated covariance amplifies noise directions; mean subtraction is the safer default |
 | Indiscriminate relational graph diffusion | Retrieval quality degraded | Diffusion over every edge blurs crisp anchors into hub noise; use bounded, rare-anchor 2-hop transport instead |
 | Small-N fitted bilinear heads | Overfit the minimal-pair setting | Too few labels supported the parameter count; these heads did not establish stable global geometry |
-| Unedited middle-layer cosine sidecars | Local contrast gains came with reported global paraphrase, scope, and vintage stability failures | A local polarity gain is insufficient when global retrieval geometry is unstable; not a V4b upgrade or persistent-latent sidecar |
+| Unedited middle-layer cosine sidecars | Local contrast gains came with reported global paraphrase, scope, and vintage stability failures | A local polarity gain is insufficient when global retrieval geometry is unstable; not a current upgrade or persistent-latent sidecar |
 | 60-anchor asymmetric cross-encoder bridges | General dense geometry collapsed | Anchor-set projection damaged the representation needed for general retrieval |
 
 The rule is narrower than "never change weights": **prefer exposing stable structure already present in a
@@ -695,7 +620,7 @@ Recommended serving flags and per-harness MCP configuration are in [`README.md`]
 | Module | Responsibility |
 |---|---|
 | `atlas/chunk.py` | Content-defined chunking, hashing, handle-bound custody, streaming scan |
-| `atlas/embed.py` | Local encoder backends (`bge`, `qwen`, `harrier`, `hash`), query/unit encoding |
+| `atlas/embed.py` | Lexical hashing and cached local semantic backends, query/unit encoding |
 | `atlas/snapshot.py` | Columnar `latent-atlas-v2` layout, manifest, additive moments, census, retirement ledger, writer lock, grace pruning |
 | `atlas/engine.py` | Generation pinning, fusion, evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
