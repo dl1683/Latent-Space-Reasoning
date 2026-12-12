@@ -11,6 +11,32 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — How the next lookup is formed: post-read routing (exploratory)
+
+**Question.** After the first round of a multi-hop search, does the second witness depend on what was already read, or on how the
+next lookup is formed? And why did the map-guided arm lose on tasks whose questions share no terms with their evidence?
+
+**Setup.** G4 Corpus P dev slice, 200 two-witness tasks (56 zero-overlap). The first-round reads of the hybrid and map-guided arms
+from the cost test were frozen (replay parity 100%). Each was crossed with seven ways of forming the next lookup, for one more
+result page and two more opens: the pooled reseed from all opened text (control), hybrid with the opened text, the map with reseed
+terms, the map with the opened text, stored nearest neighbours of the first opened unit, a reseed from the first opened document
+only, and a separate reseed per opened document. Statistics are family-clustered paired bootstrap.
+
+**Result.** Forming the next lookup from the first opened document only completed 60 of 183 incomplete tasks versus 37 for the pooled
+reseed (+12.6 points, 95% CI +6.0 to +19.3; +14.3 on zero-overlap tasks) at about equal reading. A separate reseed per document gave
++11.5 points (CI +5.9 to +17.3). Starting from the map-guided arm's reads, the gains were about half as large. On zero-overlap tasks
+the map routes surfaced the missing witness as often as hybrid did, but the scripted pointer selector almost never opened it. A
+replay from the saved pages, opening the map's pointers in the map's own order, raised map-route completions on those 56 tasks from
+1 to 11–12, against 9 for the pooled hybrid reseed.
+
+**What we learned.** Pooling everything already read into the next query hurts; keeping documents separate helps. The map's
+zero-overlap loss in the cost test came largely from the harness's own pointer-selection heuristic rather than from the map's
+ordering. Caveats: dev panel; scripted harness; the raw-order figure is a replay, not a fresh run; per-document reseeding makes
+twice the retrieval calls; and a real agent may already keep documents separate, so the pooled reseed may be a weak baseline. The
+next cost test uses the stronger reseed as its baseline and tests the map in its own order with selective admission.
+
+---
+
 ## 2026-12-12 — Cost to completion with and without the map: first scripted test (exploratory)
 
 **Question.** Over repeated rounds, does a search harness finish multi-hop evidence tasks at lower total cost with the map than
