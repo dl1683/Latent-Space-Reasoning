@@ -11,6 +11,30 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Where multi-hop evidence is lost: one-witness intervention (exploratory)
+
+**Question.** When the frozen eight-open hybrid search fails to find a complete evidence set, is the missing witness never
+retrieved, or retrieved but not opened? And does finding one witness early unlock the rest of the set downstream?
+
+**Setup.** G4 Corpus P dev slice, 248 two-hop tasks (159 families), frozen G4 hybrid recipe, CPU only. The baseline reproduced
+the frozen dev receipt (93/248 complete sets; aggregate parity on all fields). On the 155 incomplete tasks, one non-support open
+was replaced by one verified missing witness, early or late. The decisive control used the same witness in the same slot, but its
+text was excluded from later reseeding. A trace mode recorded every candidate page the policy saw. Gold labels were used only to
+choose the injected witness and to score. Statistics are family-clustered paired bootstrap.
+
+**Result.** 116 of the 155 incomplete tasks were exactly one witness short. For those 116 missing witnesses, 79 (68%) never
+appeared in any candidate page the search saw; 37 (32%) appeared at ranks 3–12 but were not opened (the policy opens the top two
+per page). Across all incomplete tasks, 72% of missing witnesses never surfaced. An early witness that fed reseeding unlocked
+further evidence only on tasks missing two or more witnesses: complete sets +15.4 points (95% CI +4.3 to +29.7; 39 tasks,
+28 families). On one-short tasks the gain was direct credit only (0.0, CI −2.6 to +2.5).
+
+**What we learned.** Most of the remaining headroom on this panel is getting the second witness into any result page at all, a
+retrieval or follow-up-query gap. Choosing better among results already shown can address about a third of it. Caveats: dev panel
+only; the injected witness was chosen by unit id, so its role as a bridge is unverified; and "never surfaced" does not say whether a
+stronger encoder or better follow-up queries would recover more. Those are separate tests.
+
+---
+
 ## 2026-12-12 — maintain() under heavy churn: 30 batches, topic shift, epoch rotation
 
 **Question.** Does `maintain()` stay at rebuild parity over many batches with heavy churn and a topic shift, and does an
