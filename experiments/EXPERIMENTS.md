@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Entry-point replication with a comment-mask control (exploratory)
+
+**Question.** Does the map's advantage at finding changed code from a behaviour description hold on a second release window, and
+does it survive removing the code comments that each change added?
+
+**Setup.** Public pytest repository, windows 8.0.2 to 8.2.2 (fresh) and 8.2.2 to 8.3.3. Tasks were frozen before any map was built
+or masked, and rankings were hashed before truth was read. A broader identifier rule defined unanchored tasks. Masked copies of the
+snapshots and source removed comments and docstrings introduced by each task's commit, for both search and the map. Candidate pools
+were equal. Statistics are file-clustered and paired.
+
+**Result.** Over 24 unanchored tasks, the map's first pointer was the changed function 7 times against 3 for hybrid search
+(discordant 4-0; +16.7 points, clustered 95% CI +3.7 to +36.8; exact McNemar p = 0.125). With added comments masked it was 3 against
+0 (+12.5 points, CI 0 to +29.4). The advantage was largest where the description shared no identifier with the code. Counting only
+tasks with both the correct entry and a reached test, the map led 5 to 2 clean and 1 to 0 masked.
+
+**What we learned.** The entry-point advantage passed its preregistered exploratory threshold, but it is thin: four discordant
+pairs, mostly from the window already examined. It does not yet lower the cost of finishing a task, because a stale coverage table
+rarely leads from the right function to a test that verifies the behaviour. The next step repairs that hop before any wider
+replication or live-agent run.
+
+---
+
 ## 2026-12-12 — Finding the entry point from a behaviour description (exploratory)
 
 **Question.** When a task describes a behaviour change in plain language rather than naming code, which method finds the function
