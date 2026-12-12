@@ -11,6 +11,32 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Cost to completion with and without the map: first scripted test (exploratory)
+
+**Question.** Over repeated rounds, does a search harness finish multi-hop evidence tasks at lower total cost with the map than
+without it, counting map setup and the cost of the harness writing back what it learns?
+
+**Setup.** G4 Corpus P dev slice, 248 two-hop tasks (159 families), frozen hybrid recipe and frozen map snapshot, CPU only. Five
+scripted arms with equal search-call, open and byte ceilings: hybrid search alone; the map consulted every round; the map consulted
+only when search stalls; the map plus a source-grounded write-back notebook of co-occurring terms; and hybrid plus the same notebook.
+Caps of two, four and six rounds; tasks ordered one per family first, and repeated in reverse order with fresh state. Gold labels
+were used only for offline scoring. Pre-registered rule: at least 10% lower time or reading at matched completion, without the
+other getting worse, in both orders.
+
+**Result.** Fail. No map arm reached the hybrid's strict completion (82/248) at lower reading cost. At four rounds, consulting the
+map every round completed 75 sets (−2.8 points, 95% CI −9.3 to +3.3) while reading about 2.75× the tokens: each consultation
+returned about 1,970 tokens and replaced search pages costing far less. Consulting only on stalls completed 71 (−4.4 points, CI
+−8.2 to −0.8). The notebook showed no net benefit with or without the map; the map-plus-notebook result reversed with task order.
+Timing is unverified, so no wall-time claim is made.
+
+**What we learned.** In a scripted loop, the map must cost under about 550 tokens per consultation just to break even on reading,
+and even then it did not complete more sets. The map arm does take different routes: it completed 25 sets that hybrid missed and
+missed 32 that hybrid completed, so the two are complementary rather than redundant. The main caveat is that the scripted
+controller uses only pointers and terms from each response while paying for all of it. Whether an agent reading the free-form
+orientation finishes faster is untested; the next step is a natural discovery workload where search cannot stand in for the map.
+
+---
+
 ## 2026-12-12 — Where multi-hop evidence is lost: one-witness intervention (exploratory)
 
 **Question.** When the frozen eight-open hybrid search fails to find a complete evidence set, is the missing witness never
