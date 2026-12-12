@@ -11,6 +11,25 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Map lifecycle on a real code repository (feasibility)
+
+**Question.** Can the map build and incrementally maintain a snapshot over a changing public code repository, and what does each
+step cost? Repeated-use cost tests have to charge these steps.
+
+**Setup.** The public pytest repository at release tags 8.2.2 and 8.3.3 (source, tests, docs, changelog, config). Canonical map CLI,
+small encoder on CPU, core unchanged. Build at 8.2.2, maintain to 8.3.3, then one orientation call.
+
+**Result.** The build took 1,960 s for 6,493 units (1.7 GiB peak). Maintenance took 1,646 s and its unit changes reconciled exactly
+with the diff between the tags. The orientation call returned ten pointers, all verified by hash and span against 8.3.3, in the
+relevant code, tests and docs; of its 94.5 s, routing took 260 ms and the rest was loading.
+
+**What we learned.** The map works on code and stays consistent across a release, but its upkeep is coarse: edited files are
+re-encoded whole, so updates cost in proportion to changed bytes (86% of bytes changed, 84% of a build), and the snapshot keeps the
+previous generation (41 MB to 114 MB). Encoding dominates lifecycle cost, and a resident process would remove most of the
+orientation latency. These are the amortization costs a map has to recover over repeated sessions.
+
+---
+
 ## 2026-12-12 — Cost to completion against a stronger harness (exploratory)
 
 **Question.** Once the no-map harness forms each follow-up lookup from the first opened document, and the map's pointers are used
