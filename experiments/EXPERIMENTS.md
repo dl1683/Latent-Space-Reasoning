@@ -35,6 +35,13 @@ missed 32 that hybrid completed, so the two are complementary rather than redund
 controller uses only pointers and terms from each response while paying for all of it. Whether an agent reading the free-form
 orientation finishes faster is untested; the next step is a natural discovery workload where search cannot stand in for the map.
 
+**Addendum (reviewed): where the map arm loses.** Split by whether the question shares any normalized terms with its evidence, the
+map arm tied hybrid on ordinary tasks (70 vs 70 at four rounds) but lost on the 65 zero-overlap tasks (5 vs 12; −10.8 points,
+95% CI −22.2 to 0; at six rounds −13.8, CI −26.1 to −2.9). In every zero-overlap task that hybrid completed and the map arm did
+not, both arms had opened the same first witness; hybrid's follow-up search, seeded from that witness's text, then reached the
+second witness, and the map arm did not. The current map is a weaker route for the post-read hop on this panel; carrying what was
+just read into the next lookup is the specific capability to build.
+
 ---
 
 ## 2026-12-12 — Where multi-hop evidence is lost: one-witness intervention (exploratory)
