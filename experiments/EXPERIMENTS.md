@@ -11,6 +11,33 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — maintain() under heavy churn: 30 batches, topic shift, epoch rotation
+
+**Question.** Does `maintain()` stay at rebuild parity over many batches with heavy churn and a topic shift, and does an
+epoch rotation restore parity if it drifts?
+
+**Setup.** G4 Corpus P dev slice (1,536 files), frozen G4 recipe, CPU only. Thirty persisted fixed-epoch `maintain()` batches
+changed 768 source identities (708 replacements from a frozen topic-shift pool, raising one topic's share from 8% to 54%,
+plus 30 edits and 30 renames), never touching gold files, so all 248 tasks (159 families) were kept. At the end, a rotation
+branch and an independent fresh rebuild were compared with the maintained snapshot using real `orient()` calls under the
+frozen G4 eight-open policy. Pre-registered rule: degradation only if the upper 95% bound of maintained minus rebuilt is below
+−2 points; restoration tested only after degradation. Core code was not modified.
+
+**Result.** Non-inferior. Maintained 171/248 complete evidence sets versus 170/248 rebuilt (+0.4 points, 95% CI 0 to +1.2;
+one discordant task); zero-overlap recall tied at 40.8%. The rotation ran correctly but restoration did not apply, since no
+degradation occurred; at the end the snapshot itself recommended rotation (mean drift 0.119). All 30 deletion and 30 rename
+probes passed with no stale pointers. Warm `orient()` p95 and resident memory matched the rebuild (1.01× and 1.00×).
+Operationally, the 30 maintenance calls took 101 s versus 176 s for one rebuild (0.57×, missing the 0.25× hurdle), and the
+maintained index retained 138 MB on disk versus 11 MB for a rebuild, because superseded arrays are only pruned on later saves
+and retired rows are not compacted.
+
+**What we learned.** Retrieval quality from `maintain()` holds even after half the corpus changes. The costs that grow are
+disk retention and cumulative update time, so periodic compaction or rebuilds remain an operational need. Not shown:
+recall at intermediate checkpoints, recovery from real degradation, physical erasure, long-run disk bounds, or behaviour on
+the full corpus.
+
+---
+
 ## 2026-12-11 — Change-aware orient adapter (before/after change features)
 
 **Question.** After files change, does a change-aware orient adapter, a small ridge head fitted on before/after embedding-change
