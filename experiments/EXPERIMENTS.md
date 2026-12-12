@@ -11,6 +11,29 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — Cost to completion against a stronger harness (exploratory)
+
+**Question.** Once the no-map harness forms each follow-up lookup from the first opened document, and the map's pointers are used
+in the map's own order, does adding the map as a second route lower the cost of completing tasks?
+
+**Setup.** G4 Corpus P dev slice, 248 two-hop tasks, the same scripted cost harness and decision rule as the first cost test. Arms:
+the earlier pooled-reseed harness; the stronger harness; the stronger harness plus a second hybrid route; and the stronger harness
+plus the map in raw order with selective admission (at most one map pointer per round, only if new and within the map's top two).
+Caps of two, four and six rounds, both task orders; timing was valid in this run.
+
+**Result.** The stronger harness alone completed 106 of 248 strict evidence sets at four rounds versus 82 for the pooled harness
+(−9.7 points for the pooled harness, 95% CI −15.1 to −4.2; −15.4 on zero-overlap tasks), while reading about a third fewer tokens.
+Neither second route added anything on top of it: the map route rescued no task and lost one, and the second hybrid route rescued
+one and lost one. Every decision rule failed for both. Even granting the map's top two pointers as free extra reads would rescue
+only one of the stronger harness's misses.
+
+**What we learned.** On this anchored dev panel, the largest cost reduction today came from how the harness forms follow-up
+lookups, not from the map; against that competent harness the map has almost no incremental evidence to contribute, consistent
+with the map and hybrid search drawing on the same statistics for questions that name their anchors. Where persistent corpus
+knowledge could change that (unanchored discovery questions, repeated sessions, learned edits) is the next test.
+
+---
+
 ## 2026-12-12 — How the next lookup is formed: post-read routing (exploratory)
 
 **Question.** After the first round of a multi-hop search, does the second witness depend on what was already read, or on how the
