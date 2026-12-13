@@ -11,6 +11,27 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Routing configuration preflight on code
+
+**Question.** Earlier code probes ran the map with its default routing, not the configuration its documentation recommends. Does the
+recommended configuration change the picture, and how do both compare with commodity flat dense and keyword search?
+
+**Setup.** The 52 pytest development tasks and existing snapshots. Five routes produced twelve-pointer menus with a common source cap:
+the recommended configuration, the default, flat cosine over the same stored vectors and queries, keyword search over the same
+sanitized units, and a dense-plus-keyword fusion. Rankings were frozen before scoring, and the default reproduced the earlier ranking
+exactly.
+
+**Result.** All routes placed the changed function in the top two on 14 to 16 tasks. In the top twelve, the default reached it on 35
+tasks, flat dense on 30, the recommended configuration on 23 and keyword search on 21. Against the default, the recommended
+configuration lost 9 to 1 on unanchored tasks and 4 to 0 on anchored ones (-23 points, clustered 95% CI -36 to -13), and ran about 3.5
+times slower.
+
+**What we learned.** On code, the default route is the map's best configuration, and a configuration tuned for documents hurt. Earlier
+code results therefore stand. The default already reaches a correct file on 45 of 52 tasks, and most of its misses are within that file,
+so code structure is the next lever, not fusion tuning. Which recommended component hurts is untested.
+
+---
+
 ## 2026-12-13 — Orientation payload formats on a fixed menu (exploratory)
 
 **Question.** With the candidate menu held fixed, does the way orientation is presented change an agent's choice of what to open
