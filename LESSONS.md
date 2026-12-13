@@ -48,6 +48,11 @@ Statuses apply only to the stated scope. **New** rows capture assumptions requir
 - **M-DRIFT:** Three change batches matched rebuild recall at 66.5% complete-set and 40.8% zero-overlap; warm maintenance took 16.5 s versus 164.8 s for rebuild, with different pointer rankings. [M-DRIFT]
 - **C-ORIENT:** The change-aware ridge adapter trailed change-aware hybrid by 16.7 pp at matched time and by an inconclusive 1.7 pp at equal opens. [C-ORIENT]
 - **M-CHURN:** After 30 batches, maintained recall was 171/248 complete sets versus 170/248 rebuilt with tied 40.8% zero-overlap recall; cumulative time was 0.57× rebuild and retained disk was 138 MB versus 11 MB. [M-CHURN]
+- **Orientation payloads:** On 52 code development tasks, compact pointers and ordinary orientation each localized 30 targets within two opens, but only 31 menus contained the target at all, so candidate contents bound any presentation gain. [Payloads]
+- **Routing configuration:** On one code panel, default routing surfaced 35 of 52 targets within twelve pointers, against 30 for flat dense retrieval and 23 for the configuration documented as recommended. Validate routing per domain. [Routing]
+- **Coverage envelopes:** On a weak scripted docs menu, lexical coverage envelopes recovered five more target sources overall but increased opens by at least 26%; their strict stopping condition never fired. They behaved as a recall signal, not a stopping signal. [Envelopes]
+- **Maintenance reuse:** One release transition reused 3,576 of 5,892 otherwise re-encoded units and cut maintenance wall time by 61%, with identical pointers. Scaling across churn regimes is unmeasured. [Reuse]
+- **Citation frequency is not evidential support:** In one synthetic two-task trajectory, repeated co-citation reinforced an association both investigators had explicitly questioned. Keep qualifications separate from frequency and freshness. This shows a failure mode, not its prevalence.
 
 ## Reflection, 2026-12-12: what the record says
 
@@ -77,6 +82,8 @@ Encode-time context improved evidence reach in bounded probes. Structural cues a
 
 - **One folder, one branch, one source of truth.** Avoid scattered worktrees, cross-repo imports, external junctions and conflicting rulebooks.
 - **Tie review and implementation to object-level progress.** Keep code small and self-contained, and test whether the Atlas measurably improves a harness against strong controls.
+- **Freeze engineering and scientific acceptance criteria separately, before coding.** Passing implementation checks only establishes readiness to test a hypothesis: the coverage-envelope probe passed all of its implementation checks and failed its scientific gate.
+- **Bound the opportunity before building.** On the envelope probe's saved paired rows, a perfect hindsight choice between the two policies would have saved 3 of 331 opens. Compute such ceilings from existing trajectories before investing an engineering cycle.
 
 [G4]: experiments/EXPERIMENTS.md#2026-12-10--g4-atlas-first-vs-blind-lexical-vs-hybrid-search-on-multi-hop-qa-confirmatory
 [H1-lite]: experiments/EXPERIMENTS.md#2026-12-10--h1-lite-a-closed-form-multi-hop-operator-in-frozen-embedding-space
@@ -86,3 +93,7 @@ Encode-time context improved evidence reach in bounded probes. Structural cues a
 [M-DRIFT]: experiments/EXPERIMENTS.md#2026-12-11--maintain-incrementally-maintained-vs-freshly-rebuilt-snapshot
 [C-ORIENT]: experiments/EXPERIMENTS.md#2026-12-11--change-aware-orient-adapter-beforeafter-change-features
 [M-CHURN]: experiments/EXPERIMENTS.md#2026-12-12--maintain-under-heavy-churn-30-batches-topic-shift-epoch-rotation
+[Payloads]: experiments/EXPERIMENTS.md#2026-12-13--orientation-payload-formats-on-a-fixed-menu-exploratory
+[Routing]: experiments/EXPERIMENTS.md#2026-12-13--routing-configuration-preflight-on-code
+[Envelopes]: experiments/EXPERIMENTS.md#2026-12-13--coverage-envelopes-do-not-help-a-scripted-search-stop-sooner
+[Reuse]: experiments/EXPERIMENTS.md#2026-12-13--cheaper-upkeep-reuse-unchanged-vectors-in-maintain
