@@ -11,6 +11,32 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Bounding map-side changes from saved runs
+
+**Question.** Before building anything new, how much could three changes help, judged only from saved runs? (1) A stopping signal
+when the harness chooses its own open order. (2) Extra spans from files the default already reached. (3) A relation layer built
+from earlier version history (files that change together, shared names).
+
+**Setup.** No model inference. The definitions were frozen and hashed before computing, and inherited labels were spot-checked
+against their sources. Spent code development tasks and a scripted 248-task replay; diagnosis only, hindsight upper bounds.
+
+**Result (valid with caveats).**
+- **Stopping:** when the harness picked the order it usually hit on its first open, so a perfect stopper would save 26 opens:
+  11% of the saving available under strict rank order, below the 25% bar set in advance.
+- **Truthless menus:** these cost 40% of fixed-12 opens. The harness abstained on 5 of 21 of them and never on a menu that
+  contained the target.
+- **Within reached files:** a plain lexical search inside the right file recovered 7 of 10 and 5 of 7 right-file misses at four
+  spans. Without knowing which reached file was right, this fell to 1 of 10 and 1 of 7.
+- **Relation layer:** the best of 22 variants reached 3 to 5 of 10 wrong-file misses at 1.5 to 4.5 extra files per task, and none
+  on the second corpus.
+
+**What we learned.** The open-count stopping ceiling was mostly an artifact of scanning in rank order. The stronger map-side
+opportunity is identifying which already-reached file matters; recognising menus that lack the target comes second. Unmasked
+release text may inflate within-file recovery. The relation layer is parked until fresh cross-corpus evidence beats matched
+popularity controls.
+
+---
+
 ## 2026-12-13 — Reading the opened text to decide when to stop: invalid measurement
 
 **Question.** Can a small local reader of the opened span text recognise when the default's first pointers already contain the code
