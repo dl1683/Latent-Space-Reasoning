@@ -11,6 +11,26 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Orientation payload formats on a fixed menu (exploratory)
+
+**Question.** With the candidate menu held fixed, does the way orientation is presented change an agent's choice of what to open
+next? Does a compact account of what is represented and what remains unresolved help, and does misleading guidance get over-trusted?
+
+**Setup.** The 52 pytest development tasks. One orientation reply per task from the default routing configuration, frozen, giving the
+same ordered menu of twelve candidates to four payloads: the ordinary reply; a structured account of represented regions, unresolved
+items with observable reasons, and steer suggestions; the same with one deliberately false steer; and compact release-diff flags only.
+A tool-free consumer chose a candidate, saw it, then chose a second. 404 decisions, balanced randomized order.
+
+**Result.** Within two opens, the ordinary reply and the release-diff flags each localized the changed function on 30 tasks, the
+structured account on 28, and the misleading variant on 26 of 46. The flags used 36% as many input tokens as the ordinary reply. The
+false steer was followed on the same three tasks as the honest one, changing no outcome. Only 31 menus contained a correct function.
+
+**What we learned.** On a fixed menu, presentation barely moved decisions; what the menu contains bounds success. The structured
+account did not earn its place, so it was not advanced. Compact numbered pointers lose nothing here and cut input tokens by about
+two thirds, so later agent runs use them. Robustness to over-trust and the value of guidance during free search remain open.
+
+---
+
 ## 2026-12-12 — From entry point to verifying test (exploratory)
 
 **Question.** After the map finds a likely entry point, which policy best reaches a test that verifies it, and how does that compare
