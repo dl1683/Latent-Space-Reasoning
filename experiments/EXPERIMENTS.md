@@ -11,6 +11,25 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Cheaper upkeep: reuse unchanged vectors in maintain
+
+**Question.** Most of a new release is unchanged. Can maintain() skip re-encoding those units without changing what the map returns?
+
+**Setup.** Each unit's vector is keyed by a hash of its exact encoder input and a fingerprint of the encoder (checkpoint file digests,
+recipe, padding side). On a release transition, units whose key is already stored reuse their vector; only new or changed units are
+encoded. Reuse is limited to one fixed CPU encoder recipe, and older snapshots without a key table fall back to full encoding. We measured
+reuse off versus on, on one pytest release transition (8.2.2 to 8.3.3), in an isolated copy of the core on the same machine.
+
+**Result.** Maintain wall time fell from 1,846 s to 726 s (-61%), and CPU time by 63%. 2,316 units were encoded instead of 5,892 (3,576
+reused). Outputs matched: routing vectors agreed to an L2 distance of 6e-7, all six pointer lists were identical, and one int8 rounding
+flip explained a 0.003 sub-span score difference. After the reviewed patch was applied, the core suite gave 1,147 passed and 1 failure,
+a threading test that fails the same way on the code before the change.
+
+**What we learned.** Upkeep cost now scales with how much changed, not with corpus size, which counts directly toward cost per
+completion over many rounds. This is one transition timed once; the saving will vary with churn.
+
+---
+
 ## 2026-12-13 — Routing configuration preflight on code
 
 **Question.** Earlier code probes ran the map with its default routing, not the configuration its documentation recommends. Does the
