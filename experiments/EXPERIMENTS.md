@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-12 — From entry point to verifying test (exploratory)
+
+**Question.** After the map finds a likely entry point, which policy best reaches a test that verifies it, and how does that compare
+with searching the tests directly from the task text?
+
+**Setup.** The 52 development tasks and snapshots from the replication probe (pytest, two release windows), clean and with added
+comments masked. Each run opens two entries, then up to four tests from one of four policies: a stale coverage table, current-test
+search, their union, or the union plus static references. An entry-free arm searches the tests from the task text alone, with up to
+six opens. Entry histories and open sequences were hashed before scoring. The map arm used the default routing configuration, not the
+recommended one.
+
+**Result.** Current-test search was the best follow-up. Over 24 unanchored tasks, needing both the correct entry and a reached test, the
+map route succeeded 7 times against 4 for hybrid search (discordant 4-1, p = 0.375, clustered 95% CI -4.5 to +33.3 points); masked, 4
+against 1. Perfect entry selection would reach 14. Searching tests directly located a target test on 19 of 24 tasks, but it needs no
+correct implementation; with matched budgets and joint grading, its advantage largely disappears (7 for the map route against 5).
+
+**What we learned.** The step from entry to test is repaired well enough to keep, but the map's edge remains thin and was measured
+with a non-recommended configuration. Test-first navigation is a strong locator, so agents should be free to choose either
+direction. The next opportunity is routing from tests to implementation through reusable structural links.
+
+---
+
 ## 2026-12-12 — Entry-point replication with a comment-mask control (exploratory)
 
 **Question.** Does the map's advantage at finding changed code from a behaviour description hold on a second release window, and
