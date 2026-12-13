@@ -85,6 +85,8 @@ Encode-time context improved evidence reach in bounded probes. Structural cues a
 - **Tie review and implementation to object-level progress.** Keep code small and self-contained, and test whether the Atlas measurably improves a harness against strong controls.
 - **Freeze engineering and scientific acceptance criteria separately, before coding.** Passing implementation checks only establishes readiness to test a hypothesis: the coverage-envelope probe passed all of its implementation checks and failed its scientific gate.
 - **Bound the opportunity before building.** On the envelope probe's saved paired rows, a perfect hindsight choice between the two policies would have saved 3 of 331 opens. Compute such ceilings from existing trajectories before investing an engineering cycle.
+- **Make trial runs check the instrument, not just the code.** One stopping probe ran in full while the reader gave the same answer on every prompt: the two scored answers together held under 0.05% of its next-token probability, and the trial run had already shown constant outputs. Trial runs now block the full run on such validity checks. [Instrument]
+- **Before spending a fresh panel, measure lexical overlap and the cheapest competent control.** Report how much each question shares with its target after projection, and require headroom over plain lexical search on the same candidates before crediting a learned or latent component.
 
 [G4]: experiments/EXPERIMENTS.md#2026-12-10--g4-atlas-first-vs-blind-lexical-vs-hybrid-search-on-multi-hop-qa-confirmatory
 [H1-lite]: experiments/EXPERIMENTS.md#2026-12-10--h1-lite-a-closed-form-multi-hop-operator-in-frozen-embedding-space
@@ -98,3 +100,5 @@ Encode-time context improved evidence reach in bounded probes. Structural cues a
 [Routing]: experiments/EXPERIMENTS.md#2026-12-13--routing-configuration-preflight-on-code
 [Envelopes]: experiments/EXPERIMENTS.md#2026-12-13--coverage-envelopes-do-not-help-a-scripted-search-stop-sooner
 [Reuse]: experiments/EXPERIMENTS.md#2026-12-13--cheaper-upkeep-reuse-unchanged-vectors-in-maintain
+[Stopping ceiling]: experiments/EXPERIMENTS.md#2026-12-12--cost-to-completion-against-a-stronger-harness-exploratory
+[Instrument]: experiments/EXPERIMENTS.md#2026-12-13--reading-the-opened-text-to-decide-when-to-stop-invalid-measurement
