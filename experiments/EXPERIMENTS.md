@@ -11,6 +11,25 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Reading the opened text to decide when to stop: invalid measurement
+
+**Question.** Can a small local reader of the opened span text recognise when the default's first pointers already contain the code
+target, so a harness could stop early without losing hits?
+
+**Setup.** A frozen design and a decision tree registered before any result, in which an engineering failure overrides every outcome.
+The reader judged the default's first 1, 2, 6 and 12 spans on 52 spent and 30 second-domain code development tasks, against a
+swapped-content control. Outputs were frozen and hashed before truth was read.
+
+**Result.** Invalid, because of an answer-token mismatch. The reader answered yes on every prompt: the two scored answers were tokens it
+did not expect at that position (together at most 0.044% of its next-token probability), so the rule compared two near-zero
+probabilities. The trial run had already shown constant outputs. The frozen scores are preserved for audit but say nothing about
+content-based stopping.
+
+**What we learned.** Trial runs must check that the instrument works, not just that the code runs, and block the full run when it does
+not. A fresh protocol changes only the answer format and adds that gate.
+
+---
+
 ## 2026-12-13 — The plain dense tail does not transfer to fresh code tasks
 
 **Question.** Does the exploratory lead (a tail of four plain dense pointers adds code recall) hold on fresh tasks from another public
