@@ -25,8 +25,10 @@ reused). Outputs matched: routing vectors agreed to an L2 distance of 6e-7, all 
 flip explained a 0.003 sub-span score difference. After the reviewed patch was applied, the core suite gave 1,147 passed and 1 failure,
 a threading test that fails the same way on the code before the change.
 
-**What we learned.** Upkeep cost now scales with how much changed, not with corpus size, which counts directly toward cost per
-completion over many rounds. This is one transition timed once; the saving will vary with churn.
+**What we learned.** On this release transition, reusing unchanged vectors cut maintenance wall time by 61%. Encoder work now depends
+on reuse misses among edited sources, while other maintenance steps still depend on snapshot size. The saving across corpus sizes and
+churn rates is unmeasured; this is one transition timed once. A review after merge found that the reuse key did not capture ambient
+reduced-precision settings in a caller's process; a fail-closed fix is in review.
 
 ---
 
