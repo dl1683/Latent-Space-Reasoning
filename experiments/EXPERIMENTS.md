@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Picking the right reached file from what the harness opened: dev gate fails
+
+**Question.** Given the pointers a harness has already opened and verified, can the map pick which reached file matters and
+return the missed evidence inside it?
+
+**Setup.** An orient extension in an isolated copy that ranks the reached files using the snapshot's existing scores for the
+question and the opened spans, then returns up to four new spans from the winning file. Its engineering checks were frozen before
+coding and all pass. A go/no-go line and a decision tree were registered before any output. It ran on 17 previously used cases
+where the default reached a relevant file but missed the evidence: mechanism diagnosis only.
+
+**Result (valid with caveats).** No-go. The extension picked the right file in 2 of 10 and 2 of 7 cases (needed 5 and 4), and
+recovered the evidence in 2 of 10 and 1 of 7 (needed 4 and 3). A plain lexical search over the same reached files, using the
+question and the opened text, picked 1 of 10 and 0 of 7 and recovered none. Knowing the right file in hindsight recovers 7 of 10
+and 5 of 7.
+
+**What we learned.** Choosing among reached files is the binding failure: neither the current representation nor lexical
+search on the opened text identifies the right one. This diagnostic does not establish a general retrieval advantage or measure
+whole-corpus discovery. As registered, the fresh panel stays unspent and the next step is a saved-data ceiling for reusing
+verified evidence across revisions.
+
+---
+
 ## 2026-12-13 — Reading the opened text to decide when to stop: repaired run fails
 
 **Question.** With the answer interface repaired, can a small local reader of the opened code spans recognise when the default's
