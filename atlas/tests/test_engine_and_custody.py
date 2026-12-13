@@ -7482,3 +7482,358 @@ class Commit3cV4IntegrityTests(unittest.TestCase):
         atlas.maintain(add_or_edit_sources=[("new.txt", b"fresh ledger record for beta_1\n")], rotate_epoch=True)
         np.testing.assert_array_equal(view._Zb[: view._n], z_before)  # the frozen view never moved
         self.assertTrue(atlas.orient("ledger beta_1", k=3).pointers)
+
+
+# --------------------------------------------------------------------------- content-addressed encoder reuse
+from contextlib import contextmanager  # noqa: E402
+import json as _json  # noqa: E402
+import random as _random  # noqa: E402
+
+from atlas import snapshot as _snap_mod  # noqa: E402
+from atlas.chunk import chunk_bytes as _chunk_bytes  # noqa: E402
+
+_R_WORDS = ("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda omicron sigma tau upsilon "
+            "ledger vault routing quota refund telemetry").split()
+
+
+def _r_para(tag: str, n: int = 55) -> str:
+    rng = _random.Random(tag)
+    return " ".join(rng.choice(_R_WORDS) for _ in range(n)) + f" ({tag})."
+
+
+def _r_doc(name: str, k: int = 8) -> bytes:
+    return "\n\n".join(_r_para(f"{name}-{i}") for i in range(k)).encode()
+
+
+def _r_sources() -> list[tuple[str, bytes]]:
+    return [(f"src/{n}.txt", _r_doc(n)) for n in ("alpha", "beta", "gamma", "delta")]
+
+
+class _Counting:
+    """Count encode_units inputs on one encoder instance (its exact type, hence its reuse eligibility, is kept)."""
+
+    def __init__(self, enc: HashingEncoder) -> None:
+        self.enc, self.calls = enc, []
+        orig = enc.encode_units
+
+        def counted(texts, **kw):
+            self.calls.append(len(texts))
+            return orig(texts, **kw)
+
+        enc.encode_units = counted  # instance attribute: type(enc) stays HashingEncoder
+
+    @property
+    def encoded(self) -> int:
+        return sum(self.calls)
+
+
+@contextmanager
+def _lookup(enabled: bool):
+    with patch.object(_snap_mod, "_REUSE_LOOKUP", enabled):
+        yield
+
+
+def _units_of(sources: list[tuple[str, bytes]], tv: int = 3) -> list:
+    out = []
+    for sid, data in sources:
+        out.extend(_snap_mod._sanitized_units(_chunk_bytes(sid, data), data, tv))
+    return out
+
+
+def _full_state(snap: AtlasSnapshot) -> tuple:
+    """Everything a maintained snapshot exposes (columns, pointers, bindings, provenance, moments)."""
+    moments = _moment_state(snap)
+    if moments is not None:
+        moments = (sorted(moments["paths"].items()), sorted(moments["contributions"].items()),
+                   {b: (None if s is None else (np.asarray(s[0]).tobytes(), np.asarray(s[1]).tobytes(), s[2]))
+                    for b, s in moments["blocks"].items()})
+    return (
+        _view_digest(snap),
+        [snap._pointer_at(u).binding_sha256 for u in range(snap._n)],
+        _json.dumps(snap.source_census, sort_keys=True, default=list),
+        list(map(list, snap.retired_occurrences)), snap.next_occurrence_id,
+        sorted(snap._active_line_hashes.items()),
+        moments,
+    )
+
+
+class EncoderReuseTests(unittest.TestCase):
+    """Maintain with reuse must equal maintain without reuse bit for bit (hashing encoder)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        gc.collect()
+        self._tmp.cleanup()
+
+    def _twins(self, sources=None, **kw):
+        sources = _r_sources() if sources is None else sources
+        a = AtlasSnapshot.build_from_sources(sources, HashingEncoder(dim=64), **kw)
+        b = AtlasSnapshot.build_from_sources(sources, HashingEncoder(dim=64), **kw)
+        return a, b
+
+    def _step(self, on: AtlasSnapshot, off: AtlasSnapshot, **maintain_kw) -> tuple[int, int]:
+        """Apply one maintain to both twins (reuse on / lookup off); return (encoded_on, encoded_off)."""
+        enc_on, enc_off = _Counting(HashingEncoder(dim=64)), _Counting(HashingEncoder(dim=64))
+        with _lookup(True):
+            on.maintain(encoder=enc_on.enc, **maintain_kw)
+        with _lookup(False):
+            off.maintain(encoder=enc_off.enc, **maintain_kw)
+        self.assertEqual(_full_state(on), _full_state(off))
+        self.assertTrue(np.array_equal(on._reuse_keys, off._reuse_keys))
+        return enc_on.encoded, enc_off.encoded
+
+    def _expected_hits(self, snap: AtlasSnapshot, sid: str, data: bytes) -> int:
+        """Independent oracle: new units whose (source, raw sha, sanitized text) an active row already had."""
+        old = {(u.source_id, u.sha256, u.text) for s in snap.source_to_units for u in
+               _units_of([(s, self._bytes[s])]) if s == sid}
+        return sum((u.source_id, u.sha256, u.text) in old for u in _units_of([(sid, data)]))
+
+    def test_moved_and_duplicated_chunks_reuse_bit_identically(self) -> None:
+        on, off = self._twins()
+        self._bytes = dict(_r_sources())
+        paras = self._bytes["src/beta.txt"].decode().split("\n\n")
+        moved = "\n\n".join([paras[5], paras[0], paras[0], "a brand new paragraph about quota drift"] + paras[1:5] + paras[6:])
+        new = moved.encode()
+        want_hits = self._expected_hits(on, "src/beta.txt", new)
+        n_new = len(_units_of([("src/beta.txt", new)]))
+        self.assertGreater(want_hits, 0)
+        self.assertLess(want_hits, n_new)
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/beta.txt", new)])
+        self.assertEqual(enc_off, n_new)
+        self.assertEqual(enc_on, n_new - want_hits)
+        self.assertEqual(on._reuse_keys.shape, (on._n_active, 32))
+
+    def test_all_hit_batch_never_calls_encoder_but_appends_fresh_units(self) -> None:
+        on, off = self._twins()
+        data = dict(_r_sources())["src/gamma.txt"]
+        old_uids = list(on.source_to_units["src/gamma.txt"])
+        v0 = on.data_version
+        enc = HashingEncoder(dim=64)
+        enc.encode_units = lambda *a, **k: self.fail("encoder called on an all-hit batch")
+        on.maintain(add_or_edit_sources=[("src/gamma.txt", data)], encoder=enc)
+        with _lookup(False):
+            off.maintain(add_or_edit_sources=[("src/gamma.txt", data)], encoder=HashingEncoder(dim=64))
+        self.assertEqual(_full_state(on), _full_state(off))
+        new_uids = on.source_to_units["src/gamma.txt"]
+        self.assertEqual(len(new_uids), len(old_uids))
+        self.assertTrue(min(new_uids) > max(old_uids))  # fresh UIDs and pointers, hits included
+        self.assertFalse(any(on._is_active(u) for u in old_uids))
+        self.assertEqual(on.data_version, v0 + 1)
+        self.assertEqual({on._pointer_at(u).data_version for u in new_uids}, {v0 + 1})
+        for u_old, u_new in zip(old_uids, new_uids):  # vectors copied verbatim, never renormalized
+            np.testing.assert_array_equal(on._X[u_new], on._X[u_old])
+            a, b = int(on._mv_off[u_old]), int(on._mv_off[u_old + 1])
+            c, d = int(on._mv_off[u_new]), int(on._mv_off[u_new + 1])
+            np.testing.assert_array_equal(on._mvq[c:d], on._mvq[a:b])
+            np.testing.assert_array_equal(on._mvs[c:d], on._mvs[a:b])
+
+    def test_rename_reuses_nothing(self) -> None:
+        on, off = self._twins()
+        data = dict(_r_sources())["src/alpha.txt"]
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/renamed.txt", data)],
+                                     withdraw_sources=["src/alpha.txt"])
+        self.assertEqual(enc_on, enc_off)
+        self.assertEqual(enc_on, len(_units_of([("src/renamed.txt", data)])))
+
+    def test_cross_boundary_redaction_change_is_a_miss(self) -> None:
+        rng = _random.Random(1)
+        head = (" ".join(rng.choice(_R_WORDS[:10]) for _ in range(120)) + "\n").encode()
+        tok = "_".join(rng.choice(_R_WORDS[:10]) for _ in range(300))
+        v1 = head + ("plain_" + tok).encode() + b"\n" + head
+        v2 = head + ("ghp_a_" + tok).encode() + b"\n" + head  # a token prefix redacts every later chunk of it
+        u1, u2 = _units_of([("f.txt", v1)]), _units_of([("f.txt", v2)])
+        same_raw_diff_text = [i for i, (a, b) in enumerate(zip(u1, u2))
+                              if a.sha256 == b.sha256 and a.byte_start == b.byte_start and a.text != b.text]
+        self.assertTrue(same_raw_diff_text, "premise: an unchanged raw chunk whose sanitized view changed")
+        on, off = self._twins([("f.txt", v1), ("g.txt", _r_doc("g"))])
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("f.txt", v2)])
+        identical = sum(a.sha256 == b.sha256 and a.text == b.text for a, b in zip(u1, u2))
+        self.assertEqual(enc_off, len(u2))
+        self.assertEqual(enc_on, len(u2) - identical)
+        self.assertGreater(identical, 0)
+
+    def test_changed_configuration_reuses_nothing(self) -> None:
+        data = dict(_r_sources())["src/delta.txt"] + b"\n\nappended tail paragraph"
+        on, off = self._twins()
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/delta.txt", data)], max_subspans=2)
+        self.assertEqual(enc_on, enc_off)
+        on, off = self._twins()
+        with patch.object(_snap_mod, "_encoder_fingerprint", lambda enc: "another-encoder-recipe"):
+            enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/delta.txt", data)])
+        self.assertEqual(enc_on, enc_off)
+
+    def test_withdrawal_then_readdition_reuses_nothing(self) -> None:
+        on, off = self._twins()
+        data = dict(_r_sources())["src/beta.txt"]
+        self._step(on, off, withdraw_sources=["src/beta.txt"])
+        self.assertEqual(on._reuse_keys.shape, (on._n_active, 32))
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/beta.txt", data)])
+        self.assertEqual(enc_on, enc_off)
+        self.assertEqual(enc_on, len(_units_of([("src/beta.txt", data)])))
+
+    def test_rotation_with_hits(self) -> None:
+        on, off = self._twins()
+        data = dict(_r_sources())["src/alpha.txt"] + b"\n\nrotation tail paragraph"
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/alpha.txt", data)], rotate_epoch=True)
+        self.assertLess(enc_on, enc_off)
+        self.assertEqual(on.epoch_id, 2)
+
+    def test_chained_maintains_with_save_and_mmap_reload_stay_aligned(self) -> None:
+        src = dict(_r_sources())
+        on, off = self._twins()
+        d_on, d_off = self.tmp / "on", self.tmp / "off"
+        steps = [
+            dict(add_or_edit_sources=[("src/alpha.txt", src["src/alpha.txt"] + b"\n\nedit one")],
+                 withdraw_sources=["src/gamma.txt"]),
+            dict(add_or_edit_sources=[("src/beta.txt", b"\n\n".join(src["src/beta.txt"].split(b"\n\n")[::-1]))]),
+            dict(add_or_edit_sources=[("src/gamma.txt", src["src/gamma.txt"])], withdraw_sources=["src/delta.txt"]),
+            dict(add_or_edit_sources=[("src/alpha.txt", src["src/alpha.txt"])], rotate_epoch=True),
+        ]
+        current = dict(src)
+        total_on = total_off = 0
+        for i, kw in enumerate(steps):
+            e_on, e_off = self._step(on, off, **kw)
+            total_on, total_off = total_on + e_on, total_off + e_off
+            for sid in kw.get("withdraw_sources", ()):
+                current.pop(sid)
+            current.update(dict(kw.get("add_or_edit_sources", ())))
+            # Independent oracle: the table equals keys recomputed from scratch for every active pointer.
+            fresh = AtlasSnapshot.build_from_sources(sorted(current.items()), HashingEncoder(dim=64))
+            want = {(p.source_id, p.byte_start, p.byte_end): fresh._reuse_keys[j].tobytes()
+                    for j, p in enumerate(fresh._pointer_at(u) for u in sorted(fresh.active_ids))}
+            got = {(p.source_id, p.byte_start, p.byte_end): on._reuse_keys[j].tobytes()
+                   for j, p in enumerate(on._pointer_at(u) for u in sorted(on.active_ids))}
+            self.assertEqual(got, want, f"step {i}")
+            if i in (1, 2):
+                on.save(d_on)
+                off.save(d_off)
+                on, off = AtlasSnapshot.load(d_on, mmap=True), AtlasSnapshot.load(d_off, mmap=True)
+                self.assertIsNotNone(on._reuse_keys)
+                self.assertEqual(_full_state(on), _full_state(off))
+        self.assertLess(total_on, total_off)
+
+    def test_legacy_or_invalid_tables_disable_reuse(self) -> None:
+        data = dict(_r_sources())["src/alpha.txt"] + b"\n\nlegacy tail"
+        n_new = len(_units_of([("src/alpha.txt", data)]))
+        mutations = {
+            "missing_meta": lambda d, m: m.pop("reuse_keys"),
+            "bad_checksum": lambda d, m: m["reuse_keys"].update(sha256="0" * 64),
+            "wrong_rows": lambda d, m: m["reuse_keys"].update(rows=m["reuse_keys"]["rows"] + 1),
+            "missing_file": lambda d, m: (d / m["arrays_dir"] / "reuse_keys.npy").unlink(),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name):
+                on, off = self._twins()
+                d_on, d_off = self.tmp / f"{name}_on", self.tmp / f"{name}_off"
+                on.save(d_on)
+                off.save(d_off)
+                for d in (d_on, d_off):
+                    m = _json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertIn("reuse_keys", m)
+                    mutate(d, m)
+                    (d / "manifest.json").write_text(_json.dumps(m), encoding="utf-8")
+                on, off = AtlasSnapshot.load(d_on), AtlasSnapshot.load(d_off)
+                self.assertIsNone(on._reuse_keys)
+                enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/alpha.txt", data)])
+                self.assertEqual((enc_on, enc_off), (n_new, n_new))
+                self.assertIsNone(on._reuse_keys)  # stays disabled: no partial table is ever minted
+                on.save(d_on)
+                self.assertNotIn("reuse_keys", _json.loads((d_on / "manifest.json").read_text(encoding="utf-8")))
+
+    def test_malformed_key_files_fall_back_to_full_encoding(self) -> None:
+        data = dict(_r_sources())["src/alpha.txt"] + b"\n\nmalformed tail"
+        n_new = len(_units_of([("src/alpha.txt", data)]))
+
+        def npz(path: Path) -> None:  # a real NumPy container, but an archive instead of an array
+            keys = np.load(path)
+            with open(path, "wb") as fh:
+                np.savez(fh, keys=keys)
+
+        corruptions = {
+            "empty": lambda f: f.write_bytes(b""),
+            "truncated": lambda f: f.write_bytes(f.read_bytes()[: len(f.read_bytes()) // 2]),
+            "header_only": lambda f: f.write_bytes(f.read_bytes()[:128]),
+            "wrong_container": npz,
+            "pickled_object": lambda f: np.save(f, np.array([{"k": 1}], dtype=object), allow_pickle=True),
+            "wrong_dtype": lambda f: np.save(f, np.load(f).astype(np.int16)),
+        }
+        for name, corrupt in corruptions.items():
+            with self.subTest(name):
+                on, off = self._twins()
+                d_on, d_off = self.tmp / f"bad_{name}_on", self.tmp / f"bad_{name}_off"
+                on.save(d_on)
+                off.save(d_off)
+                for d in (d_on, d_off):
+                    m = _json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                    corrupt(d / m["arrays_dir"] / "reuse_keys.npy")
+                on, off = AtlasSnapshot.load(d_on), AtlasSnapshot.load(d_off)  # authoritative columns still load
+                self.assertIsNone(on._reuse_keys)
+                enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/alpha.txt", data)])
+                self.assertEqual((enc_on, enc_off), (n_new, n_new))
+
+    def test_precomputed_int8_and_unsupported_encoders_never_reuse(self) -> None:
+        srcs = _r_sources()
+        units = _units_of(srcs)
+        enc = HashingEncoder(dim=64)
+        r, mv = enc.encode_units([u.text for u in units])
+        self.assertIsNone(AtlasSnapshot.build_from_precomputed(units, r, mv, redacted_text_provenance=True,
+                                                               tokenizer_version=3)._reuse_keys)
+        q8 = AtlasSnapshot.build_from_sources(srcs, HashingEncoder(dim=64), dense_storage="int8")
+        self.assertIsNone(q8._reuse_keys)
+
+        class Sub(HashingEncoder):
+            pass
+
+        snap = AtlasSnapshot.build_from_sources(srcs, Sub(dim=64))
+        self.assertIsNone(snap._reuse_keys)
+        on, off = self._twins()
+        sub = _Counting(Sub(dim=64))
+        data = dict(srcs)["src/beta.txt"]
+        on.maintain(add_or_edit_sources=[("src/beta.txt", data)], encoder=sub.enc)
+        self.assertEqual(sub.encoded, len(_units_of([("src/beta.txt", data)])))
+        self.assertIsNone(on._reuse_keys)
+        with _lookup(False):
+            off.maintain(add_or_edit_sources=[("src/beta.txt", data)], encoder=Sub(dim=64))
+        self.assertEqual(_full_state(on), _full_state(off))
+
+    def test_withheld_paths_get_no_key_and_never_reuse(self) -> None:
+        secret = "ghp_x/notes.txt"
+        self.assertTrue(_snap_mod.is_withheld_path(secret))
+        srcs = _r_sources() + [(secret, _r_doc("secret"))]
+        on, off = self._twins(srcs)
+        rows = [on._reuse_keys[j] for j, u in enumerate(sorted(on.active_ids))
+                if on._pointer_at(u).source_id == secret]
+        self.assertTrue(rows and not any(r.any() for r in rows))
+        enc_on, enc_off = self._step(on, off, add_or_edit_sources=[(secret, dict(srcs)[secret])])
+        self.assertEqual(enc_on, enc_off)
+
+    def test_injected_commit_failure_keeps_disk_and_live_table(self) -> None:
+        d = self.tmp / "atlas"
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_r_sources(), enc), enc)
+        atlas.save(d)
+        manifest_before = (d / "manifest.json").read_bytes()
+        keys_before = atlas.snapshot._reuse_keys
+        data = dict(_r_sources())["src/beta.txt"] + b"\n\ncommit failure tail"
+
+        def boom() -> None:
+            raise RuntimeError("injected commit failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            atlas.maintain(add_or_edit_sources=[("src/beta.txt", data)], persist_dir=d, before_commit=boom)
+        self.assertEqual((d / "manifest.json").read_bytes(), manifest_before)
+        self.assertIs(atlas.snapshot._reuse_keys, keys_before)
+        counting = _Counting(enc)
+        atlas.maintain(add_or_edit_sources=[("src/beta.txt", data)], persist_dir=d)
+        n_new = len(_units_of([("src/beta.txt", data)]))
+        self.assertLess(counting.encoded, n_new)
+        twin = AtlasSnapshot.build_from_sources(_r_sources(), HashingEncoder(dim=64))
+        with _lookup(False):
+            twin.maintain(add_or_edit_sources=[("src/beta.txt", data)], encoder=HashingEncoder(dim=64))
+        twin.save(self.tmp / "twin")
+        reloaded, twin = AtlasSnapshot.load(d), AtlasSnapshot.load(self.tmp / "twin")
+        self.assertEqual(_full_state(reloaded), _full_state(twin))
+        self.assertTrue(np.array_equal(reloaded._reuse_keys, twin._reuse_keys))

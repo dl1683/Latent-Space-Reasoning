@@ -51,7 +51,7 @@ from .chunk import (
     redact_source_bytes_v3,
     tokenize_generic,
 )
-from .embed import Encoder, validate_encoder_for_snapshot
+from .embed import Encoder, _encoder_fingerprint, validate_encoder_for_snapshot
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
 from .wsp import fit_shrinkage_whitener
@@ -116,6 +116,47 @@ def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: i
         paths = {sid: redact_path_v3(sid) for sid in dict.fromkeys(u.source_id for u in units)}  # once per source
         return [f"{paths[u.source_id]}\n{u.text}" for u in units]
     return [f"{u.source_id}\n{u.text}" for u in units]
+
+
+# Content-addressed encoder reuse: a generation-local key per active unit (uint8 [n_active, 32], ordered
+# by active unit id). An all-zero row means "no key" (withheld path) and never matches.
+_REUSE_SCHEMA_VERSION = 1
+_SUBSPAN_ALGORITHM_VERSION = 1
+_REUSE_KEY_BYTES = 32
+_REUSE_LOOKUP = True  # False: keys are still computed and persisted, but every unit is re-encoded
+
+
+def _reuse_key(
+    source_id: str, raw_sha256: str, encoder_text: str, fingerprint: str,
+    tokenizer_version: int, include_source_context: bool, max_subspans: int,
+) -> bytes:
+    """SHA256 over a length-delimited canonical encoding of everything a unit's vectors depend on."""
+    h = hashlib.sha256()
+    for field in (
+        str(_REUSE_SCHEMA_VERSION), source_id, raw_sha256,
+        hashlib.sha256(encoder_text.encode("utf-8", "surrogatepass")).hexdigest(),
+        fingerprint, str(int(tokenizer_version)), "1" if include_source_context else "0",
+        str(int(max_subspans)), str(_SUBSPAN_ALGORITHM_VERSION),
+    ):
+        b = field.encode("utf-8", "surrogatepass")
+        h.update(len(b).to_bytes(8, "big"))
+        h.update(b)
+    return h.digest()
+
+
+def _unit_reuse_keys(
+    units: Sequence[RawUnit], texts: Sequence[str], fingerprint: str,
+    tokenizer_version: int, include_source_context: bool, max_subspans: int,
+) -> np.ndarray:
+    """Read-only uint8 [len(units), 32] key rows; withheld paths get the all-zero "no key" row."""
+    out = np.zeros((len(units), _REUSE_KEY_BYTES), dtype=np.uint8)
+    for i, (u, t) in enumerate(zip(units, texts)):
+        if not is_withheld_path(u.source_id):
+            out[i] = np.frombuffer(_reuse_key(
+                u.source_id, u.sha256, t, fingerprint, tokenizer_version, include_source_context, max_subspans,
+            ), dtype=np.uint8)
+    out.setflags(write=False)
+    return out
 
 
 _TRASH_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -1201,6 +1242,12 @@ class AtlasSnapshot:
         self._vocab_lookup: dict[str, int] = {}
 
         self.source_to_units: dict[str, list[int]] = defaultdict(list)
+        # Encoder-reuse keys of the active units in unit-id order (immutable; replaced, never mutated).
+        # None disables reuse: INT8 dense storage, legacy or precomputed rows, unsupported encoders.
+        self._reuse_keys: np.ndarray | None = None
+        if self.dense_storage == "fp32":
+            self._reuse_keys = np.zeros((0, _REUSE_KEY_BYTES), dtype=np.uint8)
+            self._reuse_keys.setflags(write=False)
 
         # Active-only source provenance (V3b). Withdrawal removes a source's census entry and
         # line fingerprints outright; retirements keep only keyless [occurrence_id, retired_at_v].
@@ -2261,11 +2308,16 @@ class AtlasSnapshot:
                 tv,
             ))
         use_ctx = bool(kwargs.get("include_source_context", True))
-        routing, multivecs = encoder.encode_units(_encoder_texts(raw_units, use_ctx, tv), max_subspans=max_subspans)
+        texts = _encoder_texts(raw_units, use_ctx, tv)
+        # Bound BEFORE encoding: the weights that load next must be exactly the fingerprinted checkpoint.
+        fp = None if kwargs.get("dense_storage", "fp32") == "int8" else _encoder_fingerprint(encoder)
+        routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
         snap = cls.build_from_precomputed(
             raw_units, routing, multivecs, encoder_id=encoder.model_id,
             redacted_text_provenance=tv >= TOKENIZER_VERSION_V3, **{**kwargs, "include_source_context": use_ctx},
         )
+        if fp is not None and not snap._is_q8:  # every unit is active, in unit-id order
+            snap._reuse_keys = _unit_reuse_keys(raw_units, texts, fp, tv, use_ctx, max_subspans)
         # Raw bytes are known here: replace the untracked backfill with tracked entries.
         units_per_source = Counter(u.source_id for u in raw_units)
         snap.source_census, snap._active_line_hashes, snap.next_occurrence_id = {}, {}, 1
@@ -2313,6 +2365,7 @@ class AtlasSnapshot:
         # Precomputed vectors have caller-defined encoding policy; default False unless explicitly opted in.
         kwargs.setdefault("include_source_context", False)
         snap = cls(dim=d, encoder_id=encoder_id, **kwargs)
+        snap._reuse_keys = None  # caller-encoded vectors carry no verified encoder inputs
         snap.epoch_id = 1
         snap.data_version = 1
         snap.epoch_unit_count = n
@@ -2564,6 +2617,14 @@ class AtlasSnapshot:
             staged_mv_quant: list[tuple[np.ndarray, np.ndarray]] = []
             staged_toks: list[tuple[str, ...]] = []
             staged_q8: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+            # Reuse index over the previously active rows, captured before any withdrawal.
+            prev_keys = self.__dict__.get("_reuse_keys")
+            prev_active = np.flatnonzero(self._active[: self._n])
+            keys_valid = (
+                prev_keys is not None and not self._is_q8
+                and prev_keys.shape == (prev_active.shape[0], _REUSE_KEY_BYTES)
+            )
+            staged_keys: np.ndarray | None = None
             if add_or_edit_sources:
                 assert encoder is not None
                 tv = self.tokenizer_version
@@ -2577,16 +2638,40 @@ class AtlasSnapshot:
                         tv,
                     ))
                 if staged_new_units:
-                    routing, multivecs = encoder.encode_units(
-                        _encoder_texts(staged_new_units, self.include_source_context, tv),
-                        max_subspans=max_subspans,
-                    )
-                    if len(routing) != len(staged_new_units) or len(multivecs) != len(staged_new_units):
-                        raise ValueError("encoder returned mismatched unit vector counts")
-                    norms = np.maximum(
-                        np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
-                    )
-                    staged_X_new = (routing / norms).astype(np.float32)
+                    texts = _encoder_texts(staged_new_units, self.include_source_context, tv)
+                    fp = _encoder_fingerprint(encoder) if keys_valid else None
+                    hits: dict[int, int] = {}  # staged index -> previously active unit id
+                    if fp is not None:
+                        staged_keys = _unit_reuse_keys(
+                            staged_new_units, texts, fp, tv, self.include_source_context, max_subspans,
+                        )
+                        if _REUSE_LOOKUP and prev_active.shape[0]:
+                            assert prev_keys is not None
+                            nz = np.flatnonzero(prev_keys.any(axis=1))
+                            index = {prev_keys[j].tobytes(): int(prev_active[j]) for j in nz.tolist()}
+                            for i, k in enumerate(staged_keys):
+                                uid = index.get(k.tobytes()) if k.any() else None
+                                if uid is not None:
+                                    hits[i] = uid
+                    misses = [i for i in range(len(staged_new_units)) if i not in hits]
+                    staged_X_new = np.empty((len(staged_new_units), self.dim), dtype=np.float32)
+                    staged_mv_quant = [None] * len(staged_new_units)  # type: ignore[list-item]
+                    if misses:
+                        routing, multivecs = encoder.encode_units(
+                            [texts[i] for i in misses], max_subspans=max_subspans,
+                        )
+                        if len(routing) != len(misses) or len(multivecs) != len(misses):
+                            raise ValueError("encoder returned mismatched unit vector counts")
+                        norms = np.maximum(
+                            np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
+                        )
+                        staged_X_new[misses] = (routing / norms).astype(np.float32)
+                        for j, i in enumerate(misses):
+                            staged_mv_quant[i] = quantize_multivec(multivecs[j])
+                    for i, uid in hits.items():  # stored normalized rows and quantized codes, verbatim
+                        a, b = int(self._mv_off[uid]), int(self._mv_off[uid + 1])
+                        staged_X_new[i] = self._X[uid]
+                        staged_mv_quant[i] = (np.array(self._mvq[a:b]), np.array(self._mvs[a:b]))
                     if self._is_q8:
                         # Stage the canonical codes: centering, the live sum and storage all use X_hat.
                         xq, xi = quantize_unit_int8(staged_X_new)
@@ -2596,7 +2681,6 @@ class AtlasSnapshot:
                         staged_Z_new = staged_X_new  # unused placeholder (rows come from staged_q8)
                     else:
                         staged_Z_new = self.center_matrix(staged_X_new)
-                    staged_mv_quant = [quantize_multivec(mv) for mv in multivecs]
                     staged_toks = [
                         tuple(tokenize_generic(u.text, version=self.tokenizer_version)) for u in staged_new_units
                     ]
@@ -2726,6 +2810,18 @@ class AtlasSnapshot:
             # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
             if rotate_epoch:
                 self._rotate_epoch_locked(bump_version=self.data_version == v_start)
+
+            # 6. Replace the reuse-key table: surviving rows (unit-id order) + fresh rows of appended units.
+            if not keys_valid or (staged_new_units and staged_keys is None):
+                self._reuse_keys = None
+            elif retired_uids or added_uids:
+                assert prev_keys is not None
+                parts = [prev_keys[self._active[prev_active]]]
+                if staged_keys is not None:
+                    parts.append(staged_keys)
+                table = np.concatenate(parts, axis=0)
+                table.setflags(write=False)
+                self._reuse_keys = table
 
             return self.drift_report(
                 added_units=len(added_uids), retired_units=len(retired_uids)
@@ -3166,6 +3262,15 @@ class AtlasSnapshot:
             arrays["line_hashes"] = np.frombuffer(
                 b"".join(h for r in line_rows for h in r), dtype=np.uint8,
             ).reshape(-1, _LINE_DIGEST_BYTES)
+            reuse_keys = self.__dict__.get("_reuse_keys")
+            reuse_meta: dict[str, Any] | None = None
+            if reuse_keys is not None and reuse_keys.shape == (self._n_active, _REUSE_KEY_BYTES):
+                arrays["reuse_keys"] = reuse_keys
+                reuse_meta = {
+                    "schema": _REUSE_SCHEMA_VERSION,
+                    "rows": int(self._n_active),
+                    "sha256": hashlib.sha256(np.ascontiguousarray(reuse_keys).tobytes()).hexdigest(),
+                }
 
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
             # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
@@ -3201,6 +3306,8 @@ class AtlasSnapshot:
                 "line_hash_sources": line_sources,
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
+            if reuse_meta is not None:
+                meta["reuse_keys"] = reuse_meta
             final = out / "manifest.json"
             # One writer per directory across threads and processes: column write, manifest
             # swap, and pruning all happen under the lock, so no saver can prune another
@@ -3616,9 +3723,30 @@ class AtlasSnapshot:
             self._line_hashes_sources = tuple(str(sid) for sid in meta["line_hash_sources"])
             self.__dict__["_line_hashes_file_version"] = _parse_line_hash_version(meta.get("line_hash_version", 1))
 
+        self._reuse_keys = self._load_reuse_keys(adir, meta) if load_dense and not self._is_q8 else None
+
         if load_dense and (adir / "moment_anchors.npy").exists():
             return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
         return None
+
+    def _load_reuse_keys(self, adir: Path, meta: Mapping[str, Any]) -> np.ndarray | None:
+        """The checksum-bound reuse-key table, or None (reuse disabled) when it is absent or does not
+        match the manifest exactly. Never raises: the table only ever saves encoder work."""
+        spec = meta.get("reuse_keys")
+        if not (isinstance(spec, dict) and spec.get("schema") == _REUSE_SCHEMA_VERSION
+                and spec.get("rows") == self._n_active and isinstance(spec.get("sha256"), str)):
+            return None
+        try:  # optional table: any malformed file (empty, truncated, an archive, a pickle) only disables reuse
+            keys = np.load(adir / "reuse_keys.npy", allow_pickle=False)
+            if (not isinstance(keys, np.ndarray) or keys.dtype != np.uint8
+                    or keys.shape != (self._n_active, _REUSE_KEY_BYTES)
+                    or hashlib.sha256(np.ascontiguousarray(keys).tobytes()).hexdigest() != spec["sha256"]):
+                return None
+        except Exception:
+            return None
+        keys = np.array(keys, dtype=np.uint8)
+        keys.setflags(write=False)
+        return keys
 
     def _load_v4_dense(self, col: Callable[..., np.ndarray], n: int) -> None:
         """Open and validate the FORMAT_V4 dense columns (fail closed with ValueError).
@@ -3732,6 +3860,7 @@ class AtlasSnapshot:
             a, b = int(adj_offsets[i]), int(adj_offsets[i + 1])
             row = {int(adj_dst[k]): float(adj_w[k]) for k in range(a, b)}
             self._set_row(i, row, to_base=True)
+        self._reuse_keys = None  # legacy rows carry no reuse keys
 
         if load_dense and "moment_anchors" in arrs.files and "moment_bandwidth" in arrs.files:
             return arrs["moment_anchors"], arrs["moment_bandwidth"]

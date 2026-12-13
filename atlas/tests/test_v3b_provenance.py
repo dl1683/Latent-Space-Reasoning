@@ -3543,5 +3543,139 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
                 self.assertEqual(_manifest(d)["arrays_dir"], head)  # nothing republished
 
 
+class EncoderReuseProvenanceTests(unittest.TestCase):
+    """CLI maintain with encoder reuse publishes exactly what it publishes without reuse: every column,
+    pointer, binding, census entry and retirement; only lineage and generation names differ."""
+
+    _VOLATILE = ("lineage_id", "arrays_dir", "retained_arrays", "superseded_dir", "retained_trash")
+
+    @staticmethod
+    def _write(root: Path, files: dict[str, bytes]) -> None:
+        for p in sorted(root.rglob("*"), reverse=True):
+            if p.is_file() and p.relative_to(root).as_posix() not in files:
+                p.unlink()
+        for rel, data in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(data)
+
+    @staticmethod
+    def _maintain(corpus: Path, idx: Path, lookup: bool) -> dict:
+        buf = io.StringIO()
+        with mock.patch.object(snap_mod, "_REUSE_LOOKUP", lookup), contextlib.redirect_stdout(buf):
+            assert cli_mod.main(["maintain", str(corpus), "--index", str(idx), "--encoder", "hashing"]) == 0
+        return json.loads(buf.getvalue())
+
+    def _published(self, idx: Path) -> tuple[dict, dict[str, bytes]]:
+        meta = json.loads((idx / "manifest.json").read_text(encoding="utf-8"))
+        cols = {p.name: p.read_bytes() for p in sorted((idx / meta["arrays_dir"]).iterdir())}
+        return {k: v for k, v in meta.items() if k not in self._VOLATILE}, cols
+
+    def test_cli_maintain_with_reuse_publishes_identical_generations(self) -> None:
+        words = "ledger vault routing quota refund telemetry walrus beta gamma delta".split()
+
+        def para(tag: str) -> str:
+            h = hashlib.sha256(tag.encode()).digest()
+            return " ".join(words[b % len(words)] for b in h) + f" [{tag}]"
+
+        def doc(name: str, order) -> bytes:
+            return "\n\n".join(para(f"{name}{i}") for i in order).encode()
+
+        moved = [*range(20), 25, 26, 27, 28, 29, 20, 21, 22, 23, 24, 24, 99]  # moved + duplicated + new tail
+        gens = [
+            {"a.md": doc("a", range(30)), "b.md": doc("b", range(30)), "c/d.md": doc("d", range(20))},
+            {"a.md": doc("a", moved), "b.md": doc("b", range(30)), "e.md": doc("d", range(20))},  # + a rename
+            {"a.md": doc("a", range(30)), "c/d.md": doc("d", range(20)), "e.md": doc("d", range(20)) + b"\n\ntail"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            corpus = t / "corpus"
+            corpus.mkdir()
+            encoded: dict[bool, list[int]] = {True: [], False: []}
+            orig = HashingEncoder.encode_units
+
+            def counting(self_, texts, **kw):
+                encoded[current].append(len(texts))
+                return orig(self_, texts, **kw)
+
+            with mock.patch.object(HashingEncoder, "encode_units", counting):
+                for g, files in enumerate(gens):
+                    self._write(corpus, files)
+                    for current in (True, False):
+                        out = self._maintain(corpus, t / f"idx_{current}", current)
+                        self.assertTrue(out["saved"])
+                    m_on, c_on = self._published(t / "idx_True")
+                    m_off, c_off = self._published(t / "idx_False")
+                    self.assertEqual(m_on, m_off, f"generation {g}")
+                    self.assertEqual(sorted(c_on), sorted(c_off))
+                    for name in c_on:
+                        self.assertEqual(c_on[name], c_off[name], f"generation {g}: {name}")
+                    self.assertIn("reuse_keys.npy", c_on)
+                    self.assertEqual(m_on["reuse_keys"]["rows"], m_on["n_active"])
+                    on, off = AtlasSnapshot.load(t / "idx_True"), AtlasSnapshot.load(t / "idx_False")
+                    self.assertEqual([on._pointer_at(u).binding_sha256 for u in range(on._n)],
+                                     [off._pointer_at(u).binding_sha256 for u in range(off._n)])
+                    self.assertEqual(on.source_census, off.source_census)
+                    self.assertEqual(on.retired_occurrences, off.retired_occurrences)
+            self.assertEqual(encoded[True][0], encoded[False][0])  # first build: nothing to reuse
+            self.assertLess(sum(encoded[True]), sum(encoded[False]))
+            self.assertLess(encoded[True][1], encoded[False][1])
+
+    def test_artifact_change_never_publishes_wrongly_keyed_vectors(self) -> None:
+        """Same model id, swapped checkpoint (simulated: different vectors + fingerprint). Rows keyed under the
+        old checkpoint must miss; rows keyed under the new one may hit; the published generation must equal a
+        lookup-disabled twin column for column."""
+        words = "ledger vault routing quota refund telemetry walrus beta gamma delta".split()
+
+        def doc(name: str, order) -> bytes:
+            return "\n\n".join(" ".join(words[b % 10] for b in hashlib.sha256(f"{name}{i}".encode()).digest())
+                                 + f" [{name}{i}]" for i in order).encode()
+
+        class Swapped(HashingEncoder):  # only to build B's vectors; the encoder used is an exact HashingEncoder
+            def _embed_one(self, text: str) -> np.ndarray:
+                v = super()._embed_one(text)
+                return np.roll(v, 3)
+
+        def make(tag: str) -> HashingEncoder:
+            enc = HashingEncoder(dim=64)
+            if tag == "B":
+                enc._embed_one = Swapped(dim=64)._embed_one  # same model_id, different checkpoint behaviour
+            enc.tag = tag
+            return enc
+
+        real_fp = snap_mod._encoder_fingerprint
+        fingerprint = lambda enc: None if real_fp(enc) is None else f"{real_fp(enc)}:{getattr(enc, 'tag', 'A')}"  # noqa: E731
+        counts: dict[bool, list[int]] = {True: [], False: []}
+
+        def counted(enc: HashingEncoder, lookup: bool) -> HashingEncoder:
+            orig = enc.encode_units
+            enc.encode_units = lambda texts, **kw: (counts[lookup].append(len(texts)), orig(texts, **kw))[1]
+            return enc
+
+        src = {"x.md": doc("x", range(30)), "y.md": doc("y", range(30)), "z.md": doc("z", range(30))}
+        steps = [
+            ("B", {"x.md": doc("x", [*range(20), 99, *range(20, 30)])}),       # first B maintain: A keys all miss
+            ("B", {"x.md": doc("x", [*range(20), 99, *range(20, 30), 98]),    # B-keyed rows of x may hit,
+                   "y.md": doc("y", [*range(30), 97])}),                      # A-keyed rows of y must miss
+        ]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(snap_mod, "_encoder_fingerprint", fingerprint):
+            t = Path(tmp)
+            snaps = {lk: AtlasSnapshot.build_from_sources(sorted(src.items()), make("A")) for lk in (True, False)}
+            for i, (tag, edits) in enumerate(steps):
+                for lk, snap in snaps.items():
+                    with mock.patch.object(snap_mod, "_REUSE_LOOKUP", lk):
+                        snap.maintain(add_or_edit_sources=sorted(edits.items()), encoder=counted(make(tag), lk))
+                    snap.save(t / f"idx_{lk}")
+                m_on, c_on = self._published(t / "idx_True")
+                m_off, c_off = self._published(t / "idx_False")
+                self.assertEqual(m_on, m_off, f"step {i}")
+                self.assertEqual(c_on, c_off, f"step {i}")
+            n_units = lambda data: len(snap_mod.chunk_bytes("_", data))  # noqa: E731
+            x1, x2, y2 = (n_units(steps[0][1]["x.md"]), n_units(steps[1][1]["x.md"]), n_units(steps[1][1]["y.md"]))
+            self.assertEqual(counts[True][0], x1)  # nothing keyed under B yet: every x unit re-encodes
+            self.assertGreater(counts[True][1], y2)  # every y unit (A-keyed) re-encodes, plus x's new tail
+            self.assertLess(counts[True][1], x2 + y2)  # ...while B-keyed x rows were reused
+            self.assertEqual(counts[False], [x1, x2 + y2])
+
+
 if __name__ == "__main__":
     unittest.main()

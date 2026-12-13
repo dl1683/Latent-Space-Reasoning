@@ -28,6 +28,7 @@ from atlas.embed import (
     HashingEncoder,
     LocalTransformerEncoder,
     _detect_pooling_from_config,
+    _encoder_fingerprint,
     make_harrier_encoder,
     resolve_encoder_prompts,
 )
@@ -995,6 +996,186 @@ class BgeNativeDimDefaultTests(_TmpCase):
         atlas.maintain(add_or_edit_sources=[("a.txt", b"alpha ledger")], rotate_epoch=True)
         atlas.save(idx)
         self.assertEqual(cli._encoder(idx, "auto").dim, 256)
+
+
+# --------------------------------------------------------------------------- encoder-reuse fingerprint
+_BGE_CFG = {"model_type": "bert", "hidden_size": 384, "num_hidden_layers": 12, "num_attention_heads": 12}
+
+
+class _Fake384Model(_FakeModel):
+    config = SimpleNamespace(hidden_size=384)
+
+    def __call__(self, input_ids, attention_mask, **_kw):
+        n, length = input_ids.shape
+        return SimpleNamespace(last_hidden_state=torch.ones((n, length, 384), dtype=torch.float32))
+
+
+class EncoderReuseFingerprintTests(_TmpCase):
+    def bge_snap(self, name: str = "models--BAAI--bge-small-en-v1.5/snapshots/5c38ec7c405ec4b4") -> Path:
+        path = self.snap(name)
+        (path / "config.json").write_text(json.dumps(_BGE_CFG), encoding="utf-8")
+        (path / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (path / "model.safetensors").write_bytes(b"weights-v1")
+        return path
+
+    def bge(self, path: Path, **kw) -> LocalTransformerEncoder:
+        base = dict(dim=384, doc_prefix="", query_prefix="q: ", trust_remote_code=False, matryoshka=False,
+                    device="cpu", pooling="cls")
+        return LocalTransformerEncoder(path, **{**base, **kw})
+
+    @contextlib.contextmanager
+    def fake_loaders(self):
+        with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=_FakeTok()), mock.patch(
+            "transformers.AutoModel.from_pretrained", side_effect=lambda *a, **k: _Fake384Model()
+        ):
+            yield
+
+    def test_hashing_fingerprint_is_stable_and_binds_the_recipe(self) -> None:
+        a = _encoder_fingerprint(HashingEncoder(dim=64))
+        self.assertIsInstance(a, str)
+        self.assertEqual(a, _encoder_fingerprint(HashingEncoder(dim=64)))
+        self.assertNotEqual(a, _encoder_fingerprint(HashingEncoder(dim=64, seed=7)))
+        self.assertNotEqual(a, _encoder_fingerprint(HashingEncoder(dim=32)))
+
+        class Sub(HashingEncoder):
+            pass
+
+        self.assertIsNone(_encoder_fingerprint(Sub(dim=64)))  # exact built-in classes only
+
+    def test_cpu_transformer_fingerprint_reads_disk_without_loading_the_model(self) -> None:
+        path = self.bge_snap()
+        enc = self.bge(path)
+        fp = _encoder_fingerprint(enc)
+        self.assertIsInstance(fp, str)
+        self.assertIsNone(enc._model)  # never loads weights
+        self.assertEqual(enc.model_id, self.bge(path).model_id)  # existing model ids are unchanged
+        self.assertEqual(fp, _encoder_fingerprint(self.bge(path)))
+        (path / "model.safetensors").write_bytes(b"weights-v2")
+        self.assertEqual(_encoder_fingerprint(enc), fp)  # bound until close()
+        changed = _encoder_fingerprint(self.bge(path))
+        self.assertNotEqual(changed, fp)  # same legacy model id, different checkpoint bytes
+        self.assertEqual(self.bge(path).model_id, enc.model_id)
+        for kw in ({"max_length": 256}, {"dim": 128}):
+            self.assertNotIn(_encoder_fingerprint(self.bge(path, **kw)), (None, changed), kw)
+
+    def test_unsupported_transformer_configurations_fall_back(self) -> None:
+        path = self.bge_snap()
+        for kw in ({"device": None}, {"device": "cuda"}, {"pooling": "mean"}, {"doc_prefix": "passage: "},
+                   {"matryoshka": True}, {"trust_remote_code": True}):
+            self.assertIsNone(_encoder_fingerprint(self.bge(path, **kw)), kw)
+        other = self.bge_snap("models--org--wide-embed/snapshots/abc")
+        (other / "config.json").write_text(json.dumps({**_BGE_CFG, "hidden_size": 768}), encoding="utf-8")
+        self.assertIsNone(_encoder_fingerprint(self.bge(other, dim=384)))  # not the supported recipe
+        (path / "model.safetensors").unlink()
+        self.assertIsNone(_encoder_fingerprint(self.bge(path)))  # no checkpoint weights to bind
+        from atlas import embed as embed_mod
+
+        (path / "model.safetensors").write_bytes(b"weights-v1")
+        unreadable = self.bge(path)
+        with mock.patch.object(embed_mod, "_checkpoint_digests", side_effect=OSError("locked")):
+            self.assertIsNone(_encoder_fingerprint(unreadable))  # unreadable checkpoint: no reuse, no error
+        self.assertIsNone(unreadable._reuse_digests)
+
+    def test_no_stale_fingerprint_after_a_checkpoint_swap(self) -> None:
+        path = self.bge_snap()
+        enc = self.bge(path)
+        with self.fake_loaders():
+            fp_a = _encoder_fingerprint(enc)
+            enc.encode_queries(["warm"])  # loads A: the bound digests verify on both sides of the load
+            self.assertEqual(_encoder_fingerprint(enc), fp_a)
+            enc.close()  # releases the weights AND the binding
+            self.assertIsNone(enc._reuse_digests)
+            (path / "model.safetensors").write_bytes(b"weights-B")
+            (path / "tokenizer.json").write_text('{"v": 2}', encoding="utf-8")
+            fp_b = _encoder_fingerprint(enc)
+            self.assertNotEqual(fp_b, fp_a)  # the same instance re-fingerprints the swapped checkpoint
+            enc.encode_queries(["reload"])
+            self.assertEqual(_encoder_fingerprint(enc), fp_b)
+            # Swap between binding and the lazy load: the load fails closed instead of mixing A keys with B vectors.
+            fresh = self.bge(path)
+            _encoder_fingerprint(fresh)
+            (path / "model.safetensors").write_bytes(b"weights-C")
+            with self.assertRaisesRegex(ValueError, "changed after the reuse fingerprint was bound"):
+                fresh.encode_queries(["x"])
+            # Weights loaded before any binding: the loaded recipe cannot be established, so no reuse.
+            unbound = self.bge(path)
+            unbound.encode_queries(["x"])
+            self.assertIsNone(_encoder_fingerprint(unbound))
+            unbound.close()
+            self.assertIsInstance(_encoder_fingerprint(unbound), str)
+            # Initialization is transactional: a failure after the weights load (here, the post-load digest
+            # read) attaches nothing and drops the binding, so a retry re-fingerprints and verifies again.
+            from atlas import embed as embed_mod
+
+            real_digests = embed_mod._checkpoint_digests
+            flaky = self.bge(path)
+            fp_flaky = _encoder_fingerprint(flaky)
+            reads = []
+
+            def fail_post_load_read(p):
+                reads.append(p)
+                if len(reads) == 2:  # 1st = pre-load verification, 2nd = post-load verification
+                    raise OSError("injected digest read failure")
+                return real_digests(p)
+
+            with mock.patch.object(embed_mod, "_checkpoint_digests", side_effect=fail_post_load_read):
+                with self.assertRaisesRegex(OSError, "injected digest read failure"):
+                    flaky.encode_queries(["x"])
+            self.assertEqual(len(reads), 2)
+            self.assertEqual((flaky._model, flaky._tok, flaky._proj, flaky._reuse_digests), (None, None, None, None))
+            (path / "model.safetensors").write_bytes(b"weights-D")  # replacement checkpoint
+            fp_d = _encoder_fingerprint(flaky)
+            self.assertNotIn(fp_d, (None, fp_flaky))
+            self.assertEqual(fp_d, _encoder_fingerprint(self.bge(path)))  # bound to D, the files on disk
+            self.assertEqual(flaky.encode_queries(["retry"]).shape, (1, 384))
+            self.assertIsNotNone(flaky._model)
+            self.assertEqual(_encoder_fingerprint(flaky), fp_d)
+            # A swap during the weight load itself is caught after it and publishes nothing either.
+            racing = self.bge(path)
+            fp_racing = _encoder_fingerprint(racing)
+
+            def load_then_swap(*_a, **_k):
+                (path / "model.safetensors").write_bytes(b"weights-E")
+                return _Fake384Model()
+
+            with mock.patch("transformers.AutoModel.from_pretrained", side_effect=load_then_swap):
+                with self.assertRaisesRegex(ValueError, "changed while loading"):
+                    racing.encode_queries(["x"])
+            self.assertEqual((racing._model, racing._tok, racing._reuse_digests), (None, None, None))
+            self.assertNotEqual(_encoder_fingerprint(racing), fp_racing)
+            racing.encode_queries(["retry"])
+            self.assertIsNotNone(racing._model)
+
+    def test_left_padding_tokenizers_never_reuse(self) -> None:
+        # CLS pooling reads position 0, which is the CLS token only under right padding.
+        path = self.bge_snap()
+        cfg = path / "tokenizer_config.json"
+        cfg.write_text(json.dumps({"padding_side": "right"}), encoding="utf-8")
+        self.assertIsInstance(_encoder_fingerprint(self.bge(path)), str)
+        for text in (json.dumps({"padding_side": "left"}), "{not json", "[]"):
+            cfg.write_text(text, encoding="utf-8")
+            self.assertIsNone(_encoder_fingerprint(self.bge(path)), text)
+        cfg.unlink()  # no tokenizer config: the library default (right) applies
+        enc = self.bge(path)
+        self.assertIsInstance(_encoder_fingerprint(enc), str)
+        left = _FakeTok()
+        left.padding_side = "left"
+        with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=left), mock.patch(
+            "transformers.AutoModel.from_pretrained", side_effect=lambda *a, **k: _Fake384Model()
+        ):
+            # The loaded tokenizer is verified too: a bound encoder refuses to load a left-padding one...
+            with self.assertRaisesRegex(ValueError, "assumes right padding"):
+                enc.encode_queries(["x"])
+            self.assertEqual((enc._model, enc._tok, enc._reuse_digests), (None, None, None))
+            # ...while an encoder that never issued a fingerprint loads as before, and offers no reuse.
+            self.assertEqual(enc.encode_queries(["x"]).shape, (1, 384))
+            self.assertIsNone(_encoder_fingerprint(enc))
+
+    def test_onnx_encoder_falls_back(self) -> None:
+        from atlas.embed import OnnxCpuEncoder
+        (self.root / "m.onnx").write_bytes(b"onnx")
+        (self.root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(_encoder_fingerprint(OnnxCpuEncoder(self.root / "m.onnx", self.root / "tokenizer.json")))
 
 
 if __name__ == "__main__":

@@ -349,47 +349,72 @@ class LocalTransformerEncoder:
         self._model: Any = None
         self._proj: np.ndarray | None = None
         self._model_id_cache: str | None = None
+        # Checkpoint file digests an encoder-reuse fingerprint was bound to (None = unbound). Bound before
+        # the weights load, verified on both sides of the load, and released with them on close().
+        self._reuse_digests: dict[str, str] | None = None
 
     def _ensure_loaded(self) -> None:
-        """Lazily load tokenizer and transformer weights on first non-empty encode."""
+        """Lazily load tokenizer and transformer weights on first non-empty encode.
+
+        Transactional: the loaded model is published only after every check passes. Any failure,
+        including an I/O error while re-hashing the checkpoint, releases everything (and any reuse
+        binding) and re-raises, so a retry starts clean and is verified again."""
         if self._model is not None:
             return
-        import torch
-        from transformers import AutoModel, AutoTokenizer
+        bound = self._reuse_digests
+        tok: Any = None
+        model: Any = None
+        try:
+            if bound is not None and _checkpoint_digests(self._path) != bound:
+                raise ValueError(f"checkpoint files in {self._path} changed after the reuse fingerprint was bound "
+                                 "(fail-closed)")
+            import torch
+            from transformers import AutoModel, AutoTokenizer
 
-        self._torch = torch
-        self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
-        tok_kw: dict[str, Any] = {
-            "local_files_only": True,
-            "trust_remote_code": self._trust_remote_code,
-        }
-        if self._pooling == "last_token":
-            tok_kw["padding_side"] = "left"
-        self._tok = AutoTokenizer.from_pretrained(str(self._path), **tok_kw)
-        if self._pooling == "last_token":
-            self._tok.padding_side = "left"
-            if self._tok.pad_token_id is None and self._tok.eos_token_id is not None:
-                self._tok.pad_token = self._tok.eos_token
-        load_kwargs: dict[str, Any] = {
-            "local_files_only": True,
-            "trust_remote_code": self._trust_remote_code,
-        }
-        if str(self._device).startswith("cuda"):
-            load_kwargs["dtype"] = torch.bfloat16
-        self._model = AutoModel.from_pretrained(str(self._path), **load_kwargs).to(self._device).eval()
-        if self._pooling == "last_token" and hasattr(self._model, "config"):
-            self._model.config.use_cache = False
-        native_dim = int(getattr(self._model.config, "hidden_size", self._dim))
-        if self._profile is not None and native_dim != self._dim:
-            self.close()  # never leave a half-loaded model that would skip this check on the next encode
-            raise ValueError(
-                f"Profile {self._profile!r} requires native hidden_size={self._dim}, but checkpoint "
-                f"{self._path} has hidden_size={native_dim} (fail-closed)."
-            )
-        if not self._matryoshka and native_dim != self._dim:  # legacy profile=None encoders only
-            self._proj = qr_projection(native_dim, self._dim)
-        else:
-            self._proj = None
+            self._torch = torch
+            self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
+            tok_kw: dict[str, Any] = {
+                "local_files_only": True,
+                "trust_remote_code": self._trust_remote_code,
+            }
+            if self._pooling == "last_token":
+                tok_kw["padding_side"] = "left"
+            tok = AutoTokenizer.from_pretrained(str(self._path), **tok_kw)
+            if self._pooling == "last_token":
+                tok.padding_side = "left"
+                if tok.pad_token_id is None and tok.eos_token_id is not None:
+                    tok.pad_token = tok.eos_token
+            if bound is not None and getattr(tok, "padding_side", None) != "right":
+                # The bound recipe pools position 0 as CLS, which holds only under right padding.
+                raise ValueError(f"tokenizer in {self._path} pads on the {getattr(tok, 'padding_side', None)!r} "
+                                 "side, but the reuse fingerprint assumes right padding (fail-closed)")
+            load_kwargs: dict[str, Any] = {
+                "local_files_only": True,
+                "trust_remote_code": self._trust_remote_code,
+            }
+            if str(self._device).startswith("cuda"):
+                load_kwargs["dtype"] = torch.bfloat16
+            model = AutoModel.from_pretrained(str(self._path), **load_kwargs).to(self._device).eval()
+            if self._pooling == "last_token" and hasattr(model, "config"):
+                model.config.use_cache = False
+            native_dim = int(getattr(model.config, "hidden_size", self._dim))
+            if self._profile is not None and native_dim != self._dim:
+                raise ValueError(
+                    f"Profile {self._profile!r} requires native hidden_size={self._dim}, but checkpoint "
+                    f"{self._path} has hidden_size={native_dim} (fail-closed)."
+                )
+            if not self._matryoshka and native_dim != self._dim:  # legacy profile=None encoders only
+                proj = qr_projection(native_dim, self._dim)
+            else:
+                proj = None
+            if bound is not None and _checkpoint_digests(self._path) != bound:
+                raise ValueError(f"checkpoint files in {self._path} changed while loading (fail-closed)")
+        except BaseException:
+            tok = model = None  # drop the half-loaded objects before close() empties the device cache
+            self.close()
+            raise
+        self._tok, self._proj = tok, proj
+        self._model = model  # published last: a set model always means a fully verified load
 
     @property
     def dim(self) -> int:
@@ -498,8 +523,110 @@ class LocalTransformerEncoder:
         self._model = None
         self._tok = None
         self._proj = None
+        self._reuse_digests = None  # a reloaded checkpoint must be fingerprinted afresh
         if self._torch is not None and str(self._device or "").startswith("cuda"):
             self._torch.cuda.empty_cache()
+
+
+def _dist_version(name: str) -> str:
+    from importlib import metadata
+
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return ""
+
+
+# The one supported transformer recipe for reuse: the CLI's CPU small BERT-style CLS encoder (native 384-d).
+_REUSE_TRANSFORMER_CONFIG = {"model_type": "bert", "hidden_size": 384, "num_hidden_layers": 12, "num_attention_heads": 12}
+
+
+def _checkpoint_digests(path: Path) -> dict[str, str]:
+    """SHA-256 of every top-level checkpoint file plus the pooling config."""
+    files = {p.name: _file_sha256(p) for p in sorted(path.iterdir()) if p.is_file()}
+    pool_cfg = path / "1_Pooling" / "config.json"
+    if pool_cfg.is_file():
+        files["1_Pooling/config.json"] = _file_sha256(pool_cfg)
+    return files
+
+
+def _tokenizer_pads_right(path: Path) -> bool:
+    """True when the checkpoint's tokenizer config leaves padding on the right (the default); False when
+    it asks for left padding or the config exists but cannot be read. The loaded tokenizer is checked
+    again in _ensure_loaded."""
+    cfg_path = path / "tokenizer_config.json"
+    if not cfg_path.exists():
+        return True
+    cfg = _read_json_dict(cfg_path)
+    return cfg is not None and cfg.get("padding_side", "right") == "right"
+
+
+def _transformer_fingerprint_fields(enc: LocalTransformerEncoder) -> dict[str, Any] | None:
+    """Recipe fields of a supported CPU transformer encoder, or None (unsupported, or a recipe that cannot
+    be established: weights already loaded without a bound checkpoint). Never loads the weights."""
+    if not (enc._device_arg == "cpu" and enc._pooling == "cls" and enc._profile is None
+            and not enc._matryoshka and not enc._trust_remote_code and enc._doc_prefix == BGE_DOC_PREFIX
+            and 1 <= enc._dim <= _REUSE_TRANSFORMER_CONFIG["hidden_size"]):
+        return None
+    if enc._model is not None and enc._reuse_digests is None:
+        return None  # the in-memory weights were never bound to checkpoint digests
+    cfg = _read_json_dict(enc._path / "config.json")
+    if cfg is None or any(cfg.get(k) != v for k, v in _REUSE_TRANSFORMER_CONFIG.items()):
+        return None
+    try:
+        if _detect_pooling_from_config(enc._path) not in (None, "cls"):
+            return None
+    except ValueError:
+        return None
+    try:
+        digests = enc._reuse_digests if enc._reuse_digests is not None else _checkpoint_digests(enc._path)
+    except OSError:
+        return None  # checkpoint files cannot be read: no binding, full encoding
+    if not any(n.endswith((".safetensors", ".bin")) for n in digests):
+        return None
+    if not _tokenizer_pads_right(enc._path):
+        return None  # CLS pooling reads position 0, which holds the CLS token only under right padding
+    enc._reuse_digests = digests  # bound: the next weight load must see exactly these files
+    native = _REUSE_TRANSFORMER_CONFIG["hidden_size"]
+    projection = {"kind": "none"} if enc._dim == native else {"kind": "qr", "seed": QR_PROJECTION_SEED, "native_dim": native}
+    return {
+        "class": "LocalTransformerEncoder",
+        "model_id": enc.model_id,
+        "checkpoint": digests,
+        "doc_prefix": enc._doc_prefix,
+        "pooling": enc._pooling,
+        "max_length": enc._max_length,
+        "projection": projection,
+        "dim": enc._dim,
+        "backend": "torch-cpu",
+        "precision": "float32",
+        "libs": {n: _dist_version(n) for n in ("torch", "transformers", "tokenizers")},
+    }
+
+
+def _encoder_fingerprint(encoder: Any) -> str | None:
+    """Content fingerprint of everything a unit vector depends on besides its input text, or None
+    when reuse is unsupported for this encoder (only the exact built-in hashing class and the supported
+    CPU transformer recipe qualify; subclasses and other backends always re-encode). A transformer
+    fingerprint is bound to checkpoint digests for the lifetime of its loaded weights (see close())."""
+    if type(encoder) is HashingEncoder:
+        fields: dict[str, Any] | None = {
+            "class": "HashingEncoder",
+            "model_id": encoder.model_id,
+            "algorithm": "blake2b-8/word+4gram-0.35/l2",
+            "tokenizer_version": 1,
+            "dim": encoder.dim,
+            "seed": encoder._seed,
+        }
+    elif type(encoder) is LocalTransformerEncoder:
+        fields = _transformer_fingerprint_fields(encoder)
+    else:
+        fields = None
+    if fields is None:
+        return None
+    return hashlib.sha256(
+        json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
 
 
 def discover_default_nomic_snapshot() -> Path | None:
