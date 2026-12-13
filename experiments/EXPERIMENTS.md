@@ -11,6 +11,27 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Reading the opened text to decide when to stop: repaired run fails
+
+**Question.** With the answer interface repaired, can a small local reader of the opened code spans recognise when the default's
+first pointers already contain the target?
+
+**Setup.** A fresh frozen protocol that changed only the answer format and added a blocking instrument-validity gate in the trial
+run. The menus, swapped-content control, panels, accounting and pass rule were unchanged, as was the decision tree registered before any
+result. Outputs were frozen before truth was read. Two reused development panels: diagnosis and replication only.
+
+**Result (valid with caveats).** The instrument gate passed: the two answers carried at least 86% of the reader's next-token
+probability on every prompt. The reader still answered yes on 323 of 328 real-evidence prompts. It stopped before reaching 27 of 35
+available target hits on one panel and 17 of 21 on the other, and accepted every menu that lacked a target. Balanced accuracy
+at twelve pointers showed no clear advantage over swapped content (0.529 vs 0.471 and 0.500 vs 0.476; neither cleared the registered
+test). A threshold fitted on one panel did worse with real than with swapped content on the other (0.389 vs 0.492).
+
+**What we learned.** This bounds this reader and stopping rule on these panels only. The planned stronger-reader follow-up is
+deferred, recorded as a deviation after the result: the map-side ceilings showed practical stopping upside is small when the harness
+chooses its own order. Stronger readers and latent-reader feasibility remain open.
+
+---
+
 ## 2026-12-13 — Bounding map-side changes from saved runs
 
 **Question.** Before building anything new, how much could three changes help, judged only from saved runs? (1) A stopping signal
