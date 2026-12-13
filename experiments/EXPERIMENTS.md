@@ -29,8 +29,8 @@ to resolve substring false positives; independent inspection found no truth iden
 used a newer core build with matching map settings.
 
 **What we learned.** The default already reached the target file on 33 of 36 tasks. Once the file is reached, more pointers inside it are
-a weak proxy for completion cost, because an agent that opens the file sees its neighbours. What decides cost is what the agent reads and
-how quickly it recognises sufficient evidence.
+likely a weak proxy for completion cost, since an agent that opens the file can see its neighbours; this is untested. The measurement that
+matters is what the agent reads and how quickly it recognises sufficient evidence.
 
 ---
 
