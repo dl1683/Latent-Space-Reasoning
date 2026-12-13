@@ -11,6 +11,29 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Route agreement does not tell a harness when to stop
+
+**Question.** With hindsight, stopping at the first default checkpoint (1, 2, 6 or 12 pointers) that contains the evidence would keep all
+35 successful code development tasks at 396 opens instead of 624. Can a signal the map already has, computed before any content is
+opened, capture part of that saving without losing a success?
+
+**Setup.** Design and seven engineering acceptance tests were frozen before coding. Five deduplicated route rankings per task; the
+signal was the largest number of routes whose top-k contains the same default pointer. A label-free rule stopped early only at
+checkpoints where maximal agreement occurred on at most 10% of tasks; otherwise all twelve pointers were opened. Thresholds and decisions
+were frozen and hashed before scoring, and changing or removing the labels left them identical. Misses were charged all twelve opens.
+
+**Result.** Failed. Maximal five-route agreement was common (7, 19 and 34 of 52 tasks at checkpoints 1, 2 and 6), so no early stop was
+enabled and the rule tied always-twelve at 624 opens with no hits lost. The design's estimated ceilings were wrong: the implementer could
+not reproduce them, and an independent reconciliation found that the estimate had used a minimum where a maximum was needed and had not
+enforced zero lost hits. Corrected lossless hindsight ceilings are 624 opens for exact and source agreement, source concentration and rank
+stability, and 604 for the fusion-score margin.
+
+**What we learned.** On this panel, route agreement offers no lossless stopping signal: every agreement level that contains an early hit
+also contains a success that stopping would lose. The 36.5% hindsight opportunity is real, but recognising sufficient evidence appears
+to need the content itself. Opportunity ceilings must be reproduced independently before they fund a build.
+
+---
+
 ## 2026-12-13 — Expanding from the first pointer does not improve code candidate recall
 
 **Question.** An audit of saved trajectories ranked candidate recall as the largest opportunity: on many failed tasks no tested route
