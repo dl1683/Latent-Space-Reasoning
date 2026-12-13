@@ -11,6 +11,26 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — A plain dense tail adds code recall to default routing (exploratory)
+
+**Question.** After three offline negatives, a scan of simple sixteen-pointer menus suggested that plain flat dense retrieval finds
+targets the default route misses. Does that lead survive the default's own sixteen-pointer menu as a control?
+
+**Setup.** Same queries and pinned snapshots as the routing preflight, 52 code development tasks. Three sixteen-pointer arms: the native
+default at sixteen, the default twelve plus four fusion picks, and the default twelve plus the first four new pointers from flat dense
+retrieval. Menus were frozen and hashed before scoring with the preflight's own scorer.
+
+**Result.** The twelve-pointer default hit 35 targets. At sixteen pointers, the native default and the fusion append each hit 36, and the
+flat append hit 40 (20 of 24 and 20 of 28 across the two windows). Against each sixteen-pointer control the flat append had five wins, one
+loss and 46 ties (one-sided exact sign test p = 0.109; target-file cluster sign test p = 0.188). Requesting sixteen pointers widens the
+default's candidate generation, and its top twelve matched the twelve-pointer menu exactly on 26 tasks.
+
+**What we learned.** Flat dense retrieval is weaker alone but complementary to default routing, and a small tail from it may add recall at
+equal budget. The selector was chosen after comparing alternatives on these same tasks, so the lead is exploratory. A confirmation needs
+fresh tasks, sized from a fixed transfer screen first.
+
+---
+
 ## 2026-12-13 — Route agreement does not tell a harness when to stop
 
 **Question.** With hindsight, stopping at the first default checkpoint (1, 2, 6 or 12 pointers) that contains the evidence would keep all
