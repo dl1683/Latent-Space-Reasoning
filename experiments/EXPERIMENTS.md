@@ -11,6 +11,29 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — The plain dense tail does not transfer to fresh code tasks
+
+**Question.** Does the exploratory lead (a tail of four plain dense pointers adds code recall) hold on fresh tasks from another public
+repository, and is it explained by extra addresses inside files the default already reached?
+
+**Setup.** A frozen screen with a predeclared second stage under the same rules: 36 fresh code development tasks across two release
+windows, one per independent target-file cluster, each qualified by a test that passes with the fix and fails without it. Four
+sixteen-pointer arms were frozen before scoring: the native default at sixteen, and the default twelve plus four flat, four fusion or four
+within-file flat picks.
+
+**Result.** The lead did not reproduce. The default twelve and the native default sixteen each hit 26 targets, the flat and within-file
+tails 27, and the fusion tail 28. The flat tail went 1-0 against the native default and 1-2 against the fusion tail, and the within-file
+tail recovered the flat tail's only same-source rescue. The frozen planning criterion was unmet, and the effect size remains uncertain. One
+candidate was deferred and excluded when a missing optional dependency blocked collection. A leakage assertion was narrowed after scoring
+to resolve substring false positives; independent inspection found no truth identifiers in the unchanged frozen menus. The second stage
+used a newer core build with matching map settings.
+
+**What we learned.** The default already reached the target file on 33 of 36 tasks. Once the file is reached, more pointers inside it are
+a weak proxy for completion cost, because an agent that opens the file sees its neighbours. What decides cost is what the agent reads and
+how quickly it recognises sufficient evidence.
+
+---
+
 ## 2026-12-13 — A plain dense tail adds code recall to default routing (exploratory)
 
 **Question.** After three offline negatives, a scan of simple sixteen-pointer menus suggested that plain flat dense retrieval finds
