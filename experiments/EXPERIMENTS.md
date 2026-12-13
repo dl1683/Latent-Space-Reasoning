@@ -11,6 +11,27 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Coverage envelopes do not help a scripted search stop sooner
+
+**Question.** If orientation also reports how much of the corpus carries each query term (spans, distinct contents, sources, revisions,
+and how many lie outside the menu), can a search stop earlier without losing evidence?
+
+**Setup.** The design and its 12 acceptance cases were frozen before coding. A new panel of 29 two-heading queries was built from 59
+sections of the project's public design documents, with headings removed from the indexed text. One fixed scripted trajectory used a
+top-eight menu and a 16-open budget, comparing the existing diagnostics with envelope policies. The menu came from a hashing encoder and
+held 20 of the 58 gold sources.
+
+**Result.** Failed the frozen gate. The existing diagnostics used 331 opens, missed 31 of 58 gold sources and made 221 opens after the last
+newly found gold source. Both envelope policies used at least 417 opens (13 runs hit the cap), missed 26 and made 263 such opens, and each
+lost a gold hit the baseline found on two queries. The strict exhaustion rule never stopped the script within the initial menu, and adding
+the envelope increased the diagnostic payload by 47%.
+
+**What we learned.** In this setup envelopes acted as a recall signal, not a stopping signal: continued opening recovered more gold at a
+higher cost. The scripted policy also used internal posting membership beyond the counts in the payload. This measures scripted
+opportunity on a weak menu; live-agent savings, semantic completeness and transfer to a stronger menu are untested.
+
+---
+
 ## 2026-12-13 — Cheaper upkeep: reuse unchanged vectors in maintain
 
 **Question.** Most of a new release is unchanged. Can maintain() skip re-encoding those units without changing what the map returns?
