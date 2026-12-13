@@ -11,6 +11,29 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-13 — Expanding from the first pointer does not improve code candidate recall
+
+**Question.** An audit of saved trajectories ranked candidate recall as the largest opportunity: on many failed tasks no tested route
+ever surfaced the required evidence. Can language-agnostic expansion from the first default pointer recover it at the same budget?
+
+**Setup.** Design and eight engineering acceptance tests were frozen before coding, separately from the scientific gate. Offline replay
+of the saved route menus on the 52 code development tasks, scored only from saved prefix labels, with unlabelled pointers given no
+credit. Expansion promoted up to four pointers (same-source byte proximity, then cross-source rank proximity, each admitted only if its
+fused score beat the default pointer it displaced), keeping the default's first two. A matched pooled-fusion control promoted the same
+number.
+
+**Result.** Stopped at the gate. Default certified 35 hits, anchor expansion 29 and matched fusion 28, for conservative paired
+differences of -6 against default and +1 against matched fusion. Expansion caused two certified losses through tail displacement and one
+certified recovery; seven of its menus remained unresolved. Even if all seven were hits, it would beat default by one task, below the
+required three. A first run was invalid because an engineering check was stricter than the design; the fix came after scores were
+visible and left ranking and scoring unchanged.
+
+**What we learned.** At a fixed twelve-pointer budget, replacing the default tail costs certified evidence about as often as nearby
+expansion finds new evidence. Recall headroom remains: the union of saved routes reaches 43 tasks against default's 35. An additive
+variant that keeps the default tail needs an equal-budget comparator.
+
+---
+
 ## 2026-12-13 — Coverage envelopes do not help a scripted search stop sooner
 
 **Question.** If orientation also reports how much of the corpus carries each query term (spans, distinct contents, sources, revisions,
