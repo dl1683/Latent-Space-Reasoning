@@ -11,6 +11,38 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-14 — Gemma-4 3-unique-global-layer KV cartridge probe: architectural audit verified, underpowered oracle / negative global-only signal
+
+**Question.** On a hybrid sliding/global KV-sharing model (`google/gemma-4-E2B-it`, 35 layers where only 3 unique global KV layers `[4, 9, 14]` feed all 7 global layers `[4, 9, 14, 19, 24, 29, 34]`), does storing only those 3 unique global KV layers (`786,432 B` BF16 / `384 KB` INT8 for 128 tokens, 3.0x smaller than all 15 unique layers) retain counterfactual swap accuracy, and does question-independent incoming-attention top-k pruning beat byte-matched random slots?
+
+**Setup.** Frozen `google/gemma-4-E2B-it` (`4adf1574...`, BF16, eager attention, zero hooks), 12 calibration and 36 held-out counterfactual pairs (18 single-hop + 18 two-hop with symmetric decoy bridges, disjoint entity vocabularies, 128 memory tokens per world). Nine arms: `text_oracle`, `memory_none`, `kv_all_unique` (15 unique layers, `2,359,296 B`), `kv_global_only` (3 unique global layers, `786,432 B`), `kv_global_topk32/16` (`196 KB`/`98 KB`), byte-matched `kv_global_random_k32/16`, and paired wrong-world `kv_global_shuffled`. Parity was gated bit-exact (`0.0`) against HuggingFace's own stock 2-step `DynamicCache` continuation on both splits (`memory_none` and `kv_all_unique_vs_hf_stock_2step` both `0.0`).
+
+**Result (architectural audit verified; underpowered oracle / negative global-only signal).**
+- **Exact byte & cache parity verified:** `kv_global_only` stored exactly `786,432 B` (`3.0x` vs `kv_all_unique` `2,359,296 B`, `7.0x` vs logical 35-layer `5,505,024 B`), with bit-exact `0.0` native 2-step cache parity on both splits.
+- **Underpowered oracle ceiling:** Feeding raw unformatted text plus ~80 `" note"` filler tokens without the `-it` chat turn template yielded only **13.9%** held-out `text_oracle` counterfactual pair-flip (`0.0%` single-hop, `27.8%` two-hop; `kv_all_unique` `16.7%` overall / `33.3%` two-hop).
+- **Global-only lost significant signal within the sliding window:** `kv_global_only` fell to **5.6%** overall (`11.1%` two-hop), trailing `kv_all_unique` by **-11.1 pp** (95% paired bootstrap CI `[-22.2, -2.8]`), because 128-token worlds sit entirely inside Gemma-4's 512-token sliding window where local layers still read the memory directly.
+- **Incoming-attention top-k did not beat random slots:** `kv_global_topk16` (`2.8%`) trailed byte-matched `kv_global_random_k16` (`11.1%`, CI `[-19.4, 0.0]`), and `kv_global_topk32` tied `kv_global_random_k32` (`5.6%` vs `5.6%`). Wrong-world `kv_global_shuffled` and `memory_none` both scored `0.0%` pair-flip.
+
+**What we learned.** Native KV sharing on Gemma-4 cuts stored global cartridge bytes 3x-7x cleanly, and incoming-attention salience avoids the constant-norm degeneracy of Gemma-4's unscaled `v_norm` on V. However, this probe does not show global-only sufficiency: any future Gemma-4 cartridge test must first pass an oracle solvability gate (`text_oracle >= 80%`) using proper chat-template framing without filler padding, and test memory placement beyond the 512-token sliding window where global layers are the only native path.
+
+---
+
+## 2026-12-14 — Zero-training attention-refractory latent handoff on frozen Qwen3-1.7B: passes scientific gate
+
+**Question.** During 2-hop soft-latent reasoning over a persistent KV memory, does Hop 2 fail because attention re-locks onto the Hop-1 memory slots (attentional aliasing / echo), and can a zero-training, zero-new-parameter refractory bias (`-gamma * peak_norm(hop1_attn_mass)`) added to Hop-2 memory-slot attention logits fix it without hurting clean pairs?
+
+**Setup.** Frozen `Qwen/Qwen3-1.7B` (`70d244cc...`, BF16, post-`k_norm` pre-RoPE K with negative-offset RoPE, `gamma=0` SDPA parity `max_logit_diff = 0.0`). Disjoint entity vocabularies (`120` calibration vs `360` held-out); calibration (`16` aliasing + `8` clean pairs) selected `gamma* = 2.0` from `{1, 2, 5, 10, 20}` under a pre-registered `<= 5 pp` clean-drop rule; held-out (`48` aliasing + `24` clean counterfactual pairs = `144` versions) was evaluated once. Controls: `memory_none`, `latent_2step_baseline` (`gamma = 0`), `latent_2step_shuffled_bias` (exact L1/L2-norm-matched bias randomly permuted across slots with seeded non-identity `randperm`), and `text_2step_oracle`.
+
+**Result (pass — all pre-registered gates cleared).**
+- **Held-out aliasing (`n = 48` pairs / 96 versions):** `latent_2step_refractory` (`gamma* = 2.0`) doubled counterfactual pair-flip from **29.2%** (`latent_2step_baseline`, 56.3% acc) to **60.4%** (78.1% acc): **+31.3 pp** (95% paired bootstrap CI `[+18.8, +43.8]`, 10,000 resamples).
+- **Causal specificity vs norm-matched control:** `latent_2step_shuffled_bias` stayed at **31.3%** (56.3% acc), so refractory handoff beat the exact same penalty magnitude on permuted slots by **+29.2 pp** (95% CI `[+16.7, +41.7]`). `text_2step_oracle` scored **79.2%** (89.6% acc); `memory_none` scored **0.0%**.
+- **Held-out clean (`n = 24` pairs / 48 versions):** improved from **66.7%** (`baseline`) and **70.8%** (`shuffled_bias`) to **83.3%** (`refractory`, 91.7% acc), exceeding `text_2step_oracle` (**79.2%**, 89.6% acc) with zero clean degradation (`-16.7 pp` drop = `+16.7 pp` gain).
+- **Mechanistic check:** mean Hop-2 peak-slot attention mass on Hop-1's top-4 slots dropped from `0.437 -> 0.297` (aliasing) and `0.456 -> 0.306` (clean) under refractory bias while remaining flat under shuffled bias (`0.437` / `0.455`).
+
+**What we learned.** Multi-hop latent handoff over frozen KV memory suffers strongly from Hop-1 attention echo on both aliasing and clean 2-hop chains. Suppressing the exact memory slots consumed in Hop 1 via a zero-training refractory bias closes over 60% of the aliasing gap to full-text oracle and surpasses full-text 2-step oracle on clean pairs with zero trained weights. Scope: synthetic 2-hop closed-set counterfactual worlds on one frozen donor; real-corpus multi-hop generation and interaction with trained writable-reader gates remain to be tested.
+
+---
+
 ## 2026-12-14 — Contextual descriptions for choosing among reached files: no-go
 
 **Question.** Can short descriptions of each reached file's top candidate passage, written once from the passage and a sample of
