@@ -11,6 +11,28 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-14 — Contextual descriptions for choosing among reached files: no-go
+
+**Question.** Can short descriptions of each reached file's top candidate passage, written once from the passage and a sample of
+its file and embedded in place of that passage's vector, fix choosing the right reached file?
+
+**Setup.** A small local model wrote the descriptions, never seeing the questions or labels. Only the top candidate per file
+was replaced; everything else in the replay was unchanged. Controls: a paraphrase without file context, descriptions shuffled across
+files, neighbouring-passage descriptions, lexical search over the descriptions, and directly embedded excerpts. The design,
+checks and decision tree were frozen before generation, and outputs were frozen before scoring. The same 17 spent development cases:
+mechanism diagnosis only.
+
+**Result (valid with caveats).** No-go. On one panel the descriptions met the thresholds: the right file in 5 of 10 cases, against
+2 for the original and 4 for the paraphrase control. On the other they missed both: 1 of 7, against 2 for the original, and directly
+embedded excerpts picked 3 of 7. The build took about 8 CPU-hours for 196 passages, and any edit to a file invalidates its
+descriptions. The context was shorter than planned, the shuffle control kept file paths, and two descriptions reproduced text the
+snapshot masks.
+
+**What we learned.** The gain did not replicate across panels, so generated descriptions are not yet a reliable fix for choosing
+among reached files. As registered, the fresh panel stays unspent.
+
+---
+
 ## 2026-12-13 — Picking the right reached file from what the harness opened: dev gate fails
 
 **Question.** Given the pointers a harness has already opened and verified, can the map pick which reached file matters and
