@@ -80,7 +80,7 @@ Add this server to an MCP client, replacing the placeholders. The selection flag
 }
 ```
 
-`--structured-content` is an optional additional structured copy. Leave it off for the single-channel lean response.
+`--structured-content` is an optional additional structured copy. Leave it off for the single-channel lean response. Note that the flags above reflect a document-oriented preset; on code panels, default routing (`fusion_mode="rrf"` without `--evidence-set`) outperformed this preset and ran faster — validate routing flags per domain (see [Experiments](experiments/EXPERIMENTS.md)).
 
 ### CLI check
 
@@ -98,7 +98,7 @@ A pointer identifies source bytes under one indexed generation. Its digest suppo
 
 ## Repository map
 
-- [`atlas/`](atlas/) — frozen engine, command-line interface, MCP server and tests.
+- [`atlas/`](atlas/) — core engine (kept frozen during sandbox work; last core update `c73aaa13` added content-addressed unit-vector reuse in `maintain()`), command-line interface, MCP server and tests.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — versioned implementation and custody contract.
 - [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md) — current empirical results and machine-readable ledger link.
 - [`GOAL.md`](GOAL.md) — long-term mission.

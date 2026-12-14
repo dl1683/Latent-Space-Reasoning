@@ -5,13 +5,15 @@ returns verified source pointers, and leaves evidence selection and source readi
 explains the system from first principles: what is shipped, what has been measured but not shipped, what has failed,
 and which research directions remain open.
 
-Status tags distinguish those claims explicitly. **[Shipped]** describes the historical build at commit `e4653aa9` on branch
-`research-review`. The frozen branch also supports tokenizer-versioned columnar snapshots and optional INT8 dense storage.
-Snapshot format and dense storage depend on the index lineage. The historical tokenizer supports literal-aware indexing and
-redacted line provenance. **[In-Flight]** describes unshipped work absent from the shipped code path. **[Research]** describes
-longer-term work from [`GOAL.md`](GOAL.md), not implemented capability. Historical measurements retain their scope and do not
-describe every storage mode or the current branch uniformly. Current experiments are catalogued in
-[`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
+Status tags distinguish those claims explicitly. **[Shipped]** describes implemented behavior on branch `research-review`
+(core engine last updated in `c73aaa13`; earlier historical receipts pinned to `e4653aa9` remain explicitly labeled as
+historical). The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
+literal-preserving tokenization (v2/v3), redacted line provenance (`line_hash_version = 2`), optional `FORMAT_V4` INT8 dense
+storage with an embedded ONNX residual CPU kernel, and content-addressed unit-vector reuse in `maintain()` (with an open
+ambient-precision guard caveat). **[Proposed]** / **[In-Flight]** describe unshipped proposals absent from the active
+serving path. **[Research]** describes longer-term work from [`GOAL.md`](GOAL.md), not implemented capability. Historical
+measurements retain their scope and do not describe every storage mode or the current branch uniformly. Current experiments
+are catalogued in [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
 
 ## 1. Executive Overview
 
@@ -24,8 +26,9 @@ pointers are in [`atlas/benchmarks/RESULTS.md`](atlas/benchmarks/RESULTS.md).
 
 Latent Atlas moves corpus orientation onto local hardware:
 
-- **[Shipped] Local indexing and serving.** Indexing can run on CPU, and the built-in MCP encoder is pinned to CPU.
-  The transformer build path can select CUDA. The index makes no remote model calls at build time or serve time.
+- **[Shipped] Local indexing and serving.** The CLI (`python -m atlas build/maintain/orient`) and built-in MCP server pin
+  the local encoder to CPU. Direct Python `LocalTransformerEncoder(..., device=None)` callers can still select CUDA. The
+  index makes no remote model calls at build time or serve time.
 - **[Shipped] Explicit encoder defaults.** `python -m atlas build` defaults to `--encoder hash`.
   A fresh `--encoder auto` build selects a cached semantic encoder when available and otherwise falls back to lexical hashing.
   Historical warm `orient()` receipts measured `358.4 ms` p50 and `377.1 ms` p95 over `108,210` spans for one unsplit-query
@@ -107,8 +110,8 @@ Section 7.4.
 flowchart TD
     C["Changing corpus: code, docs, filings, notes"] -->|"build"| CH["Content-defined chunking (atlas/chunk.py)"]
     CH --> EN["Local encoder: lexical hash default / cached semantic encoder"]
-    EN --> SN["Columnar snapshot latent-atlas-v2 (arrays_dir + atomically published JSON manifest)"]
-    C -->|"maintain --sync"| SY["Streaming SHA-256 scan; rechunk and re-encode added/changed files; bounded Myers diff"]
+    EN --> SN["Columnar snapshot latent-atlas-v2/v3/v4 (arrays_dir + atomically published JSON manifest)"]
+    C -->|"maintain --sync"| SY["Streaming SHA-256 scan; rechunk changed files, reuse unchanged unit vectors by content address; bounded Myers diff"]
     SY -->|"live-statistic update + tombstones"| SN
     SN -->|"generation pin; warm-daemon mmap"| EG["Engine (atlas/engine.py)"]
     EG --> ST["stdio MCP server (atlas/mcp_orient.py; --lean-mcp configured here)"]
@@ -168,8 +171,9 @@ boundary that clears a minimum length, using a cascade that checks:
 5. Best-effort backup to a UTF-8 boundary (not an absolute guarantee; edge cases near `min_end` can still split a
    multibyte UTF-8 sequence)
 
-The FNV anchor tier makes boundaries **content-defined**, but does not guarantee that an insertion affects only nearby
-chunks. Changed files are rechunked and re-encoded in full. Every unit carries its span `sha256` (`sha256_bytes(span)`)
+The FNV anchor tier makes boundaries **content-defined**, so an edit to a file rechunks that file; on the fixed CPU FP32
+encoder recipe (`c73aaa13`), `maintain()` reuses stored vectors for unchanged units by content address and re-encodes only
+new or modified units (other recipes re-encode changed files in full). Every unit carries its span `sha256` (`sha256_bytes(span)`)
 and a source version derived from the first 16 hex characters of the file SHA-256; the full file digest is recorded in
 the source census. `subspan_texts` gives the encoder up to four subviews of a long unit.
 
@@ -214,15 +218,17 @@ $$N' = N - |\mathcal{R}|, \qquad S_1' = S_1 - \sum_{i \in \mathcal{R}} x_i, \qqu
 
 Withdrawal also removes the unit from optional frozen-epoch moments. Serving `z_epoch` vectors do **not** re-center on
 every withdrawal: survivors are re-centered from stored `raw_x` only on epoch rotation, which `maintain --sync` can
-trigger. Surviving unchanged documents are not re-encoded during rotation; changed files are still rechunked and
-re-encoded in full. Exact subtraction is scoped to $N$, $S_1$, and those optional moments. It does not imply immediate
+trigger. Surviving unchanged documents are not re-encoded during rotation; changed files are rechunked, with unchanged units reused
+by content address on the fixed CPU FP32 recipe (`c73aaa13`) and new or modified units encoded. Exact subtraction is scoped to $N$, $S_1$, and those optional moments. It does not imply immediate
 re-centering, lexical-lane erasure, or physical erasure of array rows.
 
-### 3.3 On-disk columnar layout (`latent-atlas-v2`)
+### 3.3 On-disk columnar layout (`latent-atlas-v2` / `v3` / `v4`)
 
-The frozen branch supports tokenizer-versioned columnar snapshots and optional INT8 dense storage. Snapshot format and
-dense storage depend on the index lineage; the layout below describes the historical v2 path rather than every accepted
-manifest. End-to-end retrieval and latency for other storage modes require their own receipts.
+The branch supports tokenizer-versioned columnar snapshots (`v2`/`v3`) and optional `FORMAT_V4` (`latent-atlas-v4`)
+dual-channel INT8 dense storage (`raw_x_q8`/`z_epoch_q8` plus per-row inverse norms and `live_x_sum.npy`), as well as
+optional `reuse_keys.npy` for content-addressed `maintain()` vector reuse. Snapshot format and dense storage depend on the
+index lineage; the table below summarizes the core columns. End-to-end retrieval and latency for other storage modes require
+their own receipts.
 
 A snapshot is an atomically published JSON `manifest.json` plus one immutable column directory (`arrays_dir`) of
 `.npy` arrays. The mmap path maps sufficiently large columns and still materializes derived indexes; it does not keep
@@ -236,7 +242,8 @@ the entire snapshot out of the Python heap.
 | Pointer columns | `source_id`, line/byte spans, per-unit `sha256`, epoch/version metadata |
 | `tok_off`, `tok_tid` | CSR token-id postings per unit for the lexical lane; IDs, not text |
 | `sig_off`, `sig_tid`, `sig_w` | CSR rare-term signatures and weights per unit for 2-hop transport |
-| `line_hash_off`, `line_hashes` | Active-only hashes of exact bytes on LF-delimited lines, including retained CR/LF bytes (`_line_hashes_lf`) |
+| `line_hash_off`, `line_hashes` | Active-only redacted line hashes (`_redacted_line_hashes`, `line_hash_version = 2`); withheld secret-path units store no line digests |
+| `reuse_keys` (optional) | Content-addressable unit-vector reuse keys (`c73aaa13`) for skipping re-encoding of unchanged units on the fixed CPU FP32 recipe |
 | Vocabulary and source/version tables | Cleartext vocabulary and relative source names with source-version metadata |
 
 The manifest records:
@@ -279,7 +286,8 @@ new one. Accepted serving on the refreshed generation therefore stops returning 
 
 Relevant candidate-pool paths use `pool = max(4k, 40)`; this is not a universal pool size for every query path. Two
 fusion modes exist: `fusion_mode="rrf"` (the code default, reciprocal-rank fusion) and `fusion_mode="tail_lift"`
-(selected in every recommended configuration).
+(used in the document-oriented MCP preset in `README.md`; on code panels default routing outperformed that preset — see
+[`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md)).
 
 **Positive dense tail.** Compute the mean $\bar d$ and standard deviation $\sigma_d$ over **all active rows**, before
 safe-candidate filtering:
@@ -389,8 +397,9 @@ overwrite a generation it did not see.
   `_read_scanned_file` first streams it through SHA-256 in **64 KiB (65,536 bytes)** chunks (`_stream_digest`, with no
   resident copy). If the digest matches, the file is skipped (`scan.unchanged`) without being held in memory.
 - **Same-handle rewind.** When content has changed, the same verified handle is rewound and reread for chunking, then
-  reverified. A path swap between hashing and reading cannot substitute another file. Changed files are rechunked and
-  re-encoded in full.
+  reverified. A path swap between hashing and reading cannot substitute another file. Changed files are rechunked, reusing
+  stored vectors for unchanged units by content address on the fixed CPU FP32 recipe (`c73aaa13`) and re-encoding only new
+  or modified units.
 - **Transient read errors are shielded on inferred `--sync` withdrawals.** A scan error shields regular sources at or
   under the error path from inferred withdrawal during a sync pass; previously indexed Atlas/KV artifacts in protected
   paths remain eligible for retirement.
@@ -520,10 +529,10 @@ The CLI default remains `--encoder hash`, a lexical and morphological fallback r
 Failure analysis of the two historical live corpora points to three observed failure patterns in navigation and
 reading behavior:
 
-1. **Legacy tokenizer drops.** The shipped `tokenize_generic` drops short decimals, percentages, symbols and quarter
-   labels, the negations `not` and `down`, and several path tokens. It turns `2.375x` into `375x`, losing the
-   exact literal. In filings and changelogs these are often *the* answer. Repairing tokenization alone lifted lexical
-   R@8 from **`0.7167` to `0.9222` (`+20.55 pp`)** on the verified offline-gate comparison **[In-Flight measurement]**.
+1. **Legacy tokenizer drops (fixed in v2/v3 tokenizer).** The historical v1 `tokenize_generic` dropped short decimals, percentages, symbols and quarter
+   labels, the negations `not` and `down`, and several path tokens (turning `2.375x` into `375x`). Dual-lane literal-preserving
+   tokenization (v2/v3, now shipped) lifted lexical R@8 from **`0.7167` to `0.9222` (`+20.55 pp`)** on the verified offline-gate
+   comparison.
 2. **Older-vintage selection and missing-subsystem visibility.** Shipped `orient()` has no pin-cached whole-corpus
    directory tree. When an agent trusts Atlas and skips its own `Glob`, it can pick an older vintage of a recurring
    document and never see sibling subsystems.
@@ -537,36 +546,28 @@ behavior and degraded scope/vintage controls, outweigh that local motivation: a 
 sufficient evidence for a persistent retrieval representation. These sidecars are not part of the current path and appear in
 Section 7.3's retired dead ends.
 
-### 7.2 In-flight representation path **[In-Flight / Research]**
+### 7.2 Shipped representation upgrades and open research **[Shipped / Proposed / Research]**
 
-The pinned build already includes **folder counts, sibling hints, some facet interleaving, and an opt-in packed INT8
-pre-RoPE KV reader**. The following items distinguish additional in-flight and proposed work from those shipped
-capabilities:
+The current branch ships **dual-lane literal-preserving tokenization (v2/v3)**, **redacted line provenance (`line_hash_version = 2`)**,
+**folder counts, sibling hints, interleaved set-cover selection**, **opt-in `FORMAT_V4` dual-channel INT8 dense storage with an
+embedded ONNX residual CPU kernel**, **content-addressed `maintain()` unit-vector reuse**, and an **opt-in packed INT8 pre-RoPE
+KV reader** (`atlas/kv_reader.py`, `atlas/gated_reader.py`). The items below distinguish remaining proposals and open research:
 
-1. **Dual-lane tokenization [In-Flight].** Byte-exact secret scrubbing runs *before* chunking. Then two lanes operate
+1. **Dual-lane tokenization [Shipped].** Byte-exact secret scrubbing runs *before* chunking. Then two lanes operate
    over the scrubbed content: **Lane N**, Unicode-normalized words, and **Lane L**, an active-only salted-hash literal
    lane that preserves decimals, percentages, `2.375x`, `not`, and path tokens without storing them in clear. The verified
    offline-gate comparison is the `0.7167 → 0.9222` (`+20.55 pp`) lexical R@8 improvement reported in Section 7.1.
-2. **Proposed new selector.** Slot-0-protected interleaved pooling with geometric diminishing-returns set cover is a
-   proposed selector upgrade, distinct from the facet interleaving already in the pinned build. It would keep the best
-   hit in slot 0 and choose remaining slots by marginal coverage with geometrically decaying credit. No docstring-panel
-   uplift or latency claim is made here without a release-cleared receipt.
-3. **Proposed full corpus topology and coverage.** A pin-cached in-RAM `corpus_tree`, neutral digit-masked
-   `folder_siblings` (so `2023/` and `2024/` appear as one family), and non-overlapping within-file coverage receipts
-   are future work. They go beyond the pinned folder counts and sibling hints. The Section 4.6 wire compaction is also
-   a proposal; no unverified token-reclamation figure or fixed topology token budget is claimed.
-
-The current path does **not** include unedited middle-layer cosine sidecars. The persistent-latent path instead emphasizes compact
-storage, context-preserving representations, and direct latent reading:
-
-- **INT8 dense storage [In-Flight verification]:** a **`4×` ratio in raw element bytes** relative to FP32, before
-  scales, indexes, metadata, alignment, and other overhead. Recall and serving behavior still require verification on
-  the `108k`-span snapshot; this is not a shipped end-to-end footprint claim.
-- **Contextual late-chunked multi-vector MaxSim [Research]:** retain fine, token-level similarity structure instead of
-  forcing every passage distinction through one final-layer cosine vector.
-- **Pre-RoPE packed-INT8 KV reading [Shipped opt-in / Research integration]:** the pinned build has an opt-in packed
-  INT8 pre-RoPE KV reader. An integrated model-native reader that uses compact context-bearing latent state as a
-  complete persistent representation remains proposed research.
+2. **INT8 dense storage (`FORMAT_V4`) [Shipped opt-in].** Cuts raw+centered dense vector storage by `75%` (`4×` raw element
+   ratio) using an embedded ONNX `MatMulInteger` 2-column residual CPU kernel (`atlas/quant.py`). End-to-end serving receipts
+   at `100k+` scale and production default promotion remain subject to validation.
+3. **Proposed full corpus topology and wire compaction [Proposed].** A pin-cached in-RAM `corpus_tree`, neutral digit-masked
+   `folder_siblings` (so `2023/` and `2024/` appear as one family), non-overlapping within-file coverage receipts, and the
+   Section 4.6 wire compaction remain unshipped proposals.
+4. **Contextual late-chunked multi-vector MaxSim [Research]:** retain fine, token-level similarity structure instead of
+   forcing every passage distinction through one final-layer cosine vector.
+5. **Model-native latent reader integration [Shipped opt-in primitives / Research training]:** the branch includes an opt-in
+   packed INT8 pre-RoPE KV store and gated reader (`atlas/kv_reader.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`),
+   while trained end-to-end native latent reading remains active research (see [`LESSONS.md`](LESSONS.md)).
 
 Weight-space programming remains useful for analytically solved adapters and grafts, but any candidate must pass both
 local minimal-pair tests and global paraphrase, scope, vintage, and held-out retrieval controls. Improvement on one
@@ -620,10 +621,14 @@ Recommended serving flags and per-harness MCP configuration are in [`README.md`]
 | Module | Responsibility |
 |---|---|
 | `atlas/chunk.py` | Content-defined chunking, hashing, handle-bound custody, streaming scan |
-| `atlas/embed.py` | Lexical hashing and cached local semantic backends, query/unit encoding |
-| `atlas/snapshot.py` | Columnar `latent-atlas-v2` layout, manifest, additive moments, census, retirement ledger, writer lock, grace pruning |
+| `atlas/embed.py` | Lexical hashing, local transformer, and torch-free ONNX CPU backends; query/unit encoding and reuse fingerprinting |
+| `atlas/quant.py` | Dual-channel unit-norm INT8 quantization and embedded ONNX `MatMulInteger` 2-col residual CPU scoring kernel |
+| `atlas/snapshot.py` | Columnar `latent-atlas-v2`/`v3`/`v4` layout, manifest, `reuse_keys`, additive moments, census, retirement ledger, writer lock, grace pruning |
 | `atlas/engine.py` | Generation pinning, fusion, evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
+| `atlas/moments.py` | Epoch-pinned additive kernel routing moments |
+| `atlas/transport.py` | Bounded sparse 2-hop transport operator |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
 | `atlas/mcp_orient.py` | MCP server, warm TCP daemon, stdlib proxy, lean wire format, run receipts |
-| `atlas/__main__.py` | CLI: `build`, `maintain`, `info`, `orient` |
-| `atlas/tests/` | Unit, custody, provenance, and MCP tests |
+| `atlas/kv_reader.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`, `atlas/wsp.py` | Opt-in packed-INT8 pre-RoPE KV bank, gated latent reader, native generation, and weight-space utilities (research path) |
+| `atlas/__main__.py`, `atlas/cli.py` | CLI: `build`, `maintain`, `info`, `orient` |
+| `atlas/tests/` | Unit, custody, provenance, quantization, KV, and MCP tests |

@@ -42,7 +42,7 @@ $$\mathcal{A}_{e,v} = \big(\Theta_e,\; \mathcal{E}_{e,v},\; \mathcal{H}_{e,v},\;
 - **Data version $v$:** increments atomically on every add, edit, or withdrawal within epoch $e$, publishing tombstones, moments, adjacency deltas, ANN/posting indexes, and pointers together in one atomic manifest `(epoch_id, data_version)`.
 
 ### 3.1 Parser-Free Segmentation & Fine Multivector Store $\mathcal{E}_{e,v}$
-- **Content-defined / anchored chunking:** Segment raw bytes using domain-agnostic stable boundaries (rolling-hash / whitespace-paragraph anchors within `[min_bytes, max_bytes]`, ~128–256 tokens/unit) inside bounded overlapping encoding windows (e.g., 2,048 tokens). Local-window invalidation is a proposed optimization. The current engine rechunks and re-encodes changed sources in full.
+- **Content-defined / anchored chunking:** Segment raw bytes using domain-agnostic stable boundaries (rolling-hash / whitespace-paragraph anchors within `[min_bytes, max_bytes]`, ~128–256 tokens/unit) inside bounded overlapping encoding windows (e.g., 2,048 tokens). Local-window invalidation remains a proposed optimization; the current engine rechunks changed sources and reuses stored unit vectors by content address for unchanged units on the fixed CPU FP32 recipe (`c73aaa13`).
 - **Stored endpoint-local unit state (never globally diffused state):** For each active unit $i$:
   - Fine compressed multivector codes $E_i \in \mathbb{R}^{m_i \times d}$ ($m_i \in \{2,4\}$, $d=256$, int8 + per-code fp16 scale) from contextual late-chunked encoding;
   - Endpoint-local unit routing vector $x_i \in \mathbb{R}^d$ and epoch-centered routing key:
@@ -148,7 +148,7 @@ When the local reader runs over the latent snapshot:
 
 ## 5. Weight-Space Programming (WSP), Stage-Gated Adaptation & Multimodality
 
-Use **Weight-Space Programming (WSP)** as our primary fast iteration lever across Milestones 1–3: directly load checkpoints, inspect activations/heads/subspaces, solve closed-form projections/updates, graft or surgically edit targeted weights, and verify every edit against held-out controls (avoiding speculative 5-way joint backprop through hard top-$k$ selection and avoiding long unthrottled GPU training bursts on this laptop).
+Use **Weight-Space Programming (WSP)** as our primary fast iteration lever across Milestones 1–3: directly load checkpoints, inspect activations/heads/subspaces, solve closed-form projections/updates, graft or surgically edit targeted weights, and verify every edit against held-out controls (avoiding speculative 5-way joint backprop through hard top-$k$ selection and avoiding long unthrottled GPU training bursts on consumer hardware).
 
 ### Milestone 1 — Router-First Pilot (CPU-First, Frozen Local Reader)
 - Build the epoch-frozen snapshot ($\mathcal{E}, \mathcal{H}, \mathcal{G}, \mathcal{I}$) using the proven fixed centered-dense + rare-IDF operator and bounded `atlas.transport.diffuse` (logging funnel losses from frontier → final selection so MaxSim reranking does not silently drop low-overlap bridges).

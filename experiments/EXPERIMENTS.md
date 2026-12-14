@@ -248,7 +248,7 @@ a threading test that fails the same way on the code before the change.
 **What we learned.** On this release transition, reusing unchanged vectors cut maintenance wall time by 61%. Encoder work now depends
 on reuse misses among edited sources, while other maintenance steps still depend on snapshot size. The saving across corpus sizes and
 churn rates is unmeasured; this is one transition timed once. A review after merge found that the reuse key did not capture ambient
-reduced-precision settings in a caller's process; a fail-closed fix is in review.
+reduced-precision settings in a caller's process; a fail-closed fix remains unmerged while work is paused.
 
 ---
 
