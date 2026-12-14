@@ -18,6 +18,7 @@ from atlas.kv_reader import (
     _record_kv_attention,
     _rotate_half,
     compact_kv_bank_ragged_int8,
+    serialize_exact_prefix_units,
     unpack_ragged_kv_bank,
 )
 from atlas.native_generate import generate_from_bank
@@ -225,7 +226,8 @@ class TestBlockCompose(unittest.TestCase):
         self.assertTrue(torch.equal(bank[0], exact[0]) and torch.equal(ids, r.strict_exact_prefix_ids(
             [t for _, t in UNITS], max_total_tokens=512)))
         self.assertEqual(int((slots == -1).sum()), sink)
-        self.assertEqual([int((slots == u).sum()) for u, _ in UNITS], [len(f"- {t}\n") for _, t in UNITS])
+        self.assertEqual([int((slots == u).sum()) for u, _ in UNITS],
+                         [len(serialize_exact_prefix_units([t])) for _, t in UNITS])  # byte-level vocab
         with self.assertRaises(ValueError):
             r.exact_block_bank([(0, "a"), (0, "b")])
         # Uncompressed raw block composed alone == the exact prefill (same positions, FP32 RoPE roundtrip).

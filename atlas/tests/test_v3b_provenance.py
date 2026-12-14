@@ -81,10 +81,29 @@ def _manifest(d: Path) -> dict:
     return json.loads((d / "manifest.json").read_text(encoding="utf-8"))
 
 
+_REDACTED_SIDECAR = ("redacted_line_hash_off.npy", "redacted_line_hashes.npy")
+_LEGACY_SIDECAR = ("line_hash_off.npy", "line_hashes.npy")
+
+
+def _to_legacy_sidecar(d: Path, version: int | None) -> None:
+    """Rewrite a fresh save into the pre-isolation layout: `line_hash_sources` + `line_hash_off.npy` /
+    `line_hashes.npy` (`version=2`: what a Commit 3c writer published; None: an unversioned raw writer)."""
+    meta = _manifest(d)
+    adir = d / meta["arrays_dir"]
+    for new, old in zip(_REDACTED_SIDECAR, _LEGACY_SIDECAR):
+        (adir / new).rename(adir / old)
+    meta["line_hash_sources"] = meta.pop("redacted_line_hash_sources")
+    if version is None:
+        meta.pop("line_hash_version", None)
+    else:
+        meta["line_hash_version"] = version
+    (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
 def _bl(resp: dict) -> dict:
-    """A default Bitter-Lesson tool result: text-only; content[0].text is the lossless JSON payload."""
+    """A default lean-MCP tool result: text-only; content[0].text is the lossless JSON payload."""
     if "structuredContent" in resp:
-        raise AssertionError(f"default Bitter-Lesson result must be text-only: {sorted(resp)}")
+        raise AssertionError(f"default lean-MCP result must be text-only: {sorted(resp)}")
     return json.loads(resp["content"][0]["text"])
 
 
@@ -217,15 +236,16 @@ class ProvenanceLedgerTests(unittest.TestCase):
         self.assertTrue(all(len(r) == 2 and all(isinstance(x, int) for x in r) for r in snap.retired_occurrences))
         res = atlas.orient("gamma walrus manifest", k=4, evidence_set=True, hybrid_bm25=True)
         self.assertNotIn("c/gamma.md", json.dumps(res.to_dict()))
-        mcp = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True).call_orient(
+        mcp = OrientServer(atlas, lean_mcp=True, evidence_set=True, hybrid_bm25=True).call_orient(
             {"query": "gamma walrus manifest", "k": 4})
         self.assertNotIn("c/gamma.md", mcp["content"][0]["text"])
         with tempfile.TemporaryDirectory() as d:
             atlas.save(d)
             meta = _manifest(Path(d))
-            for key in ("source_census", "retired_occurrences", "line_hash_sources"):
+            for key in ("source_census", "retired_occurrences", "redacted_line_hash_sources"):
                 self.assertNotIn("c/gamma.md", json.dumps(meta[key]))
-            self.assertEqual(set(meta["line_hash_sources"]), set(snap.source_census))
+            self.assertEqual(set(meta["redacted_line_hash_sources"]), set(snap.source_census))
+            self.assertNotIn("line_hash_sources", meta)
 
         atlas.maintain(add_or_edit_sources=[("c/gamma.md", dict(_sources())["c/gamma.md"])])
         g = snap.source_census["c/gamma.md"]
@@ -314,10 +334,10 @@ class DurableCommitTests(unittest.TestCase):
         self.assertEqual(again._active_line_hashes, live._active_line_hashes)
         self.assertEqual(again.provenance_schema, 1)
         meta = _manifest(self.dir)
-        holders = {p.parent.name for p in self.dir.glob("arrays_*/line_hashes.npy")}
+        holders = {p.parent.name for p in self.dir.glob("arrays_*/redacted_line_hashes.npy")}
         # Superseded column sets stay whole (sidecar included) for their grace window.
         self.assertEqual(holders, {meta["arrays_dir"], *meta["retained_arrays"]})
-        self.assertNotIn("c/gamma.md", meta["line_hash_sources"])
+        self.assertNotIn("c/gamma.md", meta["redacted_line_hash_sources"])
 
     def _assert_failed_commit(self, exc: type[BaseException], **patches) -> None:
         before, head, state = self._disk_state(), self.atlas.head(), self.atlas.snapshot.__dict__
@@ -511,7 +531,7 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertEqual(obs.get("n/new.md"), (snap.data_version, snap.data_version))
         if "a/alpha.md" in obs:
             self.assertIsNone(obs["a/alpha.md"])
-        srv = OrientServer(writer, bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(writer, lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         items = _bl(srv.call_orient({"query": "alpha quokka ledger beta rewritten", "k": 4}))[
             "pointers"]
         by_src = {item["source_id"]: item for item in items}
@@ -526,7 +546,8 @@ class LegacyMigrationTests(unittest.TestCase):
             snap.save(d)
             meta = _manifest(d)
             for key in ("provenance_schema", "next_occurrence_id", "source_census", "retired_occurrences",
-                        "line_hash_sources", "line_hash_version"):  # pre-v3b manifests carry neither
+                        "line_hash_sources", "redacted_line_hash_sources",
+                        "line_hash_version"):  # pre-v3b manifests carry none of these
                 meta.pop(key, None)
             (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
             self._check_legacy(d)
@@ -660,7 +681,7 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
             atlas = Atlas(AtlasSnapshot.load(self.dir, load_dense=False), _NoEncoder())
         else:
             atlas = Atlas.load(self.dir, ENC)
-        return OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,
+        return OrientServer(atlas, lean_mcp=True, evidence_set=True, hybrid_bm25=True,
                             lexical_only=bm25_only, receipt_path=self.receipts, run_id="q1")
 
     def _sources_of(self, srv: OrientServer, query: str = "gamma walrus manifest") -> set[str]:
@@ -1072,7 +1093,7 @@ class PointerProjectionTests(unittest.TestCase):
         atlas.maintain(add_or_edit_sources=[(
             "b/beta.md", b"beta zephyr routing\nsecond beta EDITED\nthird beta line\nfourth beta line\n",
         )])
-        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        kw = dict(evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         facts = OrientServer(atlas, **kw).call_orient({"query": "beta zephyr routing", "k": 3})
         items = _bl(facts)["pointers"]
         self.assertTrue(all(item["lane"] in {"lex", "dense", "hybrid", "hop2"} for item in items))
@@ -1201,7 +1222,7 @@ class V3bFixPassTests(unittest.TestCase):
         expected = AtlasSnapshot.load(self.dir)._active_line_hashes
         Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
         self.assertNotEqual(_manifest(self.dir)["arrays_dir"], first)
-        self.assertTrue((self.dir / first / "line_hashes.npy").is_file())  # sidecar not unlinked
+        self.assertTrue(all((self.dir / first / n).is_file() for n in _REDACTED_SIDECAR))  # sidecar not unlinked
         self.assertIn(first, _manifest(self.dir)["retained_arrays"])
         self.assertEqual(pinned._active_line_hashes, expected)  # the pinned reader still materializes
         with mock.patch.object(snap_mod, "_ARRAYS_GRACE_S", 0.0):
@@ -1226,7 +1247,7 @@ class V3bFixPassTests(unittest.TestCase):
         self.assertEqual(AtlasSnapshot.load(self.dir).lineage_id, "")  # legacy manifest
 
     def test_in_place_rebuild_after_maintain_is_adopted_by_warm_daemon(self) -> None:
-        srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         for sid in ("c/gamma.md", "a/alpha.md"):
             Atlas.load(self.dir, ENC).maintain(withdraw_sources=[sid], persist_dir=self.dir)
         out = _bl(srv.call_orient({"query": "beta zephyr routing", "k": 4}))
@@ -1276,7 +1297,7 @@ class V3bFixPassTests(unittest.TestCase):
 
     # 4. raw-byte token, exact compare, tools/list fail-closed ---------------------------
     def test_manifest_only_edit_triggers_refresh(self) -> None:
-        srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         meta = _manifest(self.dir)
         meta["note"] = "metadata-only edit"  # same arrays_dir, same versions
         (self.dir / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -1309,7 +1330,7 @@ class V3bFixPassTests(unittest.TestCase):
         self.assertFalse(atlas.refresh(self.dir))  # and is then the live one
 
     def test_tools_list_fails_closed_on_refresh_error(self) -> None:
-        srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
         with mock.patch.object(srv.atlas, "refresh", side_effect=OSError("boom")):
             reply = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -1334,7 +1355,7 @@ class V3bFixPassTests(unittest.TestCase):
         with mock.patch("atlas.snapshot.np.load", side_effect=spy):
             snap = AtlasSnapshot.load(self.dir)
             Atlas(snap, ENC).orient("beta zephyr routing", k=3, evidence_set=True, hybrid_bm25=True)
-        self.assertNotIn("line_hashes.npy", loaded)
+        self.assertFalse(set(_REDACTED_SIDECAR + _LEGACY_SIDECAR) & set(loaded))  # no sidecar file is read
         self.assertFalse(snap._line_hashes_loaded())
         self.assertEqual(snap._active_line_hashes, built)  # materialized on demand
         self.assertTrue(snap._line_hashes_loaded())
@@ -1454,7 +1475,7 @@ class V3bFixPassTests(unittest.TestCase):
         self.assertGreaterEqual(res.pointer_q_overlap[i], 3)
 
     def test_fresh_build_omits_obs_and_pointers_only_is_untouched(self) -> None:
-        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        kw = dict(evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         items = _bl(OrientServer(_build(), **kw).call_orient({"query": "beta zephyr routing", "k": 3}))[
             "pointers"]
         self.assertTrue(items)
@@ -1477,7 +1498,7 @@ class V3bFixPassTests(unittest.TestCase):
         edited = b"\n".join(r + b" EDIT" if i % 2 == 0 and r else r for i, r in enumerate(rows))
         atlas.maintain(add_or_edit_sources=[("d/delta.md", edited)])  # 20 intervals > 16: unknown
         self.assertEqual(atlas.snapshot.source_census["d/delta.md"]["delta_status"], "unknown")
-        srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(atlas, lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         items = _bl(srv.call_orient({"query": "kumquat delta line EDIT", "k": 4}))["pointers"]
         item = next(it for it in items if it["source_id"] == "d/delta.md")
         self.assertEqual(item["obs"], [1, atlas.snapshot.data_version])
@@ -1760,7 +1781,7 @@ class Rev2MicroFixTests(unittest.TestCase):
         self.assertEqual(_disk_manifest_token(self.dir), before)
 
     def test_fix7_pointers_only_stale_response_keeps_exact_snapshot_keys(self) -> None:
-        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        kw = dict(evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         srv = OrientServer(Atlas.load(self.dir, ENC), output_style="pointers_only", **kw)
         normal = _bl(srv.call_orient({"query": "beta zephyr routing", "k": 3}))
         stale = _bl(srv._stale_generation_response())
@@ -1777,7 +1798,7 @@ class Rev2MicroFixTests(unittest.TestCase):
         self.assertTrue(compact["snapshot"]["generation_changed"])
 
     def test_commit1b_tools_list_single_pin_and_generic_digest_fallback(self) -> None:
-        srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         with mock.patch.object(srv.atlas, "head", side_effect=AssertionError("unaccepted head read")), \
                 mock.patch.object(srv.atlas._publication, "read", wraps=srv.atlas._publication.read) as read:
@@ -1796,7 +1817,7 @@ class Rev2MicroFixTests(unittest.TestCase):
             self.assertNotIn(dynamic, fallback)
 
         # A commit fence yields the same generic description (no pin-derived metadata), not an error.
-        fenced_srv = OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True, hybrid_bm25=True)
+        fenced_srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)
         fenced_srv.atlas._publication.begin_commit()
         with mock.patch("atlas.engine._ensure_cartography", side_effect=AssertionError("used fenced pin")):
             fenced = fenced_srv.handle(request)
@@ -3099,7 +3120,7 @@ class V3eReceiptReplayTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _server(self) -> OrientServer:
-        return OrientServer(Atlas.load(self.dir, ENC), bitter_lesson=True, evidence_set=True,
+        return OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True,
                             hybrid_bm25=True, receipt_path=self.receipts, run_id="q1")
 
     @staticmethod
@@ -3304,8 +3325,8 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
             atlas.save(d)
             meta = _manifest(Path(d))
             self.assertEqual(meta["line_hash_version"], 2)
-            self.assertNotIn(self.SECRET_PATH, meta["line_hash_sources"])
-            self.assertIn(self.NOTES, meta["line_hash_sources"])
+            self.assertNotIn(self.SECRET_PATH, meta["redacted_line_hash_sources"])
+            self.assertIn(self.NOTES, meta["redacted_line_hash_sources"])
 
     def test_v2_only_withheld_path_keeps_no_digests_or_edit_history(self) -> None:
         """Commit 3c R2 P0: persistence applies the same v2 U v3 rule serving does."""
@@ -3331,7 +3352,7 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as d:
                     atlas.save(d)
                     meta = _manifest(Path(d))
-                    self.assertNotIn(v2_only, meta["line_hash_sources"])
+                    self.assertNotIn(v2_only, meta["redacted_line_hash_sources"])
                     entry = meta["source_census"][v2_only]
                     self.assertEqual((entry["revision_count"], entry["changed_line_intervals"]), (0, []))
                     self.assertNotIn(v2_only, AtlasSnapshot.load(d)._active_line_hashes)
@@ -3378,9 +3399,7 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             _build().save(d)
-            meta = _manifest(d)
-            meta.pop("line_hash_version")
-            (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+            _to_legacy_sidecar(d, None)  # an unversioned legacy manifest: raw v1 digests
             snap = AtlasSnapshot.load(d)
             self.assertEqual(snap._active_line_hashes, {})  # raw v1 digests are never compared
             atlas = Atlas(snap, ENC)
@@ -3391,7 +3410,8 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
             snap.save(d)
             meta = _manifest(d)
             self.assertEqual(meta["line_hash_version"], 2)
-            self.assertEqual(meta["line_hash_sources"], ["b/beta.md"])  # unmarked v1 entries dropped
+            self.assertEqual(meta["redacted_line_hash_sources"], ["b/beta.md"])  # unmarked v1 entries dropped
+            self.assertNotIn("line_hash_sources", meta)
             again = Atlas(AtlasSnapshot.load(d), ENC)
             again.maintain(add_or_edit_sources=[(
                 "b/beta.md", b"beta zephyr routing\nsecond beta EDITED\nthird beta CHANGED\nfourth beta line\n")])
@@ -3406,9 +3426,9 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             legacy = Path(td) / "legacy"
             atlas.save(legacy)
+            _to_legacy_sidecar(legacy, None)
             meta = _manifest(legacy)
             clean = {k: meta["source_census"][self.SECRET_PATH][k] for k in keys}
-            meta.pop("line_hash_version")
             meta["source_census"][self.SECRET_PATH].update(
                 last_content_change_v=meta["data_version"], revision_count=3, delta_status="exact",
                 changed_line_intervals=[[1, 1]])
@@ -3424,8 +3444,57 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
                 with self.subTest(resave=d.name):
                     meta = _manifest(d)
                     self.assertEqual({k: meta["source_census"][self.SECRET_PATH][k] for k in keys}, clean)
-                    self.assertNotIn(self.SECRET_PATH, meta["line_hash_sources"])
+                    self.assertNotIn(self.SECRET_PATH, meta["redacted_line_hash_sources"])
                     self.assertEqual(meta["line_hash_version"], 2)
+
+    def test_new_saves_isolate_redacted_digests_from_pre_3c_writers(self) -> None:
+        """A3: redacted digests live under `redacted_line_hash_sources` + `redacted_line_hash_*.npy`, so a
+        pre-3c writer (which knows only `line_hash_sources`) sees no sidecar and degrades to "unknown"
+        instead of overwriting redacted digests with raw ones."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            atlas = _build()
+            atlas.save(d)
+            meta = _manifest(d)
+            adir = d / meta["arrays_dir"]
+            self.assertNotIn("line_hash_sources", meta)
+            self.assertEqual(meta["line_hash_version"], 2)
+            self.assertEqual(set(meta["redacted_line_hash_sources"]), set(atlas.snapshot._active_line_hashes))
+            self.assertTrue(all((adir / n).is_file() for n in _REDACTED_SIDECAR))
+            self.assertFalse(any((adir / n).exists() for n in _LEGACY_SIDECAR))
+            self.assertEqual(AtlasSnapshot.load(d)._active_line_hashes, atlas.snapshot._active_line_hashes)
+
+    def test_legacy_3c_redacted_sidecar_still_loads_and_resaves_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            atlas = _build()
+            atlas.save(d)
+            _to_legacy_sidecar(d, 2)  # exactly what a Commit 3c writer published
+            snap = AtlasSnapshot.load(d)
+            self.assertEqual(snap._active_line_hashes, atlas.snapshot._active_line_hashes)
+            Atlas(snap, ENC).maintain(add_or_edit_sources=[(
+                "b/beta.md", b"beta zephyr routing\nsecond beta EDITED\nthird beta line\nfourth beta line\n")])
+            b = snap.source_census["b/beta.md"]
+            self.assertEqual((b["delta_status"], b["changed_line_intervals"]), ("exact", ((2, 2),)))
+            snap.save(d)
+            meta = _manifest(d)
+            self.assertNotIn("line_hash_sources", meta)
+            self.assertIn("b/beta.md", meta["redacted_line_hash_sources"])
+            self.assertEqual(AtlasSnapshot.load(d)._active_line_hashes, snap._active_line_hashes)
+
+    def test_ambiguous_or_contradictory_sidecar_metadata_fails_closed(self) -> None:
+        def both(m: dict) -> None:
+            m["line_hash_sources"] = list(m["redacted_line_hash_sources"])
+
+        for name, edit in (("both_keys", both), ("redacted_key_v1", lambda m: m.__setitem__("line_hash_version", 1))):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                _build().save(d)
+                meta = _manifest(d)
+                edit(meta)
+                (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "redacted_line_hash_sources"):
+                    AtlasSnapshot.load(d)
 
     def test_unsupported_line_hash_version_fails_closed_at_load(self) -> None:
         """Commit 3c R1 P1: only integer line_hash_version 1 or 2 loads; never re-stamped as 2."""
@@ -3448,30 +3517,39 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
                     meta = _manifest(d)
                     meta["line_hash_version"] = bad
                     if drop_sidecar:
-                        meta.pop("line_hash_sources")
+                        meta.pop("redacted_line_hash_sources")
                     (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "line_hash_version"):
                         AtlasSnapshot.load(d)
 
     def test_malformed_sidecar_fails_closed(self) -> None:
+        for layout in ("redacted", "legacy_3c"):
+            with self.subTest(layout=layout):
+                self._check_malformed_sidecar(layout)
+
+    def _check_malformed_sidecar(self, layout: str) -> None:
+        legacy = layout == "legacy_3c"
+        off_name, dig_name = _LEGACY_SIDECAR if legacy else _REDACTED_SIDECAR
+        src_key = "line_hash_sources" if legacy else "redacted_line_hash_sources"
+
         def arrays(d: Path) -> Path:
             return d / _manifest(d)["arrays_dir"]
 
         def edit_off(fn):
             def apply(d: Path) -> None:
-                off = np.load(arrays(d) / "line_hash_off.npy")
-                np.save(arrays(d) / "line_hash_off.npy", fn(off))
+                off = np.load(arrays(d) / off_name)
+                np.save(arrays(d) / off_name, fn(off))
             return apply
 
         def edit_digests(fn):
             def apply(d: Path) -> None:
-                dig = np.load(arrays(d) / "line_hashes.npy")
-                np.save(arrays(d) / "line_hashes.npy", fn(dig))
+                dig = np.load(arrays(d) / dig_name)
+                np.save(arrays(d) / dig_name, fn(dig))
             return apply
 
         def dup_sources(d: Path) -> None:
             meta = _manifest(d)
-            meta["line_hash_sources"][1] = meta["line_hash_sources"][0]
+            meta[src_key][1] = meta[src_key][0]
             (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
 
         def nonmonotonic(off: np.ndarray) -> np.ndarray:
@@ -3494,6 +3572,9 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
             with self.subTest(tamper=name), tempfile.TemporaryDirectory() as td:
                 d = Path(td)
                 _build().save(d)
+                if legacy:
+                    _to_legacy_sidecar(d, 2)
+                self.assertEqual(len(AtlasSnapshot.load(d)._active_line_hashes), len(_manifest(d)[src_key]))
                 tamper(d)
                 snap = AtlasSnapshot.load(d)
                 with self.assertRaises(ValueError):
@@ -3502,33 +3583,38 @@ class Commit3cRedactedLineHashTests(unittest.TestCase):
     def test_missing_or_malformed_sidecar_metadata_fails_closed_at_load(self) -> None:
         """Commit 3c R3 P1: a redacted-version manifest without `line_hash_sources` never loads (its
         corrupt offsets would go unread and save would publish an empty, valid-looking sidecar)."""
-        def corrupt_off(d: Path) -> None:
-            adir = d / _manifest(d)["arrays_dir"]
-            np.save(adir / "line_hash_off.npy", np.load(adir / "line_hash_off.npy") + 7)
-
-        for name, edit in (("missing", lambda m: m.pop("line_hash_sources")),
-                           ("not_list", lambda m: m.__setitem__("line_hash_sources", "a/alpha.md")),
-                           ("non_str", lambda m: m.__setitem__("line_hash_sources", [1, 2]))):
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
-                d = Path(td)
-                _build().save(d)
-                corrupt_off(d)
-                meta = _manifest(d)
-                self.assertEqual(meta["line_hash_version"], 2)
-                edit(meta)
-                (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "line_hash_sources"):
-                    AtlasSnapshot.load(d)
-                with self.assertRaisesRegex(ValueError, "line_hash_sources"):
-                    Atlas.load(d, ENC)
+        for legacy, key, off_name in ((False, "redacted_line_hash_sources", _REDACTED_SIDECAR[0]),
+                                      (True, "line_hash_sources", _LEGACY_SIDECAR[0])):
+            pattern = "redacted_line_hash_sources" if not legacy else r"(?<!redacted_)line_hash_sources"
+            for name, edit in (("missing", lambda m, k=key: m.pop(k)),
+                               ("not_list", lambda m, k=key: m.__setitem__(k, "a/alpha.md")),
+                               ("non_str", lambda m, k=key: m.__setitem__(k, [1, 2]))):
+                with self.subTest(layout=key, case=name), tempfile.TemporaryDirectory() as td:
+                    d = Path(td)
+                    _build().save(d)
+                    if legacy:
+                        _to_legacy_sidecar(d, 2)
+                    adir = d / _manifest(d)["arrays_dir"]
+                    np.save(adir / off_name, np.load(adir / off_name) + 7)  # corrupt offsets
+                    meta = _manifest(d)
+                    self.assertEqual(meta["line_hash_version"], 2)
+                    edit(meta)
+                    (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        AtlasSnapshot.load(d)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        Atlas.load(d, ENC)
 
     def test_incomplete_sidecar_fails_closed_and_is_never_republished(self) -> None:
         """Commit 3c R2 P1: one sidecar file missing is corruption, not a pruned (empty) sidecar."""
-        for missing in ("line_hashes.npy", "line_hash_off.npy"):
+        cases = [(False, m) for m in _REDACTED_SIDECAR] + [(True, m) for m in _LEGACY_SIDECAR]
+        for legacy, missing in cases:
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td, \
                     tempfile.TemporaryDirectory() as out:
                 d = Path(td)
                 _build().save(d)
+                if legacy:
+                    _to_legacy_sidecar(d, 2)
                 (d / _manifest(d)["arrays_dir"] / missing).unlink()
                 snap = AtlasSnapshot.load(d)
                 with self.assertRaisesRegex(ValueError, "incomplete line-hash sidecar"):

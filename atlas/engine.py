@@ -5312,20 +5312,20 @@ class Atlas:
             for u, sc_ in f.items():
                 raw_total[u] += sc_
         canon: dict[int, int] = {}  # scored unit -> its group's canonical unit
-        dup_counts: dict[int, int] = {}  # exact: full active sha256 group size - 1, not lane survivors
+        # exact: SAFE (non-withheld) active sha256 copies - 1, not lane survivors; a copy held on a withheld
+        # path is never counted, in either fusion mode (its existence must not leak through the count).
+        dup_counts: dict[int, int] = {}
 
         def canon_of(u: int) -> int:  # records a scored/returned unit's canonical copy and exact-dup count
             if u not in canon:
                 c = canon[u] = u if tail_lift else group_rep(u)
-                if tail_lift:
-                    members = bm25.sha_members(grp(u))
-                    safe_copies = int(np.count_nonzero(state._pos_safe_mask[members]))
-                    if safe_copies > 1:
-                        dup_counts[c] = safe_copies - 1
+                members = bm25.sha_members(grp(u))
+                safe_copies = int(np.count_nonzero(state._pos_safe_mask[members]))
+                if safe_copies > 1:
+                    dup_counts[c] = safe_copies - 1
+                    if tail_lift:
                         # Cap-aware reserve/hop-2 lanes may emit a different safe alias than group_rep(u).
                         dup_counts[u] = safe_copies - 1
-                elif int(bm25.sha_size[grp(u)]) > 1:
-                    dup_counts[c] = int(bm25.sha_size[grp(u)]) - 1
             return canon[u]
 
         for u in raw_total:

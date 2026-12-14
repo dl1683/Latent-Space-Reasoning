@@ -548,7 +548,12 @@ class OpenExistingTests(unittest.TestCase):
                     self.assertTrue(competitor_attempting.wait(5), "competitor did not reach writer lock")
                 return result
 
-            with mock.patch.object(withdrawing, "_writer_lock", side_effect=withdrawing_writer_lock), \
+            # Both stores live in this process, so they share the per-root registry RLock (`_lock`) and the
+            # competitor would block on it before ever reaching `_writer_lock()`. Give the competitor its own
+            # RLock so the two instances behave like two OS processes that share only the cross-process
+            # writer lock, which is exactly the lock whose retention this test checks.
+            with mock.patch.object(competitor, "_lock", threading.RLock()), \
+                    mock.patch.object(withdrawing, "_writer_lock", side_effect=withdrawing_writer_lock), \
                     mock.patch.object(competitor, "_writer_lock", side_effect=competitor_writer_lock), \
                     mock.patch.object(withdrawing, "_read_disk_head", side_effect=read_disk_head):
                 try:

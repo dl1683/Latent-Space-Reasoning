@@ -1034,9 +1034,12 @@ class GatedLatentReader(nn.Module):
                                                float(joint_bias_init) if joint and fixed_joint_bias is None else None)
             for l in self.attach_layers}).to(device=ref.device)
         self._owner = object()
-        # past_key_values cache -> (memory_key, custody_key) it was populated under.
+        # past_key_values cache -> (memory_key, custody_key, adapter_state_digest) it was populated under.
         self._kv_bindings: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._kv_lock = threading.Lock()
+        # (per-tensor metadata, private bitwise copy of the adapter state, its SHA-256); see _adapter_state_digest.
+        self._adapter_digest_memo: tuple[Any, Any, str] | None = None
+        self._adapter_digest_lock = threading.Lock()
         self._hooks: list[Any] = []
         # joint mode: (self_attn, our stack entry) pushed onto that self_attn's shared dispatcher stack
         self._wrapped: list[tuple[nn.Module, tuple[object, int, Callable[..., Any]]]] = []
@@ -1137,7 +1140,10 @@ class GatedLatentReader(nn.Module):
         return self.adapters.parameters()
 
     def _fingerprint(self, cache: PreparedMemoryCache) -> tuple[Any, ...] | None:
-        """No-grad K/V cache key: adapter/slot versions + autocast state; None = uncacheable."""
+        """No-grad K/V cache key: adapter/slot versions + autocast state + adapter content digest; None = uncacheable.
+
+        The content digest is required: in-place `p.data` edits bypass autograd version counters, so versions
+        alone would serve stale K/V on a fresh forward (past_key_values=None)."""
         vers, nvers = _versions(list(self.adapters.parameters()) + cache._slots), _native_versions(cache.native_kv)
         pvers, bvers = cache._position_versions, cache._bias_versions
         if vers is None or nvers is None or pvers is None or bvers is None:
@@ -1147,7 +1153,7 @@ class GatedLatentReader(nn.Module):
             autocast = (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev))
         except (RuntimeError, TypeError, ValueError):
             autocast = (torch.is_autocast_enabled(), None)
-        return vers + (nvers, pvers, bvers, autocast)
+        return vers + (nvers, pvers, bvers, autocast, self._adapter_state_digest())
 
     def gates_all_zero(self) -> bool:
         return all(bool(torch.all(a.gate == 0)) for a in self.adapters.values())
@@ -1353,7 +1359,7 @@ class GatedLatentReader(nn.Module):
             _ACTIVE.reset(token)
 
     # -- past_key_values binding --------------------------------------------
-    def _check_kv_binding(self, past: Any, binding: tuple[str, Any] | None) -> None:
+    def _check_kv_binding(self, past: Any, binding: tuple[str, Any, str] | None) -> None:
         """Fail closed when a latent-conditioned cache is reused without the memory/custody it was built under.
 
         Joint mode with active memory also rejects a nonempty cache this reader never bound (donor-prefilled or
@@ -1379,8 +1385,11 @@ class GatedLatentReader(nn.Module):
                                        "prefill a fresh cache")
         if bound[0] != binding[0]:
             raise ValueError("past_key_values was prefilled with different latent memory; prefill a fresh cache")
+        if bound[2] != binding[2]:
+            raise ValueError("past_key_values was prefilled under different adapter/gate parameter values; its "
+                             "upper-layer K/V are stale; prefill a fresh cache")
 
-    def _bind_kv(self, binding: tuple[str, Any], *caches: Any) -> None:
+    def _bind_kv(self, binding: tuple[str, Any, str], *caches: Any) -> None:
         with self._kv_lock:
             for c in caches:
                 if c is None:
@@ -1390,6 +1399,33 @@ class GatedLatentReader(nn.Module):
                 except TypeError:
                     pass
 
+    def _adapter_state_digest(self) -> str:
+        """SHA-256 over every adapter/gate parameter and buffer (name, dtype, shape, raw bytes).
+
+        Content-based on purpose: in-place edits through `p.data` (and `p.data = ...` swaps) bypass autograd
+        version counters, so a revision counter alone could serve stale cached K/V. The bytes are re-hashed
+        only when they change: a device-side bitwise compare against a private copy (one host sync for
+        single-device adapters) returns the memoized digest otherwise."""
+        named = [(n, t.detach()) for n, t in (*self.adapters.named_parameters(), *self.adapters.named_buffers())]
+        meta = tuple((n, t.dtype, tuple(t.shape), t.device) for n, t in named)
+        with self._adapter_digest_lock, torch.no_grad(), torch.inference_mode(False):
+            flat = [t.reshape(-1).view(torch.uint8) for _, t in named]
+            cur = torch.cat(flat) if flat and len({b.device for b in flat}) == 1 else None
+            memo = self._adapter_digest_memo
+            if memo is not None and memo[0] == meta:
+                same = (torch.equal(cur, memo[1]) if cur is not None
+                        else all(torch.equal(a, b) for a, b in zip(flat, memo[1])))
+                if same:
+                    return memo[2]
+            h = hashlib.sha256()
+            for (n, t), b in zip(named, flat):
+                h.update(f"{n}|{t.dtype}|{tuple(t.shape)}|{b.numel()}|".encode("utf-8"))
+                h.update(b.cpu().numpy().tobytes())
+            digest = h.hexdigest()
+            snap = cur.clone() if cur is not None else [b.clone() for b in flat]
+            self._adapter_digest_memo = (meta, snap, digest)
+            return digest
+
     def _binding_digest(self, cache: PreparedMemoryCache) -> str:
         """Memory digest for KV-cache binding; joint mode also binds both modes and any fixed_joint_bias
         (additive and trainable-bias joint digests unchanged)."""
@@ -1398,6 +1434,11 @@ class GatedLatentReader(nn.Module):
             return d
         tag = "" if self.fixed_joint_bias is None else f"fixed={self.fixed_joint_bias!r}:"
         return hashlib.sha256(f"joint:{self.memory_rope_mode}:{tag}{d}".encode("utf-8")).hexdigest()
+
+    def _kv_binding(self, cache: PreparedMemoryCache) -> tuple[str, Any, str]:
+        """(memory digest, custody key, adapter-state digest) a KV cache is bound to: a cache prefilled under
+        other memory, another custody generation, or other adapter/gate parameter values is never continued."""
+        return self._binding_digest(cache), cache.custody_key, self._adapter_state_digest()
 
     # -- entry points --------------------------------------------------------
     def _needs_binding(self, call: _BoundCall, past: Any, cache: PreparedMemoryCache) -> bool:
@@ -1429,7 +1470,7 @@ class GatedLatentReader(nn.Module):
                                 "past_key_values=None); static/in-place/offloaded caches are unsupported "
                                 "(no exact rollback)")
             # Digest only when a cache is involved: cache-free scoring never hashes slot bytes.
-            binding = (self._binding_digest(cache), cache.custody_key) if self._needs_binding(call, past, cache) else None
+            binding = self._kv_binding(cache) if self._needs_binding(call, past, cache) else None
             self._check_kv_binding(past, binding)  # after the type guard: a bound StaticCache still TypeErrors
             streamer, buffered = (call.get("streamer") if buffer_streamer else None), None
             if buffer_streamer and cache.live_custody and streamer is not None:
@@ -1444,7 +1485,7 @@ class GatedLatentReader(nn.Module):
                 raise
             new_past = getattr(out, "past_key_values", None)
             if binding is None and new_past is not None:  # callee produced a cache despite use_cache resolving off
-                binding = (self._binding_digest(cache), cache.custody_key)
+                binding = self._kv_binding(cache)
         if binding is not None:
             self._bind_kv(binding, past, new_past)
         if buffered is not None:
@@ -1458,6 +1499,13 @@ class GatedLatentReader(nn.Module):
     def generate(self, *args: Any, memory: LatentMemoryInput | PreparedMemoryCache | None = None, **kwargs: Any) -> Any:
         gen = self.base_model.generate
         return self._run(gen, gen, args, kwargs, memory, buffer_streamer=True)
+
+    def trunk_forward(self, *args: Any, memory: LatentMemoryInput | PreparedMemoryCache | None = None,
+                      **kwargs: Any) -> Any:
+        """Decoder trunk only (no LM head; returns `last_hidden_state`) under `memory`, with the same gates,
+        custody validation, rollback and K/V-binding checks as forward()."""
+        trunk = _text_trunk(self.base_model)
+        return self._run(trunk, trunk.forward, args, kwargs, memory, buffer_streamer=False)
 
 
 # --------------------------------------------------------------------------- WSP bridge init

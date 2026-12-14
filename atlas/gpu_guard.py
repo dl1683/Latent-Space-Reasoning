@@ -1,6 +1,6 @@
 """Hardware thermal, power, and VRAM safety supervisor for local GPU runs.
 
-Enforces the local RTX 5090 Laptop safety policy (fail-closed):
+Enforces the local consumer GPU safety policy (fail-closed):
   - Rejects invalid config (max_temp_c > 76.0 or max_burst_seconds <= 0).
   - Reads Windows AC status directly via Win32 GetSystemPowerStatus (0.05 ms, no shell).
   - Queries nvidia-smi for the target GPU index and rejects non-finite or missing temp.

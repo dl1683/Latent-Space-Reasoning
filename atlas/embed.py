@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Protocol, Sequence
 
@@ -371,6 +372,8 @@ class LocalTransformerEncoder:
             import torch
             from transformers import AutoModel, AutoTokenizer
 
+            if bound is not None and not _torch_cpu_fp32_clean():
+                raise ValueError(_REDUCED_PRECISION_MSG)
             self._torch = torch
             self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
             tok_kw: dict[str, Any] = {
@@ -407,6 +410,12 @@ class LocalTransformerEncoder:
                 proj = qr_projection(native_dim, self._dim)
             else:
                 proj = None
+            if bound is not None and not _torch_cpu_fp32_clean(model):
+                raise ValueError(_REDUCED_PRECISION_MSG)
+            if bound is not None and not all(
+                getattr(getattr(model, "config", None), k, None) == v for k, v in _REUSE_TRANSFORMER_CONFIG.items()
+            ):
+                raise ValueError(f"loaded model config in {self._path} is not the supported reuse recipe (fail-closed)")
             if bound is not None and _checkpoint_digests(self._path) != bound:
                 raise ValueError(f"checkpoint files in {self._path} changed while loading (fail-closed)")
         except BaseException:
@@ -479,6 +488,10 @@ class LocalTransformerEncoder:
             for i in range(0, len(prefixed), self._batch_size):
                 if self._checkpoint_fn is not None:
                     self._checkpoint_fn(f"embed_batch_{i}")
+                # A reuse-bound encoder must stay strict FP32 around EVERY batch, not only at load: this covers
+                # an already-loaded encoder and any flip that reverses before the final batch ends.
+                if self._reuse_digests is not None and not _torch_cpu_fp32_clean(self._model):
+                    raise ValueError(_REDUCED_PRECISION_MSG)
                 batch = prefixed[i : i + self._batch_size]
                 enc = self._tok(
                     batch,
@@ -507,6 +520,8 @@ class LocalTransformerEncoder:
                     arr = arr[:, : self._dim]
                 elif self._proj is not None:
                     arr = arr @ self._proj
+                if self._reuse_digests is not None and not _torch_cpu_fp32_clean(self._model):
+                    raise ValueError(_REDUCED_PRECISION_MSG)
                 out_chunks.append(_l2_normalize(arr))
         return np.vstack(out_chunks)
 
@@ -539,6 +554,62 @@ def _dist_version(name: str) -> str:
 
 # The one supported transformer recipe for reuse: the CLI's CPU small BERT-style CLS encoder (native 384-d).
 _REUSE_TRANSFORMER_CONFIG = {"model_type": "bert", "hidden_size": 384, "num_hidden_layers": 12, "num_attention_heads": 12}
+# Bumped whenever the reuse recipe's guarantees change, so keys minted under an older (here: unguarded
+# ambient-precision) recipe never match. 2 = strict-FP32 ambient + weight checks and TOCTOU-safe reads.
+_REUSE_TRANSFORMER_RECIPE_VERSION = 2
+_FPMATH_ENV_VARS = ("ONEDNN_DEFAULT_FPMATH_MODE", "DNNL_DEFAULT_FPMATH_MODE")
+_IEEE_FP32_PRECISIONS = (None, "none", "ieee")
+_REDUCED_PRECISION_MSG = ("ambient CPU reduced-precision state (autocast, float32 matmul precision, oneDNN fpmath, "
+                          "default dtype, or non-FP32 weights) breaks the strict-FP32 reuse recipe (fail-closed)")
+
+
+def _torch_cpu_fp32_clean(model: Any = None) -> bool:
+    """True only when nothing ambient can run the CPU transformer reuse recipe below strict IEEE FP32.
+
+    Never imports torch: without a loaded torch only the oneDNN fpmath environment can be checked (and
+    a `model` cannot be verified, so it fails). Checks: oneDNN/DNNL fpmath env vars unset or "STRICT";
+    default dtype float32; CPU autocast off; float32 matmul precision "highest"; the backend-wide,
+    oneDNN-wide and oneDNN-matmul fp32 precisions "none"/"ieee"; oneDNN TF32 off (None = unset); and,
+    for `model`, every floating-point parameter and buffer float32. Any error inspecting the state fails.
+    """
+    for key in _FPMATH_ENV_VARS:
+        if os.environ.get(key, "").strip().upper() not in ("", "STRICT"):
+            return False
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return model is None
+    try:
+        if torch.get_default_dtype() != torch.float32:
+            return False
+        try:
+            cpu_autocast = torch.is_autocast_enabled("cpu")
+        except TypeError:  # older torch: device-less is_autocast_enabled()
+            cpu_autocast = torch.is_autocast_cpu_enabled()
+        if cpu_autocast:
+            return False
+        if getattr(torch, "get_float32_matmul_precision", lambda: "highest")() != "highest":
+            return False
+        backends = getattr(torch, "backends", None)
+        mkldnn = getattr(backends, "mkldnn", None)
+        if getattr(backends, "fp32_precision", None) not in _IEEE_FP32_PRECISIONS:
+            return False
+        # The oneDNN backend default applies to matmul whenever the matmul setting is "none".
+        if getattr(mkldnn, "fp32_precision", None) not in _IEEE_FP32_PRECISIONS:
+            return False
+        if getattr(getattr(mkldnn, "matmul", None), "fp32_precision", None) not in _IEEE_FP32_PRECISIONS:
+            return False
+        if getattr(mkldnn, "allow_tf32", False) not in (None, False):  # torch 2.12 reports None when unset
+            return False
+        if model is not None:
+            params, buffers = getattr(model, "parameters", None), getattr(model, "buffers", None)
+            if not callable(params) or not callable(buffers):
+                return False
+            for t in (*params(), *buffers()):
+                if t.is_floating_point() and t.dtype != torch.float32:
+                    return False
+    except Exception:
+        return False
+    return True
 
 
 def _checkpoint_digests(path: Path) -> dict[str, str]:
@@ -570,22 +641,38 @@ def _transformer_fingerprint_fields(enc: LocalTransformerEncoder) -> dict[str, A
         return None
     if enc._model is not None and enc._reuse_digests is None:
         return None  # the in-memory weights were never bound to checkpoint digests
+    if not _torch_cpu_fp32_clean(enc._model):
+        return None  # ambient reduced precision (or non-FP32 loaded weights): vectors would not be strict FP32
+    bound = enc._reuse_digests
+    try:
+        # Unbound: digest BEFORE the config reads and again after them (below); a mismatch binds nothing.
+        # This double digest detects a swap that is concurrent with, or persists across, the config reads.
+        # It cannot detect a change-and-restore (ABA) between the two digests: the bytes the config reads
+        # saw are not themselves hashed. Bound: the binding stays authoritative until close() (the next
+        # weight load re-verifies it on both sides).
+        digests = bound if bound is not None else _checkpoint_digests(enc._path)
+    except OSError:
+        return None  # checkpoint files cannot be read: no binding, full encoding
     cfg = _read_json_dict(enc._path / "config.json")
     if cfg is None or any(cfg.get(k) != v for k, v in _REUSE_TRANSFORMER_CONFIG.items()):
         return None
+    if any(cfg.get(k) not in (None, "float32") for k in ("torch_dtype", "dtype")):
+        return None  # a reduced-precision checkpoint declaration (it may load in that dtype)
     try:
         if _detect_pooling_from_config(enc._path) not in (None, "cls"):
             return None
     except ValueError:
         return None
-    try:
-        digests = enc._reuse_digests if enc._reuse_digests is not None else _checkpoint_digests(enc._path)
-    except OSError:
-        return None  # checkpoint files cannot be read: no binding, full encoding
     if not any(n.endswith((".safetensors", ".bin")) for n in digests):
         return None
     if not _tokenizer_pads_right(enc._path):
         return None  # CLS pooling reads position 0, which holds the CLS token only under right padding
+    if bound is None:
+        try:
+            if _checkpoint_digests(enc._path) != digests:
+                return None  # a file changed between the digest and the config reads: bind nothing
+        except OSError:
+            return None
     enc._reuse_digests = digests  # bound: the next weight load must see exactly these files
     native = _REUSE_TRANSFORMER_CONFIG["hidden_size"]
     projection = {"kind": "none"} if enc._dim == native else {"kind": "qr", "seed": QR_PROJECTION_SEED, "native_dim": native}
@@ -600,6 +687,7 @@ def _transformer_fingerprint_fields(enc: LocalTransformerEncoder) -> dict[str, A
         "dim": enc._dim,
         "backend": "torch-cpu",
         "precision": "float32",
+        "recipe_version": _REUSE_TRANSFORMER_RECIPE_VERSION,
         "libs": {n: _dist_version(n) for n in ("torch", "transformers", "tokenizers")},
     }
 
@@ -921,8 +1009,17 @@ class OnnxCpuEncoder:
                 if k in self._inputs
             }
             out = np.asarray(self._sess.run([self._out_name], feed)[0], dtype=np.float32)
+            # Fail closed on any shape but [B, H] or [B, T>=1, H]: a [1, H] row would otherwise broadcast
+            # into every row of the batch.
+            if out.ndim not in (2, 3):
+                raise ValueError(f"ONNX output rank {out.ndim} is not 2 or 3 (fail-closed)")
             if out.ndim == 3:
+                if out.shape[1] < 1:
+                    raise ValueError(f"ONNX output {out.shape} has an empty sequence axis (fail-closed)")
                 out = out[:, 0]  # CLS of last_hidden_state
+            if out.shape != (sel.size, self._native_dim):
+                raise ValueError(f"ONNX output shape {out.shape} != expected {(sel.size, self._native_dim)} "
+                                 "(fail-closed)")
             raw[sel] = out  # scatter back: exact original input order
         return _l2_normalize(raw @ self._proj if self._proj is not None else raw)
 

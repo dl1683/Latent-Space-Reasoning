@@ -663,6 +663,14 @@ _LINE_DIGEST_BYTES = 16
 # bytes; manifests without `line_hash_version` carry legacy raw digests (version 1), which are never
 # compared against redacted ones nor re-saved. Withheld paths (`is_withheld_path`) keep no digests.
 _LINE_HASH_VERSION_REDACTED = 2
+# Redacted (v2) digests are written ONLY under these names, never under the legacy `line_hash_sources`
+# key / `line_hash_off.npy` + `line_hashes.npy` sidecar: a pre-3c writer reads only the legacy names, so
+# it sees no sidecar (delta_status="unknown") and can never overwrite redacted digests with raw ones.
+# Commit 3c snapshots (legacy names + `line_hash_version == 2`) stay readable.
+_LINE_HASH_KEY_REDACTED = "redacted_line_hash_sources"
+_LINE_HASH_KEY_LEGACY = "line_hash_sources"
+_LINE_HASH_FILES_REDACTED = ("redacted_line_hash_off.npy", "redacted_line_hashes.npy")
+_LINE_HASH_FILES_LEGACY = ("line_hash_off.npy", "line_hashes.npy")
 _NUL_RUN_RE = re.compile(rb"\x00*")
 # Transaction-wide delta budget: past either bound, further edited sources in the same
 # maintain() degrade to delta_status="unknown" (never a stalled maintenance call).
@@ -712,6 +720,21 @@ def _parse_line_hash_version(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > _LINE_HASH_VERSION_REDACTED:
         raise ValueError(f"Unsupported line_hash_version={raw!r} (expected 1..{_LINE_HASH_VERSION_REDACTED})")
     return raw
+
+
+_FP_DRIFT_MSG = ("encoder fingerprint changed during encoding (ambient precision drift); "
+                 "aborting snapshot transaction (fail-closed)")
+
+
+def _finite_optional_float(meta: Mapping[str, Any], key: str) -> float | None:
+    """`meta[key]` as a finite float, or None when absent/null; anything else (bool, string, list,
+    NaN, +-Inf) raises ValueError (fail-closed)."""
+    raw = meta.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        raise ValueError(f"manifest {key}={raw!r} is not a finite number (fail-closed)")
+    return float(raw)
 
 
 def _redacted_line_hashes(raw: bytes) -> tuple[bytes, ...]:
@@ -1324,14 +1347,15 @@ class AtlasSnapshot:
             return {}
         if _parse_line_hash_version(self.__dict__.get("_line_hashes_file_version", 1)) < _LINE_HASH_VERSION_REDACTED:
             return {}  # legacy raw digests: never compared with redacted ones (edits report "unknown")
+        off_name, digest_name = self.__dict__.get("_line_hashes_file_names", _LINE_HASH_FILES_LEGACY)
         try:
-            off = np.load(adir / "line_hash_off.npy", allow_pickle=False)
-            digests = np.load(adir / "line_hashes.npy", allow_pickle=False)
+            off = np.load(adir / off_name, allow_pickle=False)
+            digests = np.load(adir / digest_name, allow_pickle=False)
         except FileNotFoundError:
             if not adir.exists():  # whole set pruned past its grace window
                 return {}
             raise ValueError(f"incomplete line-hash sidecar in {adir.name} "
-                             "(line_hash_off.npy and line_hashes.npy must both exist)") from None
+                             f"({off_name} and {digest_name} must both exist)") from None
         sources = tuple(self.__dict__.get("_line_hashes_sources", ()))
         if len(set(sources)) != len(sources):
             raise ValueError("line_hash_sources contains duplicate source ids")
@@ -2312,6 +2336,9 @@ class AtlasSnapshot:
         # Bound BEFORE encoding: the weights that load next must be exactly the fingerprinted checkpoint.
         fp = None if kwargs.get("dense_storage", "fp32") == "int8" else _encoder_fingerprint(encoder)
         routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
+        if fp is not None and _encoder_fingerprint(encoder) != fp:
+            # The recipe changed while encoding: the vectors may mix precisions, so build nothing.
+            raise ValueError(_FP_DRIFT_MSG)
         snap = cls.build_from_precomputed(
             raw_units, routing, multivecs, encoder_id=encoder.model_id,
             redacted_text_provenance=tv >= TOKENIZER_VERSION_V3, **{**kwargs, "include_source_context": use_ctx},
@@ -2654,12 +2681,17 @@ class AtlasSnapshot:
                                 if uid is not None:
                                     hits[i] = uid
                     misses = [i for i in range(len(staged_new_units)) if i not in hits]
-                    staged_X_new = np.empty((len(staged_new_units), self.dim), dtype=np.float32)
-                    staged_mv_quant = [None] * len(staged_new_units)  # type: ignore[list-item]
                     if misses:
                         routing, multivecs = encoder.encode_units(
                             [texts[i] for i in misses], max_subspans=max_subspans,
                         )
+                    if fp is not None and _encoder_fingerprint(encoder) != fp:
+                        # The recipe changed while encoding: the new vectors may mix precisions (and with cached
+                        # rows). Raise before any live state is touched; maintain() discards the candidate.
+                        raise ValueError(_FP_DRIFT_MSG)
+                    staged_X_new = np.empty((len(staged_new_units), self.dim), dtype=np.float32)
+                    staged_mv_quant = [None] * len(staged_new_units)  # type: ignore[list-item]
+                    if misses:
                         if len(routing) != len(misses) or len(multivecs) != len(misses):
                             raise ValueError("encoder returned mismatched unit vector counts")
                         norms = np.maximum(
@@ -3258,13 +3290,14 @@ class AtlasSnapshot:
             line_rows = [self._active_line_hashes[sid] for sid in line_sources]
             line_off = np.zeros(len(line_sources) + 1, dtype=np.int64)
             np.cumsum([len(r) for r in line_rows], out=line_off[1:])
-            arrays["line_hash_off"] = line_off
-            arrays["line_hashes"] = np.frombuffer(
+            arrays[_LINE_HASH_FILES_REDACTED[0].removesuffix(".npy")] = line_off
+            arrays[_LINE_HASH_FILES_REDACTED[1].removesuffix(".npy")] = np.frombuffer(
                 b"".join(h for r in line_rows for h in r), dtype=np.uint8,
             ).reshape(-1, _LINE_DIGEST_BYTES)
             reuse_keys = self.__dict__.get("_reuse_keys")
             reuse_meta: dict[str, Any] | None = None
-            if reuse_keys is not None and reuse_keys.shape == (self._n_active, _REUSE_KEY_BYTES):
+            if (reuse_keys is not None and not self._is_q8
+                    and reuse_keys.shape == (self._n_active, _REUSE_KEY_BYTES)):
                 arrays["reuse_keys"] = reuse_keys
                 reuse_meta = {
                     "schema": _REUSE_SCHEMA_VERSION,
@@ -3303,7 +3336,7 @@ class AtlasSnapshot:
                     for sid, e in sorted(self.source_census.items())
                 },
                 "retired_occurrences": [[int(o), int(v)] for o, v in self.retired_occurrences],
-                "line_hash_sources": line_sources,
+                _LINE_HASH_KEY_REDACTED: line_sources,  # never the legacy key (see _LINE_HASH_KEY_REDACTED)
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
             if reuse_meta is not None:
@@ -3554,13 +3587,20 @@ class AtlasSnapshot:
             raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
         # Any explicit line_hash_version is validated here, independent of sidecar presence.
         lh_version = _parse_line_hash_version(meta.get("line_hash_version", 1))
-        lh_sources = meta.get("line_hash_sources")
-        if "line_hash_sources" in meta and not (
-            isinstance(lh_sources, list) and all(isinstance(s, str) for s in lh_sources)
-        ):
-            raise ValueError("line_hash_sources must be a list of source-id strings")
-        if lh_version >= _LINE_HASH_VERSION_REDACTED and "line_hash_sources" not in meta:
-            raise ValueError(f"line_hash_version={lh_version} manifest is missing line_hash_sources")
+        for lh_key in (_LINE_HASH_KEY_REDACTED, _LINE_HASH_KEY_LEGACY):
+            lh_sources = meta.get(lh_key)
+            if lh_key in meta and not (isinstance(lh_sources, list) and all(isinstance(s, str) for s in lh_sources)):
+                raise ValueError(f"{lh_key} must be a list of source-id strings")
+        if _LINE_HASH_KEY_REDACTED in meta:
+            if _LINE_HASH_KEY_LEGACY in meta:
+                raise ValueError(f"manifest carries both {_LINE_HASH_KEY_REDACTED} and {_LINE_HASH_KEY_LEGACY} "
+                                 "(ambiguous line-hash sidecar)")
+            if "line_hash_version" in meta and lh_version != _LINE_HASH_VERSION_REDACTED:
+                raise ValueError(f"{_LINE_HASH_KEY_REDACTED} requires line_hash_version={_LINE_HASH_VERSION_REDACTED} "
+                                 f"(got {lh_version})")
+        elif lh_version >= _LINE_HASH_VERSION_REDACTED and _LINE_HASH_KEY_LEGACY not in meta:
+            raise ValueError(f"line_hash_version={lh_version} manifest is missing {_LINE_HASH_KEY_REDACTED} "
+                             f"(or legacy {_LINE_HASH_KEY_LEGACY})")
         snap = cls(
             dim=meta["dim"],
             encoder_id=meta["encoder_id"],
@@ -3632,12 +3672,22 @@ class AtlasSnapshot:
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
         else:
             self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
-        if load_dense and (adir / "whiten_w0.npy").exists():
+            # Every centered row and query depends on mu_e: a wrong-shape or non-finite mean fails closed.
+            if self.mu_epoch.shape != (self.dim,) or not np.all(np.isfinite(self.mu_epoch)):
+                raise ValueError(f"mu_epoch.npy must be finite of shape ({self.dim},) "
+                                 f"(got {self.mu_epoch.shape}; fail-closed)")
+        # Validated unconditionally (also BM25-only and unwhitened loads); applied only with the matrix below.
+        whiten_alpha = _finite_optional_float(meta, "whiten_alpha")
+        whiten_lambda = _finite_optional_float(meta, "whiten_lambda")
+        has_w0 = (adir / "whiten_w0.npy").exists()
+        if load_dense and (whiten_alpha is not None or whiten_lambda is not None) and not has_w0:
+            raise ValueError("manifest declares whitening parameters but whiten_w0.npy is missing (fail-closed)")
+        if load_dense and has_w0:
             self.whiten_w0 = np.array(col("whiten_w0"), dtype=np.float32)
-            alpha = meta.get("whiten_alpha")
-            self.whiten_alpha = None if alpha is None else float(alpha)
-            lam = meta.get("whiten_lambda")
-            self.whiten_lambda = None if lam is None else float(lam)
+            if self.whiten_w0.shape != (self.dim, self.dim) or not np.all(np.isfinite(self.whiten_w0)):
+                raise ValueError(f"whiten_w0.npy must be finite of shape ({self.dim}, {self.dim}) "
+                                 f"(got {self.whiten_w0.shape}; fail-closed)")
+            self.whiten_alpha, self.whiten_lambda = whiten_alpha, whiten_lambda
         active = col("active")
         if active.dtype != np.bool_ or tuple(active.shape) != (n,):
             raise ValueError(f"active.npy must be bool of shape ({n},) (got {active.dtype} {tuple(active.shape)})")
@@ -3716,12 +3766,20 @@ class AtlasSnapshot:
         if load_dense and self._n_active > 0 and not self._is_q8:
             self._live_x_sum = _sum_rows_f64(self._X, np.flatnonzero(active_mask))
 
-        if "line_hash_sources" in meta:
+        if _LINE_HASH_KEY_REDACTED in meta:  # current layout: always redacted (v2) digests
+            lh_key, lh_files, lh_version = _LINE_HASH_KEY_REDACTED, _LINE_HASH_FILES_REDACTED, _LINE_HASH_VERSION_REDACTED
+        elif _LINE_HASH_KEY_LEGACY in meta:  # pre-isolation layout: raw (v1) or Commit 3c redacted (v2)
+            lh_key, lh_files = _LINE_HASH_KEY_LEGACY, _LINE_HASH_FILES_LEGACY
+            lh_version = _parse_line_hash_version(meta.get("line_hash_version", 1))
+        else:
+            lh_key = None
+        if lh_key is not None:
             # Lazy: record the immutable sidecar only; maintain()/save() materialize it.
             self.__dict__["_line_hash_store"] = None
             self._line_hashes_file = adir
-            self._line_hashes_sources = tuple(str(sid) for sid in meta["line_hash_sources"])
-            self.__dict__["_line_hashes_file_version"] = _parse_line_hash_version(meta.get("line_hash_version", 1))
+            self._line_hashes_sources = tuple(str(sid) for sid in meta[lh_key])
+            self.__dict__["_line_hashes_file_version"] = lh_version
+            self.__dict__["_line_hashes_file_names"] = lh_files
 
         self._reuse_keys = self._load_reuse_keys(adir, meta) if load_dense and not self._is_q8 else None
 
@@ -3797,6 +3855,9 @@ class AtlasSnapshot:
         self.idf_epoch = {k: float(v) for k, v in meta["idf_epoch"].items()}
         if load_dense:
             self.mu_epoch = arrs["mu_epoch"].astype(np.float32)
+            if self.mu_epoch.shape != (self.dim,) or not np.all(np.isfinite(self.mu_epoch)):
+                raise ValueError(f"v1 mu_epoch must be finite of shape ({self.dim},) "
+                                 f"(got {self.mu_epoch.shape}; fail-closed)")
             raw_x = arrs["raw_x"].astype(np.float32)
             z_ep = arrs["z_epoch"].astype(np.float32)
             mv_offsets = arrs["mv_offsets"]

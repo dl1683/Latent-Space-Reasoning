@@ -10,7 +10,7 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from atlas.benchmarks import pilot_native_cg as P
-from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader
+from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, serialize_exact_prefix_units
 
 _SPECIAL = {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
 _SPLIT = re.compile("(" + "|".join(re.escape(s) for s in _SPECIAL) + ")")
@@ -100,11 +100,12 @@ class TestNativeCG(unittest.TestCase):
 
     def test_exact_corpus_bank_refuses_overflow_and_no_truncation(self):
         r, (k, _, n) = self.r, self.c
-        expect = r.sink_len + sum(len(f"- {d}\n") for d in DOCS)
+        expect = r.sink_len + len(serialize_exact_prefix_units(DOCS))  # one token per char (mock tokenizer)
         self.assertEqual(n, expect)
         self.assertEqual(tuple(k.shape[:3]), (2, 2, expect))
         long_doc = "x" * 400  # longer than encode_unit's 256 default: must NOT be truncated
-        self.assertEqual(r.exact_corpus_bank([long_doc], max_total_tokens=1024)[2], r.sink_len + 403)
+        self.assertEqual(r.exact_corpus_bank([long_doc], max_total_tokens=1024)[2],
+                         r.sink_len + len(serialize_exact_prefix_units([long_doc])))
         with self.assertRaises(ValueError):
             r.exact_corpus_bank(DOCS, max_total_tokens=n - 1)
         r.sink_prefix = "XX"  # boundary mismatch must raise
@@ -121,7 +122,7 @@ class TestNativeCG(unittest.TestCase):
         k, v, n, logits = r.continue_from_bank(c, input_ids=ids)
         self.assertEqual((n, int(k.shape[2]), tuple(logits.shape)), (c[2] + 4, c[2] + 4, (MODEL_VOCAB,)))
         with torch.inference_mode():  # cached continuation == full prefill
-            full = r.model.model(input_ids=torch.cat([torch.tensor([r.tokenizer._ids(CHAT_SINK_PREFIX + "".join(f"- {d}\n" for d in DOCS))]), ids], 1))
+            full = r.model.model(input_ids=torch.cat([torch.tensor([r.tokenizer._ids(CHAT_SINK_PREFIX + serialize_exact_prefix_units(DOCS))]), ids], 1))
             ref = r.model.lm_head(full.last_hidden_state[0, -1]).float()
         self.assertLess(float((logits - ref).abs().max()), 1e-4)
         for bad in ({}, {"input_ids": ids, "inputs_embeds": torch.zeros(1, 4, 32)}):

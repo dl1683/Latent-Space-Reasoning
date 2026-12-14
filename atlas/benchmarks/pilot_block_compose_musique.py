@@ -46,7 +46,7 @@ from typing import Any, Callable, Sequence
 
 from atlas.benchmarks.pilot_native_cg import COOLDOWN_S, DUTY_REST_FRAC, PACE_EVERY_LAYERS, SEED, SNAPSHOTS, \
     _bootstrap, exact_suffix
-from atlas.kv_reader import CHAT_SINK_PREFIX
+from atlas.kv_reader import CHAT_SINK_PREFIX, serialize_exact_prefix_units
 from atlas.native_generate import generate_from_bank
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -645,7 +645,7 @@ def main() -> int:
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(str(SNAPSHOTS[args.model]), local_files_only=True)
-    count = lambda texts: len(tok(CHAT_SINK_PREFIX + "".join(f"- {t}\n" for t in texts))["input_ids"])  # noqa: E731
+    count = lambda texts: len(tok(CHAT_SINK_PREFIX + serialize_exact_prefix_units(texts))["input_ids"])  # noqa: E731
     answer = lambda q: len(tok(exact_suffix(q), add_special_tokens=False)["input_ids"]) + int(GEN["max_new_tokens"])  # noqa: E731
     recs, skipped = select_examples(records, n, count_tokens=count, max_joint_tokens=cfg["max_joint_tokens"],
                                     max_block_tokens=cfg["max_block_tokens"], answer_tokens=answer)

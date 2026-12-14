@@ -229,12 +229,20 @@ class KvHeadMaskTests(unittest.TestCase):
                                      stop_at_newline=True)
             self.assertEqual((cut["text"], cut["stop_reason"], cut["generated_tokens"]), ("Lisbon", "newline", 8))
             self.assertLessEqual(r.decode_forwards, 7 + decode_chunk)  # stops within one chunk
+            # Stats: the newline token (decision 7) ends decoding; 7 visible tokens precede it; every forward
+            # (prefill + decode, including overshoot inside the final chunk) is counted.
+            self.assertEqual((cut["stop_id"], cut["stop_pos"], cut["visible_tokens"], cut["total_decisions_incl_eos"],
+                              cut["forward_passes"]), (nl[0], 7, 7, 8, 1 + r.decode_forwards))
         free = generate_from_bank(_ScriptedReader(enc(" Lisbon\nmore text here")), (None, None, 5), "q",
                                   max_new_tokens=16)
         self.assertEqual((free["text"], free["stop_reason"]), ("Lisbon\nmore tex", "token_limit"))
+        self.assertEqual((free["stop_id"], free["stop_pos"], free["visible_tokens"], free["total_decisions_incl_eos"]),
+                         (None, None, 16, 16))
         r = generate_from_bank(_ScriptedReader(enc(" Lis") + [eos] + nl), (None, None, 5), "q",
                                max_new_tokens=16, stop_at_newline=True)
         self.assertEqual((r["text"], r["stop_reason"], r["generated_tokens"]), ("Lis", "stop_id", 4))
+        self.assertEqual((r["stop_id"], r["stop_pos"], r["visible_tokens"], r["total_decisions_incl_eos"]),
+                         (eos, 4, 4, 5))  # the EOS decision is counted but never emitted
         r = generate_from_bank(_ScriptedReader(nl + enc("abc")), (None, None, 5), "q", max_new_tokens=8,
                                stop_at_newline=True)
         self.assertEqual((r["text"], r["stop_reason"], r["generated_tokens"]), ("", "newline", 1))

@@ -1,9 +1,12 @@
 """CPU wiring checks; no pretrained weights or task-quality claims."""
+import copy
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import torch
 
+from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
+from atlas.kv_reader import NativeKvReader
 from atlas.native_generate import generate_from_bank
 
 
@@ -46,10 +49,13 @@ class FakeReader:
         self.head_calls += 1
         return torch.nn.functional.one_hot(h.long().flatten(), 16).float()
 
-    def _greedy_decode(self, cache, first, base_len, max_new_tokens, decode_chunk, checkpoint_fn, label):
+    def _greedy_decode(self, cache, first, base_len, max_new_tokens, decode_chunk, checkpoint_fn, label, trace=None):
         self.decode_args = (cache, base_len, max_new_tokens)
         if checkpoint_fn:
             checkpoint_fn(label)
+        if trace is not None:  # token limit: every decision emitted, one forward per decision after the seed
+            trace.update(stop_id=None, stop_kind=None, stop_pos=None, decisions=max_new_tokens,
+                         decode_forwards=max_new_tokens - 1)
         return [int(first.item())] * max_new_tokens
 
 
@@ -93,13 +99,119 @@ class TestNativeGenerate(unittest.TestCase):
 
     def test_early_stop_and_invalid_arguments(self):
         r = FakeReader()
-        r._greedy_decode = lambda *a: []
+        r._greedy_decode = lambda *a, **k: []
         self.assertEqual(generate_from_bank(r, None, "q")["stop_reason"], "stop_id")
         for args in ({"latent_steps": -1}, {"update": "bad"}, {"max_new_tokens": 0}, {"decode_chunk": 0}):
             with self.assertRaises(ValueError):
                 generate_from_bank(r, None, "q", **args)
         with self.assertRaises(ValueError):
             generate_from_bank(r, None, " ")
+
+
+    def test_stats_newline_default_and_memory_guard(self):
+        r = FakeReader()  # no newline_token_ids attribute: newline mode would raise AttributeError
+        out = generate_from_bank(r, (3, 0, 8), "q", max_new_tokens=5, latent_steps=2, stop_at_newline=False)
+        self.assertEqual(out, generate_from_bank(FakeReader(), (3, 0, 8), "q", max_new_tokens=5, latent_steps=2))
+        self.assertEqual({k: out[k] for k in ("stop_id", "stop_pos", "visible_tokens", "total_decisions_incl_eos",
+                                              "forward_passes")},
+                         {"stop_id": None, "stop_pos": None, "visible_tokens": 5, "total_decisions_incl_eos": 5,
+                          "forward_passes": 1 + 2 + 4})
+        with self.assertRaises(AttributeError):
+            generate_from_bank(FakeReader(), None, "q", stop_at_newline=True)
+        with self.assertRaisesRegex(ValueError, "memory requires gated"):
+            generate_from_bank(FakeReader(), None, "q", memory=object())
+        with self.assertRaises(TypeError):
+            generate_from_bank(FakeReader(), None, "q", gated=object())
+
+
+D_ATLAS, NEW = 32, 6
+
+
+class _IdTokenizer:
+    """Deterministic id tokenizer: one id per character, decode = space-joined ids."""
+
+    def __call__(self, text, add_special_tokens=True, return_tensors="pt"):
+        return {"input_ids": torch.tensor([[3 + ord(c) % 200 for c in text]])}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return " ".join(str(int(i)) for i in ids)
+
+
+class _TinyReader:
+    """The real NativeKvReader decode loop over a tiny fp32 Qwen3ForCausalLM (no stop ids)."""
+
+    device = "cpu"
+
+    def __init__(self, model):
+        self.model, self.tokenizer, self.stop_ids = model, _IdTokenizer(), ()
+        self.n_layers = model.config.num_hidden_layers
+        self._greedy_decode = MethodType(NativeKvReader._greedy_decode, self)
+        self._build_dynamic_cache = MethodType(NativeKvReader._build_dynamic_cache, self)
+
+
+class GatedGenerateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        torch.manual_seed(0)
+        cfg = Qwen3Config(hidden_size=64, intermediate_size=128, num_hidden_layers=8, num_attention_heads=4,
+                          num_key_value_heads=2, head_dim=16, vocab_size=256, max_position_embeddings=128,
+                          pad_token_id=0, bos_token_id=1, eos_token_id=2, tie_word_embeddings=False)
+        cls.ref = Qwen3ForCausalLM(cfg).eval()
+        cls.ref.generation_config.eos_token_id = None
+        g = torch.Generator().manual_seed(2)
+        cls.mem = LatentMemoryInput(global_slots=torch.randn(4, D_ATLAS, generator=g),
+                                    witness_slots=torch.randn(3, D_ATLAS, generator=g))
+
+    def _pair(self, gate: float):
+        torch.manual_seed(5)
+        model = copy.deepcopy(self.ref)
+        gated = GatedLatentReader(model, d_atlas=D_ATLAS).eval()
+        with torch.no_grad():
+            for a in gated.adapters.values():
+                a.gate.fill_(gate)
+        return _TinyReader(model), gated
+
+    @staticmethod
+    def _tokens(out):
+        return [int(t) for t in out["text"].split()]
+
+    def _hf(self, model_or_gated, prompt, **kw):
+        ids = _IdTokenizer()(prompt)["input_ids"]
+        out = model_or_gated.generate(ids, max_new_tokens=NEW, min_new_tokens=NEW, do_sample=False, pad_token_id=0,
+                                      **kw)
+        return out[0, ids.shape[1]:].tolist()
+
+    def test_gated_generation_runs_every_step_through_the_gates(self):
+        prompt = "latent atlas"
+        r, gated = self._pair(gate=2.0)
+        plain = generate_from_bank(r, None, prompt, max_new_tokens=NEW, decode_chunk=4)
+        through = generate_from_bank(r, None, prompt, max_new_tokens=NEW, decode_chunk=4, gated=gated,
+                                     memory=self.mem)
+        # Reference: HF greedy generation through the same gated reader (gates applied at every step).
+        self.assertEqual(self._tokens(through), self._hf(gated, prompt, memory=self.mem))
+        self.assertEqual(self._tokens(plain), self._hf(r.model, prompt))
+        self.assertNotEqual(self._tokens(through), self._tokens(plain))  # the gates really change the decode
+        self.assertEqual((through["forward_passes"], through["total_decisions_incl_eos"], through["stop_id"]),
+                         (1 + (NEW - 1), NEW, None))
+        # Prepared memory, and memory=None through the reader, behave like the plain path's counterparts.
+        prepared = gated.prepare_memory(self.mem)
+        again = generate_from_bank(r, None, prompt, max_new_tokens=NEW, gated=gated, memory=prepared)
+        self.assertEqual(self._tokens(again), self._tokens(through))
+        self.assertEqual(generate_from_bank(r, None, prompt, max_new_tokens=NEW, gated=gated), plain)
+        # Feedback latent steps also run under the gates (positions and pass count accounted).
+        lat = generate_from_bank(r, None, prompt, max_new_tokens=NEW, latent_steps=2, gated=gated, memory=self.mem)
+        self.assertEqual(lat["forward_passes"], 1 + 2 + (NEW - 1))
+
+    def test_zero_gates_match_plain_and_foreign_reader_is_rejected(self):
+        r, gated = self._pair(gate=0.0)
+        plain = generate_from_bank(r, None, "zero gate", max_new_tokens=NEW)
+        self.assertEqual(generate_from_bank(r, None, "zero gate", max_new_tokens=NEW, gated=gated, memory=self.mem),
+                         plain)
+        other, _ = self._pair(gate=0.0)
+        with self.assertRaisesRegex(ValueError, "must wrap reader.model"):
+            generate_from_bank(other, None, "zero gate", gated=gated, memory=self.mem)
 
 
 if __name__ == "__main__":

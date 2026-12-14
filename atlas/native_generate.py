@@ -3,9 +3,14 @@
 This is an inference seam, not a trained latent reasoner. The optional feedback
 and pause steps are experimental controls. The caller owns snapshot/revocation
 custody for the entire call and must not publish a stale response.
+
+With `gated=` (a `GatedLatentReader` wrapping `reader.model`), every forward pass
+(prefill, latent steps, decode) runs through `gated.trunk_forward(memory=...)`, so the
+gates, custody validation and K/V-binding checks are never bypassed.
 """
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 
@@ -21,6 +26,8 @@ def generate_from_bank(
     checkpoint_fn: Any | None = None,
     stop_at_newline: bool = False,
     position_offset: int | None = None,
+    gated: Any | None = None,
+    memory: Any | None = None,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -33,6 +40,16 @@ def generate_from_bank(
     only the text before the newline (short-answer mode).
     `position_offset` sets the RoPE position of the first prompt token independently of the
     physical cache length (a compacted bank keeps its original positions); default mem_len.
+    `gated` / `memory`: generate through a `GatedLatentReader` (which must wrap `reader.model`)
+    under `memory` (a `LatentMemoryInput`, prepared once, a `PreparedMemoryCache`, or None);
+    `memory` without `gated` is rejected.
+
+    Returned stats: `stop_id` (the token that ended decoding: an EOS/stop id, never emitted,
+    or the newline-bearing token in `stop_at_newline` mode; None at the token limit),
+    `stop_pos` (its 0-based index among the greedy decisions), `visible_tokens` (emitted
+    tokens before the newline cut), `total_decisions_incl_eos` (greedy decisions consumed,
+    the stop id included) and `forward_passes` (prefill + latent steps + decode forwards,
+    including any computed past the stop inside the final decode chunk).
     """
     import torch
 
@@ -57,6 +74,24 @@ def generate_from_bank(
     pos_base = mem_len if position_offset is None else int(position_offset)
     if pos_base < mem_len:
         raise ValueError("position_offset must be >= memory length")
+    forward = reader.model.model
+    if gated is None:
+        if memory is not None:
+            raise ValueError("memory requires gated=GatedLatentReader (refusing to ignore it)")
+        grad_ctx: Any = torch.inference_mode()
+    else:
+        from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
+
+        if not isinstance(gated, GatedLatentReader):
+            raise TypeError("gated must be a GatedLatentReader")
+        if gated.base_model is not reader.model:
+            raise ValueError("gated reader must wrap reader.model (the same donor weights)")
+        if isinstance(memory, LatentMemoryInput):
+            memory = gated.prepare_memory(memory)  # validated and projected once for every step
+        forward = functools.partial(gated.trunk_forward, memory=memory)
+        # no_grad, not inference_mode: the gated reader memoizes memory K/V across calls, and those
+        # must not be inference tensors.
+        grad_ctx = torch.no_grad()
     ids = reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")["input_ids"].to(reader.device)
     q_len = int(ids.shape[1])
     if q_len == 0:
@@ -64,10 +99,10 @@ def generate_from_bank(
     if hasattr(reader, "_check_seq_limit"):
         reader._check_seq_limit(pos_base + q_len + latent_steps + max_new_tokens)
 
-    with torch.inference_mode():
+    with grad_ctx:
         cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
         cache_len, pos_end = mem_len + q_len, pos_base + q_len
-        out = reader.model.model(
+        out = forward(
             input_ids=ids,
             attention_mask=torch.ones((1, cache_len), dtype=torch.long, device=reader.device),
             position_ids=torch.arange(pos_base, pos_end, dtype=torch.long, device=reader.device).unsqueeze(0),
@@ -84,7 +119,7 @@ def generate_from_bank(
         for _ in range(latent_steps):
             h = out.last_hidden_state[:, -1:, :]
             emb = h if update == "feedback" else pause
-            out = reader.model.model(
+            out = forward(
                 inputs_embeds=emb,
                 attention_mask=None,  # unpadded 1-token cached step: no all-ones mask (no host sync)
                 position_ids=torch.tensor([[pos_end]], dtype=torch.long, device=reader.device),
@@ -103,10 +138,15 @@ def generate_from_bank(
         decode_kw: dict[str, Any] = {} if cache_len == pos_end else {"cache_len": cache_len}
         if stop_at_newline:
             decode_kw["stop_after_ids"] = reader.newline_token_ids
-        emitted = reader._greedy_decode(*decode_args, **decode_kw)
+        if gated is not None:
+            decode_kw["forward"] = forward
+        trace: dict[str, Any] = {}
+        emitted = reader._greedy_decode(*decode_args, **decode_kw, trace=trace)
         text = reader.tokenizer.decode(emitted, skip_special_tokens=True)
     newline = stop_at_newline and "\n" in text
     text = text.split("\n", 1)[0].strip() if newline else text.strip()
+    stop_kind = trace.get("stop_kind")  # "stop_id" | "stop_after" | None (token limit)
+    decode_forwards = trace.get("decode_forwards")
 
     return {
         "text": text,
@@ -116,4 +156,9 @@ def generate_from_bank(
         "prompt_tokens": q_len,
         "latent_steps": latent_steps,
         "update": update if latent_steps else "none",
+        "stop_id": trace.get("stop_id"),
+        "stop_pos": trace.get("stop_pos"),
+        "visible_tokens": len(emitted) - (1 if stop_kind == "stop_after" else 0),
+        "total_decisions_incl_eos": trace.get("decisions"),
+        "forward_passes": None if decode_forwards is None else 1 + latent_steps + int(decode_forwards),
     }

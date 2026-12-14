@@ -111,11 +111,18 @@ BREATHER_CHUNK_S = 5.0  # longest single breather sleep; the watchdog is checked
 HOST_RAM_MAX_USED_GB, HOST_RAM_MIN_AVAIL_GB = 50.0, 4.0
 LADDER_SDPA_BACKENDS = ("FLASH_ATTENTION", "CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # fused only (CUDA ladder)
 ENCODER_DIM = 512
-BRIDGE_LEASES = Path(os.environ.get("AGENT_BRIDGE_LEASES_DIR", str(ROOT.parent / "_agent_bridge" / "leases")))
+_BRIDGE_LEASES_ENV = os.environ.get("AGENT_BRIDGE_LEASES_DIR")
+_BRIDGE_LEASES_BLANK_ENV = _BRIDGE_LEASES_ENV is not None and not _BRIDGE_LEASES_ENV.strip()
+BRIDGE_LEASES = (
+    Path(_BRIDGE_LEASES_ENV.strip())
+    if (_BRIDGE_LEASES_ENV is not None and _BRIDGE_LEASES_ENV.strip())
+    else (ROOT.parent / "_agent_bridge" / "leases")
+)
 OUR_LEASE = BRIDGE_LEASES / "latent_space_reasoning_gpu.json"
 LOCAL_GPU_LOCK = ROOT / "data_local" / ".gpu_job.lock"
 BRIDGE_LEASE_MUTEX = BRIDGE_LEASES / ".gpu_lease.lock"
 LEASE_MUTEX_TIMEOUT_S = 10.0
+ALLOWED_INACTIVE_LEASE_STATES = frozenset({"idle", "done", "completed", "free"})
 GPU_MAX_START_TEMP_C = 70.0
 
 
@@ -1138,11 +1145,24 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _require_bridge_leases_dir() -> None:
+    """Fail closed on blank AGENT_BRIDGE_LEASES_DIR env or missing/unverified shared lease dir."""
+    env_now = os.environ.get("AGENT_BRIDGE_LEASES_DIR")
+    if _BRIDGE_LEASES_BLANK_ENV or (env_now is not None and not env_now.strip()):
+        raise RuntimeError("AGENT_BRIDGE_LEASES_DIR is blank/whitespace (fail-closed)")
+    if not BRIDGE_LEASES.is_dir():
+        raise RuntimeError(f"bridge lease directory missing (fail-closed): {BRIDGE_LEASES}")
+    if not OUR_LEASE.is_file():
+        raise RuntimeError(
+            f"canonical project GPU lease file missing in {BRIDGE_LEASES} "
+            f"(refusing unverified/empty directory; fail-closed): {OUR_LEASE.name}"
+        )
+
+
 @contextlib.contextmanager
 def _bridge_lease_mutex() -> Any:
     """Brief OS byte-range lock on the shared lease mutex; held only across check -> publish, never the run."""
-    if not BRIDGE_LEASES.is_dir():
-        raise RuntimeError(f"bridge lease directory missing (fail-closed): {BRIDGE_LEASES}")
+    _require_bridge_leases_dir()
     fd = os.open(str(BRIDGE_LEASE_MUTEX), os.O_RDWR | os.O_CREAT, 0o644)
     try:
         deadline = time.monotonic() + LEASE_MUTEX_TIMEOUT_S
@@ -1179,13 +1199,15 @@ def _bridge_lease_mutex() -> Any:
 
 
 def _check_peer_leases(owner_token: str | None = None) -> None:
-    """Fail closed on a missing/unreadable lease dir, any running peer lease, or our own lease busy/yielding.
+    """Fail closed on a missing/unverified lease dir, any non-idle peer lease, or our own lease busy/yielding.
 
     With `owner_token`, our own lease running under that token is ours (post-publish re-verification).
     """
-    if not BRIDGE_LEASES.is_dir():
-        raise RuntimeError(f"bridge lease directory missing (fail-closed): {BRIDGE_LEASES}")
-    for p in sorted(BRIDGE_LEASES.glob("*.json")):
+    _require_bridge_leases_dir()
+    lease_files = sorted(BRIDGE_LEASES.glob("*.json"))
+    if not lease_files:
+        raise RuntimeError(f"no bridge lease JSON records found in {BRIDGE_LEASES} (fail-closed)")
+    for p in lease_files:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -1194,8 +1216,33 @@ def _check_peer_leases(owner_token: str | None = None) -> None:
             raise RuntimeError(f"malformed bridge lease {p.name} (fail-closed)")
         ours_running = (p.name == OUR_LEASE.name and owner_token is not None
                         and data.get("owner_token") == owner_token)
-        if data.get("state") == "running" and not ours_running:
-            raise RuntimeError(f"GPU lease {p.name} is running ({data.get('task')}); refusing collision")
+        if not ours_running:
+            present_keys = [k for k in ("state", "status") if k in data]
+            if not present_keys:
+                raise RuntimeError(
+                    f"GPU lease {p.name} is missing state/status (task={data.get('task')}); refusing collision"
+                )
+            states: set[str] = set()
+            for k in present_keys:
+                raw_val = data.get(k)
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    raise RuntimeError(
+                        f"GPU lease {p.name} has blank/non-string {k}={raw_val!r} "
+                        f"(task={data.get('task')}); refusing collision"
+                    )
+                states.add(raw_val.strip().lower())
+            if len(states) > 1:
+                raise RuntimeError(
+                    f"GPU lease {p.name} has conflicting state/status values ({sorted(states)}, "
+                    f"task={data.get('task')}); refusing collision"
+                )
+            if not states <= ALLOWED_INACTIVE_LEASE_STATES:
+                if "running" in states:
+                    raise RuntimeError(f"GPU lease {p.name} is running ({data.get('task')}); refusing collision")
+                raise RuntimeError(
+                    f"GPU lease {p.name} is not safely inactive (states={sorted(states)}, task={data.get('task')}); "
+                    "refusing collision"
+                )
         if p.name == OUR_LEASE.name and bool(data.get("yield_requested")):
             raise RuntimeError("our bridge lease has yield_requested=true; refusing startup")
 

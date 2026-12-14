@@ -28,7 +28,7 @@ import struct
 import time
 from typing import Any, Callable, Sequence
 
-from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX
+from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, serialize_exact_prefix_units
 from atlas.native_generate import generate_from_bank
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -267,7 +267,7 @@ def gate1_token_parity(reader: Any, worlds: Sequence[dict[str, Any]], max_total_
     exact_ok = writer_ok = g_ok = template_ok = True
     lens = []
     for w in worlds:
-        body = "".join(f"- {d}\n" for d in w["docs"])
+        body = serialize_exact_prefix_units(w["docs"])  # the exact stream exact_corpus_bank prefills
         joint = list(enc(CHAT_SINK_PREFIX + body, True))
         lens.append(len(joint))
         exact_ok &= joint[: len(sink)] == sink

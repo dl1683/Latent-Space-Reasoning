@@ -5,7 +5,7 @@ atlas_transport.diffuse) across three heterogeneous local corpora with zero doma
   1. Multi-hop prose: musique_dev_full (100 2-hop dev questions in an 8,192-doc pool, K=20)
   2. Software codebase: code_lsr_experiments (692 mixed .py/.md/.json files, 120 import bridges)
   3. Personal logs: dolphin_alex (5,011 entries — Gate 2 custody, withdrawal, restart, latency)
-  4. --icici-scale N[,M]: ICICI corpus pooled into 300-1024B spans at N units (build phases,
+  4. --scale-bench N[,M]: scale corpus pooled into 300-1024B spans at N units (build phases,
      peak RAM, warm orient, 1% withdraw moment parity, concurrent reader+maintain custody,
      save/mmap-reload parity). CPU only.
   5. --compare-whiten: MuSiQue + Code with centered vs OAS-whitened epoch geometry.
@@ -621,12 +621,34 @@ def _pool_unit_ranges(
     return spans
 
 
-def _load_icici_spans(scale: int, dim: int, *, min_bytes: int = 300, max_bytes: int = 1024):
-    """Pool ICICI fine units into 300-1024B spans (per-span sha256) over hash-shuffled docs.
+def _load_scale_spans(
+    scale: int,
+    dim: int,
+    *,
+    min_bytes: int = 300,
+    max_bytes: int = 1024,
+    scale_dir: Path | None = None,
+    scale_salt: str | None = None,
+):
+    """Pool scale-corpus fine units into 300-1024B spans (per-span sha256) over hash-shuffled docs.
 
     docs.bin and the fp16 unit vectors are memory-mapped and released before return.
     """
-    enc_dir = ENC_ROOT / "icici_full"
+    raw_dir = scale_dir or (
+        Path(os.environ["ATLAS_SCALE_CORPUS_DIR"].strip())
+        if os.environ.get("ATLAS_SCALE_CORPUS_DIR", "").strip()
+        else ENC_ROOT / "scale_full"
+    )
+    enc_dir = Path(raw_dir)
+    if not enc_dir.is_dir():
+        raise FileNotFoundError(
+            f"scale corpus directory not found: {enc_dir}; pass --scale-dir or set ATLAS_SCALE_CORPUS_DIR"
+        )
+    salt = (
+        scale_salt
+        if scale_salt is not None
+        else (os.environ.get("ATLAS_SCALE_SALT") or "scale")
+    )
     phases: dict[str, float] = {}
     t = time.perf_counter()
     with (enc_dir / "docs.jsonl").open(encoding="utf-8") as f:
@@ -651,7 +673,7 @@ def _load_icici_spans(scale: int, dim: int, *, min_bytes: int = 300, max_bytes: 
     t = time.perf_counter()
     order = sorted(
         range(len(docs)),
-        key=lambda d: hashlib.sha256(f"icici:{docs[d]['doc_id']}".encode()).hexdigest(),
+        key=lambda d: hashlib.sha256(f"{salt}:{docs[d]['doc_id']}".encode()).hexdigest(),
     )
     blob = np.memmap(enc_dir / "docs.bin", dtype=np.uint8, mode="r")
     vecs = np.load(enc_dir / "nomic_late/vectors.npy", mmap_mode="r")
@@ -698,14 +720,22 @@ def _load_icici_spans(scale: int, dim: int, *, min_bytes: int = 300, max_bytes: 
     return raw_units, routing, multivecs, n_docs_used, phases
 
 
-def run_icici_scale(
-    scale: int, dim: int = 256, *, n_queries: int = 200, readers: int = 3
+def run_scale_bench(
+    scale: int,
+    dim: int = 256,
+    *,
+    n_queries: int = 200,
+    readers: int = 3,
+    scale_dir: Path | None = None,
+    scale_salt: str | None = None,
 ) -> dict[str, Any]:
-    """ICICI scale gate: build phases, RAM, warm orient latency, 1% withdraw custody,
+    """Scale gate: build phases, RAM, warm orient latency, 1% withdraw custody,
     concurrent reader+maintain linearization, and save/mmap-reload parity (CPU only)."""
     t0 = time.perf_counter()
     mem: dict[str, dict[str, float]] = {"start": _mem_gb()}
-    raw_units, routing, multivecs, n_docs, phases = _load_icici_spans(scale, dim)
+    raw_units, routing, multivecs, n_docs, phases = _load_scale_spans(
+        scale, dim, scale_dir=scale_dir, scale_salt=scale_salt
+    )
     N = len(raw_units)
     span_bytes = np.array([u.byte_end - u.byte_start for u in raw_units])
     mem["after_load"] = _mem_gb()
@@ -908,11 +938,24 @@ def main() -> int:
     parser.add_argument("--pool-size", type=int, default=8192)
     parser.add_argument("--dim", type=int, default=256)
     parser.add_argument(
-        "--icici-scale",
+        "--scale-bench",
         type=str,
         default=None,
-        help="Comma-separated ICICI span counts (e.g. 10000,100000); runs ONLY the scale "
+        help="Comma-separated scale-corpus span counts (e.g. 10000,100000); runs ONLY the scale "
         "suite, one scale after another.",
+    )
+    parser.add_argument(
+        "--scale-dir",
+        type=Path,
+        default=None,
+        help="Directory holding pre-encoded scale corpus (docs.jsonl/roster.jsonl/docs.bin/nomic_late/vectors.npy); "
+        "falls back to ATLAS_SCALE_CORPUS_DIR or data_local/enc_full/scale_full.",
+    )
+    parser.add_argument(
+        "--scale-salt",
+        type=str,
+        default=None,
+        help="Optional deterministic doc-shuffle salt for --scale-bench (falls back to ATLAS_SCALE_SALT or 'scale').",
     )
     parser.add_argument(
         "--threads", type=int, default=12, help="BLAS/OpenMP thread cap (threadpoolctl)."
@@ -935,17 +978,19 @@ def main() -> int:
         limiter = contextlib.nullcontext()
 
     with limiter:
-        if args.icici_scale:
-            scales = [int(x) for x in args.icici_scale.split(",") if x.strip()]
+        if args.scale_bench:
+            scales = [int(x) for x in args.scale_bench.split(",") if x.strip()]
             receipt: dict[str, Any] = {
-                "benchmark": "gate1_icici_scale_m1",
+                "benchmark": "gate1_scale_bench_m1",
                 "threads": args.threads,
                 "runs": [],
             }
-            out = args.output or results_dir / "gate1_icici_scale_receipt.json"
+            out = args.output or results_dir / "gate1_scale_bench_receipt.json"
             for sc in scales:
-                print(f"=== ICICI scale gate: {sc} spans ===", flush=True)
-                res = run_icici_scale(sc, args.dim)
+                print(f"=== Scale gate: {sc} spans ===", flush=True)
+                res = run_scale_bench(
+                    sc, args.dim, scale_dir=args.scale_dir, scale_salt=args.scale_salt
+                )
                 print(json.dumps(res, indent=2), flush=True)
                 receipt["runs"].append(res)
                 gc.collect()

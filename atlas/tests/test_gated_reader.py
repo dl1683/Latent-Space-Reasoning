@@ -606,6 +606,66 @@ class GatedReaderTest(unittest.TestCase):
                 h.remove()
             self.assertEqual(seen, [True, True])
 
+    def test_adapter_or_gate_update_invalidates_bound_kv_cache(self):
+        """A8: K/V prefilled under one set of adapter/gate values is never continued under another, whatever
+        the mutation path (including `.data` edits that bypass autograd version counters)."""
+        nxt = self.ids[:, -1:]
+
+        def set_gate(a, v):
+            with torch.no_grad():
+                a.gate.fill_(v)
+
+        def swap_bridge(a, v):
+            a.bridge.weight.data = a.bridge.weight.data + v
+
+        mutations = {
+            "no_grad_fill": lambda a: set_gate(a, 3.0),
+            "data_fill": lambda a: a.gate.data.fill_(3.0),  # no _version bump
+            "data_add_bridge": lambda a: a.bridge.weight.data.add_(1e-3),
+            "data_swap_bridge": lambda a: swap_bridge(a, 1e-3),
+            "load_state_dict": lambda a: a.load_state_dict({**a.state_dict(), "gate": torch.full_like(a.gate, 3.0)}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(mutation=name):
+                r = self._reader(gate=2.0)
+                with torch.no_grad():
+                    cache = DynamicCache()
+                    r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    r(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A)  # unchanged: continues
+                    self.assertEqual(cache.get_seq_length(), PROMPT + 1)
+                    mutate(r.adapters[str(r.attach_layers[-1])])
+                    with self.assertRaisesRegex(ValueError, "adapter/gate parameter values"):
+                        r(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    self.assertEqual(cache.get_seq_length(), PROMPT + 1)  # rejected before any cache mutation
+                    fresh = DynamicCache()  # a fresh prefill under the new values is accepted
+                    r(input_ids=self.ids, past_key_values=fresh, use_cache=True, memory=self.M_A)
+                    r(input_ids=nxt, past_key_values=fresh, use_cache=True, memory=self.M_A)
+        # Restoring identical values restores the identical digest (content-addressed, not a counter).
+        r = self._reader(gate=2.0)
+        d0 = r._adapter_state_digest()
+        a = r.adapters[str(r.attach_layers[0])]
+        a.gate.data.fill_(5.0)
+        self.assertNotEqual(r._adapter_state_digest(), d0)
+        a.gate.data.fill_(2.0)
+        self.assertEqual(r._adapter_state_digest(), d0)
+
+    def test_data_edit_invalidates_prepared_kv_on_fresh_forward(self):
+        """A8: a `.data` edit to a bridge weight (no autograd version bump) re-projects the SAME
+        PreparedMemoryCache on the next fresh forward (past_key_values=None) instead of serving stale K/V."""
+        r = self._reader(gate=2.0)  # non-zero gates: the zero-gate shortcut would hide the bridge weights
+        with torch.no_grad():
+            cache = r.prepare_memory(self.M_A)
+            before = r(input_ids=self.ids, memory=cache).logits
+            self.assertTrue(cache.kv)  # no-grad: K/V cached on the prepared memory
+            kv0 = {l: tuple(t.clone() for t in kv) for l, kv in cache.kv.items()}
+            for a in r.adapters.values():
+                a.bridge.weight.data.add_(0.05)
+            after = r(input_ids=self.ids, memory=cache).logits  # same cache, fresh forward
+            fresh = r(input_ids=self.ids, memory=r.prepare_memory(self.M_A)).logits
+        self.assertGreater(_maxdiff(after, before), 1e-4)
+        self.assertLess(_maxdiff(after, fresh), 1e-6)
+        self.assertTrue(any(not torch.equal(cache.kv[l][0], kv0[l][0]) for l in kv0))  # projection refreshed
+
     def test_positional_streamer_buffered_and_dropped_on_withdrawal(self):
         r = self._reader(gate=2.0)
         snap, art, bank = _custody()
@@ -1833,6 +1893,29 @@ class GatedReaderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             leases, ours = Path(td), Path(td) / S.OUR_LEASE.name
             peer = leases / "peer_gpu.json"
+            peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
+            # Fail-closed when canonical lease file is missing (refuses unverified/empty directory).
+            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
+                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"):
+                with self.assertRaisesRegex(RuntimeError, "canonical project GPU lease file missing"):
+                    S._check_peer_leases()
+            ours.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_BRIDGE_LEASES_DIR": "   "}), \
+                    mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours):
+                with self.assertRaisesRegex(RuntimeError, "blank/whitespace"):
+                    S._check_peer_leases()
+            for bad_peer, pat in (
+                ({}, "missing state/status"),
+                ({"state": 123}, "blank/non-string"),
+                ({"state": "   ", "status": "idle"}, "blank/non-string"),
+                ({"state": "starting"}, "not safely inactive"),
+                ({"state": "idle", "status": "active"}, "conflicting state/status"),
+                ({"state": "idle", "status": "done"}, "conflicting state/status"),
+            ):
+                peer.write_text(json.dumps(bad_peer), encoding="utf-8")
+                with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours):
+                    with self.assertRaisesRegex(RuntimeError, pat):
+                        S._check_peer_leases()
             peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
             real_set = S._set_our_lease
 

@@ -273,7 +273,7 @@ class OrientServer:
         csr_tail: bool = False,
         lexical_only: bool = False,
         fusion_mode: str = "rrf",
-        bitter_lesson: bool = False,
+        lean_mcp: bool = False,
         output_style: str = "compact_facts",
         index_dir: str | Path | None = None,
         include_structured_content: bool | None = None,
@@ -282,13 +282,13 @@ class OrientServer:
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
         self.compact = bool(compact)
-        self.bitter_lesson = bool(bitter_lesson)
-        # Bitter-Lesson text is the lossless JSON payload, so structuredContent is an opt-in copy.
+        self.lean_mcp = bool(lean_mcp)
+        # Lean-MCP text is the lossless JSON payload, so structuredContent is an opt-in copy.
         # Legacy text omits custody fields, so legacy mode always carries structuredContent.
-        if not self.bitter_lesson:
+        if not self.lean_mcp:
             if include_structured_content is False:
                 raise ValueError(
-                    "text-only mode requires bitter_lesson=True (legacy text omits lossless custody fields)"
+                    "text-only mode requires lean_mcp=True (legacy text omits lossless custody fields)"
                 )
             self.include_structured_content = True
         else:
@@ -774,7 +774,7 @@ class OrientServer:
     def _stale_generation_response(self) -> dict[str, Any]:
         """Brand-new empty partial answer: no pointer or content from any generation is released."""
         note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
-        if self.bitter_lesson and self.output_style == "pointers_only":
+        if self.lean_mcp and self.output_style == "pointers_only":
             # pointers_only keeps its exact snapshot keys, always with null identity/counts: the
             # generation changed mid-query, so no head (accepted, fenced or rejected) is read and no
             # epoch/version/count of any pin is released. `partial` + zero pointers mark the abort.
@@ -783,7 +783,7 @@ class OrientServer:
                 **ident, "partial": True, "top_k_only": True, "live_disk": False,
             }}
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        elif self.bitter_lesson:
+        elif self.lean_mcp:
             payload = {"pointers": [], "snapshot": {
                 "partial": True, "top_k_only": True, "live_disk": False, "generation_changed": True,
             }}
@@ -797,7 +797,7 @@ class OrientServer:
     def _mcp_tool_result(self, text: str, payload: Mapping[str, Any] | None = None, *,
                          is_error: bool = False) -> dict[str, Any]:
         """The ONE MCP tool-result envelope. `structuredContent` is attached only when this
-        server emits it (always in legacy mode; opt-in in Bitter-Lesson mode, whose text already
+        server emits it (always in legacy mode; opt-in in lean-MCP mode, whose text already
         carries the lossless JSON payload)."""
         out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
         if payload is not None and self.include_structured_content:
@@ -833,7 +833,7 @@ class OrientServer:
         use_subs = bool(subs) and bool(getattr(self.backend, "supports_subqueries", False))
         extra = {"subqueries": subs} if use_subs else {}
         if not self._orient_lock.acquire(timeout=self.orient_wait_s):
-            busy = "atlas_orient busy: inference queue timeout" if self.bitter_lesson else BUSY_TEXT
+            busy = "atlas_orient busy: inference queue timeout" if self.lean_mcp else BUSY_TEXT
             return self._mcp_tool_result(busy, is_error=True)
         stale = False
         abort_reason = ""
@@ -978,7 +978,7 @@ class OrientServer:
             payload["pointer_dup_counts"] = dups
         if subs:
             payload["subqueries_applied"] = use_subs
-        if self.bitter_lesson:
+        if self.lean_mcp:
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
             lanes_all = list(getattr(res, "pointer_lanes", ()) or ())
             overlap_all = list(getattr(res, "pointer_q_overlap", ()) or ())
@@ -1205,7 +1205,7 @@ class OrientServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                if self.bitter_lesson:
+                if self.lean_mcp:
                     from .engine import _ensure_cartography
                     # Sync, pin capture, and the final disk check are one server-locked custody step.
                     if not self._orient_lock.acquire(timeout=self.orient_wait_s):
@@ -1598,7 +1598,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Tier-0 evidence-set fusion mode (rrf or tail_lift with BM25F + rare-anchor 2-hop)")
     ap.add_argument("--no-diversify-cad21", action="store_true",
                     help="disable the Cad21 single-facet set-cover fill (tail_lift ablation control)")
-    ap.add_argument("--lean-mcp", "--bitter-lesson", dest="bitter_lesson", action="store_true",
+    ap.add_argument("--lean-mcp", dest="lean_mcp", action="store_true",
                     help="lean factual MCP description and compact lossless JSON payload")
     ap.add_argument("--output-style", default="compact_facts", choices=("compact_facts", "free_form", "pointers_only"),
                     help="payload style for --lean-mcp mode")
@@ -1692,7 +1692,7 @@ def main(argv: list[str] | None = None) -> int:
         evidence_set=args.evidence_set, tail_sources=args.tail_sources,
         dedup_revisions=args.dedup_revisions, compact=args.compact, csr_tail=args.csr_tail,
         lexical_only=args.bm25_only, fusion_mode=args.fusion_mode,
-        bitter_lesson=args.bitter_lesson, output_style=args.output_style,
+        lean_mcp=args.lean_mcp, output_style=args.output_style,
         include_structured_content=True if args.structured_content else None,
         diversify_cad21=not args.no_diversify_cad21,
     )

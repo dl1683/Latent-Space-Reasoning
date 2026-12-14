@@ -37,6 +37,7 @@ import contextvars
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -70,6 +71,43 @@ HOP_CLUE_INSTRUCTION = (
     "needed to answer the question from memory."
 )
 _CHAT_CONTROL_RE = re.compile(r"<\|im_(?:start|end)\|>|</?think>")
+
+
+def serialize_exact_prefix_units(texts: Sequence[str]) -> str:
+    r"""The canonical full-corpus body for strict exact-prefix banks (the sink is prepended separately).
+
+    Each unit is framed as `<doc bytes=N>\n{text}\n</doc>\n`, where N is the UTF-8 byte length of `text`.
+    Injective: the frame is length-delimited, so a left-to-right parser over the UTF-8 bytes reads the fixed
+    opener `<doc bytes=`, the decimal N up to `>` (digits never contain `>`), `\n`, exactly N bytes of text,
+    then the fixed closer `\n</doc>\n`, and recovers the unit sequence uniquely whatever the texts contain
+    (newlines, `- ` bullets, `</doc>`). Distinct unit sequences therefore give distinct strings, and distinct
+    token IDs under any lossless tokenizer (byte-level BPE: decode(encode(s)) == s). The old `- {text}\n`
+    bullet stream was not injective (`["a\n- b"]` and `["a", "b"]` serialized identically).
+    Every benchmark text comparator for these banks must rebuild its stream with this function.
+    """
+    parts: list[str] = []
+    for text in texts:
+        if not isinstance(text, str):
+            raise TypeError("strict exact-prefix units must all be strings")
+        try:
+            n_bytes = len(text.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("strict exact-prefix units must be valid UTF-8 text") from exc
+        parts.append(f"<doc bytes={n_bytes}>\n{text}\n</doc>\n")
+    return "".join(parts)
+
+
+def _lossless_decode_kwargs(decode: Callable[..., Any]) -> dict[str, bool]:
+    """Keyword arguments that make `decode` return the raw token text: special tokens kept and no
+    display clean-up, each passed only when the signature accepts it (by name or **kwargs)."""
+    try:
+        params = inspect.signature(decode).parameters
+    except (TypeError, ValueError):
+        return {}
+    var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return {name: False for name in ("skip_special_tokens", "clean_up_tokenization_spaces")
+            if var_kw or name in params}
+
 
 R = TypeVar("R")
 T = TypeVar("T")
@@ -1145,7 +1183,8 @@ class NativeKvReader:
     def strict_exact_prefix_ids(self, texts: Sequence[str], *, max_total_tokens: int) -> Any:
         """Tokenize the declared full-corpus serialization once, without truncation.
 
-        The canonical stream is the sink followed by each unit as - {text} newline.
+        The canonical stream is the sink followed by `serialize_exact_prefix_units(texts)`
+        (injective, byte-length-framed units).
         The returned CPU token IDs are the exact stream that both the bank prefill
         and its full-text reference must consume. The total-token and model-context
         bounds are checked before IDs are moved to the model device. The total-token
@@ -1158,7 +1197,8 @@ class NativeKvReader:
         if any(not isinstance(text, str) for text in texts):
             raise TypeError("strict exact-prefix units must all be strings")
 
-        serialized = self.sink_prefix + "".join(f"- {text}\n" for text in texts)
+        body = serialize_exact_prefix_units(texts)
+        serialized = self.sink_prefix + body
         encoded = self.tokenizer(
             serialized,
             add_special_tokens=True,
@@ -1184,6 +1224,12 @@ class NativeKvReader:
             self._sink_ids_cpu = sink_cpu
         if not torch.equal(ids[0, : self.sink_len], sink_cpu[0]):
             raise ValueError("Tokenizer boundary mismatch: sink_prefix is not an exact prefix of corpus serialization")
+        decode = getattr(self.tokenizer, "decode", None)
+        if callable(decode):
+            # Injectivity of the framing only carries to token IDs under a lossless tokenizer: verify it here.
+            decoded = decode(ids[0, self.sink_len :].tolist(), **_lossless_decode_kwargs(decode))
+            if decoded != body:
+                raise ValueError("Tokenizer is not lossless over exact-prefix framing (fail-closed)")
         model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
         if model_limit is not None and n_tokens > int(model_limit):
             raise ValueError(
@@ -1211,7 +1257,7 @@ class NativeKvReader:
     # ------------------------------------------------------------- corpus bank + consolidation
 
     def exact_corpus_bank(self, texts: Sequence[str], *, max_total_tokens: int = 4096) -> tuple[Any, Any, int]:
-        """One bounded prefill over the canonical sink + bullet-unit serialization; never truncates."""
+        """One bounded prefill over the canonical sink + framed-unit serialization; never truncates."""
         return self._prefill_cpu_ids(self.strict_exact_prefix_ids(texts, max_total_tokens=max_total_tokens))
 
     def _prefill_cpu_ids(self, cpu_ids: Any) -> tuple[Any, Any, int]:
@@ -1243,10 +1289,10 @@ class NativeKvReader:
     def exact_block_bank(
         self, unit_items: Sequence[tuple[int, str]], *, max_total_tokens: int = 2048
     ) -> tuple[tuple[Any, Any, int], Any, Any]:
-        """One bounded exact prefill of a block of `(unit_id, text)` bullets, with per-slot unit ids.
+        """One bounded exact prefill of a block of `(unit_id, text)` units, with per-slot unit ids.
 
         Returns (bank, cpu_ids, slot_unit_ids [mem_len] int32 CPU: -1 on the sink, the unit's id on
-        every token of its `- {text}\\n` span). Spans come from cumulative-prefix tokenization; a prefix
+        every token of its framed `serialize_exact_prefix_units` span). Spans come from cumulative-prefix tokenization; a prefix
         that is not an exact prefix of the joint token stream fails closed (no boundary guessing)."""
         import torch
 
@@ -2497,6 +2543,8 @@ class NativeKvReader:
         label: str,
         stop_after_ids: frozenset[int] = frozenset(),
         cache_len: int | None = None,
+        forward: Callable[..., Any] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> list[int]:
         """Chunked device-resident greedy decode: one host sync per chunk, all stop IDs checked.
 
@@ -2505,8 +2553,14 @@ class NativeKvReader:
         emitting the token (inclusive stop, e.g. newline tokens); stop IDs are never emitted.
         `cache_len` (physical cache length) is only needed when it differs from the RoPE
         position `base_len`, e.g. for a compacted bank that keeps its original positions.
+        `forward` replaces the decoder trunk call (default `self.model.model`), e.g. a gated
+        reader's `trunk_forward`. `trace`, when given, receives `stop_id`, `stop_kind`
+        ("stop_id" | "stop_after" | None), `stop_pos` (0-based decision index), `decisions`
+        (greedy decisions consumed, stop id included) and `decode_forwards`.
         """
         import torch
+
+        trunk = self.model.model if forward is None else forward
 
         gen_buf = torch.empty(max_new_tokens, dtype=torch.long, device=self.device)
         gen_buf[0] = first_tok[0, 0]
@@ -2521,12 +2575,15 @@ class NativeKvReader:
         chunk_start = 0
         next_tok = first_tok
         written = 1
+        decode_forwards = 0
+        stop_id: int | None = None
+        stop_kind: str | None = None
         while chunk_start < max_new_tokens and not stopped:
             chunk_end = min(max_new_tokens, chunk_start + chunk_sz)
             for s_i in range(max(1, chunk_start), chunk_end):
                 pos_t = pos_grid[s_i - 1 : s_i].view(1, 1)
                 extra = {} if cache_grid is None else {"cache_position": cache_grid[s_i - 1 : s_i]}
-                out_t = self.model.model(
+                out_t = trunk(
                     input_ids=next_tok,
                     attention_mask=None,
                     position_ids=pos_t,
@@ -2534,21 +2591,26 @@ class NativeKvReader:
                     use_cache=True,
                     **extra,
                 )
+                decode_forwards += 1
                 cache = out_t.past_key_values
                 next_tok = self.model.lm_head(out_t.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
                 gen_buf[s_i] = next_tok[0, 0]
                 written = s_i + 1
             for tid in gen_buf[chunk_start:written].cpu().tolist():
                 if tid in stop_set:
-                    stopped = True
+                    stopped, stop_id, stop_kind = True, tid, "stop_id"
                     break
                 emitted.append(tid)
                 if tid in stop_after_ids:
-                    stopped = True
+                    stopped, stop_id, stop_kind = True, tid, "stop_after"
                     break
             if checkpoint_fn is not None:
                 checkpoint_fn(label)
             chunk_start = chunk_end
+        if trace is not None:
+            decisions = len(emitted) + (1 if stop_kind == "stop_id" else 0)
+            trace.update(stop_id=stop_id, stop_kind=stop_kind, stop_pos=None if stop_id is None else decisions - 1,
+                         decisions=decisions, decode_forwards=decode_forwards)
         return emitted
 
     def score_options(

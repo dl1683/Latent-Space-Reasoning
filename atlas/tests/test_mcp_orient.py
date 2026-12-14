@@ -35,9 +35,9 @@ FILES = {
 
 
 def _bl(resp: dict) -> dict:
-    """A default Bitter-Lesson tool result: text-only; content[0].text is the lossless JSON payload."""
+    """A default lean-MCP tool result: text-only; content[0].text is the lossless JSON payload."""
     if "structuredContent" in resp:
-        raise AssertionError(f"default Bitter-Lesson result must be text-only: {sorted(resp)}")
+        raise AssertionError(f"default lean-MCP result must be text-only: {sorted(resp)}")
     return json.loads(resp["content"][0]["text"])
 
 
@@ -1166,7 +1166,7 @@ class LexicalOnlyTests(unittest.TestCase):
         # Served end to end (the `--bm25-only --fusion-mode tail_lift` server shape): the path-only
         # witness arrives via BM25F path scoring with no dense work, and matched/q_overlap agree.
         server = OrientServer(atlas, evidence_set=True, lexical_only=True, fusion_mode="tail_lift",
-                              bitter_lesson=True)
+                              lean_mcp=True)
         with mock.patch.object(type(state), "center_vector", side_effect=AssertionError("dense fallback")):
             served = _bl(server.call_orient({"query": "bodyquark pathquark", "k": 2}))
         self.assertEqual({p["source_id"] for p in served["pointers"]}, {"docs/body.txt", "docs/pathquark.txt"})
@@ -2721,7 +2721,7 @@ class McpDefaultsTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"]["required"], ["query"])
 
 
-class TailLiftAndBitterLessonTests(unittest.TestCase):
+class TailLiftAndLeanMcpTests(unittest.TestCase):
     """Covers tail_lift BM25F fusion, rare-anchor 2-hop, uncovered_terms, and zero-prescription MCP mode."""
 
     def _build_atlas(self, files: dict[str, bytes], *, tokenizer_version: int = 2) -> Atlas:
@@ -3183,7 +3183,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         self.assertEqual(len(res.pointer_matched_terms[0]), 12)
         self.assertEqual(res.pointer_q_overlap[0], 12)
         self.assertEqual(set(res.pointer_matched_terms[0]), set(terms))
-        srv = OrientServer(atlas, default_k=1, bitter_lesson=True, output_style="compact_facts")
+        srv = OrientServer(atlas, default_k=1, lean_mcp=True, output_style="compact_facts")
         wire = _bl(srv.call_orient({"query": query, "k": 1}))["pointers"][0]
         self.assertEqual(len(wire["matched"]), 6)  # the compact wire display cap is unchanged
 
@@ -3280,7 +3280,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         ))
         self.assertEqual(result.pointer_roles[-1], "hop2")
 
-    def test_bitter_lesson_mcp_is_zero_prescription_and_factual(self) -> None:
+    def test_lean_mcp_is_zero_prescription_and_factual(self) -> None:
         files = {
             "policies/DIFFUSION_SPEND_POLICY_DECISION.md": b"Diffusion training cap is $14.2M.\n",
             "notes/general_a.md": b"Quarterly review of cloud infrastructure and storage tiers.\n",
@@ -3289,7 +3289,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         atlas = self._build_atlas(files)
         srv = OrientServer(
             atlas, default_k=1, evidence_set=True, hybrid_bm25=True, sig_2hop=True,
-            fusion_mode="tail_lift", bitter_lesson=True, output_style="compact_facts",
+            fusion_mode="tail_lift", lean_mcp=True, output_style="compact_facts",
         )
         listed = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
         desc = listed["description"]
@@ -3308,7 +3308,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
             srv.call_orient({"query": "cloud infrastructure", "subqueries": ["diffusion training"]})
         self.assertEqual(forwarded.call_args.kwargs["subqueries"], ["diffusion training"])
         limited = OrientServer(
-            atlas, evidence_set=False, sig_2hop=True, fusion_mode="rrf", bitter_lesson=True,
+            atlas, evidence_set=False, sig_2hop=True, fusion_mode="rrf", lean_mcp=True,
         )
         self.assertFalse(limited.backend.supports_subqueries)
         limited_listed = limited.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]
@@ -3330,7 +3330,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
 
         srv_ff = OrientServer(
             atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
-            fusion_mode="tail_lift", bitter_lesson=True, output_style="free_form",
+            fusion_mode="tail_lift", lean_mcp=True, output_style="free_form",
         )
         out_ff = srv_ff.call_orient({"query": "diffusion", "k": 2, "subqueries": ["cloud infrastructure"]})
         self.assertIn("orientation_text", _bl(out_ff))
@@ -3338,7 +3338,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
 
         srv_po = OrientServer(
             atlas, default_k=1, evidence_set=True, hybrid_bm25=True,
-            fusion_mode="tail_lift", bitter_lesson=True, output_style="pointers_only",
+            fusion_mode="tail_lift", lean_mcp=True, output_style="pointers_only",
         )
         out_po = srv_po.call_orient({
             "query": "cloud infrastructure diffusion", "k": 1, "subqueries": ["storage tiers"],
@@ -3690,8 +3690,8 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 self.atlas.maintain(add_or_edit_sources=[("gamma/new.md", b"Later publication must not leak.\n")])
                 return result, receipt
 
-        for bitter in (False, True):
-            with self.subTest(bitter_lesson=bitter):
+        for lean in (False, True):
+            with self.subTest(lean_mcp=lean):
                 local = self._build_atlas({
                     "alpha/policy.md": b"Refund policy thirty days for PinStable9 customers.\n",
                     "beta/notes.md": b"Independent migration notes.\n",
@@ -3699,14 +3699,14 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                 backend = PublishingBackend(local, evidence_set=True, hybrid_bm25=True, fusion_mode="rrf")
                 server = OrientServer(
                     local, backend=backend, evidence_set=True, hybrid_bm25=True,
-                    fusion_mode="rrf", bitter_lesson=bitter, output_style="compact_facts",
+                    fusion_mode="rrf", lean_mcp=lean, output_style="compact_facts",
                 )
                 out = server.call_orient({"query": "PinStable9 refund", "k": 1})
-                sc = _bl(out) if bitter else out["structuredContent"]
+                sc = _bl(out) if lean else out["structuredContent"]
                 old = local.head().payload
-                version = sc["snapshot"] if bitter else sc
+                version = sc["snapshot"] if lean else sc
                 self.assertEqual((version["epoch_id"], version["data_version"]), (old.epoch_id, old.data_version - 1))
-                if bitter:
+                if lean:
                     self.assertEqual(sc["snapshot"]["n_sources"], 2)
                     self.assertEqual(sc["snapshot"]["n_units"], 2)
                     self.assertNotIn("span_bytes", sc["pointers"][0])
@@ -3723,7 +3723,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                     self.assertEqual(sc["n_active_units"], 2)
                     self.assertEqual(sc["folder_counts"], {"alpha": 1, "beta": 1})
 
-    def test_v3a_default_rrf_bitter_lesson_facts_and_empty_folders(self) -> None:
+    def test_v3a_default_rrf_lean_mcp_facts_and_empty_folders(self) -> None:
         atlas = self._build_atlas({
             "alpha/policy.md": b"DefaultFact9 refund policy for customers.\n",
             "beta/common.md": b"CommonFact9 appears in an independent note.\n",
@@ -3742,7 +3742,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
 
         server = OrientServer(
             atlas, default_k=1, evidence_set=False, hybrid_bm25=True,
-            fusion_mode="rrf", bitter_lesson=True, output_style="compact_facts",
+            fusion_mode="rrf", lean_mcp=True, output_style="compact_facts",
         )
         self.assertFalse(server.backend.evidence_set)
         sc = _bl(server.call_orient({"query": query, "k": 1}))
@@ -3785,7 +3785,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
                         )
                         server = OrientServer(
                             atlas, default_k=1, evidence_set=evidence_set, hybrid_bm25=True,
-                            fusion_mode=mode, bitter_lesson=True, output_style=style,
+                            fusion_mode=mode, lean_mcp=True, output_style=style,
                         )
                         out = server.call_orient({"query": query, "k": 1})
                         sc = _bl(out)
@@ -3988,7 +3988,7 @@ class TailLiftAndBitterLessonTests(unittest.TestCase):
         # 2. Credential-bearing exact-SHA sibling must NEVER appear in siblings[]
         srv = OrientServer(
             atlas, default_k=2, evidence_set=True, hybrid_bm25=True,
-            fusion_mode="tail_lift", bitter_lesson=True, output_style="compact_facts",
+            fusion_mode="tail_lift", lean_mcp=True, output_style="compact_facts",
         )
         out = srv.call_orient({"query": "revenue RpoMissingToken99", "k": 2})
         sc = _bl(out)
@@ -4045,7 +4045,7 @@ def _wire(payload: dict) -> str:
 
 
 class V3dChannelAndContractTests(unittest.TestCase):
-    """Track A V3d: text-only Bitter-Lesson channel, pinned wire contract, subquery rare reserve."""
+    """Track A V3d: text-only lean-MCP channel, pinned wire contract, subquery rare reserve."""
 
     def _atlas(self, files: dict[str, bytes] = _V3D_FILES, *, legacy_lines: bool = False) -> Atlas:
         atlas = Atlas(encoder=HashingEncoder(dim=64))
@@ -4088,7 +4088,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
         return payload
 
     def test_v3d_golden_wire_contract_across_styles_and_channels(self) -> None:
-        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        kw = dict(evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         for style in _V3D_STYLES:
             for legacy in (False, True):
                 atlas = self._atlas(legacy_lines=legacy)
@@ -4133,14 +4133,14 @@ class V3dChannelAndContractTests(unittest.TestCase):
     def test_v3d_text_only_default_opt_in_and_legacy_guard(self) -> None:
         atlas = self._atlas()
         call = {"query": "cobalt retention ledger", "k": 2}
-        with self.assertRaisesRegex(ValueError, "text-only mode requires bitter_lesson=True"):
+        with self.assertRaisesRegex(ValueError, "text-only mode requires lean_mcp=True"):
             OrientServer(atlas, include_structured_content=False)
         for flag in (None, True):
             legacy = OrientServer(atlas, include_structured_content=flag)
             self.assertTrue(legacy.include_structured_content)
             self.assertEqual(list(legacy.call_orient(call)), ["content", "structuredContent", "isError"])
             self.assertEqual(list(legacy._stale_generation_response()), ["content", "structuredContent", "isError"])
-        kw = dict(evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        kw = dict(evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         for style in _V3D_STYLES:
             with self.subTest(style=style):
                 default, off, on = (OrientServer(atlas, output_style=style, include_structured_content=flag, **kw)
@@ -4188,9 +4188,10 @@ class V3dChannelAndContractTests(unittest.TestCase):
     def test_v3d_cli_structured_content_flag(self) -> None:
         ap = mcp_orient._build_parser()
         self.assertFalse(ap.parse_args(["--index", "x"]).structured_content)
-        self.assertTrue(ap.parse_args(["--index", "x", "--lean-mcp"]).bitter_lesson)
+        self.assertTrue(ap.parse_args(["--index", "x", "--lean-mcp"]).lean_mcp)
         self.assertTrue(ap.parse_args(["--index", "x", "--lean-mcp", "--structured-content"]).structured_content)
-        self.assertTrue(ap.parse_args(["--index", "x", "--bitter-lesson", "--structured-content"]).structured_content)
+        # --lean-mcp is the only spelling of the mode (no alias flags).
+        self.assertEqual([a.option_strings for a in ap._actions if a.dest == "lean_mcp"], [["--lean-mcp"]])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ap.parse_args(["--index", "x", "--no-structured-content"])  # legacy custody can never be dropped
 
@@ -4217,7 +4218,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         self._atlas().save(tmp / "idx")
-        base = ("--evidence-set", "--hybrid-bm25", "--bitter-lesson")
+        base = ("--evidence-set", "--hybrid-bm25", "--lean-mcp")
         _, listing, call, bad = self._stdio(tmp / "idx", *base)
         self.assertNotIn("outputSchema", json.dumps(listing))
         self.assertEqual(_bl(call["result"]), self._golden("compact_facts", legacy=False, hit=True))
@@ -4239,7 +4240,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
         files["w/body.md"] = b"Unrelated witness narrative mentions zircon77 exactly once.\n"  # body-only witness
         files["private_sk-live/body.md"] = files["w/body.md"]  # secret exact-SHA alias of the body witness
         files["w/pathquartz88.md"] = b"Plain unrelated witness narrative without the key term.\n"  # path-only
-        return TailLiftAndBitterLessonTests._build_atlas(self, files)
+        return TailLiftAndLeanMcpTests._build_atlas(self, files)
 
     def _rare_run(self, atlas: Atlas, k: int, *, expand: bool = True, path_postings: Any = None):
         """Controlled pool: zero dense lanes and fixed BM25 scores where both witnesses score 0 in
@@ -4332,8 +4333,8 @@ class V3dChannelAndContractTests(unittest.TestCase):
         self.assertFalse(any("sk-live" in s for s in after))  # the secret alias never stands in
 
 
-class TcpBitterLessonDaemonTests(_TcpDaemonBase):
-    FLAGS = ("--evidence-set", "--hybrid-bm25", "--bitter-lesson")
+class TcpLeanMcpDaemonTests(_TcpDaemonBase):
+    FLAGS = ("--evidence-set", "--hybrid-bm25", "--lean-mcp")
 
     def test_warm_daemon_and_proxy_are_text_only_by_default(self) -> None:
         proc = self._proxy(self.TOKEN)
@@ -4835,17 +4836,17 @@ class V3eCad21ServingTests(unittest.TestCase):
         self.assertEqual(atlas.head().payload.loaded_manifest_sha256, "")
         self.assertEqual((tmp / "idx" / "manifest.json").read_bytes(), token)  # disk token unchanged
         query = {"query": "refund policy quokkazephyr", "k": 4}
-        for bitter in (False, True):
-            with self.subTest(bitter_lesson=bitter):
-                server = OrientServer(atlas, receipt_path=tmp / f"r{bitter}.jsonl", run_id="unpersisted",
-                                      bitter_lesson=bitter, include_structured_content=True, **self.KW)
+        for lean in (False, True):
+            with self.subTest(lean_mcp=lean):
+                server = OrientServer(atlas, receipt_path=tmp / f"r{lean}.jsonl", run_id="unpersisted",
+                                      lean_mcp=lean, include_structured_content=True, **self.KW)
                 self.assertIsNotNone(server._index_dir)
                 with mock.patch.object(server.backend, "orient", wraps=server.backend.orient) as spy:
                     resp = server.call_orient(query)
                 self.assertEqual(spy.call_count, 1)  # fail closed at once: a retry routes on the same pin
                 self.assertEqual(resp["structuredContent"]["pointers"], [])
                 self.assertNotIn("late/unpersisted.md", json.dumps(resp))
-                row = json.loads((tmp / f"r{bitter}.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                row = json.loads((tmp / f"r{lean}.jsonl").read_text(encoding="utf-8").splitlines()[-1])
                 self.assertEqual((row["event"], row["abort_reason"]), ("stale_aborted", "unpersisted_pin"))
         # A pin whose digest names a DIFFERENT manifest than the checked disk bytes also fails closed.
         fresh = Atlas.load(tmp / "idx", HashingEncoder(dim=64))
@@ -4889,9 +4890,9 @@ class V3eCad21ServingTests(unittest.TestCase):
             enc = HashingEncoder(dim=64)
             atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tv), enc)
             for kw in (dict(self.KW), dict(evidence_set=True, hybrid_bm25=True), {}):
-                for bitter in (False, True):
-                    with self.subTest(tokenizer_version=tv, kw=sorted(kw), bitter_lesson=bitter):
-                        server = OrientServer(atlas, bitter_lesson=bitter, include_structured_content=True, **kw)
+                for lean in (False, True):
+                    with self.subTest(tokenizer_version=tv, kw=sorted(kw), lean_mcp=lean):
+                        server = OrientServer(atlas, lean_mcp=lean, include_structured_content=True, **kw)
                         resp = server.call_orient({"query": "quokka ledger vault routing", "k": 8})
                         text = json.dumps(resp)
                         self.assertEqual([p for p in secret_paths if p in text], [])
@@ -4940,9 +4941,9 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
             enc = HashingEncoder(dim=64)
             atlas = Atlas(AtlasSnapshot.build_from_sources(self._sources(), enc, tokenizer_version=tv), enc)
             self.assertEqual(atlas.head().payload.tokenizer_version, tv)
-            for bitter in (False, True):
-                with self.subTest(tokenizer_version=tv, bitter_lesson=bitter):
-                    resp = OrientServer(atlas, bitter_lesson=bitter, include_structured_content=True,
+            for lean in (False, True):
+                with self.subTest(tokenizer_version=tv, lean_mcp=lean):
+                    resp = OrientServer(atlas, lean_mcp=lean, include_structured_content=True,
                                         **self.KW).call_orient(query)
                     wire = json.dumps(resp, ensure_ascii=False)
                     self.assertIn("ops/quokka.md", wire)  # positive control: the public twin surfaces
@@ -4967,7 +4968,7 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
         query = {"query": "quokkazephyr unpublished", "k": 4}
         for style in ("pointers_only", "compact_facts", "free_form"):
             with self.subTest(output_style=style):
-                server = OrientServer(atlas, bitter_lesson=True, output_style=style,
+                server = OrientServer(atlas, lean_mcp=True, output_style=style,
                                       receipt_path=tmp / f"{style}.jsonl", run_id=style, **self.KW)
                 self.assertIsNotNone(server._index_dir)
                 resp = server.call_orient(query)
@@ -4988,7 +4989,7 @@ class V3eExecReviewV2ServingTests(unittest.TestCase):
                     for key in ("epoch_id", "data_version", "n_sources", "n_units"):
                         self.assertNotIn(key, snap)
         # Even a same-generation abort is identity-free; no unaccepted head metadata is released.
-        fresh = OrientServer(Atlas.load(tmp / "idx", HashingEncoder(dim=64)), bitter_lesson=True,
+        fresh = OrientServer(Atlas.load(tmp / "idx", HashingEncoder(dim=64)), lean_mcp=True,
                              output_style="pointers_only", **self.KW)
         snap = _bl(fresh._stale_generation_response())["snapshot"]
         self.assertEqual(
@@ -5164,7 +5165,7 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
             out = [json.dumps(res.to_dict()) + res.orientation_text]
             for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
                        dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift"),
-                       dict(bitter_lesson=True, output_style="compact_facts")):
+                       dict(lean_mcp=True, output_style="compact_facts")):
                 resp = OrientServer(atlas, include_structured_content=True, **kw).call_orient({"query": query, "k": 8})
                 self.assertFalse(resp["isError"])
                 out.append(json.dumps(resp))
@@ -5190,7 +5191,7 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
                 a, b = empty.orient(query, k=4), withheld.orient(query, k=4)
                 self.assertEqual((b.pointers, b.active_source_count, b.funnel.n_active_units), ((), 0, 0))
                 self.assertEqual(a.orientation_text, b.orientation_text)
-                for kw in ({}, dict(bitter_lesson=True, output_style="compact_facts")):
+                for kw in ({}, dict(lean_mcp=True, output_style="compact_facts")):
                     texts = []
                     for atlas in (empty, withheld):
                         t = OrientServer(atlas, **kw).call_orient({"query": query, "k": 4})["content"][0]["text"]
@@ -5235,7 +5236,7 @@ class V4aV3PathCustodyServingTests(unittest.TestCase):
         self.assertIn("sec/10-K/2024-01-25_0001373715-24-000030.pdf.txt", {p.source_id for p in by_date.pointers})
         for kw in ({}, dict(evidence_set=True, hybrid_bm25=True),
                    dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift"),
-                   dict(bitter_lesson=True, output_style="compact_facts")):
+                   dict(lean_mcp=True, output_style="compact_facts")):
             with self.subTest(kw=sorted(kw)):
                 server = OrientServer(atlas, include_structured_content=True, **kw)
                 tools = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -5273,7 +5274,7 @@ class V4aCommit2McpTests(unittest.TestCase):
                                                       tokenizer_version=tokenizer_version), enc)
 
     def _arms(self, files: dict[str, bytes] | None = None, *, tokenizer_version: int = 3) -> dict[str, OrientServer]:
-        common = dict(evidence_set=True, fusion_mode="tail_lift", sig_2hop=True, bitter_lesson=True,
+        common = dict(evidence_set=True, fusion_mode="tail_lift", sig_2hop=True, lean_mcp=True,
                       output_style="compact_facts")
         full = OrientServer(self._atlas(files, tokenizer_version=tokenizer_version), hybrid_bm25=True, **common)
         lexical_atlas = self._atlas(files, tokenizer_version=tokenizer_version)
@@ -5320,7 +5321,7 @@ class V4aCommit2McpTests(unittest.TestCase):
                 self.assertNotIn("lane", json.dumps(desc))
                 res = srv.backend.orient(self.QUERY, k=4, hop2_quota=3, max_per_source=1)[0]
                 self.assertEqual(len(res.pointer_lanes), len(res.pointers))
-        rrf = OrientServer(self._atlas(), evidence_set=True, hybrid_bm25=True, bitter_lesson=True)
+        rrf = OrientServer(self._atlas(), evidence_set=True, hybrid_bm25=True, lean_mcp=True)
         self.assertTrue(all("lane" in item for item in _bl(rrf.call_orient({"query": self.QUERY, "k": 4}))["pointers"]))
         # Commit 2.1: a dense tail_lift lane without BM25F fails closed at every entry point.
         with self.assertRaises(ValueError):
@@ -5369,14 +5370,14 @@ class V4aCommit2McpTests(unittest.TestCase):
         self.assertTrue(base.pointers)
         n = len(base.pointers)
         fake = dataclasses.replace(base, pointer_lanes=("dense",) * n, pointer_q_overlap=(0,) * n)
-        rrf_srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,
+        rrf_srv = OrientServer(atlas, lean_mcp=True, evidence_set=True, hybrid_bm25=True,
                                fusion_mode="rrf", output_style="compact_facts")
         rrf_srv.atlas.orient = lambda *a, **kw: fake
         rrf_out = json.loads(rrf_srv.call_orient({"query": "nooverlapterm", "k": 1})["content"][0]["text"])
         self.assertTrue(rrf_out["pointers"][0].get("latent_only"), "positive control: RRF must emit latent_only")
         for style in ("compact_facts", "free_form"):
             with self.subTest(style=style):
-                tl_srv = OrientServer(atlas, bitter_lesson=True, evidence_set=True, hybrid_bm25=True,
+                tl_srv = OrientServer(atlas, lean_mcp=True, evidence_set=True, hybrid_bm25=True,
                                       fusion_mode="tail_lift", output_style=style)
                 tl_srv.atlas.orient = lambda *a, **kw: fake
                 tl_out = json.loads(tl_srv.call_orient({"query": "nooverlapterm", "k": 1})["content"][0]["text"])
@@ -5429,7 +5430,7 @@ class V4aCommit2McpTests(unittest.TestCase):
                                       include_structured_content=True),
             "structural": OrientServer(atlas, evidence_set=True, lexical_only=True, include_structured_content=True),
             "lean": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
-                                 bitter_lesson=True, output_style="compact_facts"),
+                                 lean_mcp=True, output_style="compact_facts"),
         }
         listings = {}
         for name, srv in servers.items():
@@ -5474,7 +5475,7 @@ class V4aCommit2McpTests(unittest.TestCase):
             "default": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
                                     include_structured_content=True),
             "lean": OrientServer(atlas, evidence_set=True, fusion_mode="tail_lift", hybrid_bm25=True,
-                                 bitter_lesson=True, output_style="compact_facts"),
+                                 lean_mcp=True, output_style="compact_facts"),
         }
         cases = (({"k": None}, True), ({"k": 1.0}, True), ({"k": 1.5}, False), ({"subqueries": None}, True),
                  ({"subqueries": []}, True), ({"subqueries": [""]}, False), ({"subqueries": [" "]}, False))

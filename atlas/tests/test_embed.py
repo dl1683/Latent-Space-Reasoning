@@ -847,6 +847,40 @@ class OnnxCpuEncoderTests(_TmpCase):
             _onnx_encoder(int8, 256, fp32_id)
 
 
+class OnnxOutputShapeTests(_TmpCase):
+    """A6: an ONNX output whose shape does not match the batch fails closed (never broadcasts)."""
+
+    def _enc(self, make_out):
+        from atlas.embed import OnnxCpuEncoder
+
+        (self.root / "m.onnx").write_bytes(b"onnx")
+        (self.root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        enc = OnnxCpuEncoder(self.root / "m.onnx", self.root / "tokenizer.json", dim=8, native_dim=8)
+        row = SimpleNamespace(ids=[2, 3], attention_mask=[1, 1], type_ids=[0, 0])
+        enc._tok = SimpleNamespace(encode_batch=lambda xs: [row for _ in xs])
+        enc._sess = SimpleNamespace(run=lambda names, feed: [make_out(int(feed["input_ids"].shape[0]))])
+        enc._inputs, enc._out_name = frozenset({"input_ids", "attention_mask"}), "out"
+        return enc
+
+    def test_mismatched_output_shapes_raise_instead_of_broadcasting(self) -> None:
+        ones = lambda *shape: np.ones(shape, dtype=np.float32)  # noqa: E731
+        bad = {
+            "one_row_for_three": lambda b: ones(1, 8),
+            "one_row_3d": lambda b: ones(1, 2, 8),
+            "extra_row": lambda b: ones(b + 1, 8),
+            "wrong_width": lambda b: ones(b, 4),
+            "empty_sequence_3d": lambda b: ones(b, 0, 8),
+            "rank_1": lambda b: ones(8),
+            "rank_4": lambda b: ones(b, 2, 1, 8),
+        }
+        for name, make_out in bad.items():
+            with self.subTest(output=name), self.assertRaisesRegex(ValueError, "ONNX output"):
+                self._enc(make_out).encode(["a", "b", "c"])
+        for name, make_out in (("pooled", lambda b: ones(b, 8)), ("last_hidden_state", lambda b: ones(b, 2, 8))):
+            with self.subTest(output=name):
+                self.assertEqual(self._enc(make_out).encode(["a", "b", "c"]).shape, (3, 8))
+
+
 class CliCpuPinTests(_TmpCase):
     """Every CLI encoder resolution (build / maintain / orient) pins device="cpu"."""
 
@@ -1003,7 +1037,14 @@ _BGE_CFG = {"model_type": "bert", "hidden_size": 384, "num_hidden_layers": 12, "
 
 
 class _Fake384Model(_FakeModel):
-    config = SimpleNamespace(hidden_size=384)
+    config = SimpleNamespace(**_BGE_CFG)
+    weight_dtype = torch.float32
+
+    def parameters(self):
+        return iter([torch.zeros(2, dtype=self.weight_dtype)])
+
+    def buffers(self):
+        return iter([torch.zeros(2, dtype=torch.long)])  # non-floating buffers are not precision-bearing
 
     def __call__(self, input_ids, attention_mask, **_kw):
         n, length = input_ids.shape
@@ -1170,6 +1211,152 @@ class EncoderReuseFingerprintTests(_TmpCase):
             # ...while an encoder that never issued a fingerprint loads as before, and offers no reuse.
             self.assertEqual(enc.encode_queries(["x"]).shape, (1, 384))
             self.assertIsNone(_encoder_fingerprint(enc))
+
+    def _matmul_precision_restored(self) -> None:
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+
+    def test_ambient_cpu_bf16_autocast_disables_reuse_fail_closed(self) -> None:
+        path = self.bge_snap()
+        clean = _encoder_fingerprint(self.bge(path))
+        self.assertIsInstance(clean, str)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertIsNone(_encoder_fingerprint(self.bge(path)))  # no reuse key under ambient autocast
+        enc = self.bge(path)
+        self.assertEqual(_encoder_fingerprint(enc), clean)  # bound under strict FP32
+        with self.fake_loaders():
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                with self.assertRaisesRegex(ValueError, "reduced-precision"):
+                    enc.encode_queries(["x"])  # a bound encoder refuses to load under autocast
+            self.assertEqual((enc._model, enc._tok, enc._reuse_digests), (None, None, None))
+            self.assertEqual(_encoder_fingerprint(enc), clean)  # autocast gone: rebinds, then loads verified
+            self.assertEqual(enc.encode_queries(["x"]).shape, (1, 384))
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                self.assertIsNone(_encoder_fingerprint(enc))  # loaded and bound, but the ambient state is not FP32
+            self.assertEqual(_encoder_fingerprint(enc), clean)
+
+    def test_reduced_matmul_precision_and_onednn_fpmath_disable_reuse_fail_closed(self) -> None:
+        self._matmul_precision_restored()
+        path = self.bge_snap()
+        clean = _encoder_fingerprint(self.bge(path))
+        torch.set_float32_matmul_precision("medium")
+        self.assertIsNone(_encoder_fingerprint(self.bge(path)))
+        torch.set_float32_matmul_precision("highest")
+        enc = self.bge(path)
+        self.assertEqual(_encoder_fingerprint(enc), clean)  # bound while strict...
+        torch.set_float32_matmul_precision("medium")  # ...then the precision drops before the lazy load
+        with self.fake_loaders(), self.assertRaisesRegex(ValueError, "reduced-precision"):
+            enc.encode_queries(["x"])
+        self.assertEqual((enc._model, enc._reuse_digests), (None, None))
+        torch.set_float32_matmul_precision("highest")
+        self.assertEqual(_encoder_fingerprint(self.bge(path)), clean)
+        for key in ("ONEDNN_DEFAULT_FPMATH_MODE", "DNNL_DEFAULT_FPMATH_MODE"):
+            for value, ok in (("BF16", False), ("tf32", False), ("any", False), ("strict", True), (" ", True)):
+                with self.subTest(env=key, value=value), mock.patch.dict(os.environ, {key: value}):
+                    self.assertEqual(_encoder_fingerprint(self.bge(path)) == clean, ok)
+
+    def test_reduced_precision_checkpoints_never_reuse(self) -> None:
+        path = self.bge_snap()
+        clean = _encoder_fingerprint(self.bge(path))
+        for key in ("torch_dtype", "dtype"):
+            for value, ok in (("float32", True), ("bfloat16", False), ("float16", False)):
+                with self.subTest(key=key, value=value):
+                    (path / "config.json").write_text(json.dumps({**_BGE_CFG, key: value}), encoding="utf-8")
+                    self.assertEqual(_encoder_fingerprint(self.bge(path)) is not None, ok)
+        (path / "config.json").write_text(json.dumps(_BGE_CFG), encoding="utf-8")
+        self.assertEqual(_encoder_fingerprint(self.bge(path)), clean)
+
+        # A bound load verifies the loaded weights and model config too, not only the JSON on disk.
+        class Bf16Model(_Fake384Model):
+            weight_dtype = torch.bfloat16
+
+        class OtherConfig(_Fake384Model):
+            config = SimpleNamespace(**{**_BGE_CFG, "num_hidden_layers": 6})
+
+        for model_cls, msg in ((Bf16Model, "reduced-precision"), (OtherConfig, "supported reuse recipe")):
+            with self.subTest(model=model_cls.__name__):
+                enc = self.bge(path)
+                self.assertEqual(_encoder_fingerprint(enc), clean)
+                with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=_FakeTok()), mock.patch(
+                    "transformers.AutoModel.from_pretrained", side_effect=lambda *a, _m=model_cls, **k: _m()
+                ):
+                    with self.assertRaisesRegex(ValueError, msg):
+                        enc.encode_queries(["x"])
+                self.assertEqual((enc._model, enc._tok, enc._reuse_digests), (None, None, None))
+
+    def test_checkpoint_swap_during_recipe_reads_binds_nothing(self) -> None:
+        from atlas import embed as embed_mod
+
+        path = self.bge_snap()
+        real_read = embed_mod._read_json_dict
+
+        def swap_then_read(p):
+            (path / "model.safetensors").write_bytes(b"weights-swapped-between-reads")
+            return real_read(p)
+
+        enc = self.bge(path)
+        with mock.patch.object(embed_mod, "_read_json_dict", side_effect=swap_then_read):
+            self.assertIsNone(_encoder_fingerprint(enc))  # digests before != digests after the config reads
+        self.assertIsNone(enc._reuse_digests)
+        self.assertIsInstance(_encoder_fingerprint(enc), str)  # stable files bind normally
+
+    def test_mid_encode_precision_flip_persists_no_reuse_keys_and_never_mixes_cached_rows(self) -> None:
+        from atlas import snapshot as snap_mod
+
+        self._matmul_precision_restored()
+        path = self.bge_snap()
+
+        class Flipping(_Fake384Model):
+            def __call__(self, input_ids, attention_mask, **kw):
+                torch.set_float32_matmul_precision("medium")  # an ambient precision flip while a batch encodes
+                return super().__call__(input_ids, attention_mask, **kw)
+
+        @contextlib.contextmanager
+        def loaders(model_cls):
+            with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=_FakeTok()), mock.patch(
+                "transformers.AutoModel.from_pretrained", side_effect=lambda *a, **k: model_cls()
+            ):
+                yield
+
+        def counted(enc):
+            calls, orig = [], enc.encode_units
+
+            def encode_units(texts, **kw):
+                calls.append(len(texts))
+                return orig(texts, **kw)
+
+            enc.encode_units = encode_units  # instance attribute: type(enc), hence reuse eligibility, is kept
+            return enc, calls
+
+        paras = [(f"paragraph {i} " + "routing ledger vault quota " * 20).strip() for i in range(4)]
+        srcs = [("doc.txt", "\n\n".join(paras).encode())]
+        edited = [("doc.txt", "\n\n".join(paras + ["a brand new closing paragraph " * 15]).encode())]
+        with loaders(_Fake384Model):
+            snap = snap_mod.AtlasSnapshot.build_from_sources(srcs, self.bge(path))
+            twin = snap_mod.AtlasSnapshot.build_from_sources(srcs, self.bge(path))
+        self.assertIsNotNone(snap._reuse_keys)  # control: a clean build persists keys
+        with loaders(Flipping):
+            with self.assertRaisesRegex(ValueError, "reduced-precision|precision drift"):
+                snap_mod.AtlasSnapshot.build_from_sources(srcs, self.bge(path))
+        torch.set_float32_matmul_precision("highest")
+        n_new = len([u for sid, data in edited for u in snap_mod._sanitized_units(
+            snap_mod.chunk_bytes(sid, data), data, snap.tokenizer_version)])
+        enc, clean_calls = counted(self.bge(path))
+        with loaders(_Fake384Model):
+            twin.maintain(add_or_edit_sources=edited, encoder=enc)
+        self.assertEqual(len(clean_calls), 1)
+        self.assertLess(clean_calls[0], n_new)  # control: a clean maintain reuses cached rows
+        self.assertIsNotNone(twin._reuse_keys)
+        before_ver, before_active = snap.data_version, snap._n_active
+        before_x = snap._X.copy()
+        before_keys = snap._reuse_keys.copy()
+        enc, flip_calls = counted(self.bge(path))
+        with loaders(Flipping):
+            with self.assertRaisesRegex(ValueError, "reduced-precision|precision drift"):
+                snap.maintain(add_or_edit_sources=edited, encoder=enc)
+        # Aborted fail-closed before touching live state: prior snapshot, vectors, and reuse keys stay intact.
+        self.assertEqual((snap.data_version, snap._n_active), (before_ver, before_active))
+        np.testing.assert_array_equal(snap._X, before_x)
+        np.testing.assert_array_equal(snap._reuse_keys, before_keys)
 
     def test_onnx_encoder_falls_back(self) -> None:
         from atlas.embed import OnnxCpuEncoder

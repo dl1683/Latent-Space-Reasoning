@@ -710,6 +710,63 @@ class TestSaveReloadParity(unittest.TestCase):
                 del re
                 gc.collect()
 
+    def test_corrupt_epoch_center_or_whitener_fails_closed_at_load(self) -> None:
+        enc = HashingEncoder(dim=64, seed=33)
+        nan_at = lambda a: np.where(np.arange(a.size).reshape(a.shape) == 1, np.nan, a).astype(a.dtype)  # noqa: E731
+        inf_at = lambda a: np.where(np.arange(a.size).reshape(a.shape) == 0, np.inf, a).astype(a.dtype)  # noqa: E731
+        cases = {
+            ("fp32", "mu_epoch", "nan"): nan_at,
+            ("fp32", "mu_epoch", "inf"): inf_at,
+            ("fp32", "mu_epoch", "shape"): lambda a: a[:-1],
+            ("fp32", "mu_epoch", "2d"): lambda a: a.reshape(1, -1),
+            ("int8", "mu_epoch", "nan"): nan_at,
+            ("int8", "mu_epoch", "shape"): lambda a: np.concatenate([a, a]),
+            ("white", "whiten_w0", "nan"): nan_at,
+            ("white", "whiten_w0", "inf"): inf_at,
+            ("white", "whiten_w0", "shape"): lambda a: a[:, :-1].copy(),
+            ("white", "whiten_w0", "1d"): lambda a: a.reshape(-1),
+        }
+        builds = {
+            "fp32": lambda: AtlasSnapshot.build_from_sources(_corpus(), enc),
+            "int8": lambda: AtlasSnapshot.build_from_sources(_corpus(), enc, dense_storage="int8"),
+            "white": lambda: AtlasSnapshot.build_from_sources(_corpus(), enc, whiten=True),
+        }
+        for (kind, name, how), tamper in cases.items():
+            with self.subTest(storage=kind, column=name, tamper=how), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                builds[kind]().save(d)
+                path = d / json.loads((d / "manifest.json").read_text(encoding="utf-8"))["arrays_dir"] / f"{name}.npy"
+                np.save(path, tamper(np.load(path)))
+                for mm in (False, True):
+                    with self.assertRaisesRegex(ValueError, f"{name}.npy"):
+                        AtlasSnapshot.load(d, mmap=mm)
+                self.assertFalse(AtlasSnapshot.load(d, load_dense=False).dense_loaded)  # dense-free never reads it
+        for key, bad in (("whiten_alpha", float("nan")), ("whiten_alpha", float("inf")), ("whiten_lambda", "x"),
+                         ("whiten_lambda", [1.0]), ("whiten_alpha", True)):
+            with self.subTest(meta=key, value=bad), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                builds["white"]().save(d)
+                meta = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                meta[key] = bad
+                (d / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, key):
+                    AtlasSnapshot.load(d)
+                with self.assertRaisesRegex(ValueError, key):
+                    AtlasSnapshot.load(d, load_dense=False)  # validated even when no dense column is read
+
+    def test_missing_whitener_with_declared_parameters_fails_closed(self) -> None:
+        enc = HashingEncoder(dim=64, seed=33)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            AtlasSnapshot.build_from_sources(_corpus(), enc, whiten=True).save(d)
+            meta = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(meta.get("whiten_alpha"))
+            (d / meta["arrays_dir"] / "whiten_w0.npy").unlink()
+            for mm in (False, True):
+                with self.assertRaisesRegex(ValueError, "whiten_w0.npy is missing"):
+                    AtlasSnapshot.load(d, mmap=mm)  # never silently loads as an unwhitened snapshot
+            self.assertFalse(AtlasSnapshot.load(d, load_dense=False).dense_loaded)  # dense-free never needs it
+
     def test_median_ridge_whitening_single_unit(self) -> None:
         enc = HashingEncoder(dim=16, seed=11116)
         snap = AtlasSnapshot.build_from_sources(_corpus(1), enc)
@@ -6338,6 +6395,40 @@ def _c30_legacy_writer():
     return ctx()
 
 
+class WithheldDuplicateCountTests(unittest.TestCase):
+    """Exact-duplicate counts never reveal a copy held on a withheld (secret) path, in either fusion mode."""
+
+    SECRET = "keys/sk_live_abcdefgh.md"
+    SHARED = b"quokkazephyr ledger marker rotation schedule\n"
+
+    def _atlas(self, extra: dict[str, bytes]) -> Atlas:
+        files = {"ops/quokka.md": self.SHARED, **extra}
+        files.update({f"misc/f{i:02d}.md": f"orchard pruning topic{i} season\n".encode() for i in range(12)})
+        enc = HashingEncoder(dim=64)
+        return Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc, tokenizer_version=3), enc)
+
+    def _public_dups(self, atlas: Atlas, fusion_mode: str) -> tuple[int, str]:
+        res = atlas.orient("quokkazephyr ledger marker rotation", k=4, evidence_set=True, hybrid_bm25=True,
+                           fusion_mode=fusion_mode)
+        got = [p.source_id for p in res.pointers]
+        self.assertNotIn(self.SECRET, got)
+        public = [i for i, s in enumerate(got) if s.startswith("ops/")]
+        self.assertEqual(len(public), 1, got)
+        return int(res.pointer_dup_counts[public[0]]), res.orientation_text
+
+    def test_rrf_and_tail_lift_never_count_a_withheld_exact_duplicate(self) -> None:
+        for mode in ("rrf", "tail_lift"):
+            with self.subTest(fusion_mode=mode):
+                dups, text = self._public_dups(self._atlas({self.SECRET: self.SHARED}), mode)
+                self.assertEqual(dups, 0)  # the only other copy is withheld: nothing to report
+                self.assertIn("identical_copies_collapsed=0", text)
+                # Positive control: a second PUBLIC copy is still counted (secret copy still excluded).
+                dups, text = self._public_dups(
+                    self._atlas({self.SECRET: self.SHARED, "ops/quokka_copy.md": self.SHARED}), mode)
+                self.assertEqual(dups, 1)
+                self.assertIn("identical_copies_collapsed=1", text)
+
+
 class V4aCommit30PathWithholdingTests(unittest.TestCase):
     """Commit 3.0: path credential assignments are withheld for any padding, Unicode whitespace, or
     value crossing `/` / `\\`, every later component is blanked, and the rule is a strict superset of
@@ -7773,6 +7864,45 @@ class EncoderReuseTests(unittest.TestCase):
                 self.assertIsNone(on._reuse_keys)
                 enc_on, enc_off = self._step(on, off, add_or_edit_sources=[("src/alpha.txt", data)])
                 self.assertEqual((enc_on, enc_off), (n_new, n_new))
+
+    def test_recipe_change_during_encode_reencodes_the_batch_and_mints_no_table(self) -> None:
+        on, off = self._twins()
+        self._bytes = dict(_r_sources())
+        paras = self._bytes["src/beta.txt"].decode().split("\n\n")
+        new = "\n\n".join([paras[5], paras[0], paras[0], "a brand new paragraph about quota drift"]
+                            + paras[1:5] + paras[6:]).encode()  # as in the moved/duplicated reuse test
+        n_new = len(_units_of([("src/beta.txt", new)]))
+        want_hits = self._expected_hits(on, "src/beta.txt", new)
+        self.assertGreater(want_hits, 0)
+        real, calls = _snap_mod._encoder_fingerprint, []
+
+        def fingerprint(enc):  # the recipe changes between the pre-encode bind and the post-encode re-check
+            calls.append(1)
+            return real(enc) if len(calls) == 1 else "recipe-changed-mid-encode"
+
+        before_state = _full_state(on)
+        counting = _Counting(HashingEncoder(dim=64))
+        with patch.object(_snap_mod, "_encoder_fingerprint", fingerprint):
+            with self.assertRaisesRegex(ValueError, "ambient precision drift"):
+                on.maintain(add_or_edit_sources=[("src/beta.txt", new)], encoder=counting.enc)
+        self.assertEqual(len(calls), 2)
+        # Fail-closed abort: prior snapshot stays completely intact (never mixed with drifted vectors).
+        self.assertEqual(counting.calls, [n_new - want_hits])
+        self.assertEqual(_full_state(on), before_state)
+        self.assertIsNotNone(on._reuse_keys)
+        calls.clear()
+        with patch.object(_snap_mod, "_encoder_fingerprint", fingerprint):
+            with self.assertRaisesRegex(ValueError, "ambient precision drift"):
+                AtlasSnapshot.build_from_sources(_r_sources(), HashingEncoder(dim=64))
+        self.assertEqual(len(calls), 2)
+
+    def test_int8_save_never_persists_a_reuse_table(self) -> None:
+        q8 = AtlasSnapshot.build_from_sources(_r_sources(), HashingEncoder(dim=64), dense_storage="int8")
+        q8._reuse_keys = np.ones((q8._n_active, 32), dtype=np.uint8)  # a stray table must never reach disk
+        q8.save(self.tmp / "q8")
+        meta = _json.loads((self.tmp / "q8" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("reuse_keys", meta)
+        self.assertFalse((self.tmp / "q8" / meta["arrays_dir"] / "reuse_keys.npy").exists())
 
     def test_precomputed_int8_and_unsupported_encoders_never_reuse(self) -> None:
         srcs = _r_sources()
