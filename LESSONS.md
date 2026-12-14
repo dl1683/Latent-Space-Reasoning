@@ -53,11 +53,31 @@ Statuses apply only to the stated scope. **New** rows capture assumptions requir
 - **Coverage envelopes:** On a weak scripted docs menu, lexical coverage envelopes recovered five more target sources overall but increased opens by at least 26%; their strict stopping condition never fired. They behaved as a recall signal, not a stopping signal. [Envelopes]
 - **Maintenance reuse:** One release transition reused 3,576 of 5,892 otherwise re-encoded units and cut maintenance wall time by 61%, with identical pointers. Scaling across churn regimes is unmeasured. [Reuse]
 - **Stopping economics:** On a scripted 248-task evidence-completion replay at eight opens, perfect hindsight stopping at the first strict completion would save 22% of opens (446 of 1,984) but only 12% of input tokens, because later rounds carry less text. A stopping mechanism that keeps even a 10% token saving there can spend about 38 harness tokens per task. Bound an intervention's overhead against its token ceiling, not its open-count ceiling. [Stopping ceiling]
+- **Selection over the frozen map is near exhaustion:** On spent code development tasks, no layer over the frozen snapshot beat its competent control or replicated across both panels. That covered choosing among reached files from what the harness had opened, deciding sufficiency from opened text with a small local reader, and short generated descriptions of candidate passages. Generated descriptions gained on one panel, but lost on the other to the original and to plainly embedded excerpts. [File choice] [Sufficiency] [Descriptions]
 - **Citation frequency is not evidential support:** In one synthetic two-task trajectory, repeated co-citation reinforced an association both investigators had explicitly questioned. Keep qualifications separate from frequency and freshness. This shows a failure mode, not its prevalence.
 
 ## Reflection, 2026-12-12: what the record says
 
 Encode-time context improved evidence reach in bounded probes. Structural cues and native memory showed signals in separate pilots. Several frozen-vector rerankers and fitted maps missed their strongest controls. Test whether offline enrichment or maintained cross-source relationships improve unanchored discovery against matched search. The current harness receives text and pointers. Model-native memory requires a reader that can consume the saved state. A source-local layer with a dependency-tracked cross-source layer remains a design hypothesis.
+
+## Status, 2026-12-14: paused
+
+The sandbox program is paused. Every test so far replayed saved runs or frozen panels. No live harness has yet been run with and without the map on cost to completion, the project's single objective. The trainable native reader has not been trained.
+
+An outside strategic review of the full record named four causes, roughly in this order:
+
+- **Process.** Confirmatory audit standards and repair caps were applied to exploratory prototypes. Reflection on a fixed timer then filled the waiting time with small replays on spent tasks.
+- **Representation.** Every recent test reworked one frozen small-encoder chunk index, which is at information parity with hybrid search.
+- **Evaluation.** Anchored, non-recurring questions, already-saturated file reach and scripted replays cannot show the value of a persistent map.
+- **Decomposition.** The design made frozen pointer recall a gate before reader training, and the harness reaches the map only through text pointers.
+
+The outside review is a hypothesis to test, not a result.
+
+Next steps, in order of expected information:
+
+1. A few supervised live harness runs with and without the map, read by hand, to measure where real cost goes: discovery or verification.
+2. Native-reader training with fixed-pointer content swaps, matched answer termination and a competent full-text reference. The execution card is on the collaboration issue.
+3. A benchmark of recurring investigations across real revisions, scoring reuse of verified derivations against conservative invalidation.
 
 ## What Actually Helped
 
@@ -86,8 +106,13 @@ Encode-time context improved evidence reach in bounded probes. Structural cues a
 - **Freeze engineering and scientific acceptance criteria separately, before coding.** Passing implementation checks only establishes readiness to test a hypothesis: the coverage-envelope probe passed all of its implementation checks and failed its scientific gate.
 - **Bound the opportunity before building.** On the envelope probe's saved paired rows, a perfect hindsight choice between the two policies would have saved 3 of 331 opens. Compute such ceilings from existing trajectories before investing an engineering cycle.
 - **Make trial runs check the instrument, not just the code.** One stopping probe ran in full while the reader gave the same answer on every prompt: the two scored answers together held under 0.05% of its next-token probability, and the trial run had already shown constant outputs. Trial runs now block the full run on such validity checks. [Instrument]
+- **Scale governance to the stage of the work.** Keep hard, fail-closed gates for sealed data, hardware and billing safety. For exploratory probes, require one validity check, log edge cases as caveats, and run. A review cadence must not generate experiments just because compute or time is idle.
+- **Run the live diagnostic before optimizing proxies for it.** Several cycles tuned offline replay metrics whose link to live cost was never measured.
 - **Before spending a fresh panel, measure lexical overlap and the cheapest competent control.** Report how much each question shares with its target after projection, and require headroom over plain lexical search on the same candidates before crediting a learned or latent component.
 
+[File choice]: experiments/EXPERIMENTS.md#2026-12-13--picking-the-right-reached-file-from-what-the-harness-opened-dev-gate-fails
+[Sufficiency]: experiments/EXPERIMENTS.md#2026-12-13--reading-the-opened-text-to-decide-when-to-stop-repaired-run-fails
+[Descriptions]: experiments/EXPERIMENTS.md#2026-12-14--contextual-descriptions-for-choosing-among-reached-files-no-go
 [G4]: experiments/EXPERIMENTS.md#2026-12-10--g4-atlas-first-vs-blind-lexical-vs-hybrid-search-on-multi-hop-qa-confirmatory
 [H1-lite]: experiments/EXPERIMENTS.md#2026-12-10--h1-lite-a-closed-form-multi-hop-operator-in-frozen-embedding-space
 [R1v]: experiments/EXPERIMENTS.md#2026-12-10--read-free-second-pointer-slot-mean-feedback-in-the-atlas-dev-screen

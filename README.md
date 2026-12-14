@@ -10,6 +10,8 @@ In the G4 scripted comparison at eight opens, zero-overlap witness recall was 24
 
 Final retrieval recall met the registered maintenance criterion in both development-slice streams. Under heavy churn, retained storage grew and cumulative maintenance time missed the registered hurdle. See [Experiments](experiments/EXPERIMENTS.md) for protocols, intervals and limitations.
 
+**Status (2026-12-14).** Sandbox work is paused. No live harness has yet been compared with and without the map on cost to completion. Selection layers over the frozen snapshot did not beat competent controls. See [Lessons](LESSONS.md) for the status and next steps.
+
 **Earlier small-panel pilots.** Historical live pilots across three harnesses recorded lower token use and fewer native searches on small panels, with mixed or worse blind answer scores. They measured adoption and downstream consumption, not a reliable grounded-answer improvement. Their named-client accounting tables are historical and are not current product evidence.
 
 ## Local setup
