@@ -2690,3 +2690,64 @@ cases that passage has a direct heading connection to another support.
 The linked policy misses both unconnected passages. This panel can
 check recovery through explicit links, but cannot resolve whether a
 learned map discovers implicit connections. No encoder was run here.
+
+## 2026-12-15 | Frozen 8B multimodal comparison
+
+**Close zero-shot terminal cosine on Qwen3-VL-Embedding-8B.**
+The [locked primary](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7751846982)
+was whether joint encoding beats isolated encoding at retrieving both
+required sources with titles hidden. Joint won three questions and lost
+six. It recovered none of the three questions missed by the title-aware
+Linked reference, even with titles visible. This small fixed development
+panel measures source choice, not answer quality or all joint encoders.
+
+Each of 12 banks supplied the same map for two questions. Each selection
+opened one text and one image with verification. Paired counts banks where
+both questions succeeded. Lexical controls have access to titles and are
+context for the hidden comparison. Forward and reverse are individual
+orders. Changed counts questions where the selected pair differed across
+orders, even if both missed. The main scores use the two-order map.
+
+| Condition | Full /24 | Paired /12 | Text | Image | Forward | Reverse | Changed | Irrelevant opens /48 | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hidden joint | 8 | 0 | 17 | 9 | 6 | 4 | 24 | 22 | 1,074,161 |
+| Hidden isolated | 11 | 2 | 18 | 14 | 11 | 11 | 0 | 16 | 1,146,665 |
+| Visible joint | 8 | 1 | 17 | 12 | 5 | 8 | 22 | 19 | 1,129,362 |
+| Visible isolated | 11 | 2 | 18 | 14 | 11 | 11 | 1 | 16 | 1,194,765 |
+| Follow | 16 | 6 | 16 | 16 | — | — | — | 16 | 1,203,084 |
+| Linked | 21 | 10 | 22 | 21 | — | — | — | 5 | 1,254,313 |
+
+From private pair traces, reversing order changed 14 text and 21 image
+choices for hidden joint versus zero of either for hidden isolated.
+Visible joint changed 15 text and 19 image choices versus one text and
+zero images for visible isolated. This instability matters for a reusable
+corpus index. Same totals across conditions can mask different successes.
+
+| Condition | Unique full /20 | Paired /10 | Unique text / image | Failed Follow leads full /8 | Failed leads text / image |
+|---|---:|---:|---:|---:|---:|
+| Hidden joint | 7 | 0 | 14 / 8 | 1 | 3 / 2 |
+| Hidden isolated | 9 | 1 | 15 / 11 | 3 | 4 / 5 |
+| Visible joint | 7 | 1 | 14 / 10 | 1 | 3 / 4 |
+| Visible isolated | 9 | 2 | 15 / 11 | 2 | 4 / 4 |
+| Follow | 12 | 4 | 12 / 12 | 0 | 0 / 0 |
+| Linked | 17 | 8 | 18 / 17 | 5 | 6 / 5 |
+
+Both conditions had three gains and six losses. Averaging the two ways
+of replacing isolated selections with joint ones assigns −2.08 percentage
+points to text and −10.42 to images in each condition. One visible case
+changed correctness in opposite directions across modalities. This
+accounting cannot establish pixel use. On unique supports the hidden
+gain/loss counts were 3/5 and visible 2/4. On failed leads they were
+0/2 and 1/2 respectively.
+
+Run 9c1912dc20ffe60c24181dca241647d8c733be87-NF4-double-BF16-SDPA-MMQA-1
+used the unchanged driver on ad68e037. All 12 checkpoints validated before
+grading. 262 forwards (142 images, 96 decoder passes, 24 questions),
+576 verified opens including order controls, 3,459.8 seconds summed bank
+time including pacing, 151 monitored bursts on AC, peak 69 C and 6,048
+MiB device usage. Maximum first-record drift 0, sampled SDPA error
+0.004045. GPU released. No pixel follow-up triggered.
+
+[Graded rows](native_multimodal_paired.csv) omit source IDs and payloads.
+Reproduce the decomposition on PowerShell with
+`Get-Content atlas/benchmarks/native_multimodal_paired.csv | python -m atlas.benchmarks.multimodal_attribution`.
