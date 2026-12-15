@@ -385,3 +385,30 @@ def test_reserved_follow_spends_only_actual_blind_budget():
     assert _reserved_follow_row(index, (), (extra,)) == ()
     with pytest.raises(ValueError, match="generation"):
         _reserved_follow_row(index, base, (replace(extra, sha256="0" * 64),))
+
+
+def test_state_specific_follow():
+    from atlas.benchmarks.native_musique_navigation import _state_specific_follow
+
+    arms = ("two_pass", "seed_matched_reserved", "read_matched_reserved",
+            "read_off_reserved", "read_foreign_reserved")
+    # Pairwise wins can arise on different questions, so neither is jointly unique.
+    # Third question is genuinely matched-only; fourth regresses from both controls.
+    bits = [(0, 0, 1, 0, 1), (0, 0, 1, 1, 0), (0, 0, 1, 0, 0),
+            (1, 1, 0, 1, 1), (0, 0, 0, 0, 0)]
+    successes = dict(zip(arms, zip(*bits)))
+    hits = {arm: [({"a", "b"} if x else {"a"}) for x in successes[arm]] for arm in arms}
+    report = _state_specific_follow(["other_seed"] * 4 + ["no_seed"], successes, hits)
+    assert report["other_seed"] == dict(
+        questions=4, matched_only=1, controls_only=1, matched_only_beyond_blind=1,
+        conditioned_matched_only_rescue=1, conditioned_matched_regression=1,
+        blind_regression=1, supports_only_matched=1, supports_both_controls_not_matched=1)
+    assert report["no_seed"]["questions"] == 1
+    assert not any(v for k, v in report["no_seed"].items() if k != "questions")
+    assert _state_specific_follow([], {"two_pass": []}, {}) == {}
+    # Different controls each find a different required support. Neither completes,
+    # but their union does. Do not claim matched discovers a new source.
+    hits[arms[3]][2] = {"a"}
+    hits[arms[4]][2] = {"b"}
+    assert _state_specific_follow(["other_seed"] * 5, successes, hits)["other_seed"]["supports_only_matched"] == 0
+

@@ -415,6 +415,35 @@ def _seed_comparisons(groups, successes, disjoint_hits, disjoint):
     return reports
 
 
+def _state_specific_follow(groups, successes, verified_hits):
+    """Joint attribution after verified opens, not a serving-time policy.
+
+    A matched win over each control can occur on different questions. Count
+    cases and individual support sources that beat both controls on the same
+    question. Seed-to-read changes identify drift from a shared passage.
+    """
+    baseline = "oracle_expanded" if "oracle_expanded" in successes else "two_pass"
+    arms = [baseline, "seed_matched_reserved", "read_matched_reserved",
+            "read_off_reserved", "read_foreign_reserved"]
+    if not all(arm in successes for arm in arms):
+        return {}
+    reports = {}
+    for group, b, s, m, o, f, mh, oh, fh in zip(
+            groups, *(successes[arm] for arm in arms),
+            *(verified_hits[arm] for arm in arms[2:]), strict=True):
+        row = reports.setdefault(group, Counter())
+        row.update(questions=1,
+                   matched_only=int(m and not o and not f),
+                   controls_only=int(not m and o and f),
+                   matched_only_beyond_blind=int(m and not o and not f and not b),
+                   conditioned_matched_only_rescue=int(m and not s and not o and not f and not b),
+                   conditioned_matched_regression=int(s and not m),
+                   blind_regression=int(b and not m),
+                   supports_only_matched=len(mh - (oh | fh)),
+                   supports_both_controls_not_matched=len((oh & fh) - mh))
+    return reports
+
+
 def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
@@ -442,7 +471,7 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         ceilings[name] = dict(all_complete=sum(h == s for h, (_, s) in zip(hits, cases)),
                               complete=sum(map(len, hits)),
                               disjoint_complete=sum(len(h & z) for h, z in zip(hits, disjoint)))
-    stats, successes, disjoint_hits = {}, {}, {}
+    stats, successes, disjoint_hits, verified_hits = {}, {}, {}, {}
     for arm, rows in results.items():
         counts, full = Counter(), []
         for i, ((intervals, size, calls), (_, support), zero) in enumerate(zip(rows, cases, disjoint, strict=True)):
@@ -458,6 +487,8 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                 counts[groups[i] + "_all_complete"] += int(full[-1])
                 if arm.endswith("_reserved") or arm in ("two_pass", "oracle_expanded"):
                     disjoint_hits.setdefault(arm, []).append(complete & zero)
+                    if arm in ("read_matched_reserved", "read_off_reserved", "read_foreign_reserved"):
+                        verified_hits.setdefault(arm, []).append(complete)
             if first_hops is not None:
                 first = first_hops[i]
                 remaining = support - {first}
@@ -488,6 +519,9 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
     if seed_sources is not None:
         extra["seed_counts"] = dict(strata)
         extra["reserved_by_seed"] = _seed_comparisons(groups, successes, disjoint_hits, disjoint)
+        joint = _state_specific_follow(groups, successes, verified_hits)
+        if joint:
+            extra["state_specific_follow"] = joint
     if pools is not None:
         extra["selection_ceilings"] = ceilings
     return dict(questions=len(cases), supports=sum(len(s) for _, s in cases), **extra,
