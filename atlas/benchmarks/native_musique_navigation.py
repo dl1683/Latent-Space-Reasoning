@@ -137,10 +137,10 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
     return dict(sorted(data.items())), cases, changed
 
 
-def _preferred_leads(index, data, question, support, positives, reverse):
+def _completing_leads(index, data, question, support, candidates):
     """Simulate the fixed BM25 continuation over the verified immutable training bytes."""
     successful = []
-    for seed in positives:
+    for seed in candidates:
         raw = data[seed.source_id][seed.byte_start:seed.byte_end]
         if len(raw) > 16384:
             continue
@@ -151,13 +151,36 @@ def _preferred_leads(index, data, question, support, positives, reverse):
             spans.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
         if all(_complete(spans.get(name, ()), len(data[name])) for name in support):
             successful.append(seed)
+    return successful
+
+
+def _preferred_leads(index, data, question, support, positives, reverse):
+    successful = _completing_leads(index, data, question, support, positives)
     if not successful or len(successful) == len(positives):
         return ()
     return tuple(p for p in positives if (p in successful) != reverse)
 
 
+def _initial_negatives(index, data, question, support, negatives, mode):
+    """Neutralize potential leads only where the question alone misses evidence."""
+    spans = {}
+    for p in _lexical(index, question):
+        spans.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+    if all(_complete(spans.get(n, ()), len(data[n])) for n in support):
+        return negatives
+    rescued = _completing_leads(index, data, question, support, negatives)
+    if not rescued or len(rescued) == len(negatives):
+        return negatives
+    if mode == "random":
+        # Same number per question, independent of each candidate's outcome.
+        def key(p):
+            return sha256((question + "\0" + p.binding_sha256).encode()).digest()
+        rescued = sorted(negatives, key=key)[:len(rescued)]
+    return tuple(p for p in negatives if p not in rescued)
+
+
 def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False,
-                   development=False, reserved_targets=None, lead_preference=None):
+                   development=False, reserved_targets=None, lead_preference=None, mask_leads=None):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -197,11 +220,19 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     "reverse" flips those preferences on exactly the same pairs. The ordinary
     loss, negatives and follow prompts are unchanged. Evaluate adaptive_bm25
     and direct coverage on the separate development replay.
+
+    Independently, mask_leads="rescue" omits a judged distractor from
+    initial negatives if it leads to complete evidence after question-only
+    BM25 misses. It never becomes a positive. "random" omits a deterministic
+    count-matched sample instead. Keep all negatives if none would remain.
+    Both options leave follow-up supervision and the corpus untouched.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
     if lead_preference is not None and (not development or lead_preference not in ("complete", "reverse")):
         raise ValueError("lead preference requires development and complete or reverse")
+    if mask_leads is not None and (not development or mask_leads not in ("rescue", "random")):
+        raise ValueError("lead masking requires development and rescue or random")
     if reserved_targets is not None and (not follow or reserved_targets not in ("all_unread", "outside_prefix")):
         raise ValueError("reserved targets require follow=True and all_unread or outside_prefix")
     data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate,
@@ -210,7 +241,7 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
     preferred = {}
-    if follow or lead_preference is not None:
+    if follow or lead_preference is not None or mask_leads is not None:
         index = NavigationIndex(FollowIndex(pointers, data))
     grouped = {name: [] for name in data}
     for p in pointers:
@@ -229,7 +260,9 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
             if not _complete([(p.byte_start, p.byte_end) for p in grouped[name]], len(data[name])):
                 raise ValueError("incomplete support coverage")
         positives, negatives = spans(support), spans(distractors - changed)
-        labels[question] = positives, negatives
+        initial = negatives if mask_leads is None else _initial_negatives(
+            index, data, question, support, negatives, mask_leads)
+        labels[question] = positives, initial
         if lead_preference is not None:
             leads = _preferred_leads(index, data, question, support, positives, lead_preference == "reverse")
             if leads:

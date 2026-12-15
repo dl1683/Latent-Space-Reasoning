@@ -615,6 +615,31 @@ def test_first_read_preference_preserves_all_required_evidence(monkeypatch):
         replay.training_panel(None, 0, temperature=.1, weight=1., lead_preference="complete")
 
 
+def test_mask_only_initial_distractors_that_complete_a_missing_source(monkeypatch):
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"a": b"harbor", "b": b"junction", "c": b"freight junction", "d": b"stadium"}
+    cases = [("harbor", {"a", "b"}), ("harbor junction", {"a", "b"})]
+    supervision = [("answer", {"c", "d"})] * 2
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, set(), supervision))
+    opts = dict(temperature=.1, weight=1., development=True, follow=True)
+    docs, examples, base = replay.training_panel(None, 0, **opts)
+    for mode in ("rescue", "random"):
+        actual, pairs, plan = replay.training_panel(None, 0, mask_leads=mode, **opts)
+        assert (docs, examples, base.pointers) == (actual, pairs, plan.pointers)
+        assert plan.labels["harbor"][0] == base.labels["harbor"][0]
+        assert len(plan.labels["harbor"][1]) == 1
+        if mode == "rescue":
+            assert plan.labels["harbor"][1][0].source_id == "d"
+        for question in set(base.labels) - {"harbor"}:
+            assert plan.labels[question] == base.labels[question]
+    supervision[0] = ("answer", {"c"})
+    _, _, kept = replay.training_panel(None, 0, mask_leads="rescue", **opts)
+    assert kept.labels["harbor"][1][0].source_id == "c"
+    with pytest.raises(ValueError, match="development"):
+        replay.training_panel(None, 0, temperature=.1, weight=1., mask_leads="rescue")
+
+
 def test_reserved_fit_changes_only_protected_follow_positives(monkeypatch):
     from atlas.benchmarks import native_musique_navigation as replay
 
