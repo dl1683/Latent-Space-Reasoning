@@ -1,11 +1,12 @@
 """Cache and tensor contract for private world proposals. No donor inference."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
-from atlas.benchmarks.native_answer_loss import write_world
+from atlas.benchmarks import native_answer_loss as native
+from atlas.benchmarks.native_answer_loss import WorldBatch, world_gradients, write_world
 from atlas.kv_reader import NativeKvReader
 
 
@@ -55,3 +56,47 @@ class NativeWriterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_world(self.reader, self.gated, bank, self.seeds, None, prior=prior)
         self.gated.trunk_forward.assert_not_called()
+
+
+class GroupedGradientTests(unittest.TestCase):
+    def test_revised_and_direct_gradients_match_full_graph(self):
+        # Analytic tensor functions isolate gradient accounting from donor behavior.
+        seed = torch.linspace(-1, 1, 32 * 512).reshape(1, 32, 512).requires_grad_()
+        shared = torch.tensor(0.7, requires_grad=True)
+        first = WorldBatch(torch.ones_like(seed), [(1., 2.), (3., 4.)])
+        second = WorldBatch(-first.bank, [(5., 6.)])
+        events = []
+
+        def write(reader, gated, bank, seeds, project, prior=None):
+            events.append("write")
+            return seeds * shared + bank + (0 if prior is None else prior.square())
+
+        def answer(reader, gated, bank, slots, query, target, transition):
+            events.append("answer")
+            value = (shared * slots + bank * query - target).square().mean()
+            return SimpleNamespace(loss=value)
+
+        a = write(None, None, first.bank, seed, None)
+        b = write(None, None, second.bank, seed, None, prior=a)
+        means = [torch.stack([answer(None, None, batch.bank, slots, q, y, None).loss
+                              for q, y in batch.cases]).mean()
+                 for batch, slots in ((first, a), (second, b))]
+        reference = torch.autograd.grad(sum(means) / 2, (seed, shared))
+        events.clear()
+        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", answer):
+            losses = world_gradients(None, None, first, seed, None, None, revision=second)
+        self.assertEqual(events, ["write", "write", "answer", "answer", "answer"])
+        torch.testing.assert_close(torch.tensor(losses), torch.stack(means))
+        torch.testing.assert_close(seed.grad, reference[0])
+        torch.testing.assert_close(shared.grad, reference[1])
+
+    def test_disconnected_question_cannot_borrow_previous_gradient(self):
+        root = torch.ones(1, 32, 512, requires_grad=True)
+        batch = WorldBatch(None, [(1, 2), (3, 4)])
+
+        def answer(reader, gated, bank, slots, query, target, transition):
+            return SimpleNamespace(loss=(slots if query == 1 else root).sum())
+
+        with patch.object(native, "write_world", return_value=root), patch.object(native, "answer_loss", answer):
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                world_gradients(None, None, batch, root, None, None)

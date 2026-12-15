@@ -1,5 +1,5 @@
 """Private corpus writes and answer training for the exact-prefix reader in issue #6."""
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Sequence
 
 import torch
 from torch import Tensor
@@ -140,3 +140,58 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
     hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
     logits = reader.model.lm_head(hidden).float()
     return AnswerPass(F.cross_entropy(logits[0], targets[0]), logits, (first, second))
+
+
+class WorldBatch(NamedTuple):
+    """One exact bank and the question/answer ID pairs belonging to that revision."""
+    bank: tuple[Tensor, Tensor, int]
+    cases: Sequence[tuple[Tensor, Tensor]]
+
+
+def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
+                    world: WorldBatch, seeds: Tensor, project: Callable[[Tensor], Tensor],
+                    transition: Callable[[Tensor], Tensor], *,
+                    revision: WorldBatch | None = None) -> tuple[float, ...]:
+    """Accumulate gradients of mean answer loss with one private question graph at a time.
+
+    Compile the shared slots once. If supplied, write a revision from its own
+    bank and the first slots before reading either set of questions. Give each
+    world equal weight and each answer equal weight within its world. Pass the
+    same batch twice only for same-source refinement. Do not carry a parent
+    across withdrawals. This is offline training on authorized examples only.
+
+    Return per-world mean losses. Caller zeroes gradients before use, discards
+    partial gradients on error, checks parameter gradients and owns the optimizer.
+    """
+    batches = (world,) if revision is None else (world, revision)
+    if any(not batch.cases for batch in batches):
+        raise ValueError("each world requires assigned questions")
+    roots = [write_world(reader, gated, world.bank, seeds, project)]
+    if revision is not None:
+        roots.append(write_world(reader, gated, revision.bank, seeds, project, prior=roots[0]))
+    if not all(root.requires_grad for root in roots):
+        raise ValueError("writer outputs must be differentiable")
+
+    losses, gradients = [], []
+    for batch, root in zip(batches, roots):
+        slots = root.detach().requires_grad_(True)
+        total = root.new_zeros((), dtype=torch.float32)
+        grad = torch.zeros_like(root, dtype=torch.promote_types(root.dtype, torch.float32))
+        for query, targets in batch.cases:
+            loss = answer_loss(reader, gated, batch.bank, slots, query, targets, transition).loss
+            total.add_(loss.detach())
+            (loss / (len(batches) * len(batch.cases))).backward()
+            if slots.grad is None:
+                raise RuntimeError("answer loss is disconnected from shared slots")
+            grad.add_(slots.grad)
+            slots.grad = None
+            del loss
+        losses.append(total / len(batch.cases))
+        gradients.append(grad.to(root.dtype))
+
+    # A revision can depend on the original slots. One backward traverses their
+    # shared writer graph once, adding to direct reader gradients accumulated above.
+    if not all(torch.isfinite(t).all() for t in (*losses, *gradients)):
+        raise FloatingPointError("nonfinite answer loss or slot gradient")
+    torch.autograd.backward(roots, gradients)
+    return tuple(float(loss) for loss in losses)
