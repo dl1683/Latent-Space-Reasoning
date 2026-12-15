@@ -107,6 +107,12 @@ def _ranges(reader, ids, documents, names, pointers):
             yield p, reader.sink_len + start, reader.sink_len + end
 
 
+class ValueWindow(NamedTuple):
+    """Uncentered per-fragment sums for one verified writer window."""
+    parts: tuple[tuple[int, int, int], ...]
+    sums: torch.Tensor
+
+
 class ValueBuilder:
     """Accumulate span means before each writer bank is dropped."""
 
@@ -126,14 +132,7 @@ class ValueBuilder:
         self.first = 0
         self.sums = None
 
-    def append(self, bank):
-        values = bank[1][-1]
-        stop = self.cursor + bank[2] - self.header
-        if values.ndim != 3 or values.shape[1] != bank[2] or not self.cursor < stop <= self.total:
-            raise ValueError("invalid native value window")
-        if self.sums is None:
-            self.sums = torch.zeros(len(self.spans), values.shape[0] * values.shape[2],
-                                    device=values.device, dtype=torch.float32)
+    def _parts(self, stop):
         for i in range(self.first, len(self.spans)):
             _, start, end = self.spans[i]
             if start >= stop:
@@ -141,10 +140,45 @@ class ValueBuilder:
             if end > self.cursor:
                 left = self.header + max(start, self.cursor) - self.cursor
                 right = self.header + min(end, stop) - self.cursor
-                self.sums[i].add_(values[:, left:right].float().sum(1).flatten())
-            if end <= stop and i == self.first:
-                self.first += 1
+                yield i, left, right
+
+    def _advance(self, stop):
+        while self.first < len(self.spans) and self.spans[self.first][2] <= stop:
+            self.first += 1
         self.cursor = stop
+
+    def restore(self, saved: ValueWindow, length, device):
+        """Caller verifies token digest and writer identity. Reject changed pooling boundaries."""
+        stop = self.cursor + length - self.header
+        if not self.cursor < stop <= self.total or tuple(self._parts(stop)) != saved.parts:
+            return False
+        rows = saved.sums.to(device)
+        if self.sums is None:
+            self.sums = rows.new_zeros((len(self.spans), rows.shape[1]))
+        for (i, _, _), row in zip(saved.parts, rows, strict=True):
+            self.sums[i].add_(row)
+        self._advance(stop)
+        return True
+
+    def append(self, bank, *, checkpoint=False):
+        values = bank[1][-1]
+        stop = self.cursor + bank[2] - self.header
+        if values.ndim != 3 or values.shape[1] != bank[2] or not self.cursor < stop <= self.total:
+            raise ValueError("invalid native value window")
+        if self.sums is None:
+            self.sums = torch.zeros(len(self.spans), values.shape[0] * values.shape[2],
+                                    device=values.device, dtype=torch.float32)
+        parts = tuple(self._parts(stop))
+        if checkpoint:
+            rows = self.sums.new_empty((len(parts), self.sums.shape[1]))
+        for j, (i, left, right) in enumerate(parts):
+            delta = values[:, left:right].float().sum(1).flatten()
+            self.sums[i].add_(delta)
+            if checkpoint:
+                rows[j].copy_(delta)
+        self._advance(stop)
+        if checkpoint:
+            return ValueWindow(parts, rows.detach().cpu())
 
     def finish(self):
         if self.cursor != self.total or self.first != len(self.spans):

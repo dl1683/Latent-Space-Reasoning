@@ -1471,9 +1471,87 @@ class NativeWriterTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "retired"):
                     again("Where?")
                 self.assertEqual(ranked.call_count, 4)
-            reuse = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
-            with self.assertRaisesRegex(ValueError, "prefix reuse"):
-                reuse.load_atlas(atlas, directory, data, enable_ranking=True)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_ranked_edit_reuses_fragment_sums_and_rebinds_current_pointers(self):
+        from atlas.benchmarks import native_session as session
+        from atlas.engine import Atlas
+
+        reader, _ = self._recording_reader()
+        reader.model.parameters.return_value = ()
+        self.gated.adapters.parameters.return_value = ()
+        seeds = self.seeds.detach().float()
+        params = SimpleNamespace(training=False, seeds=seeds, project=None, transition=None,
+                                 parameters=lambda: (seeds,))
+        opts = dict(max_total_tokens=128, slot_only_max_corpus_tokens=2048)
+        live = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
+        atlas = Atlas()
+        data = {"a": b" ocean" * 200, "b": b" forest" * 170, "c": b" harbor" * 100}
+        calls = []
+
+        def prefill(ids):
+            calls.append(ids.shape[1])
+            v = torch.sin(ids.float().view(1, 1, -1, 1) * torch.linspace(.001, .01, 128))
+            return None, v.expand(1, 8, -1, -1), ids.shape[1]
+
+        def write(r, g, bank, seeds, project, prior=None):
+            return (0 if prior is None else prior * .5) + bank[1].mean().expand(1, 32, 512)
+
+        reader._prefill_cpu_ids = prefill
+        self.gated.prepare_memory.side_effect = lambda m: m
+
+        def compare():
+            calls.clear()
+            live.load_atlas(atlas, directory, data, enable_ranking=True)
+            got = live._worlds.head().payload
+            self.assertEqual(got.writes, len(calls))
+            self.assertEqual(got.cost.prefill_tokens, sum(calls))
+            self.assertEqual(got.cost.checkpoint_tensor_bytes,
+                             sum(t.nbytes for _, t in got.checkpoints) + sum(w.sums.nbytes for w in got.value_windows))
+            calls.clear()
+            fresh = session.NativeSession(reader, self.gated, params, **opts)
+            fresh.load_atlas(atlas, directory, data, enable_ranking=True)
+            ref = fresh._worlds.head().payload
+            self.assertEqual(got.cost.skipped_prefill_tokens, sum(calls[:got.reused]))
+            self.assertEqual(got.reused + got.writes, ref.writes)
+            self.assertTrue(torch.equal(got.memory.global_slots, ref.memory.global_slots))
+            a, b = got.binding.value_index, ref.binding.value_index
+            self.assertEqual(a.pointers, b.pointers)
+            self.assertTrue(torch.equal(a.rows, b.rows))
+            self.assertTrue(torch.equal(a.center, b.center))
+            query = torch.linspace(-1., 1., 2048).view(1, 8, 2, 128)
+            self.assertEqual(a.score({35: (None, query)}, 36, 2, 3), b.score({35: (None, query)}, 36, 2, 3))
+            return got
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(session, "write_world", write):
+            atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+            first = compare()
+            self.assertGreater(first.writes, 4)
+            self.assertEqual(compare().writes, 0)
+            # Miss on altered pooling boundaries even with identical IDs.
+            restore = session.ValueBuilder.restore
+            def alter_boundary(builder, saved, length, device):
+                if builder.cursor == builder.header:
+                    saved = saved._replace(parts=saved.parts[1:])
+                return restore(builder, saved, length, device)
+
+            with patch.object(session.ValueBuilder, "restore", alter_boundary):
+                self.assertEqual(compare().reused, 0)
+            data["c"] = b" harbor" * 80 + b" city" * 20
+            atlas.maintain(add_or_edit_sources=[("c", data["c"])], persist_dir=directory)
+            edited = compare()
+            self.assertGreater(edited.reused, 2)
+            self.assertGreater(edited.writes, 0)
+            self.assertFalse(torch.equal(first.binding.value_index.center, edited.binding.value_index.center))
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                live.lookup("Which?", version=first.version)
+            seeds.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "writer changed"):
+                live.lookup("Which?", version=edited.version)
+            self.assertEqual(compare().reused, 0)
+            data.pop("c")
+            atlas.maintain(withdraw_sources=["c"], persist_dir=directory)
+            self.assertEqual(compare().reused, 0)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_value_range_fallback_respects_document_boundary(self):

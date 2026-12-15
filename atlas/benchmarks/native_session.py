@@ -20,7 +20,7 @@ sources). Pass the resulting version to refine, then pass version=result["versio
 instead of sources to atlas_reader or orient_server on the same Atlas generation.
 For cross-source suggestions use load_atlas(..., enable_follow=True), then
 session.follow(pointer, version=version, focus="term") on a returned pointer.
-Without prefix reuse, load_atlas(..., enable_ranking=True) also supports
+With load_atlas(..., enable_ranking=True) the session also supports
 session.rank(question, version=version, k=16) before any text generation.
 Pass the returned tuple as ranked= to a bound navigation function.
 For scored candidates without decoding use session.lookup(question, version=version).
@@ -45,6 +45,7 @@ from uuid import uuid4
 import torch
 
 from atlas.benchmarks.native_answer_loss import NativeWorldParameters, _question_suffix, _writer_windows, write_world
+from atlas.benchmarks.native_value_index import ValueBuilder, ValueWindow
 from atlas.custody import Pin, Publication
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, PreparedMemoryCache
 from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len
@@ -191,6 +192,7 @@ class _Corpus(NamedTuple):
     cost: _CompileCost
     documents: tuple[tuple[bytes, int], ...]
     binding: _Binding | None
+    value_windows: tuple[ValueWindow, ...] = ()
 
 
 def _document_suffix(reader, documents, previous, stride, limit):
@@ -256,7 +258,9 @@ class NativeSession:
 
     For edits to the same authorized corpus, reuse_writer_prefix=True retains
     one private CPU slot snapshot and token digest per window. With the pinned
-    tokenizer, document digests and lengths also skip leading tokenization.
+    tokenizer, document digests and lengths also skip leading tokenization
+    for slots alone. Ranking rechecks the entire token stream and offsets,
+    retaining CPU fragment sums to rebuild the current index and its center.
     All source bytes are still read. Only an unbroken identical leading sequence
     can skip donor work. Use fixed deterministic weights and execution settings.
     Invalidate before withdrawals or changes of authorization or reader.
@@ -344,8 +348,6 @@ class NativeSession:
     def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
                    enable_follow: bool = False, enable_ranking: bool = False) -> str:
         """Compile verified sources once and return the version for refinement or binding."""
-        if enable_ranking and self._reuse:
-            raise ValueError("value ranking needs all writer windows, disable prefix reuse")
         binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
         documents = [data.decode("utf-8") for data in checked.values()]
         return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None)
@@ -417,6 +419,8 @@ class NativeSession:
             world = pin.payload
             if world is None or world.version != version:
                 raise RuntimeError("resident corpus retired before ranking")
+            if self._reuse and world.writer_stamp != self._writer_stamp():
+                raise RuntimeError("writer changed since load")
             binding = world.binding
             if binding is None or binding.value_index is None:
                 raise ValueError("load_atlas with enable_ranking=True is required")
@@ -538,6 +542,15 @@ class NativeSession:
         previous = old.payload.checkpoints if old.payload is not None else ()
         previous_docs = old.payload.documents if old.payload is not None else ()
         previous_stamp = old.payload.writer_stamp if old.payload is not None else ()
+        old_values = old.payload.value_windows if old.payload is not None else ()
+        prior_binding = old.payload.binding if old.payload is not None else None
+        if previous and (binding is not None or prior_binding is not None):
+            if (binding is None or prior_binding is None
+                    or binding.publication is not prior_binding.publication
+                    or binding.directory != prior_binding.directory
+                    or not prior_binding.pin.payload.source_obs.keys() <= binding.pin.payload.source_obs.keys()):
+                previous = previous_docs = old_values = ()
+        del prior_binding
         del old
         with self._device:
             self._check()
@@ -561,7 +574,7 @@ class NativeSession:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
             else:
-                if self._reuse:
+                if self._reuse and ranking_names is None:
                     ids, metadata, cut, skipped_docs = _document_suffix(
                         reader, tuple(documents), previous_docs,
                         self._limit - p.seeds.shape[1] - reader.sink_len, self._slot_only_limit)
@@ -570,9 +583,8 @@ class NativeSession:
                 windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
             serialization_ms = (perf_counter() - start) * 1000
             builder = None
+            value_windows = []
             if ranking_names is not None:
-                from atlas.benchmarks.native_value_index import ValueBuilder
-
                 snapshot = binding.pin.payload
                 pointers = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
                 builder = ValueBuilder(reader, ids, documents, ranking_names, pointers)
@@ -587,7 +599,15 @@ class NativeSession:
                 reader._check_seq_limit(window.shape[1] + p.seeds.shape[1], self._limit)
                 if self._reuse:
                     digest = hashlib.sha256(window.contiguous().numpy().tobytes()).digest()
-                    if reused < len(previous) and previous[reused][0] == digest:
+                    hit = reused < len(previous) and previous[reused][0] == digest
+                    if hit and builder is not None:
+                        # Equal token IDs can still have different source byte
+                        # boundaries. Restore only the same pooling geometry.
+                        hit = reused < len(old_values) and builder.restore(
+                            old_values[reused], window.shape[1], reader.device)
+                        if hit:
+                            value_windows.append(old_values[reused])
+                    if hit:
                         checkpoints.append(previous[reused])
                         reused += 1
                         skipped += window.shape[1]
@@ -598,7 +618,10 @@ class NativeSession:
                         slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
                 bank = reader._prefill_cpu_ids(window)
                 if builder is not None:
-                    builder.append(bank)
+                    if self._reuse:
+                        value_windows.append(builder.append(bank, checkpoint=True))
+                    else:
+                        builder.append(bank)
                 prefill += window.shape[1]
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
@@ -618,10 +641,10 @@ class NativeSession:
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
             if builder is not None:
                 binding = binding._replace(value_index=builder.finish())
-            cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1],
-                                sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms, skipped_docs)
+            retained = sum(t.nbytes for _, t in checkpoints) + sum(w.sums.nbytes for w in value_windows)
+            cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1], retained, serialization_ms, skipped_docs)
             world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),
-                            stamp, reused, cost, metadata, binding)
+                            stamp, reused, cost, metadata, binding, tuple(value_windows))
             if binding is not None:
                 binding.validate()
             new = Pin(empty.epoch, empty.version + 1, world)
