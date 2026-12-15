@@ -295,11 +295,15 @@ class MapSession:
         """With search_only, preserve the search order and bypass all dense scoring."""
         return self._plan(question, max_calls, max_bytes, search_only)[0]
 
-    def record_after_two(self, question, ledger, *, stop=None):
+    def record_after_two(self, question, ledger, *, stop=None, linked_second=False):
         """Experimental protected third-source promotion with one query encoding."""
-        from atlas.benchmarks.embedding_two_leads import after_two
+        from atlas.benchmarks.embedding_two_leads import after_two, linked_order
 
+        if type(linked_second) is not bool:
+            raise TypeError("expected boolean linked_second")
         request, vector = self._plan(question, ledger.max_calls, ledger.max_bytes, False)
+        if linked_second:
+            request = linked_order(self._bank, request, vector)
         callback = after_two(self._bank, request, vector)
         return request.record(ledger, replan=callback, stop=stop)
 

@@ -120,6 +120,29 @@ def after_two(bank, request, vector, *, policy="protected"):
     return replan
 
 
+def linked_order(bank, request, vector):
+    """Move the linked-residual second scheduled pointer before adaptive reads.
+
+    This policy depends only on the map, query and scheduled IDs. Preserve
+    all skipped proposals for the subsequent budget-aware replan.
+    """
+    from dataclasses import replace
+    from atlas.benchmarks.embedding_hybrid_second import _orders
+
+    orders = _orders(bank, vector, request.preview)
+    order = orders["base"]
+    if len(order) < 3 or order[1] == orders["residual"][1]:
+        return request
+    a, b = (bank._source_pos[p.source_id] for p in order[:2])
+    links = bank.mentions.links
+    if links[a, b] or links[b, a]:
+        return request
+    rows = list(request.preview._details)
+    pointers = [row[0] for row in rows]
+    rows.insert(pointers.index(order[1]), rows.pop(pointers.index(orders["residual"][1])))
+    return replace(request, preview=replace(request.preview, _details=tuple(rows)))
+
+
 def compare_reads(bank, request, vector, paths, *, policies=("base", "question", "discount", "wrong")):
     """Promote one opening after two distinct sources. Keep the rest of the plan."""
     from atlas.benchmarks.verified_opens import OpenLedger
@@ -128,9 +151,16 @@ def compare_reads(bank, request, vector, paths, *, policies=("base", "question",
         raise ValueError("expected request from this binary map")
     result = {}
     for policy in policies:
-        replan = None if policy == "base" else after_two(bank, request, vector, policy=policy)
+        active = request
+        if policy in ("linked", "combined", "combined_wrong"):
+            active = linked_order(bank, request, vector)
+            policy_name = {"linked": "base", "combined": "protected",
+                           "combined_wrong": "protected_wrong"}[policy]
+        else:
+            policy_name = policy
+        replan = None if policy_name == "base" else after_two(bank, active, vector, policy=policy_name)
         ledger = OpenLedger(paths, request.preview.max_calls, request.preview.max_bytes)
-        pairs, _ = request.record(ledger, replan=replan)
+        pairs, _ = active.record(ledger, replan=replan)
         if ledger.verified != len(pairs) or ledger.calls != len(pairs):
             raise RuntimeError("unverified read")
         result[policy] = [(p.source_id, p.byte_start, p.byte_end) for p, _ in pairs]

@@ -134,6 +134,53 @@ did not execute 560 live ledger sessions or test downstream answers.
 The method combines independently encoded sources using corpus-wide
 postings. It does not require a joint transformer forward.
 
+### Do the suggestions improve verified reads?
+
+Use [the pair replay](embedding_pair_reads.py) on the same 560 TRAIN
+questions and map. Each policy receives three calls and 1536 bytes in
+a fresh ledger. Report complete support after two reads and at the cap.
+Retain failures. Do not count mere overlap with an annotated term.
+
+```python
+from atlas.benchmarks.embedding_pair_reads import compare
+from atlas.benchmarks.embedding_hybrid_controls import assess
+
+rows = [compare(index, session.plan(q, max_calls=3, max_bytes=1536), v, paths)
+        for q, v in zip(questions[:560], vectors[:560], strict=True)]
+for k in (2, 3):
+    print(assess(labels[:560], rows, changed, prefix=k))
+```
+
+Base runs the hybrid plan. Linked keeps the original second if either
+of the first two sources mentions the other's heading and otherwise
+chooses by residual query alignment within the scheduled set. Follow
+policies use that same protection. When there are at least two scheduled
+reads and no protected link, follow the first of eight suggestions
+containing the exact verified lead span and an affordable partner.
+Otherwise fall back to linked. Uniform ranks terms by source frequency
+times IDF, choosing example spans by the same query weights. First
+policies promote the highest-ranked affordable pair ahead of the original
+plan, without protecting links. New spans cost calls and bytes. Previously
+opened spans are skipped when resuming the plan.
+
+| Policy | Complete at 2 /560 | At 3 /560 | No direct at 3 /380 | Bytes at 3 | Unlabeled bytes at 3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base | 224 | 303 | 246 | 598383 | 193702 |
+| Linked | 243 | 303 | 246 | 598383 | 193702 |
+| Follow pairs | 155 | 284 | 229 | 602537 | 211987 |
+| Follow sum | 154 | 284 | 228 | 606637 | 214152 |
+| Follow uniform | 166 | 281 | 226 | 604349 | 211805 |
+| First pairs | 130 | 252 | 216 | 598233 | 241516 |
+| First sum | 128 | 253 | 215 | 603837 | 244463 |
+
+Against linked, following pairs won 10 and lost 98 after two calls,
+then won 7 and lost 26 at the cap. First pairs won 16 and lost 67 at
+the cap. Even on questions without direct heading links, following
+pairs lost 17 net completions at the cap. Reject automatic promotion
+under these policies. An unasked term in both supporting spans can
+still miss other required sources or sentences. Keep pair inspection
+separate from the default reader.
+
 ## Find a third source after two leads
 
 Use `Associations(bank, search).connections(left_id, right_id, question=q)`
@@ -310,6 +357,34 @@ calls. Total bytes rose vs base at three and eight calls. This supports
 trying the opt-in path under tight budgets. Keep the standard planner
 as the default pending replication on fresh questions. The update uses
 the identities of verified sources, without re-encoding their contents.
+
+### Combine linked second choice with the protected update
+
+Use `session.record_after_two(question, ledger, linked_second=True)`.
+The linked residual score needs only the originally scheduled source IDs
+and query, so the second choice can be moved ahead before reading. The
+initial trace reflects this revised order. The next update still waits
+for two distinct verified sources. The same query vector serves both.
+
+Repeat the protected comparison with
+`policies=("base", "linked", "protected", "combined", "combined_wrong")`.
+Wrong shifts only the codes discounted after two reads. Across all three
+caps, linked preserved the original verified set and combined preserved
+the first two linked reads on every question. All 560 full-budget base
+interval sequences matched the earlier replay.
+
+| Calls / bytes | Base | Protected | Combined | Combined wrong | Combined wins/losses vs protected | Combined total bytes | Combined unlabeled bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 / 1536 | 303 | 317 | 322 | 307 | 8/3 | 605998 | 193968 |
+| 4 / 2048 | 381 | 394 | 393 | 389 | 5/6 | 818210 | 341367 |
+| 8 / 3072 | 466 | 472 | 469 | 468 | 1/4 | 1467835 | 920959 |
+
+After two reads combined completed 243, 260 and 273 vs protected's
+224, 237 and 237. At three calls the combined gain over base came
+entirely from the no-direct group (246 to 265 of 380, 32 wins and
+13 losses). At the larger caps the early advantage disappeared against
+protected by the last read. Treat this as an early stopping option
+to validate on fresh questions. No change to the default.
 
 ## Allocate the remaining budget with a local reader
 
