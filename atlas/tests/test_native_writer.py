@@ -27,7 +27,7 @@ class NativeWriterTests(unittest.TestCase):
         foreign = {"c": b"title\n" + b" city" * 130, "d": b"title\n" + b" river" * 130,
                    "0": b"other\n" + b" ocean" * 130}
         params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=lambda h: h)
-        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=128,
+        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=256,
                                         slot_only_max_corpus_tokens=1024)
         reader._prefill_cpu_ids = lambda w: (None, w.float()[None, :, :, None].expand(1, 8, -1, 128),
                                               w.shape[1])
@@ -36,7 +36,7 @@ class NativeWriterTests(unittest.TestCase):
         seen = []
 
         def panel(path, number, title_last):
-            return (foreign if number else target), [("Which?", {"a"})], set()
+            return (foreign if number else target), [("ocean", {"a"})], set()
 
         def rank(table, r, g, bank, memory, ids, transition, k):
             self.assertIsNone(bank)
@@ -46,9 +46,24 @@ class NativeWriterTests(unittest.TestCase):
 
         with patch.object(replay, "_panel", panel), patch.object(ValueIndex, "rank", rank), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
-            report = replay.run(None, session=harness, foreign=True)
-        self.assertEqual([m for _, m, _ in seen], [None, matched, other])
-        self.assertTrue(all(t is seen[0][0] and torch.equal(ids, seen[0][2]) for t, _, ids in seen))
+            report = replay.run(None, session=harness, foreign=True, follow=True)
+        self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, other, other])
+        loads = report["reader_cost"]["loads"]
+        self.assertEqual(loads["target"]["writer_passes"], loads["foreign"]["writer_passes"])
+        self.assertGreater(loads["target"]["writer_passes"], 1)
+        self.assertEqual(loads["foreign"]["value_index_bytes"], 0)
+        self.assertEqual(loads["target"]["value_index_bytes"], (1 + report["spans"]) * 1024 * 4)
+        ranks = report["reader_cost"]["ranks"]
+        self.assertEqual(sum(r["calls"] for r in ranks.values()), len(seen))
+        self.assertGreater(seen[1][2].numel(), seen[0][2].numel())
+        for i, (table, memory, ids) in enumerate(seen):
+            self.assertIs(table, seen[0][0])
+            self.assertTrue(torch.equal(ids, seen[i % 2][2]))
+            key = ("read_" if i % 2 else "") + ("off", "matched", "foreign")[i // 2]
+            self.assertEqual(ranks[key]["prompt_tokens"], ids.numel())
+            self.assertEqual(ranks[key]["feedback_positions"], 2)
+            self.assertEqual(ranks[key]["prefix_fork_bytes"], 0)
+            self.assertEqual(ranks[key]["abstentions"], int(memory is not matched))
         self.assertIsNone(harness._worlds.head().payload)
         self.assertEqual(report["arms"]["matched"]["foreign_wins_losses"], [1, 0])
         self.assertEqual(report["arms"]["matched_two_pass"]["foreign_two_pass_wins_losses"], [1, 0])

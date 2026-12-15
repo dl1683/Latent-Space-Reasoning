@@ -18,6 +18,7 @@ import heapq
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 import numpy as np
 
@@ -399,6 +400,30 @@ def _first_hop_rows(index, question, first, blind):
     return fixed, expanded
 
 
+def _measure_load(session, load):
+    """Time one resident compilation. Keep only scalar costs after the call."""
+    import torch
+
+    def sync():
+        device = torch.device(session._reader.device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    sync()
+    start = perf_counter()
+    version = load()
+    sync()
+    elapsed = (perf_counter() - start) * 1000
+    world = session._worlds.head().payload
+    if world is None or world.version != version:
+        raise RuntimeError("corpus retired during measured compilation")
+    index = world.binding.value_index if world.binding is not None else None
+    return version, dict(world.cost._asdict(), wall_ms=elapsed, corpus_tokens=world.corpus_tokens,
+                         writer_passes=world.writes,
+                         resident_prefix_bytes=sum(t.nbytes for t in world.bank[:2]) if world.bank else 0,
+                         value_index_bytes=index.rows.nbytes + index.center.nbytes if index else 0)
+
+
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
@@ -418,6 +443,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     They explicitly retain baseline candidates on abstention. reach=True
     grades verified discoveries beyond two_pass after all searches. Its
     label-assisted ceilings are diagnostics only. The CLI remains donor-free.
+
+    Native reader costs count actual ranking calls, including abstentions.
+    The original rank feeds direct, two-pass and seed arms. One verified
+    follow-up feeds both read arms. Rank wall time includes tokenization and
+    materializing the host result. Compilation excludes building the Atlas
+    and selecting control documents. Tensor sizes exclude allocator and
+    temporary overhead. These timings do not cover end-to-end harness work.
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
@@ -436,10 +468,15 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         index = NavigationIndex(FollowIndex(pointers, data))
         shuffled = np.random.default_rng(42).permutation(index.dest)
         if session is not None:
-            cleanup.callback(session.invalidate)
-            if foreign:
-                from atlas.benchmarks.native_session import NativeSession
+            from atlas.benchmarks.native_session import NativeSession
 
+            cleanup.callback(session.invalidate)
+            measured = isinstance(session, NativeSession)
+            if measured:
+                costs = metadata["reader_cost"] = {"loads": {}, "ranks": {}}
+            if foreign:
+                if not measured:
+                    raise ValueError("foreign controls require a NativeSession")
                 pool = {}
                 for other in range(4):
                     if other != panel:
@@ -451,9 +488,15 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                                         slot_only_max_corpus_tokens=session._slot_only_limit)
                 control._device = session._device
                 cleanup.callback(control.invalidate)
-                control.load(documents)
+                _, costs["loads"]["foreign"] = _measure_load(control, lambda: control.load(documents))
                 del pool, documents
-            version = session.load_atlas(atlas, directory, data, enable_ranking=True)
+            def load_target():
+                return session.load_atlas(atlas, directory, data, enable_ranking=True)
+
+            if measured:
+                version, costs["loads"]["target"] = _measure_load(session, load_target)
+            else:
+                version = load_target()
         results = {}
         comparisons = {}
         reserved_counts = {}
@@ -496,10 +539,18 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             external = {"atlas": seeds}
             if session is not None:
                 for arm in (("off", "matched", "foreign") if foreign else ("off", "matched")):
-                    def rank(prompt, arm=arm):
-                        if arm == "foreign":
-                            return session._rank(prompt, version=version, k=16, use_slots=True, control=control)
-                        return session.rank(prompt, version=version, k=16, use_slots=arm == "matched")
+                    def rank(prompt, *, after_read=False, arm=arm):
+                        if not measured:
+                            return session.rank(prompt, version=version, k=16, use_slots=arm == "matched")
+                        label = ("read_" if after_read else "") + arm
+                        meter = costs["ranks"].setdefault(label, Counter())
+                        start = perf_counter()
+                        pointers = session._rank(prompt, version=version, k=16, use_slots=arm != "off",
+                                                 control=control if arm == "foreign" else None, cost=meter)
+                        meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000,
+                                     abstentions=int(not pointers),
+                                     prefix_fork_bytes=costs["loads"]["target"]["resident_prefix_bytes"])
+                        return pointers
 
                     ranked = rank(q)
                     if ranked is None:
@@ -512,7 +563,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                             _follow(paths, index, seed, q, lambda _: external[arm], condition=False))
                         captured = []
                         results.setdefault("read_" + arm, []).append(
-                            _follow(paths, index, seed, q, rank, condition=True, capture=captured))
+                            _follow(paths, index, seed, q, lambda t: rank(t, after_read=True),
+                                    condition=True, capture=captured))
                         record_reserved("seed_" + arm + "_reserved", reserve_base,
                                         external[arm] if seed is not None else ())
                         record_reserved("read_" + arm + "_reserved", reserve_base, captured)

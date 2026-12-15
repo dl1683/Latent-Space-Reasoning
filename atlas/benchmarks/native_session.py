@@ -361,7 +361,7 @@ class NativeSession:
         return self._rank(question, version=version, k=k, use_slots=use_slots)
 
     @torch.no_grad()
-    def _rank(self, question, *, version, k, use_slots, control=None):
+    def _rank(self, question, *, version, k, use_slots, control=None, cost=None):
         """Only offline paired replays may substitute a private control session."""
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
@@ -396,14 +396,17 @@ class NativeSession:
             if control is not None and control._worlds.head() is not other:
                 raise RuntimeError("control corpus retired during ranking")
             binding.validate()
-            return result
+            return result, ids.shape[1]
 
         with self._device:
             self._check()
             result = self._worlds.read(read)
             if result.value is None:
                 raise RuntimeError("resident corpus retired during ranking")
-            return result.value
+            pointers, prompt_tokens = result.value
+            if cost is not None:
+                cost.update(prompt_tokens=prompt_tokens, feedback_positions=2)
+            return pointers
 
     def follow(self, pointer, *, version: str, focus: str | None = None,
                method: str = "lexical", k: int = 4):
