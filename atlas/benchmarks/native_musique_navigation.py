@@ -940,7 +940,8 @@ def _exclusive_reads(results, successes, cases, data):
     return report
 
 
-def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
+def _disjoint_supports(data, cases):
+    """Identify annotated sources sharing no question terms for offline grading."""
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
 
@@ -949,6 +950,11 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
     for question, support in cases:
         words = terms(question)
         disjoint.append({name for name in support if vocab[name].isdisjoint(words)})
+    return disjoint
+
+
+def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
+    disjoint = _disjoint_supports(data, cases)
     # Stratify only after all rankings and opens. Unlabeled sources are
     # not necessarily irrelevant. Missing seeds remain in the overall rate.
     strata = Counter()

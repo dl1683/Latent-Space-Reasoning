@@ -37,6 +37,43 @@ def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
             arms["joint_two_pass"]["all_complete"] - arms["centered_two_pass"]["all_complete"])
 
 
+def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monkeypatch):
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks import embedding_musique as replay
+
+    data = {f"s{i:02d}": f"port passage {i}".encode() for i in range(20)}
+    data["s01"] = b"inland town"
+
+    def panel(*args, first_hops, development):
+        assert development
+        first_hops.append("s00")
+        return data, [("port", {"s00", "s01"})], set()
+
+    monkeypatch.setattr(replay, "_panel", panel)
+    docs = Mock(return_value=torch.eye(20))
+    query = Mock(return_value=torch.eye(20)[0])
+    follow = Mock(return_value=torch.eye(20)[1])
+    reports = replay.replay_refinement(None, docs, query, follow, projection_rank=20, budgets=(6, 8, 16))
+    docs.assert_called_once()
+    query.assert_called_once_with("port")
+    prompts = [call.args[0] for call in follow.call_args_list]
+    assert len(prompts) == len(set(prompts))
+    assert any("\n\n" in text for text in prompts)
+    for k, report in reports.items():
+        assert report["gap_questions"] == 1
+        arms = report["arms"]
+        base = arms["phrase_reserved" if k == 16 else "two_pass"]
+        assert len(arms) == 9
+        for arm in arms.values():
+            assert arm["opens"] <= base["opens"] <= k
+            assert arm["bytes"] <= base["bytes"]
+            assert arm["gap_questions_complete"] == arm["all_complete"] <= arm["disjoint_complete"]
+        both = arms["joint_then_centered_both"]
+        wins, losses = both["centered_both_wins_losses"]
+        assert wins - losses == both["all_complete"] - arms["centered_both"]["all_complete"]
+
+
 def test_embedding_plan_preserves_query_and_only_discounts_selected_spans(tmp_path):
     import torch
     from atlas.benchmarks.native_session import bind_embeddings

@@ -19,11 +19,116 @@ from tempfile import TemporaryDirectory
 
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex, PhraseGraph
 from atlas.benchmarks.native_musique_navigation import (
-    _completion_cost, _grade, _panel, _read, _reserved_follow_row, _short_budget_rows,
+    _ReadReceipt, _completion_cost, _disjoint_supports, _grade, _panel, _read, _reserved_follow_row, _short_budget_rows,
     _support_components, _support_sensitivity,
 )
 from atlas.benchmarks.native_session import bind_embeddings
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt
 from atlas.engine import Atlas
+
+
+def _feedback_policy(choice):
+    def refine(question, opened):
+        if choice != "immediate" and len(opened) < 2:
+            return None
+        raw = opened[1 if choice == "second" else 0][1]
+        if choice == "both":
+            raw += b"\n\n" + opened[1][1]
+        return follow_prompt(question, raw)
+    return refine
+
+
+def replay_refinement(path, encode_documents, encode_query, encode_followup, *, projection_rank=512,
+                      policies=("immediate", "deferred", "second", "both"), budgets=(8, 16)):
+    """Compare first and second verified reads on the TRAIN development split.
+
+    Pass frozen local encoders. The follow-up encoder receives follow_prompt
+    text with either one passage or two separated by a blank line. Immediate
+    uses the first passage after one read. Deferred uses the same passage
+    after two reads, controlling for the cost and timing of the second read.
+    Second and both use the same delay. Each arm gets its own ledger capped
+    by actual two_pass spend at 6/8 or phrase_reserved at 16. Never use
+    annotated sources for steering. Cache vectors separately by prompt role.
+    """
+    if not budgets or any(type(k) is not int or k not in (6, 8, 16) for k in budgets) or len(set(budgets)) != len(budgets):
+        raise ValueError("expected distinct budgets from 6, 8, 16")
+    if (not policies or not set(policies) <= {"immediate", "deferred", "second", "both"}
+            or len(set(policies)) != len(policies)):
+        raise ValueError("expected distinct refinement policies")
+    callbacks = {policy: _feedback_policy(policy) for policy in policies}
+    first = []
+    data, cases, changed = _panel(path, 0, development=True, first_hops=first)
+    atlas = Atlas()
+    results = {k: {} for k in budgets}
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = {name: root / name for name in data}
+        for name, f in paths.items():
+            f.write_bytes(data[name])
+        atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=root / "index")
+        index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
+        graph = PhraseGraph(index, data) if 16 in budgets else None
+        spans = tuple(data[p.source_id][p.byte_start:p.byte_end].decode() for p in index.pointers)
+        matrix = encode_documents(spans)
+
+        def reuse(ordered):
+            if ordered != spans:
+                raise RuntimeError("embedding order changed")
+            return matrix
+
+        ranks = {mode: bind_embeddings(atlas, root / "index", data, reuse, mode=mode,
+                                       int8=True, projection_rank=projection_rank)
+                 for mode in ("centered", "joint_then_centered")}
+        for question, _ in cases:
+            vector = encode_query(question)
+            followups = {}
+
+            def encode(text):
+                if text == question:
+                    return vector
+                if text not in followups:
+                    followups[text] = encode_followup(text)
+                return followups[text]
+
+            for k, arms in results.items():
+                base = index.shortlist(question, k * 1024, "two_pass", False, max_opens=k)
+                if k == 16:
+                    base = _reserved_follow_row(index, base, graph.rank(question))
+                receipt = _read(paths, base, k * 1024)
+                arms.setdefault("phrase_reserved" if k == 16 else "two_pass", []).append(receipt)
+                _, size, calls = receipt
+                for mode, rank in ranks.items():
+                    read = rank.evidence_reader(encode, candidate_limit=128)
+                    for policy, refine in callbacks.items():
+                        ledger = OpenLedger(paths, calls, size)
+                        pairs = read(question, ledger, refine=refine, interleave=True)
+                        intervals, trace = {}, []
+                        for p, _ in pairs:
+                            intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+                            trace.append((p.source_id, p.byte_start, p.byte_end))
+                        row = _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
+                        arms.setdefault(mode + "_" + policy, []).append(row)
+    gaps = [i for i, (zero, (_, gold)) in enumerate(zip(_disjoint_supports(data, cases), cases, strict=True))
+            if zero and not gold & changed]
+    reports = {}
+    for k, arms in results.items():
+        report = _grade(arms, data, cases, changed, first_hops=first)
+        hits = {name: [_completion_cost(row, gold, data, changed) is not None
+                       for row, (_, gold) in zip(rows, cases, strict=True)]
+                for name, rows in arms.items()}
+        report["gap_questions"] = len(gaps)
+        for name, flags in hits.items():
+            report["arms"][name]["gap_questions_complete"] = sum(flags[i] for i in gaps)
+        for mode in ranks:
+            for policy in policies:
+                name = mode + "_" + policy
+                for ref in (mode + "_immediate", mode + "_deferred", "centered_" + policy):
+                    if ref in hits and ref != name:
+                        report["arms"][name][ref + "_wins_losses"] = [
+                            sum(a and not b for a, b in zip(left, right, strict=True))
+                            for left, right in ((hits[name], hits[ref]), (hits[ref], hits[name]))]
+        reports[k] = report
+    return reports
 
 
 def replay(path, encode_documents, encode_query, *, title_last=False, int8=False, projection_rank=None,
