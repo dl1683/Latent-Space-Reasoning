@@ -396,7 +396,8 @@ class NativeSession:
                           step_diagnostics=step_diagnostics)
 
     @torch.no_grad()
-    def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16):
+    def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16,
+                           gate_weighted: bool = False):
         """Return pointers and a private rank(text) callback for this exact version.
 
         For a verified second read with the same source and read budgets::
@@ -408,14 +409,21 @@ class NativeSession:
         Each callback invocation starts a fresh question using the same first
         read's bias. It never changes the resident memory. A load, accepted
         refinement or invalidation retires the callback. gamma=0 preserves
-        the ordinary ranking path. Release the callback after the task.
+        the ordinary ranking path. gate_weighted=True discounts heads with
+        weak residual gates when computing the follow-up bias. It leaves
+        first-pass attention and null-slot configuration unchanged.
+        Release the callback after the task.
         """
         from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
 
         # Stage locally until the complete ranking passes both publication
         # checks. A failed rank must not leak partial per-layer measurements.
-        with capture_memory_attention_mass(self._gated) as masses:
+        with capture_memory_attention_mass(self._gated, gate_weighted=gate_weighted) as masses:
             pointers = self.rank(question, version=version, k=k)
+        if not masses and self._gated.gates_all_zero():
+            # The no-grad reader skips memory entirely when all gates are
+            # closed. Preserve gamma validation and the mask-free path.
+            masses = [torch.zeros(self._params.seeds.shape[1])]
         bias = compute_refractory_bias(masses, gamma)
 
         def again(text):

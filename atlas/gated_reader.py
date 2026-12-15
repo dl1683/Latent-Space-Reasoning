@@ -139,9 +139,8 @@ _PINNED_DEFAULT_LAYERS = {28: (7, 11, 15, 19, 23), 36: (11, 15, 19, 23, 27, 31)}
 # request; the memo dict is fresh per request.
 _ACTIVE: contextvars.ContextVar["tuple[object, dict[int, tuple[Tensor, Tensor]], Tensor | None, dict] | None"] = \
     contextvars.ContextVar("atlas_gated_reader_active_memory", default=None)
-# (owner, masses) memory-attention collector. capture_memory_attention_mass installs (reader, caller list); each _run of
-# that reader swaps in (reader._owner, request-private staging list), the only form _joint_tail appends to.
-_MASS_COLLECTOR: contextvars.ContextVar["tuple[object, list[Tensor]] | None"] = \
+# (owner, masses, gate_weighted). Only request-private staging lists receive layer measurements.
+_MASS_COLLECTOR: contextvars.ContextVar["tuple[object, list[Tensor], bool] | None"] = \
     contextvars.ContextVar("atlas_gated_reader_memory_mass", default=None)
 
 
@@ -781,7 +780,8 @@ class DonorCrossAttentionAdapter(nn.Module):
         return _repeat_kv(K_nat.to(device=dev), n_rep), _repeat_kv(V_nat.to(device=dev), n_rep)
 
     def attend(self, donor_attn: nn.Module, normed_x: Tensor, K_mem: Tensor, V_mem: Tensor, *,
-               slot_bias: Tensor | None = None, capture: list[Tensor] | None = None) -> Tensor:
+               slot_bias: Tensor | None = None, capture: list[Tensor] | None = None,
+               gate_weighted: bool = False) -> Tensor:
         """Residual delta [B, T, hidden] from the same normed_x feeding self_attn; 0.0 exactly at gate 0."""
         B, T, _ = normed_x.shape
         hd = donor_attn.head_dim
@@ -799,7 +799,8 @@ class DonorCrossAttentionAdapter(nn.Module):
         if not self.use_null_slot:
             k = K_mem.to(q.dtype)
             if capture is not None:
-                capture.append(_last_query_memory_mass(donor_attn, q, k, mask, k.shape[2]))
+                capture.append(_last_query_memory_mass(donor_attn, q, k, mask, k.shape[2],
+                                                       self.gate if gate_weighted else None))
             o = F.scaled_dot_product_attention(q, k, V_mem.to(q.dtype), attn_mask=mask,
                                                is_causal=False, scale=donor_attn.scaling)
         else:
@@ -816,8 +817,8 @@ class DonorCrossAttentionAdapter(nn.Module):
                 e = torch.exp(logits - m)
                 denom = e.sum(-1, keepdim=True) + torch.exp(null - m)
                 if capture is not None:
-                    mass = (e[:, :, -1].detach() / denom[:, :, -1].detach()).mean(1)
-                    capture.append(mass.squeeze(0) if B == 1 else mass)
+                    mass = e[:, :, -1].detach() / denom[:, :, -1].detach()
+                    capture.append(_mean_head_mass(mass, self.gate if gate_weighted else None))
                 o = (torch.matmul(e.to(v.dtype).float(), v.float()) / denom).to(q.dtype)
         o = o * torch.tanh(self.gate).to(o.dtype).view(1, -1, 1, 1)
         o = o.transpose(1, 2).reshape(B, T, -1)
@@ -981,7 +982,16 @@ def _joint_tail(attn: nn.Module, q: Tensor, k: Tensor, v: Tensor, attention_mask
     return attn.o_proj(o), None
 
 
-def _last_query_memory_mass(attn: nn.Module, q: Tensor, k_cat: Tensor, joint_mask: Tensor | None, M: int) -> Tensor:
+def _mean_head_mass(mass: Tensor, gate: Tensor | None) -> Tensor:
+    """Keep the relative scale of layers. Normalize only after aggregation."""
+    if gate is not None:
+        mass = mass * gate.detach().tanh().abs().float().view(1, -1, 1)
+    mean = mass.mean(dim=1)
+    return mean.squeeze(0) if mean.shape[0] == 1 else mean
+
+
+def _last_query_memory_mass(attn: nn.Module, q: Tensor, k_cat: Tensor, joint_mask: Tensor | None, M: int,
+                            gate: Tensor | None = None) -> Tensor:
     """The last query row's joint-softmax mass on the M memory keys, mean over query heads -> FP32 [B, M] ([M] when
     B == 1). Reconstructed outside autocast from the exact SDPA inputs (rotated q, [K_mem ; K_self] with query head h
     reading KV group h // n_rep, scale, joint mask row); detached. Grouped FP32 matmul against the native H_kv keys:
@@ -994,8 +1004,7 @@ def _last_query_memory_mass(attn: nn.Module, q: Tensor, k_cat: Tensor, joint_mas
         logits = logits.reshape(B, H, 1, S) * float(attn.scaling)
         if joint_mask is not None:
             logits = logits + joint_mask[..., -1:, :].float()
-        mass = torch.softmax(logits, dim=-1)[:, :, -1, :M].mean(dim=1).detach()
-    return mass.squeeze(0) if mass.shape[0] == 1 else mass
+        return _mean_head_mass(torch.softmax(logits, dim=-1)[:, :, -1, :M].detach(), gate)
 
 
 _JOINT_STACK, _JOINT_ORIG = "_atlas_joint_readers", "_atlas_orig_forward"
@@ -1175,7 +1184,8 @@ class GatedLatentReader(nn.Module):
             col = _MASS_COLLECTOR.get()
             capture = col[1] if col is not None and col[0] is owner else None
             delta = self.adapters[key].attend(module, normed_x, *active[1][layer_idx],
-                                              slot_bias=active[2], capture=capture)
+                                              slot_bias=active[2], capture=capture,
+                                              gate_weighted=col[2] if capture is not None else False)
             if isinstance(output, tuple):
                 return (output[0] + delta.to(output[0].dtype), *output[1:])
             return output + delta.to(output.dtype)
@@ -1606,7 +1616,7 @@ class GatedLatentReader(nn.Module):
                 buffered = _BufferedStreamer()
                 call.set("streamer", buffered)
             state = _kv_cache_state(past)
-            mass_token = None if staging is None else _MASS_COLLECTOR.set((self._owner, staging))
+            mass_token = None if staging is None else _MASS_COLLECTOR.set((self._owner, staging, col[2]))
             try:
                 out = call(fn)
                 cache.validate_custody()  # release outputs only if custody still holds
@@ -1649,11 +1659,14 @@ class GatedLatentReader(nn.Module):
 
 
 @contextlib.contextmanager
-def capture_memory_attention_mass(reader: GatedLatentReader) -> Iterator[list[Tensor]]:
+def capture_memory_attention_mass(reader: GatedLatentReader, *, gate_weighted: bool = False) -> Iterator[list[Tensor]]:
     """Collect `reader`'s memory-slot attention mass in this context -> list, one FP32 detached [M] ([B, M] for B > 1)
     per active layer per forward pass (last query row, mean over query heads).
     Joint mass competes with prompt keys. Additive mass describes the distribution
     within memory before residual gates, with any null slot in the denominator.
+    For additive readers gate_weighted=True scales each head by abs(tanh(gate))
+    before the mean. Closed heads contribute zero. This proxy ignores value
+    vectors, output projections and cancellation between heads.
     It cannot establish that the memory changed the answer.
 
     Only requests through reader.forward / generate / trunk_forward are captured, each released only after its final
@@ -1661,8 +1674,10 @@ def capture_memory_attention_mass(reader: GatedLatentReader) -> Iterator[list[Te
     SDPA outputs are untouched."""
     if not isinstance(reader, GatedLatentReader):
         raise TypeError("capture_memory_attention_mass expects a GatedLatentReader")
+    if type(gate_weighted) is not bool or (gate_weighted and reader.attachment_mode != "additive"):
+        raise ValueError("gate_weighted must be boolean and only additive readers support weighting")
     masses: list[Tensor] = []
-    token = _MASS_COLLECTOR.set((reader, masses))
+    token = _MASS_COLLECTOR.set((reader, masses, gate_weighted))
     try:
         yield masses
     finally:

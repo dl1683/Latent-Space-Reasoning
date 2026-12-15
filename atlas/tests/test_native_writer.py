@@ -43,7 +43,7 @@ class NativeWriterTests(unittest.TestCase):
             for null in (False, True):
                 gated = GatedLatentReader(recorder, 512, attach_layers=(0,), use_null_slot=null).eval()
                 adapter = gated.adapters["0"]
-                adapter.gate.fill_(.4)
+                adapter.gate.copy_(torch.tensor([0., -.8, .15, 0.] * 8))
                 if null:
                     adapter.null_logit.fill_(1.)
                 plain = gated.trunk_forward(x, memory=memory)
@@ -51,6 +51,11 @@ class NativeWriterTests(unittest.TestCase):
                     observed = gated.trunk_forward(x, memory=memory)
                 self.assertTrue(torch.equal(plain, observed))
                 self.assertEqual(len(masses), 1)
+                with capture_memory_attention_mass(gated, gate_weighted=True) as weighted:
+                    self.assertTrue(torch.equal(plain, gated.trunk_forward(x, memory=memory)))
+                self.assertFalse(weighted[0].requires_grad)
+                self.assertFalse(torch.allclose(compute_refractory_bias(weighted, 3.),
+                                                compute_refractory_bias(masses, 3.)))
                 bias = compute_refractory_bias(masses, 3., protected_slots=[0])
                 changed = with_refractory_bias(memory, bias)
                 with capture_memory_attention_mass(gated) as second:
@@ -65,6 +70,9 @@ class NativeWriterTests(unittest.TestCase):
                         z = torch.cat((z, torch.ones_like(z[..., :1])), dim=-1)
                     probs = z.softmax(-1)[..., :32]
                     torch.testing.assert_close(captured[0], probs[:, :, -1].mean(1))
+                    if captured is masses:
+                        expected = (probs[:, :, -1] * adapter.gate.tanh().abs()[None, :, None]).mean(1)
+                        torch.testing.assert_close(weighted[0], expected)
                     delta = (probs @ v) * adapter.gate.tanh()[None, :, None, None]
                     torch.testing.assert_close(output, x + attn.o_proj(delta.transpose(1, 2).reshape_as(x)))
                 with capture_memory_attention_mass(gated) as failed:
@@ -72,9 +80,14 @@ class NativeWriterTests(unittest.TestCase):
                         gated.trunk_forward(x, memory=with_refractory_bias(memory, torch.ones(3, 32)))
                 self.assertEqual(failed, [])
                 self._check_rank_feedback_scope(gated, memory, x[:1])
+                adapter.gate.zero_()
+                with capture_memory_attention_mass(gated, gate_weighted=True) as closed:
+                    gated.trunk_forward(x, memory=memory)
+                self.assertEqual(closed, [])
+                self._check_rank_feedback_scope(gated, memory, x[:1], closed=True)
                 gated.remove_hooks()
 
-    def _check_rank_feedback_scope(self, gated, memory, x):
+    def _check_rank_feedback_scope(self, gated, memory, x, closed=False):
         from atlas.benchmarks.native_session import NativeSession
         from atlas.custody import Pin
         from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
@@ -83,7 +96,7 @@ class NativeWriterTests(unittest.TestCase):
         reader.model = gated.base_model
         reader.sink_prefix, reader.device = CHAT_SINK_PREFIX, "cpu"
         reader.tokenizer = Mock(return_value={"input_ids": torch.tensor([[42]])})
-        harness = NativeSession(reader, gated, SimpleNamespace(training=False, transition=None),
+        harness = NativeSession(reader, gated, SimpleNamespace(training=False, transition=None, seeds=memory.global_slots),
                                 max_total_tokens=128)
         resident = gated.prepare_memory(memory)
         seen = []
@@ -97,11 +110,25 @@ class NativeWriterTests(unittest.TestCase):
         binding.value_index.rank.side_effect = record
         world = SimpleNamespace(binding=binding, bank=None, version="original", memory=resident)
         self.assertTrue(harness._worlds.publish(harness._worlds.head(), Pin(0, 1, world)))
+        if closed:
+            _, again = harness.rank_with_followup("First?", version="original", gamma=2., gate_weighted=True)
+            again("Next?")
+            self.assertIs(seen[-1], resident)
+            with self.assertRaisesRegex(ValueError, "gamma"):
+                harness.rank_with_followup("First?", version="original", gamma=-1., gate_weighted=True)
+            return
         with capture_memory_attention_mass(gated) as reference:
             gated.trunk_forward(x, memory=resident)
         _, again = harness.rank_with_followup("First?", version="original", gamma=2.)
         again("Next?")
         torch.testing.assert_close(seen[-1].slot_bias, compute_refractory_bias(reference, 2.))
+        with capture_memory_attention_mass(gated, gate_weighted=True) as weighted:
+            gated.trunk_forward(x, memory=resident)
+        _, weighted_again = harness.rank_with_followup("First?", version="original", gamma=2., gate_weighted=True)
+        weighted_again("Next?")
+        torch.testing.assert_close(seen[-1].slot_bias, compute_refractory_bias(weighted, 2.))
+        self.assertFalse(torch.allclose(seen[-1].slot_bias, seen[-3].slot_bias))
+        seen.clear()
         self.assertIsNone(resident.slot_bias)
 
         # A completed layer call can still be rejected by the final Atlas check.
@@ -109,12 +136,12 @@ class NativeWriterTests(unittest.TestCase):
         with capture_memory_attention_mass(gated) as outer, self.assertRaisesRegex(RuntimeError, "retired"):
             harness.rank_with_followup("Rejected?", version="original", gamma=2.)
         self.assertEqual(outer, [])
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen), 1)
         newer = SimpleNamespace(version="replacement")
         self.assertTrue(harness._worlds.publish(harness._worlds.head(), Pin(0, 2, newer)))
         with self.assertRaisesRegex(RuntimeError, "retired"):
             again("Next?")
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen), 1)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_foreign_replay_swaps_only_memory_on_one_target_table(self):
