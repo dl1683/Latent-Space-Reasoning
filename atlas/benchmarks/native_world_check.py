@@ -15,7 +15,63 @@ from atlas.benchmarks.native_answer_loss import (
     prepare_world_batch, write_world,
 )
 from atlas.gated_reader import GatedLatentReader
-from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, serialize_exact_prefix_units
+from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len,
+                             serialize_exact_prefix_units)
+from atlas.native_generate import generate_from_bank
+
+
+@torch.no_grad()
+def generate_reader_baselines(reader: NativeKvReader, documents: list[str], prompts: dict[str, str], *,
+                              version: str, max_total_tokens: int, max_new_tokens: int,
+                              transition: torch.nn.Module | None = None, checkpoint_fn=None) -> dict:
+    """Compare query only, raw replay and one reused exact corpus on late questions.
+
+    Pass no transition for the frozen donor, or the same qualified reader-only
+    transition for two steps in all three arms. No learned slots, answer labels
+    or newline shortcuts. Caller owns authorization, input sanitization and
+    cost accounting. Report raw and cached answers separately even on ties.
+    """
+    if reader.model.training or (transition is not None and transition.training):
+        raise ValueError("generation requires eval mode")
+    if active_kv_mask_len() is not None or not documents or not prompts:
+        raise ValueError("expected unmasked documents and late questions")
+    if not all(isinstance(s, str) and s.strip() for s in (version, *prompts, *prompts.values())):
+        raise ValueError("expected nonempty version, case IDs and suffixes")
+    if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 512:
+        raise ValueError("invalid generation budget")
+    steps = 0 if transition is None else 2
+    prefix = reader.strict_exact_prefix_ids(documents, max_total_tokens=max_total_tokens)
+    base = reader.sink_prefix + serialize_exact_prefix_units(documents)
+
+    def ids(text, special):
+        return reader.tokenizer(text, add_special_tokens=special, truncation=False,
+                                return_tensors="pt")["input_ids"]
+
+    sink = ids(reader.sink_prefix, True)
+    for suffix in prompts.values():
+        query = ids(suffix, False)
+        if (not query.numel() or not torch.equal(torch.cat((prefix, query), 1), ids(base + suffix, True))
+                or not torch.equal(torch.cat((sink, query), 1), ids(reader.sink_prefix + suffix, True))):
+            raise ValueError("baseline token boundary mismatch")
+        reader._check_seq_limit(prefix.shape[1] + query.shape[1] + steps + max_new_tokens, max_total_tokens)
+
+    bank = reader._prefill_cpu_ids(prefix)
+    rows = {"query_only": [], "raw": [], "cached": []}
+    differences = {}
+    for case, suffix in prompts.items():
+        for arm, cache, prompt in (("query_only", None, reader.sink_prefix + suffix),
+                                   ("raw", None, base + suffix), ("cached", bank, suffix)):
+            result = generate_from_bank(reader, cache, prompt, max_new_tokens=max_new_tokens,
+                                        latent_steps=steps, transition=transition,
+                                        return_decision_ids=True, checkpoint_fn=checkpoint_fn)
+            sequence = result.pop("decision_ids")
+            if arm == "raw":
+                replay = sequence
+            elif arm == "cached" and sequence != replay:
+                differences[case] = next((i for i, (a, b) in enumerate(zip(replay, sequence)) if a != b),
+                                         min(len(replay), len(sequence)))
+            rows[arm].append(dict(result, case=case, version=version, status="generated"))
+    return {**rows, "first_different_decision": differences}
 
 
 def public_inputs(tokenizer):

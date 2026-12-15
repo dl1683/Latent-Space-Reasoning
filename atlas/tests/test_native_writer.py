@@ -221,6 +221,39 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "chat template"):
             public_inputs(Mock())
 
+        from atlas.benchmarks.native_world_check import generate_reader_baselines
+        reader.model.training = False
+        reader._prefill_cpu_ids.reset_mock()
+        prompts = {str(i): q for i, (q, _) in enumerate(pairs)}
+        opts = dict(version="current", max_total_tokens=512, max_new_tokens=8)
+        first = (14881, 368, 151645)
+        other = (14881, 368, 151643)
+        traces = [dict(text="orient()", decision_ids=ids) for ids in (first, first, other, first, first, first)]
+        with patch("atlas.benchmarks.native_world_check.generate_from_bank", side_effect=traces) as gen:
+            with self.assertRaisesRegex(ValueError, "boundary"):
+                generate_reader_baselines(reader, docs, {**prompts, "bad": "\n" + prompts["0"]}, **opts)
+            reader._prefill_cpu_ids.assert_not_called()
+            gen.assert_not_called()
+            result = generate_reader_baselines(reader, docs, prompts, **opts)
+            self.assertEqual(result["first_different_decision"], {"0": 2})
+            self.assertEqual(gen.call_count, 6)
+            reader._prefill_cpu_ids.assert_called_once()
+            for i, call in enumerate(gen.call_args_list):
+                self.assertIs(call.args[1], self.bank if i % 3 == 2 else None)
+                self.assertEqual(call.kwargs["latent_steps"], 0)
+            for arm in ("query_only", "raw", "cached"):
+                self.assertTrue(all("decision_ids" not in row for row in result[arm]))
+            transition = Mock(training=False)
+            gen.reset_mock()
+            gen.side_effect = lambda *a, **kw: dict(text="orient()", decision_ids=first)
+            learned = generate_reader_baselines(reader, docs, prompts, transition=transition, **opts)
+            self.assertEqual(learned["first_different_decision"], {})
+            self.assertEqual(gen.call_count, 6)
+            for call in gen.call_args_list:
+                self.assertIs(call.kwargs["transition"], transition)
+                self.assertEqual(call.kwargs["latent_steps"], 2)
+                self.assertEqual(call.kwargs["max_new_tokens"], 8)
+
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
         self.reader.n_layers = 36

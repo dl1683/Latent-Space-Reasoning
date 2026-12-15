@@ -30,6 +30,7 @@ def generate_from_bank(
     gated: Any | None = None,
     memory: Any | None = None,
     transition: Callable[[Any], Any] | None = None,
+    return_decision_ids: bool = False,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -56,6 +57,8 @@ def generate_from_bank(
     tokens before the newline cut), `total_decisions_incl_eos` (greedy decisions consumed,
     the stop id included) and `forward_passes` (prefill + latent steps + decode forwards,
     including any computed past the stop inside the final decode chunk).
+    For private parity checks only, return_decision_ids includes the consumed
+    token IDs through the first stop, excluding any speculative excess work.
     """
     import torch
 
@@ -175,7 +178,7 @@ def generate_from_bank(
     stop_kind = trace.get("stop_kind")  # "stop_id" | "stop_after" | None (token limit)
     decode_forwards = trace.get("decode_forwards")
 
-    return {
+    result = {
         "text": text,
         "generated_tokens": len(emitted),
         "stop_reason": "newline" if newline else "token_limit" if len(emitted) == max_new_tokens else "stop_id",
@@ -191,3 +194,11 @@ def generate_from_bank(
         "total_decisions_incl_eos": trace.get("decisions"),
         "forward_passes": None if decode_forwards is None else 1 + latent_steps + int(decode_forwards),
     }
+    if return_decision_ids:
+        decisions = tuple(emitted)
+        if stop_kind == "stop_id":
+            decisions += (trace["stop_id"],)
+        if len(decisions) != trace.get("decisions"):
+            raise RuntimeError("inconsistent greedy decision trace")
+        result["decision_ids"] = decisions
+    return result

@@ -62,6 +62,28 @@ class FakeReader:
 
 
 class TestNativeGenerate(unittest.TestCase):
+    def test_private_decisions_include_stop_once_and_omit_overrun(self):
+        r = FakeReader()
+        self.assertNotIn("decision_ids", generate_from_bank(r, None, "q"))
+
+        def ending(*args, trace, **kwargs):
+            trace.update(stop_kind="stop_id", stop_id=151645, decisions=3, stop_pos=2, decode_forwards=3)
+            return [14881, 368]
+
+        r._greedy_decode = ending
+        out = generate_from_bank(r, None, "q", return_decision_ids=True)
+        self.assertEqual(out["decision_ids"], (14881, 368, 151645))
+        self.assertEqual(out["forward_passes"], 4)
+        self.assertEqual(out["total_decisions_incl_eos"], 3)
+
+        def newline(*args, trace, **kwargs):
+            trace.update(stop_kind="stop_after", stop_id=198, decisions=2, stop_pos=1, decode_forwards=1)
+            return [14881, 198]
+
+        r._greedy_decode = newline
+        self.assertEqual(generate_from_bank(r, None, "q", return_decision_ids=True)["decision_ids"],
+                         (14881, 198))
+
     def test_feedback_updates_without_decoding(self):
         r = FakeReader()
         checks = []
