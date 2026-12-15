@@ -10,6 +10,45 @@ from atlas.kv_reader import NativeKvReader, active_kv_mask_len, serialize_exact_
 from atlas.native_generate import generate_from_bank
 
 
+class _WorldLinear(torch.nn.Linear):
+    """FP32 master weights and compute, including inside a donor autocast scope."""
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        if self.weight.dtype != torch.float32:
+            raise ValueError("keep world parameters in FP32")
+        with torch.autocast(hidden.device.type, enabled=False):
+            return super().forward(hidden.float())
+
+
+class _Feedback(_WorldLinear):
+    def forward(self, hidden: Tensor) -> Tensor:
+        return super().forward(hidden).to(hidden.dtype)
+
+
+class NativeWorldParameters(torch.nn.Module):
+    """Query-independent learned seeds, slot projection and shared feedback.
+
+    Initialize once with a fixed [1, slots, donor width] seed tensor independent
+    of the task corpus. Feedback starts at identity. Pass p.seeds, p.project,
+    p.transition to world_gradients and the same p.transition to free decoding.
+    Optimize/checkpoint p and gated.adapters together, excluding the frozen
+    donor. Use a single device and keep p in FP32 even for a BF16 donor.
+    """
+    def __init__(self, initial_seeds: Tensor, d_atlas: int):
+        super().__init__()
+        if (initial_seeds.ndim != 3 or initial_seeds.shape[0] != 1 or not initial_seeds.numel()
+                or not initial_seeds.is_floating_point() or d_atlas < 1):
+            raise ValueError("expected floating [1, slots, donor width] seeds and positive slot width")
+        self.seeds = torch.nn.Parameter(initial_seeds.detach().to(dtype=torch.float32, copy=True))
+        if not torch.isfinite(self.seeds).all():
+            raise ValueError("nonfinite writer seeds")
+        width = self.seeds.shape[-1]
+        self.project = _WorldLinear(width, d_atlas, device=self.seeds.device, dtype=torch.float32)
+        self.transition = _Feedback(width, width, device=self.seeds.device, dtype=torch.float32)
+        torch.nn.init.eye_(self.transition.weight)
+        torch.nn.init.zeros_(self.transition.bias)
+
+
 class AnswerPass(NamedTuple):
     loss: Tensor
     logits: Tensor
@@ -46,9 +85,12 @@ def write_world(reader: NativeKvReader, gated: GatedLatentReader,
         raise ValueError("writing requires a nonempty corpus prefix")
     embed = reader.model.get_input_embeddings()
     if (seeds.ndim != 3 or seeds.shape[0] != 1 or not seeds.shape[1]
-            or seeds.shape[2] != embed.embedding_dim or seeds.dtype != embed.weight.dtype
+            or seeds.shape[2] != embed.embedding_dim or seeds.dtype not in (torch.float32, embed.weight.dtype)
             or seeds.device != embed.weight.device):
         raise ValueError("expected one nonempty seed sequence matching the donor embeddings")
+    seed_input = seeds.to(dtype=embed.weight.dtype)
+    if not torch.isfinite(seed_input).all():
+        raise ValueError("nonfinite writer seeds at donor precision")
     shape = (1, seeds.shape[1], gated.d_atlas)
     if prior is not None and prior.shape != shape:
         raise ValueError("prior must match the fixed world shape")
@@ -58,7 +100,7 @@ def write_world(reader: NativeKvReader, gated: GatedLatentReader,
     reader._check_seq_limit(end)
     positions = torch.arange(n, end, device=seeds.device)
     out = gated.trunk_forward(
-        inputs_embeds=seeds, memory=None if prior is None else LatentMemoryInput(global_slots=prior),
+        inputs_embeds=seed_input, memory=None if prior is None else LatentMemoryInput(global_slots=prior),
         past_key_values=reader._build_dynamic_cache(bank[0], bank[1]),
         position_ids=positions[None], cache_position=positions, use_cache=True,
     )

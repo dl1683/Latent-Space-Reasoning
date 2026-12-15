@@ -13,6 +13,41 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_fp32_world_parameters_with_bf16_reader_boundary(self):
+        params = native.NativeWorldParameters(self.seeds, self.gated.d_atlas)
+        self.assertEqual(tuple(params.transition.weight.shape), (4096, 4096))
+        self.assertTrue(all(p.dtype == torch.float32 for p in params.parameters()))
+        self.assertFalse(params.seeds.data_ptr() == self.seeds.data_ptr())
+
+        def record(**kw):
+            rows = kw["inputs_embeds"]
+            self.assertEqual(rows.dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(rows, self.seeds))
+            return SimpleNamespace(last_hidden_state=rows,
+                                   past_key_values=SimpleNamespace(get_seq_length=lambda: 96))
+
+        self.gated.trunk_forward.side_effect = record
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            slots = write_world(self.reader, self.gated, self.bank, params.seeds, params.project)
+            self.assertEqual(slots.dtype, torch.float32)
+            hidden = self.seeds.detach()[:, :1]
+            self.assertTrue(torch.equal(params.transition(hidden), hidden))
+            with torch.no_grad():
+                params.transition.bias.fill_(0.25)
+            second = params.transition(params.transition(hidden))
+            self.assertEqual(second.dtype, hidden.dtype)
+            self.assertTrue(torch.equal(second, hidden + 0.5))
+        (slots.square().mean() + second.float().mean()).backward()
+        for name, p in params.named_parameters():
+            self.assertIsNotNone(p.grad, name)
+            self.assertEqual(p.grad.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(p.grad).all() and p.grad.abs().max() > 0, name)
+        self.assertIsNone(self.seeds.grad)
+        with self.assertRaisesRegex(ValueError, "donor precision"):
+            write_world(self.reader, self.gated, self.bank,
+                        torch.full_like(params.seeds, torch.finfo(torch.float32).max), params.project)
+        self.gated.trunk_forward.assert_called_once()
+
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_corpus_once_with_late_questions(self):
         """Only the tokenizer is loaded. Record the actual IDs sent to prefill."""
