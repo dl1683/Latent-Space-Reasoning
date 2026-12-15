@@ -53,6 +53,51 @@ def test_pair_default_and_decline(tmp_path):
     assert state["queries"] == ["q", "q"] and not state["followups"]
 
 
+def test_online_matched_controls():
+    from atlas.benchmarks.embedding_online_replay import compare
+
+    report = compare([(0, 1, 1), (1, 0, 1)], [True, False])
+    assert report["online"] == 2 and report["wins"] == 1 and report["losses"] == 0
+    for request in (True, False):
+        report = compare([(0, 1, int(request))], [request])
+        assert report["random_mean"] == int(request)
+    with pytest.raises(ValueError, match="branch replay"):
+        compare([(0, 1, 0)], [True])
+
+
+def test_online_uses_only_affordable_scores_and_verified_bytes(tmp_path):
+    from atlas.benchmarks.embedding_online import read_adaptive
+
+    planner, paths, state, query, followup = fixture(tmp_path)
+    pointers = planner.rank._pointers
+
+    def parts(vector, budget):
+        # The highest two global scores are ineligible. B and C differ
+        # by one after including the context boost, two without it.
+        scores = torch.tensor([10., 3., 1., 9.9])
+        boost = torch.tensor([0., 0., 1., 0.])
+        allowed = torch.tensor([False, True, budget >= 9, False])
+        return pointers[:2], (scores, boost, vector, allowed)
+
+    planner._parts = parts
+    planner._select = lambda base, scores, allowed: base
+    for threshold, centered, size, expected in ((1., False, 9, "c"), (.99, False, 9, "b"),
+                                                (1., True, 9, "b"), (2., True, 9, "c"),
+                                                (5., False, 8, "b")):
+        pairs = read_adaptive(planner, "q", OpenLedger(paths, 2, size), query, followup,
+                              threshold=threshold, centered=centered)
+        assert pairs[-1][0].source_id == expected
+    assert len(state["queries"]) == 5
+    assert state["followups"] == ["q\nAlready read passage:\nlead"] * 2
+    paths["a"].write_bytes(b"FAIL")
+    with pytest.raises(RuntimeError, match="unverified"):
+        read_adaptive(planner, "q", OpenLedger(paths, 2, 9), query, followup, threshold=1.)
+    assert len(state["followups"]) == 2
+    for invalid in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="threshold"):
+            read_adaptive(planner, "q", OpenLedger(paths, 2, 9), query, followup, threshold=invalid)
+
+
 def test_pair_correction_and_budget(tmp_path):
     planner, paths, state, query, followup = fixture(tmp_path)
     seen = []
