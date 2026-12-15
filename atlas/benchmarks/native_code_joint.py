@@ -47,29 +47,28 @@ the test-name baseline 36.93%, and the hindsight ceiling 70.59%.
 Reject promotion if joint falls below the test-name control or swapping
 questions preserves the score. A contextual benefit also needs gains
 against isolation and evidence beyond the repeated checkpoint task.
+
+Additional pre-launch criterion proposed after CPU controls. Run
+paired_report(selected, runs, "joint", reference) for each comparison
+using the trace dictionaries alone. Require gains on both questions
+solved per bank versus file isolation, test-name and swapped joint.
+A task mean alone rewards blind file preferences. Keep all 20 eligible
+banks, including nine where the restricted lead cannot solve both.
 """
 from hashlib import sha256
-import re
 from time import perf_counter
 
 import numpy as np
 
-from atlas.benchmarks.native_code_banks import TASKS, grade, replay, source_pair, test_names
+from atlas.benchmarks.native_code_banks import (
+    TASKS, candidates, grade, lead, replay, source_pair, test_names,
+)
 from atlas.benchmarks.native_facet_capture import TokenViews, paired_facets
 from atlas.benchmarks.native_facet_framing import frame
 from atlas.benchmarks.native_facet_panel import QUERY
 from atlas.benchmarks.native_facet_pilot import checked_language
 from atlas.benchmarks.native_facet_reads import boundary_drift
 from atlas.benchmarks.native_facet_sdpa import checked_capture, checked_independent
-
-
-def candidates(texts):
-    return tuple(i for i, raw in enumerate(texts) if re.search(rb"\bdef\s+test_\w+", raw))
-
-
-def lead(order, first):
-    """Hold all subsequent priorities fixed, including identifier tie breaks."""
-    return (first, *(i for i in order if i != first))
 
 
 def alternatives(texts, queries, tables):

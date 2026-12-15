@@ -259,6 +259,33 @@ def follow(pointers, texts, order, ledger, query, *, identifiers):
     return tuple((p.source_id, p.byte_start, p.byte_end) for p, _ in pairs)
 
 
+def candidates(texts):
+    return tuple(i for i, raw in enumerate(texts) if re.search(rb"\bdef\s+test_\w+", raw))
+
+
+def lead(order, first):
+    """Hold all subsequent priorities fixed, including identifier tie breaks."""
+    return (first, *(i for i in order if i != first))
+
+
+def blind_orders(pointers, texts):
+    """Choose a file without the query. Use digest order for all later ties."""
+    first = {}
+    sizes = Counter()
+    eligible = set(candidates(texts))
+    for i, (pointer, raw) in enumerate(zip(pointers, texts, strict=True)):
+        sizes[pointer.source_id] += len(raw)
+        if i in eligible:
+            first.setdefault(pointer.source_id, i)
+    choices = [(sizes[key], i) for key, i in first.items()]
+    if len(choices) != 2:
+        raise ValueError("expected two files with test declarations")
+    order = range(len(texts))
+    return {key: lead(order, choice[1]) for key, choice in (
+        ("longest", max(choices)), ("shortest", min(choices)),
+        ("canonical", choices[0]), ("next", choices[1]))}
+
+
 def replay(data, names, *, extra=None):
     """Freeze blind reads before extracting labels. extra receives no paths or labels.
 
@@ -277,13 +304,14 @@ def replay(data, names, *, extra=None):
                                 key=lambda p: (sha256(data[p.source_id]).digest(), p.byte_start)))
         texts = tuple(data[p.source_id][p.byte_start:p.byte_end] for p in pointers)
         queries = tuple(question(n) for n in names)
+        blind = blind_orders(pointers, texts)
         rankings = extra(texts, queries) if extra else [{} for _ in queries]
         traces = {}
         if len(queries) != 2:
             raise ValueError("expected a question pair")
         for name, q, wrong, orders in zip(names, queries, reversed(queries), rankings, strict=True):
             traces[name] = {}
-            methods = {**orders, "bm25": _rank(texts, q), "test": test_names(texts, q),
+            methods = {**orders, **blind, "bm25": _rank(texts, q), "test": test_names(texts, q),
                        "swapped": test_names(texts, wrong)}
             for key, order in methods.items():
                 for cap in (2, 4):
@@ -292,3 +320,35 @@ def replay(data, names, *, extra=None):
                         traces[name][key, cap, symbols] = follow(
                             pointers, texts, order, ledger, q, identifiers=symbols)
         return traces
+
+
+def paired_report(selected, runs, arm, reference="test"):
+    """Grade two opens per question with symbols, counting ties in the denominator."""
+    by_task = defaultdict(list)
+    pairs = []
+    for (data, names, _), run in zip(selected, runs, strict=True):
+        if len(set(names)) != 2 or set(names) != set(run):
+            raise ValueError("expected both questions from this bank")
+        hits = []
+        for name in names:
+            edges = targets(data, name)
+            if not edges:
+                continue
+            row = []
+            for method in (arm, reference):
+                trace = run[name][method, 2, True]
+                if (len(trace) > 2 or sum(b-a for _, a, b in trace) > 2048
+                        or any(not 0 <= a < b <= len(data[src]) for src, a, b in trace)):
+                    raise ValueError("invalid two-open trace")
+                row.append(grade(trace, edges)[2])
+            by_task[name].append(row[0])
+            hits.append(row)
+        if len(hits) == 2:
+            pairs.append(tuple(map(all, zip(*hits))))
+    if not pairs:
+        raise ValueError("no eligible question pairs")
+    return dict(placements=sum(map(len, by_task.values())), matched=sum(map(sum, by_task.values())),
+                tasks=len(by_task), task_mean=float(np.mean([np.mean(v) for v in by_task.values()])),
+                banks=len(pairs), solved=sum(a for a, b in pairs),
+                reference_solved=sum(b for a, b in pairs),
+                wins=sum(a and not b for a, b in pairs), losses=sum(b and not a for a, b in pairs))

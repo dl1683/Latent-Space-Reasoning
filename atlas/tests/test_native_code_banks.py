@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from atlas.benchmarks.native_code_banks import banks, feasible, grade, replay, targets
+from atlas.benchmarks.native_code_banks import banks, feasible, grade, paired_report, replay, targets
 from atlas.benchmarks.native_facet_pilot import REVISION
 from atlas.benchmarks.native_code_joint import alternatives, candidates, file_records, lead, span_views
 
@@ -145,6 +145,8 @@ def test_pinned_whole_files_and_identifier_control():
     totals = []
     unsupported = []
     reachable = []
+    runs = []
+    possible = 0
 
     def choices(texts, queries):
         from atlas.benchmarks.native_code_banks import test_names
@@ -153,6 +155,10 @@ def test_pinned_whole_files_and_identifier_control():
     for data, names, tokens in selected:
         assert len(data) == 4 and tokens <= 2900
         traces = replay(data, names, extra=choices)
+        runs.append(traces)
+        for method in ("longest", "shortest", "canonical", "next"):
+            assert len({v[method, 2, True] for v in traces.values()}) == 1
+        start = len(reachable)
         for name in names:
             edges = targets(data, name)
             if not edges:
@@ -165,6 +171,20 @@ def test_pinned_whole_files_and_identifier_control():
                 assert len(trace) <= cap and sum(b-a for _, a, b in trace) <= 2048
             totals.append([grade(rows[method, 4, True], edges)[2]
                            for method in ("bm25", "test", "swapped")])
+        possible += reachable[start:] == [True, True]
+    assert possible == 11
     assert sorted(unsupported) == ["embedding_region_reads"]*2 + ["native_facet_pilot"]
     assert len(totals) == 43 and list(map(sum, zip(*totals))) == [1, 23, 8]
     assert sum(reachable) == 31
+
+    for arm, count, mean, solved in (("test", 23, .36928, 4), ("swapped", 8, .08170, 0),
+                                     ("longest", 10, .54902, 0), ("shortest", 20, .09804, 0),
+                                     ("canonical", 18, .05882, 0), ("next", 12, .58824, 0)):
+        result = paired_report(selected, runs, arm)
+        assert result == dict(placements=43, matched=count, tasks=17,
+                              task_mean=pytest.approx(mean, abs=.00001), banks=20, solved=solved,
+                              reference_solved=4, wins=0, losses=4-solved)
+    with pytest.raises(ValueError):
+        paired_report(selected, runs[:-1], "test")
+    with pytest.raises(ValueError, match="both questions"):
+        paired_report(selected, [{}], "test")
