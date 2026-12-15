@@ -15,7 +15,7 @@ def normalize(answer: str) -> str:
 
 
 def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dict],
-                           memory_on: Iterable[dict]) -> dict:
+                           memory_on: Iterable[dict], swapped: Iterable[dict] | None = None) -> dict:
     """Compare two free-generation runs on the same assigned short-answer pairs.
 
     Each manifest row has nonempty string case, version and target fields. Each
@@ -32,6 +32,9 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
     pair_transitions[i][j] counts pairs with i correct versions off and j on.
     The primary totals count all assigned failures. both_generated separates
     answer changes from availability differences without replacing those totals.
+    Optional joint counts use correctness bits in off, matched, swapped order.
+    010 means only matched succeeds. 110 means swapping hurts an already
+    correct baseline. Check all_generated before attributing either to content.
     """
     def key(row):
         ids = row.get("case"), row.get("version")
@@ -97,7 +100,7 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
     transitions = [[0] * 3 for _ in range(3)]
     for keys in pairs.values():
         transitions[len(off.intersection(keys))][len(on.intersection(keys))] += 1
-    return {"answers": compare(off, on, len(targets)),
+    result = {"answers": compare(off, on, len(targets)),
             "pairs": compare(off_pairs, on_pairs, len(pairs)),
             "both_generated": {
                 "answers": compare(off & shared, on & shared, len(shared)),
@@ -106,6 +109,26 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
             "pair_transitions": transitions,
             "off_status": off_status, "on_status": on_status,
             "off_stops": off_stops, "on_stops": on_stops}
+    if swapped is not None:
+        foreign, foreign_pairs, statuses, stops, generated = score(swapped)
+        common = shared & generated
+        common_pairs = {case for case, keys in pairs.items() if common.issuperset(keys)}
+
+        def patterns(keys, baseline, matched, control):
+            counts = Counter("".join("1" if k in arm else "0" for arm in (baseline, matched, control))
+                             for k in keys)
+            return {bits: counts[bits] for bits in (f"{i:03b}" for i in range(8))}
+
+        result["swapped_status"], result["swapped_stops"] = statuses, stops
+        result["off_matched_swapped"] = {
+            "answers": patterns(targets, off, on, foreign),
+            "pairs": patterns(pairs, off_pairs, on_pairs, foreign_pairs),
+            "all_generated": {
+                "answers": patterns(common, off, on, foreign),
+                "pairs": patterns(common_pairs, off_pairs, on_pairs, foreign_pairs),
+            },
+        }
+    return result
 
 
 def audit_arm(rows: dict, answers: list[tuple[str, str]]) -> dict:

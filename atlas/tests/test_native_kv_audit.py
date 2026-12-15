@@ -33,6 +33,23 @@ class MemoryComparisonTest(unittest.TestCase):
                                                 repairs=1, regressions=1))
         self.assertEqual(result["pair_transitions"], [[0, 0, 0], [0, 0, 1], [0, 1, 0]])
 
+    def test_content_gain_vs_swap_damage_and_missing_outputs(self):
+        wrong = [dict(row, gen="wrong") for row in self.good]
+        result = compare_memory_answers(self.manifest, memory_off=[wrong[0], *self.good[1:]],
+                                        memory_on=self.good, swapped=reversed(wrong[:3]))
+        joint = result["off_matched_swapped"]
+        self.assertEqual(joint["answers"]["010"], 1)
+        self.assertEqual(joint["answers"]["110"], 3)
+        self.assertEqual(joint["all_generated"]["answers"]["110"], 2)
+        self.assertEqual(joint["pairs"]["010"], 1)
+        self.assertEqual(joint["pairs"]["110"], 1)
+        self.assertEqual(joint["all_generated"]["pairs"]["110"], 0)
+        self.assertEqual(sum(joint["all_generated"]["pairs"].values()), 1)
+        self.assertEqual(result["swapped_status"]["missing"], 1)
+        empty = compare_memory_answers(self.manifest, memory_off=[], memory_on=self.good, swapped=[])
+        self.assertEqual(empty["off_matched_swapped"]["answers"]["010"], 4)
+        self.assertEqual(empty["off_matched_swapped"]["all_generated"]["answers"]["010"], 0)
+
     def test_one_correct_version_can_switch_sides(self):
         result = compare_memory_answers(self.manifest, memory_off=self.good[:1], memory_on=self.good[1:2])
         self.assertEqual(result["pair_transitions"], [[1, 0, 0], [0, 1, 0], [0, 0, 0]])

@@ -7,6 +7,7 @@ from torch.nn import functional as F
 
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
 from atlas.kv_reader import NativeKvReader, active_kv_mask_len, serialize_exact_prefix_units
+from atlas.native_generate import generate_from_bank
 
 
 class AnswerPass(NamedTuple):
@@ -140,6 +141,44 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
     hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
     logits = reader.model.lm_head(hidden).float()
     return AnswerPass(F.cross_entropy(logits[0], targets[0]), logits, (first, second))
+
+
+@torch.no_grad()
+def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
+                             bank: tuple[Tensor, Tensor, int], prompts: dict[str, str], *,
+                             version: str, matched: Tensor, swapped: Tensor,
+                             transition: Callable[[Tensor], Tensor], max_new_tokens: int) -> dict:
+    """Run late questions against one frozen prefix with off, matched and foreign G.
+
+    Offline only. Caller verifies snapshot custody, independent source assignment,
+    aligned suffixes, frozen weights and a deterministic transition. Supply case
+    IDs mapped to exact suffixes, never targets. Keep identical writes in the
+    denominator and flag them. Discard the entire run on error and account for
+    failures against the original manifest. Each arm gets private query caches.
+    """
+    if torch.is_inference_mode_enabled() or gated.training or reader.model.training:
+        raise ValueError("use eval mode outside inference_mode for prepared memory")
+    if not _prefix_length(reader, gated, bank) or not prompts or not callable(transition):
+        raise ValueError("expected a corpus prefix, questions and transition")
+    if getattr(transition, "training", False):
+        raise ValueError("transition must be in eval mode")
+    if not all(isinstance(s, str) and s.strip() for s in (version, *prompts, *prompts.values())):
+        raise ValueError("expected nonempty version, case IDs and suffixes")
+    if (matched.ndim != 3 or matched.shape[0] != 1 or not matched.shape[1]
+            or matched.shape[2] != gated.d_atlas or matched.shape != swapped.shape
+            or matched.dtype != swapped.dtype or matched.device != swapped.device
+            or not matched.is_floating_point()):
+        raise ValueError("expected comparable single-world slot tensors")
+    # Separate immutable snapshots. Never overwrite a prepared cache to change arms.
+    memories = {"off": None, "matched": gated.prepare_memory(LatentMemoryInput(global_slots=matched)),
+                "swapped": gated.prepare_memory(LatentMemoryInput(global_slots=swapped))}
+    rows = {arm: [] for arm in memories}
+    for case, prompt in prompts.items():
+        for arm, memory in memories.items():
+            result = generate_from_bank(reader, bank, prompt, gated=gated, memory=memory,
+                                        transition=transition, latent_steps=2, max_new_tokens=max_new_tokens)
+            rows[arm].append(dict(result, case=case, version=version, status="generated"))
+    return {"identical_slots": torch.equal(matched, swapped), **rows}
 
 
 class WorldBatch(NamedTuple):

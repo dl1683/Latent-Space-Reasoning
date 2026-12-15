@@ -68,6 +68,44 @@ class NativeWriterTests(unittest.TestCase):
             self.bank = (torch.zeros(36, 8, 64, 128, dtype=torch.bfloat16),
                          torch.ones(36, 8, 64, 128, dtype=torch.bfloat16), 64)
 
+    @patch.object(native, "generate_from_bank")
+    def test_three_controls_hold_prefix_and_suffix_fixed(self, generate):
+        self.gated.training = self.reader.model.training = False
+        matched = torch.ones(1, 32, 512)
+        swapped = -matched
+        transition = lambda x: x
+        prompts = {"a": "What changed?", "b": "Which evidence conflicts?"}
+        self.gated.prepare_memory.side_effect = [object(), object()]
+        generate.return_value = {"text": "answer", "stop_reason": "stop_id"}
+
+        def run(other):
+            return native.generate_memory_controls(
+                self.reader, self.gated, self.bank, prompts, version="current",
+                matched=matched, swapped=other, transition=transition, max_new_tokens=48)
+
+        with self.assertRaisesRegex(ValueError, "comparable"):
+            run(swapped[:, :-1])
+        generate.assert_not_called()
+        rows = run(swapped)
+        self.assertFalse(rows["identical_slots"])
+        first, second = self.gated.prepare_memory.call_args_list
+        self.assertIs(first.args[0].global_slots, matched)
+        self.assertIs(second.args[0].global_slots, swapped)
+        self.assertEqual(generate.call_count, 6)
+        memories = [call.kwargs["memory"] for call in generate.call_args_list]
+        self.assertIsNone(memories[0])
+        self.assertEqual(len(set(memories)), 3)
+        self.assertEqual(memories[:3], memories[3:])
+        for i, call in enumerate(generate.call_args_list):
+            self.assertIs(call.args[1], self.bank)
+            self.assertEqual(call.args[2], list(prompts.values())[i // 3])
+            self.assertEqual(call.kwargs, dict(gated=self.gated, memory=memories[i],
+                                              transition=transition, latent_steps=2, max_new_tokens=48))
+        for arm in ("off", "matched", "swapped"):
+            self.assertEqual([r["case"] for r in rows[arm]], list(prompts))
+        self.gated.prepare_memory.side_effect = [object(), object()]
+        self.assertTrue(run(matched.clone())["identical_slots"])
+
     def test_initial_and_revision_use_separate_forks(self):
         def record(**kw):
             cache = kw["past_key_values"]
