@@ -504,6 +504,94 @@ def _case_loss(reader, gated, batch, i, slots, transition):
                        **_evidence_kwargs(batch, i)).loss
 
 
+def _pointer_cases(reader, questions, max_total_tokens):
+    cases = []
+    for q in questions:
+        prompt = CHAT_SINK_PREFIX + _question_suffix(q)
+        query = reader.tokenizer(prompt, add_special_tokens=True, truncation=False,
+                                 return_tensors="pt")["input_ids"]
+        reader._check_seq_limit(query.shape[1] + 2, max_total_tokens)
+        cases.append((query.to(reader.device), None))
+    return cases
+
+
+def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit):
+    """Factor a two-by-two training intervention into a shared writer graph."""
+    from torch.utils.checkpoint import checkpoint
+
+    if (len(worlds) != 4 or reader.sink_prefix != CHAT_SINK_PREFIX
+            or any(not isinstance(plan, EvidencePlan) for _, plan in worlds)):
+        raise ValueError("expected four chat worlds in 00, 01, 10, 11 order")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("expected a positive context limit")
+    base = worlds[0][1]
+    questions = tuple(base.labels)
+    if not questions or type(base.weight) not in (int, float) or not math.isfinite(base.weight) or base.weight <= 0:
+        raise ValueError("expected labeled questions with positive weight")
+    cases = _pointer_cases(reader, questions, limit)
+    endpoints, targets = {}, []
+    reference = None
+    for n, (docs, plan) in enumerate(worlds):
+        if (tuple(plan.labels) != questions or tuple(plan.names) != tuple(base.names)
+                or tuple(plan.pointers) != tuple(base.pointers)
+                or (plan.temperature, plan.weight) != (base.temperature, base.weight)):
+            raise ValueError("expected identical prompts, pointer table and loss settings")
+        ids, offsets = reader._framed_cpu_ids(docs, max_total_tokens=corpus_limit, with_offsets=True)
+        windows = list(_writer_windows(ids, reader.sink_len, limit - params.seeds.shape[1]))
+        if len(windows) < 3:
+            raise ValueError("need two endpoints and invariant interior windows")
+        coverage = (windows[0].shape[1], ids.shape[1] - windows[-1].shape[1] + reader.sink_len)
+        candidate, labels = plan.prepare(reader, ids, docs, questions, offsets=offsets, coverage=coverage)
+        targets.append(labels)
+        if reference is None:
+            reference, builder = windows, candidate
+            for window in windows:
+                reader._check_seq_limit(window.shape[1] + params.seeds.shape[1], limit)
+            if len(builder.spans) != len(plan.pointers):
+                raise ValueError("all candidate spans must lie inside invariant windows")
+        elif (candidate.spans != builder.spans or len(reference) != len(windows)
+              or windows[-1].shape != reference[-1].shape
+              or any(not torch.equal(a, b) for a, b in zip(reference[1:-1], windows[1:-1]))):
+            raise ValueError("interior tokens, alignment or layout changed")
+        for key, window in (((0, n // 2), windows[0]), ((1, n % 2), windows[-1])):
+            if not torch.equal(endpoints.setdefault(key, window), window):
+                raise ValueError("endpoint depends on the opposite intervention")
+    if any(torch.equal(endpoints[i, 0], endpoints[i, 1]) for i in range(2)):
+        raise ValueError("both endpoint interventions must change tokens")
+    for a, b, c, d in zip(*targets, strict=True):
+        if (a != d or b != c or (a[0] | a[1]) != (b[0] | b[1])
+                or not a[0] - b[0] or not b[0] - a[0]):
+            raise ValueError("expected crossed evidence targets with the same judged pool")
+
+    def write(window, seeds, *priors):
+        bank = reader._prefill_cpu_ids(window)
+        if builder is not None:
+            with torch.no_grad():
+                builder.append(bank)
+        return tuple(write_world(reader, gated, bank, seeds, params.project, prior=p) for p in priors)
+
+    # Build the table once, skipping both endpoint windows. Disable pooling
+    # before backward recomputation, which visits windows in reverse.
+    interior = builder
+    builder = None
+
+    def fork(window, *priors):
+        return checkpoint(write, window, params.seeds, *priors, use_reentrant=False)
+
+    states = [fork(endpoints[0, i], None)[0] for i in range(2)]
+    builder = interior
+    for window in reference[1:-1]:
+        states = fork(window, *states)
+    builder = None
+    table = interior.finish()
+    columns = [fork(endpoints[1, j], *states) for j in range(2)]
+    roots = [columns[n % 2][n // 2] for n in range(4)]
+    batches = [_PointerBatch(cases, tuple(table.supervise(pos, negatives=neg, temperature=base.temperature,
+                                                          weight=base.weight) for pos, neg in labels))
+               for labels in targets]
+    return batches, roots, 2 * len(reference) + 2
+
+
 def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
                      max_corpus_tokens, pack_documents, evidence, pointer_only=False):
     """Build one query-blind state and one shared set of prefix-free training cases."""
@@ -529,13 +617,7 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
         ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens)
     if pointer_only:
         questions = tuple(examples)
-        cases = []
-        for q in questions:
-            prompt = CHAT_SINK_PREFIX + _question_suffix(q)
-            query = reader.tokenizer(prompt, add_special_tokens=True, truncation=False,
-                                     return_tensors="pt")["input_ids"]
-            reader._check_seq_limit(query.shape[1] + 2, max_total_tokens)
-            cases.append((query.to(reader.device), None))
+        cases = _pointer_cases(reader, questions, max_total_tokens)
     else:
         questions = [q for q, _ in examples]
         pairs = [(_question_suffix(q), a) for q, a in examples]
@@ -688,6 +770,24 @@ class MatchedWorldFit:
             raise ValueError("expected a nonempty EvidencePlan with positive weight")
         return self._fit_windows(documents, tuple(evidence.labels), None, max_total_tokens, max_corpus_tokens,
                                  pack_documents, evidence, max_grad_norm, pointer_only=True)
+
+    def binding_step(self, worlds: Sequence[tuple[Sequence[str], EvidencePlan]], *,
+                     max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None) -> dict:
+        """Train on four authorized counterfactual corpora, never on crossover probes.
+
+        Supply 00, 01, 10, 11 in order. The first and last windows vary
+        independently. Plans cover identical interior candidates only.
+        Questions and judged pools stay fixed. Required spans switch when
+        either endpoint changes and switch back when both change. The
+        prefix-free control sees identical inputs across all four versions.
+        """
+        def prepare():
+            batches, roots, writes = _binding_worlds(
+                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens)
+            joint = partial(_backward_answers, self.reader, self.gated, batches, roots, self.params.transition)
+            return batches, joint, writes
+
+        return dict(self._paired_step(prepare, max_grad_norm), objective="pointer_binding")
 
     def _fit_windows(self, documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
                      pack_documents, evidence, max_grad_norm, *, pointer_only):

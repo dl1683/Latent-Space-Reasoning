@@ -297,7 +297,11 @@ class NativeWriterTests(unittest.TestCase):
     def test_pointer_fit_uses_lookup_feedback_without_answer_targets(self):
         self._check_recurrent_fit(pointer_only=True)
 
-    def _check_recurrent_fit(self, pointer_only):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_crossed_fit_requires_both_endpoints_and_shares_the_candidate_table(self):
+        self._check_recurrent_fit(pointer_only=True, crossed=True)
+
+    def _check_recurrent_fit(self, pointer_only, crossed=False):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
         from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
@@ -329,7 +333,10 @@ class NativeWriterTests(unittest.TestCase):
             return values, values, ids.shape[1]
 
         def write(r, g, bank, seeds, project, prior=None):
-            return project(seeds) + (0 if prior is None else prior * .5)
+            state = project(seeds) + (0 if prior is None else prior * .5)
+            if crossed:
+                state = (state + bank[1][-1, 0, :, 0].mean()).tanh()
+            return state
 
         def score(r, g, bank, slots, query, targets, transition, *, evidence):
             self.assertIsNone(bank)
@@ -344,12 +351,37 @@ class NativeWriterTests(unittest.TestCase):
         if pointer_only:
             from transformers.cache_utils import DynamicCache
 
+            roots, gradients = [], []
+
+            def prepare(m):
+                if crossed:
+                    roots.append(m.global_slots.detach())
+                    m.global_slots.register_hook(lambda grad: gradients.append(grad.clone()))
+                return m.global_slots
+
             def check_writer_gradients():
                 for p in (params.seeds, params.project.weight, params.transition.weight, self.gated.adapters.gate):
                     self.assertGreater(p.grad.abs().max().item(), 0.)
+                if crossed:
+                    # Compare shared checkpoint gradients with four independent
+                    # histories under the very same downstream gradients.
+                    count = len(windows)
+                    refs = []
+                    for d, _ in worlds:
+                        ids = reader._framed_cpu_ids(d, max_total_tokens=1024)
+                        state = None
+                        for w in native._writer_windows(ids, reader.sink_len, 96):
+                            state = write(reader, self.gated, prefill(w), params.seeds, params.project, state)
+                        refs.append(state)
+                    torch.testing.assert_close(roots, refs)
+                    tensors = (params.seeds, params.project.weight, params.project.bias)
+                    expected = torch.autograd.grad(refs, tensors, grad_outputs=gradients)
+                    for p, g in zip(tensors, expected, strict=True):
+                        torch.testing.assert_close(p.grad, g, atol=1e-7, rtol=1e-5)
+                    del windows[count:]
 
             fit.joint_optimizer.step.side_effect = check_writer_gradients
-            self.gated.prepare_memory.side_effect = lambda m: m.global_slots
+            self.gated.prepare_memory.side_effect = prepare
             prompt = tok(CHAT_SINK_PREFIX + native._question_suffix("Which call?"), return_tensors="pt").input_ids
 
             def record(*, memory, past_key_values, input_ids=None, inputs_embeds=None, **kwargs):
@@ -373,11 +405,44 @@ class NativeWriterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "positive weight"):
                     fit.pointer_step(docs, plan._replace(weight=0.), max_total_tokens=128, max_corpus_tokens=512)
                 self.assertFalse(windows)
-                report = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512)
-                self.assertEqual(report["objective"], "pointer_only")
+                if crossed:
+                    from atlas.benchmarks.native_value_index import ValueIndex
+                    tables = []
+                    original = ValueIndex.supervise
+                    def track(table, *args, **kwargs):
+                        tables.append(table)
+                        return original(table, *args, **kwargs)
+                    worlds = []
+                    for i in range(2):
+                        for j in range(2):
+                            documents = [("red", "blue")[i], " north" * 100, *docs,
+                                         " south" * 100, ("day", "night")[j]]
+                            labels = {"Which call?": (goal, readme) if i != j else (readme, goal)}
+                            worlds.append((documents, plan._replace(
+                                names=("first", "north", *names, "south", "last"), labels=labels)))
+                    def run(rows):
+                        return fit.binding_step(rows, max_total_tokens=128, max_corpus_tokens=1024)
+                    with self.assertRaisesRegex(ValueError, "crossed evidence"):
+                        run([(d, worlds[0][1]) for d, _ in worlds])
+                    with self.assertRaisesRegex(ValueError, "opposite intervention"):
+                        run([worlds[0], worlds[2], worlds[1], worlds[3]])
+                    self.assertFalse(windows)
+                    with patch.object(ValueIndex, "supervise", track):
+                        report = run(worlds)
+                    self.assertEqual(report["objective"], "pointer_binding")
+                    self.assertEqual(report["questions"], 4)
+                    self.assertEqual(len(tables), 4)
+                    self.assertTrue(all(t is tables[0] for t in tables))
+                    self.assertEqual(set(tables[0].pointers), set(plan.pointers))
+                    self.assertEqual(report["control_losses"][0], report["control_losses"][3])
+                    self.assertEqual(report["control_losses"][1], report["control_losses"][2])
+                else:
+                    report = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512)
+                    self.assertEqual(report["objective"], "pointer_only")
                 answer.assert_not_called()
             reader.model.lm_head.assert_not_called()
-            self.assertEqual(seen, [(off, n) for off in (True, False) for n in (prompt.shape[1], 1, 1)])
+            self.assertEqual(seen, [(off, n) for off in (True, False) for _ in range(4 if crossed else 1)
+                                    for n in (prompt.shape[1], 1, 1)])
         else:
             with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
                 report = fit.recurrent_step(docs, [("Which call?", "orient")], eos_id=tok.eos_token_id,
@@ -386,7 +451,7 @@ class NativeWriterTests(unittest.TestCase):
             for a, b in zip(seen[0][2:], seen[1][2:], strict=True):
                 self.assertIs(a, b)
         self.assertGreater(report["writes"], 2)
-        self.assertEqual(len(windows), 2 * report["writes"])
+        self.assertEqual(len(windows), report["writes"] + 2 if crossed else 2 * report["writes"])
         for arm in ("joint", "control"):
             self.assertGreater(report[arm + "_grad_norm"], 0)
             getattr(fit, arm + "_optimizer").step.assert_called_once()

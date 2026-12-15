@@ -37,7 +37,7 @@ class EvidencePlan(NamedTuple):
     temperature: float
     weight: float
 
-    def prepare(self, reader, ids, documents, questions, *, offsets=None):
+    def prepare(self, reader, ids, documents, questions, *, offsets=None, coverage=None):
         _check_scale(self.temperature, self.weight)
         sources = {n: d.encode() for n, d in zip(self.names, documents, strict=True)}
         if len(sources) != len(documents) or len(set(self.pointers)) != len(self.pointers):
@@ -47,7 +47,8 @@ class EvidencePlan(NamedTuple):
             if (data is None or not 0 <= p.byte_start < p.byte_end <= len(data)
                     or sha256(data[p.byte_start:p.byte_end]).hexdigest() != p.sha256):
                 raise ValueError("pointer does not match writer documents")
-        builder = ValueBuilder(reader, ids, documents, self.names, self.pointers, offsets=offsets)
+        builder = ValueBuilder(reader, ids, documents, self.names, self.pointers,
+                               offsets=offsets, coverage=coverage)
         covered = {p for p, _, _ in builder.spans}
         aligned = []
         for question in questions:
