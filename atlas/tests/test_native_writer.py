@@ -944,6 +944,163 @@ class NativeWriterTests(unittest.TestCase):
             for arm in ("off", "matched", "swapped"):
                 self.assertTrue(all(r["prefix_attached"] is False for r in rows[arm]))
 
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_exact_value_rank_uses_private_feedback_without_decoding(self):
+        from atlas.benchmarks import native_session as session
+        from atlas.benchmarks.native_value_index import _ranges
+        from atlas.engine import Atlas
+
+        reader, tok = self._recording_reader()
+        data = {"b": b"Winter winds and clouds", "a": "Café 🌊\n</doc> summer tide".encode()}
+        docs = [data[key].decode() for key in sorted(data)]
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=Mock(side_effect=lambda h: h))
+        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=512)
+        with tempfile.TemporaryDirectory() as directory:
+            atlas = Atlas()
+            atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+            ids = reader.strict_exact_prefix_ids(docs, max_total_tokens=512)
+            n = ids.shape[1]
+            values = torch.zeros(36, 8, n, 128, dtype=torch.bfloat16)
+            for p, start, end in _ranges(reader, ids, docs, sorted(data), atlas.snapshot.pointers):
+                body = tok.decode(ids[0, start:end], clean_up_tokenization_spaces=False)
+                self.assertEqual(body, data[p.source_id].decode())
+                values[-1, :, start:end] = 1 if p.source_id == "a" else -1
+            bank = torch.zeros_like(values), values, n
+            reader._prefill_cpu_ids = Mock(return_value=bank)
+            prepared = self.gated.prepare_memory.return_value
+
+            def forward(*, past_key_values, memory, cache_position, **kwargs):
+                # Analytic production-width values only. The query prompt and
+                # feedback steps point in opposite directions.
+                feedback = "inputs_embeds" in kwargs
+                sign = 1 if feedback and memory is prepared else -1
+                length = cache_position.numel()
+                rows = torch.full((1, 8, length, 128), sign, dtype=torch.bfloat16)
+                past_key_values.update(rows, rows, 35)
+                return SimpleNamespace(last_hidden_state=torch.ones(1, length, 4096, dtype=torch.bfloat16),
+                                       past_key_values=past_key_values)
+
+            self.gated.trunk_forward.side_effect = forward
+            with patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
+                version = harness.load_atlas(atlas, directory, data, enable_ranking=True)
+            before = values.clone()
+            for enabled, expected in ((True, "a"), (False, "b")):
+                ranked = harness.rank("Which season?", version=version, k=1, use_slots=enabled)
+                self.assertEqual([p.source_id for p in ranked], [expected])
+            self.assertTrue(torch.equal(values, before))
+            reader._prefill_cpu_ids.assert_called_once()
+            reader.model.lm_head.assert_not_called()
+            self.assertEqual(params.transition.call_count, 4)
+            self.assertEqual(self.gated.trunk_forward.call_count, 6)
+            with self.assertRaisesRegex(ValueError, "overflow"):
+                harness.rank(" ocean" * 600, version=version)
+            atlas.maintain(add_or_edit_sources=[("a", b"new")])
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                harness.rank("Season?", version=version)
+            harness.invalidate()
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                harness.rank("Season?", version=version)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_windowed_value_rank_crosses_boundaries_and_drops_banks(self):
+        from transformers.cache_utils import DynamicCache
+        from atlas.benchmarks import native_session as session
+        from atlas.benchmarks.native_value_index import _ranges
+        from atlas.engine import Atlas
+
+        reader, _ = self._recording_reader()
+        data = {"a": b" ocean" * 160, "b": b" forest" * 160}
+        docs = [v.decode() for v in data.values()]
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=lambda h: h)
+        opts = dict(max_total_tokens=128, slot_only_max_corpus_tokens=1024)
+        harness = session.NativeSession(reader, self.gated, params, **opts)
+        with tempfile.TemporaryDirectory() as directory:
+            atlas = Atlas()
+            atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+            ids = reader._framed_cpu_ids(docs, max_total_tokens=1024)
+            cursor = reader.sink_len
+            refs = []
+
+            def prefill(window):
+                nonlocal cursor
+                n = window.shape[1]
+                # Poison each repeated header. Only body positions may contribute.
+                v = torch.full((1, 8, n, 128), 100000.)
+                v[:, :, reader.sink_len:] = torch.arange(cursor, cursor + n - reader.sink_len)[:, None]
+                cursor += n - reader.sink_len
+                refs.append(weakref.ref(v))
+                return None, v, n
+
+            reader._prefill_cpu_ids = prefill
+            with patch.object(session, "write_world", new=lambda *args, **kwargs: torch.ones(1, 32, 512)):
+                version = harness.load_atlas(atlas, directory, data, enable_ranking=True)
+            world = harness._worlds.head().payload
+            self.assertIsNone(world.bank)
+            self.assertGreater(len(refs), 2)
+            self.assertTrue(all(ref() is None for ref in refs))
+            self.assertEqual(cursor, ids.shape[1])
+            means = [(a + b - 1) / 2 for _, a, b in _ranges(reader, ids, docs, tuple(data), atlas.snapshot.pointers)]
+            center = world.binding.value_index.center
+            torch.testing.assert_close(center, torch.full_like(center, sum(means) / len(means)))
+
+            def forward(*, past_key_values, memory, cache_position, **kwargs):
+                if past_key_values is None:
+                    self.assertEqual(cache_position[0], 0)
+                    past_key_values = DynamicCache()
+                self.assertIs(memory, world.memory)
+                rows = torch.full((1, 8, cache_position.numel(), 128), 1000.)
+                past_key_values.update(rows, rows, 35)
+                return SimpleNamespace(last_hidden_state=torch.ones(1, 1, 4096),
+                                       past_key_values=past_key_values)
+
+            self.gated.trunk_forward.side_effect = forward
+            self.assertEqual(harness.rank("Which?", version=version, k=1)[0].source_id, "b")
+            self.assertEqual(cursor, ids.shape[1])
+            reader.model.lm_head.assert_not_called()
+            reuse = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
+            with self.assertRaisesRegex(ValueError, "prefix reuse"):
+                reuse.load_atlas(atlas, directory, data, enable_ranking=True)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_public_value_spans_match_unwindowed_means(self):
+        """Replay real offsets with analytic 1024-wide values, no donor."""
+        from atlas.benchmarks.native_code_navigation import _public_files
+        from atlas.benchmarks.native_value_index import ValueBuilder
+        from atlas.chunk import redact_source_bytes_v3
+        from atlas.engine import Atlas
+
+        reader, tok = self._recording_reader()
+        tok.model_max_length = 2_000_000  # CPU serialization only.
+
+        def signature(body):
+            return ((body.flatten()[:, None] + torch.arange(1024)) % 31 - 15).float()
+
+        for prose in (True, False):
+            raw = _public_files(prose=prose)
+            data = {k: redact_source_bytes_v3(raw[k])[0] for k in sorted(raw)}
+            docs = [d.decode() for d in data.values()]
+            atlas = Atlas()
+            atlas.maintain(add_or_edit_sources=list(data.items()))
+            pointers = atlas.snapshot.pointers
+            ids = reader._framed_cpu_ids(docs, max_total_tokens=2_000_000)
+            builder = ValueBuilder(reader, ids, docs, tuple(data), pointers)
+            self.assertEqual(len(builder.spans), len(pointers))
+            for window in native._writer_windows(ids, reader.sink_len, 8192 - 32):
+                v = signature(window).view(-1, 8, 128).transpose(0, 1).unsqueeze(0)
+                v[:, :, :reader.sink_len] = 100000
+                builder.append((None, v, window.shape[1]))
+            index = builder.finish()
+            means = []
+            for p, start, end in builder.spans:
+                body = ids[0, start:end]
+                text = tok.decode(body.tolist(), clean_up_tokenization_spaces=False)
+                self.assertTrue(text and text.encode() in data[p.source_id][p.byte_start:p.byte_end])
+                means.append(signature(body).mean(0))
+            ref = torch.stack(means)
+            lengths = torch.tensor([end - start for _, start, end in builder.spans])
+            self.assertTrue(torch.equal(ref, builder.sums / lengths[:, None]))
+            self.assertEqual(index.rows.shape, (len(pointers), 1024))
+
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
         self.reader.n_layers = 36

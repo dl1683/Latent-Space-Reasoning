@@ -1,0 +1,122 @@
+"""Experimental pointer readout from exact or windowed corpus prefill.
+
+The last decoder layer's values are contextual and have no rotary position
+transform. Compare span means with the last two private query rows in that
+same space. This is a similarity hypothesis, not attention attribution.
+"""
+from bisect import bisect_left, bisect_right
+from functools import partial
+
+import torch
+from torch.nn.functional import normalize
+
+from atlas.kv_reader import _extract_cache_layer_kv, serialize_exact_prefix_units
+from atlas.native_generate import _query_forward
+
+
+def _ranges(reader, ids, documents, names, pointers):
+    """Map UTF-8 spans to wholly contained tokens in the canonical stream."""
+    text = reader.sink_prefix + serialize_exact_prefix_units(documents)
+    encoded = reader.tokenizer(text, add_special_tokens=True, truncation=False,
+                               return_offsets_mapping=True, return_tensors="pt")
+    if not torch.equal(encoded["input_ids"], ids):
+        raise ValueError("offset tokenization differs from the exact prefix")
+    offsets = encoded["offset_mapping"][0].tolist()
+    if len(offsets) != ids.shape[1]:
+        raise ValueError("incomplete token offsets")
+    starts, ends = [], []
+    for start, end in offsets[reader.sink_len:]:
+        if (not 0 <= start < end <= len(text)
+                or (starts and (start < starts[-1] or end < ends[-1]))):
+            raise ValueError("nonmonotonic token offsets")
+        starts.append(start)
+        ends.append(end)
+    cursor = len(reader.sink_prefix)
+    bounds = {}
+    for name, doc in zip(names, documents, strict=True):
+        # Header length includes the UTF-8 byte count, offsets count characters.
+        first = text.index("\n", cursor) + 1
+        cursor = first + len(doc) + len("\n</doc>\n")
+        byte_offsets = [0]
+        for char in doc:
+            byte_offsets.append(byte_offsets[-1] + len(char.encode()))
+        bounds[name] = first, byte_offsets
+    if cursor != len(text):
+        raise ValueError("unexpected document framing")
+    for p in pointers:
+        base, offsets = bounds[p.source_id]
+        left = bisect_left(offsets, p.byte_start)
+        right = bisect_left(offsets, p.byte_end)
+        if (right >= len(offsets) or not 0 <= left < right
+                or offsets[left] != p.byte_start or offsets[right] != p.byte_end):
+            raise ValueError("invalid source byte boundaries")
+        start = bisect_left(starts, base + left)
+        end = bisect_right(ends, base + right)
+        if start < end:
+            yield p, reader.sink_len + start, reader.sink_len + end
+
+
+class ValueBuilder:
+    """Accumulate whole-token span means before each writer bank is dropped."""
+
+    def __init__(self, reader, ids, documents, names, pointers):
+        self.spans = sorted(_ranges(reader, ids, documents, names, pointers), key=lambda span: span[1])
+        if len(self.spans) < 2:
+            raise ValueError("need two spans with complete token coverage")
+        self.total = ids.shape[1]
+        self.header = self.cursor = reader.sink_len
+        self.first = 0
+        self.sums = None
+
+    def append(self, bank):
+        values = bank[1][-1]
+        stop = self.cursor + bank[2] - self.header
+        if values.ndim != 3 or values.shape[1] != bank[2] or not self.cursor < stop <= self.total:
+            raise ValueError("invalid native value window")
+        if self.sums is None:
+            self.sums = torch.zeros(len(self.spans), values.shape[0] * values.shape[2],
+                                    device=values.device, dtype=torch.float32)
+        for i in range(self.first, len(self.spans)):
+            _, start, end = self.spans[i]
+            if start >= stop:
+                break
+            if end > self.cursor:
+                left = self.header + max(start, self.cursor) - self.cursor
+                right = self.header + min(end, stop) - self.cursor
+                self.sums[i].add_(values[:, left:right].float().sum(1).flatten())
+            if end <= stop and i == self.first:
+                self.first += 1
+        self.cursor = stop
+
+    def finish(self):
+        if self.cursor != self.total or self.first != len(self.spans):
+            raise ValueError("incomplete value coverage")
+        lengths = self.sums.new_tensor([end - start for _, start, end in self.spans])
+        return ValueIndex(tuple(p for p, _, _ in self.spans), self.sums / lengths[:, None])
+
+
+class ValueIndex:
+    """Retain one centered vector per covered pointer. No token IDs."""
+
+    def __init__(self, pointers, matrix):
+        self.pointers = pointers
+        self.center = matrix.mean(0)
+        self.rows = normalize(matrix - self.center, dim=1)
+        if not torch.isfinite(self.rows).all():
+            raise ValueError("nonfinite corpus values")
+
+    def rank(self, reader, gated, bank, memory, ids, transition, k):
+        out, length, _ = _query_forward(
+            reader, bank, ids, partial(gated.trunk_forward, memory=memory),
+            pos_base=0 if bank is None else bank[2], latent_steps=2, update="feedback", transition=transition)
+        values = _extract_cache_layer_kv(out.past_key_values, reader.n_layers - 1)[1]
+        if values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
+            raise RuntimeError("unexpected private query cache layout")
+        query = values[0, :, -2:].float().mean(1).flatten() - self.center
+        scores = self.rows @ normalize(query, dim=0)
+        if not torch.isfinite(scores).all():
+            raise ValueError("nonfinite query values")
+        if scores.max() == scores.min():
+            return ()
+        order = torch.argsort(scores, descending=True, stable=True)[:k].tolist()
+        return tuple(self.pointers[i] for i in order)

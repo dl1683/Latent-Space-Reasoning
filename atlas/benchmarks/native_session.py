@@ -20,6 +20,9 @@ sources). Pass the resulting version to refine, then pass version=result["versio
 instead of sources to atlas_reader or orient_server on the same Atlas generation.
 For cross-source suggestions use load_atlas(..., enable_follow=True), then
 session.follow(pointer, version=version, focus="term") on a returned pointer.
+Without prefix reuse, load_atlas(..., enable_ranking=True) also supports
+session.rank(question, version=version, k=16) before any text generation.
+Pass the returned tuple as ranked= to a bound navigation function.
 """
 from dataclasses import replace
 import hashlib
@@ -54,6 +57,7 @@ class _Binding(NamedTuple):
     directory: Path
     digest: str
     follow_index: object | None = None
+    value_index: object | None = None
 
     def validate(self):
         from atlas.snapshot import _disk_manifest_token
@@ -300,11 +304,54 @@ class NativeSession:
                             receipt_path=receipt_path, run_id=run_id)
 
     def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
-                   enable_follow: bool = False) -> str:
+                   enable_follow: bool = False, enable_ranking: bool = False) -> str:
         """Compile verified sources once and return the version for refinement or binding."""
+        if enable_ranking and self._reuse:
+            raise ValueError("value ranking needs all writer windows, disable prefix reuse")
         binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
         documents = [data.decode("utf-8") for data in checked.values()]
-        return self._load(documents, binding)
+        return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None)
+
+    @torch.no_grad()
+    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True):
+        """Experimental value ranking without decoding or opening sources.
+
+        Run the same private prompt and two feedback steps as ask(). Compare
+        with use_slots=False to withhold the global slots. Both arms keep
+        the same span index and, in exact mode, the same prefix. In windowed
+        mode each span pools local bank values without prior slots, while
+        the query can use the final recurrent state. No old bank is kept.
+        Returns candidates only. Spans without a whole token are omitted.
+        A flat score vector abstains. Retired generations raise.
+        """
+        if type(k) is not int or k < 1 or type(use_slots) is not bool:
+            raise ValueError("expected positive k and boolean use_slots")
+        suffix = _question_suffix(question)
+
+        def read(pin):
+            world = pin.payload
+            if world is None or world.version != version:
+                raise RuntimeError("resident corpus retired before ranking")
+            binding = world.binding
+            if binding is None or binding.value_index is None:
+                raise ValueError("load_atlas with enable_ranking=True is required")
+            binding.validate()
+            reader = self._reader
+            prompt = reader.sink_prefix + suffix if world.bank is None else suffix
+            ids = reader.tokenizer(prompt, add_special_tokens=world.bank is None, return_tensors="pt")["input_ids"]
+            reader._check_seq_limit((0 if world.bank is None else world.bank[2]) + ids.shape[1] + 2, self._limit)
+            result = binding.value_index.rank(reader, self._gated, world.bank,
+                                              world.memory if use_slots else None,
+                                              ids.to(reader.device), self._params.transition, k)
+            binding.validate()
+            return result
+
+        with self._device:
+            self._check()
+            result = self._worlds.read(read)
+            if result.value is None:
+                raise RuntimeError("resident corpus retired during ranking")
+            return result.value
 
     def follow(self, pointer, *, version: str, focus: str | None = None,
                method: str = "lexical", k: int = 4):
@@ -357,7 +404,7 @@ class NativeSession:
         return self._load(documents, None)
 
     @torch.no_grad()
-    def _load(self, documents, binding):
+    def _load(self, documents, binding, *, ranking_names=None):
         old = self._worlds.head()
         empty = Pin(old.epoch, old.version + 1, None)
         if not self._worlds.publish(old, empty):
@@ -396,6 +443,13 @@ class NativeSession:
                     ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
                 windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
             serialization_ms = (perf_counter() - start) * 1000
+            builder = None
+            if ranking_names is not None:
+                from atlas.benchmarks.native_value_index import ValueBuilder
+
+                snapshot = binding.pin.payload
+                pointers = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
+                builder = ValueBuilder(reader, ids, documents, ranking_names, pointers)
             slots = bank = None
             writes = prefill = 0
             reused = cut // (self._limit - p.seeds.shape[1] - reader.sink_len) if cut else 0
@@ -417,6 +471,8 @@ class NativeSession:
                     if reused and slots is None:
                         slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
                 bank = reader._prefill_cpu_ids(window)
+                if builder is not None:
+                    builder.append(bank)
                 prefill += window.shape[1]
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
@@ -434,6 +490,8 @@ class NativeSession:
             if self._writer_stamp() != stamp:
                 raise RuntimeError("writer changed during compilation")
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+            if builder is not None:
+                binding = binding._replace(value_index=builder.finish())
             cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1],
                                 sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms, skipped_docs)
             world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),

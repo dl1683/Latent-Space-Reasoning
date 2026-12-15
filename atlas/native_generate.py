@@ -15,6 +15,60 @@ from collections.abc import Callable
 from typing import Any
 
 
+def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update, transition, checkpoint_fn=None):
+    """Private prefix fork shared by readout and generation. Caller validates limits and memory."""
+    import torch
+
+    mem_len = 0 if bank is None else int(bank[2])
+    q_len = int(ids.shape[1])
+    cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
+    cache_len, pos_end = mem_len + q_len, pos_base + q_len
+    out = forward(
+        input_ids=ids,
+        attention_mask=torch.ones((1, cache_len), dtype=torch.long, device=reader.device),
+        position_ids=torch.arange(pos_base, pos_end, dtype=torch.long, device=reader.device).unsqueeze(0),
+        cache_position=torch.arange(mem_len, cache_len, dtype=torch.long, device=reader.device),
+        past_key_values=cache,
+        use_cache=True,
+    )
+    if checkpoint_fn is not None:
+        if str(reader.device).startswith("cuda"):
+            torch.cuda.synchronize()
+        checkpoint_fn("native_query_prefill")
+    if latent_steps and update == "pause":
+        pause = reader.model.get_input_embeddings()(ids[:, -1:])
+    for _ in range(latent_steps):
+        h = out.last_hidden_state[:, -1:, :]
+        if update != "feedback":
+            emb = pause
+        elif transition is None:
+            emb = h  # identity feedback: no added host sync
+        else:
+            # Expected metadata taken BEFORE T runs: an in-place reshape of h cannot defeat the check.
+            exp_shape, exp_dtype, exp_device = tuple(h.shape), h.dtype, h.device
+            emb = transition(h)
+            if not isinstance(emb, torch.Tensor):
+                raise TypeError(f"transition must return a torch.Tensor, got {type(emb).__name__}")
+            if tuple(emb.shape) != exp_shape or emb.device != exp_device or emb.dtype != exp_dtype:
+                raise ValueError(f"transition output {tuple(emb.shape)} {emb.dtype} on {emb.device} must match "
+                                 f"h {exp_shape} {exp_dtype} on {exp_device}")
+            if not bool(torch.isfinite(emb).all().item()):
+                raise ValueError("transition output must be finite")
+        out = forward(
+            inputs_embeds=emb,
+            attention_mask=None,  # unpadded 1-token cached step: no all-ones mask (no host sync)
+            position_ids=torch.tensor([[pos_end]], dtype=torch.long, device=reader.device),
+            cache_position=torch.tensor([cache_len], dtype=torch.long, device=reader.device),
+            past_key_values=out.past_key_values,
+            use_cache=True,
+        )
+        cache_len += 1
+        pos_end += 1
+        if checkpoint_fn is not None:
+            checkpoint_fn("native_latent_step")
+    return out, cache_len, pos_end
+
+
 def generate_from_bank(
     reader: Any,
     bank: tuple[Any, Any, int] | None,
@@ -116,51 +170,9 @@ def generate_from_bank(
                 # Prepared under no_grad: an immutable snapshot, validated and projected once for every step.
                 memory = gated.prepare_memory(memory)
             forward = functools.partial(gated.trunk_forward, memory=memory)
-        cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
-        cache_len, pos_end = mem_len + q_len, pos_base + q_len
-        out = forward(
-            input_ids=ids,
-            attention_mask=torch.ones((1, cache_len), dtype=torch.long, device=reader.device),
-            position_ids=torch.arange(pos_base, pos_end, dtype=torch.long, device=reader.device).unsqueeze(0),
-            cache_position=torch.arange(mem_len, cache_len, dtype=torch.long, device=reader.device),
-            past_key_values=cache,
-            use_cache=True,
-        )
-        if checkpoint_fn is not None:
-            if str(reader.device).startswith("cuda"):
-                torch.cuda.synchronize()
-            checkpoint_fn("native_query_prefill")
-        if latent_steps and update == "pause":
-            pause = reader.model.get_input_embeddings()(ids[:, -1:])
-        for _ in range(latent_steps):
-            h = out.last_hidden_state[:, -1:, :]
-            if update != "feedback":
-                emb = pause
-            elif transition is None:
-                emb = h  # identity feedback: no added host sync
-            else:
-                # Expected metadata taken BEFORE T runs: an in-place reshape of h cannot defeat the check.
-                exp_shape, exp_dtype, exp_device = tuple(h.shape), h.dtype, h.device
-                emb = transition(h)
-                if not isinstance(emb, torch.Tensor):
-                    raise TypeError(f"transition must return a torch.Tensor, got {type(emb).__name__}")
-                if tuple(emb.shape) != exp_shape or emb.device != exp_device or emb.dtype != exp_dtype:
-                    raise ValueError(f"transition output {tuple(emb.shape)} {emb.dtype} on {emb.device} must match "
-                                     f"h {exp_shape} {exp_dtype} on {exp_device}")
-                if not bool(torch.isfinite(emb).all().item()):
-                    raise ValueError("transition output must be finite")
-            out = forward(
-                inputs_embeds=emb,
-                attention_mask=None,  # unpadded 1-token cached step: no all-ones mask (no host sync)
-                position_ids=torch.tensor([[pos_end]], dtype=torch.long, device=reader.device),
-                cache_position=torch.tensor([cache_len], dtype=torch.long, device=reader.device),
-                past_key_values=out.past_key_values,
-                use_cache=True,
-            )
-            cache_len += 1
-            pos_end += 1
-            if checkpoint_fn is not None:
-                checkpoint_fn("native_latent_step")
+        out, cache_len, pos_end = _query_forward(
+            reader, bank, ids, forward, pos_base=pos_base, latent_steps=latent_steps,
+            update=update, transition=transition, checkpoint_fn=checkpoint_fn)
         first = reader.model.lm_head(out.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
         decode_args = (out.past_key_values, first, pos_end, max_new_tokens, decode_chunk,
                        checkpoint_fn, "native_free_decode")
