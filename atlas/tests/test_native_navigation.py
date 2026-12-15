@@ -105,6 +105,16 @@ def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monke
         both = arms["joint_then_centered_both"]
         wins, losses = both["centered_both_wins_losses"]
         assert wins - losses == both["all_complete"] - arms["centered_both"]["all_complete"]
+    first = []
+    sources, cases, changes = panel(first_hops=first, development=True)
+    crossed = replay._replay_panel(sources, cases, changes, first, docs, query, follow, 20,
+                                   ("mixed_bridge",), (8,), attribution=True)[8]["arms"]
+    assert len(crossed) == 9
+    for view, mode in (("CCC", "centered"), ("JJJ", "joint_then_centered")):
+        original = reports[8]["arms"][mode + "_mixed_bridge"]
+        for field in ("opens", "bytes", "all_complete", "complete"):
+            assert crossed[view][field] == original[field]
+    assert crossed["CCC"]["CJC_wins_losses"] == crossed["CJC"]["CCC_wins_losses"][::-1]
 
 
 def test_bridge_postings_keep_exact_tokens_and_large_span_ids():

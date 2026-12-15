@@ -77,8 +77,8 @@ class BridgeIndex:
         self._postings = _Postings(postings, len(self._positions))
         rank._binding.validate()
 
-    def _candidate(self, question, opened, policy):
-        docs = self._rank._rows.documents
+    def _candidate(self, question, opened, policy, *, centered=False):
+        docs = (self._rank._follow if centered else self._rank)._rows.documents
         n = len(self._positions)
         scores = np.ones(n)
         blocked = _phrases(question)
@@ -108,17 +108,30 @@ class BridgeIndex:
         """
         if policy not in self.policies:
             raise ValueError("unknown bridge policy")
+        return self._read(question, ledger, encode_query, encode_followup, policy, stream, stop)
+
+    def _read(self, question, ledger, encode_query, encode_followup, policy, stream, stop,
+              *, views="JJJ"):
+        """Offline controls can swap the lead, bridge and original tail independently.
+
+        C uses the centered rows of the same snapshot. J uses primary rows.
+        The follow-up plan always uses the snapshot's ordinary refinement view.
+        """
         rank = self._rank
+        if len(views) != 3 or set(views) - {"C", "J"} or ("C" in views and rank._follow is None):
+            raise ValueError("expected three supported bridge views")
+        lead_rank = rank._follow if views[0] == "C" else rank
+        tail_rank = rank._follow if views[2] == "C" else rank
         tail = []
 
         def initial(text):
             vector = encode_query(text)
-            order = rank.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
-                              candidate_limit=128)
+            order = tail_rank.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
+                                   candidate_limit=128)
             if ledger.max_calls < 2 or not order:
                 return order
-            pair = rank.plan(vector, max_opens=2, max_bytes=ledger.max_bytes,
-                             candidate_limit=128, discount=1.)
+            pair = lead_rank.plan(vector, max_opens=2, max_bytes=ledger.max_bytes,
+                                  candidate_limit=128, discount=1.)
             if len(pair) < 2:
                 tail.extend(order[2:])
                 return order
@@ -132,7 +145,7 @@ class BridgeIndex:
             updated = (rank._follow or rank).plan(
                 vector, max_opens=ledger.max_calls - ledger.calls, max_bytes=ledger.max_bytes - ledger.bytes_read,
                 candidate_limit=128, exclude=tuple(p for p, _ in opened))
-            lead = () if policy == "probe" else self._candidate(question, opened, policy)
+            lead = () if policy == "probe" else self._candidate(question, opened, policy, centered=views[1] == "C")
             return lead + tuple(p for pair in zip_longest(updated, tail) for p in pair if p is not None)
 
         rank._binding.validate()

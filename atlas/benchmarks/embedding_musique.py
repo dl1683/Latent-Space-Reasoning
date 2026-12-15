@@ -14,6 +14,7 @@ Set plan_discount=.125 to rerank after each proposed read. Compare
 _plan with _static and _plan_capped with _static_capped. Both search
 the entire affordable table, including beyond the original top 16.
 """
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -63,7 +64,7 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
 
 
 def _replay_panel(data, cases, changed, first, encode_documents, encode_query, encode_followup,
-                  projection_rank, policies, budgets):
+                  projection_rank, policies, budgets, *, attribution=False):
     if not budgets or any(type(k) is not int or k not in (6, 8, 16) for k in budgets) or len(set(budgets)) != len(budgets):
         raise ValueError("expected distinct budgets from 6, 8, 16")
     if (not policies or not set(policies) <= {"immediate", "deferred", "second", "both", *BridgeIndex.policies}
@@ -88,11 +89,13 @@ def _replay_panel(data, cases, changed, first, encode_documents, encode_query, e
                 raise RuntimeError("embedding order changed")
             return matrix
 
+        modes = ("joint_then_centered",) if attribution else ("centered", "joint_then_centered")
         ranks = {mode: bind_embeddings(atlas, root / "index", data, reuse, mode=mode,
                                        int8=True, projection_rank=projection_rank)
-                 for mode in ("centered", "joint_then_centered")}
+                 for mode in modes}
         bridges = {mode: BridgeIndex(rank, data) for mode, rank in ranks.items()
-                   if len(callbacks) < len(policies)}
+                   if attribution or len(callbacks) < len(policies)}
+        views = tuple(map("".join, product("CJ", repeat=3))) if attribution else ()
         for question, _ in cases:
             vector = encode_query(question)
             followups = {}
@@ -113,9 +116,12 @@ def _replay_panel(data, cases, changed, first, encode_documents, encode_query, e
                 _, size, calls = receipt
                 for mode, rank in ranks.items():
                     read = rank.evidence_reader(encode, candidate_limit=128)
-                    for policy in policies:
+                    for policy in views or policies:
                         ledger = OpenLedger(paths, calls, size)
-                        if policy in callbacks:
+                        if attribution:
+                            pairs = bridges[mode]._read(question, ledger, encode, encode, "mixed_bridge",
+                                                        False, None, views=policy)
+                        elif policy in callbacks:
                             pairs = read(question, ledger, refine=callbacks[policy], interleave=True)
                         else:
                             pairs = bridges[mode].read(question, ledger, encode, encode, policy=policy)
@@ -124,7 +130,8 @@ def _replay_panel(data, cases, changed, first, encode_documents, encode_query, e
                             intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
                             trace.append((p.source_id, p.byte_start, p.byte_end))
                         row = _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
-                        arms.setdefault(mode + "_" + policy, []).append(row)
+                        name = policy if attribution else mode + "_" + policy
+                        arms.setdefault(name, []).append(row)
     gaps = [i for i, (zero, (_, gold)) in enumerate(zip(_disjoint_supports(data, cases), cases, strict=True))
             if zero and not gold & changed]
     groups = _support_components(cases)
@@ -139,6 +146,17 @@ def _replay_panel(data, cases, changed, first, encode_documents, encode_query, e
         report["support_sensitivity"] = {}
         for name, flags in hits.items():
             report["arms"][name]["gap_questions_complete"] = sum(flags[i] for i in gaps)
+        if attribution:
+            for name in views:
+                comparisons = report["support_sensitivity"][name] = {}
+                for ref in views:
+                    if name != ref:
+                        comparisons[ref] = _support_sensitivity(groups, hits[name], hits[ref])
+                        wins = sum(a and not b for a, b in zip(hits[name], hits[ref], strict=True))
+                        losses = wins - sum(hits[name]) + sum(hits[ref])
+                        report["arms"][name][ref + "_wins_losses"] = [wins, losses]
+            reports[k] = report
+            continue
         for mode in ranks:
             for policy in policies:
                 name = mode + "_" + policy

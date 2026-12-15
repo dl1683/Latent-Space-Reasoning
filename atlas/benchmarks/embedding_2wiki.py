@@ -119,3 +119,24 @@ def replay(path, musique_train, encode_documents, encode_query, encode_followup)
     data, cases, changed = panel(path, musique_train)
     return _replay_panel(data, cases, changed, None, encode_documents, encode_query, encode_followup,
                          512, ("immediate", *BridgeIndex.policies), (6, 8, 16))
+
+
+def replay_attribution(path, musique_train, encode_documents, encode_query, encode_followup):
+    """Cross all eight choices of centered (C) and joint (J) document rows.
+
+    Letters refer to the two leads, the mixed bridge and the original plan
+    tail in that order. CJC changes only the bridge relative to CCC. All
+    arms reuse a centered follow-up planner and pay for their own reads.
+
+    Post-hoc attribution on the same 80 cases at 16 reads yielded 56 for
+    CCC, 59 each for CJC and CCJ (disjoint gains), and 62 each for CJJ
+    and JJJ. Changing the two leads alone gave 55. A separate diagnostic
+    held the centered leads fixed and randomized outgoing phrase rows
+    for both the bridge and tail, retaining the same centered basis.
+    Across 100 permutations, counts for 55 through 59 complete sets
+    were 3, 16, 41, 30 and 10. This control tests link placement on this
+    panel. It does not establish a general advantage over search.
+    """
+    data, cases, changed = panel(path, musique_train)
+    return _replay_panel(data, cases, changed, None, encode_documents, encode_query, encode_followup,
+                         512, ("mixed_bridge",), (6, 8, 16), attribution=True)
