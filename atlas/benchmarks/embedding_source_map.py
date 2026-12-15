@@ -116,7 +116,11 @@ class BinaryRows:
         self.tensor_bytes = self.signs.nbytes + self.codes.nbytes
 
     def scores(self, vector):
-        q = rotate(vector, self.signs).reshape(-1, 8)
+        return self.scores_rotated(rotate(vector, self.signs))
+
+    def scores_rotated(self, vector):
+        """Score a query already in the code basis, e.g. after subtracting a sign row."""
+        q = vector.reshape(-1, 8)
         # Lookup all possible signed dot products for each byte of a document.
         lut = (-q.sum(axis=1))[:, None]
         for col in q.T[::-1]:

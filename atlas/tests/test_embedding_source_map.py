@@ -15,6 +15,7 @@ def test_packed_lookup_matches_unpacked_sign_dot_product():
     np.testing.assert_allclose(np.linalg.norm(rotated, axis=1), np.linalg.norm(rows, axis=1), rtol=1e-5)
     expected = np.where(rotated >= 0, 1., -1.) @ rotate(q, bank.signs)
     np.testing.assert_allclose(bank.scores(q), expected, rtol=1e-5, atol=1e-4)
+    np.testing.assert_array_equal(bank.scores(q), bank.scores_rotated(rotate(q, bank.signs)))
     assert bank.tensor_bytes == 301 * 512 + 4096 * 4
 
 

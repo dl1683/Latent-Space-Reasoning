@@ -34,26 +34,27 @@ complete set requires all labeled sources and at least one newly found
 source. Wins and losses compare whole-question coverage against base.
 Changed supports count as misses. Feasibility uses labels in hindsight.
 
-Recorded runs with a restored map and cached 8B vectors. All 720 base
-read sequences reproduced the previous session. All five outside
+Corrected replay with a restored map and cached 8B vectors. The earlier
+query, residual and wrong arms rotated an already rotated query a second
+time. Use scores_rotated after the single explicit rotation. All 720
+base, lexical and follow traces reproduced exactly. All five outside
 policies proposed zero of the 26 missing source pairs, even before the
-budget check. A separate ID intersection on unchanged labels confirmed
-this. The earlier independent plus links arm also verified none of those
+budget check. The earlier independent plus links arm also verified none of those
 26 pairs. Neither test bounds other query formulations or deeper search.
 
                              Prose /560                    Code /160
                    Outside   Complete   W/L     Bytes     Complete
     Base               0       466      0/0    1465330      151
-    Query            535       457      1/10   1465018      148
-    Residual         530       456      1/11   1469809      148
-    Wrong            533       457      1/10   1467492      148
+    Query            514       454      0/12   1473407      148
+    Residual         524       455      0/11   1475131      148
+    Wrong            515       455      0/11   1471647      148
     Lexical          530       457      1/10   1458874      148
     Follow           519       454      1/13   1477949      148
 
 Outside counts questions with a verified read of an outside source.
 All wins came from changes in which original spans fit. On the 380
-no-direct prose questions base completed 328 and residual completed 324
-(1/5). Do not spend an unconditional slot on these policies.
+no-direct prose questions base completed 328 and residual completed 323
+(0/5). Do not spend an unconditional slot on these policies.
 
 Of 94 prose misses, 51 could fit a subset of initial proposals, 24 lacked
 a source, 14 lacked a span despite all sources being present, one failed
@@ -89,7 +90,7 @@ def proposal(bank, search, vector, question, lead, initial, policy):
         a = np.unpackbits(bank.table.codes[i]).astype(np.float32) * 2 - 1
         a /= np.sqrt(len(a))
         q = q - (q @ a) * a
-    scores = bank.table.scores(q)
+    scores = bank.table.scores_rotated(q)
     ids = np.argsort(-scores, kind="stable")
     return outside((bank.pointers[i] for i in ids), initial)
 

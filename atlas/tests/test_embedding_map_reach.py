@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 
 from atlas.benchmarks.adaptive_discovery import Trace
+from atlas.benchmarks.embedding_implicit import unit
 from atlas.benchmarks.embedding_map_reach import compare, score
 from atlas.benchmarks.embedding_map_session import LocalSearch, MapSession
-from atlas.benchmarks.embedding_source_map import SourceMap, prepare
+from atlas.benchmarks.embedding_source_map import SourceMap, prepare, rotate
 from atlas.engine import Atlas
 
 
@@ -45,6 +46,18 @@ def test_discovery_excludes_even_unscheduled_candidates(tmp_path):
     base = traces["base"]
     assert len(base.initial) > len(base.opened) == 8
     blocked = {s for s, _, _ in base.initial}
+    # Cross-check the optimized lookup against direct, once-rotated dot products.
+    x = np.unpackbits(bank.table.codes, axis=1).astype(np.float32) * 2 - 1
+    x /= np.sqrt(x.shape[1])
+    q = rotate(unit(unit(rows[0]) - bank.center), bank.table.signs)
+    lead = bank._source_pos[base.opened[0][0]]
+    expected = next(p for p in bank.rank(rows[0], k=40) if p.source_id not in blocked)
+    assert traces["query"].opened[4][0] == expected.source_id
+    for name, i in (("residual", lead), ("wrong", (lead + 20) % 40)):
+        scores = x @ (q - (q @ x[i]) * x[i])
+        ids = np.argsort(-scores, kind="stable")
+        expected = next(bank.pointers[j] for j in ids if bank.pointers[j].source_id not in blocked)
+        assert traces[name].opened[4][0] == expected.source_id
     for name, t in traces.items():
         if name == "base":
             continue
