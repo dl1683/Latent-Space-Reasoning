@@ -24,6 +24,17 @@ completion after 1000 independent shuffles of eligible boosts per query.
 All panels were previously inspected. No independent confirmation.
 On embedding_switch seeds 17, 43, 91 the context arm had zero paired
 two-read successes at ranks 512 and 128. Do not rely on it for edits.
+
+Frozen third-group check (issue 6 comment 7732179281). Run replay on
+each tuple from embedding_2wiki.pair_corpora. Same 80 new questions,
+51 feasible and still reachable after the centered first read in both.
+
+    Corpus           plan  residual  context  wins/losses  null >= context
+    Expanded 2400      34        43       45          2/0        64/1000
+    Isolated  800      38        44       46          2/0         4/1000
+
+Only two discordant completions in each comparison. These are repeated
+questions across two corpus sizes, not two independent replications.
 """
 from collections import Counter
 from pathlib import Path
@@ -134,8 +145,10 @@ def replay(data, cases, changed, encode_documents, encode_query, *, draws=1000):
             if len(gold) < 2:
                 raise ValueError("expected multi-source questions")
             lead = orders["plan"][0]
-            if (len(gold) == 2 and not gold & changed and gold <= whole.keys()
-                    and lead.source_id in gold and rank._pointers[whole[lead.source_id]] == lead):
+            feasible = (len(gold) == 2 and not gold & changed and gold <= whole.keys()
+                        and sum(len(data[n]) for n in gold) <= 2048)
+            reachable = feasible and lead.source_id in gold and rank._pointers[whole[lead.source_id]] == lead
+            if reachable:
                 target, = gold - {lead.source_id}
                 null += shuffled == whole[target]
             successes = {}
@@ -146,6 +159,7 @@ def replay(data, cases, changed, encode_documents, encode_query, *, draws=1000):
                 successes[name] = hits == gold
                 row = counts.setdefault(name, Counter())
                 row.update(questions=1, complete=int(hits == gold), supports=len(hits),
+                           feasible=int(feasible), reachable=int(reachable),
                            calls=ledger.calls, bytes=ledger.bytes_read)
             for name, success in successes.items():
                 counts[name].update(wins=int(success and not successes["residual"]),

@@ -98,6 +98,15 @@ def _select(records, previous, questions, count, *, skip=0):
 
 def panel(path, musique_train, *, replication=False):
     """Take the first or second 80 eligible records among 2048 lowest SHA256 IDs."""
+    return _training_panels(path, musique_train, (80 if replication else 0,))[0]
+
+
+def pair_transfer(path, musique_train):
+    """Third group of 80 questions, retaining the first 160 records' exclusions."""
+    return _training_panels(path, musique_train, (160,))[0]
+
+
+def _training_panels(path, musique_train, offsets):
     with path.open("rb") as source:
         if file_digest(source, "sha256").hexdigest() != TRAIN:
             raise ValueError("expected pinned 2Wiki training shard")
@@ -116,7 +125,32 @@ def panel(path, musique_train, *, replication=False):
                 rows.update(zip(keep, chunk.take([i - start for i in keep]).to_pylist(), strict=True))
             start += len(chunk)
     previous, questions, _ = _panel(musique_train, 0, development=True)
-    return _select((rows[i] for i in candidates), previous, questions, 80, skip=80 if replication else 0)
+    return [_select((rows[i] for i in candidates), previous, questions, 80, skip=skip)
+            for skip in offsets]
+
+
+def pair_corpora(path, musique_train):
+    """Return the expanded and isolated panels for issue 6 comment 7732179281.
+
+    Both score just the third group's questions. Batch each group's questions
+    and document spans separately as in embedding_2wiki. Reuse the same frozen
+    vectors in both corpora but refit center, links and basis for each.
+    """
+    panels = _training_panels(path, musique_train, (0, 80, 160))
+    merged, altered = {}, set()
+    seen_titles, seen_bodies, seen_questions = set(), set(), set()
+    for data, cases, changed in panels:
+        parts = [raw.decode().partition("\n") for raw in data.values()]
+        for seen, values in ((seen_titles, (p[0] for p in parts)),
+                             (seen_bodies, (p[2] for p in parts)),
+                             (seen_questions, (q for q, _ in cases))):
+            current = {_normalize(t) for t in values}
+            if seen & current:
+                raise ValueError("overlap across transfer panels")
+            seen.update(current)
+        merged.update(data)
+        altered.update(changed)
+    return (dict(sorted(merged.items())), panels[-1][1], altered), panels[-1]
 
 
 def replay(path, musique_train, encode_documents, encode_query, encode_followup):
