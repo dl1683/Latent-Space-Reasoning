@@ -93,24 +93,40 @@ def run_bank(model, processor, pin, hidden, ids, records, questions, *, before):
                 audits=audits, forwards=calls, traces=traces)
 
 
-def grade_bank(result, pin, ids, records, cases):
-    """Join targets only after collection. Accept in-memory or JSON round-tripped traces."""
+def validate_traces(result, pin, ids, records, questions):
+    """Check the complete trace without support labels."""
     sources = Sources.bind(ids, records)
-    expected = tuple(r["question_sha256"] for _, _, r in cases)
-    if (result["bank"] != pin["bank"] or len(cases) != 2
-            or tuple(result["questions"]) != expected
-            or tuple(sha256(q.encode()).hexdigest() for q, _, _ in cases) != expected
+    if (result["bank"] != pin["bank"] or len(questions) != 2
+            or tuple(result["questions"]) != tuple(sha256(q.encode()).hexdigest() for q in questions)
             or result["forwards"] != sum(sources.images) + 10):
         raise ValueError("misaligned result")
     traces = result["traces"]
     if len(traces) != 24:
         raise ValueError("incomplete traces")
-    rows = []
     for condition in ("hidden", "visible"):
         audit = result["audits"][condition]
         for key, count, limit in (("sdpa", 4, .05), ("drift", 2, .001)):
             if len(audit[key]) != count or not all(0 <= v <= limit for v in audit[key]):
                 raise ValueError("failed capture audit")
+        for arm in ("joint", "isolated"):
+            for suffix in ("", "_forward", "_reverse"):
+                for i in range(2):
+                    pair, cost = traces[f"{condition}/{arm}{suffix}/{i}"]
+                    a, b = (sources.ids.index(s) for s in pair)
+                    if (sources.images[a] or not sources.images[b]
+                            or cost != sources.receipts[a][0] + sources.receipts[b][0]):
+                        raise ValueError("invalid choices or byte count")
+    return traces
+
+
+def grade_bank(result, pin, ids, records, cases):
+    """Join targets only after collection. Accept in-memory or JSON round-tripped traces."""
+    traces = validate_traces(result, pin, ids, records, [q for q, _, _ in cases])
+    expected = tuple(r["question_sha256"] for _, _, r in cases)
+    if tuple(result["questions"]) != expected:
+        raise ValueError("misaligned controls")
+    rows = []
+    for condition in ("hidden", "visible"):
         for i, (_, target, control) in enumerate(cases):
             row = dict(bank=pin["bank"][:6], question=i+1, condition=condition,
                        question_sha256=expected[i], disjoint=int(control["disjoint"]),
@@ -121,10 +137,6 @@ def grade_bank(result, pin, ids, records, cases):
                 for suffix in ("", "_forward", "_reverse"):
                     name = arm + suffix
                     pair, cost = traces[f"{condition}/{name}/{i}"]
-                    a, b = (sources.ids.index(s) for s in pair)
-                    if (sources.images[a] or not sources.images[b]
-                            or cost != sources.receipts[a][0] + sources.receipts[b][0]):
-                        raise ValueError("invalid choices or byte count")
                     choices.append(tuple(pair))
                     text, image = pair[0] == target["text"], pair[1] == target["image"]
                     row[name] = int(text and image)

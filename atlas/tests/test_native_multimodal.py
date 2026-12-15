@@ -273,3 +273,59 @@ def test_terminal_maps_share_capture_and_reuse_across_questions(monkeypatch, tmp
             maps["joint"].rank(bad)
     with pytest.raises(ValueError, match="cancelling"):
         mm.SourceMap.build(bank, reverse, -reverse)
+
+
+def test_resume_only_complete_blind_banks(monkeypatch, tmp_path):
+    from hashlib import sha256
+    import json
+    from atlas.benchmarks import native_multimodal_run as run
+
+    hashes = [sha256(q.encode()).hexdigest() for q in ("one", "two")]
+    cases = [(q, dict(text="t", image="i"), dict(question_sha256=h, disjoint=1,
+              follow=0, linked=1, follow_first=0)) for q, h in zip(("one", "two"), hashes)]
+    pins = [dict(bank=b) for b in ("first", "second")]
+    monkeypatch.setattr(run, "_csv", lambda name: pins)
+    monkeypatch.setattr(run, "panel", lambda *args: [
+        (p, ("t", "i"), (("text", None), ("title", b"img")), cases) for p in pins])
+
+    def reopen(key="run"):
+        return run.Collection(tmp_path, None, None, run_id=key)
+
+    def fixture(i):
+        return dict(bank=pins[i]["bank"], forwards=11, questions=hashes,
+                    audits={c: dict(sdpa=[0]*4, drift=[0]*2) for c in ("hidden", "visible")},
+                    traces={f"{c}/{a}{s}/{q}": [("t", "i"), 7]
+                            for c in ("hidden", "visible") for a in ("joint", "isolated")
+                            for s in ("", "_forward", "_reverse") for q in range(2)})
+
+    run1 = reopen()
+    run1.begin(0)
+    with pytest.raises(ValueError, match="interrupted"):
+        reopen().begin(0)
+    bad = fixture(0)
+    bad["traces"]["hidden/joint/0"][1] = 8
+    with pytest.raises(ValueError, match="byte count"):
+        run1.finish(0, bad, {})
+    run1.finish(0, fixture(0), {})
+    with pytest.raises(ValueError, match="incomplete"):
+        reopen().grade()
+    with pytest.raises(ValueError, match="identity"):
+        reopen("different").next_index()
+    run2 = reopen()
+    assert run2.next_index() == 1
+    with pytest.raises(ValueError, match="unexpected bank"):
+        run2.begin(0)
+    run2.begin(1)
+    run2.finish(1, fixture(1), {})
+    assert len(reopen().grade()) == 8
+    partial = tmp_path / "second.partial"
+    partial.write_text("{")
+    with pytest.raises(ValueError, match="unexpected files"):
+        reopen().grade()
+    partial.unlink()
+    saved = tmp_path / "first.json"
+    body = json.loads(saved.read_text())
+    body["data"]["telemetry"]["changed"] = True
+    saved.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="damaged"):
+        reopen().next_index()

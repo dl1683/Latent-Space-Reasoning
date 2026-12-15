@@ -2172,3 +2172,33 @@ Positive delta means joint alone found both required sources, negative
 means isolated alone succeeded. Compare against visible title baselines
 as operational references since they have access to extra metadata.
 The offline replay and CPU tests supply no 8B retrieval outcomes.
+
+#### Resuming between banks
+
+Use [Collection](native_multimodal_run.py) with a private directory
+on a filesystem supporting hard links. Use one writer, a fresh directory
+per approved pass and a stable run ID including the exact code revision
+and model settings. Keep unrelated files and logs outside the directory.
+
+```python
+collection = Collection(folder, dataset, images, run_id=run_id)
+i = collection.next_index()
+if i < len(collection.jobs):
+    # Only after resource admission for this bank
+    args = collection.begin(i)
+    result = run_bank(model, processor, *args, before=guard)
+    collection.finish(i, result, telemetry)
+```
+
+Reopening verifies the contiguous prefix and returns the next bank.
+Each checkpoint binds both input pins, source order, questions, prompt,
+run ID and donor revision. Checksums detect accidental changes. An
+interruption inside a bank, partial publication or a gap stops automatic
+continuation. Inspect those files before deciding whether any work can
+be repeated. The caller must still release resources on every exit.
+Only call `collection.grade()` after all banks have finished.
+
+An offline plumbing check replayed Linked and Follow through the two
+trace slots, reopened after bank five, and verified all 48 graded rows
+against the prior controls over 576 opens. This used temporary fixture
+metadata and measured no model quality.
