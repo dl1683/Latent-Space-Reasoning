@@ -215,7 +215,11 @@ class NativeWriterTests(unittest.TestCase):
     def test_pointer_pause_reuses_foreign_and_target_slots_without_transition(self):
         self._check_foreign_replay(False, pause=True)
 
-    def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False, pause=False):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_foreign_replay_latent_follow_charges_only_actual_second_calls(self):
+        self._check_foreign_replay(False, adaptive=True)
+
+    def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False, pause=False, adaptive=False):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex
 
@@ -232,14 +236,16 @@ class NativeWriterTests(unittest.TestCase):
         self.gated.prepare_memory.side_effect = [other, matched]
         seen = []
 
-        def panel(path, number, title_last, *, seed_distractors=None):
+        def panel(path, number, title_last, *, seed_distractors=None, development=False, foreign_pool=None):
+            if development:
+                foreign_pool.update(foreign)
             if seed_distractors is not None:
                 seed_distractors.append({"b"})
             return (foreign if number else target), [("ocean", {"a"})], set()
 
         def rank(table, r, g, bank, memory, ids, transition, k):
             self.assertIsNone(bank)
-            self.assertIs(transition, params.transition if len(seen) < 6 else trained_off)
+            self.assertIs(transition, params.transition if adaptive or len(seen) < 6 else trained_off)
             self.assertEqual({p.source_id for p in table.pointers}, set(target))
             seen.append((table, memory, ids))
             return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
@@ -259,7 +265,19 @@ class NativeWriterTests(unittest.TestCase):
                 patch.object(ValueIndex, "readout", readout), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
             report = replay.run(None, session=harness, foreign=True, follow=True, reach=True,
+                                development=adaptive, latent_follow=adaptive, prefix_diagnostics=adaptive,
                                 trained_off=trained_off, step_diagnostics=diagnostics, include_pause=pause)
+        if adaptive:
+            # Only matched supplied a first hit. All shared arms must abstain.
+            ranks = report["reader_cost"]["ranks"]
+            self.assertEqual(ranks["adaptive_matched"]["calls"], 1)
+            self.assertEqual(ranks["adaptive_matched"]["prompt_tokens"], seen[3][2].numel())
+            self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, matched, other, other])
+            self.assertEqual(sum(r["calls"] for r in ranks.values()), 7)
+            self.assertEqual(report["arms"]["shared_matched"]["abstentions"], 1)
+            self.assertEqual(report["arms"]["adaptive_matched"]["all_complete"], 1)
+            self.assertIsNone(harness._worlds.head().payload)
+            return
         if diagnostics:
             self.assertEqual(report["feedback_coverage"].keys(), report["reader_cost"]["ranks"].keys())
             self.assertEqual(sum(c["calls"] for c in report["feedback_coverage"].values()), 8)

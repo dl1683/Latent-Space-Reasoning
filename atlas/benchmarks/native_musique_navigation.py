@@ -23,7 +23,7 @@ from time import perf_counter
 import numpy as np
 
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
-from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, follow_verified, reserved_row
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, follow_verified, read_ranked, reserved_row
 from atlas.chunk import redact_source_bytes_v3, tokenize_generic
 from atlas.engine import Atlas
 
@@ -375,6 +375,10 @@ def _prefix_completion(results, data, cases, changed):
     refs = {}
     for arm in costs:
         controls = ["two_pass"]
+        if arm.startswith(("adaptive_", "shared_")):
+            controls.append(arm.split("_", 1)[1])
+            if arm.startswith("adaptive_"):
+                controls.append(arm.replace("adaptive_", "shared_", 1))
         if "matched" in arm:
             controls.extend(arm.replace("matched", state)
                             for state in ("off", "foreign", "trained_off", "matched_pause"))
@@ -410,6 +414,27 @@ def _read(paths, row, budget=16384):
         trace.append((p.source_id, p.byte_start, p.byte_end))
     if ledger.verified != len({p.unit_id for p in row[:ledger.verified]}):
         raise RuntimeError("duplicate read")
+    return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
+
+
+def _latent_read(paths, index, question, first, follow):
+    """Replay the harness with a previously validated, affordable first pointer."""
+    ledger = OpenLedger(paths, 16, 16384)
+
+    def checked(prompt):
+        ranked = follow(prompt)
+        if ranked is None:
+            raise RuntimeError("expected a pointer sequence, including for abstentions")
+        ranked = tuple(ranked)
+        # Validate even the unused tail, without selecting or reordering it.
+        index.shortlist(None, 16384, None, False, ranked=ranked, max_opens=1)
+        return ranked
+
+    opened = read_ranked(ledger, question, lambda _: first, follow=checked)
+    intervals, trace = {}, []
+    for p, _ in opened:
+        intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+        trace.append((p.source_id, p.byte_start, p.byte_end))
     return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
 
 
@@ -647,6 +672,10 @@ def _reach(paths, index, cases):
 
 
 def _follow_refs(arm):
+    if arm.startswith(("adaptive_", "shared_")):
+        policy, state = arm.split("_", 1)
+        return (state, "shared_" + state, *(policy + "_" + ref for ref in
+                ("off", "foreign", "trained_off", "matched_pause")))
     suffix = "_reserved" if arm.endswith("_reserved") else ""
     return {
         "read_uniform": ("read_matched" + suffix,),
@@ -849,7 +878,8 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         # Intersect outcomes on each question. A feedback gain in both
         # slot-on and slot-off may simply be better generic query encoding.
         pairs = {}
-        for before, after in (("", ""), ("", "_two_pass"), ("read_", ""), ("read_", "_reserved")):
+        for before, after in (("", ""), ("", "_two_pass"), ("read_", ""), ("read_", "_reserved"),
+                              ("adaptive_", ""), ("shared_", "")):
             key = before + "matched" + after
             if key not in successes:
                 continue
@@ -962,7 +992,7 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
         trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False,
-        prefix_diagnostics=False):
+        prefix_diagnostics=False, latent_follow=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -1015,6 +1045,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     two copies of the last prompt embedding. This holds the donor positions
     and corpus table fixed but skips the learned transition projection.
     pause_comparison counts verified complete evidence on the same questions.
+    latent_follow=True (blind development only) reuses each direct ranking.
+    adaptive_* conditions on its own first affordable hit. shared_* holds
+    that hit fixed to the off arm, including off abstentions. Identical
+    seeds within an arm reuse the adaptive receipt and incur no shared
+    rank call. Otherwise each nonempty seed costs a separate private rank
+    if bytes remain. Both policies charge the seed within 16 opens/16 KiB.
     prefix_diagnostics=True (development only) scores complete annotated
     evidence in strict prefixes of actual verified read traces, at five
     paired open/byte caps. first_complete compares exact costs when both
@@ -1029,6 +1065,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     and selecting control documents. Tensor sizes exclude allocator and
     temporary overhead. These timings do not cover end-to-end harness work.
     """
+    if type(latent_follow) is not bool or (latent_follow and (session is None or not development or oracle)):
+        raise ValueError("latent follow requires a reader and blind source-disjoint development")
     if type(prefix_diagnostics) is not bool or (prefix_diagnostics and (not development or oracle)):
         raise ValueError("prefix diagnostics require blind source-disjoint development")
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
@@ -1154,11 +1192,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             seeds = atlas.orient(q, k=16).pointers
             external = {"atlas": seeds}
             if session is not None:
+                common = None
                 for arm in arms:
-                    def rank(prompt, *, after_read=False, arm=arm):
+                    def rank(prompt, *, after_read=False, arm=arm, policy=""):
                         if not measured:
                             return session.rank(prompt, version=version, k=16, use_slots=arm == "matched")
-                        label = ("read_" if after_read else "") + arm
+                        label = ("read_" if after_read else policy) + arm
                         meter = costs["ranks"].setdefault(label, Counter())
                         start = perf_counter()
                         state = arm.removesuffix("_pause")
@@ -1185,6 +1224,17 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                     external[arm] = tuple(ranked)
                     row = index.shortlist(None, 16384, None, False, ranked=external[arm], max_opens=16)
                     results.setdefault(arm, []).append(_read(paths, row))
+                    if latent_follow:
+                        if arm == "off":
+                            common = row[:1]
+                        if common is None:
+                            raise RuntimeError("shared latent replay requires the off ranking first")
+                        adaptive = _latent_read(paths, index, q, row[:1],
+                                                lambda text: rank(text, policy="adaptive_"))
+                        shared = adaptive if row[:1] == common else _latent_read(
+                            paths, index, q, common, lambda text: rank(text, policy="shared_"))
+                        results.setdefault("adaptive_" + arm, []).append(adaptive)
+                        results.setdefault("shared_" + arm, []).append(shared)
                     if follow:
                         results.setdefault("seed_" + arm, []).append(
                             _follow(paths, index, seed, q, lambda _: external[arm], condition=False))

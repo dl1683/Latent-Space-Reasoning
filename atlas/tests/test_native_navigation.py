@@ -670,6 +670,43 @@ def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     assert session.invalidate.call_count == 2
 
 
+def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatch):
+    from unittest.mock import Mock
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"a": b"wharf", "b": b"pier", "c": b"harbor"}
+    cases = [("first", {"a", "b"}), ("second", {"a", "b"}), ("third", {"a", "b"})]
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, set()))
+    session = Mock()
+
+    def load(atlas, directory, sources, *, enable_ranking):
+        a, b, c = sorted(atlas.snapshot.pointers, key=lambda p: p.source_id)
+        # Different first hits, identical first hits, then off abstains.
+        session.rank.side_effect = [(c,), (a,), (a,), (a, b), (b,),
+                                    (a,), (c,), (a,), (b,),
+                                    (), (a,), (b,)]
+        return "version"
+
+    session.load_atlas.side_effect = load
+    opts = dict(session=session, latent_follow=True, development=True, prefix_diagnostics=True)
+    report = replay.run(None, **opts)
+    arms = report["arms"]
+    assert arms["adaptive_matched"]["all_complete"] == 3
+    assert arms["adaptive_matched"]["opens"] == 6
+    assert arms["adaptive_matched"]["bytes"] == 27
+    assert arms["adaptive_matched"]["shared_matched_wins_losses"] == [2, 0]
+    assert arms["shared_matched"]["shared_off_wins_losses"] == [1, 0]
+    assert arms["shared_matched"]["abstentions"] == 1
+    assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["matched"]["left_only"] == 3
+    assert session.rank.call_count == 12
+    prompts = [c.args[0] for c in session.rank.call_args_list]
+    assert prompts[3:5] == ["first\nAlready read passage:\nwharf", "first\nAlready read passage:\nharbor"]
+    for override in ({"session": None}, {"oracle": True}, {"development": False}):
+        with pytest.raises(ValueError, match="latent follow"):
+            replay.run(None, **(opts | override))
+    session.load_atlas.assert_called_once()
+
+
 def test_feedback_coverage_never_unions_two_partial_top_16_lists():
     from atlas.benchmarks.native_musique_navigation import _feedback_coverage, run
 
