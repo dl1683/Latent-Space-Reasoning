@@ -2082,3 +2082,26 @@ gets 147/542 and linked gets 211/542 (67 gains, 3 losses). These
 questions cover 367 tables and can share sources with each other.
 This checks routing only, without verified opens or pixel access on
 the additional inventories. It is exploratory training data.
+
+#### One-bank 8B technical check
+
+At `834a9048`, bank `7298b9` matched all three pinned digests (31 sources,
+10 images, 3,438 tokens). Qwen3-VL-Embedding-8B used NF4 double
+quantization and BF16 compute. Ten single-image passes supplied the
+same visual features and three DeepStack levels to both attention
+masks. Each row below covers 36 decoder layers. The attention column
+is maximum sampled relative L2 error against the float32 reference.
+Drift compares the first record's retained rows and pooled terminal
+across masks, where causal attention has no earlier record to use.
+
+| Order | Joint attention error | Isolated attention error | Maximum drift |
+| --- | ---: | ---: | ---: |
+| Forward | 0.002695 | 0.002933 | 0 |
+| Reverse | 0.002854 | 0.003146 | 0 |
+
+Both orders passed the 0.05 sampled error and 0.001 drift limits.
+Capture took 127.8 seconds including pacing and readmission, excluding
+model load. Peak sampled GPU use was 5,762 MiB at a peak temperature
+of 65 °C across six bursts. The GPU lease returned to idle.
+No query was encoded. This checks the capture path only. A quality
+test still needs identical queries and read budgets across masks.
