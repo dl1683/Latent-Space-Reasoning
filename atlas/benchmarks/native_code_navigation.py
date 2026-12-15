@@ -4,9 +4,15 @@ Use the first docstring line as a known entry point. Find a call and the
 definition of its imported helper within eight verified opens. Static labels
 only (no runtime resolution). Queries overlap source text, cases share helpers,
 and this is exploratory development data, not an independent quality gate.
-AST is only for grading and case selection. No donor, trained reader or sealed
-data. Dense Gram matrix is for this fixed corpus only.
+Use --mask-docstrings to remove all function docstrings before building the
+index or opening evidence. AST is used for the fixture and grading only.
+No donor, trained reader or sealed data. Dense Gram matrix is for this fixed
+corpus only. Compare rank256_first_other to tfidf_first_other to isolate
+projection under identical adaptive search. Storage counts cover the numeric
+arrays for the first ranking only, excluding shared IDF, vocabulary, metadata,
+second-stage BM25 and the separately evaluated graph.
 """
+import argparse
 import ast
 from collections import Counter
 import hashlib
@@ -69,8 +75,33 @@ def _cases(data):
                 yield query, span(f, symbol, symbol.id), exports[key]
 
 
-def run(directory):
+def _mask_docstrings(raw):
+    """Replace complete function docstring expressions without moving any byte labels."""
+    result = bytearray(raw)
+    offsets = np.cumsum([0, *map(len, raw.splitlines(keepends=True))])
+    for fn in ast.walk(ast.parse(raw)):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and ast.get_docstring(fn) is not None:
+            node = fn.body[0]
+            start = offsets[node.lineno - 1] + node.col_offset
+            end = offsets[node.end_lineno - 1] + node.end_col_offset
+            result[start:end] = bytes(c if c in (10, 13) else 32 for c in raw[start:end])
+    return bytes(result)
+
+
+def run(directory, *, mask_docstrings=False):
     data = _public_files()
+    cases = list(_cases(data))
+    if mask_docstrings:
+        masked = {path: _mask_docstrings(raw) for path, raw in data.items()}
+        if any(len(raw) != len(masked[path]) for path, raw in data.items()):
+            raise ValueError("masking moved source offsets")
+        for _, call, definition in cases:
+            for path, start, end in (call, definition):
+                if masked[path][start:end] != data[path][start:end]:
+                    raise ValueError("masking altered a target")
+        data = masked
+    normalized = [" ".join(raw.decode().casefold().split()) for raw in data.values()]
+    verbatim = sum(any(" ".join(q.casefold().split()) in doc for doc in normalized) for q, _, _ in cases)
     paths = {f: directory / f for f in data}
     for f, path in paths.items():
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -101,7 +132,11 @@ def run(directory):
     tf.data = (1 + np.log(x.data)) * idf[x.indices]
     tf = sparse.diags(1 / np.maximum(np.sqrt(tf.multiply(tf).sum(1).A1), 1e-9)) @ tf
     _, u = np.linalg.eigh((tf @ tf.T).toarray())
-    basis = u[:, -256:]
+    # Compile query and span factors before seeing any query. No full-corpus
+    # score vector is needed as input to the rank-256 route at serving time.
+    basis = u[:, -256:].copy()
+    terms = tf.T @ basis
+    del u
     # Sparse bridge via terms occurring in multiple files, downweight broad terms.
     incidence = x.sign()
     files = sparse.csr_matrix((np.ones(n), (np.unique(sources, return_inverse=True)[1], np.arange(n))))
@@ -121,16 +156,23 @@ def run(directory):
         return np.argsort(-scores, kind="stable")
 
     results = []
-    cases = list(_cases(data))
+    unreachable = 0
     for q, call, definition in cases:
+        if any(not any(p.source_id == f and p.byte_start <= start and end <= p.byte_end for p in pointers)
+               for f, start, end in (call, definition)):
+            unreachable += 1
         words = vector(q)
         first = rank(bm @ words)
         seeded = [index[p.unit_id] for p in atlas.orient(q, k=8).pointers]
-        latent = rank(basis @ (basis.T @ (tf @ (idf * words))))
+        weighted = idf * words
+        full = rank(tf @ weighted)
+        latent = rank(basis @ (terms.T @ weighted))
+        direct = {"bm25": first, "atlas": seeded, "rank256": latent, "tfidf": full}
         row = {}
         for arm in ("bm25", "atlas", "rank256", "iter", "iter_other", "atlas_other",
                     "atlas_first_other", "links", "first_link", "shuffled", "rank256_link", "bm25_link",
-                    "rank256_other", "rank256_first_other", "rank256_shuffled", "bm25_first_other"):
+                    "rank256_other", "rank256_first_other", "rank256_shuffled", "bm25_first_other",
+                    "tfidf", "tfidf_first_other", "tfidf_link"):
             ledger = OpenLedger(paths, 8, 8 * 65536)
             opened = {}
 
@@ -146,11 +188,11 @@ def run(directory):
                     if len(opened) == k:
                         break
 
-            if arm in ("bm25", "atlas", "rank256"):
-                take({"bm25": first, "atlas": seeded, "rank256": latent}[arm], 8)
+            if arm in direct:
+                take(direct[arm], 8)
             else:
-                initial = first if arm.startswith(("iter", "bm25_")) else seeded
-                take(latent if arm.startswith("rank256_") else initial, 4)
+                initial = direct.get(arm.split("_")[0], first if arm.startswith("iter") else seeded)
+                take(initial, 4)
                 single = arm.endswith(("_link", "_first_other")) or arm == "rank256_shuffled"
                 anchors = list(opened)[:1 if single else 4]
                 if arm == "links" or arm.endswith(("_link", "shuffled")):
@@ -171,11 +213,18 @@ def run(directory):
             a, b = hit(call), hit(definition)
             row[arm] = [int(a), int(b), int(a and b), ledger.bytes_read]
         results.append(row)
+
     def paired(left, right):
         diffs = Counter(r[left][2] - r[right][2] for r in results)
         return {"wins": diffs[1], "losses": diffs[-1], "ties": diffs[0]}
 
     return dict(revision=REV, spans=n, cases=len(results), definitions=len({d for _, _, d in cases}),
+                mask_docstrings=mask_docstrings, verbatim_queries=verbatim, unreachable=unreachable,
+                caller_files=len({c[0] for _, c, _ in cases}),
+                factor_bytes=basis.nbytes + terms.nbytes,
+                tfidf_bytes=tf.data.nbytes + tf.indices.nbytes + tf.indptr.nbytes,
+                projection_vs_full={suffix or "direct": paired("rank256" + suffix, "tfidf" + suffix)
+                                    for suffix in ("", "_first_other", "_link")},
                 rank256_first_other_vs={arm: paired("rank256_first_other", arm)
                                         for arm in ("bm25_first_other", "atlas_first_other", "rank256")},
                 first_link_vs={arm: paired("first_link", arm) for arm in ("atlas", "atlas_other", "rank256_link")},
@@ -186,5 +235,8 @@ def run(directory):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mask-docstrings", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        print(json.dumps(run(Path(temp)), indent=2))
+        print(json.dumps(run(Path(temp), mask_docstrings=args.mask_docstrings), indent=2))
