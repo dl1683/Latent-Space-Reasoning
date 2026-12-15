@@ -35,15 +35,22 @@ def facets(query_rows, span_rows):
     return np.stack(result)
 
 
-def selector(request, pointers, scores, *, mode="repeat"):
+def selector(request, pointers, scores, *, mode="repeat", second=None):
     """Use with request.navigate; keep its original lead, set and budgets.
 
     `pointers` and `scores` describe the complete scheduled candidate set
     (additional rows are harmless). Bind rows to exact generation pointers.
     The coverage state advances only on verified opens. Once and repeat
     agree on their first selection; static is unconditioned MaxSim.
-    No labels, decoded candidate text, or further query encoding are used.
+    Supply the same deterministic native_second callback to all arms to
+    hold the first two reads fixed across representations. None returned
+    by that callback keeps the scheduled second. Once still conditions
+    only on the lead. Repeat sees both verified reads at choice three.
+    Facet scoring uses no labels, decoded text or further query encoding.
+    The optional callback receives the verified lead including its bytes.
     """
+    if second is not None and not callable(second):
+        raise TypeError("expected a second-read callback")
     if mode not in ("static", "once", "repeat"):
         raise ValueError("unknown update mode")
     pointers = tuple(pointers)
@@ -78,6 +85,12 @@ def selector(request, pointers, scores, *, mode="repeat"):
             update = current if mode == "repeat" else current[:1]
             covered = a[[positions[p] for p in update]].max(axis=0)
         prefix = current
+        if second is not None and len(current) == 1:
+            winner = second(question, opened[0], choices)
+            binding.validate()
+            if winner is not None and winner not in choices:
+                raise ValueError("second read outside scheduled choices")
+            return choices[0] if winner is None else winner
         # Exact marginal of sum of per-facet maximum over the selected set.
         gain = np.maximum(a[[positions[p] for p in choices]] - covered, 0.).sum(axis=1)
         binding.validate()

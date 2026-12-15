@@ -146,6 +146,30 @@ def test_facet_selector_on_verified_session_matches_first_two_reads(tmp_path):
         assert not list(stream) and ledger.bytes_read == request.describe()["planned_bytes"]
     with pytest.raises(ValueError, match="incomplete"):
         selector(request, scheduled[:-1], scores[:-1])
+    calls = []
+
+    def second(question, lead, choices):
+        assert question == request.question and lead == (scheduled[0], data[scheduled[0].source_id])
+        calls.append(lead[0])
+        return choices[1]
+
+    for mode, order in (("once", [0, 2, 1, 3]), ("repeat", [0, 2, 3, 1])):
+        choose = selector(request, scheduled, scores, mode=mode, second=second)
+        pairs = request.navigate(OpenLedger(paths, 4, 128), choose)
+        assert [p for p, _ in pairs] == [scheduled[i] for i in order]
+    assert calls == [scheduled[0]] * 2
+    choose = selector(request, scheduled, scores, second=lambda *_: scheduled[0])
+    with pytest.raises(ValueError, match="outside scheduled"):
+        request.navigate(OpenLedger(paths, 4, 128), choose)
+    from atlas.benchmarks.embedding_hybrid_second import selector as linked
+
+    control = linked(bank, rows[0], request)
+    expected = control(request.question, (scheduled[0], data[scheduled[0].source_id]),
+                       tuple(scheduled[1:])) or scheduled[1]
+    for mode in ("static", "once", "repeat"):
+        choose = selector(request, scheduled, scores, mode=mode, second=control)
+        pairs = request.navigate(OpenLedger(paths, 4, 128), choose)
+        assert [p for p, _ in pairs][:2] == [scheduled[0], expected]
     choose = selector(request, scheduled, scores)
     stream = request.navigate(OpenLedger(paths, 4, 128), choose, stream=True)
     next(stream)

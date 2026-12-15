@@ -151,6 +151,70 @@ separately. To reach sources outside the original set use request.record
 with replan instead. The example selector is a lexical control tested
 on UTF-8 text. It makes no model calls.
 
+### Compare readers after the same two verified reads
+
+Pass the same deterministic second-read callback to every facet reader.
+Retain the original query vector from planning. Bind content-token rows
+to exact pointers for this generation. Pooled 8B vectors cannot supply
+these rows. Use a fresh selector and ledger per run.
+
+```python
+from atlas.benchmarks.embedding_hybrid_second import selector as linked
+from atlas.benchmarks.native_facet_navigation import facets, selector
+
+second = linked(bank, query_vector, request, policy="linked_residual")
+scores = facets(query_rows, [span_rows[p] for p in pointers])
+choose = selector(request, pointers, scores, mode="repeat", second=second)
+pairs = request.navigate(OpenLedger(paths, 8, 3072), choose)
+trace = [(p.source_id, p.byte_start, p.byte_end) for p, _ in pairs]
+```
+
+From choice three, static scores ignore the prefix, once uses only the
+lead and repeat updates from every verified span. Omitting `second` lets
+facets choose read two as before. The callback integration was tested
+with synthetic token values. Token-level retrieval quality is untested.
+
+### How much can reordering still recover?
+
+Use the 720 TRAIN requests and verified traces from
+[compare_second](embedding_support_groups.py). Take the linked_residual
+order as the reference, preserving its first two reads. Run offline
+after collecting all traces, with the same labels and changed set from
+training_inputs. Supply a challenger's ordered intervals for paired
+wins and losses, or omit the challenger for the ceiling alone.
+
+```python
+from atlas.benchmarks.embedding_tail_ceiling import audit
+
+report = audit(labels, linked_traces, changed, challenger=facet_traces, fixed=2)
+```
+
+The audit checks the same prefix and full interval set for each pair.
+At each cap it counts first complete prefixes under both limits and
+enumerates every subset of remaining support intervals for an exact
+hindsight ceiling. Positive byte costs let us omit distractors after
+the fixed prefix. Changed and missing supports remain in the denominator.
+Each ceiling can use a different optimal order. This is offline analysis
+of full-plan prefixes, with no replanning under the smaller cap.
+
+| Calls / bytes | Prose /560 actual → ceiling | No direct link /380 | Direct link /180 | Code /160 |
+|---|---:|---:|---:|---:|
+| 3 / 1536 | 318 → 353 | 261 → 291 | 57 → 62 | 139 → 151 |
+| 4 / 2048 | 390 → 433 | 297 → 320 | 93 → 113 | 142 → 151 |
+| 4 / 3072 | 413 → 459 | 305 → 328 | 108 → 131 | 142 → 151 |
+| 8 / 3072 | 466 → 466 | 328 → 328 | 138 → 138 | 151 → 151 |
+
+The no-direct group excludes cases with a heading link between required
+sources. At three reads and 1536 bytes it accounts for 30 of 35 possible
+additional completions. At full budget the 94 prose misses require a
+change beyond reordering.
+
+As a separate paired check, use the once and repeat traces from
+[lexical navigation](embedding_verified_navigation.py), which share their
+own first two reads. At four calls and 2048 bytes repeat gained 40 and
+lost 24 on prose (338 → 354). At four calls and 1536 bytes it gained
+and lost 25 (293 → 293). Report byte limits alongside read counts.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each
