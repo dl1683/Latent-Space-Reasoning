@@ -37,6 +37,14 @@ For direct latent ranking at any positive open budget, load with
 enable_ranking=True alone and use session.evidence_reader(version=version,
 strategy="latent"). Each question needs its own ledger.
 
+For a recurrent session with reuse_writer_prefix=True and enable_ranking=True,
+the harness can retain private checkpoints across restarts. Store the receipt
+separately in trusted storage. See native_checkpoint for the trust contract::
+
+    blob, receipt = session.export_checkpoint(version=version, runtime_sha256=runtime)
+    version = fresh.restore_checkpoint(atlas, index_dir, sources, blob,
+                                       receipt=receipt, runtime_sha256=runtime)
+
 For one combined text and pointer read from that same loaded version::
 
     answer = session.ask(question, version=version, rank_k=16)
@@ -692,8 +700,45 @@ class NativeSession:
         return self._load(documents, None)
 
     @torch.no_grad()
-    def _load(self, documents, binding, *, ranking_names=None):
+    def export_checkpoint(self, *, version: str, runtime_sha256: str):
+        """Return private bytes and a receipt bound to a caller-attested frozen runtime."""
+        from atlas.benchmarks.native_checkpoint import encode
+
+        with self._device:
+            self._check()
+            pin = self._worlds.head()
+            world = pin.payload
+            if world is None or world.version != version:
+                raise RuntimeError("corpus retired before export")
+            if not self._reuse or not world.value_windows or world.binding is None:
+                raise ValueError("expected ranked recurrent writer checkpoints")
+            world.binding.validate()
+            if world.writer_stamp != self._writer_stamp():
+                raise RuntimeError("writer changed since load")
+            result = encode(world, runtime_sha256)
+            world.binding.validate()
+            if self._worlds.head() is not pin or self._worlds.is_fenced or world.writer_stamp != self._writer_stamp():
+                raise RuntimeError("corpus or writer changed during export")
+            return result
+
+    def restore_checkpoint(self, atlas, index_dir, sources, blob, *, receipt, runtime_sha256, enable_follow=False):
+        """Restore into an empty session. Recheck sources, token IDs and span boundaries.
+
+        Supply an independently trusted receipt and the current runtime digest.
+        Reject any miss without running the donor. A successful restore gets
+        a new local version and supports incremental edits as usual.
+        """
+        if not self._reuse or self._worlds.head().payload is not None:
+            raise ValueError("expected an empty session with reuse_writer_prefix=True")
+        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
+        return self._load([data.decode("utf-8") for data in checked.values()], binding,
+                          ranking_names=tuple(checked), restore=(blob, receipt, runtime_sha256))
+
+    @torch.no_grad()
+    def _load(self, documents, binding, *, ranking_names=None, restore=None):
         old = self._worlds.head()
+        if restore is not None and old.payload is not None:
+            raise RuntimeError("concurrent corpus replacement")
         empty = Pin(old.epoch, old.version + 1, None)
         if not self._worlds.publish(old, empty):
             raise RuntimeError("concurrent corpus replacement")
@@ -725,6 +770,13 @@ class NativeSession:
             if previous_stamp != stamp:
                 previous = ()
                 previous_docs = ()
+            if restore is not None:
+                from atlas.benchmarks.native_checkpoint import decode
+
+                blob, receipt, runtime = restore
+                previous, old_values = decode(blob, receipt, binding.digest, runtime,
+                                              (1, p.seeds.shape[1], self._gated.d_atlas),
+                                              reader.n_kv_heads * reader.head_dim)
             start = perf_counter()
             metadata = ()
             cut = skipped_docs = 0
@@ -780,6 +832,8 @@ class NativeSession:
                         reused += 1
                         skipped += window.shape[1]
                         continue
+                    if restore is not None:
+                        raise ValueError("checkpoint window or pointer coverage mismatch")
                     # Even if later windows match, their incoming state changed.
                     previous = ()
                     if reused and slots is None:
@@ -802,6 +856,8 @@ class NativeSession:
                     bank = None
                 if self._reuse:
                     checkpoints.append((digest, slots.detach().to("cpu", copy=True)))
+            if restore is not None and reused != len(previous):
+                raise ValueError("unused checkpoint windows")
             if slots is None and reused:
                 slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
             if self._writer_stamp() != stamp:

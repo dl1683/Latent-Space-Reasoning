@@ -2182,6 +2182,42 @@ class NativeWriterTests(unittest.TestCase):
             atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
             first = compare()
             self.assertGreater(first.writes, 4)
+            reader.n_kv_heads, reader.head_dim = 8, 128
+            runtime = "a" * 64
+            blob, receipt = live.export_checkpoint(version=first.version, runtime_sha256=runtime)
+            restarted = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
+            calls.clear()
+            def resume(payload=blob, digest=runtime, target=restarted):
+                return target.restore_checkpoint(atlas, directory, data, payload,
+                                                 receipt=receipt, runtime_sha256=digest)
+
+            with self.assertRaisesRegex(ValueError, "trusted receipt"):
+                resume(blob[:-1] + bytes([blob[-1] ^ 1]))
+            with self.assertRaisesRegex(ValueError, "trusted receipt"):
+                resume(digest="b" * 64)
+            different = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True,
+                                               **(opts | {"max_total_tokens": 120}))
+            with self.assertRaisesRegex(ValueError, "window"):
+                resume(target=different)
+            self.assertIsNone(different._worlds.head().payload)
+            self.assertIsNone(restarted._worlds.head().payload)
+            reloaded = Atlas.load(directory, atlas.encoder)
+            independent = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
+            independent.restore_checkpoint(reloaded, directory, data, blob, receipt=receipt, runtime_sha256=runtime)
+            self.assertEqual(independent._worlds.head().payload.reused, first.writes)
+            version = resume()
+            self.assertNotEqual(first.version, version)
+            self.assertEqual(calls, [])
+            restored = restarted._worlds.head().payload
+            self.assertEqual((restored.writes, restored.reused), (0, first.writes))
+            self.assertTrue(torch.equal(restored.memory.global_slots, first.memory.global_slots))
+            self.assertEqual(restored.binding.value_index.pointers, first.binding.value_index.pointers)
+            for key in ("center", "rows"):
+                self.assertTrue(torch.equal(getattr(restored.binding.value_index, key),
+                                            getattr(first.binding.value_index, key)))
+            with self.assertRaisesRegex(ValueError, "empty session"):
+                resume()
+            live = restarted
             self.assertEqual(compare().writes, 0)
             # Miss on altered pooling boundaries even with identical IDs.
             restore = session.ValueBuilder.restore
@@ -2194,6 +2230,11 @@ class NativeWriterTests(unittest.TestCase):
                 self.assertEqual(compare().reused, 0)
             data["c"] = b" harbor" * 80 + b" city" * 20
             atlas.maintain(add_or_edit_sources=[("c", data["c"])], persist_dir=directory)
+            with self.assertRaisesRegex(ValueError, "trusted receipt"):
+                resume(target=different)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                independent.export_checkpoint(version=independent._worlds.head().payload.version,
+                                              runtime_sha256=runtime)
             edited = compare()
             self.assertGreater(edited.reused, 2)
             self.assertGreater(edited.writes, 0)
