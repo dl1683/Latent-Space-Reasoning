@@ -176,10 +176,10 @@ class NativeWriterTests(unittest.TestCase):
         self.gated.prepare_memory.side_effect = [object(), object()]
         generate.return_value = {"text": "answer", "stop_reason": "stop_id"}
 
-        def run(other):
+        def run(other, **controls):
             return native.generate_memory_controls(
                 self.reader, self.gated, self.bank, prompts, version="current",
-                matched=matched, swapped=other, transition=transition, max_new_tokens=48)
+                matched=matched, swapped=other, transition=transition, max_new_tokens=48, **controls)
 
         with self.assertRaisesRegex(ValueError, "comparable"):
             run(swapped[:, :-1])
@@ -203,6 +203,20 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual([r["case"] for r in rows[arm]], list(prompts))
         self.gated.prepare_memory.side_effect = [object(), object()]
         self.assertTrue(run(matched.clone())["identical_slots"])
+        generate.reset_mock()
+        with self.assertRaisesRegex(ValueError, "both reset and stale"):
+            run(swapped, reset=matched)
+        generate.assert_not_called()
+        snapshots = [object() for _ in range(4)]
+        self.gated.prepare_memory.side_effect = snapshots
+        rows = run(swapped, reset=matched.clone(), stale=matched * 2)
+        self.assertTrue(rows["identical_reset"])
+        self.assertFalse(rows["identical_stale"])
+        for i, arm in enumerate(("off", "matched", "swapped", "reset", "stale")):
+            self.assertEqual([r["case"] for r in rows[arm]], list(prompts))
+            for call in generate.call_args_list[i::5]:
+                self.assertIs(call.args[1], self.bank)
+                self.assertIs(call.kwargs["memory"], None if not i else snapshots[i - 1])
 
     def test_initial_and_revision_use_separate_forks(self):
         def record(**kw):
