@@ -524,6 +524,71 @@ operator checks only. The developer must validate the admitted backend
 and evaluate evidence quality separately. Passing sampled rows cannot
 establish correctness at every token or head.
 
+### Fresh development comparison for independent review
+
+[Panel construction](native_facet_panel.py) uses the pinned public TRAIN
+files in embedding_2wiki. Continue the same normalized title, body and
+question exclusions after 480 2Wiki cases. Select by size, unchanged
+sources and support structure before scoring. Use separate indexes per
+20-source corpus. Each corpus has two questions. The 16 corpora have
+320 distinct source IDs and 1452 to 2628 framed tokens each. Serialize
+one full chat record per active span, in source ID and byte order.
+An isolated record cannot see other spans of the same source either.
+
+The four-source stratum has 16 questions, all with direct heading links.
+The two-source stratum has 16 without direct heading links, including
+six with external incoming links. The two factors are confounded.
+Report the strata separately and retain all failures. Checking the
+shortest set of active spans covering all labeled sentences showed
+11/16 and 16/16 could fit the four-call 2048-byte cap respectively.
+Three calls cannot cover four distinct sources. These are hindsight
+ceilings, with no neural or retrieval quality measurement.
+
+For a separately admitted run use the exact 8B NF4 recipe and the
+guarded capture above. The independent callback must use the same
+donor, tokenizer, instructions and guard before every forward. Encode
+records individually with positions starting at zero. Return the
+normalized final token and content-only rows as CPU float32 NumPy
+arrays, preserving input order. Use the same precision for retained
+joint and isolated rows. Do not provide labels to either callback.
+
+```python
+from atlas.benchmarks.native_facet_panel import panels
+from atlas.benchmarks.native_facet_reads import evaluate
+from atlas.benchmarks.embedding_sentence_audit import annotations
+from atlas.benchmarks.embedding_hybrid_controls import assess
+
+for unlinked in (False, True):
+    cases, traces = [], {3: [], 4: []}
+    for data, batch, digest in panels(wiki, musique, tokenizer, unlinked=unlinked):
+        rows, errors = evaluate(data, [q for q, _ in batch], tokenizer, independent, capture)
+        cases.extend(batch)
+        for k in traces:
+            traces[k].extend(rows[k])
+    labels = annotations(wiki, cases)
+    for k, rows in traces.items():
+        print(assess(labels, rows, set(), prefix=k))
+```
+
+The [adaptive replay](native_facet_reads.py) freezes the first two
+verified reads from linked residual. Each facet arm promotes at most
+one affordable span from the entire active corpus by marginal query
+token coverage, then resumes the linked plan with displacement charged.
+Once conditions on the first read. Repeat conditions on both. Wrong
+shifts the joint table by half its rows. The joint and separate arms
+average forward and reverse order scores before selection. Inspect
+each order and independent encoding separately. The two questions
+reuse all four capture tables, with no query access to other questions.
+
+Primary endpoint is complete verified sentence support at 4/2048.
+At 3/1536 report sentence coverage, bytes and complete support when
+possible. Report paired wins and losses, unlabeled bytes, actual storage,
+time and all four sampled attention errors. Stop pursuing this rule if
+joint fails to beat isolated or repeated coverage fails to beat once
+and linked on the primary endpoint. A tie on saturated cases is
+inconclusive. These are small development panels, with two correlated
+questions per corpus. This protocol does not authorize a model launch.
+
 ### Compare readers after the same two verified reads
 
 Pass the same deterministic second-read callback to every facet reader.
