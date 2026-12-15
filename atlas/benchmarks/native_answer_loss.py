@@ -326,7 +326,7 @@ def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
         raise ValueError("parity requires eval mode")
     if raw.bank is not None or cached.bank is None or not raw.cases or len(raw.cases) != len(cached.cases):
         raise ValueError("expected paired full replay and cached cases")
-    params = {k: p for k, p in transition.named_parameters() if p.requires_grad}
+    params = {"transition." + k: p for k, p in transition.named_parameters() if p.requires_grad}
     if not params:
         raise ValueError("expected a differentiable transition")
     prefix_len = _prefix_length(reader, gated, cached.bank)
@@ -335,31 +335,67 @@ def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
                 or not torch.equal(prompt[:, prefix_len:], suffix) or not torch.equal(labels, target)):
             raise ValueError("raw/cache input mismatch")
 
-    def run(bank, query, labels):
-        result = answer_loss(reader, gated, bank, None, query, labels, transition)
+    return _compare_answer_passes(reader, gated, raw, cached, transition, params,
+                                  logits_tol, grad_tol, slots=None)
+
+
+def check_answer_parity(reader: NativeKvReader, gated: GatedLatentReader,
+                        cached: WorldBatch, slots: Tensor, transition: torch.nn.Module, *,
+                        logits_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+    """Check chunked answer training against serial teacher forcing on identical IDs.
+
+    Rebuild private caches from C for both paths. Compare logits through the
+    supervised EOS and gradients into G, T and all trainable reader adapters.
+    Test a private G leaf at the supplied precision, independent of writer history.
+    This does not test greedy generation, stop handling or writer gradients.
+    """
+    if gated.training or reader.model.training or transition.training:
+        raise ValueError("parity requires eval mode")
+    if not cached.cases or not _prefix_length(reader, gated, cached.bank):
+        raise ValueError("expected labeled cached cases")
+    if not any(target.shape[1] > 1 for _, target in cached.cases):
+        raise ValueError("serial parity requires an answer before EOS")
+    params = {"transition." + k: p for k, p in transition.named_parameters() if p.requires_grad}
+    if not params:
+        raise ValueError("expected a differentiable transition")
+    params.update({"adapter." + k: p for k, p in gated.adapters.named_parameters() if p.requires_grad})
+    leaf = slots.detach().clone().requires_grad_(True)
+    params["slots"] = leaf
+    return _compare_answer_passes(reader, gated, cached, cached, transition, params,
+                                  logits_tol, grad_tol, slots=leaf)
+
+
+def _compare_answer_passes(reader, gated, reference, candidate, transition, params,
+                           logits_tol, grad_tol, *, slots):
+    def run(bank, case, serial):
+        result = answer_loss(reader, gated, bank, slots, *case, transition, serial=serial)
         grads = torch.autograd.grad(result.loss, tuple(params.values()))
         return (result.logits.detach().cpu(), *(g.detach().cpu() for g in grads))
 
     maxima = {}
-    raw_signal = cached_signal = False
+    signals = {"transition": [False, False]}
+    if slots is not None:
+        signals["slots"] = [False, False]
     names = ["logits", *("gradient." + name for name in params)]
-    for i, ((prompt, labels), (suffix, target)) in enumerate(zip(raw.cases, cached.cases)):
-        expected = run(None, prompt, labels)
-        actual = run(cached.bank, suffix, target)
+    for i, (left, right) in enumerate(zip(reference.cases, candidate.cases, strict=True)):
+        expected = run(reference.bank, left, slots is not None)
+        actual = run(candidate.bank, right, False)
         for name, x, ref in zip(names, actual, expected, strict=True):
             if not torch.isfinite(x).all() or not torch.isfinite(ref).all():
                 raise FloatingPointError(f"case {i}: nonfinite {name}")
             atol, rtol = logits_tol if name == "logits" else grad_tol
             torch.testing.assert_close(x, ref, atol=atol, rtol=rtol,
                                        msg=lambda msg: f"case {i}: {name}: {msg}")
-            if name != "logits":
-                raw_signal |= bool(torch.any(ref))
-                cached_signal |= bool(torch.any(x))
+            if name != "logits" and not name.startswith("gradient.adapter."):
+                group = "slots" if name == "gradient.slots" else "transition"
+                signals[group][0] |= bool(torch.any(ref))
+                signals[group][1] |= bool(torch.any(x))
             maxima[name] = max(maxima.get(name, 0.), (x - ref).abs().max().item())
         del actual, expected
-    if not raw_signal or not cached_signal:
-        raise RuntimeError("no transition gradient in one or both modes")
-    return {"cases": len(raw.cases), "max_abs": maxima}
+    for group, observed in signals.items():
+        if not all(observed):
+            raise RuntimeError(f"no {group} gradient in one or both modes")
+    return {"cases": len(reference.cases), "max_abs": maxima}
 
 
 def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,

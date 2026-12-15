@@ -28,7 +28,8 @@ class NativeWriterTests(unittest.TestCase):
             return native.check_reader_parity(self.reader, self.gated, raw, batch, transition,
                                               logits_tol=(0., 0.), grad_tol=(0., 0.))
 
-        def score(reader, gated, bank, slots, query, labels, module):
+        def score(reader, gated, bank, slots, query, labels, module, *, serial):
+            self.assertFalse(serial)
             self.assertIsNone(slots)
             logits = module.bias
             if bank is not None and change_gradient:
@@ -37,13 +38,46 @@ class NativeWriterTests(unittest.TestCase):
 
         with patch.object(native, "answer_loss", score):
             change_gradient = False
-            self.assertEqual(check(), {"cases": 1, "max_abs": {"logits": 0., "gradient.bias": 0.}})
+            self.assertEqual(check(), {"cases": 1, "max_abs": {"logits": 0., "gradient.transition.bias": 0.}})
             with self.assertRaisesRegex(ValueError, "input mismatch"):
                 check(WorldBatch(self.bank, [(prompt[:, 64:], target + 1)]))
             change_gradient = True
-            with self.assertRaisesRegex(AssertionError, "gradient.bias"):
+            with self.assertRaisesRegex(AssertionError, "gradient.transition.bias"):
                 check()
         self.assertTrue(torch.all(transition.bias.grad == 7.))
+
+    def test_serial_parity_requires_slot_and_transition_signal(self):
+        self.gated.training = self.reader.model.training = False
+        transition = torch.nn.Module()
+        transition.register_parameter("bias", torch.nn.Parameter(torch.ones(4096)))
+        transition.eval()
+        self.gated.adapters = torch.nn.ParameterDict({"gate": torch.nn.Parameter(torch.ones(32))})
+        slots = torch.ones(1, 32, 512, requires_grad=True)
+        batch = WorldBatch(self.bank, [(torch.arange(8)[None], torch.tensor([[42, 151645]]))])
+        calls = []
+
+        def score(reader, gated, bank, memory, query, labels, module, *, serial):
+            calls.append(serial)
+            self.assertIs(bank, self.bank)
+            self.assertIsNot(memory, slots)
+            logits = module.bias.sum() + memory.sum() * scale + gated.adapters["gate"].sum()
+            return SimpleNamespace(logits=logits, loss=logits)
+
+        def check():
+            return native.check_answer_parity(self.reader, self.gated, batch, slots, transition,
+                                              logits_tol=(0., 0.), grad_tol=(0., 0.))
+
+        with patch.object(native, "answer_loss", score):
+            scale = 1.
+            self.assertEqual(set(check()["max_abs"]), {"logits", "gradient.transition.bias",
+                                                      "gradient.adapter.gate", "gradient.slots"})
+            self.assertEqual(calls, [True, False])
+            scale = 0.
+            with self.assertRaisesRegex(RuntimeError, "no slots gradient"):
+                check()
+        self.assertIsNone(slots.grad)
+        self.assertIsNone(transition.bias.grad)
+        self.assertIsNone(self.gated.adapters["gate"].grad)
 
     def test_fp32_world_parameters_with_bf16_reader_boundary(self):
         params = native.NativeWorldParameters(self.seeds, self.gated.d_atlas)
