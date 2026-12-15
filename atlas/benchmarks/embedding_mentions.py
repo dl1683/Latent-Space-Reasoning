@@ -63,6 +63,12 @@ from atlas.chunk import tokenize_generic
 from atlas.benchmarks.verified_opens import read_ranked
 
 
+def heading_body(raw):
+    """A single line is body text. Preserve original byte positions for all sources."""
+    title, sep, body = raw.decode().partition("\n")
+    return (title, body) if sep else ("", title)
+
+
 def compile_mentions(pointers, data):
     """Match unambiguous multi-token headings anywhere in other source bodies."""
     heads, groups = defaultdict(list), defaultdict(list)
@@ -79,9 +85,9 @@ def compile_mentions(pointers, data):
             end = p.byte_end
             if not p.byte_start:
                 first = i
-        title, sep, body = raw.decode().partition("\n")
-        if end != len(raw) or not sep:
-            raise ValueError("expected complete title and body")
+        title, body = heading_body(raw)
+        if end != len(raw):
+            raise ValueError("expected complete source")
         tokens = tuple(tokenize_generic(title))
         if len(tokens) >= 2:
             heads[tokens].append(first)

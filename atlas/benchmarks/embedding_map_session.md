@@ -1,0 +1,53 @@
+# Plan verified reads from a local 8B corpus map
+
+A harness can inspect the map before spending its source budget. The default map combines a corpus-wide center, compressed source vectors and explicit links from body mentions to unique multi-token headings. The optional search companion supplies lexical and two-pass candidates. The plan explains how those signals affected the order. A high rank cannot establish that the collection contains all the evidence.
+
+## Connect an encoder and a trusted file manifest
+
+Use a fresh index directory separate from the corpus. Supply a mapping of source IDs to trusted Path objects for the complete authorized collection of nonempty UTF-8 files. With a newline, the first line counts as a heading. Without one, the entire source counts as body text. This heuristic can misinterpret code or untitled prose.
+
+Use paired document and query callbacks from the same Qwen3-VL-Embedding-8B runtime. Batch internally in encode_documents and return a float32 NumPy array of shape (len(texts), 4096) in input order. Return a single (4096,) vector from encode_query. The session does not choose a model or call a hosted service.
+
+```python
+from atlas.engine import Atlas
+from atlas.benchmarks.embedding_source_map import SourceMap, prepare
+from atlas.benchmarks.embedding_map_session import LocalSearch, MapSession
+from atlas.benchmarks.verified_opens import OpenLedger
+
+
+def build(paths, index_dir, encode_documents, encode_query):
+    data = {key: path.read_bytes() for key, path in paths.items()}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=index_dir)
+    bank = SourceMap(prepare(atlas, index_dir, data, encode_documents))
+    session = MapSession(bank, encode_query, search=LocalSearch(bank, data))
+    return atlas, bank, session
+
+
+def investigate(session, paths, question, enough):
+    request = session.plan(question, max_calls=8, max_bytes=3072)
+    plan = request.describe()  # JSON-ready, includes skipped candidates
+    ledger = OpenLedger(paths, 8, 3072)
+    pairs = request.read(ledger, stop=enough)
+    return plan, pairs
+```
+
+The stop callback receives the accumulated verified (pointer, bytes) pairs after each read and returns a boolean. For interactive use, iterate `request.read(ledger, stream=True)` instead. Pause after one pair and resume the same iterator as needed. For a discovery trace, use `pairs, trace = request.record(ledger)` on a fresh matching ledger. Treat only verified bytes as evidence.
+
+Omit search for map-only planning. To use an existing search backend, supply `search(question)` returning a finite ranking of current Atlas Pointer objects. Fusion takes up to 16 distinct search results and validates every supplied pointer. The ledger covers execution only. Account separately for any reads or calls inside your callbacks.
+
+## Restart and refresh
+
+```python
+blob, receipt = bank.export(runtime_sha256=runtime)
+loaded = Atlas.load(index_dir, atlas.encoder)
+restored = SourceMap.restore(loaded, index_dir, blob, receipt=receipt,
+                             runtime_sha256=runtime)
+session = MapSession(restored, encode_query)
+```
+
+Keep the receipt and runtime SHA-256 independently trusted. Bind the digest to model revision, tokenizer, prompts, pooling, precision and compilation settings. The example restores map-only operation. Rebuild LocalSearch once from the complete active bytes to restore hybrid search. Keep the index, search vocabulary, plans and checkpoint private. Rebind after edits or withdrawals and discard prior requests.
+
+## Replay check
+
+With cached 8B vectors on 6,606 mixed training sources, the restored hybrid session reproduced the baseline ordered source IDs and byte intervals from the [second-read experiment](embedding_hybrid_second.py) on all 480 2Wiki, 80 MuSiQue and 160 CosQA questions. Each plan used one query callback and spent no ledger calls before iteration. Predicted calls and bytes matched verified reads. The 3,451,593-byte map export excludes the Atlas snapshot, search companion, encoder and source files. This checks integration on existing data. Live answer quality and the incremental benefit over independent embeddings remain open.

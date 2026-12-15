@@ -46,15 +46,13 @@ independent-domain transfer or native latent reader reasoning.
 from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 
 from atlas.benchmarks.embedding_2wiki import _training_panels
 from atlas.benchmarks.embedding_map_agreement import selections
-from atlas.benchmarks.embedding_mentions import MentionIndex
+from atlas.benchmarks.embedding_map_session import LocalSearch
 from atlas.benchmarks.embedding_search_seeds import pooled_train
 from atlas.benchmarks.embedding_sentence_audit import annotations, grade
 from atlas.benchmarks.embedding_source_map import SourceMap, prepare
-from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
 from atlas.benchmarks.native_musique_navigation import _panel
 from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
 from atlas.engine import Atlas
@@ -86,18 +84,12 @@ def replay(data, cases, docs, query):
         atlas = Atlas()
         atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=root / "index")
         bank = SourceMap(prepare(atlas, root / "index", data, docs))
-        index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
-        mentions = MentionIndex(SimpleNamespace(
-            pointers=index.pointers, pos={p: i for i, p in enumerate(index.pointers)},
-            rank=SimpleNamespace(_binding=bank._binding)), data)
+        companion = LocalSearch(bank, data)
         rows = []
         for q, _ in cases:
             v = query(q)
-            search = index.shortlist(q, 3072, "two_pass", False, max_opens=8)
-            lexical = index.shortlist(q, 16384, "bm25", False, max_opens=16)
-            order = index.shortlist(q, 8192, "two_pass", False, max_opens=8, ranked=lexical)
-            extra = mentions.propose(order[:4]) if len(order) >= 4 else ()
-            linked = tuple(dict.fromkeys((*order[:4], *extra, *order[4:], *lexical)))
+            search = companion.two_pass(q)
+            lexical, linked = companion.rankings(q)
             row = {}
             for name, plan in (("bm25", lexical), ("search", search), ("heading", linked),
                                ("map", bank.expand(bank.rank(v))), ("fusion", bank.hybrid_plan(v, linked))):

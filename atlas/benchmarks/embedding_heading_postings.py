@@ -57,11 +57,11 @@ class _Block:
 
     @classmethod
     def build(cls, data):
+        from atlas.benchmarks.embedding_mentions import heading_body
+
         docs = {}
         for key, raw in data.items():
-            heading, sep, body = raw.decode().partition("\n")
-            if not sep:
-                raise ValueError("expected title and body")
+            heading, body = heading_body(raw)
             docs[key] = _encode(heading), _encode(body)
         return cls(docs)
 

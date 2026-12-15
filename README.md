@@ -6,6 +6,8 @@ The snapshot uses parser-free chunking, centered dense vectors, sparse lexical s
 
 ## Current evidence
 
+The experimental [8B corpus map session](atlas/benchmarks/embedding_map_session.md) lets a harness inspect a ranked plan, combine it with search and stream verified reads. Offline replay matched the saved read order on 720 training questions. Live answer quality remains untested for this adapter.
+
 In the G4 scripted comparison at eight opens, zero-overlap witness recall was 24.5% for Atlas, 25.2% for hybrid and 18.0% for blind lexical search. The Atlas-minus-hybrid difference was −0.7 percentage points (95% CI [−5.9, +4.3]), ruling out the targeted five-point gain on this panel. The ordinary complete-set guardrail held, while Atlas took 2.11× hybrid's total wall time. This is one frozen recipe on one prose corpus, not a general advantage over strong search.
 
 Final retrieval recall met the registered maintenance criterion in both development-slice streams. Under heavy churn, retained storage grew and cumulative maintenance time missed the registered hurdle. See [Experiments](experiments/EXPERIMENTS.md) for protocols, intervals and limitations.
