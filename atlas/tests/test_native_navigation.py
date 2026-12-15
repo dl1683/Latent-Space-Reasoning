@@ -8,6 +8,28 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_candidate_competition_matches_all_source_subsets():
+    from collections import namedtuple
+    from itertools import product
+    from atlas.benchmarks.native_evidence_competition import completion_curve
+
+    Pointer = namedtuple("Pointer", "source_id part")
+    ranked = [Pointer(name, i) for i, name in enumerate("axnyxzbz")]
+    required, negative = {ranked[0], ranked[6]}, {ranked[2]}
+    # At k=5 both x spans fit together, but x plus y does not.
+    for k in (2, 3, 4, 5, 6, 7):
+        curve = completion_curve(ranked, required, negative, k)
+        for p, actual in zip((0, .25, .5, .75, 1), curve, strict=True):
+            expected = 0.
+            for bits in product((0, 1), repeat=3):
+                extra = {name for name, keep in zip("xyz", bits) if keep}
+                visible = [r for r in ranked if r in required | negative or r.source_id in extra]
+                if required.issubset(visible[:k]):
+                    expected += p ** sum(bits) * (1 - p) ** (3 - sum(bits))
+            assert actual == pytest.approx(expected)
+    assert not completion_curve(ranked[:6], required, negative).any()
+
+
 def test_verified_follow_up_charges_first_span_and_rejects_tampering(tmp_path):
     from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
 
