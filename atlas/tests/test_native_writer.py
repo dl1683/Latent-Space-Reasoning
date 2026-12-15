@@ -1047,6 +1047,22 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(params.transition.call_count, 4)
             self.assertEqual(self.gated.trunk_forward.call_count, 6)
             self._check_joint_mcp(harness, atlas, directory, version, "a")
+            # Cross-check the offline controls against the live ranking path
+            # using the actual index and the same recording trunk.
+            index = harness._worlds.head().payload.binding.value_index
+            params.transition.training = False
+            self.gated.prepare_memory.side_effect = [prepared, object()]
+            slots = torch.ones(1, 32, 512)
+            controls = native.generate_memory_controls(
+                reader, self.gated, bank, {"q": native._question_suffix("Which season?")},
+                version=version, matched=slots, swapped=-slots, transition=params.transition,
+                max_new_tokens=32, value_readout=(index, 2))
+            for arm, enabled in (("off", False), ("matched", True), ("swapped", False)):
+                expected = harness.rank("Which season?", version=version, k=2, use_slots=enabled)
+                self.assertEqual(controls[arm][0]["pointers"], expected)
+                self.assertEqual(controls[arm][0]["indexed_spans"], 2)
+            self.assertTrue(torch.equal(values, before))
+            reader._prefill_cpu_ids.assert_called_once()
             with self.assertRaisesRegex(ValueError, "overflow"):
                 harness.rank(" ocean" * 600, version=version)
             atlas.maintain(add_or_edit_sources=[("a", b"new")])
