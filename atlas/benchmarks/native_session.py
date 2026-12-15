@@ -379,14 +379,21 @@ class NativeSession:
         """
         return self._rank(question, version=version, k=k, use_slots=use_slots)
 
-    def lookup(self, question: str, *, version: str, k: int = 16) -> dict:
+    def lookup(self, question: str, *, version: str, k: int = 16, use_slots: bool = True,
+               step_diagnostics: bool = False) -> dict:
         """Return ranked pointers, cosine scores and costs without generating text.
 
         Requires load_atlas(..., enable_ranking=True). A flat score vector
         returns empty tuples. Scores are similarities, not probabilities.
-        Verify each pointer before using it as evidence.
+        Verify each pointer before using it as evidence. Optional step_diagnostics
+        returns each private feedback position's own top-k, in chronological order,
+        without altering the pooled ranking or invoking another model forward.
+        These are descriptive views of the same query, not extra read budgets or
+        evidence that either transition is necessary. use_slots=False keeps the
+        same corpus table and withholds global slots.
         """
-        return self._rank(question, version=version, k=k, use_slots=True, details=True)
+        return self._rank(question, version=version, k=k, use_slots=use_slots, details=True,
+                          step_diagnostics=step_diagnostics)
 
     @torch.no_grad()
     def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16):
@@ -418,8 +425,10 @@ class NativeSession:
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
-              details=False, trained_off=None):
+              details=False, trained_off=None, step_diagnostics=False):
         """Only offline paired replays may substitute a private control session."""
+        if type(step_diagnostics) is not bool or (step_diagnostics and not details):
+            raise ValueError("step diagnostics require detailed lookup")
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
         suffix = _question_suffix(question)
@@ -469,8 +478,9 @@ class NativeSession:
                 if biased.slot_bias is not None:
                     memory = self._gated.prepare_memory(biased)
             lookup = binding.value_index.readout if details else binding.value_index.rank
+            diagnostic = {"step_diagnostics": True} if step_diagnostics else {}
             result = lookup(reader, self._gated, world.bank, memory, ids.to(reader.device),
-                            self._params.transition if trained_off is None else trained_off, k)
+                            self._params.transition if trained_off is None else trained_off, k, **diagnostic)
             if details:
                 result.update(version=version, corpus_tokens=world.corpus_tokens, writer_passes=world.writes,
                               reused_windows=world.reused, compilation=world.cost._asdict(),

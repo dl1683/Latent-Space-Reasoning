@@ -2184,6 +2184,41 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "detached"):
             objective({35: (None, values.detach())}, 36, 12)
 
+    def test_feedback_step_rankings_expose_pooling_cancellation_without_new_forwards(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        rows = torch.zeros(4, 1024)
+        rows[0, 0], rows[1, 0], rows[2, 1], rows[3, 1] = 1, -1, 1, -1
+        index = ValueIndex(tuple(range(4)), rows)
+        values = torch.stack((rows[0], rows[1])).reshape(2, 8, 128).transpose(0, 1)[None]
+        cache = {35: (None, values)}
+        before = values.clone()
+        reader = SimpleNamespace(n_layers=36)
+        with patch.object(index, "_forward", return_value=(cache, 2)) as forward:
+            normal = index.readout(reader, None, None, None, None, None, 1)
+            diagnostic = index.readout(reader, None, None, None, None, None, 1, step_diagnostics=True)
+            self.assertEqual(forward.call_count, 2)
+        self.assertNotIn("feedback_step_rankings", normal)
+        self.assertEqual(diagnostic["pointers"], normal["pointers"])
+        self.assertEqual(diagnostic["pointer_scores"], normal["pointer_scores"])
+        self.assertEqual(normal["pointers"], ())
+        self.assertEqual(diagnostic["feedback_step_rankings"],
+                         (dict(pointers=(0,), pointer_scores=(1.,)),
+                          dict(pointers=(1,), pointer_scores=(1.,))))
+        self.assertTrue(torch.equal(values, before))
+        rng = torch.Generator().manual_seed(991)
+        index = ValueIndex(tuple(range(300)), torch.randn(300, 1024, generator=rng))
+        for dtype in (torch.float32, torch.bfloat16):
+            values = torch.randn(1, 8, 5, 128, generator=rng).to(dtype)
+            actual = index.score_steps({35: (None, values)}, 36, 5, 16)
+            for i, step in enumerate((-2, -1)):
+                query = values[0, :, step].float().flatten() - index.center
+                scores = index.rows @ torch.nn.functional.normalize(query, dim=0)
+                expected = index._rank_scores(scores, 16)
+                self.assertEqual(actual[i][0], expected[0])
+                torch.testing.assert_close(torch.tensor(actual[i][1]), torch.tensor(expected[1]),
+                                           atol=1e-7, rtol=1e-5)
+
     def test_unjudged_spans_stay_in_index_but_out_of_negative_pool(self):
         from atlas.benchmarks.native_value_index import ValueIndex
 
