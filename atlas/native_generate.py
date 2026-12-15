@@ -15,8 +15,13 @@ from collections.abc import Callable
 from typing import Any
 
 
-def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update, transition, checkpoint_fn=None):
-    """Private prefix fork shared by readout and generation. Caller validates limits and memory."""
+def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update, transition, checkpoint_fn=None,
+                   _pointer_checks=None):
+    """Private prefix fork shared by readout and generation. Caller validates limits and memory.
+
+    Only pointer fitting supplies _pointer_checks. It must combine the device
+    flags with the score check before accepting any loss or running backward.
+    """
     import torch
 
     mem_len = 0 if bank is None else int(bank[2])
@@ -52,7 +57,13 @@ def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update
             if tuple(emb.shape) != exp_shape or emb.device != exp_device or emb.dtype != exp_dtype:
                 raise ValueError(f"transition output {tuple(emb.shape)} {emb.dtype} on {emb.device} must match "
                                  f"h {exp_shape} {exp_dtype} on {exp_device}")
-            if not bool(torch.isfinite(emb).all().item()):
+            valid = torch.isfinite(emb).all()
+            if _pointer_checks is not None:
+                # Never feed an invalid embedding to the donor while waiting
+                # for the pointer objective's existing host synchronization.
+                _pointer_checks.append(valid)
+                emb = torch.where(valid, emb, 0.)
+            elif not bool(valid.item()):
                 raise ValueError("transition output must be finite")
         out = forward(
             inputs_embeds=emb,

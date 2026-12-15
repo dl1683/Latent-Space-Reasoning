@@ -2237,6 +2237,35 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "detached"):
             objective({35: (None, values.detach())}, 36, 12)
 
+    def test_pointer_fit_defers_both_checks_but_rejects_even_with_finite_cache(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        reader = SimpleNamespace(device="cpu", n_layers=36)
+        rows = torch.randn(4, 1024)
+        loss = ValueIndex(tuple(range(4)), rows).supervise([0], temperature=.1, weight=1.)
+        batch = native._PointerBatch([(torch.ones(1, 1, dtype=torch.long), None)], [loss])
+        cache = {35: (None, torch.randn(1, 8, 3, 128, requires_grad=True))}
+        hidden = torch.ones(1, 1, 4096)
+
+        def record(**kw):
+            if "inputs_embeds" in kw:
+                received.append(kw["inputs_embeds"])
+            return SimpleNamespace(last_hidden_state=hidden, past_key_values=cache)
+
+        gated = SimpleNamespace(trunk_forward=record)
+        for step, value in ((0, float("nan")), (1, float("inf"))):
+            received = []
+            with self.assertRaisesRegex(ValueError, "transition output"):
+                native._case_loss(reader, gated, batch, 0, None,
+                                  lambda h: h * value if len(received) == step else h)
+            self.assertEqual(len(received), 2)
+            self.assertTrue(torch.equal(received[step], torch.zeros_like(hidden)))
+            self.assertTrue(torch.equal(received[1-step], hidden))
+        received = []
+        with patch.object(torch.Tensor, "item", side_effect=AssertionError("per-step sync")):
+            actual = native._case_loss(reader, gated, batch, 0, None, lambda h: h)
+        self.assertTrue(torch.equal(actual, loss(cache, 36, 3)))
+
     def test_feedback_step_rankings_expose_pooling_cancellation_without_new_forwards(self):
         from atlas.benchmarks.native_value_index import ValueIndex
 

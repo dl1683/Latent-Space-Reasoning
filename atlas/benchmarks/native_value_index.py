@@ -249,15 +249,18 @@ class ValueIndex:
         order = torch.argsort(scores, descending=True, stable=True)[:k]
         return tuple(self.pointers[i] for i in order.tolist()), tuple(scores[order].tolist())
 
-    def _scores(self, cache, layers, length, *, selection=None):
+    def _scores(self, cache, layers, length, *, selection=None, _feedback_ok=None):
         values = _extract_cache_layer_kv(cache, layers - 1)[1]
         if length < 2 or values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
             raise RuntimeError("unexpected private query cache layout")
         query = values[0, :, -2:].float().mean(1).flatten() - self.center
         rows = self.rows if selection is None else self.rows.index_select(0, selection)
         scores = rows @ normalize(query, dim=0)
-        if not torch.isfinite(scores).all():
-            raise ValueError("nonfinite query values")
+        valid = torch.isfinite(scores).all()
+        if _feedback_ok is not None:
+            valid = valid & _feedback_ok
+        if not valid:
+            raise ValueError("nonfinite query values or transition output")
         return scores
 
     @cached_property
@@ -295,8 +298,8 @@ class ValueIndex:
             judged = sorted(positions[p] for p in pool)
             selection = torch.tensor(indices + judged, dtype=torch.long, device=self.rows.device)
 
-        def loss(cache, layers, length, *, _capture=None):
-            scores = self._scores(cache, layers, length, selection=selection)
+        def loss(cache, layers, length, *, _capture=None, _feedback_ok=None):
+            scores = self._scores(cache, layers, length, selection=selection, _feedback_ok=_feedback_ok)
             if not scores.requires_grad:
                 raise RuntimeError("feedback values detached from the training graph")
             if _capture is not None:

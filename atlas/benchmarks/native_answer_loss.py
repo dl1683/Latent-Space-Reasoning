@@ -510,10 +510,13 @@ def _case_loss(reader, gated, batch, i, slots, transition):
     query, targets = batch.cases[i]
     if isinstance(batch, _PointerBatch):
         memory = None if slots is None else gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+        checks = []
         out, length, _ = _query_forward(
             reader, None, query, partial(gated.trunk_forward, memory=memory),
-            pos_base=0, latent_steps=2, update="feedback", transition=transition)
-        return batch.evidence[i](out.past_key_values, reader.n_layers, length)
+            pos_base=0, latent_steps=2, update="feedback", transition=transition, _pointer_checks=checks)
+        if len(checks) != 2:
+            raise RuntimeError("expected two checked pointer feedback steps")
+        return batch.evidence[i](out.past_key_values, reader.n_layers, length, _feedback_ok=checks[0] & checks[1])
     return answer_loss(reader, gated, batch.bank, slots, query, targets, transition,
                        **_evidence_kwargs(batch, i)).loss
 
