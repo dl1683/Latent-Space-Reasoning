@@ -10,6 +10,73 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.engine import Atlas
 
 
+def test_verified_third_read_preserves_prefix_and_resumes(tmp_path):
+    from atlas.benchmarks.embedding_two_leads import compare_reads
+
+    data = {s: s.encode() for s in "abcd"}
+    paths = {s: tmp_path / s for s in data}
+    for s, p in paths.items():
+        p.write_bytes(data[s])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(319).normal(size=(4, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda _: rows))
+    session = MapSession(bank, lambda _: rows[3], search=lambda _: bank.pointers)
+    request = session.plan("probe", search_only=True, max_calls=4, max_bytes=4)
+    reads = compare_reads(bank, request, rows[3], paths)
+    assert reads["base"][2][0] == "c" and reads["question"][2][0] == "d"
+    for order in reads.values():
+        assert order[:2] == reads["base"][:2]
+        assert len(order) == 4 and set(order) == set(reads["base"])
+
+
+def test_two_lead_replay_blocks_all_proposals_and_skips_changed(tmp_path):
+    from atlas.benchmarks.embedding_two_leads import assess, orders
+
+    data = {"a": b"apricot", "b": b"copper", "c": b"apricot copper", "d": b"other"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    rows = np.random.default_rng(93).normal(size=(4, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, tmp_path, data, lambda _: rows))
+    terms = Associations(bank, LocalSearch(bank, data))
+    result = orders(bank, terms, "fruit", rows[0], ["a", "b"], ["d"])
+    assert all(order == ["c"] for order in result.values())
+    trace = dict(opened=[("a",), ("a",), ("b",)], initial=[("a",), ("b",), ("d",)])
+    args = (bank, terms, ["fruit"], [rows[0]], [trace], [{"a", "b", "c"}])
+    stats = assess(*args, set(), "outside")
+    assert stats["trials"] == stats["path", 1] == stats["contrast", 1] == 1
+    assert not assess(*args, {"c"}, "live")
+    assert assess(*args, set(), "oracle")["trials"] == 3
+
+
+def test_connections_require_distinct_terms_and_locate_both_spans(tmp_path):
+    data = {"a": b"common apricot", "b": b"common copper",
+            "c": b"apricot " + b"filler. " * 180 + b"copper",
+            "d": b"common copper", "e": b"common apricot"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    rng = np.random.default_rng(57)
+    bank = SourceMap(prepare(atlas, tmp_path, data,
+                             lambda texts: rng.normal(size=(len(texts), 4096)).astype(np.float32)))
+    terms = Associations(bank, LocalSearch(bank, data))
+    path, = json.loads(json.dumps(terms.connections("a", "b")))["paths"]
+    assert path["source_id"] == "c"
+    first, second = path["edges"]
+    assert first["middle"] != second["middle"]
+    for edge, term, owner in [(first, "apricot", "a"), (second, "copper", "b")]:
+        assert edge["term"] == term and edge["endpoint"]["source_id"] == owner
+        for p in (edge["middle"], edge["endpoint"]):
+            assert term.encode() in data[p["source_id"]][p["byte_start"]:p["byte_end"]]
+    assert not terms.connections("a", "b", question="Copper?")["paths"]
+    assert not terms.connections("b", "a", exclude=["c"])["paths"]
+    with pytest.raises(ValueError):
+        terms.connections("a", "a")
+    atlas.maintain(withdraw_sources=["c"], persist_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="generation"):
+        terms.connections("a", "b")
+
+
 def test_suggest_witnesses_and_read_outside_the_original_plan(tmp_path):
     data = {"a": b"orchard amber iris cider", "b": b"orchard amber iris",
             "c": b"amber cider orchard", "d": b"other material"}

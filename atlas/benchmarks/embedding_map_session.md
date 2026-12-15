@@ -56,6 +56,131 @@ the other plan to the harness. Charge external search, model and setup
 costs separately. This switch isolates planning with an existing index.
 It does not remove the setup cost of constructing the session.
 
+## Find a third source after two leads
+
+Use `Associations(bank, search).connections(left_id, right_id, question=q)`
+for a local explanation of possible lexical paths. Every middle source
+has one indexed term exclusive to each endpoint relative to the other.
+Both terms must be absent from the question. Rank by the weaker side's
+sum of squared source IDFs. The strongest term on each side comes with
+two span pointers to verify. A middle source may need two different
+reads. Shared vocabulary alone is a weak signal of a useful connection.
+
+To replicate the [two-lead diagnostic](embedding_two_leads.py), reuse the
+6606-source TRAIN map, the first 560 prose cases from
+`embedding_hybrid_controls.training_inputs`, their original query vectors
+and each `row["base"]` from [the reach replay](embedding_map_reach.py).
+
+```python
+from atlas.benchmarks.embedding_associations import Associations
+from atlas.benchmarks.embedding_two_leads import assess
+
+terms = Associations(bank, search)
+for mode in ("live", "outside", "oracle"):
+    counts = assess(bank, terms, questions[:560], vectors[:560], traces[:560],
+                    labels[:560], changed, mode)
+    print(mode, counts["trials"], counts["question", 8], counts["contrast", 8])
+```
+
+Live replays the first two distinct opened source IDs. Outside also
+excludes every initially proposed destination. Oracle supplies each
+unordered pair of required sources, so trials repeat questions. Skip
+changed supports and trials with no remaining target. A hit means any
+additional required source ID in the first eight suggestions. There is
+no new file read, evidence check or answer generation in this diagnostic.
+
+Use unit sign codes in the rotated 8B basis. Either, mean and both score
+each destination by maximum, average and minimum similarity to the two
+leads. Neighbors adds the mean of the question's eight nearest non-lead
+codes to the centered unit query. Discount subtracts the mean lead code
+from the query. Contrast makes both updates. Donors can include proposed
+destinations, including the scored candidate itself. These are transductive
+ranking probes on reused data.
+
+| Ranking | Live first /312 | Live top 8 /312 | Outside top 8 /24 | Oracle top 8 /579 |
+| --- | ---: | ---: | ---: | ---: |
+| Question | 160 | 243 | 4 | 503 |
+| Either | 43 | 117 | 2 | 247 |
+| Mean | 41 | 104 | 3 | 215 |
+| Both | 20 | 59 | 2 | 63 |
+| Term path | 4 | 25 | 0 | 69 |
+| Neighbors | 129 | 224 | 4 | 497 |
+| Discount | 184 | 226 | 1 | 474 |
+| Contrast | 166 | 240 | 1 | 495 |
+
+Paths existed in 301 of 312 live cases. Only six top-eight hits were
+unique relative to the question, with 224 losses. Inspect the terms
+when explaining a proposed relationship. Do not use their presence as
+a reason to spend the next read. Discount gained 24 net first choices
+but lost 17 net top-eight hits (15 wins, 32 losses). This motivated
+a separate test of promoting only one candidate.
+
+### Does the next suggestion help under a real read budget?
+
+Run on all 560 prose questions, including changed supports as misses.
+Keep the hybrid plan until two distinct sources have been verified.
+Promote one opening span from a different source and resume the plan,
+skipping previously opened or unaffordable spans. Wrong replaces both
+lead codes with codes halfway around the table while excluding the
+actual leads. Each policy gets a fresh eight-call, 3072-byte ledger.
+Score complete annotated byte coverage after three, four and eight
+calls. The first two distinct sources can require more than two reads.
+
+```python
+from atlas.benchmarks.embedding_two_leads import compare_reads
+from atlas.benchmarks.embedding_hybrid_controls import assess as grade_reads
+
+rows = [compare_reads(bank, session.plan(q), v, paths)
+        for q, v in zip(questions[:560], vectors[:560], strict=True)]
+for k in (3, 4, 8):
+    print(grade_reads(labels[:560], rows, changed, prefix=k))
+```
+
+All 560 original verified interval sequences matched the previous replay.
+With 3072 bytes throughout, the base completed 336, 402 and 466 cases
+at prefixes 3, 4 and 8. Discount completed 340, 409 and 469. At the full
+budget it won 11 and lost 8 against base, spending 1469141 bytes against
+1465330. Question completed 466 and wrong completed 468. Discount won
+9 and lost 8 against wrong. This gives little evidence of a reliable
+full-budget advantage from the identities of the two leads.
+
+### Tighter read limits
+
+Rerun each plan with `session.plan(q, max_calls=k, max_bytes=512*k)`
+for k in (3, 4) and grade at k. The replay reused the same ordered
+preview details with those limits attached before execution. This lets
+the ledger skip spans that no longer fit. Count all failures. The
+no-direct subset uses [heading groups](embedding_support_groups.py)
+external and none. Bytes include all verified reads through the cap,
+even after complete support. Irrelevant bytes come from sources without
+a support label.
+
+| Calls / bytes | Policy | Complete /560 | First complete at 2 / 3 / 4 | Total bytes | Irrelevant | No direct /380 | Direct /180 |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 3 / 1536 | Base | 303 | 224 / 79 / – | 598383 | 193702 | 246 | 57 |
+| | Question | 297 | 224 / 73 / – | 598724 | 201385 | 245 | 52 |
+| | Discount | 311 | 224 / 87 / – | 602365 | 198671 | 260 | 51 |
+| | Wrong | 292 | 224 / 68 / – | 592441 | 199616 | 239 | 53 |
+| 4 / 2048 | Base | 381 | 237 / 94 / 50 | 819130 | 342641 | 286 | 95 |
+| | Question | 381 | 237 / 83 / 61 | 813750 | 341532 | 294 | 87 |
+| | Discount | 385 | 237 / 99 / 49 | 816036 | 346397 | 305 | 80 |
+| | Wrong | 381 | 237 / 79 / 65 | 812654 | 341443 | 294 | 87 |
+
+At three calls discount won/lost 32/24 against base and 32/13 against
+wrong. Without direct links these were 31/17 and 30/9. At four calls
+it won/lost 30/26 against base and 20/16 against wrong. Without direct
+links these were 29/10 and 19/8. Thus at four calls the 19 net gains
+without direct links came with 15 net losses on linked cases. Irrelevant
+bytes increased overall at both tight caps.
+
+Keep the default unchanged. The split uses required sources known only
+after grading. A deployable policy would need an observable signal, such
+as whether the proposed next span is a heading target of an opened lead.
+Test that protection against unconditional discount and base on fresh
+data. These results test numerical updates to a query over compressed
+source codes. They do not measure jointly encoded token states, prove
+implicit reasoning or establish answer quality.
+
 ## Allocate the remaining budget with a local reader
 
 Use this opt-in step when the reader can assign a utility to each proposed

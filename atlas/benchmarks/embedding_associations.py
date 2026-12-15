@@ -28,6 +28,54 @@ class Associations:
         self._idf = np.log((len(self._source) + 1) / (self._df + 1))
         self._binding.validate()
 
+    def connections(self, left, right, *, question="", exclude=(), limit=8):
+        """Find third sources linking two source IDs via different indexed terms.
+
+        Each term occurs in only one endpoint and is absent from the question.
+        Pointers identify spans to verify, possibly two different spans within
+        the middle source. A lexical path does not establish a factual relation.
+        """
+        self._binding.validate()
+        if left == right or left not in self._source or right not in self._source:
+            raise ValueError("expected two distinct indexed source IDs")
+        if type(limit) is not int or limit < 1 or isinstance(exclude, str):
+            raise ValueError("expected positive limit and a collection of exclusions")
+        blocked = {self._source[s] for s in exclude}
+        sides = [self._source[left], self._source[right]]
+        blocked.update(sides)
+        ignore = {self._vocab[t] for t in tokenize_generic(question) if t in self._vocab}
+        x = self._incidence
+        a, b = (set(x.getrow(i).indices) for i in sides)
+        columns = [sorted(a - b - ignore), sorted(b - a - ignore)]
+        weights = np.zeros((x.shape[1], 2))
+        for side, ids in enumerate(columns):
+            weights[ids, side] = self._idf[ids] ** 2
+        scores = x @ weights
+        strength = scores.min(axis=1)
+        strength[list(blocked)] = 0
+        order = np.flatnonzero(strength > 0)
+        order = order[np.argsort(-strength[order], kind="stable")[:limit]]
+
+        def witness(owner, term):
+            for i in np.flatnonzero(self._owners == owner):
+                if self._spans[i, term]:
+                    return self._pointers[i].to_dict()
+            raise RuntimeError("missing indexed term")
+
+        paths = []
+        for mid in order:
+            present = set(x.getrow(mid).indices)
+            edges = []
+            for side, owner in enumerate(sides):
+                term = max((j for j in columns[side] if j in present),
+                           key=lambda j: self._idf[j])
+                edges.append(dict(term=self._terms[term], endpoint=witness(owner, term),
+                                  middle=witness(mid, term), score=float(scores[mid, side])))
+            paths.append(dict(source_id=edges[0]["middle"]["source_id"],
+                              edges=edges, score=float(strength[mid])))
+        self._binding.validate()
+        return dict(snapshot=self._binding.digest, paths=paths)
+
     def rank(self, request, *, terms=8, limit=8, weighting="map"):
         """Outside pointers for a harness to consider in Request.record's replan."""
         return self._project(request, terms, limit, weighting)[1]
