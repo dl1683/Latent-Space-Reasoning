@@ -1,5 +1,6 @@
 """Cache and tensor contract for private world proposals. No donor inference."""
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,54 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_atlas_reader_matches_live_manifest_and_source_bytes(self):
+        from atlas.benchmarks.native_session import NativeSession
+        from atlas.engine import Atlas
+
+        root = Path(__file__).resolve().parents[2]
+        sources = {"README.md": (root / "README.md").read_bytes().split(b"## Current evidence")[0],
+                   "GOAL.md": (root / "GOAL.md").read_bytes().split(b"## Immediate Focus")[0]}
+        atlas = Atlas()
+        harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=512)
+        query = "How does the corpus change?"
+        with tempfile.TemporaryDirectory() as temp, patch.object(harness, "load", return_value="v") as load, \
+                patch.object(harness, "ask", return_value={"status": "generated", "text": "resident"}) as ask:
+            atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
+            with self.assertRaisesRegex(ValueError, "complete"):
+                harness.atlas_reader(atlas, temp, {"GOAL.md": sources["GOAL.md"]})
+            with self.assertRaisesRegex(ValueError, "unverified"):
+                harness.atlas_reader(atlas, temp, {**sources, "GOAL.md": b"different"})
+            load.assert_not_called()
+            atlas.reader_fn = harness.atlas_reader(atlas, temp, sources)
+            load.assert_called_once_with([sources[k].decode() for k in sorted(sources)])
+            sources.clear()
+            out = atlas.orient(query, k=2)
+            self.assertTrue(out.pointers)
+            self.assertTrue(out.orientation_text.startswith("resident"))
+            self.assertIn("NOT exhaustive", out.orientation_text)
+            ask.assert_called_once_with(query, version="v", max_new_tokens=32)
+            manifest = Path(temp) / "manifest.json"
+            original = manifest.read_bytes()
+            stamp = manifest.stat().st_mtime_ns
+
+            def replace(*args, **kwargs):
+                manifest.write_bytes(original + b"\n")
+                os.utime(manifest, ns=(stamp, stamp))
+                return {"status": "generated", "text": "obsolete"}
+
+            ask.side_effect = replace
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                atlas.orient(query, k=2)
+            self.assertEqual(manifest.stat().st_mtime_ns, stamp)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                atlas.orient(query, k=2)
+            self.assertEqual(ask.call_count, 2)
+            manifest.write_bytes(original)
+            atlas.maintain(withdraw_sources=["README.md"])
+            with self.assertRaisesRegex(RuntimeError, "different manifests"):
+                atlas.orient(query, k=2)
+            self.assertEqual(ask.call_count, 2)
+
     def test_resident_session_late_questions_and_retirement(self):
         from atlas.benchmarks import native_session as session
 

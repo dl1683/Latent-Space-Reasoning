@@ -9,9 +9,14 @@ With a private eval-mode reader, fitted gated reader and fitted world parameters
     session.invalidate()
 
 Only use text when status is "generated". A version is local to one load.
+For a dedicated Atlas instance with a persisted source census, use
+`atlas.reader_fn = session.atlas_reader(atlas, index_dir, sources)` instead.
+Rebind after maintenance. The hook adds text only when Atlas returns pointers.
 """
+import hashlib
+from pathlib import Path
 from threading import Lock
-from typing import NamedTuple, Sequence
+from typing import Mapping, NamedTuple, Sequence
 from uuid import uuid4
 
 import torch
@@ -61,6 +66,56 @@ class NativeSession:
             old = self._worlds.head()
             if self._worlds.publish(old, Pin(old.epoch, old.version + 1, None)):
                 return
+
+    def atlas_reader(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
+                     max_new_tokens: int = 32):
+        """Build an Atlas.reader_fn from one complete, public UTF-8 corpus.
+
+        Validate caller-supplied bytes against the active census at load only.
+        At read time check the in-memory pin and exact manifest, without opening
+        source files. Raise on drift so no result combines different generations.
+        """
+        from atlas.chunk import redact_source_bytes_v3
+        from atlas.snapshot import _disk_manifest_token, is_withheld_path
+
+        directory = Path(index_dir).resolve()
+        publication = atlas._publication
+        pin = publication.head()
+        digest = pin.payload.loaded_manifest_sha256
+
+        def validate():
+            if (not digest or _disk_manifest_token(directory) != "sha256:" + digest
+                    or publication.is_fenced or publication.head() is not pin
+                    or pin.payload.loaded_manifest_sha256 != digest):
+                raise RuntimeError("Atlas generation changed or unavailable")
+
+        validate()
+        census = pin.payload.source_obs
+        if not census or set(census) != set(sources):
+            raise ValueError("expected the complete active Atlas source census")
+        documents = []
+        for name in sorted(census):
+            data = sources[name]
+            if (not isinstance(data, bytes) or is_withheld_path(name)
+                    or hashlib.sha256(data).hexdigest() != census[name].get("content_sha256")
+                    or redact_source_bytes_v3(data)[1]):
+                raise ValueError("unverified or withheld Atlas source")
+            documents.append(data.decode("utf-8"))
+        validate()
+        version = self.load(documents)
+        validate()
+
+        def orient(query, result):
+            if result.loaded_manifest_sha256 != digest:
+                raise RuntimeError("orientation and resident corpus have different manifests")
+            validate()
+            answer = self.ask(query, version=version, max_new_tokens=max_new_tokens)
+            validate()
+            if answer["status"] != "generated":
+                raise RuntimeError("resident corpus retired during orientation")
+            return answer["text"]
+
+        return orient
 
     @torch.no_grad()
     def load(self, documents: Sequence[str]) -> str:
