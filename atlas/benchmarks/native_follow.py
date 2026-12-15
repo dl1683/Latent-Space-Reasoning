@@ -158,6 +158,7 @@ class NavigationIndex:
         self.lexical = index.lexical[order]
         self.vocab = index.vocab
         sources = np.array([p.source_id for p in self.pointers])
+        self.sources = sources
         n = len(order)
         incidence = self.lexical.sign()
         self.local = _features(incidence, self.vocab, grams=True)
@@ -191,7 +192,11 @@ class NavigationIndex:
             raise ValueError("expected a positive byte budget and boolean linked")
         if max_opens is not None and (type(max_opens) is not int or max_opens < 1):
             raise ValueError("expected a positive open limit")
-        if ranked is None:
+        if method == "paired":
+            if ranked is not None or linked:
+                raise ValueError("paired search takes a question without additional directional links")
+            order = self._pair_order(question, max_opens)
+        elif ranked is None:
             scores = self._scores(question, "local" if method is None else method)
             order = np.argsort(-scores, kind="stable")
             order = order[scores[order] > 0]
@@ -217,6 +222,44 @@ class NavigationIndex:
                     chosen[j] = self.pointers[j]
                     max_bytes -= self.sizes[j]
         return tuple(chosen.values())
+
+    def _pair_order(self, question, max_opens, *, control=None):
+        """Find a complementary passage for each of up to eight BM25 seeds.
+
+        Reward rare seed terms outside the question and question terms
+        missing from the seed. Keep an additive floor on the second factor
+        so a bridge can reach a passage with no indexed query words.
+        """
+        direct = self._scores(question, "bm25")
+        order = np.argsort(-direct, kind="stable")
+        order = order[direct[order] > 0]
+        if not len(order) or max_opens == 1:
+            return order
+        seeds = order[:8 if max_opens is None else min(8, max_opens // 2)]
+        terms = sorted({self.vocab[w] for w in tokenize_generic(question) if w in self.vocab})
+        x = self.lexical
+        seed_terms = x[seeds].sign()
+        shared = (x[:, terms] @ seed_terms[:, terms].T).toarray()
+        residual = np.maximum(direct[:, None] - shared, 0.)
+        affinity = (x @ seed_terms.T).toarray() - shared
+        affinity[affinity < 1e-8] = 0
+        if control == "permuted":
+            affinity = affinity[np.random.default_rng(42).permutation(len(direct))]
+        scores = affinity * (1 + residual)
+        if control == "novel":
+            scores = affinity
+        elif control == "residual":
+            scores = residual
+        elif control not in (None, "permuted"):
+            raise ValueError("unknown paired control")
+        scores[self.sources[:, None] == self.sources[seeds]] = 0
+        chosen = list(seeds)
+        for column in scores.T:
+            column[chosen] = 0
+            best = int(column.argmax())
+            if column[best] > 0:
+                chosen.append(best)
+        return (*chosen, *order[len(seeds):])
 
     def _scores(self, question, method):
         if not isinstance(question, str) or not question.strip():

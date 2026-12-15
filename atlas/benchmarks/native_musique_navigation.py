@@ -1,0 +1,155 @@
+"""Public MuSiQue-Ans train-only development replay, no donor or held split.
+
+Run python -m atlas.benchmarks.native_musique_navigation TRAIN_JSONL.
+Source: StonyBrookNLP/MuSiQue v1.0 (CC BY 4.0). Select 128 records by
+lowest SHA256 of question ID, deduplicate every candidate title + paragraph
+by content, sanitize, then sort by opaque digest. No query-specific pool at
+search time. Labels describe whole paragraphs, not minimal evidence spans.
+Both panels are exploratory training data. The second uses the next 128
+IDs by hash and can share paragraphs with the first. Count a support only
+if unchanged and every byte was read. Redactions remain in the denominator.
+paired_capped uses the strict prefix fitting the actual BM25 read length.
+"""
+import argparse
+from collections import Counter
+from hashlib import sha256
+import heapq
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.chunk import redact_source_bytes_v3, tokenize_generic
+from atlas.engine import Atlas
+
+TRAIN = "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a"
+
+
+def _panel(path, panel):
+    if panel not in (0, 1):
+        raise ValueError("expected train panel 0 or 1")
+    digest = sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+        if digest.hexdigest() != TRAIN:
+            raise ValueError("expected pinned MuSiQue-Ans train file")
+        source.seek(0)
+        records = heapq.nsmallest(128 * (panel + 1), map(json.loads, source),
+                                  key=lambda r: sha256(r["id"].encode()).digest())[-128:]
+    if len({r["id"] for r in records}) != 128:
+        raise ValueError("duplicate case IDs")
+    data, cases, changed = {}, [], set()
+    for record in records:
+        support = set()
+        for p in record["paragraphs"]:
+            raw = (p["title"] + "\n" + p["paragraph_text"]).encode()
+            key = sha256(raw).hexdigest() + ".txt"
+            safe, _ = redact_source_bytes_v3(raw)
+            if safe != raw:
+                changed.add(key)
+            data[key] = safe
+            if p["is_supporting"]:
+                support.add(key)
+        if not support:
+            raise ValueError("missing paragraph labels")
+        cases.append((record["question"], support))
+    return dict(sorted(data.items())), cases, changed
+
+
+def _complete(intervals, size):
+    end = 0
+    for left, right in sorted(intervals):
+        if left > end:
+            return False
+        end = max(end, right)
+    return end == size
+
+
+def _read(paths, row, budget=16384):
+    ledger = OpenLedger(paths, 16, budget)
+    intervals = {}
+    for p in row:
+        if ledger.bytes_read + p.byte_end - p.byte_start > budget:
+            break
+        if ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256) is None:
+            raise RuntimeError("unverified or over-budget read")
+        intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+    if ledger.verified != len({p.unit_id for p in row[:ledger.verified]}):
+        raise RuntimeError("duplicate read")
+    return intervals, ledger.bytes_read, ledger.verified
+
+
+def _grade(results, data, cases, changed):
+    def terms(text):
+        return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
+
+    vocab = {name: terms(data[name].decode()) for _, support in cases for name in support}
+    disjoint = []
+    for question, support in cases:
+        words = terms(question)
+        disjoint.append({name for name in support if vocab[name].isdisjoint(words)})
+    stats, successes = {}, {}
+    for arm, rows in results.items():
+        counts, full = Counter(), []
+        for (intervals, size, calls), (_, support), zero in zip(rows, cases, disjoint, strict=True):
+            touched = support.intersection(intervals)
+            complete = {n for n in touched - changed if _complete(intervals[n], len(data[n]))}
+            full.append(complete == support)
+            counts.update(opens=calls, bytes=size, abstentions=int(not calls),
+                          all_touched=int(touched == support), all_complete=int(complete == support),
+                          any_complete=int(bool(complete)), complete=len(complete),
+                          disjoint_complete=len(complete & zero))
+        stats[arm] = dict(counts)
+        successes[arm] = np.array(full)
+    for arm, full in successes.items():
+        for ref in ("bm25", "local", "local_linked"):
+            base = successes[ref]
+            stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
+    return dict(questions=len(cases), supports=sum(len(s) for _, s in cases),
+                changed_supports=sum(len(s & changed) for _, s in cases),
+                disjoint=sum(map(len, disjoint)), arms=stats)
+
+
+def run(path, panel=0):
+    data, cases, changed = _panel(path, panel)
+    atlas = Atlas()
+    with TemporaryDirectory() as folder:
+        paths = {name: Path(folder) / name for name in data}
+        for name, f in paths.items():
+            f.write_bytes(data[name])
+        atlas.maintain(add_or_edit_sources=list(data.items()))
+        pointers = atlas.snapshot.pointers
+        index = NavigationIndex(FollowIndex(pointers, data))
+        shuffled = np.random.default_rng(42).permutation(index.dest)
+        results = {}
+        for q, _ in cases:
+            paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
+            results.setdefault("paired", []).append(_read(paths, paired))
+            for name in ("novel", "residual", "permuted"):
+                order = index._pair_order(q, 16, control=name)
+                row = index.shortlist(None, 16384, None, False, max_opens=16,
+                                      ranked=(index.pointers[i] for i in order))
+                results.setdefault(name, []).append(_read(paths, row))
+            seeds = atlas.orient(q, k=16).pointers
+            for method in ("atlas", "bm25", "local"):
+                question, scorer, ranked = (None, None, seeds) if method == "atlas" else (q, method, None)
+                for kind in ("", "_linked", "_shuffled"):
+                    row = index.shortlist(question, 16384, scorer, bool(kind), ranked=ranked, max_opens=16,
+                                          _control=shuffled if kind == "_shuffled" else None)
+                    results.setdefault(method + kind, []).append(_read(paths, row))
+            budget = results["bm25"][-1][1]
+            results.setdefault("paired_capped", []).append(_read(paths, paired, budget))
+    return dict(train_sha256=TRAIN, panel=panel, sources=len(data), spans=len(pointers),
+                source_bytes=sum(map(len, data.values())), **_grade(results, data, cases, changed))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--panel", type=int, choices=(0, 1), default=0,
+                        help="0 for first 128 IDs by hash, 1 for next 128. Paragraphs may overlap.")
+    print(json.dumps(run(**vars(parser.parse_args()))))

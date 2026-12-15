@@ -48,3 +48,29 @@ def test_navigation(tmp_path):
     atlas.maintain(add_or_edit_sources=[("three", b"Replaced.")])
     with pytest.raises(RuntimeError, match="generation changed"):
         navigate(query, max_bytes=limit)
+
+
+def test_paired_navigation_rewards_a_shared_term_and_missing_query_word(tmp_path):
+    data = {"anchor": b"lighthouse lighthouse lantern beacon maritime",
+            "other": b"maritime coast history chart records",
+            "bridge": b"lantern maritime village harbor coast",
+            "distractor": b"beacon lighthouse tower ancient island"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    navigate = bind_navigation(atlas, tmp_path, data)
+    q = "lighthouse beacon coast"
+    opts = dict(method="paired", max_bytes=1024)
+    row = navigate(q, max_opens=2, **opts)
+    assert [p.source_id for p in row] == ["anchor", "bridge"]
+    assert navigate(q, max_opens=1, **opts) == row[:1]
+    assert navigate("zzzzzz", max_opens=2, **opts) == ()
+    with pytest.raises(ValueError, match="directional"):
+        navigate(q, max_opens=2, linked=True, **opts)
+
+
+def test_whole_paragraph_coverage():
+    from atlas.benchmarks.native_musique_navigation import _complete
+
+    assert _complete([(3, 7), (0, 4), (7, 11)], 11)
+    assert not _complete([(0, 4), (5, 11)], 11)
+    assert not _complete([(0, 10)], 11)

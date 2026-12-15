@@ -137,6 +137,11 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     neighboring context or "bm25" for exact words. The cap charges full pointer
     lengths, including overlaps. No evidence is opened. Verify before citing.
 
+    For complementary passages use navigate(question, method="paired",
+    max_bytes=16384, max_opens=16). BM25 seeds nominate other sources by
+    shared terms outside the query and query terms absent from each seed.
+    This mode already adds follow-ups and omits the directional links.
+
     To keep an external ranking, pass navigate(ranked=result.pointers,
     max_bytes=16384, max_opens=8) instead. Inserts up to one cross-source
     candidate after each seed. Each pointer is considered independently for
@@ -151,8 +156,10 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     binding.validate()
 
     def navigate(question: str | None = None, *, max_bytes: int, method: str | None = None,
-                 linked: bool = True, max_opens: int | None = None, ranked=None):
+                 linked: bool | None = None, max_opens: int | None = None, ranked=None):
         binding.validate()
+        if linked is None:
+            linked = method != "paired"
         result = index.shortlist(question, max_bytes, method, linked, max_opens=max_opens, ranked=ranked)
         binding.validate()
         return result
