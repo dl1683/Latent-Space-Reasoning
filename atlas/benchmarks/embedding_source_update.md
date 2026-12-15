@@ -16,13 +16,56 @@ pairs = bank.read(fresh_ledger, question, encode_query(question))
 ```
 
 Use the same authorization and encoder as the [initial build](embedding_source_map.py).
-The full corpus is verified and scanned for heading links at each refresh.
+By default the full corpus is verified and scanned for heading links at each refresh.
 An added or edited source is encoded in full. Editing or removing an original
 contributor forces a full refit. Pass `refit=True` to reset the center
 explicitly. Export and restore the returned bank as usual. After restart a
 new updater conservatively considers all restored sources contributors.
 The caller must retire old private artifacts and replace the writer on any
 authorization or encoder change. A failed refresh does not roll back Atlas.
+
+## Changed-source-only refresh
+
+For a frequently growing corpus, build optional private writer postings
+while the initial sources are available.
+
+```python
+writer = SourceMapUpdater(bank, encode_documents, index_sources=initial_sources)
+atlas.maintain(add_or_edit_sources=list(changes.items()),
+               withdraw_sources=withdrawals, persist_dir=directory)
+bank, work = writer.refresh_delta(atlas, changes)
+```
+
+Supply exactly the source IDs with new or changed span layouts and their
+complete bytes. Omit withdrawals, which are inferred from the active census.
+For a no-op supply an empty dictionary. The updater checks unchanged
+manifest digests and span layouts, then verifies only the changed bytes.
+If a center contributor changed or was withdrawn, use the ordinary
+`writer.refresh(atlas, all_current_sources)` to rebuild the center. A
+restart requires rebuilding the optional writer postings to resume delta
+updates. Serving from the exported binary map remains independent of them.
+
+The [posting index](embedding_heading_postings.py) stores truncated SHA-256
+token fingerprints and positions. Sorted 64-bit prefixes locate occurrences
+of the first heading token. The full token sequence is compared using
+128-bit fingerprints within a single body. A fingerprint collision could
+produce a false link. The serving ledger still verifies source bytes.
+Treat the fingerprints as sensitive derived data. The writer discards
+removed sources, compacts after 16 blocks, and resolves all headings
+against the live blocks so a new ambiguity can invalidate an old link.
+This still walks metadata, rebuilds sparse links and copies codes.
+It avoids reading or tokenizing unchanged source text during map refresh.
+Atlas maintenance itself is a separate operation.
+
+On the same two additions below, initializing the postings took 4.61 s.
+Refresh took 1.42 and 2.96 s with cached vectors, excluding Atlas maintenance
+and the separate full-scan checks. The optional postings payload grew from
+3,389,804 to 4,223,404 to 5,908,032 bytes, excluding Python containers and
+IDs. The serving arrays stayed at 2,772,644 bytes on the final corpus.
+Process peak working set was 1,177,346,048 bytes during the validation run.
+All 861 and then 1,021 directed links and weights matched full scans. All
+480 final question read intervals matched the earlier fixed-center run.
+Timings are single-run observations with concurrent workstation activity.
 
 ## Measured additions
 
