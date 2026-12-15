@@ -58,6 +58,10 @@ def _orders(bank, vector, plan):
     report = plan.describe()
     base = tuple(row[0] for row, meta in zip(plan._details, report["candidates"], strict=True)
                  if meta["read"] is not None)
+    return _scheduled_orders(bank, vector, base)
+
+
+def _scheduled_orders(bank, vector, base):
     if len(base) <= 2:
         return dict.fromkeys(("base", "query", "residual", "rotated"), base)
     # A source may appear in multiple spans. Only promote its first
@@ -84,6 +88,36 @@ def _orders(bank, vector, plan):
     return dict(base=base, query=promote(scores[1:]),
                 residual=promote(scores[1:] - scores[0] * similarity),
                 rotated=promote(scores[1:] - scores[0] * np.roll(similarity, len(similarity) // 2)))
+
+
+def selector(bank, vector, request, *, policy="linked_residual"):
+    """Build a native_second callback using the original 8B query vector.
+
+    No lead text or labels are consulted. The linked_residual policy keeps
+    the proposed second read when either source names the other, otherwise
+    using residual selection. See embedding_support_groups for limitations.
+    """
+    if bank._binding is not request.preview._binding or not isinstance(bank.table, BinaryRows):
+        raise ValueError("expected a request from this binary bank")
+    if policy not in ("base", "query", "residual", "rotated", "linked_residual"):
+        raise ValueError("unknown second-read policy")
+
+    def select(question, lead, choices):
+        bank._binding.validate()
+        if question != request.question:
+            raise ValueError("question differs from request")
+        if policy == "base" or len(choices) < 2:
+            return None
+        if policy == "linked_residual":
+            a = bank._source_pos[lead[0].source_id]
+            b = bank._source_pos[choices[0].source_id]
+            links = bank.mentions.links
+            if links[a, b] or links[b, a]:
+                return None
+        orders = _scheduled_orders(bank, vector, (lead[0], *choices))
+        return orders["residual" if policy == "linked_residual" else policy][1]
+
+    return select
 
 
 def read(bank, vector, plan, ledger, question, *, stream=False, stop=None):
