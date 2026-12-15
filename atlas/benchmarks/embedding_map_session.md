@@ -1757,3 +1757,61 @@ the singletons in both arms and rank the entire union for every question.
 Report the six separated cases too. Break out the group BM25 control
 to distinguish co-location from a benefit of contextual token states.
 This preflight tests neither an unseen corpus nor answer quality.
+
+#### What limits global retrieval?
+
+Both BM25 and test-name retrieval started in either relevant file on
+only 3/17 questions each. Just two first reads per method actually
+covered a graded endpoint. Since the two endpoints occupy distinct
+files, even perfect second reads could yield at most two complete
+answers per method. Exhaustively preferring each fitting partner as
+a tiebreak after that fixed first read reached those two in hindsight.
+Uniformly averaging all feasible partners per first file yielded 1.014
+expected complete answers for BM25 and 1.985 for test-name retrieval.
+These are individual choices, not jointly feasible corpus partitions.
+
+Instead keep the true-query test-name order and identifier follow-up,
+and vary **only the first proposal** with `lead`. A hindsight lead
+anywhere recovered 10/17, compared with 6/17 for test-declaration
+spans only. Every success was reachable caller-first and two were
+also reachable definition-first. For the ceiling it suffices to try
+every span fully covering either endpoint because each has to fit in
+one of the two reads.
+
+The pinned 8B tokenizer gives the 17 unique questions 453 content
+tokens. The last 14 IDs are identical, starting with the question
+mark and ending with "Find a call in that test and its implementation
+in another file." Those positions receive 238/453 of the total token
+count. Their contextual vectors can still vary by question.
+
+Exploratory lexical check after seeing the global baseline. Compare
+the full question against TASKS text alone for the first proposal.
+Keep the same full-question follow-up in both. Use distinct lowercase
+ASCII alphanumeric words or their within-word character n-grams.
+Sum log(344 / (1 + span frequency)) over shared features and divide
+by the square root of the number of distinct span features, floored
+at one. Break ties by canonical order.
+
+| First proposal | Relevant file first, full / short | Both, full / short |
+| --- | ---: | ---: |
+| Test-name | 3 / 4 | 2 / 2 |
+| BM25 | 3 / 4 | 1 / 1 |
+| Weighted words | 2 / 5 | 1 / 2 |
+| Weighted 3-grams | 6 / 7 | 2 / 2 |
+| Weighted 4-grams | 7 / 8 | 2 / 3 |
+| Weighted 5-grams | 0 / 8 | 0 / 3 |
+
+With full questions, 5-grams proposed just three distinct leads.
+Nine first reads went to native_facet_pilot.py at byte 2112. Its
+only shared 5-grams with the instruction came from "implementation".
+All three short 4-gram wins were also short 5-gram wins. These are
+development comparisons on the same questions.
+
+For a future donor diagnostic, keep every query forward unchanged.
+Check the content token suffix against the tokenizer, retain the
+question mark, then average the MaxSim columns again without the last
+13 instruction positions. Apply identically to joint, isolated and
+swapped scores. This tests the contribution of those positions in
+the readout. It cannot establish how an independently reframed query
+would behave. No 8B inference here and no change to the proposed
+23-bank comparison.
