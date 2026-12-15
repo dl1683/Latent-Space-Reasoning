@@ -20,8 +20,9 @@ def build(paths, index_dir, encode_documents, encode_query):
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=index_dir)
     bank = SourceMap(prepare(atlas, index_dir, data, encode_documents))
-    session = MapSession(bank, encode_query, search=LocalSearch(bank, data))
-    return atlas, bank, session
+    search = LocalSearch(bank, data)
+    session = MapSession(bank, encode_query, search=search)
+    return atlas, bank, search, session
 
 
 def investigate(session, paths, question, enough):
@@ -605,16 +606,59 @@ no basis for a serving default change or a claim about answer quality.
 
 ## Restart and refresh
 
+For a hybrid session, export both objects during the initial build. Keep
+the two receipts and runtime SHA-256 independently trusted. Include the
+model revision, tokenizer, prompts, pooling, precision, lexical tokenizer
+version and compilation settings in the runtime identity.
+
 ```python
+from atlas.benchmarks.embedding_associations import Associations
+
 blob, receipt = bank.export(runtime_sha256=runtime)
+search_blob, search_receipt = search.export(runtime_sha256=runtime)
+
+# Later, load the Atlas index and the two private artifacts.
 loaded = Atlas.load(index_dir, atlas.encoder)
 restored = SourceMap.restore(loaded, index_dir, blob, receipt=receipt,
                              runtime_sha256=runtime)
-session = MapSession(restored, encode_query)
+companion = LocalSearch.restore(restored, search_blob, receipt=search_receipt,
+                                runtime_sha256=runtime)
+session = MapSession(restored, encode_query, search=companion)
+associations = Associations(restored, companion)
 ```
 
-Keep the receipt and runtime SHA-256 independently trusted. Bind the digest to model revision, tokenizer, prompts, pooling, precision and compilation settings. The example restores map-only operation. Rebuild LocalSearch once from the complete active bytes to restore hybrid search. Keep the index, search vocabulary, plans and checkpoint private. Rebind after edits or withdrawals and discard prior requests.
+Use the same Atlas encoder configuration when loading in a new process.
+For map-only use, omit the search checkpoint, pass no search callback
+and skip association construction. The hybrid path restores span postings,
+term weights, early occurrence weights, destinations and heading links.
+It rebuilds derived features and associations from those tables. It does
+not need original source files or document embeddings for planning.
+Verified reads still need the authorized source paths and exact bytes.
+
+**Keep both artifacts private.** The search archive includes vocabulary,
+term membership and position information. These can disclose substantial
+source content. Compression provides no confidentiality. The receipt
+checks the artifact against the pinned manifest and runtime. Protect the
+receipt separately from the artifact. Discard stale requests and refresh
+both artifacts after edits or withdrawals. An old file on disk is not
+erased by invalidation.
 
 ## Replay check
+
+On the 6606-source mixed TRAIN snapshot, restoring both artifacts
+reproduced all 720 full plan descriptions and association reports from
+the in-memory session, including the example pointers. Proposal orders
+and planned read intervals also matched the previous verified traces
+from [the reach check](embedding_map_reach.py). This comparison used
+cached query vectors. It did not repeat the file reads. A separate
+synthetic restart check produced identical plans and suggestions in
+two independent Python processes.
+
+The map used 3451593 bytes and the compressed search companion 3287670
+bytes, totaling 6739263 bytes before the Atlas index, encoder, receipts
+and original files. Search export took 0.20 seconds and search restore
+0.31 seconds in one local run with a resident map. These times exclude
+file I/O for the checkpoint itself, association construction, encoder
+loading and map restore. They are observations on one machine.
 
 With cached 8B vectors on 6,606 mixed training sources, the restored hybrid session reproduced the baseline ordered source IDs and byte intervals from the [second-read experiment](embedding_hybrid_second.py) on all 480 2Wiki, 80 MuSiQue and 160 CosQA questions. Each plan used one query callback and spent no ledger calls before iteration. Predicted calls and bytes matched verified reads. The 3,451,593-byte map export excludes the Atlas snapshot, search companion, encoder and source files. This checks integration on existing data. Live answer quality and the incremental benefit over independent embeddings remain open.

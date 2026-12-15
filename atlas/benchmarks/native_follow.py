@@ -221,28 +221,11 @@ class NavigationIndex:
     def __init__(self, index):
         order = sorted(range(len(index.pointers)), key=lambda i: (
             index.pointers[i].source_id, index.pointers[i].byte_start))
-        self.pointers = tuple(index.pointers[i] for i in order)
-        self.positions = {p.unit_id: i for i, p in enumerate(self.pointers)}
-        self.sizes = [p.byte_end - p.byte_start for p in self.pointers]
-        self.minimum = min(self.sizes)
-        self.lexical = index.lexical[order]
-        self.early = index.early[order]
-        self.vocab = index.vocab
-        sources = np.array([p.source_id for p in self.pointers])
-        self.sources = sources
-        n = len(order)
+        self._attach(tuple(index.pointers[i] for i in order), index.vocab,
+                     index.lexical[order], index.early[order])
         incidence = self.lexical.sign()
-        self.local = _features(incidence, self.vocab, grams=True)
-        # Pool the four neighboring spans on either side, within source.
-        rows, cols = [], []
-        for i in range(n):
-            for j in range(max(0, i - 4), min(n, i + 5)):
-                if sources[i] == sources[j]:
-                    rows.append(i)
-                    cols.append(j)
-        pool = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
-        self.region = _features(pool @ incidence, self.vocab, grams=True)
-
+        n = len(order)
+        sources = self.sources
         # Retain only the strongest cross-source destination per span.
         # Bound the intermediate product even if shared terms are ubiquitous.
         postings = index.directional[order].T.tocsr()
@@ -257,6 +240,37 @@ class NavigationIndex:
                 valid = sources[targets] != sources[i]
                 if valid.any():
                     self.dest[i] = targets[valid][np.argmax(edges.data[left:right][valid])]
+
+    def _attach(self, pointers, vocab, lexical, early):
+        """Reconstruct derived features from the ordered span postings."""
+        self.pointers = pointers
+        self.positions = {p.unit_id: i for i, p in enumerate(self.pointers)}
+        self.sizes = [p.byte_end - p.byte_start for p in self.pointers]
+        self.minimum = min(self.sizes)
+        self.lexical = lexical
+        self.early = early
+        self.vocab = vocab
+        sources = np.array([p.source_id for p in self.pointers])
+        self.sources = sources
+        n = len(pointers)
+        incidence = self.lexical.sign()
+        self.local = _features(incidence, self.vocab, grams=True)
+        # Pool the four neighboring spans on either side, within source.
+        rows, cols = [], []
+        for i in range(n):
+            for j in range(max(0, i - 4), min(n, i + 5)):
+                if sources[i] == sources[j]:
+                    rows.append(i)
+                    cols.append(j)
+        pool = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+        self.region = _features(pool @ incidence, self.vocab, grams=True)
+
+    @classmethod
+    def from_compiled(cls, pointers, vocab, lexical, early, dest):
+        obj = cls.__new__(cls)
+        obj._attach(pointers, vocab, lexical, early)
+        obj.dest = dest
+        return obj
 
     def shortlist(self, question, max_bytes, method, linked, *, max_opens=None, ranked=None, _control=None):
         if type(max_bytes) is not int or max_bytes < 1 or type(linked) is not bool:

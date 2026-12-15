@@ -184,3 +184,58 @@ def test_single_line_body_discovers_heading_after_update():
     assert postings.links(data)[0, 1] == 1
     data["a"] = b"A different place"
     assert postings.update({"a": data["a"]}, data).links(data).nnz == 0
+
+
+def test_hybrid_restart_without_source_files_or_document_encoder(tmp_path, monkeypatch):
+    from atlas.benchmarks.embedding_associations import Associations
+
+    data = {"a": b"Copper Hills\nSilver Lake across the river. " * 34,
+            "b": "Silver Lake\nBlue Ridge and café mineral deposits.".encode(),
+            "c": b"Blue Ridge\nCopper Hills and amber deposits.",
+            "d": b"Amber Valley\nSilver Lake near the town.",
+            "e": b"Silver Canyon\nRocks and streams."}
+    directory = tmp_path / "index"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rng = np.random.default_rng(777)
+    bank = SourceMap(prepare(atlas, directory, data, lambda t: rng.normal(size=(len(t), 4096))))
+    search = LocalSearch(bank, data)
+    vector = rng.normal(size=4096)
+    question = "Which hills are near Silver Lake?"
+    original = MapSession(bank, lambda _: vector, search=search).plan(question)
+    expected = Associations(bank, search).suggest(original)
+    runtime = "a" * 64
+    blob, receipt = bank.export(runtime_sha256=runtime)
+    companion, proof = search.export(runtime_sha256=runtime)
+    loaded = Atlas.load(directory, atlas.encoder)
+    fresh = SourceMap.restore(loaded, directory, blob, receipt=receipt, runtime_sha256=runtime)
+    monkeypatch.setattr(LocalSearch, "__init__", lambda *_: pytest.fail("rebuilt from sources"))
+    restored = LocalSearch.restore(fresh, companion, receipt=proof, runtime_sha256=runtime)
+    assert restored.export(runtime_sha256=runtime) == (companion, proof)
+    assert restored.rankings(question) == search.rankings(question)
+    assert restored.two_pass(question) == search.two_pass(question)
+    for method in ("local", "region", "bm25"):
+        assert restored._index.shortlist(question, 4096, method, True) == (
+            search._index.shortlist(question, 4096, method, True))
+    calls = []
+    request = MapSession(fresh, lambda q: calls.append(q) or vector, search=restored).plan(question)
+    assert calls == [question] and request.describe() == original.describe()
+    assert Associations(fresh, restored).suggest(request) == expected
+    for invalid, token, recipe in [(companion[:-1], proof, runtime), (companion, receipt, runtime),
+                                   (blob, proof, runtime), (companion, proof, "b" * 64)]:
+        with pytest.raises(ValueError, match="receipt"):
+            LocalSearch.restore(fresh, invalid, receipt=token, runtime_sha256=recipe)
+
+    paths = {s: tmp_path / s for s in data}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    pairs = request.read(OpenLedger(paths, 8, 3072))
+    assert pairs and pairs == original.read(OpenLedger(paths, 8, 3072))
+    loaded.maintain(withdraw_sources=["e"], persist_dir=directory)
+    for op in (lambda: restored(question), lambda: restored.export(runtime_sha256=runtime)):
+        with pytest.raises(RuntimeError, match="generation"):
+            op()
+    del data["e"]
+    updated = SourceMap(prepare(loaded, directory, data, lambda t: rng.normal(size=(len(t), 4096))))
+    with pytest.raises(ValueError, match="receipt"):
+        LocalSearch.restore(updated, companion, receipt=proof, runtime_sha256=runtime)

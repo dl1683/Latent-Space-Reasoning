@@ -1,10 +1,20 @@
 """Local harness entry point for a bound 8B corpus map. See embedding_map_session.md."""
 from dataclasses import dataclass, field
+from io import BytesIO
+import json
 from types import SimpleNamespace
+
+import numpy as np
+from scipy.sparse import csr_matrix
 
 from atlas.benchmarks.embedding_map_preview import Preview
 from atlas.benchmarks.embedding_mentions import MentionIndex
+from atlas.benchmarks.embedding_snapshot import _receipt
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+from atlas.benchmarks.native_session import _embedding_pointers
+
+
+_SEARCH_HEADER = b"atlas-local-search-v1\0"
 
 
 class LocalSearch:
@@ -24,6 +34,67 @@ class LocalSearch:
         self._binding = binding
         self._index = index
         binding.validate()
+
+    def export(self, *, runtime_sha256):
+        """Private term vocabulary and postings. Trust the receipt independently."""
+        self._binding.validate()
+        index = self._index
+        if index.pointers != _embedding_pointers(self._binding):
+            raise ValueError("unexpected search pointer order")
+        vocab = json.dumps(sorted(index.vocab, key=index.vocab.get), ensure_ascii=False).encode()
+        bm, early, links = index.lexical, index.early, self._mentions.links
+        if (not np.array_equal(bm.indptr, early.indptr)
+                or not np.array_equal(bm.indices, early.indices)):
+            raise ValueError("inconsistent search posting order")
+        stream = BytesIO()
+        np.savez_compressed(stream, vocab=np.frombuffer(vocab, dtype=np.uint8),
+                            rows=bm.indptr, columns=bm.indices, weights=bm.data,
+                            early=early.data, dest=index.dest, link_rows=links.indptr,
+                            targets=links.indices, links=links.data)
+        blob = _SEARCH_HEADER + stream.getvalue()
+        receipt = _receipt(blob, self._binding.digest, runtime_sha256)
+        self._binding.validate()
+        return blob, receipt
+
+    @classmethod
+    def restore(cls, bank, blob, *, receipt, runtime_sha256):
+        """Rebind search to an active map without opening the original corpus."""
+        binding = bank._binding
+        binding.validate()
+        if (type(blob) is not bytes or not blob.startswith(_SEARCH_HEADER)
+                or _receipt(blob, binding.digest, runtime_sha256) != receipt):
+            raise ValueError("search receipt mismatch")
+        pointers = _embedding_pointers(binding)
+        n = len(pointers)
+        with np.load(BytesIO(blob[len(_SEARCH_HEADER):]), allow_pickle=False) as arrays:
+            words = json.loads(arrays["vocab"].tobytes().decode())
+            if (not isinstance(words, list) or not words or not all(isinstance(w, str) and w for w in words)
+                    or len(set(words)) != len(words)):
+                raise ValueError("invalid search vocabulary")
+            vocab = {word: i for i, word in enumerate(words)}
+            dest = arrays["dest"]
+            if (dest.shape != (n,) or dest.dtype.kind not in "iu"
+                    or (dest < 0).any() or (dest > n).any()):
+                raise ValueError("invalid search destinations")
+
+            def matrix(values, columns, rows, width):
+                x = csr_matrix((arrays[values], arrays[columns], arrays[rows]), shape=(n, width))
+                x.check_format(full_check=True)
+                if not np.isfinite(x.data).all() or (x.data <= 0).any():
+                    raise ValueError("invalid search weights")
+                return x
+
+            lexical = matrix("weights", "columns", "rows", len(words))
+            early = matrix("early", "columns", "rows", len(words))
+            links = matrix("links", "targets", "link_rows", n)
+        obj = cls.__new__(cls)
+        obj._binding = binding
+        obj._index = NavigationIndex.from_compiled(pointers, vocab, lexical, early, dest)
+        obj._mentions = MentionIndex.from_compiled(SimpleNamespace(
+            pointers=pointers, pos={p: i for i, p in enumerate(pointers)},
+            rank=SimpleNamespace(_binding=binding)), links)
+        binding.validate()
+        return obj
 
     def two_pass(self, question, *, max_calls=8, max_bytes=3072):
         self._binding.validate()
