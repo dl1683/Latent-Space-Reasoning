@@ -2293,3 +2293,50 @@ substituting the existing Linked and Follow controls as a test fixture
 splits the five added pairs equally between text and image, even though
 only the first-read rule changed and neither policy scores pixels.
 The report cannot establish visual reasoning or causal mechanisms.
+
+#### Does navigating from one source recover missing evidence?
+
+[Offline replay](embedding_anchor_navigation.py) on public 2Wiki TRAIN
+pools six previously studied panels into one corpus of 4,800 passages
+and 480 questions. Use the training paths and pinned 8B document and
+question encoders from [embedding_2wiki](embedding_2wiki.py). Call
+`rows, totals = replay(wiki, musique, docs, queries)` where docs returns
+one vector per span and queries returns one vector per question. This
+run reused cached independent NF4 8B vectors. Normalize spans, sum per
+source and renormalize. Rebuild mentions across the entire pooled corpus.
+
+All policies spend the first proposal on the highest question cosine.
+Question continues that ranking. Anchor fills remaining slots by cosine
+to the lead alone. Mentions prioritizes sources connected to the lead
+in either direction by unambiguous multi-token title mentions, retaining
+question order within both groups. Selection never sees support labels.
+Success requires every supporting passage in the shortlist.
+
+| Slots including lead | Policy | Complete / 480 | Gains vs question | Losses vs question | Any support beyond lead |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | Question | 208 | 0 | 0 | 298 |
+| 2 | Anchor | 22 | 8 | 194 | 57 |
+| 2 | Mentions | 218 | 47 | 37 | 309 |
+| 8 | Question | 315 | 0 | 0 | 412 |
+| 8 | Anchor | 63 | 22 | 274 | 137 |
+| 8 | Mentions | 364 | 51 | 2 | 452 |
+
+The lead was relevant in 453 cases. At eight slots, Question, Anchor
+and Mentions completed 299, 60 and 348 of those respectively. Among
+the 27 wrong leads the counts were 16, 3 and 16. Anchor alone uniquely
+completed just two cases beyond the union of the other two policies.
+For 229 leads with links, Mentions raised full coverage from 96 to 145.
+Across the six groups of 80, changes were +7, +11, +4, +8, +9, +10
+at eight slots and +1, +6, −7, +2, +4, +4 at two.
+
+As a post-hoc diagnostic, apply one shared random permutation of
+destination IDs per trial to the symmetrized graph, preserving each
+lead's edge count before removing self matches. Keep the question
+ranking, lead and fallback unchanged. Over 100 draws with NumPy seed 27
+the shuffled totals ranged from 156–157 at two and 308–309 at eight.
+
+Keep the question active during navigation. Explicit connections merit
+a comparison at eight slots. Nearest neighbors alone are a poor default
+here. These counts concern shortlist coverage on reused training data.
+They measure neither verified opens nor an advantage from joint encoding.
+The frozen multimodal comparison uses separate data and policies.
