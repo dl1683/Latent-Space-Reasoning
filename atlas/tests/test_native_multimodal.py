@@ -156,3 +156,19 @@ def test_title_follow_uses_verified_text_and_full_image_payload(tmp_path):
     with pytest.raises(RuntimeError, match="unverified"):
         bank.lexical(ledger, "concert", "follow")
     assert ledger.calls == 1 and not ledger.verified
+
+
+def test_linked_first_read_uses_title_membership_and_falls_back(tmp_path):
+    from atlas.benchmarks.native_multimodal_reads import Sources
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    ids = ("a", "b", "c")
+    paths = {k: tmp_path / k for k in ids}
+    for city, first in (("New York", "b"), ("New Yorkshire", "a")):
+        records = (("concert concert", None), (f"The show in {city}", None), ("New York", b"img"))
+        bank = Sources.bind(ids, records)
+        for k, (body, raw) in zip(ids, records):
+            paths[k].write_bytes(raw or body.encode())
+        assert bank.lexical(OpenLedger(paths, 2, 80), "concert", "follow")[0][0] == "a"
+        reads = bank.lexical(OpenLedger(paths, 2, 80), "concert", "linked")
+        assert [s for s, _ in reads] == [first, "c"]

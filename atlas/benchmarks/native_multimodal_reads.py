@@ -15,6 +15,10 @@ def _terms(raw):
     return tuple(re.findall(rb"[a-z0-9]+", raw.lower()))
 
 
+def _mentions(words, title):
+    return bool(title) and any(words[p:p+len(title)] == title for p in range(len(words)))
+
+
 @dataclass(frozen=True)
 class Sources:
     """Source IDs are opaque. Bind exact payloads before planning either query."""
@@ -23,6 +27,7 @@ class Sources:
     bodies: tuple
     images: tuple
     receipts: tuple
+    linked: tuple
 
     @classmethod
     def bind(cls, ids, records):
@@ -38,7 +43,10 @@ class Sources:
         receipts = tuple((len(raw), sha256(raw).hexdigest()) for raw in payloads)
         if any(not size for size, _ in receipts):
             raise ValueError("empty source")
-        return cls(ids, bodies, images, receipts)
+        titles = [_terms(b) for b, image in zip(bodies, images) if image]
+        linked = tuple(not image and any(_mentions(words, title) for title in titles)
+                       for words, image in zip(map(_terms, bodies), images))
+        return cls(ids, bodies, images, receipts, linked)
 
     def read(self, ledger, order, *, title_follow=False):
         """Execute fixed choices or use the first verified text to select an image.
@@ -70,7 +78,7 @@ class Sources:
 
         def mention(i):
             title = _terms(self.bodies[i])
-            if title and any(words[p:p+len(title)] == title for p in range(len(words))):
+            if _mentions(words, title):
                 return len(title)
             return 0
 
@@ -81,8 +89,11 @@ class Sources:
         order = _rank(self.bodies, question)
         if mode == "global":
             return self.read(ledger, order)
-        if mode not in ("split", "follow"):
+        if mode not in ("split", "follow", "linked"):
             raise ValueError("unknown lexical mode")
         text = next(i for i in order if not self.images[i])
+        if mode == "linked":
+            # Ingestion stores one bit per source. Never inspect the question's labels.
+            text = next((i for i in order if self.linked[i]), text)
         images = [i for i in order if self.images[i]]
-        return self.read(ledger, (text, *images), title_follow=mode == "follow")
+        return self.read(ledger, (text, *images), title_follow=mode != "split")

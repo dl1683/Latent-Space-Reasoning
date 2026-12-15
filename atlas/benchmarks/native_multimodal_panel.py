@@ -71,7 +71,8 @@ def panel(root, archive):
         groups[t].add(inv)
         h = sha256(row["question"].encode()).hexdigest()
         if h in hashes:
-            questions[h].append((t, inv, row["question"], row["supporting_context"]))
+            intermediate = {a["modality"] for step in m["intermediate_answers"] for a in step}
+            questions[h].append((t, inv, row["question"], row["supporting_context"], intermediate))
     selected = {}
     for t, group in groups.items():
         for (a, b), (c, d) in combinations(group, 2):
@@ -111,9 +112,11 @@ def panel(root, archive):
         for number, r in enumerate(expected, 1):
             if int(r["question"]) != number or r["disjoint"] not in ("0", "1"):
                 raise ValueError("invalid question or subset marker")
-            matches = [(q, gold) for table, (a, b), q, gold in questions[r["question_sha256"]]
+            matches = [(q, gold, mid) for table, (a, b), q, gold, mid in questions[r["question_sha256"]]
                        if table == t and a <= im and b <= tx]
-            (q, gold), = matches
+            (q, gold, mid), = matches
+            if mid != {r["intermediate"]}:
+                raise ValueError("unexpected intermediate modality")
             target = {s["doc_part"]: s["doc_id"] for s in gold}
             if len(gold) != 2 or target.get("image") not in im or target.get("text") not in tx:
                 raise ValueError("unexpected support")
@@ -145,7 +148,8 @@ def verify_controls(ids, records, cases, costs):
         for s, (body, raw) in zip(ids, records, strict=True):
             paths[s].write_bytes(body.encode() if raw is None else raw)
         traces = {}
-        for arm in ("global", "split", "follow", "swapped_follow", "fixed", "known_text"):
+        for arm in ("global", "split", "follow", "swapped_follow", "fixed",
+                    "linked", "swapped_linked", "known_text"):
             for i, (question, target, expected) in enumerate(cases):
                 ledger = OpenLedger(paths, 2, budget)
                 if arm == "known_text":
@@ -155,7 +159,7 @@ def verify_controls(ids, records, cases, costs):
                 elif arm == "fixed":
                     reads = bank.read(ledger, [bank.images.index(False), bank.images.index(True)])
                 else:
-                    q = cases[1-i][0] if arm == "swapped_follow" else question
+                    q = cases[1-i][0] if arm.startswith("swapped_") else question
                     reads = bank.lexical(ledger, q, arm.removeprefix("swapped_"))
                 chosen = tuple(s for s, _ in reads)
                 traces[arm, i] = chosen
@@ -167,8 +171,57 @@ def verify_controls(ids, records, cases, costs):
                 if ledger.verified != 2 or any(int(expected[arm+k]) != v for k, v in metrics.items()):
                     raise ValueError(f"measurement mismatch for {arm}")
         if (traces["fixed", 0] != traces["fixed", 1]
-                or any(traces["follow", i] != traces["swapped_follow", 1-i] for i in (0, 1))):
+                or any(traces[arm, i] != traces["swapped_"+arm, 1-i]
+                       for arm in ("follow", "linked") for i in (0, 1))):
             raise ValueError("control traces disagree")
+
+
+def transfer(root):
+    """TRAIN metadata routing only. No image access or verified-open claim."""
+    from collections import Counter
+    from atlas.benchmarks.native_multimodal_reads import _mentions, _terms
+
+    frozen = {r["question_sha256"] for r in _csv("controls")}
+    used, tasks = set(), []
+    for row in _rows(root, "train"):
+        m, gold = row["metadata"], row["supporting_context"]
+        if len(gold) != 2 or {s["doc_part"] for s in gold} != {"text", "image"}:
+            continue
+        ids = set(m["image_doc_ids"] + m["text_doc_ids"] + [m["table_id"]])
+        if sha256(row["question"].encode()).hexdigest() in frozen:
+            used.update(ids)
+        tasks.append((ids, row))
+    tasks = [(ids, r) for ids, r in tasks if not used.intersection(ids)]
+    wanted = set().union(*(ids for ids, _ in tasks))
+    data = {}
+    for kind in ("texts", "images", "tables"):
+        for x in _rows(root, kind):
+            if x["id"] in wanted:
+                text = _table(x) if kind == "tables" else x["title"]
+                if kind == "texts":
+                    text += "\n"+x["text"]
+                data[x["id"]] = text.encode()
+
+    counts = Counter()
+    for inventory, row in tasks:
+        m = row["metadata"]
+        ids = sorted(inventory, key=lambda i: (sha256(data[i]).digest(), i))
+        raw = [data[i] for i in ids]
+        words = list(map(_terms, raw))
+        order = _rank(raw, row["question"])
+        images = [i for i in order if ids[i] in m["image_doc_ids"]]
+        others = [i for i in order if i not in images]
+        links = {i: [j for j in images if _mentions(words[i], words[j])] for i in others}
+        lead = next((i for i in others if links[i]), others[0])
+        predictions = []
+        for first in (others[0], lead):
+            second = max(images, key=lambda j: len(words[j]) if j in links[first] else 0)
+            predictions.append({ids[first], ids[second]})
+        target = {s["doc_id"] for s in row["supporting_context"]}
+        mid = "+".join(sorted({a["modality"] for step in m["intermediate_answers"] for a in step}))
+        counts[mid, predictions[0] == target, predictions[1] == target] += 1
+    print("TRAIN questions", len(tasks), "tables", len({r["metadata"]["table_id"] for _, r in tasks}))
+    print("Counts by intermediate modality, follow hit, linked hit", sorted(counts.items()))
 
 
 def main():
@@ -176,6 +229,7 @@ def main():
     from transformers import AutoProcessor, Qwen3VLConfig
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--transfer", action="store_true", help="also run the disjoint TRAIN metadata check")
     for name in ("dataset", "images", "processor"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -192,7 +246,9 @@ def main():
         costs = dict(zip(ids, torch.bincount(batch["owners"]).tolist(), strict=True))
         verify_controls(ids, records, cases, costs)
         print(pin["bank"][:6], sum(costs.values()), "verified")
-    print("Verified 12 banks, 24 questions and 288 source opens including diagnostics.")
+    print("Verified 12 banks, 24 questions and 384 source opens including diagnostics.")
+    if args.transfer:
+        transfer(args.dataset)
 
 
 if __name__ == "__main__":

@@ -2015,6 +2015,8 @@ No byte limit rules out a two-source choice. Each arm gets 48 opens.
 | Split BM25 | 16 | 16 | 2 | 2 | 0 | 30 | 1,005,541 | 5,408 |
 | Follow title | 16 | 16 | 16 | 16 | 6 | 16 | 1,203,084 | 5,401 |
 | Follow swapped question | 0 | 0 | 0 | 0 | 0 | 48 | 1,203,084 | 5,401 |
+| Linked title | 22 | 22 | 21 | 21 | 10 | 5 | 1,254,313 | 5,614 |
+| Linked swapped question | 0 | 0 | 0 | 0 | 0 | 48 | 1,254,313 | 5,614 |
 | Fixed first of each modality | 0 | 0 | 2 | 0 | 0 | 46 | 1,209,214 | 5,576 |
 | Known text, diagnostic | 24 | 24 | 23 | 23 | 11 | 1 | 1,208,351 | 5,698 |
 
@@ -2035,6 +2037,21 @@ policy to increase full hits here. All 16 correct first reads already
 led to the required image. Report gains and losses against follow on
 the same questions, including the eight first-read failures.
 
+**Exploratory linked-title comparison.** All 24 support texts mention
+the target image title, 22 mention no competing title and zero questions
+mention the target title. After inspecting those links we added one flag
+per non-image source at ingestion. Does it contain any image title as
+a contiguous sequence of lowercase ASCII alphanumeric words? Choose the
+highest BM25 flagged source if available, then run the same title follow.
+This recovers six of the eight failed first reads and five full pairs
+without losing any. By annotated intermediate modality, full hits move
+from 14 to 15 of 15 for text and from 2 to 6 of 9 for image. Both first
+read failures are in 838e2e. Question 2 in 8e320b misses the image even
+given the correct text. On the 10-bank subset linked gets 17/20 and
+8/10 banks. Report paired wins and losses against both policies.
+Title links alone leave only three possible extra hits. Retrieval here
+cannot establish reliance on pixels without a separate intervention.
+
 #### Replay the frozen panel offline
 
 Use [the pinned dataset directory](https://github.com/allenai/multimodalqa/tree/4dd14328c6d02a4daa357cc6032915a0b14602e3/dataset)
@@ -2049,9 +2066,19 @@ python -m atlas.benchmarks.native_multimodal_panel DATASET_DIR IMAGES_ZIP PROCES
 
 The [replay](native_multimodal_panel.py) reconstructs the 12 frozen
 unions from the inventory hashes, checks source bytes, matches both
-processor orders and recomputes the six controls. It reads the committed
+processor orders and recomputes the eight controls. It reads the committed
 question hashes and verifies the supporting source sets against TRAIN.
 It checks that the marked 10-bank subset contains 40 distinct support
 digests. It does not repeat the original search for eligible banks.
 No model weights or network calls are needed. The expected total is
-288 verified source opens, including the known-text diagnostic.
+384 verified source opens, including the known-text diagnostic.
+
+Append `--transfer` for a metadata-only TRAIN check. Use individual
+inventories with exactly one text and one image as labeled support.
+Exclude any inventory sharing any source ID (including table) with
+the frozen questions. Use all candidates without a token cap, breaking
+BM25 ties by SHA-256 of visible body or title then source ID. Follow
+gets 147/542 and linked gets 211/542 (67 gains, 3 losses). These
+questions cover 367 tables and can share sources with each other.
+This checks routing only, without verified opens or pixel access on
+the additional inventories. It is exploratory training data.
