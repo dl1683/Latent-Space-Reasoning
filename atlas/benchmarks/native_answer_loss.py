@@ -425,16 +425,17 @@ def prepare_evidence_batches(reader: NativeKvReader, documents: Sequence[str],
     bank = reader._prefill_cpu_ids(prefix)
     with torch.no_grad():
         builder.append(bank)
-        objectives = _finish_evidence(builder, labels, evidence)
+        objectives = _finish_evidence(builder, labels, evidence, [q for q, _ in examples])
     raw = [(prompt.to(reader.device), y.to(reader.device)) for prompt, y in cases]
     cached = [(prompt[:, prefix.shape[1]:].clone(), y.clone()) for prompt, y in raw]
     return WorldBatch(None, raw, objectives), WorldBatch(bank, cached, objectives)
 
 
-def _finish_evidence(builder, labels, plan):
+def _finish_evidence(builder, labels, plan, questions):
     index = builder.finish()
-    return tuple(index.supervise(pos, negatives=neg, temperature=plan.temperature, weight=plan.weight)
-                 for pos, neg in labels)
+    return tuple(index.supervise(pos, negatives=neg, temperature=plan.temperature, weight=plan.weight,
+                                 preferred=(plan.preferred or {}).get(q))
+                 for q, (pos, neg) in zip(questions, labels, strict=True))
 
 
 def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw):
@@ -556,7 +557,7 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
 
     if (not isinstance(grid, tuple) or len(grid) != 2 or any(type(n) is not int or n < 2 for n in grid)
             or len(worlds) != math.prod(grid) or reader.sink_prefix != CHAT_SINK_PREFIX
-            or any(not isinstance(plan, EvidencePlan) for _, plan in worlds)):
+            or any(not isinstance(plan, EvidencePlan) or plan.preferred for _, plan in worlds)):
         raise ValueError("expected a complete row-major grid of chat worlds")
     rows, cols = grid
     if type(limit) is not int or limit < 1:
@@ -745,7 +746,7 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
         writes += 1
     replay = True
     if builder is not None:
-        evidence = _finish_evidence(builder, labels, evidence)
+        evidence = _finish_evidence(builder, labels, evidence, questions)
         # Backward replays write() in reverse. Never append replayed windows.
         builder = None
     if pointer_only:

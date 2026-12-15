@@ -2541,6 +2541,31 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "detached"):
             objective({35: (None, values.detach())}, 36, 12)
 
+    def test_pointer_objective_ordering_preserves_evidence_gradients(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        rng = torch.Generator().manual_seed(821)
+        index = ValueIndex(tuple(range(20)), torch.randn(20, 1024, generator=rng))
+        values = torch.randn(1, 8, 2, 128, generator=rng, requires_grad=True)
+        cache = {35: (None, values)}
+        for negatives in (None, [0, 7]):
+            def loss(preferred):
+                return index.supervise([9, 2, 4], temperature=.2, weight=.5, negatives=negatives,
+                                       preferred=preferred)(cache, 36, 2)
+
+            base = loss(None)
+            scores = index._scores(cache, 36, 2) / .2
+            delta = scores[[2, 9]] - scores[4]
+            for preferred, gaps in (([4], delta), ([9, 2], -delta)):
+                actual = loss(preferred)
+                expected = base + .5 * torch.log1p(gaps.exp()).mean()
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(torch.autograd.grad(actual, values)[0],
+                                           torch.autograd.grad(expected, values, retain_graph=True)[0])
+            for invalid in ([], [2, 4, 9], [7]):
+                with self.assertRaisesRegex(ValueError, "preferred"):
+                    loss(invalid)
+
     def test_pointer_fit_defers_both_checks_but_rejects_even_with_finite_cache(self):
         from atlas.benchmarks.native_value_index import ValueIndex
 

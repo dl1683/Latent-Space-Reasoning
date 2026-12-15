@@ -30,15 +30,19 @@ class EvidencePlan(NamedTuple):
 
     Supply the complete query-blind pointer table and (required, negative)
     pointer sets per question. Only explicitly judged negatives compete.
+    Optional preferred subsets order required spans for first-read utility.
     """
     names: Sequence[str]
     pointers: Sequence[Pointer]
     labels: Mapping[str, tuple[Sequence[Pointer], Sequence[Pointer]]]
     temperature: float
     weight: float
+    preferred: Mapping[str, Sequence[Pointer]] | None = None
 
     def prepare(self, reader, ids, documents, questions, *, offsets=None, coverage=None):
         _check_scale(self.temperature, self.weight)
+        if self.preferred is not None and not self.preferred.keys() <= self.labels.keys():
+            raise ValueError("unknown question in preferred evidence")
         sources = {n: d.encode() for n, d in zip(self.names, documents, strict=True)}
         if len(sources) != len(documents) or len(set(self.pointers)) != len(self.pointers):
             raise ValueError("duplicate source names or pointers")
@@ -310,7 +314,7 @@ class ValueIndex:
                     break
         return tuple(result)
 
-    def supervise(self, positives, *, temperature, weight, negatives=None):
+    def supervise(self, positives, *, temperature, weight, negatives=None, preferred=None):
         """Bind one question's complete set of required pointers for offline training.
 
         The caller supplies an immutable, query-blind index for this exact
@@ -327,6 +331,13 @@ class ValueIndex:
         if not required or len(required) == len(self.pointers) or any(p not in positions for p in required):
             raise ValueError("expected known positive pointers and at least one negative")
         indices = sorted(positions[p] for p in required)
+        preference = None
+        if preferred is not None:
+            leads = set(preferred)
+            if not leads or not leads < required:
+                raise ValueError("preferred evidence must be a nonempty strict subset of positives")
+            preference = [i for i, j in enumerate(indices) if self.pointers[j] in leads]
+            others = [i for i in range(len(indices)) if i not in preference]
         selection = None
         if negatives is not None:
             pool = set(negatives)
@@ -347,8 +358,7 @@ class ValueIndex:
                 with torch.no_grad():
                     _capture(self, scores.detach() if selection is None else self._scores(cache, layers, length))
             logits = scores.float() / temperature
-            # Rank every positive against the same negatives. Required
-            # passages never compete with one another for probability mass.
+            # Preserve the full evidence loss even when ordering the first read.
             if selection is None:
                 competitors = logits.clone()
                 competitors[indices] = -torch.inf
@@ -356,6 +366,9 @@ class ValueIndex:
             else:
                 positives, competitors = logits[:len(indices)], logits[len(indices):]
             cost = torch.nn.functional.softplus(competitors.logsumexp(0) - positives).mean()
+            if preference is not None:
+                gaps = positives[others][:, None] - positives[preference][None, :]
+                cost = cost + torch.nn.functional.softplus(gaps).mean()
             if not torch.isfinite(cost * weight):
                 raise FloatingPointError("nonfinite pointer loss")
             return cost * weight

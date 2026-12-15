@@ -137,8 +137,27 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
     return dict(sorted(data.items())), cases, changed
 
 
+def _preferred_leads(index, data, question, support, positives, reverse):
+    """Simulate the fixed BM25 continuation over the verified immutable training bytes."""
+    successful = []
+    for seed in positives:
+        raw = data[seed.source_id][seed.byte_start:seed.byte_end]
+        if len(raw) > 16384:
+            continue
+        ranked = _lexical(index, follow_prompt(question, raw))
+        row = index.shortlist(None, 16384, None, False, ranked=(seed, *ranked), max_opens=16)
+        spans = {}
+        for p in row:
+            spans.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+        if all(_complete(spans.get(name, ()), len(data[name])) for name in support):
+            successful.append(seed)
+    if not successful or len(successful) == len(positives):
+        return ()
+    return tuple(p for p in positives if (p in successful) != reverse)
+
+
 def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False,
-                   development=False, reserved_targets=None):
+                   development=False, reserved_targets=None, lead_preference=None):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -171,9 +190,18 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     pointers from the follow-up loss. Neither changes the negatives, excludes
     the original tail targets or sends extra passage text to the reader.
     Leave unset for the full follow-up population.
+
+    On the development fit only, lead_preference="complete" adds a mean
+    pairwise logistic term for initial questions where only some required
+    spans lead to complete evidence via conditioned BM25 (16 opens, 16 KiB).
+    "reverse" flips those preferences on exactly the same pairs. The ordinary
+    loss, negatives and follow prompts are unchanged. Evaluate adaptive_bm25
+    and direct coverage on the separate development replay.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
+    if lead_preference is not None and (not development or lead_preference not in ("complete", "reverse")):
+        raise ValueError("lead preference requires development and complete or reverse")
     if reserved_targets is not None and (not follow or reserved_targets not in ("all_unread", "outside_prefix")):
         raise ValueError("reserved targets require follow=True and all_unread or outside_prefix")
     data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate,
@@ -181,7 +209,8 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
-    if follow:
+    preferred = {}
+    if follow or lead_preference is not None:
         index = NavigationIndex(FollowIndex(pointers, data))
     grouped = {name: [] for name in data}
     for p in pointers:
@@ -201,6 +230,10 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
                 raise ValueError("incomplete support coverage")
         positives, negatives = spans(support), spans(distractors - changed)
         labels[question] = positives, negatives
+        if lead_preference is not None:
+            leads = _preferred_leads(index, data, question, support, positives, lead_preference == "reverse")
+            if leads:
+                preferred[question] = leads
         examples.append((question, answer))
         if follow:
             seed = next(iter(_lexical(index, question)), None)
@@ -230,7 +263,7 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
             labels[prompt] = remaining, rivals
             examples.append((prompt, answer))
     return ([doc.decode() for doc in data.values()], examples,
-            EvidencePlan(tuple(data), pointers, labels, temperature, weight))
+            EvidencePlan(tuple(data), pointers, labels, temperature, weight, preferred or None))
 
 
 def _match_lengths(lengths, count, total):

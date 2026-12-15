@@ -572,6 +572,25 @@ def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
     assert {p.source_id for p in negatives} == {"b"}
 
 
+def test_first_read_preference_preserves_all_required_evidence(monkeypatch):
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"a": b"harbor", "b": b"junction", "c": b"distractor"}
+    cases = [("harbor", {"a", "b"}), ("harbor junction", {"a", "b"})]
+    supervision = [("answer", {"c"})] * 2
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, set(), supervision))
+    options = dict(temperature=.1, weight=1., development=True, follow=True)
+    docs, examples, base = replay.training_panel(None, 0, **options)
+    assert base.preferred is None
+    for mode, source in (("complete", "b"), ("reverse", "a")):
+        actual, pairs, plan = replay.training_panel(None, 0, lead_preference=mode, **options)
+        assert (actual, pairs, plan.labels) == (docs, examples, base.labels)
+        assert set(plan.preferred) == {"harbor"}
+        assert [p.source_id for p in plan.preferred["harbor"]] == [source]
+    with pytest.raises(ValueError, match="development"):
+        replay.training_panel(None, 0, temperature=.1, weight=1., lead_preference="complete")
+
+
 def test_reserved_fit_changes_only_protected_follow_positives(monkeypatch):
     from atlas.benchmarks import native_musique_navigation as replay
 
