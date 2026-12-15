@@ -128,6 +128,85 @@ def test_reserved_harness_charges_once_and_checks_the_bound_generation(tmp_path)
     assert ledger.calls == ledger.verified == 12
 
 
+def test_resident_evidence_reader_binds_budget_and_rejects_retired_reads(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from atlas.benchmarks.native_session import NativeSession, _verified_sources
+    from atlas.benchmarks.verified_opens import OpenLedger
+    from atlas.custody import Pin
+
+    data = {f"base{i:02}": b"ferry route" for i in range(16)}
+    data["extra"] = b"new harbor!"
+    paths = {n: tmp_path / n for n in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    binding, _ = _verified_sources(atlas, directory, data, True)
+    extra = next(p for p in atlas.snapshot.pointers if p.source_id == "extra")
+    session = NativeSession(None, None, None, max_total_tokens=8192)
+
+    def publish(version, binding):
+        old = session._worlds.head()
+        world = SimpleNamespace(version=version, binding=binding)
+        assert session._worlds.publish(old, Pin(old.epoch, old.version + 1, world))
+
+    publish("unranked", binding)
+    with pytest.raises(ValueError, match="enable_ranking"):
+        session.evidence_reader(version="unranked")
+    binding = binding._replace(value_index=object())
+    publish("first", binding)
+    session.rank = Mock(return_value=(extra,))
+    read = session.evidence_reader(version="first")
+    ledger = OpenLedger(paths, 16, 16384)
+    opened = read("ferry", ledger)
+    assert opened[12] == (extra, data["extra"])
+    assert ledger.calls == ledger.verified == 16
+    assert ledger.bytes_read == 16 * len(data["extra"])
+    session.rank.assert_called_once_with("ferry\nAlready read passage:\nferry route", version="first", k=16)
+    with pytest.raises(ValueError, match="fresh"):
+        read("ferry", ledger)
+
+    again = Mock(return_value=(extra,))
+    session.rank_with_followup = Mock(return_value=((), again))
+    weighted = session.evidence_reader(version="first", gamma=2., gate_weighted=True)
+    assert len(weighted("ferry", OpenLedger(paths, 12, 16384))) == 12
+    session.rank_with_followup.assert_not_called()
+    assert weighted("ferry", OpenLedger(paths, 16, 16384)) == opened
+    session.rank_with_followup.assert_called_once_with("ferry", version="first", gamma=2., gate_weighted=True, k=16)
+    again.assert_called_once_with("ferry\nAlready read passage:\nferry route")
+
+    class RetireOnLastRead(OpenLedger):
+        def open(self, *args):
+            raw = super().open(*args)
+            if self.calls == self.max_calls:
+                session.invalidate()
+            return raw
+
+    ledger = RetireOnLastRead(paths, 16, 16384)
+    with pytest.raises(RuntimeError, match="retired"):
+        read("ferry", ledger)
+    assert ledger.calls == ledger.verified == 16
+    publish("replacement", binding)
+    unused = OpenLedger(paths, 12, 16384)
+    with pytest.raises(RuntimeError, match="retired"):
+        weighted("ferry", unused)
+    assert unused.calls == 0
+    replacement = session.evidence_reader(version="replacement")
+
+    class EditOnFirstRead(OpenLedger):
+        def open(self, *args):
+            raw = super().open(*args)
+            atlas.maintain(add_or_edit_sources=[("extra", b"changed")])
+            return raw
+
+    interrupted = EditOnFirstRead(paths, 12, 16384)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        replacement("ferry", interrupted)
+    assert interrupted.calls == interrupted.verified == 1
+
+
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
             "two": b"Historic waterfront path leads to the harbor terminal.",

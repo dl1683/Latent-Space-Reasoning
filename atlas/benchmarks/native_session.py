@@ -25,6 +25,14 @@ session.rank(question, version=version, k=16) before any text generation.
 Pass the returned tuple as ranked= to a bound navigation function.
 For scored candidates without decoding use session.lookup(question, version=version).
 For the same behavior over MCP set rank_pointers=True and max_new_tokens=0.
+For budgeted, verified source reads from a local Python harness::
+
+    from atlas.benchmarks.verified_opens import OpenLedger
+    version = session.load_atlas(atlas, index_dir, sources, enable_follow=True, enable_ranking=True)
+    read = session.evidence_reader(version=version)
+    ledger = OpenLedger(paths, max_calls=16, max_bytes=16384)
+    evidence = read(question, ledger)  # ordered (pointer, verified bytes) pairs
+
 For one combined text and pointer read from that same loaded version::
 
     answer = session.ask(question, version=version, rank_k=16)
@@ -546,6 +554,65 @@ class NativeSession:
         if read.value is None:
             raise RuntimeError("resident corpus retired during follow-up")
         return read.value
+
+    def evidence_reader(self, *, version: str, gamma: float | None = None, gate_weighted: bool = False):
+        """Bind a budgeted harness read to one verified UTF-8 Atlas generation.
+
+        Enable both follow and ranking at load. Supply a fresh OpenLedger
+        over the same authorized paths for each question. Rebuild on edits.
+        The first twelve blind reads stay fixed. Only when a tail exists,
+        rank using the first verified passage. An explicit gamma additionally
+        runs an initial private ranking for attention-based follow-up.
+        The ledger charges real opens even on failure. Never retry I/O
+        automatically or release buffered bytes after a version change.
+        """
+        import math
+        from atlas.benchmarks.native_follow import NavigationIndex
+        from atlas.benchmarks.verified_opens import follow_reserved
+
+        if gamma is not None and (type(gamma) not in (int, float) or not math.isfinite(gamma) or gamma < 0):
+            raise ValueError("expected finite nonnegative gamma")
+        if type(gate_weighted) is not bool or (gate_weighted and gamma is None):
+            raise ValueError("gate weighting requires an explicit gamma")
+
+        def current():
+            pin = self._worlds.head()
+            world = pin.payload
+            if world is None or world.version != version:
+                raise RuntimeError("resident corpus retired during evidence read")
+            binding = world.binding
+            if binding is None or binding.follow_index is None or binding.value_index is None:
+                raise ValueError("load_atlas with enable_follow=True and enable_ranking=True is required")
+            binding.validate()
+            if self._worlds.head() is not pin or self._worlds.is_fenced:
+                raise RuntimeError("resident corpus retired during evidence read")
+            return binding
+
+        # Reuse the verified source index. Do not capture a retired world's
+        # donor cache in a long-lived harness callback.
+        index = NavigationIndex(current().follow_index)
+        current()
+
+        def navigate(question=None, *, method=None, linked, **kwargs):
+            current()
+            row = index.shortlist(question, method=method, linked=linked, **kwargs)
+            current()
+            return row
+
+        def read(question, ledger):
+            def rank(prompt):
+                if gamma is None:
+                    return self.rank(prompt, version=version, k=16)
+                _, again = self.rank_with_followup(question, version=version, gamma=gamma,
+                                                   gate_weighted=gate_weighted, k=16)
+                return again(prompt)
+
+            current()
+            opened = follow_reserved(ledger, question, rank, navigate, validate=current)
+            current()
+            return opened
+
+        return read
 
     def _bind_atlas(self, atlas, index_dir, sources, version, max_new_tokens, rank_pointers=False):
         if (sources is None) == (version is None):

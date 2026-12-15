@@ -74,7 +74,7 @@ def reserved_row(navigate, baseline, ranked):
                     ranked=(*baseline[:12], *ranked, *baseline[12:]))
 
 
-def follow_reserved(ledger, question, rank, navigate, *, condition=True):
+def follow_reserved(ledger, question, rank, navigate, *, condition=True, validate=None):
     """Open the two-pass row with optional latent replacements after the first twelve.
 
     For a fixed authorized UTF-8 snapshot, bind navigate once with bind_navigation.
@@ -86,7 +86,9 @@ def follow_reserved(ledger, question, rank, navigate, *, condition=True):
     Only the first verified passage enters the private prompt. The protected
     prefix is read exactly once. No rank call when there is no tail. An empty
     ranking preserves the blind order. With condition=False rank the question
-    alone. The ledger covers actual source I/O, not reader compute.
+    alone. Optional validate() checks a bound generation after each open
+    before using the result or spending another call. The ledger covers
+    actual source I/O, not reader compute.
     """
     if ledger.calls or ledger.bytes_read or ledger.budget_denied:
         raise ValueError("expected a fresh ledger")
@@ -102,6 +104,8 @@ def follow_reserved(ledger, question, rank, navigate, *, condition=True):
         raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
         if raw is None:
             raise RuntimeError("unverified or over-budget read")
+        if validate is not None:
+            validate()
         opened.append((p, raw))
 
     for p in baseline[:12]:
