@@ -103,6 +103,26 @@ class NativeWriterTests(unittest.TestCase):
             self.bank = (torch.zeros(36, 8, 64, 128, dtype=torch.bfloat16),
                          torch.ones(36, 8, 64, 128, dtype=torch.bfloat16), 64)
 
+    def test_prepare_unlabeled_intermediate_world(self):
+        reader = self.reader
+        reader.stop_ids = (0,)
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.device = "cpu"
+        reader.tokenizer = Mock()
+        prefix = torch.tensor([[1, 2, 3]])
+        reader.strict_exact_prefix_ids = Mock(return_value=prefix)
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        for documents, eos in (([], 0), (["public document"], 99)):
+            with self.assertRaises(ValueError):
+                native.prepare_world_batch(reader, documents, [], eos_id=eos, max_total_tokens=100)
+        reader._prefill_cpu_ids.assert_not_called()
+        batch = native.prepare_world_batch(reader, ["public document"], [], eos_id=0, max_total_tokens=100)
+        self.assertIs(batch.bank, self.bank)
+        self.assertEqual(batch.cases, [])
+        reader.strict_exact_prefix_ids.assert_called_once_with(["public document"], max_total_tokens=100)
+        reader._prefill_cpu_ids.assert_called_once_with(prefix)
+        reader.tokenizer.assert_not_called()
+
     @patch.object(native, "generate_from_bank")
     def test_three_controls_hold_prefix_and_suffix_fixed(self, generate):
         self.gated.training = self.reader.model.training = False

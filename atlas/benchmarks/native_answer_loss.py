@@ -237,11 +237,13 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
     Supply authorized, sanitized documents and (exact generation suffix, answer
     text without EOS) pairs. Match the tokenizer settings of generate_from_bank.
     Full-text tokenization here checks boundaries, never runs the donor per case.
-    Only the query-independent document IDs enter the shared cache. Reserve any
+    Empty examples are allowed for intervening unlabeled writes; world_gradients
+    requires the final world to have questions. Only query-independent document
+    IDs enter the shared cache. Reserve any
     extra room needed for writer seeds or free generation separately.
     """
-    if not documents or not examples or eos_id not in reader.stop_ids:
-        raise ValueError("expected documents, examples and a configured stop ID")
+    if not documents or eos_id not in reader.stop_ids:
+        raise ValueError("expected documents and a configured stop ID")
     prefix = reader.strict_exact_prefix_ids(documents, max_total_tokens=max_total_tokens)
     base = reader.sink_prefix + serialize_exact_prefix_units(documents)
     cases = []
