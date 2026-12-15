@@ -307,6 +307,13 @@ class MapSession:
         callback = after_two(self._bank, request, vector)
         return request.record(ledger, replan=callback, stop=stop)
 
+    def read_fourth(self, question, ledger, *, stop=None):
+        """Opt in to the combined reader plus an unpaired heading choice on read four."""
+        from atlas.benchmarks.embedding_fourth import read
+
+        request, vector = self._plan(question, ledger.max_calls, ledger.max_bytes, False)
+        return read(self._bank, request, vector, ledger, stop=stop)
+
     def _plan(self, question, max_calls, max_bytes, search_only):
         if type(search_only) is not bool:
             raise TypeError("expected boolean search_only")

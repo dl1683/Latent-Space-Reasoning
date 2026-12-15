@@ -386,6 +386,56 @@ entirely from the no-direct group (246 to 265 of 380, 32 wins and
 protected by the last read. Treat this as an early stopping option
 to validate on fresh questions. No change to the default.
 
+### Which source should supply a fourth read?
+
+Use [the fourth-read replay](embedding_fourth.py) with the same 6606-source
+TRAIN bank, matching 8B vectors, bound session, and trusted source paths.
+Give each policy its own four-call, 2048-byte ledger. The earlier
+combined policy determines the first three reads.
+
+```python
+from atlas.benchmarks.embedding_fourth import compare
+from atlas.benchmarks.embedding_hybrid_controls import assess
+
+rows = [compare(bank, session.plan(q, max_calls=4, max_bytes=2048), v, paths)
+        for q, v in zip(questions[:560], vectors[:560], strict=True)]
+totals, scores = assess(labels[:560], rows, changed, prefix=4)
+```
+
+Repeat recomputes the protected query discount after the third read.
+For the graph policies require three distinct sources and consider only
+outgoing links to affordable opening spans in other sources. Any selects
+the largest link weight. Unpaired requires exactly two of the three
+sources to be connected by a heading mention in either direction. It
+takes the strongest candidate from the remaining source. Paired uses
+the same trigger but follows a link from the connected two. When there
+is no qualifying target keep the original order. Links reflect full
+indexed content, possibly beyond the spans read. The decision has no
+access to labels, support counts or the desired number of hops.
+
+For the opt-in unpaired policy use
+`pairs = session.read_fourth(question, OpenLedger(paths, 4, 2048), stop=enough)`.
+This uses one query callback and returns verified pointer/byte pairs.
+The first three reads matched across policies. The combined baseline
+reproduced the prior implementation's full read sequence in all 560 cases.
+
+| Policy | Changed sequences | Complete /560 | Wins/losses vs combined | Four sources /92 | No direct /380 | Total bytes | Unlabeled bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Combined | 0 | 393 | 0/0 | 20 | 301 | 818210 | 341367 |
+| Repeat | 317 | 383 | 3/13 | 20 | 292 | 826823 | 354997 |
+| Any | 65 | 405 | 15/3 | 31 | 300 | 823945 | 337591 |
+| Paired | 13 | 389 | 0/4 | 17 | 301 | 819587 | 342276 |
+| Unpaired | 20 | 405 | 12/0 | 31 | 302 | 820047 | 336828 |
+
+Unpaired tied Any with three wins and three losses head to head. Its
+advantage here is fewer changes. Eleven of its twelve gains over combined
+came from questions requiring four sources. No MuSiQue order changed
+under Unpaired. Only one no-direct order changed. Direct is defined by
+links among required sources, while the policy can use any opened source
+including a distractor. This is evidence for using explicit structure in
+this panel. It does not establish implicit discovery or robustness on
+fresh inputs. Retain Any as a comparator and leave default planning alone.
+
 ## Allocate the remaining budget with a local reader
 
 Use this opt-in step when the reader can assign a utility to each proposed
