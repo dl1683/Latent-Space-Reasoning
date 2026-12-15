@@ -12,7 +12,10 @@ Only use text when status is "generated". A version is local to one load.
 For a dedicated Atlas instance with a persisted source census, use
 `atlas.reader_fn = session.atlas_reader(atlas, index_dir, sources)` instead.
 Rebind after maintenance. The hook adds text only when Atlas returns pointers.
+Alternatively, on an Atlas without that hook, use session.orient_server(...)
+for the full MCP response and separate per-call receipts, even without pointers.
 """
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 from threading import Lock
@@ -75,6 +78,26 @@ class NativeSession:
         At read time check the in-memory pin and exact manifest, without opening
         source files. Raise on drift so no result combines different generations.
         """
+        read = self._bind_atlas(atlas, index_dir, sources, max_new_tokens)
+        return lambda query, result: read(query, result)["text"]
+
+    def orient_server(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
+                      receipt_path: str | Path, run_id: str, max_new_tokens: int = 32):
+        """Construct the in-process MCP handler. No network or subprocess is started.
+
+        Use a dedicated Atlas with no reader_fn. Rebuild the handler on source
+        changes. Use full output because compact modes may omit reader text.
+        """
+        from atlas.mcp_orient import OrientServer
+
+        if atlas.reader_fn is not None or not run_id.strip():
+            raise ValueError("expected an Atlas without a reader hook and a nonempty run ID")
+        read = self._bind_atlas(atlas, index_dir, sources, max_new_tokens)
+        backend = _ResidentBackend(atlas, read, self._limit, max_new_tokens)
+        return OrientServer(atlas, backend=backend, index_dir=index_dir,
+                            receipt_path=receipt_path, run_id=run_id)
+
+    def _bind_atlas(self, atlas, index_dir, sources, max_new_tokens):
         from atlas.chunk import redact_source_bytes_v3
         from atlas.snapshot import _disk_manifest_token, is_withheld_path
 
@@ -113,7 +136,7 @@ class NativeSession:
             validate()
             if answer["status"] != "generated":
                 raise RuntimeError("resident corpus retired during orientation")
-            return answer["text"]
+            return answer
 
         return orient
 
@@ -167,7 +190,8 @@ class NativeSession:
             result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
                                         transition=self._params.transition, latent_steps=2,
                                         max_new_tokens=max_new_tokens)
-            return dict(result, version=version, status="generated")
+            return dict(result, version=version, status="generated",
+                        global_slots=0 if world is None else self._params.seeds.shape[1])
 
         with self._device:
             self._check()
@@ -178,3 +202,35 @@ class NativeSession:
             if read.value is None:
                 return {"status": "abstained", "version": version}
             return read.value
+
+
+class _ResidentBackend:
+    """Serve an independently generated orientation alongside Atlas candidate pointers."""
+
+    kind = "tier1"
+    name = "native_resident"
+
+    def __init__(self, atlas, read, limit, max_new_tokens):
+        self.atlas, self.read = atlas, read
+        self.limit, self.max_new_tokens = limit, max_new_tokens
+
+    def orient(self, query, *, k, hop2_quota, max_per_source):
+        if self.atlas.reader_fn is not None:
+            raise RuntimeError("unexpected second reader on resident backend")
+        result = self.atlas.orient(query, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source)
+        answer = self.read(query, result)
+        version = answer["version"]
+        # Account for actual memory inputs. Candidate spans were never opened
+        # or fed back to the reader and cannot be counted as evidence used.
+        items = [f"{version}:prefix", f"{version}:slots"]
+        text = answer["text"]
+        partial = result.partial or not text.strip() or not result.pointers
+        return replace(result, orientation_text=text, partial=partial), {
+            "actual_backend": self.name, "source_manifest_id": "sha256:" + result.loaded_manifest_sha256,
+            "pin_identity": version, "admitted_items": items, "used_items": items,
+            "reader_invocations": 1, "latent_steps": answer["latent_steps"],
+            "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
+            "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens,
+                              **{key: answer[key] for key in ("memory_tokens", "global_slots", "prompt_tokens",
+                                                             "generated_tokens", "forward_passes", "stop_reason")}},
+        }

@@ -1,4 +1,6 @@
 """Cache and tensor contract for private world proposals. No donor inference."""
+from dataclasses import replace
+import json
 import os
 import tempfile
 import unittest
@@ -14,6 +16,50 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_resident_mcp_separates_reader_use_from_pointer_coverage(self):
+        from atlas.benchmarks.native_session import NativeSession
+        from atlas.engine import Atlas
+
+        sources = {"GOAL.md": (Path(__file__).resolve().parents[2] / "GOAL.md").read_bytes()}
+        atlas = Atlas()
+        harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=2048)
+        answer = dict(status="generated", text="resident orientation", version="private-version",
+                      memory_tokens=800, global_slots=32, prompt_tokens=18, generated_tokens=2,
+                      forward_passes=6, latent_steps=2, stop_reason="stop_id")
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="atlas_orient", arguments=dict(query="What is the end goal?", k=1)))
+        with tempfile.TemporaryDirectory() as temp, patch.object(harness, "load", return_value=answer["version"]), \
+                patch.object(harness, "ask", return_value=answer) as ask:
+            atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
+            log = Path(temp) / "calls.jsonl"
+            server = harness.orient_server(atlas, temp, sources, receipt_path=log, run_id="public")
+            sources.clear()
+            result = server.handle(request)["result"]
+            self.assertNotIn(answer["version"], json.dumps(result))
+            self.assertIn(answer["text"], result["content"][0]["text"])
+            self.assertEqual(result["structuredContent"]["orientation_text"], answer["text"])
+            self.assertTrue(result["structuredContent"]["pointers"])
+            routed = atlas.orient("What is the end goal?", k=1)
+            empty = replace(routed, pointers=(), pointer_roles=(), pointer_scores=())
+            with patch.object(atlas, "orient", return_value=empty):
+                partial = server.handle(request)["result"]["structuredContent"]
+            self.assertEqual(partial["orientation_text"], answer["text"])
+            self.assertEqual(partial["pointers"], [])
+            self.assertTrue(partial["partial"])
+            self.assertEqual(ask.call_count, 2)
+            first, second = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertTrue(first["native_memory_success"])
+            self.assertFalse(second["native_memory_success"])
+            self.assertEqual(second["memory_status"], "partial_memory")
+            for row in (first, second):
+                self.assertEqual(row["pin_identity"], answer["version"])
+                self.assertEqual(row["source_manifest_id"], "sha256:" + routed.loaded_manifest_sha256)
+                self.assertEqual(row["reader_invocations"], 1)
+                self.assertEqual(row["latent_steps"], 2)
+                self.assertEqual(row["raw_source_reads"], 0)
+                self.assertEqual(row["memory_budget"]["global_slots"], 32)
+                self.assertNotIn(answer["text"], json.dumps(row))
+
     def test_atlas_reader_matches_live_manifest_and_source_bytes(self):
         from atlas.benchmarks.native_session import NativeSession
         from atlas.engine import Atlas
