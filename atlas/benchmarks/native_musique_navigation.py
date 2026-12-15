@@ -533,6 +533,19 @@ def _read(paths, row, budget=16384):
     return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
 
 
+def _short_budget_rows(paths, index, question, external):
+    """Rerun the selection policy at eight opens, not a prefix of sixteen."""
+    options = dict(max_bytes=8192, max_opens=8, linked=False)
+    rows = {method: index.shortlist(question, method=method, **options)
+            for method in ("bm25", "two_pass")}
+    for arm, ranked in external.items():
+        rows[arm] = index.shortlist(None, method=None, ranked=ranked, **options)
+        rows[arm + "_two_pass"] = index.shortlist(question, method="two_pass", ranked=ranked, **options)
+    if any(len(row) > 8 for row in rows.values()):
+        raise RuntimeError("short-budget selection exceeded open cap")
+    return {arm: _read(paths, row, budget=8192) for arm, row in rows.items()}
+
+
 def _latent_read(paths, index, question, first, follow):
     """Replay the harness with a previously validated, affordable first pointer."""
     ledger = OpenLedger(paths, 16, 16384)
@@ -1138,7 +1151,7 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
         trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False,
-        prefix_diagnostics=False, latent_follow=False, phrase_graph=False):
+        prefix_diagnostics=False, latent_follow=False, phrase_graph=False, short_budget_replay=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -1218,6 +1231,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     null without a second group. This is sensitivity, not a confidence interval.
     It does not rerank at a smaller budget or infer
     that unlabeled passages were irrelevant. No extra reads or forwards.
+    short_budget_replay=True separately reruns direct and two-pass selection
+    at eight opens / 8192 bytes on blind development. Two-pass reallocates
+    seeds to follow-ups; the eight-read prefix of a sixteen-read policy does
+    not measure this intervention. Reuse the initial rank for all external
+    arms, charge fresh verified opens, and report them separately. This does
+    not rerun conditioned readers or the twelve-open phrase reservation.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -1229,6 +1248,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         raise ValueError("latent follow requires a reader and blind source-disjoint development")
     if type(prefix_diagnostics) is not bool or (prefix_diagnostics and (not development or oracle)):
         raise ValueError("prefix diagnostics require blind source-disjoint development")
+    if type(short_budget_replay) is not bool or (short_budget_replay and (not development or oracle)):
+        raise ValueError("short budget replay requires blind source-disjoint development")
     if type(phrase_graph) is not bool or (phrase_graph and (not development or oracle)):
         raise ValueError("phrase graph requires blind source-disjoint development")
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
@@ -1315,6 +1336,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             else:
                 version = load_target()
         results = {}
+        short_results = {}
         feedback = {}
         comparisons = {}
         reserved_counts = {}
@@ -1435,6 +1457,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                                   changed_set=int(set(left) != set(right)),
                                   changed_first=int(left[:1] != right[:1]),
                                   shared_pointers=len(set(left) & set(right)))
+            if short_budget_replay:
+                for arm, row in _short_budget_rows(paths, index, q, external).items():
+                    short_results.setdefault(arm, []).append(row)
             for arm, ranked in external.items():
                 row = index.shortlist(q, 16384, "two_pass", False, ranked=ranked, max_opens=16)
                 results.setdefault(arm + "_two_pass", []).append(_read(paths, row))
@@ -1459,6 +1484,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 metadata["proposal_drift"] = _proposal_drift(
                     index, data, cases, changed, seed_sources, options["seed_distractors"],
                     repairable, proposed, results)
+    if short_budget_replay:
+        metadata["short_budget_replay"] = dict(max_opens=8, max_bytes=8192,
+                                               **_grade(short_results, data, cases, changed))
     if prefix_diagnostics:
         metadata["prefix_completion"] = _prefix_completion(results, data, cases, changed)
     if comparisons:
@@ -1483,4 +1511,6 @@ if __name__ == "__main__":
     parser.add_argument("--reach", action="store_true", help="Measure verified coverage beyond two_pass candidates.")
     parser.add_argument("--prefix-diagnostics", action="store_true", help="Score verified read prefixes (development only).")
     parser.add_argument("--phrase-graph", action="store_true", help="Replay phrase routing and controls on development.")
+    parser.add_argument("--short-budget-replay", action="store_true",
+                        help="Rerun direct and two-pass selection at eight opens on development.")
     print(json.dumps(run(**vars(parser.parse_args()))))

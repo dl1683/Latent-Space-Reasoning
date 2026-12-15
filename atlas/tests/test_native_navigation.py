@@ -816,7 +816,8 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
         return "version"
 
     session.load_atlas.side_effect = load
-    opts = dict(session=session, latent_follow=True, development=True, prefix_diagnostics=True)
+    opts = dict(session=session, latent_follow=True, development=True, prefix_diagnostics=True,
+                short_budget_replay=True)
     report = replay.run(None, **opts)
     arms = report["arms"]
     assert arms["adaptive_matched"]["all_complete"] == 3
@@ -838,6 +839,11 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
     assert arms["shared_query_only"]["abstentions"] == 1
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["adaptive_value"]["both"] == 2
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["matched"]["left_only"] == 3
+    short = report["short_budget_replay"]
+    assert short["questions"] == 3 and short["max_opens"] == 8 and short["max_bytes"] == 8192
+    assert short["arms"]["matched"]["all_complete"] == 1
+    assert short["arms"]["off"]["abstentions"] == 1
+    assert "adaptive_matched" not in short["arms"]
     assert session.rank.call_count == 12
     prompts = [c.args[0] for c in session.rank.call_args_list]
     assert prompts[3:5] == ["first\nAlready read passage:\nwharf", "first\nAlready read passage:\nharbor"]
@@ -1129,3 +1135,32 @@ def test_paired_completion_does_not_trade_bytes_for_opens_or_drop_misses():
                           [(3, 800), (3, 900), (4, 800), (4, 800), (1, 50)])
     assert costs == dict(left_only=0, right_only=1, neither=0, both=4,
                          cheaper=1, costlier=1, equal=0, tradeoff=2)
+
+
+def test_short_budget_reallocates_two_pass_reads(tmp_path):
+    from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+    from atlas.benchmarks.native_musique_navigation import _short_budget_rows
+
+    terms = ("cedar", "birch", "maple", "willow", "spruce", "poplar", "oak", "elm")
+    data = {f"seed{i}": f"navigation {word}".encode() for i, word in enumerate(terms)}
+    data.update({f"follow{i}": f"{word} evidence".encode() for i, word in enumerate(terms)})
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
+    long = index.shortlist("navigation", 16384, "two_pass", False, max_opens=16)
+    assert len(long) >= 8 and all(p.source_id.startswith("seed") for p in long[:8])
+    seeds = index.shortlist("navigation", 16384, "bm25", False, max_opens=16)
+    rows = _short_budget_rows(paths, index, "navigation", {"matched": seeds, "off": ()})
+    intervals, size, opens = rows["two_pass"]
+    assert any(name.startswith("follow") for name in intervals)
+    assert opens <= 8 and size <= 8192
+    assert rows["matched_two_pass"] == rows["two_pass"]
+    assert rows["matched"] == rows["bm25"]
+    assert rows["off"] == rows["off_two_pass"] == ({}, 0, 0)
+    name = next(n for n in intervals if n.startswith("follow"))
+    paths[name].write_bytes(b"x" * len(data[name]))
+    with pytest.raises(RuntimeError, match="unverified"):
+        _short_budget_rows(paths, index, "navigation", {})
