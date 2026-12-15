@@ -1,0 +1,29 @@
+import pytest
+
+from atlas.benchmarks.embedding_gap_panel import _gap, evaluate
+
+
+def test_whole_support_must_have_no_overlap_including_title():
+    record = dict(question="Find ALPHA?", context=dict(title=["Alpha", "Beta"],
+                  sentences=[["First"], ["Second"]]), supporting_facts=dict(title=["Alpha", "Beta"]))
+    assert _gap(record)
+    record["context"]["sentences"][1].append("Also Alpha.")
+    assert not _gap(record)
+    record["context"]["sentences"][1].pop()
+    record["context"]["title"][1] = "Alpha"
+    assert not _gap(record)
+
+
+def test_direct_connection_is_distinct_from_successful_read():
+    data = {str(i): b"apple unrelated" for i in range(8)}
+    data.update(lead=b"North Field\napple apple apple South Park",
+                gap=b"South Park\nOther evidence.")
+    connected, = evaluate(data, [("apple", {"lead", "gap"})])
+    assert connected["gaps"] == connected["connected"] == 1
+    assert not connected["bm25_gaps"] and connected["linked_gaps"] == 1
+    assert connected["linked"] and not connected["bm25"]
+    data["gap"] += b"x"*4096
+    over, = evaluate(data, [("apple", {"lead", "gap"})])
+    assert over["connected"] and not over["linked_gaps"] and not over["affordable"]
+    with pytest.raises(ValueError, match="zero-overlap"):
+        evaluate(data, [("apple", {"lead"})])

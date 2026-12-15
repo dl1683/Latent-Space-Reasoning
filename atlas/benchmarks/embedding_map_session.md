@@ -2645,3 +2645,48 @@ tokens with the question under the BM25 tokenizer. Fused, Endpoint,
 Question and Joint each completed two of those three. The small margin
 over explicit links and sparse zero-overlap coverage leave the default
 unchanged. This checks source navigation, not end-to-end answers.
+
+#### Zero word overlap can still leave an explicit path
+
+The six prior 2Wiki groups contained three questions with a whole
+support sharing no word tokens with the query. Using
+`embedding_sentence_audit.annotations` on the 476 unchanged questions
+gives 30 with a zero-overlap annotated sentence. Requiring its title
+to be disjoint too leaves 18. Words elsewhere in the same passage can
+still make it retrievable.
+
+The [stress panel](embedding_gap_panel.py) selects public TRAIN cases
+by whole support, title included. Run `data, cases = panel(wiki, musique)`
+then `evaluate(data, cases)` with the preceding dataset paths. Use
+the existing BM25 tokenizer, case-folded Unicode word runs with no
+stopword removal. Across 83,727 records in the pinned shard, 78,983
+have distinct context titles and at least two distinct support titles
+present in context. Of these, 740 have a zero-overlap support.
+
+After excluding overlap with the prior six 2Wiki groups and MuSiQue
+TRAIN development, 54 candidate questions retain an entirely new
+inventory, including distractors. In ascending SHA-256 record ID order
+take the first 40 passing the existing mutual exclusion checks. Keep
+all ten original passages per case and pool them into a single bank.
+The panel pins the question order, source hashes and support IDs.
+All 40 matched the original sentence annotations. No passage needed
+redaction. This is a label-selected stress test, not a prevalence
+estimate for natural queries.
+
+Build BM25 and the bidirectional heading graph on all 400 passages.
+The two rankers see only the question and indexes. The linked arm
+keeps the first BM25 lead and promotes each other passage to the
+higher of its own score and its best neighbor's original score.
+Break ties by BM25 order. Both get eight verified whole-source opens
+and 4,096 bytes. Only 39 of the 40 evidence sets fit these limits.
+
+| Method | Complete / 40 | Zero-overlap passages / 40 | Opens | Bytes | Irrelevant opens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 0 | 0 | 315 | 131,845 | 241 |
+| BM25 with one-hop links | 32 | 37 | 318 | 128,640 | 189 |
+
+Of 142 required passages, exactly 40 share no query words. In 38
+cases that passage has a direct heading connection to another support.
+The linked policy misses both unconnected passages. This panel can
+check recovery through explicit links, but cannot resolve whether a
+learned map discovers implicit connections. No encoder was run here.
