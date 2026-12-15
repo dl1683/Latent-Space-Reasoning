@@ -13,6 +13,38 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_parity_checks_gradients_even_if_outputs_match(self):
+        self.gated.training = self.reader.model.training = False
+        transition = torch.nn.Module()
+        transition.register_parameter("bias", torch.nn.Parameter(torch.ones(4096)))
+        transition.eval()
+        transition.bias.grad = torch.full_like(transition.bias, 7.)
+        prompt = torch.arange(70)[None]
+        target = torch.tensor([[42, 151645]])
+        raw = WorldBatch(None, [(prompt, target)])
+        cached = WorldBatch(self.bank, [(prompt[:, 64:], target)])
+
+        def check(batch=cached):
+            return native.check_reader_parity(self.reader, self.gated, raw, batch, transition,
+                                              logits_tol=(0., 0.), grad_tol=(0., 0.))
+
+        def score(reader, gated, bank, slots, query, labels, module):
+            self.assertIsNone(slots)
+            logits = module.bias
+            if bank is not None and change_gradient:
+                logits = 2 * logits - logits.detach()
+            return SimpleNamespace(logits=logits, loss=logits.sum())
+
+        with patch.object(native, "answer_loss", score):
+            change_gradient = False
+            self.assertEqual(check(), {"cases": 1, "max_abs": {"logits": 0., "gradient.bias": 0.}})
+            with self.assertRaisesRegex(ValueError, "input mismatch"):
+                check(WorldBatch(self.bank, [(prompt[:, 64:], target + 1)]))
+            change_gradient = True
+            with self.assertRaisesRegex(AssertionError, "gradient.bias"):
+                check()
+        self.assertTrue(torch.all(transition.bias.grad == 7.))
+
     def test_fp32_world_parameters_with_bf16_reader_boundary(self):
         params = native.NativeWorldParameters(self.seeds, self.gated.d_atlas)
         self.assertEqual(tuple(params.transition.weight.shape), (4096, 4096))
@@ -81,14 +113,25 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Sequence overflow"):
             prepare(pairs, len(tok(base)["input_ids"]))
         reader._prefill_cpu_ids.assert_not_called()
+        raw = native.prepare_world_batch(reader, docs, pairs, eos_id=tok.eos_token_id,
+                                         max_total_tokens=8192, raw=True)
+        self.assertIsNone(raw.bank)
+        reader._prefill_cpu_ids.assert_not_called()
         batch = prepare(pairs)
         reader._prefill_cpu_ids.assert_called_once()
         prefix = reader._prefill_cpu_ids.call_args.args[0]
         self.assertEqual(prefix[0].tolist(), tok(base)["input_ids"])
         self.assertIs(batch.bank, self.bank)
-        for (q, a), (query, target) in zip(pairs, batch.cases, strict=True):
+        for (q, a), (query, target), (prompt, labels) in zip(pairs, batch.cases, raw.cases, strict=True):
+            self.assertTrue(torch.equal(prompt, torch.cat((prefix, query), dim=1)))
+            self.assertTrue(torch.equal(target, labels))
             self.assertEqual(torch.cat((prefix, query, target), dim=1)[0].tolist(),
                              tok(base + q + a)["input_ids"] + [tok.eos_token_id])
+        reader._prefill_cpu_ids.reset_mock()
+        middle = prepare([])
+        self.assertEqual(middle.cases, [])
+        reader._prefill_cpu_ids.assert_called_once()
+        self.assertTrue(torch.equal(reader._prefill_cpu_ids.call_args.args[0], prefix))
 
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
@@ -196,6 +239,30 @@ class NativeWriterTests(unittest.TestCase):
 
 
 class GroupedGradientTests(unittest.TestCase):
+    def test_reader_only_controls_match_world_weighting(self):
+        cases = [(torch.tensor([[i]]), torch.tensor([[1]])) for i in (2, 4, 7)]
+        raw = WorldBatch(None, cases)
+        cached = WorldBatch(object(), cases)
+        with patch.object(native, "answer_loss") as score:
+            with self.assertRaisesRegex(ValueError, "mix"):
+                native.reader_gradients(None, None, [raw, cached], None)
+            with self.assertRaisesRegex(ValueError, "exact corpus"):
+                world_gradients(None, None, raw, None, None, None, reference_bank=object())
+            score.assert_not_called()
+
+        for bank in (None, cached.bank):
+            scale = torch.tensor(2., requires_grad=True)
+            def answer(reader, gated, prefix, slots, query, targets, transition):
+                self.assertIs(prefix, bank)
+                self.assertIsNone(slots)
+                return SimpleNamespace(loss=(transition(query) - targets).square().mean())
+
+            worlds = [WorldBatch(bank, cases[:2]), WorldBatch(bank, cases[2:])]
+            with patch.object(native, "answer_loss", answer):
+                losses = native.reader_gradients(None, None, worlds, lambda x: x * scale)
+            self.assertEqual(losses, (29., 169.))
+            self.assertEqual(scale.grad.item(), 108.)
+
     def test_delayed_supervision_and_fixed_reference_use_distinct_writer_inputs(self):
         # The first three states have no questions. Only the final answer can
         # supply gradient to the initial write through both intervening edits.
@@ -273,7 +340,7 @@ class GroupedGradientTests(unittest.TestCase):
 
     def test_disconnected_question_cannot_borrow_previous_gradient(self):
         root = torch.ones(1, 32, 512, requires_grad=True)
-        batch = WorldBatch(None, [(1, 2), (3, 4)])
+        batch = WorldBatch(object(), [(1, 2), (3, 4)])
 
         def answer(reader, gated, bank, slots, query, target, transition):
             return SimpleNamespace(loss=(slots if query == 1 else root).sum())

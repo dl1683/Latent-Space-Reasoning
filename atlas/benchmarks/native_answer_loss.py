@@ -224,15 +224,15 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
 
 
 class WorldBatch(NamedTuple):
-    """One exact bank and the question/answer ID pairs belonging to that revision."""
-    bank: tuple[Tensor, Tensor, int]
+    """One revision. A raw baseline has no bank and carries full prompts in cases."""
+    bank: tuple[Tensor, Tensor, int] | None
     cases: Sequence[tuple[Tensor, Tensor]]
 
 
 def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
                         examples: Sequence[tuple[str, str]], *, eos_id: int,
-                        max_total_tokens: int) -> WorldBatch:
-    """Offline only: check full prompts against cached suffixes, then prefill once.
+                        max_total_tokens: int, raw: bool = False) -> WorldBatch:
+    """Offline only: verify prompt parity and prefill once unless using raw text.
 
     Supply authorized, sanitized documents and (exact generation suffix, answer
     text without EOS) pairs. Match the tokenizer settings of generate_from_bank.
@@ -240,7 +240,8 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
     Empty examples are allowed for intervening unlabeled writes; world_gradients
     requires the final world to have questions. Only query-independent document
     IDs enter the shared cache. Reserve any
-    extra room needed for writer seeds or free generation separately.
+    extra room needed for writer seeds or free generation separately. For the
+    raw baseline keep the verified full prompt IDs and skip cache construction.
     """
     if not documents or eos_id not in reader.stop_ids:
         raise ValueError("expected documents and a configured stop ID")
@@ -265,9 +266,86 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
             raise ValueError(f"case {index}: expected answer text without stop IDs")
         target = torch.cat((target, target.new_tensor([[eos_id]])), dim=1)
         reader._check_seq_limit(prompt.shape[1] + 2 + target.shape[1], max_total_tokens)
-        cases.append((query, target))
-    bank = reader._prefill_cpu_ids(prefix)
+        cases.append((prompt if raw else query, target))
+    bank = None if raw else reader._prefill_cpu_ids(prefix)
     return WorldBatch(bank, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
+
+
+def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
+                     worlds: Sequence[WorldBatch], transition: Callable[[Tensor], Tensor]) -> tuple[float, ...]:
+    """Train a separate two-step transition with full prompts or exact C, without G.
+
+    Supply the same labeled worlds as world_gradients, omitting unlabeled edits.
+    For identical frozen donors, qualify raw/cache parity first, then fit one
+    cached baseline and score both modes with its frozen transition. Only optimize
+    the transition. Caller resets and validates gradients and discards failures.
+    """
+    if not worlds or any(not batch.cases for batch in worlds):
+        raise ValueError("expected labeled worlds for the reader baseline")
+    if len({batch.bank is None for batch in worlds}) != 1:
+        raise ValueError("do not mix raw and cached baseline worlds")
+    means = []
+    for batch in worlds:
+        total = batch.cases[0][0].new_zeros((), dtype=torch.float32)
+        for query, targets in batch.cases:
+            loss = answer_loss(reader, gated, batch.bank, None, query, targets, transition).loss
+            total.add_(loss.detach())
+            (loss / (len(worlds) * len(batch.cases))).backward()
+            del loss
+        means.append(total / len(batch.cases))
+    if not all(torch.isfinite(mean) for mean in means):
+        raise FloatingPointError("nonfinite reader baseline loss")
+    return tuple(float(mean) for mean in means)
+
+
+def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
+                        raw: WorldBatch, cached: WorldBatch, transition: torch.nn.Module, *,
+                        logits_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+    """Compare each cached case to full replay without accumulating parameter grads.
+
+    Supply preregistered (atol, rtol) pairs. The caller must bind both batches
+    to the same canonical source. This checks suffix, labels and prefix length,
+    not the provenance of the KV bytes. Use deterministic evaluation with
+    autograd enabled. Only one donor graph is live at a time.
+    """
+    if gated.training or reader.model.training or transition.training:
+        raise ValueError("parity requires eval mode")
+    if raw.bank is not None or cached.bank is None or not raw.cases or len(raw.cases) != len(cached.cases):
+        raise ValueError("expected paired full replay and cached cases")
+    params = {k: p for k, p in transition.named_parameters() if p.requires_grad}
+    if not params:
+        raise ValueError("expected a differentiable transition")
+    prefix_len = _prefix_length(reader, gated, cached.bank)
+    for (prompt, labels), (suffix, target) in zip(raw.cases, cached.cases):
+        if (prompt.shape[1] != prefix_len + suffix.shape[1]
+                or not torch.equal(prompt[:, prefix_len:], suffix) or not torch.equal(labels, target)):
+            raise ValueError("raw/cache input mismatch")
+
+    def run(bank, query, labels):
+        result = answer_loss(reader, gated, bank, None, query, labels, transition)
+        grads = torch.autograd.grad(result.loss, tuple(params.values()))
+        return (result.logits.detach().cpu(), *(g.detach().cpu() for g in grads))
+
+    maxima = {}
+    raw_signal = cached_signal = False
+    names = ["logits", *("gradient." + name for name in params)]
+    for i, ((prompt, labels), (suffix, target)) in enumerate(zip(raw.cases, cached.cases)):
+        expected = run(None, prompt, labels)
+        actual = run(cached.bank, suffix, target)
+        for name, x, ref in zip(names, actual, expected, strict=True):
+            if not torch.isfinite(x).all() or not torch.isfinite(ref).all():
+                raise FloatingPointError(f"case {i}: nonfinite {name}")
+            atol, rtol = logits_tol if name == "logits" else grad_tol
+            torch.testing.assert_close(x, ref, atol=atol, rtol=rtol,
+                                       msg=lambda msg: f"case {i}: {name}: {msg}")
+            if name != "logits":
+                raw_signal |= bool(torch.any(ref))
+                cached_signal |= bool(torch.any(x))
+            maxima[name] = max(maxima.get(name, 0.), (x - ref).abs().max().item())
+        del actual, expected
+    if not raw_signal or not cached_signal:
+        raise RuntimeError("no transition gradient in one or both modes")
+    return {"cases": len(raw.cases), "max_abs": maxima}
 
 
 def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
@@ -295,6 +373,8 @@ def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
     trajectory = (world, *revisions)
     if not trajectory[-1].cases:
         raise ValueError("the final world requires assigned questions")
+    if any(batch.bank is None for batch in trajectory):
+        raise ValueError("writer training requires exact corpus banks")
     batches = [batch for batch in trajectory if batch.cases]
     if reference_bank is not None:
         constant = write_world(reader, gated, reference_bank, seeds, project)
