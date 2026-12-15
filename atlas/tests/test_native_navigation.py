@@ -1,4 +1,5 @@
 """Exercise the public caller with real Atlas persistence and no model."""
+from dataclasses import replace
 import hashlib
 
 import pytest
@@ -9,7 +10,7 @@ from atlas.engine import Atlas
 
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
-            "two": b"The waterfront path leads to the harbor terminal.",
+            "two": b"Historic waterfront path leads to the harbor terminal.",
             "three": b"The terminal is beside a public library."}
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
@@ -30,6 +31,18 @@ def test_navigation(tmp_path):
             assert sum(p.byte_end - p.byte_start for p in row) <= cap
     assert not navigate("zzzzzzzzzzzz", max_bytes=limit)
     assert navigate(query, max_bytes=limit, method="bm25", linked=False) == hits[:1]
+    expanded = navigate(ranked=hits[:1], max_bytes=limit, max_opens=2)
+    assert [p.source_id for p in expanded] == ["one", "two"]
+    assert expanded == navigate(query, method="bm25", max_bytes=limit)
+    assert navigate(ranked=hits, max_bytes=limit, max_opens=1) == hits[:1]
+    assert navigate(ranked=hits[::-1] * 2, linked=False, max_bytes=limit) == hits[::-1]
+    assert not navigate(ranked=(), max_bytes=limit)
+    with pytest.raises(ValueError, match="generation"):
+        navigate(ranked=[hits[0], replace(hits[0], sha256="0" * 64)], max_opens=1, max_bytes=limit)
+    with pytest.raises(ValueError):
+        navigate(query, ranked=hits, max_bytes=limit)
+    with pytest.raises(ValueError):
+        navigate(query, max_opens=0, max_bytes=limit)
     with pytest.raises(ValueError):
         navigate(query, max_bytes=True)
     atlas.maintain(add_or_edit_sources=[("three", b"Replaced.")])

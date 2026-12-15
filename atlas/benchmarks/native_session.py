@@ -124,6 +124,12 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     suggestions. Use linked=False to omit suggestions, method="region" for
     neighboring context or "bm25" for exact words. The cap charges full pointer
     lengths, including overlaps. No evidence is opened. Verify before citing.
+
+    To keep an external ranking, pass navigate(ranked=result.pointers,
+    max_bytes=16384, max_opens=8) instead. Inserts up to one cross-source
+    candidate after each seed. Each pointer is considered independently for
+    budget fit, so a destination can fit even if its seed is too large.
+    Only supply rankings from the same authorized snapshot. Rebind on edits.
     """
     from atlas.benchmarks.native_follow import NavigationIndex
 
@@ -132,9 +138,10 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     binding = binding._replace(follow_index=None)
     binding.validate()
 
-    def navigate(question: str, *, max_bytes: int, method: str = "local", linked: bool = True):
+    def navigate(question: str | None = None, *, max_bytes: int, method: str | None = None,
+                 linked: bool = True, max_opens: int | None = None, ranked=None):
         binding.validate()
-        result = index.shortlist(question, max_bytes, method, linked)
+        result = index.shortlist(question, max_bytes, method, linked, max_opens=max_opens, ranked=ranked)
         binding.validate()
         return result
 

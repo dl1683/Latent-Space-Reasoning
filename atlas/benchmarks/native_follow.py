@@ -152,6 +152,7 @@ class NavigationIndex:
         order = sorted(range(len(index.pointers)), key=lambda i: (
             index.pointers[i].source_id, index.pointers[i].byte_start))
         self.pointers = tuple(index.pointers[i] for i in order)
+        self.positions = {p.unit_id: i for i, p in enumerate(self.pointers)}
         self.sizes = [p.byte_end - p.byte_start for p in self.pointers]
         self.minimum = min(self.sizes)
         self.lexical = index.lexical[order]
@@ -185,9 +186,39 @@ class NavigationIndex:
                 if valid.any():
                     self.dest[i] = targets[valid][np.argmax(edges.data[left:right][valid])]
 
-    def shortlist(self, question, max_bytes, method, linked, *, _control=None):
+    def shortlist(self, question, max_bytes, method, linked, *, max_opens=None, ranked=None, _control=None):
         if type(max_bytes) is not int or max_bytes < 1 or type(linked) is not bool:
             raise ValueError("expected a positive byte budget and boolean linked")
+        if max_opens is not None and (type(max_opens) is not int or max_opens < 1):
+            raise ValueError("expected a positive open limit")
+        if ranked is None:
+            scores = self._scores(question, "local" if method is None else method)
+            order = np.argsort(-scores, kind="stable")
+            order = order[scores[order] > 0]
+        else:
+            if question is not None or method is not None:
+                raise ValueError("use either a ranked pointer sequence or a question and method")
+            # Validate the complete input before returning even a short prefix.
+            order = []
+            for p in ranked:
+                if not isinstance(p, Pointer):
+                    raise TypeError("expected Atlas pointers")
+                i = self.positions.get(p.unit_id)
+                if i is None or self.pointers[i] != p:
+                    raise ValueError("pointer does not match this generation")
+                order.append(i)
+        dest = self.dest if _control is None else _control
+        chosen = {}
+        for i in order:
+            for j in (i, dest[i]) if linked else (i,):
+                if max_bytes < self.minimum or len(chosen) == max_opens:
+                    return tuple(chosen.values())
+                if j < len(self.pointers) and j not in chosen and self.sizes[j] <= max_bytes:
+                    chosen[j] = self.pointers[j]
+                    max_bytes -= self.sizes[j]
+        return tuple(chosen.values())
+
+    def _scores(self, question, method):
         if not isinstance(question, str) or not question.strip():
             raise ValueError("expected a nonempty question")
         if method == "bm25":
@@ -197,13 +228,4 @@ class NavigationIndex:
             scores = (self.local if method == "local" else self.region)(question)
         else:
             raise ValueError("expected bm25, local or region")
-        dest = self.dest if _control is None else _control
-        chosen = {}
-        for i in np.argsort(-scores, kind="stable"):
-            if scores[i] <= 0 or max_bytes < self.minimum:
-                break
-            for j in (i, dest[i]) if linked else (i,):
-                if j < len(self.pointers) and j not in chosen and self.sizes[j] <= max_bytes:
-                    chosen[j] = self.pointers[j]
-                    max_bytes -= self.sizes[j]
-        return tuple(chosen.values())
+        return scores

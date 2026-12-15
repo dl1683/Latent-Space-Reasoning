@@ -1,7 +1,10 @@
 """Public routing diagnostic. Run python -m atlas.benchmarks.native_region_navigation.
 
-Shortlist coverage only. No retrieval of source bytes at serving, no answer
-quality claim. Grading separately checks the hash of each returned pointer.
+Default measures shortlist coverage only. Use --opens to replay actual
+verified disk reads at 8 and 16 opens with 1 KiB per call pooled across
+the question. Disjoint excludes any shared indexed word or underscore
+component between the question and any span covering the second target.
+All results measure evidence access, not answer quality.
 See native_code_navigation for limitations of these 47 development cases.
 Use --prose separately to query by the 256 bytes before each marked
 citation in the stripped Markdown fixture. This gives away source context.
@@ -9,6 +12,7 @@ citation in the stripped Markdown fixture. This gives away source context.
 import argparse
 from hashlib import sha256
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -16,11 +20,12 @@ import numpy as np
 from atlas.benchmarks.native_code_navigation import REV, _cases, _citations, _mask_docstrings, _paraphrase, _public_files
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
 from atlas.benchmarks.native_session import bind_navigation
-from atlas.chunk import redact_source_bytes_v3
+from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.chunk import redact_source_bytes_v3, tokenize_generic
 from atlas.engine import Atlas
 
 
-def run(mask, *, prose=False):
+def run(mask, *, prose=False, opens=False):
     raw = _public_files(prose=prose)
     if prose:
         if mask:
@@ -53,7 +58,10 @@ def run(mask, *, prose=False):
             raise ValueError("unreachable target")
         size = sum(map(len, data.values()))
         result = dict(revision=REV, mask=mask, prose=prose, spans=len(pointers), cases=len(cases), source_bytes=size)
-        for budget in (size // 100, size // 10):
+        if opens:
+            with TemporaryDirectory() as folder:
+                result["replay"] = _replay(atlas, navigate, control, perm, data, cases, labels, folder)
+        for budget in (() if opens else (size // 100, size // 10)):
             arms = {}
             for q, _, _ in cases:
                 for method in ("bm25", "local", "region"):
@@ -68,13 +76,72 @@ def run(mask, *, prose=False):
         # The old callable must reject even a single edit to the indexed corpus.
         atlas.maintain(add_or_edit_sources=[(next(iter(data)), b"replacement")])
         try:
-            navigate(cases[0][0], max_bytes=budget)
+            navigate(cases[0][0], max_bytes=size)
         except RuntimeError as exc:
             if "Atlas generation changed" not in str(exc):
                 raise
         else:
             raise RuntimeError("retired index answered")
         return result
+
+
+def _replay(atlas, navigate, control, perm, data, cases, labels, directory):
+    """Open ordered candidates before grading. One fresh ledger per arm and question."""
+    paths = {}
+    for name, content in data.items():
+        path = Path(directory) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        paths[name] = path
+
+    def terms(text):
+        return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
+
+    # The stratum is fixed from all covering spans, independent of retrieval.
+    targets = set().union(*(d for _, d in labels))
+    vocab = {p.unit_id: terms(data[p.source_id][p.byte_start:p.byte_end].decode())
+             for p in control.pointers if p.unit_id in targets}
+    zero = np.array([terms(q).isdisjoint(set().union(*(vocab[i] for i in d)))
+                     for (q, _, _), (_, d) in zip(cases, labels, strict=True)])
+    rankings = [atlas.orient(q, k=16).pointers for q, _, _ in cases]
+    summary = {"disjoint_cases": int(zero.sum())}
+    for calls in (8, 16):
+        budget = calls * 1024
+        rows = {}
+        for (q, _, _), seeds in zip(cases, rankings, strict=True):
+            for method in ("atlas", "bm25", "local", "region"):
+                question, scorer, ranked = (None, None, seeds) if method == "atlas" else (q, method, None)
+                for kind in ("alone", "linked", "shuffled"):
+                    if kind == "shuffled":
+                        row = control.shortlist(question, budget, scorer, True, ranked=ranked,
+                                                max_opens=calls, _control=perm)
+                    else:
+                        row = navigate(question, ranked=ranked, method=scorer, linked=kind == "linked",
+                                       max_bytes=budget, max_opens=calls)
+                    ledger = OpenLedger(paths, calls, budget)
+                    ids = set()
+                    for p in row:
+                        if ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256) is None:
+                            raise RuntimeError("unverified source open")
+                        ids.add(p.unit_id)
+                    if ledger.verified != len(ids):
+                        raise RuntimeError("duplicate open")
+                    rows.setdefault(method + "_" + kind, []).append((ids, ledger.bytes_read))
+
+        success = {}
+        stats = {}
+        for arm, results in rows.items():
+            hits = np.array([(bool(c & ids), bool(d & ids))
+                             for (ids, _), (c, d) in zip(results, labels, strict=True)])
+            both = success[arm] = hits.all(axis=1)
+            stats[arm] = dict(both=int(both.sum()), caller=int(hits[:, 0].sum()), target=int(hits[:, 1].sum()),
+                              disjoint_target=int(hits[zero, 1].sum()), disjoint_both=int(both[zero].sum()),
+                              opens=sum(len(ids) for ids, _ in results), bytes=sum(size for _, size in results))
+        for arm, both in success.items():
+            base = success[arm.split("_")[0] + "_alone"]
+            stats[arm].update(wins=int((both & ~base).sum()), losses=int((base & ~both).sum()))
+        summary[calls] = stats
+    return summary
 
 
 def _grade(arms, labels, data, budget):
@@ -106,6 +173,7 @@ def _grade(arms, labels, data, budget):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prose", action="store_true")
+    parser.add_argument("--opens", action="store_true")
     args = parser.parse_args()
     for masked in ((False,) if args.prose else (False, True)):
-        print(json.dumps(run(masked, prose=args.prose)), flush=True)
+        print(json.dumps(run(masked, prose=args.prose, opens=args.opens)), flush=True)
