@@ -98,6 +98,22 @@ def test_second_pass_can_reach_a_span_without_question_words(tmp_path):
         navigate("ferry", ranked=[*hits, replace(hits[0], byte_end=1)], **opts)
 
 
+def test_training_separation_removes_whole_records_even_for_shared_distractors():
+    from atlas.benchmarks.native_musique_navigation import _separate_records
+
+    def record(key, title, text, question):
+        return dict(id=key, question=question, paragraphs=[
+            dict(title=key, paragraph_text=key, is_supporting=True),
+            dict(title=title, paragraph_text=text, is_supporting=False)])
+
+    reserved = [record("a", "Ferry pier", "Shared passage", "What time?")]
+    fresh = record("b", "Harbor", "Other", "Where?")
+    records = [fresh, record("c", " FERRY   Pier", "Other", "When?"),
+               record("d", "Port", "shared\nPassage", "How?"),
+               record("e", "Pier", "New", "what TIME?"), *reserved]
+    assert list(_separate_records(records, reserved)) == [fresh]
+
+
 def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
     from atlas.benchmarks import native_musique_navigation as replay
 

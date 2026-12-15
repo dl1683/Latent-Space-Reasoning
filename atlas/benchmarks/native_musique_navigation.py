@@ -29,7 +29,24 @@ from atlas.engine import Atlas
 TRAIN = "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a"
 
 
-def _panel(path, panel, title_last=False, *, training=False):
+def _separate_records(records, reserved):
+    """Exclude entire records if even a distractor overlaps a replay source."""
+    def normalize(text):
+        return " ".join(text.casefold().split())
+
+    ids = {r["id"] for r in reserved}
+    questions = {normalize(r["question"]) for r in reserved}
+    titles = {normalize(p["title"]) for r in reserved for p in r["paragraphs"]}
+    bodies = {normalize(p["paragraph_text"]) for r in reserved for p in r["paragraphs"]}
+    for r in records:
+        if r["id"] in ids or normalize(r["question"]) in questions:
+            continue
+        if all(normalize(p["title"]) not in titles and normalize(p["paragraph_text"]) not in bodies
+               for p in r["paragraphs"]):
+            yield r
+
+
+def _panel(path, panel, title_last=False, *, training=False, separate=False):
     if panel not in range(4):
         raise ValueError("expected train panel 0 through 3")
     digest = sha256()
@@ -39,8 +56,17 @@ def _panel(path, panel, title_last=False, *, training=False):
         if digest.hexdigest() != TRAIN:
             raise ValueError("expected pinned MuSiQue-Ans train file")
         source.seek(0)
-        records = heapq.nsmallest(128 * (panel + 1), map(json.loads, source),
-                                  key=lambda r: sha256(r["id"].encode()).digest())[-128:]
+        def order(r):
+            return sha256(r["id"].encode()).digest()
+
+        stream = map(json.loads, source)
+        if separate:
+            if not training or panel not in (0, 1):
+                raise ValueError("separate training supports panels 0 and 1 only")
+            reserved = heapq.nsmallest(512, stream, key=order)
+            source.seek(0)
+            stream = _separate_records(map(json.loads, source), reserved)
+        records = heapq.nsmallest(128 * (panel + 1), stream, key=order)[128 * panel:]
     if len({r["id"] for r in records}) != 128:
         raise ValueError("duplicate case IDs")
     data, cases, changed = {}, [], set()
@@ -70,7 +96,7 @@ def _panel(path, panel, title_last=False, *, training=False):
     return dict(sorted(data.items())), cases, changed
 
 
-def training_panel(path, panel, *, temperature, weight, title_last=False):
+def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -78,10 +104,17 @@ def training_panel(path, panel, *, temperature, weight, title_last=False):
     distractors as negatives, and never negative-sample from other questions.
     Keep all sanitized documents in the writer. Skip changed supports and
     changed distractors for supervision. No answer enters the source list.
+
+    For transfer experiments use separate=True with panel 0 or 1. This
+    excludes the four replay panels' questions, titles and paragraph bodies
+    before selecting any records. The two training panels can overlap each
+    other in sources. Filtering selects less common topics and does not
+    guarantee semantic independence. All data remains exploratory train.
+    The default intentionally reuses replay inputs for in-sample diagnostics.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
-    data, cases, changed, supervision = _panel(path, panel, title_last, training=True)
+    data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate)
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
