@@ -39,6 +39,18 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
     assert restored.rank(rows[0]) == bank.rank(rows[0])
     assert restored.expand(restored.rank(rows[0])) == bank.expand(bank.rank(rows[0]))
     assert restored.read(OpenLedger(paths, 1, 512), "q", rows[0])[0][1] == data["0"]
+    order = restored.rank(rows[0])
+    # Agreement on the second pointer promotes it. Repetition cannot add votes.
+    assert restored.hybrid_plan(rows[0], [order[1]] * 3, expand=False)[0] == order[1]
+    assert restored.hybrid_plan(rows[0], [order[-1]] * 3, expand=False)[0] == order[-1]
+    assert restored.hybrid_plan(rows[0], [order[0], order[1], order[1]],
+                                expand=False) == order
+    ledger = OpenLedger(paths, 1, 512)
+    assert restored.read(ledger, "q", rows[0], search_order=[order[1]])[0][0] == order[1]
+    assert ledger.calls == ledger.verified == 1
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="generation"):
+        restored.hybrid_plan(rows[0], [*order, replace(order[0], sha256="f" * 64)])
     with pytest.raises(ValueError, match="receipt"):
         SourceMap.restore(loaded, directory, blob + b"!", receipt=receipt, runtime_sha256=runtime)
     with pytest.raises(ValueError, match="receipt"):
@@ -50,3 +62,5 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
         bank.rank(rows[0])
     with pytest.raises(RuntimeError, match="generation"):
         restored.rank(rows[0])
+    with pytest.raises(RuntimeError, match="generation"):
+        restored.hybrid_plan(rows[0], order)

@@ -11,6 +11,10 @@ For an authorized Atlas snapshot of title-newline-body sources:
     ranked = bank.rank(vector)
     pairs = bank.read(OpenLedger(paths, 8, 3072), question, vector)
 
+Optionally pass search_order=ranked_search_pointers to read, or use
+bank.hybrid_plan(vector, ranked_search_pointers) before any reads.
+See embedding_map_fusion.md for the tested lexical plan and limitations.
+
 Use atlas.benchmarks.verified_opens.OpenLedger with a fresh ledger and
 a trusted source manifest. Attest model, tokenizer, prompts, pooling,
 precision and compilation settings in runtime. Use the same encoder at
@@ -261,10 +265,34 @@ class SourceMap:
         extra = self.mentions.propose(order[:4])
         return tuple(dict.fromkeys((*order[:4], *extra, *order[4:])))
 
-    def read(self, ledger, question, vector, *, expand=True):
-        order = self.rank(vector, k=max(16, ledger.max_calls))
+    def hybrid_plan(self, vector, search_order, *, expand=True):
+        """Fuse up to 16 distinct pointers per arm. Stable ties favor map order."""
+        from atlas.benchmarks.embedding_search_seeds import fuse
+        from atlas.snapshot import Pointer
+
+        self._binding.validate()
+        snapshot = self._binding.pin.payload
+        unique = {}
+        for p in search_order:
+            if (not isinstance(p, Pointer) or p.unit_id not in snapshot.active_ids
+                    or snapshot.pointers[p.unit_id] != p):
+                raise ValueError("search pointer does not match this generation")
+            if len(unique) < 16:
+                unique[p] = None
+        order = self.rank(vector)
         if expand:
             order = self.expand(order)
+        result = fuse(order[:16], tuple(unique))
+        self._binding.validate()
+        return result
+
+    def read(self, ledger, question, vector, *, expand=True, search_order=None):
+        if search_order is None:
+            order = self.rank(vector, k=max(16, ledger.max_calls))
+            if expand:
+                order = self.expand(order)
+        else:
+            order = self.hybrid_plan(vector, search_order, expand=expand)
         return read_ranked(ledger, question, lambda _: order, validate=self._binding.validate)
 
 
