@@ -172,7 +172,7 @@ def bind_follow(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     return follow
 
 
-def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
+def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes], *, phrase_graph=False):
     """Compile a public corpus once. Return a byte-bounded shortlist function.
 
     Call navigate(question, max_bytes=...) for span scores and cross-source
@@ -195,25 +195,41 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
 
     Empty rankings abstain. The question scores only the follow-ups.
 
+    With phrase_graph=True, navigate(question, method="phrase_reserved",
+    max_bytes=16384, max_opens=16) preserves the first twelve two_pass
+    pointers and proposes cross-source phrase links for the tail within
+    the original row's actual bytes and opens. Uses lexical seeds only.
+
     To keep an external ranking, pass navigate(ranked=result.pointers,
     max_bytes=16384, max_opens=8) instead. Inserts up to one cross-source
     candidate after each seed. Each pointer is considered independently for
     budget fit, so a destination can fit even if its seed is too large.
     Only supply rankings from the same authorized snapshot. Rebind on edits.
     """
-    from atlas.benchmarks.native_follow import NavigationIndex
+    from atlas.benchmarks.native_follow import NavigationIndex, PhraseGraph
+    from atlas.benchmarks.verified_opens import reserved_row
 
-    binding, _ = _verified_sources(atlas, index_dir, sources, True)
+    binding, checked = _verified_sources(atlas, index_dir, sources, True)
     index = NavigationIndex(binding.follow_index)
+    graph = PhraseGraph(index, checked) if phrase_graph else None
     binding = binding._replace(follow_index=None)
     binding.validate()
 
     def navigate(question: str | None = None, *, max_bytes: int, method: str | None = None,
                  linked: bool | None = None, max_opens: int | None = None, ranked=None):
         binding.validate()
-        if linked is None:
-            linked = method not in ("paired", "two_pass")
-        result = index.shortlist(question, max_bytes, method, linked, max_opens=max_opens, ranked=ranked)
+        if method == "phrase_reserved":
+            if graph is None or ranked is not None or (linked is not None and linked is not False):
+                raise ValueError("phrase_reserved requires phrase_graph=True without ranked or links")
+            if max_opens is None or max_opens > 16:
+                raise ValueError("phrase_reserved requires at most 16 opens")
+            base = index.shortlist(question, max_bytes, "two_pass", False, max_opens=max_opens)
+            result = reserved_row(lambda **kw: index.shortlist(None, method=None, **kw),
+                                  base, graph.rank(question)) if len(base) > 12 else base
+        else:
+            if linked is None:
+                linked = method not in ("paired", "two_pass")
+            result = index.shortlist(question, max_bytes, method, linked, max_opens=max_opens, ranked=ranked)
         binding.validate()
         return result
 

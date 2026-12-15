@@ -152,6 +152,69 @@ def _features(x, vocab, *, grams):
     return score
 
 
+class PhraseGraph:
+    """Sparse cross-source routing table, built once from authorized spans.
+
+    Score a link by shared uncommon token sequences, favoring phrases early
+    in the destination. Retain at most 32 outgoing weights per span. No
+    phrases, raw text or question-specific pools persist in the graph.
+    """
+
+    def __init__(self, index, sources, *, unigrams=False):
+        self.index = index
+        n = len(index.pointers)
+        vocab, columns, values, offsets = {}, [], [], [0]
+        for p in index.pointers:
+            span = sources[p.source_id][p.byte_start:p.byte_end]
+            if sha256(span).hexdigest() != p.sha256:
+                raise ValueError("phrase graph source changed")
+            tokens = list(tokenize_generic(span.decode()))
+            seen = set()
+            for j in range(len(tokens)):
+                for width in range(1, min(1 if unigrams else 4, len(tokens) - j) + 1):
+                    phrase = tuple(tokens[j:j + width])
+                    if phrase not in seen:
+                        seen.add(phrase)
+                        columns.append(vocab.setdefault(phrase, len(vocab)))
+                        values.append((1 + j) ** -.75)
+            offsets.append(len(columns))
+        x = sparse.csr_matrix((values, columns, offsets), shape=(n, len(vocab)))
+        del vocab, values, columns
+        df = x.getnnz(axis=0)
+        keep = (df > 1) & (df <= max(4, n // 20))
+        x = x[:, keep]
+        targets = x.multiply(np.log((n + 1) / df[keep]) ** 2).T.tocsr()
+        columns, values, offsets = [], [], [0]
+        for start in range(0, n, 64):
+            block = x[start:start + 64].sign() @ targets
+            block.sort_indices()
+            for row in range(block.shape[0]):
+                sl = slice(*block.indptr[row:row + 2])
+                dest, scores = block.indices[sl], block.data[sl]
+                valid = index.sources[dest] != index.sources[start + row]
+                dest, scores = dest[valid], scores[valid]
+                order = np.argsort(-scores, kind="stable")[:32]
+                weights = scores[order] ** 2
+                columns.extend(dest[order])
+                values.extend(weights / max(1., weights.sum()))
+                offsets.append(len(columns))
+        self.links = sparse.csr_matrix((values, columns, offsets), shape=(n, n))
+
+    def rank(self, question, *, shuffled=False):
+        """Pool up to eight lexical seeds. Return proposals for verified reads."""
+        direct = self.index._scores(question, "bm25")
+        seeds = np.argsort(-direct, kind="stable")[:8]
+        seeds = seeds[direct[seeds] > 0]
+        if not len(seeds):
+            return ()
+        weights = direct[seeds] ** 3
+        if shuffled:
+            seeds = np.random.default_rng(42).permutation(len(direct))[seeds]
+        scores = (weights / weights.sum()) @ self.links[seeds]
+        order = np.argsort(-scores, kind="stable")[:24]
+        return tuple(self.index.pointers[i] for i in order if scores[i] > 0)
+
+
 class NavigationIndex:
     """Public development index. Use bind_navigation for generation checks."""
 

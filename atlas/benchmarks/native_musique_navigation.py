@@ -1138,7 +1138,7 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
         trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False,
-        prefix_diagnostics=False, latent_follow=False):
+        prefix_diagnostics=False, latent_follow=False, phrase_graph=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -1229,6 +1229,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         raise ValueError("latent follow requires a reader and blind source-disjoint development")
     if type(prefix_diagnostics) is not bool or (prefix_diagnostics and (not development or oracle)):
         raise ValueError("prefix diagnostics require blind source-disjoint development")
+    if type(phrase_graph) is not bool or (phrase_graph and (not development or oracle)):
+        raise ValueError("phrase graph requires blind source-disjoint development")
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     arms = ["off", "matched"] + (["foreign"] if foreign else [])
@@ -1272,6 +1274,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         pointers = atlas.snapshot.pointers
         neighbors = FollowIndex(pointers, data)
         index = NavigationIndex(neighbors)
+        if phrase_graph:
+            from atlas.benchmarks.native_follow import PhraseGraph
+            graph = PhraseGraph(index, data)
+            unigram = PhraseGraph(index, data, unigrams=True)
         if not latent_follow:
             del neighbors
         shuffled = np.random.default_rng(42).permutation(index.dest)
@@ -1333,6 +1339,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             if reach:
                 blind_rows.append(two_pass)
             results.setdefault("two_pass", []).append(_read(paths, two_pass))
+            if phrase_graph:
+                record_reserved("phrase_reserved", two_pass, graph.rank(q))
+                record_reserved("unigram_reserved", two_pass, unigram.rank(q))
+                record_reserved("shuffled_phrase_reserved", two_pass, graph.rank(q, shuffled=True))
             if oracle:
                 fixed, expanded = _first_hop_rows(index, q, first_hops[case], two_pass)
                 results.setdefault("oracle_fixed", []).append(_read(paths, fixed))
@@ -1472,4 +1482,5 @@ if __name__ == "__main__":
     parser.add_argument("--follow", action="store_true", help="Condition ranking on one verified passage.")
     parser.add_argument("--reach", action="store_true", help="Measure verified coverage beyond two_pass candidates.")
     parser.add_argument("--prefix-diagnostics", action="store_true", help="Score verified read prefixes (development only).")
+    parser.add_argument("--phrase-graph", action="store_true", help="Replay phrase routing and controls on development.")
     print(json.dumps(run(**vars(parser.parse_args()))))

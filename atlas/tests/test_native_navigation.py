@@ -8,6 +8,39 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_phrase_graph_routes_from_fifth_seed_within_original_budget(tmp_path, monkeypatch):
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {f"s{i:02d}": f"harbor unique{i} word{i} token{i}".encode() for i in range(16)}
+    data["s04"] = b"harbor crimson ferry pier"
+    data["target"] = b"crimson ferry pier"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    navigate = bind_navigation(atlas, tmp_path, data, phrase_graph=True)
+    options = dict(method="phrase_reserved", max_opens=16, max_bytes=16384)
+    base = navigate("harbor", method="two_pass", max_opens=16, max_bytes=16384)
+    row = navigate("harbor", **options)
+    assert len(base) == len(row) == len(set(row)) == 16
+    assert row[:12] == base[:12]
+    assert all(p.source_id != "target" for p in base)
+    assert row[12].source_id == "target"
+    assert sum(p.byte_end - p.byte_start for p in row) <= sum(p.byte_end - p.byte_start for p in base)
+    assert not navigate("absent", **options)
+    assert not navigate("harbor", **(options | {"max_bytes": 1}))
+    with pytest.raises(ValueError, match="phrase_graph"):
+        navigate("harbor", ranked=base, **options)
+    atlas.maintain(add_or_edit_sources=[("target", b"changed")])
+    with pytest.raises(RuntimeError, match="generation changed"):
+        navigate("harbor", **options)
+    monkeypatch.setattr(replay, "_panel", lambda *a, **kw: (data, [("harbor", {"target", "s04"})], set()))
+    with pytest.raises(ValueError, match="phrase graph"):
+        replay.run(None, phrase_graph=True)
+    report = replay.run(None, development=True, phrase_graph=True, prefix_diagnostics=True)
+    cap = report["prefix_completion"]["caps"]["16/16384"]
+    assert cap["phrase_reserved"]["paired"]["two_pass"] == [1, 0]
+    assert {"unigram_reserved", "shuffled_phrase_reserved"} <= cap.keys()
+
+
 def test_paired_follow_counts_passage_overlap_for_helpful_and_unjudged_hits():
     from atlas.benchmarks.native_evidence_competition import _paired_follow
 
