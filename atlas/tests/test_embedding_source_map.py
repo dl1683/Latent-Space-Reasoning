@@ -65,6 +65,11 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
     assert tuple(p for p, _ in pending) == promoted[1:3]
     assert ledger.calls == ledger.verified == 3
     ledger = OpenLedger(paths, 3, 512)
+    stopped = restored.read(ledger, "q", rows[0], search_order=order, rerank_links=True,
+                            stream=True, stop=lambda opened: len(opened) == 2)
+    assert tuple(p for p, _ in stopped) == promoted[:2]
+    assert ledger.calls == ledger.verified == 2
+    ledger = OpenLedger(paths, 3, 512)
     pending = bank.read(ledger, "q", rows[0], stream=True)
     next(pending)
     # Two spans from one source give only the first vote. A destination

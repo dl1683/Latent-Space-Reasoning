@@ -186,3 +186,39 @@ including seven four-source 2Wiki cases and one three-source MuSiQue case.
 This shows the cost of a fixed cutoff. We have no validated adaptive
 stopping rule. See [the query bridge test](embedding_query_bridges.py)
 for the impact of spending the fifth and sixth reads on indirect links.
+
+### Caller-supplied stopping decisions
+
+Pass `stop=your_callback` to `bank.read` for eager or streaming use.
+The callback receives a tuple of all verified (pointer, bytes) pairs so
+far after each successful open. Return a Python boolean. True includes
+the latest pair and ends the plan permanently. Use streaming without a
+stop callback for a reversible pause. The default still reads to budget.
+
+We tested [a term coverage control](embedding_map_checkpoint.py) on
+the same linked hybrid plans. Pass `stop=term_checkpoint(question, 6)`.
+It checks once whether every distinct query token from tokenize_generic
+occurs in the verified text so far. It abstains on empty token sets.
+Use only on these UTF-8 spans. A term match cannot certify an answer.
+
+| Panel | Check after | Stops saving calls | Calls saved | Bytes saved | Complete sets lost | Random expected losses |
+|---|---:|---:|---:|---:|---:|---:|
+| 2Wiki | 2 | 9 | 54 | 14526 | 3 | 3.80 |
+| 2Wiki | 4 | 32 | 117 | 31867 | 1 | 3.42 |
+| 2Wiki | 6 | 48 | 90 | 22507 | 0 | 1.50 |
+| MuSiQue | 2 | 1 | 3 | 1888 | 0 | 0.14 |
+| MuSiQue | 4 | 1 | 1 | 622 | 0 | 0.00 |
+| MuSiQue | 6 | 3 | 4 | 1810 | 0 | 0.02 |
+
+Each checkpoint is a separate policy. Two and four use verified prefixes.
+At six the callback also ran live for all 480 cases and reproduced the
+chosen intervals. It saved 94 of 3598 calls. All 24317 skipped bytes
+were outside annotated sources. The losses at earlier checkpoints were
+on two-source questions. This is exploratory reuse of TRAIN questions.
+
+For each panel and checkpoint, use matched_stop_control with one event
+per question. Count remaining affordable opens on the full plan, whether
+truncating would lose a complete set and whether the term rule stopped.
+Uniform random stops within each remaining-call count match actual call
+savings exactly. Their probability of zero losses at six is 0.194 on
+2Wiki and 0.976 on MuSiQue, about 0.19 jointly. Keep this control offline.

@@ -306,8 +306,12 @@ class SourceMap:
         return result
 
     def read(self, ledger, question, vector, *, expand=True, search_order=None,
-             rerank_links=False, stream=False):
-        """Plan once. With stream=True open only on demand using an exclusive ledger."""
+             rerank_links=False, stream=False, stop=None):
+        """Plan once. Optional stop sees verified pairs after each read.
+
+        With stream=True open only on demand using an exclusive ledger.
+        A true stop decision delivers the current pair and ends the plan.
+        """
         if search_order is None:
             if rerank_links:
                 raise ValueError("link reranking requires a search order")
@@ -317,7 +321,7 @@ class SourceMap:
         else:
             order = self.hybrid_plan(vector, search_order, expand=expand, rerank_links=rerank_links)
         return read_ranked(ledger, question, lambda _: order, validate=self._binding.validate,
-                           stream=stream)
+                           stream=stream, stop=stop)
 
 
 def replay(data, cases, docs, query):
