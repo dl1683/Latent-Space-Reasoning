@@ -1,8 +1,9 @@
 import numpy as np
 import pytest
 
-from atlas.benchmarks.embedding_corpus_refit import _compare, compare
+from atlas.benchmarks.embedding_corpus_refit import _compare, compare, verified_replay
 from atlas.benchmarks.embedding_implicit import unit
+from atlas.benchmarks.embedding_map_session import LocalSearch
 from atlas.benchmarks.embedding_source_map import SourceMap, prepare
 from atlas.engine import Atlas
 
@@ -54,3 +55,41 @@ def test_fixed_candidates_match_filtered_whole_map_ranks(tmp_path):
             assert counts[name] == sum(s in pair[i] for s, pair in zip(["0", "2"], pairs))
     with pytest.raises(ValueError, match="support"):
         compare(full, removed, prompts, ["one"], [{"1"}], set(), queries.__getitem__)
+
+
+def test_replay_excludes_lexical_and_link_targets_and_verifies_bytes(tmp_path):
+    data = {str(i): f"River City {i}\nRiver City {(i + 1) % 14}".encode() for i in range(14)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    vectors = np.random.default_rng(55).normal(size=(14, 4096)).astype(np.float32)
+    prepared = prepare(atlas, tmp_path, data, lambda _: vectors)
+    bank = SourceMap(prepared)
+    search = LocalSearch(bank, data)
+    removed = {"1", "3"}
+    paths = {s: tmp_path / ("doc" + s) for s in data if s not in removed}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    calls = []
+
+    def query(t):
+        calls.append(t)
+        return vectors[0]
+
+    questions = ["River City 1"]
+    assert any(p.source_id in removed for p in search(questions[0]))
+    leads = tuple(p for p in bank.pointers if p.source_id in {"0", "2", "4", "6"})
+    assert any(p.source_id in removed for p in bank.mentions.propose(leads))
+    row, = verified_replay(prepared, removed, questions, query, search, paths)
+    assert calls == questions and len(row) == 12
+    for intervals in row.values():
+        assert len(intervals) == 8
+        assert sum(b - a for _, a, b in intervals) <= 3072
+        assert all(s in paths and data[s][a:b] == data[s] for s, a, b in intervals)
+    expected = [p.source_id for p in bank.rank(vectors[0]) if p.source_id in paths][:8]
+    assert [s for s, _, _ in row["bits_mixed_bare"]] == expected
+    paths["0"].write_bytes(b"wrong")
+    with pytest.raises(RuntimeError, match="unverified"):
+        verified_replay(prepared, removed, questions, query, search, paths)
+    atlas.maintain(withdraw_sources=["1"], persist_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="generation"):
+        verified_replay(prepared, removed, questions, query, search, paths)

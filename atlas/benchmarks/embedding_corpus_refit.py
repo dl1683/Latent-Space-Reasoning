@@ -79,3 +79,51 @@ def compare(prepared, removed, topics, questions, labels, changed, query, *, k=8
                             centering=_compare(independent, mixed, gold, k))
     binding.validate()
     return result
+
+
+def verified_replay(prepared, removed, questions, query, search, paths):
+    """Compare three means under identical candidate, graph and lexical controls.
+
+    Supply LocalSearch for the complete bound snapshot. Filter excluded
+    sources from all proposals. Return private verified interval traces in
+    embedding_hybrid_controls.assess format. No labels enter the planner.
+    """
+    from atlas.benchmarks.embedding_search_seeds import fusion_scores
+    from atlas.benchmarks.embedding_source_map import SourceMap
+    from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
+
+    binding, pointers, rows, _ = prepared
+    binding.validate()
+    if search._binding is not binding:
+        raise ValueError("expected search for this generation")
+    removed = set(removed)
+    ids = [p.source_id for p in pointers]
+    if not removed or not removed < set(ids):
+        raise ValueError("expected a nonempty proper subset")
+    retained = [i for i, s in enumerate(ids) if s not in removed]
+    subset = rows[retained]
+    graph = SourceMap(prepared)
+    questions = tuple(questions)
+    q = unit(np.stack([query(t) for t in questions]))
+    binding.validate()
+    lexical = [tuple(dict.fromkeys(p for p in search(t) if p.source_id not in removed))[:16]
+               for t in questions]
+    results = [{} for _ in questions]
+    for binary, mode in [(False, "float"), (True, "bits")]:
+        for fit, center in [("independent", None), ("mixed", rows.mean(0)), ("refit", subset.mean(0))]:
+            scores = _scores(subset, q, center, binary)
+            for j, question in enumerate(questions):
+                binding.validate()
+                top = np.argsort(-scores[j], kind="stable")[:16]
+                bare = tuple(pointers[retained[i]] for i in top)
+                expanded = tuple(p for p in graph.expand(bare) if p.source_id not in removed)
+                weights = fusion_scores(expanded[:16], lexical[j])
+                order = tuple(sorted(weights, key=weights.get, reverse=True))
+                hybrid = graph._rerank_links(order, weights)
+                for policy, plan in [("bare", bare), ("hybrid", hybrid)]:
+                    ledger = OpenLedger(paths, 8, 3072)
+                    pairs = read_ranked(ledger, question, lambda _: plan, validate=binding.validate)
+                    results[j][f"{mode}_{fit}_{policy}"] = [
+                        (p.source_id, p.byte_start, p.byte_end) for p, _ in pairs]
+    binding.validate()
+    return results

@@ -36,6 +36,25 @@ The stop callback receives the accumulated verified (pointer, bytes) pairs after
 
 Omit search for map-only planning. To use an existing search backend, supply `search(question)` returning a finite ranking of current Atlas Pointer objects. Fusion takes up to 16 distinct search results and validates every supplied pointer. The ledger covers execution only. Account separately for any reads or calls inside your callbacks.
 
+## Compare with search alone
+
+Use the same verification loop, question and limits in separate runs.
+Supply a search callback independent of the dense map. The control
+preserves the full distinct search order, including candidates beyond
+the 16 used by fusion. It validates all pointers and skips query encoding,
+dense ranking, map expansion and link votes. LocalSearch itself includes
+heading expansion. Empty search results stay empty in the control.
+
+```python
+request = session.plan(question, search_only=True, max_calls=8, max_bytes=3072)
+pairs, trace = request.record(OpenLedger(paths, 8, 3072))
+```
+
+Give each run a fresh ledger and independent harness history. Do not expose
+the other plan to the harness. Charge external search, model and setup
+costs separately. This switch isolates planning with an existing index.
+It does not remove the setup cost of constructing the session.
+
 ## Allocate the remaining budget with a local reader
 
 Use this opt-in step when the reader can assign a utility to each proposed
@@ -318,6 +337,59 @@ topics = [t for key in "ABCD" for t in groups[key]]
 report = compare(prepared, code, topics, questions[:560], labels[:560],
                  changed, encode_query, k=8)
 ```
+
+### Does the gain survive verified reads?
+
+The same 560 questions can be replayed with a fresh ledger for each
+condition. Use the same mixed snapshot and a trusted local path manifest
+for the retained sources. The search index and heading graph remain
+fixed on all 6606 sources. Exclude code from the dense ranking before
+selecting 16 leads, from the search results before taking 16 distinct
+pointers and from graph expansion before fusion. Excluded documents can
+still affect search statistics and occupy graph proposal slots. This
+simulates changing the mean in isolation, not a withdrawal operation.
+
+```python
+from atlas.benchmarks.embedding_corpus_refit import verified_replay
+from atlas.benchmarks.embedding_hybrid_controls import assess
+from atlas.benchmarks.embedding_map_session import LocalSearch
+from atlas.benchmarks.embedding_source_map import SourceMap
+
+search = LocalSearch(SourceMap(prepared), data)
+traces = verified_replay(prepared, code, questions[:560], encode_query, search, paths)
+for prefix in (2, 4, 8):
+    totals, scores = assess(labels[:560], traces, changed, prefix=prefix)
+```
+
+Bare reads follow the first 16 dense proposals. Hybrid adds heading
+expansion, fusion with two-pass search and one hop of link votes.
+Each plan skips unaffordable spans and stops at eight calls or 3072
+bytes. Completion requires all annotated 2Wiki sentence bytes or all
+MuSiQue support bytes, with altered supports scored as misses. Prefixes
+count the first successful reads of the same plan. Keep traces private.
+
+| Ranking | Mean | Two | Four | Eight | Eight-read wins / losses vs independent | Bytes at cap |
+|---|---|---:|---:|---:|---:|---:|
+| Binary bare | None | 216 | 307 | 340 | — | 1429714 |
+| Binary bare | Mixed | 225 | 313 | 346 | 13 / 7 | 1466442 |
+| Binary bare | Prose | 225 | 314 | 347 | 13 / 6 | 1463571 |
+| Binary hybrid | None | 243 | 396 | 469 | — | 1453777 |
+| Binary hybrid | Mixed | 237 | 403 | 466 | 7 / 10 | 1465683 |
+| Binary hybrid | Prose | 237 | 402 | 467 | 8 / 10 | 1468069 |
+| Float32 bare | None | 222 | 306 | 342 | — | 1424636 |
+| Float32 bare | Mixed | 230 | 316 | 351 | 11 / 2 | 1461828 |
+| Float32 bare | Prose | 229 | 315 | 350 | 11 / 3 | 1459554 |
+| Float32 hybrid | None | 241 | 401 | 470 | — | 1455015 |
+| Float32 hybrid | Mixed | 238 | 401 | 469 | 5 / 6 | 1465559 |
+| Float32 hybrid | Prose | 238 | 399 | 469 | 5 / 6 | 1464061 |
+
+The binary mixed mean gained 11 complete shortlists, six complete bare
+reads and lost three complete hybrid cases versus independent signs.
+The hybrid difference changed direction at four reads. At the cap the
+mixed hybrid spent 923322 bytes on unlabeled sources versus 909382 for
+independent signs. Neither centering nor the presence of code in the
+mean showed a consistent advantage in the hybrid. These results provide
+no basis for a serving default change or a claim about answer quality.
 
 ## Restart and refresh
 

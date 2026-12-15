@@ -298,8 +298,8 @@ class SourceMap:
         """Fuse up to 16 distinct pointers per arm. Stable ties favor map order."""
         return self._hybrid(vector, search_order, expand, rerank_links)[0]
 
-    def _hybrid(self, vector, search_order, expand, rerank_links, votes=None):
-        from atlas.benchmarks.embedding_search_seeds import fusion_scores
+    def _search_pointers(self, search_order, *, limit=None):
+        """Validate every supplied pointer even when fusion uses a shorter prefix."""
         from atlas.snapshot import Pointer
 
         self._binding.validate()
@@ -309,16 +309,23 @@ class SourceMap:
             if (not isinstance(p, Pointer) or p.unit_id not in snapshot.active_ids
                     or snapshot.pointers[p.unit_id] != p):
                 raise ValueError("search pointer does not match this generation")
-            if len(unique) < 16:
+            if limit is None or len(unique) < limit:
                 unique[p] = None
+        self._binding.validate()
+        return tuple(unique)
+
+    def _hybrid(self, vector, search_order, expand, rerank_links, votes=None):
+        from atlas.benchmarks.embedding_search_seeds import fusion_scores
+
+        unique = self._search_pointers(search_order, limit=16)
         raw = self.rank(vector)
         order, extra = self._expand(raw) if expand else (raw, ())
-        scores = fusion_scores(order[:16], tuple(unique))
+        scores = fusion_scores(order[:16], unique)
         result = tuple(sorted(scores, key=scores.get, reverse=True))
         if rerank_links:
             result = self._rerank_links(result, scores, votes=votes)
         self._binding.validate()
-        return result, raw, order[:16], extra, tuple(unique), scores
+        return result, raw, order[:16], extra, unique, scores
 
     def preview(self, vector, *, max_calls, max_bytes, search_order=None, expand=True,
                 rerank_links=False):

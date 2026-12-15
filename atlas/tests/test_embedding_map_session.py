@@ -66,6 +66,94 @@ def test_session_bound_reads_and_search(tmp_path):
     assert ledger.calls == 1 and calls == [q] * 4
 
 
+def test_search_only_uses_full_search_order_without_dense_access(tmp_path, monkeypatch):
+    data = {str(i): b"Lake " + b"a " * i for i in range(18)}
+    directory = tmp_path / "index"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(33).normal(size=(18, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda _: rows))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("search control accessed the encoder or map")
+
+    monkeypatch.setattr(bank, "rank", forbidden)
+    monkeypatch.setattr(bank, "expand", forbidden)
+    monkeypatch.setattr(bank, "_hybrid", forbidden)
+    order = sorted(bank.pointers, key=lambda p: -p.byte_end)
+    calls = []
+
+    def search(q):
+        calls.append(q)
+        yield order[0]
+        yield from order
+
+    session = MapSession(bank, forbidden, search=search)
+    request = session.plan("q", max_calls=2, max_bytes=9, search_only=True)
+    report = request.describe()
+    assert calls == ["q"]
+    assert [r["search_rank"] for r in report["candidates"]] == list(range(1, 19))
+    assert all(r["map_rank"] is r["raw_rank"] is r["final_score"] is None
+               and not r["link_votes"] for r in report["candidates"])
+    paths = {s: tmp_path / s for s in data}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    ledger = OpenLedger(paths, 2, 9)
+    pairs, trace = request.record(ledger)
+    assert [p for p, _ in pairs] == [order[-3]]
+    assert ledger.bytes_read == report["planned_bytes"] == 9 and len(trace.initial) == 18
+    with pytest.raises(ValueError, match="limits"):
+        request.read(OpenLedger(paths, 2, 4))
+    with pytest.raises(ValueError, match="callback"):
+        MapSession(bank, forbidden).plan("q", search_only=True)
+    bad = replace(order[-1], sha256="f" * 64)
+    with pytest.raises(ValueError, match="generation"):
+        MapSession(bank, forbidden, search=lambda _: [*order, bad]).plan("q", search_only=True)
+    atlas.maintain(withdraw_sources=["0"], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        request.read(OpenLedger(paths, 2, 9))
+
+
+def test_facet_selector_on_verified_session_matches_first_two_reads(tmp_path):
+    from atlas.benchmarks.native_facet_navigation import facets, selector
+
+    data = {str(i): f"Place {i}\nLocal history".encode() for i in range(6)}
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(7).normal(size=(6, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda _: rows))
+    session = MapSession(bank, lambda _: rows[0], search=LocalSearch(bank, data))
+    request = session.plan("Local history", max_calls=4, max_bytes=128)
+    paths = {s: tmp_path / s for s in data}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    scheduled = [p for p, _ in request.read(OpenLedger(paths, 4, 128))]
+    # Synthetic content rows test update timing only. No relevance judgments.
+    query = np.eye(4)[:3]
+    spans = [[[1, 0, 0, 0]], [[0, 1, 0, 0]], [[0, .8, 0, .6]], [[0, 0, .6, .8]]]
+    scores = facets(query, spans)
+    for mode, expected in [("static", [0, 1, 2, 3]), ("once", [0, 1, 2, 3]),
+                           ("repeat", [0, 1, 3, 2])]:
+        choose = selector(request, scheduled[::-1], scores[::-1], mode=mode)
+        ledger = OpenLedger(paths, 4, 128)
+        stream = request.navigate(ledger, choose, stream=True)
+        assert ledger.calls == 0
+        for i, j in enumerate(expected, 1):
+            p, raw = next(stream)
+            assert p == scheduled[j] and raw == data[p.source_id]
+            assert ledger.verified == ledger.calls == i
+        assert not list(stream) and ledger.bytes_read == request.describe()["planned_bytes"]
+    with pytest.raises(ValueError, match="incomplete"):
+        selector(request, scheduled[:-1], scores[:-1])
+    choose = selector(request, scheduled, scores)
+    stream = request.navigate(OpenLedger(paths, 4, 128), choose, stream=True)
+    next(stream)
+    atlas.maintain(withdraw_sources=["0"], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        next(stream)
+
+
 def test_single_line_body_discovers_heading_after_update():
     data = {"a": b"Silver Town", "b": b"Silver Town\nMining settlement"}
     postings = HeadingPostings().update(data, data)

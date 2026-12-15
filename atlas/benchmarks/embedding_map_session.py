@@ -143,7 +143,12 @@ class MapSession:
 
         return Survey(self._bank, self._encode_query, topics)
 
-    def plan(self, question, *, max_calls=8, max_bytes=3072):
+    def plan(self, question, *, max_calls=8, max_bytes=3072, search_only=False):
+        """With search_only, preserve the search order and bypass all dense scoring."""
+        if type(search_only) is not bool:
+            raise TypeError("expected boolean search_only")
+        if search_only and self._search is None:
+            raise ValueError("search_only requires a search callback")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("expected a nonempty question")
         if any(type(n) is not int or n < 0 for n in (max_calls, max_bytes)):
@@ -151,6 +156,10 @@ class MapSession:
         self._bank._binding.validate()
         order = None if self._search is None else tuple(self._search(question))
         self._bank._binding.validate()
+        if search_only:
+            pointers = self._bank._search_pointers(order)
+            details = tuple((p, None, None, i, (), None, ()) for i, p in enumerate(pointers, 1))
+            return Request(question, Preview(max_calls, max_bytes, self._bank._binding, details))
         vector = self._encode_query(question)
         plan = self._bank.preview(vector, max_calls=max_calls, max_bytes=max_bytes,
                                   search_order=order, rerank_links=order is not None)
