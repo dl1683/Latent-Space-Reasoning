@@ -178,6 +178,9 @@ class ValueIndex:
     def score(self, cache, layers, length, k):
         """Read the two private update rows before any generated token enters the cache."""
         scores = self._scores(cache, layers, length)
+        return self._rank_scores(scores, k)
+
+    def _rank_scores(self, scores, k):
         if scores.max() == scores.min():
             return (), ()
         order = torch.argsort(scores, descending=True, stable=True)[:k]
@@ -218,10 +221,12 @@ class ValueIndex:
                     or {self.pointers[i] for i in judged} != pool):
                 raise ValueError("expected known negative pointers disjoint from positives")
 
-        def loss(cache, layers, length):
+        def loss(cache, layers, length, *, _capture=None):
             scores = self._scores(cache, layers, length)
             if not scores.requires_grad:
                 raise RuntimeError("feedback values detached from the training graph")
+            if _capture is not None:
+                _capture(self, scores.detach())
             logits = scores.float() / temperature
             # Rank every positive against the same negatives. Required
             # passages never compete with one another for probability mass.

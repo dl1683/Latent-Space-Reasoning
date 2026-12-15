@@ -1,4 +1,6 @@
 """Private corpus writes and answer training for the exact-prefix reader in issue #6."""
+from functools import partial
+import math
 from typing import Callable, NamedTuple, Sequence
 
 import torch
@@ -500,13 +502,17 @@ def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
 
 def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
                         raw: WorldBatch, cached: WorldBatch, transition: torch.nn.Module, *,
-                        logits_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+                        logits_tol: tuple[float, float], grad_tol: tuple[float, float],
+                        pointer_check: tuple[int, float, float] | None = None) -> dict:
     """Compare each cached case to full replay without accumulating parameter grads.
 
     Supply preregistered (atol, rtol) pairs. The caller must bind both batches
     to the same canonical source. This checks suffix, labels and prefix length,
     not the provenance of the KV bytes. Use deterministic evaluation with
     autograd enabled. Only one donor graph is live at a time.
+    With prepare_evidence_batches, pass pointer_check=(k, atol, rtol) to
+    compare every pre-answer score and require identical ordered top k
+    pointers, including abstentions. No additional donor call is made.
     """
     if gated.training or reader.model.training or transition.training:
         raise ValueError("parity requires eval mode")
@@ -527,18 +533,20 @@ def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
             raise ValueError("raw/cache input mismatch")
 
     return _compare_answer_passes(reader, gated, raw, cached, transition, params,
-                                  logits_tol, grad_tol, slots=None)
+                                  logits_tol, grad_tol, slots=None, pointer_check=pointer_check)
 
 
 def check_answer_parity(reader: NativeKvReader, gated: GatedLatentReader,
                         cached: WorldBatch, slots: Tensor, transition: torch.nn.Module, *,
-                        logits_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+                        logits_tol: tuple[float, float], grad_tol: tuple[float, float],
+                        pointer_check: tuple[int, float, float] | None = None) -> dict:
     """Check chunked answer training against serial teacher forcing on identical IDs.
 
     Rebuild private caches from C for both paths. Compare logits through the
     supervised EOS and gradients into G, T and all trainable reader adapters.
     Test a private G leaf at the supplied precision, independent of writer history.
     This does not test greedy generation, stop handling or writer gradients.
+    Optional pointer_check=(k, atol, rtol) works as in check_reader_parity.
     """
     if gated.training or reader.model.training or transition.training:
         raise ValueError("parity requires eval mode")
@@ -553,25 +561,53 @@ def check_answer_parity(reader: NativeKvReader, gated: GatedLatentReader,
     leaf = slots.detach().clone().requires_grad_(True)
     params["slots"] = leaf
     return _compare_answer_passes(reader, gated, cached, cached, transition, params,
-                                  logits_tol, grad_tol, slots=leaf)
+                                  logits_tol, grad_tol, slots=leaf, pointer_check=pointer_check)
 
 
 def _compare_answer_passes(reader, gated, reference, candidate, transition, params,
-                           logits_tol, grad_tol, *, slots):
+                           logits_tol, grad_tol, *, slots, pointer_check=None):
+    if pointer_check is not None:
+        k, score_atol, score_rtol = pointer_check
+        if (type(k) is not int or k < 1 or reference.evidence is None
+                or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                       for t in (score_atol, score_rtol))):
+            raise ValueError("pointer parity requires evidence, positive k and finite nonnegative tolerances")
+
     def run(batch, case, serial, i):
+        options = _evidence_kwargs(batch, i)
+        read = None
+        if pointer_check is not None:
+            def capture(index, scores):
+                nonlocal read
+                ranked, _ = index._rank_scores(scores, k)
+                read = ranked, scores.cpu()
+            options["evidence"] = partial(options["evidence"], _capture=capture)
         result = answer_loss(reader, gated, batch.bank, slots, *case, transition, serial=serial,
-                             **_evidence_kwargs(batch, i))
+                             **options)
         grads = torch.autograd.grad(result.loss, tuple(params.values()))
-        return (result.logits.detach().cpu(), *(g.detach().cpu() for g in grads))
+        return (result.logits.detach().cpu(), *(g.detach().cpu() for g in grads)), read
 
     maxima = {}
     signals = {"transition": [False, False]}
     if slots is not None:
         signals["slots"] = [False, False]
     names = ["logits", *("gradient." + name for name in params)]
+    abstentions = 0
     for i, (left, right) in enumerate(zip(reference.cases, candidate.cases, strict=True)):
-        expected = run(reference, left, slots is not None, i)
-        actual = run(candidate, right, False, i)
+        expected, reference_read = run(reference, left, slots is not None, i)
+        actual, candidate_read = run(candidate, right, False, i)
+        if pointer_check is not None:
+            if reference_read is None or candidate_read is None:
+                raise RuntimeError("missing pointer readout from evidence objective")
+            ref_rank, ref_scores = reference_read
+            rank, scores = candidate_read
+            if rank != ref_rank:
+                raise AssertionError(f"case {i}: ordered pointer mismatch")
+            abstentions += int(not rank)
+            torch.testing.assert_close(scores, ref_scores, atol=score_atol, rtol=score_rtol,
+                                       msg=lambda msg: f"case {i}: pointer scores: {msg}")
+            maxima["pointer_scores"] = max(maxima.get("pointer_scores", 0.),
+                                           (scores - ref_scores).abs().max().item())
         for name, x, ref in zip(names, actual, expected, strict=True):
             if not torch.isfinite(x).all() or not torch.isfinite(ref).all():
                 raise FloatingPointError(f"case {i}: nonfinite {name}")
@@ -587,7 +623,10 @@ def _compare_answer_passes(reader, gated, reference, candidate, transition, para
     for group, observed in signals.items():
         if not all(observed):
             raise RuntimeError(f"no {group} gradient in one or both modes")
-    return {"cases": len(reference.cases), "max_abs": maxima}
+    report = {"cases": len(reference.cases), "max_abs": maxima}
+    if pointer_check is not None:
+        report.update(rank_k=k, abstentions=abstentions)
+    return report
 
 
 def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,

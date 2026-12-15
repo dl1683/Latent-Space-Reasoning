@@ -186,8 +186,9 @@ class NativeWriterTests(unittest.TestCase):
         atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
         pointers = tuple(atlas.snapshot.pointers)
         a, b = [[p for p in pointers if p.source_id == n] for n in names]
-        examples = [("Which call?", "orient"), ("Which command?", "maintain")]
-        plan = EvidencePlan(names, pointers, {"Which call?": (a, b), "Which command?": (b, a)}, .1, 1.)
+        examples = [("How often is a changing corpus encoded in the goal?", "once"),
+                    ("Which command reconciles withdrawals?", "maintain --sync")]
+        plan = EvidencePlan(names, pointers, {examples[0][0]: (a, b), examples[1][0]: (b, a)}, .1, 1.)
 
         def prefill(ids):
             with torch.inference_mode():
@@ -227,13 +228,32 @@ class NativeWriterTests(unittest.TestCase):
         transition = torch.nn.LayerNorm(4096).eval()
         with torch.no_grad():
             transition.bias.copy_(torch.linspace(-1., 1., 4096))
-        def compare(other):
+
+        def compare(other, check=(1, 0., 0.)):
             return native.check_reader_parity(reader, self.gated, raw, other, transition,
-                                              logits_tol=(0., 0.), grad_tol=(0., 0.))
+                                              logits_tol=(0., 0.), grad_tol=(0., 0.), pointer_check=check)
         with self.assertRaisesRegex(ValueError, "identical evidence"):
             compare(cached._replace(evidence=cached.evidence[::-1]))
+        with self.assertRaisesRegex(ValueError, "pointer parity"):
+            compare(cached, (1, float("inf"), 0.))
         self.gated.trunk_forward.assert_not_called()
-        self.assertEqual(compare(cached)["cases"], 2)
+        report = compare(cached)
+        self.assertEqual((report["cases"], report["rank_k"], report["abstentions"]), (2, 1, 0))
+        self.assertEqual(report["max_abs"]["pointer_scores"], 0.)
+        from atlas.benchmarks.native_value_index import ValueIndex
+        original = ValueIndex._scores
+
+        # A common offset leaves softmax and order unchanged. Reversal
+        # changes the winning pointer even under permissive score tolerance.
+        for transform, error, tol in ((lambda x: x + .01, "pointer scores", 0.),
+                                      (lambda x: -x, "ordered pointer", 2.)):
+            calls = []
+            def perturb(*args):
+                values = original(*args)
+                calls.append(1)
+                return transform(values) if len(calls) == 2 else values
+            with patch.object(ValueIndex, "_scores", perturb), self.assertRaisesRegex(AssertionError, error):
+                compare(cached, (1, tol, 0.))
         reader._prefill_cpu_ids.assert_called_once()
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
@@ -248,8 +268,8 @@ class NativeWriterTests(unittest.TestCase):
         names = ["goal.txt", "readme.txt"]
         atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
         pointers = tuple(atlas.snapshot.pointers)
-        pos, neg = [[p for p in pointers if p.source_id == n] for n in names]
-        plan = EvidencePlan(names, pointers, {"Which call?": (pos, neg)}, .1, 1.)
+        goal, readme = [[p for p in pointers if p.source_id == n] for n in names]
+        plan = EvidencePlan(names, pointers, {"Which call?": (readme, goal)}, .1, 1.)
         seeds = self.seeds.detach().float().requires_grad_()
         params = SimpleNamespace(training=False, seeds=seeds, project=None, transition=None)
         windows = []
