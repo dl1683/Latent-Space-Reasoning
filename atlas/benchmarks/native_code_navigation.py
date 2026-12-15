@@ -16,6 +16,9 @@ arrays for the first ranking only, excluding shared IDF, vocabulary, metadata,
 second-stage BM25 and the separately evaluated graph.
 Oracle rows spend one open on the labeled caller span and are diagnostics
 only. They cannot be used as blind retrieval results.
+--prose tests only this second step on Markdown citations after stripping
+the link table. Focused controls additionally get the marked citation's
+offset within the opened span. They never receive its destination URL.
 """
 import argparse
 import ast
@@ -23,6 +26,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -36,13 +40,47 @@ from atlas.engine import Atlas
 REV = "950f50fc6ee0b79f4de7dcae9d9a36893556601a"
 
 
-def _public_files():
+def _public_files(*, prose=False):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=Path(__file__).resolve().parents[2])
 
-    paths = git("ls-tree", "-r", "--name-only", REV, "atlas").decode().splitlines()
+    paths = git("ls-tree", "-r", "--name-only", REV).decode().splitlines()
+    if prose:
+        return {f: git("show", REV + ":" + f) for f in paths if f.endswith(".md")}
+    paths = [f for f in paths if f.startswith("atlas/")]
     return {f: git("show", REV + ":" + f) for f in paths if f.endswith(".py")
             and (f.count("/") == 1 or f.startswith("atlas/benchmarks/native_"))}
+
+
+def _citations(data):
+    """Grade first citation per distinct link. Do not index the link table."""
+    source, target = "LESSONS.md", "experiments/EXPERIMENTS.md"
+    refs = list(re.finditer(rb"^\[([^\]]+)\]: experiments/EXPERIMENTS\.md#(\S+)", data[source], re.M))
+    headings = {}
+    for match in re.finditer(rb"^## (.+)$", data[target], re.M):
+        slug = re.sub(r"[^\w -]", "", match[1].decode().casefold()).replace(" ", "-")
+        if slug in headings:
+            raise ValueError("ambiguous experiment heading")
+        headings[slug] = (target, *match.span(1))
+    body = data[source][:refs[0].start()]
+    cases = []
+    for ref in refs:
+        tag = b"[" + ref[1] + b"]"
+        start = body.index(tag)
+        cases.append(("", (source, start, start + len(tag)), headings[ref[2].decode()]))
+    if len({d for _, _, d in cases}) != 17:
+        raise ValueError("unexpected citation coverage")
+    corpus = {**data, source: body}
+    # Other documents can independently repeat a citation URL. Remove those
+    # slugs as well, preserving every marked byte offset.
+    for ref in refs:
+        for path, raw in corpus.items():
+            corpus[path] = raw.replace(ref[2], b" " * len(ref[2]))
+    for _, call, heading in cases:
+        for path, start, end in (call, heading):
+            if corpus[path][start:end] != data[path][start:end]:
+                raise ValueError("URL masking altered a graded span")
+    return corpus, cases
 
 
 def _cases(data, *, all_calls=False):
@@ -137,12 +175,17 @@ def _destinations(streams, cross, idf):
     return {"roles": dest.tocsr(), "drop_top": without.tocsr(), "top_only": only.tocsr()}, top
 
 
-def run(directory, *, mask_docstrings=False, paraphrase=False):
-    data = _public_files()
-    cases = list(_cases(data))
+def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
+    data = _public_files(prose=prose)
+    if prose:
+        if mask_docstrings or paraphrase:
+            raise ValueError("prose mode takes no code query options")
+        data, cases = _citations(data)
+    else:
+        cases = list(_cases(data))
     targets = {d for _, _, d in cases}
     extra = {}
-    for _, caller, target in _cases(data, all_calls=True):
+    for _, caller, target in (() if prose else _cases(data, all_calls=True)):
         if target not in targets:
             extra.setdefault(target, caller)
     if paraphrase:
@@ -186,15 +229,16 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
     bm = x.copy()
     norm = np.repeat(.25 + .75 * length / length.mean(), np.diff(x.indptr))
     bm.data = idf[x.indices] * 2.2 * x.data / (x.data + 1.2 * norm)
-    tf = x.copy()
-    tf.data = (1 + np.log(x.data)) * idf[x.indices]
-    tf = sparse.diags(1 / np.maximum(np.sqrt(tf.multiply(tf).sum(1).A1), 1e-9)) @ tf
-    _, u = np.linalg.eigh((tf @ tf.T).toarray())
-    # Compile query and span factors before seeing any query. No full-corpus
-    # score vector is needed as input to the rank-256 route at serving time.
-    basis = u[:, -256:].copy()
-    terms = tf.T @ basis
-    del u
+    if not prose:
+        tf = x.copy()
+        tf.data = (1 + np.log(x.data)) * idf[x.indices]
+        tf = sparse.diags(1 / np.maximum(np.sqrt(tf.multiply(tf).sum(1).A1), 1e-9)) @ tf
+        _, u = np.linalg.eigh((tf @ tf.T).toarray())
+        # Compile query and span factors before seeing any query. No full-corpus
+        # score vector is needed as input to the rank-256 route at serving time.
+        basis = u[:, -256:].copy()
+        terms = tf.T @ basis
+        del u
     # Sparse bridge via terms occurring in multiple files, downweight broad terms.
     incidence = x.sign()
     files = sparse.csr_matrix((np.ones(n), (np.unique(sources, return_inverse=True)[1], np.arange(n))))
@@ -233,12 +277,25 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
         p = pointers[i]
         return p.source_id == f and p.byte_start <= start and end <= p.byte_end
 
-    def follow(caller, definition, words, totals):
-        for mode in ("other", "all_terms", "links", *routes):
+    def follow(caller, definition, words, totals, *, marked=None):
+        modes = ("other", "all_terms", "links", *routes)
+        if marked is not None:
+            modes += ("mark_bm25", "mark_roles", "local_bm25", "local_roles")
+        for mode in modes:
             ledger = OpenLedger(paths, 8, 8 * 65536)
             opened = {}
             take(ledger, opened, [caller], 1)
-            if mode in routes:
+            if mode.startswith(("mark_", "local_")):
+                raw = opened[caller].encode()
+                _, start, end = marked
+                base = pointers[caller].byte_start
+                left, right = start - base, end - base
+                cue = vector(raw[left:right].decode())
+                if mode.startswith("local_"):
+                    # One extra vote for words inside the selected reference.
+                    cue += vector(raw[max(0, left - 96):right + 96].decode(errors="ignore"))
+                scores = (bm if mode.endswith("bm25") else routes["roles"]) @ cue
+            elif mode in routes:
                 scores = routes[mode] @ vector(opened[caller])
             elif mode == "other":
                 scores = bm @ (vector(opened[caller]) * (1 - words))
@@ -251,16 +308,23 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
             if ledger.verified != 8:
                 raise RuntimeError("unequal oracle budget")
             for k in (1, 4, 7):
-                totals[f"{mode}_at_{k}"] += int(any(contains(i, definition) for i in list(opened)[1:k + 1]))
+                totals[f"{mode}_at_{k}"] += int(any(scores[i] > 0 and contains(i, definition)
+                                                   for i in list(opened)[1:k + 1]))
 
     results = []
     unreachable = 0
     oracle = Counter()
+    callers = set()
     for q, call, definition in cases:
         caller = next((i for i in range(n) if contains(i, call)), None)
         if caller is None or not any(contains(i, definition) for i in range(n)):
             unreachable += 1
         words = vector(q)
+        if prose:
+            if caller is not None:
+                callers.add(caller)
+                follow(caller, definition, words, oracle, marked=call)
+            continue
         first = rank(bm @ words)
         seeded = [index[p.unit_id] for p in atlas.orient(q, k=8).pointers]
         weighted = idf * words
@@ -313,6 +377,11 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
         if caller is not None:
             follow(caller, definition, words, oracle)
 
+    if prose:
+        return dict(revision=REV, sources=len(data), spans=n, citations=len(cases),
+                    distinct_start_spans=len(callers), unreachable=unreachable,
+                    top_context=list(vocab)[top], oracle_citation_then_heading=dict(oracle))
+
     # One first observed caller per additional distinct helper. Same codebase,
     # no natural language query and no overlap with the original definitions.
     transfer = Counter()
@@ -349,6 +418,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mask-docstrings", action="store_true")
     parser.add_argument("--paraphrase", action="store_true")
+    parser.add_argument("--prose", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         print(json.dumps(run(Path(temp), **vars(args)), indent=2))
