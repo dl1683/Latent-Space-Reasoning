@@ -60,6 +60,19 @@ class Request:
 
         return allocate(self, score)
 
+    def allocate_joint(self, bank, score=None):
+        """Condition span values on previously planned reads using the binary source map."""
+        from atlas.benchmarks.embedding_set_plan import plan
+
+        values = None
+        if score is not None:
+            report = self.describe()
+            if report["planned_calls"]:
+                values = tuple(score(self.question, tuple(report["candidates"])))
+            else:
+                values = (0.,) * len(report["candidates"])
+        return plan(bank, self, values=values)
+
     def read(self, ledger, *, stream=False, stop=None):
         return self.preview.read(ledger, self.question, stream=stream, stop=stop)
 

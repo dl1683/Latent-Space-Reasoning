@@ -75,6 +75,32 @@ stream=True and a fresh matching ledger. The trace from plan.record
 retains the original pool and applies the chosen tail after the lead.
 See [budget comparison](embedding_budget_plan.py) for measured limits.
 
+## Estimate the value of a set of reads
+
+The optional `request.allocate_joint(bank)` method uses the compressed
+source vectors and hybrid scores to update candidate values after each
+planned read. You can also pass `request.allocate_joint(bank, score)`
+with the callback above. This works for map-only requests with custom
+scores. Use the same binary bank as the session.
+
+```python
+plan = request.allocate_joint(bank)
+info = plan.describe()
+ordered = sorted((c for c in info["candidates"] if c["read"]),
+                 key=lambda c: c["read"])
+pending = plan.read(OpenLedger(paths, 8, 3072), stream=True)
+```
+
+The first affordable passage remains fixed. The planner greedily takes
+the highest marginal value that fits, excluding optional zero-score
+passages. Each selected candidate's utility reports its gain at selection.
+Unselected entries report zero. Candidates stay in their original order
+in the report. The planner compares source vectors, so different spans
+of one source share a representation. The choice is made before opening
+files. The method cannot discover new candidates or adapt to their bytes.
+It uses a square matrix over the shortlist. See the
+[joint planning experiment](embedding_set_plan.py) for assumptions and results.
+
 ## Restart and refresh
 
 ```python
