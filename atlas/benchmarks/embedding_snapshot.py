@@ -6,6 +6,7 @@ tokenizer, pooling, prompts and compilation settings. Vectors are sensitive
 derived data. A ranking or similarity link is a suggestion to verify.
 """
 from hashlib import sha256
+import heapq
 from pathlib import Path
 import re
 from threading import Lock
@@ -160,34 +161,61 @@ class EmbeddingRanker:
         any evidence is read. Zero discount gives direct ranking with the
         same caps. Each step scans the table. No query state persists.
         """
+        return self._plan(self._query(query_vector), max_opens, max_bytes, discount)
+
+    def overview(self, *, regions):
+        """Partition the current snapshot without questions, labels or source text.
+
+        Use view.regions for representative pointers and counts, view.route(q)
+        to order the groups, and view.plan(q, visit=..., max_opens=...,
+        max_bytes=...) to limit fine ranking to the most relevant groups.
+        Build once per generation. Verify representatives before use.
+        """
+        return RegionMap(self, regions)
+
+    def _query(self, query_vector):
+        self._binding.validate()
+        q = normalize(unit(query_vector, self._center.shape) - self._center, dim=0)
+        if isinstance(self._rows, PackedEmbeddings) and self._rows.basis is not None:
+            q = self._rows.basis.project(q)
+        return q
+
+    def _plan(self, q, max_opens, max_bytes, discount, selection=None):
         if type(max_opens) is not int or max_opens < 1 or type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("expected positive integer open and byte limits")
         if type(discount) not in (float, int) or not 0 <= discount <= 1:
             raise ValueError("expected a coverage discount in [0, 1]")
         self._binding.validate()
-        q = normalize(unit(query_vector, self._center.shape) - self._center, dim=0)
         rows = self._rows
+        pointers = self._pointers
+        if selection is not None:
+            if not len(selection):
+                return ()
+            pointers = tuple(pointers[i] for i in selection.tolist())
         if isinstance(rows, PackedEmbeddings):
-            if rows.basis is not None:
-                q = rows.basis.project(q)
-            project = rows.documents.project
+            docs = rows.documents
+            if selection is not None:
+                docs = _PackedRows(docs.codes.index_select(0, selection), docs.scales.index_select(0, selection))
+            project = docs.project
             # Direction only. Positive per-row quantization scales cancel.
-            vectors = rows.documents.codes
+            vectors = docs.codes
         else:
+            if selection is not None:
+                rows = rows.index_select(0, selection)
             project, vectors = rows.mv, rows
-        remaining = torch.tensor([p.byte_end - p.byte_start for p in self._pointers], dtype=torch.int64)
+        remaining = torch.tensor([p.byte_end - p.byte_start for p in pointers], dtype=torch.int64)
         chosen = []
-        for _ in range(min(max_opens, len(self._pointers))):
+        for _ in range(min(max_opens, len(pointers))):
             eligible = (remaining > 0) & (remaining <= max_bytes)
             if not eligible.any():
                 break
             scores = project(q)
             if not torch.isfinite(scores).all():
                 raise ValueError("nonfinite embedding scores")
-            if scores.max() == scores.min():
+            if scores.max() == scores.min() and (len(pointers) > 1 or scores[0] <= 0):
                 break
             i = int(scores.masked_fill(~eligible, -torch.inf).argmax())
-            chosen.append(self._pointers[i])
+            chosen.append(pointers[i])
             max_bytes -= int(remaining[i])
             remaining[i] = 0
             if discount:
@@ -230,6 +258,93 @@ class EmbeddingRanker:
         receipt = _receipt(blob, self._binding.digest, runtime_sha256)
         self._binding.validate()
         return blob, receipt
+
+
+class Region(NamedTuple):
+    representative: Pointer
+    spans: int
+    sources: int
+
+
+class RegionMap:
+    """Balanced spherical splits on stored coordinates. No labels or extra encoder.
+
+    Each span belongs to one group. A source may contribute to multiple groups.
+    The representative is the member most aligned with the group's mean.
+    """
+
+    def __init__(self, ranker, count):
+        ranker._binding.validate()
+        pointers = ranker._pointers
+        if type(count) is not int or not 1 <= count <= len(pointers):
+            raise ValueError("expected between one region and one per span")
+        rows = ranker._rows
+        if isinstance(rows, PackedEmbeddings):
+            rows = rows.documents.codes.float() * rows.documents.scales[:, None]
+        x = normalize(rows, dim=1)
+        pending = [(-len(pointers), 0, torch.arange(len(pointers)))]
+        serial = 0
+        while len(pending) < count:
+            _, _, group = heapq.heappop(pending)
+            z = x.index_select(0, group)
+            seed = z[(z @ z.mean(0)).argmin()]
+            axis = seed - z[(z @ seed).argmin()]
+            for _ in range(6):
+                left, right = torch.argsort(z @ axis, stable=True).tensor_split(2)
+                axis = z[right].mean(0) - z[left].mean(0)
+            for part in (left, right):
+                serial += 1
+                heapq.heappush(pending, (-len(part), serial, group[part]))
+        groups = [group for _, _, group in sorted(pending, key=lambda item: item[1])]
+        centers = normalize(torch.stack([x[g].mean(0) for g in groups]), dim=1)
+        regions = []
+        for group, center in zip(groups, centers, strict=True):
+            rep = int(group[(x[group] @ center).argmax()])
+            regions.append(Region(pointers[rep], len(group),
+                                  len({pointers[i].source_id for i in group.tolist()})))
+        self._ranker = ranker
+        self._regions = tuple(regions)
+        self._centers = centers
+        self._groups = groups
+        self.tensor_bytes = centers.nbytes + sum(g.nbytes for g in groups)
+        ranker._binding.validate()
+
+    @property
+    def regions(self):
+        self._ranker._binding.validate()
+        return self._regions
+
+    def members(self, region):
+        """List candidate pointers in this region without opening sources."""
+        group = self._groups[self.regions.index(region)]
+        return tuple(self._ranker._pointers[i] for i in group.tolist())
+
+    def _order(self, q):
+        scores = self._centers @ q
+        if not torch.isfinite(scores).all():
+            raise ValueError("nonfinite region scores")
+        if len(scores) > 1 and scores.min() == scores.max():
+            return []
+        return torch.argsort(scores, descending=True, stable=True).tolist()
+
+    def route(self, query_vector):
+        """Rank regions by centroid similarity. Tied flat scores abstain."""
+        order = self._order(self._ranker._query(query_vector))
+        regions = self.regions
+        return tuple(regions[i] for i in order)
+
+    def plan(self, query_vector, *, visit, max_opens, max_bytes, discount=.125):
+        """Run the planner inside the leading regions. Visiting all bypasses routing."""
+        if type(visit) is not int or not 1 <= visit <= len(self._groups):
+            raise ValueError("visit must be a positive number of available regions")
+        q = self._ranker._query(query_vector)
+        selection = None
+        if visit < len(self._groups):
+            order = self._order(q)[:visit]
+            # Keep canonical pointer order for stable document tie breaking.
+            selection = (torch.cat([self._groups[i] for i in order]).sort().values
+                         if order else torch.empty(0, dtype=torch.long))
+        return self._ranker._plan(q, max_opens, max_bytes, discount, selection)
 
 
 def decode(binding, pointers, blob, receipt, runtime):

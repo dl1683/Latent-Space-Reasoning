@@ -84,6 +84,50 @@ def test_packed_embedding_projection_matches_low_rank_dot_products():
             PackedEmbeddings(rows, rank)
 
 
+@pytest.mark.parametrize("options", [{}, {"int8": True}, {"int8": True, "projection_rank": 2}])
+def test_query_free_overview_partitions_snapshot_and_bounds_routing(tmp_path, options):
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings, restore_embeddings
+
+    atlas = Atlas()
+    data = {f"s{i}": f"topic {i}".encode() for i in range(7)}
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    vectors = torch.tensor([[1., .01*i] if i < 4 else [.01*i, 1.] for i in range(7)])
+    rank = bind_embeddings(atlas, tmp_path, data, lambda _: vectors, mode="raw", **options)
+    blob, receipt = rank.export(runtime_sha256="a"*64)
+    restored = restore_embeddings(atlas, tmp_path, blob, receipt=receipt, runtime_sha256="a"*64)
+    view = restored.overview(regions=2)
+    assert view.regions == rank.overview(regions=2).regions
+    assert sorted(r.spans for r in view.regions) == [3, 4]
+    all_pointers = []
+    for region in view.regions:
+        members = view.members(region)
+        assert region.representative in members
+        assert region.spans == region.sources == len(members)
+        all_pointers.extend(members)
+    assert len(all_pointers) == len(set(all_pointers)) == 7
+    q = vectors[-1]
+    region = view.route(q)[0]
+    assert region.representative.source_id in {"s4", "s5", "s6"}
+    caps = dict(max_opens=2, max_bytes=14)
+    shortlist = view.plan(q, visit=1, **caps)
+    assert len(shortlist) == 2 and set(shortlist) <= set(view.members(region))
+    assert view.plan(q, visit=2, **caps) == restored.plan(q, **caps)
+    assert not view.plan(q, visit=1, max_opens=2, max_bytes=3)
+    for n in (0, 8, True):
+        with pytest.raises(ValueError):
+            restored.overview(regions=n)
+        with pytest.raises(ValueError):
+            view.plan(q, visit=n, **caps)
+    flat = bind_embeddings(atlas, tmp_path, data, lambda _: torch.ones_like(vectors), mode="raw")
+    assert not flat.overview(regions=2).plan(q, visit=1, **caps)
+    atlas.maintain(add_or_edit_sources=[("s0", b"updated")])
+    for action in (lambda: view.regions, lambda: view.members(region), lambda: view.route(q),
+                   lambda: view.plan(q, visit=1, **caps)):
+        with pytest.raises(RuntimeError, match="generation changed"):
+            action()
+
+
 def test_embedding_writer_reuses_content_and_recomputes_global_context(tmp_path):
     import torch
     from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, EmbeddingWork

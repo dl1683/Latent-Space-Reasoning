@@ -259,7 +259,17 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     Use rank.neighbors(pointer) to explore related sources without another
     query. Use rank.plan(query_vector, max_opens=8, max_bytes=8192) to
     choose complementary spans before opening them. Pass discount=0 for
-    the direct control. To persist the ranker with a caller-attested digest of the frozen
+    the direct control. To inspect a snapshot before any query and then
+    restrict planning to part of the index, for a corpus of at least 64 spans::
+
+        view = rank.overview(regions=64)
+        leads = [(r.representative, r.sources, r.spans) for r in view.regions]
+        vector = encode_query(question)
+        destinations = view.route(vector)
+        row = view.plan(vector, visit=32, max_opens=8, max_bytes=8192)
+
+    Representatives are pointers. Opening any of them costs reads. Recreate
+    the overview after restore or edits. To persist the ranker with a caller-attested digest of the frozen
     encoder, prompts and compilation settings, keep the receipt separately::
 
         blob, receipt = rank.export(runtime_sha256=runtime)
