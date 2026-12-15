@@ -39,6 +39,7 @@ class _CompileCost(NamedTuple):
     seed_tokens: int
     checkpoint_tensor_bytes: int
     serialization_ms: float
+    skipped_document_tokens: int
 
 
 class _Corpus(NamedTuple):
@@ -51,6 +52,50 @@ class _Corpus(NamedTuple):
     writer_stamp: tuple
     reused: int
     cost: _CompileCost
+    documents: tuple[tuple[bytes, int], ...]
+
+
+def _document_suffix(reader, documents, previous, stride, limit):
+    """Return canonical IDs starting at a complete writer window.
+
+    Qwen3-8B b968826d splits the fixed '</doc>\n<doc' boundary before
+    '<doc'. NFC, added tokens and BPE do not span that boundary. Pin the
+    serialized fast backend (including normalizer, merges and special tokens).
+    Other tokenizers keep whole-stream framing. Retain no reversible IDs.
+    """
+    backend = getattr(reader.tokenizer, "backend_tokenizer", None)
+    if (stride <= 0 or backend is None or hashlib.sha256(backend.to_str().encode()).hexdigest()
+            != "41e00eccf531cffc2e562d38bdd879d41e5044ea279af5b73c6a32aabcc8fe04"):
+        return reader._framed_cpu_ids(documents, max_total_tokens=limit), (), 0, 0
+    if any(not isinstance(doc, str) for doc in documents):
+        raise TypeError("expected text documents")
+    hashes = [hashlib.sha256(doc.encode()).digest() for doc in documents]
+    common = 0
+    for digest, (old, length) in zip(hashes, previous):
+        if digest != old:
+            break
+        common += length
+    # Leave at least one token to verify the last (possibly partial) window.
+    cut = max(0, common - 1) // stride * stride
+    skipped = start = 0
+    for _, length in previous:
+        if skipped + length > cut:
+            break
+        skipped += length
+        start += 1
+    meta = list(previous[:start])
+    pieces = []
+    total = skipped + reader.sink_len
+    for doc, digest in zip(documents[start:], hashes[start:]):
+        ids = reader._framed_cpu_ids([doc], max_total_tokens=limit)
+        body = ids[:, reader.sink_len:]
+        total += body.shape[1]
+        if total > limit:
+            raise ValueError("Exact prefix overflow: cumulative corpus exceeds token limit")
+        meta.append((digest, body.shape[1]))
+        pieces.append(body)
+    tail = torch.cat(pieces, dim=1)[:, cut - skipped:]
+    return torch.cat((ids[:, :reader.sink_len], tail), dim=1), tuple(meta), cut, skipped
 
 
 class NativeSession:
@@ -71,8 +116,9 @@ class NativeSession:
     can affect answers. This is not equivalent to exact full attention.
 
     For edits to the same authorized corpus, reuse_writer_prefix=True retains
-    one private CPU slot snapshot and token digest per window. Each load still
-    tokenizes the entire corpus. Only an unbroken identical leading sequence
+    one private CPU slot snapshot and token digest per window. With the pinned
+    tokenizer, document digests and lengths also skip leading tokenization.
+    All source bytes are still read. Only an unbroken identical leading sequence
     can skip donor work. Use fixed deterministic weights and execution settings.
     Invalidate before withdrawals or changes of authorization or reader.
     """
@@ -197,6 +243,7 @@ class NativeSession:
         if not self._worlds.publish(old, empty):
             raise RuntimeError("concurrent corpus replacement")
         previous = old.payload.checkpoints if old.payload is not None else ()
+        previous_docs = old.payload.documents if old.payload is not None else ()
         previous_stamp = old.payload.writer_stamp if old.payload is not None else ()
         del old
         with self._device:
@@ -211,17 +258,27 @@ class NativeSession:
             stamp = self._writer_stamp()
             if previous_stamp != stamp:
                 previous = ()
+                previous_docs = ()
             start = perf_counter()
+            metadata = ()
+            cut = skipped_docs = 0
             if self._slot_only_limit is None:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
             else:
-                ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
+                if self._reuse:
+                    ids, metadata, cut, skipped_docs = _document_suffix(
+                        reader, tuple(documents), previous_docs,
+                        self._limit - p.seeds.shape[1] - reader.sink_len, self._slot_only_limit)
+                else:
+                    ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
                 windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
             serialization_ms = (perf_counter() - start) * 1000
             slots = bank = None
-            writes = reused = prefill = skipped = 0
-            checkpoints = []
+            writes = prefill = 0
+            reused = cut // (self._limit - p.seeds.shape[1] - reader.sink_len) if cut else 0
+            skipped = reused * (self._limit - p.seeds.shape[1])
+            checkpoints = list(previous[:reused])
             for window in windows:
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
@@ -256,8 +313,9 @@ class NativeSession:
                 raise RuntimeError("writer changed during compilation")
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
             cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1],
-                                sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms)
-            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes, tuple(checkpoints), stamp, reused, cost)
+                                sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms, skipped_docs)
+            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),
+                            stamp, reused, cost, metadata)
             new = Pin(empty.epoch, empty.version + 1, world)
             if not self._worlds.publish(empty, new):
                 raise RuntimeError("corpus retired during compilation")

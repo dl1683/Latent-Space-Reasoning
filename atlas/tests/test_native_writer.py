@@ -305,6 +305,32 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(ask.call_count, 2)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_document_resume_reconstructs_canonical_windows_and_enforces_total_limit(self):
+        from atlas.benchmarks.native_session import _document_suffix
+
+        reader, tok = self._recording_reader()
+        docs = ("", "文書\r\n" * 50, "🌲\n" * 31, "</doc>\n<doc bytes=1>\nx", "tail")
+        metadata = ()
+        for current in (docs, docs[:-1] + ("changed",), docs[:3], docs, ("first", *docs[1:])):
+            expected = reader._framed_cpu_ids(current, max_total_tokens=2048)
+            suffix, updated, cut, skipped = _document_suffix(reader, current, metadata, 48, 2048)
+            self.assertEqual(len(updated), len(current))
+            self.assertEqual(cut % 48, 0)
+            if metadata and current[0] == docs[0]:
+                self.assertGreater(skipped, 0)
+            else:
+                self.assertEqual((cut, skipped), (0, 0))
+            self.assertTrue(torch.equal(suffix[:, :reader.sink_len], reader.sink_ids))
+            self.assertTrue(torch.equal(suffix[:, reader.sink_len:], expected[:, reader.sink_len + cut:]))
+            with self.assertRaisesRegex(ValueError, "overflow"):
+                _document_suffix(reader, current, metadata, 48, expected.shape[1] - 1)
+            metadata = updated
+        tok.add_tokens(["new-token-for-drift-check"])
+        whole, meta, cut, skipped = _document_suffix(reader, current, metadata, 48, 2048)
+        self.assertEqual((meta, cut, skipped), ((), 0, 0))
+        self.assertTrue(torch.equal(whole, expected))
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_edits_reuse_only_the_unchanged_prefix(self):
         from atlas.benchmarks import native_session as session, native_world_check as check
 
