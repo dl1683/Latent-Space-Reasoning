@@ -37,6 +37,27 @@ For direct latent ranking at any positive open budget, load with
 enable_ranking=True alone and use session.evidence_reader(version=version,
 strategy="latent"). Each question needs its own ledger.
 
+To persist cross-source context, start with a recurrent session configured
+with reuse_writer_prefix=True and a slot_only_max_corpus_tokens limit::
+
+    v = session.load_atlas(atlas, index_dir, sources, enable_ranking=True, enable_joint=True)
+    blob, receipt = session.export_checkpoint(version=v, runtime_sha256=runtime, serving=True)
+    # Keep the receipt independently trusted. Use a fresh compatible session.
+    v = fresh.restore_serving(atlas, index_dir, blob, receipt=receipt, runtime_sha256=runtime)
+    candidates = fresh.rank(question, version=v, joint=True)
+    if candidates:
+        related = fresh.follow(candidates[0], version=v, method="joint")
+    read = fresh.evidence_reader(version=v, strategy="latent_follow", joint=True)
+    evidence = read(question, OpenLedger(paths, max_calls=8, max_bytes=8192))
+
+The example shows separate candidate and evidence calls. For evidence alone
+skip rank and follow. The serving blob includes one extra float32 vector per
+covered span (4,096 bytes at width 1,024), sharing pointer IDs and center.
+It omits the phrase graph and source text. Treat derived vectors as private.
+Use lookup(..., joint=True) to compare both tables with a single query.
+For editable checkpoints, omit serving=True and pass enable_joint=True to
+restore_checkpoint to rebuild links from verified sources and cached values.
+
 To use the latent index only for the first read, pass a trusted local
 search function returning ranked Atlas pointers for the same snapshot::
 
@@ -171,6 +192,20 @@ def bind_follow(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
         return binding.follow(pointer, focus, method, k)
 
     return follow
+
+
+def _ranking_sources(atlas, index_dir, sources, enable_follow, enable_joint):
+    if type(enable_joint) is not bool:
+        raise ValueError("expected boolean enable_joint")
+    binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow or enable_joint)
+    graph = None
+    if enable_joint:
+        from atlas.benchmarks.native_follow import NavigationIndex, PhraseGraph
+
+        graph = PhraseGraph(NavigationIndex(binding.follow_index), checked)
+        if not enable_follow:
+            binding = binding._replace(follow_index=None)
+    return binding, checked, graph
 
 
 def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes], *, phrase_graph=False):
@@ -450,24 +485,18 @@ class NativeSession:
         """Compile verified sources once and return the version for refinement or binding.
 
         enable_joint adds a phrase-linked value table for paired lookup.
-        It is rebuilt at load and is not included in checkpoint exports.
+        Serving exports retain both tables. Editable restores can rebuild
+        joint rows from verified sources and cached values without prefill.
         """
         if type(enable_joint) is not bool or (enable_joint and not enable_ranking):
             raise ValueError("joint embeddings require enable_ranking=True")
-        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow or enable_joint)
-        graph = None
-        if enable_joint:
-            from atlas.benchmarks.native_follow import NavigationIndex, PhraseGraph
-
-            graph = PhraseGraph(NavigationIndex(binding.follow_index), checked)
-            if not enable_follow:
-                binding = binding._replace(follow_index=None)
+        binding, checked, graph = _ranking_sources(atlas, index_dir, sources, enable_follow, enable_joint)
         documents = [data.decode("utf-8") for data in checked.values()]
         return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None,
                           joint_graph=graph)
 
     @torch.no_grad()
-    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True):
+    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True, joint: bool = False):
         """Experimental value ranking without decoding or opening sources.
 
         Run the same private prompt and two feedback steps as ask(). Compare
@@ -480,9 +509,10 @@ class NativeSession:
         with no such token are omitted. Pointer byte limits never change.
         A flat score vector abstains. Retired generations raise.
 
-        Use rank_with_followup to carry attention feedback across reads.
+        joint=True selects only the cross-source table. Use lookup for
+        paired results or rank_with_followup for attention feedback.
         """
-        return self._rank(question, version=version, k=k, use_slots=use_slots)
+        return self._rank(question, version=version, k=k, use_slots=use_slots, joint=joint)
 
     def lookup(self, question: str, *, version: str, k: int = 16, use_slots: bool = True,
                step_diagnostics: bool = False, joint: bool = False) -> dict:
@@ -504,7 +534,7 @@ class NativeSession:
 
     @torch.no_grad()
     def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16,
-                           gate_weighted: bool = False):
+                           gate_weighted: bool = False, joint: bool = False):
         """Return pointers and a private rank(text) callback for this exact version.
 
         For a verified second read with the same source and read budgets::
@@ -521,17 +551,18 @@ class NativeSession:
         first-pass attention and null-slot configuration unchanged.
         Release the callback after the task.
         """
-        return self._rank_with_followup(question, version, gamma, k, gate_weighted)
+        return self._rank_with_followup(question, version, gamma, k, gate_weighted, joint=joint)
 
     @torch.no_grad()
-    def _rank_with_followup(self, question, version, gamma, k, gate_weighted, first_cost=None, next_cost=None):
+    def _rank_with_followup(self, question, version, gamma, k, gate_weighted, first_cost=None, next_cost=None,
+                            *, joint=False):
         """Let offline replays meter both calls without exposing the private bias."""
         from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
 
         # Stage locally until the complete ranking passes both publication
         # checks. A failed rank must not leak partial per-layer measurements.
         with capture_memory_attention_mass(self._gated, gate_weighted=gate_weighted) as masses:
-            pointers = self._rank(question, version=version, k=k, use_slots=True, cost=first_cost)
+            pointers = self._rank(question, version=version, k=k, use_slots=True, cost=first_cost, joint=joint)
         if not masses and self._gated.gates_all_zero():
             # The no-grad reader skips memory entirely when all gates are
             # closed. Preserve gamma validation and the mask-free path.
@@ -539,7 +570,8 @@ class NativeSession:
         bias = compute_refractory_bias(masses, gamma)
 
         def again(text):
-            return self._rank(text, version=version, k=k, use_slots=True, refractory_bias=bias, cost=next_cost)
+            return self._rank(text, version=version, k=k, use_slots=True, refractory_bias=bias, cost=next_cost,
+                              joint=joint)
 
         return pointers, again
 
@@ -547,8 +579,8 @@ class NativeSession:
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
               details=False, trained_off=None, step_diagnostics=False, pause=False, joint=False):
         """Only offline paired replays may substitute a private control session."""
-        if type(joint) is not bool or (joint and not details):
-            raise ValueError("joint ranking requires detailed lookup")
+        if type(joint) is not bool:
+            raise ValueError("expected boolean joint")
         if type(step_diagnostics) is not bool or (step_diagnostics and not details):
             raise ValueError("step diagnostics require detailed lookup")
         if type(pause) is not bool or (pause and (trained_off is not None or refractory_bias is not None)):
@@ -601,12 +633,16 @@ class NativeSession:
                 biased = with_refractory_bias(private, refractory_bias)
                 if biased.slot_bias is not None:
                     memory = self._gated.prepare_memory(biased)
-            lookup = binding.value_index.readout if details or pause else binding.value_index.rank
+            table = binding.value_index
             diagnostic = {"step_diagnostics": True} if step_diagnostics else {}
             if joint:
                 if binding.joint_index is None:
                     raise ValueError("load_atlas with enable_joint=True is required")
-                diagnostic["joint_index"] = binding.joint_index
+                if details:
+                    diagnostic["joint_index"] = binding.joint_index
+                else:
+                    table = binding.joint_index
+            lookup = table.readout if details or pause else table.rank
             transition = self._params.transition if trained_off is None else trained_off
             if pause:
                 transition = None
@@ -645,6 +681,7 @@ class NativeSession:
         Use value with enable_ranking or restore_serving to explore positive
         centered value similarities without a lexical index. This uses the
         stored span table alone. Similarity does not establish a relationship.
+        Use joint for the phrase-linked vectors when loaded or restored.
         Use lexical for a focused term or directional for contextual links.
         Only indexed words present in the given span can be selected.
         No source opens or donor calls. Verify returned spans before citing.
@@ -654,7 +691,7 @@ class NativeSession:
             if world is None or world.version != version:
                 raise RuntimeError("resident corpus retired before follow-up")
             binding = world.binding
-            if method == "value":
+            if method in ("value", "joint"):
                 if focus is not None:
                     raise ValueError("value neighbors do not accept lexical focus")
                 if binding is None or binding.value_index is None:
@@ -662,14 +699,17 @@ class NativeSession:
                 if world.writer_stamp != self._writer_stamp():
                     raise RuntimeError("writer changed since load")
                 binding.validate()
-                neighbors = binding.value_index.neighbors(pointer, k)
+                table = binding.joint_index if method == "joint" else binding.value_index
+                if table is None:
+                    raise ValueError("joint neighbors require enable_joint=True at compilation")
+                neighbors = table.neighbors(pointer, k)
                 binding.validate()
                 return neighbors
             if binding is None:
                 raise ValueError("load_atlas with enable_follow=True is required")
             return binding.follow(pointer, focus, method, k)
 
-        if method == "value":
+        if method in ("value", "joint"):
             with self._device:
                 read = self._worlds.read(rank)
         else:
@@ -679,11 +719,13 @@ class NativeSession:
         return read.value
 
     def evidence_reader(self, *, version: str, strategy: str = "reserved", gamma: float | None = None,
-                        gate_weighted: bool = False, search=None):
+                        gate_weighted: bool = False, search=None, joint: bool = False):
         """Bind a budgeted harness read to one verified UTF-8 Atlas generation.
 
         Enable ranking at load. Supply a fresh OpenLedger
         over the same authorized paths for each question. Rebuild on edits.
+        Set joint=True to use the stored cross-source table on every native
+        ranking, including the second read. External search is unchanged.
         "latent" reads the top 16 ranked candidates directly, without a
         lexical index, even with a one-open budget. An empty rank abstains.
         "latent_follow" takes the first affordable latent result and ranks
@@ -708,6 +750,11 @@ class NativeSession:
         import math
         from atlas.benchmarks.verified_opens import follow_reserved, read_ranked
 
+        if type(joint) is not bool:
+            raise ValueError("expected boolean joint")
+        rank_options = {"version": version, "k": 16}
+        if joint:
+            rank_options["joint"] = True
         if strategy not in ("reserved", "latent", "latent_follow", "latent_search", "reserved_or_latent"):
             raise ValueError("unknown evidence strategy")
         if (not callable(search) if strategy == "latent_search" else search is not None):
@@ -728,6 +775,8 @@ class NativeSession:
             binding = world.binding
             if binding is None or binding.value_index is None:
                 raise ValueError("load_atlas with enable_ranking=True is required")
+            if joint and binding.joint_index is None:
+                raise ValueError("joint reads require enable_joint=True at compilation")
             if needs_index and binding.follow_index is None:
                 raise ValueError("reserved reads require enable_follow=True")
             binding.validate()
@@ -778,16 +827,15 @@ class NativeSession:
                     pointers = again(prompt)
                 elif strategy == "latent_follow" and gamma is not None:
                     pointers, again = self.rank_with_followup(
-                        prompt, version=version, gamma=gamma, gate_weighted=gate_weighted, k=16)
+                        prompt, gamma=gamma, gate_weighted=gate_weighted, **rank_options)
                 else:
-                    pointers = self.rank(prompt, version=version, k=16)
+                    pointers = self.rank(prompt, **rank_options)
                 return checked(pointers)
 
             def rank(prompt):
                 if gamma is None:
-                    return self.rank(prompt, version=version, k=16)
-                _, again = self.rank_with_followup(question, version=version, gamma=gamma,
-                                                   gate_weighted=gate_weighted, k=16)
+                    return self.rank(prompt, **rank_options)
+                _, again = self.rank_with_followup(question, gamma=gamma, gate_weighted=gate_weighted, **rank_options)
                 return again(prompt)
 
             current()
@@ -883,7 +931,7 @@ class NativeSession:
             stamp = self._writer_stamp()
             reader = self._reader
             start = perf_counter()
-            slots, index, counts = decode_serving(
+            slots, index, joint, counts = decode_serving(
                 blob, receipt, binding, runtime_sha256, (1, self._params.seeds.shape[1], self._gated.d_atlas),
                 reader.n_kv_heads * reader.head_dim, reader.device)
             tokens, windows, prefill, *packed = counts
@@ -892,13 +940,14 @@ class NativeSession:
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
             cost = _CompileCost(0, prefill, 0, 0, (perf_counter() - start) * 1000, tokens, tuple(packed))
             world = _Corpus(uuid4().hex, None, memory, tokens, 0, (), stamp, windows, cost, (),
-                            binding._replace(value_index=index))
+                            binding._replace(value_index=index, joint_index=joint))
             binding.validate()
             if self._writer_stamp() != stamp or not self._worlds.publish(old, Pin(old.epoch, old.version + 1, world)):
                 raise RuntimeError("writer or corpus changed during serving restore")
             return world.version
 
-    def restore_checkpoint(self, atlas, index_dir, sources, blob, *, receipt, runtime_sha256, enable_follow=False):
+    def restore_checkpoint(self, atlas, index_dir, sources, blob, *, receipt, runtime_sha256, enable_follow=False,
+                           enable_joint=False):
         """Restore into an empty session. Recheck sources, token IDs and span boundaries.
 
         Supply an independently trusted receipt and the current runtime digest.
@@ -907,9 +956,9 @@ class NativeSession:
         """
         if not self._reuse or self._worlds.head().payload is not None:
             raise ValueError("expected an empty session with reuse_writer_prefix=True")
-        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
+        binding, checked, graph = _ranking_sources(atlas, index_dir, sources, enable_follow, enable_joint)
         return self._load([data.decode("utf-8") for data in checked.values()], binding,
-                          ranking_names=tuple(checked), restore=(blob, receipt, runtime_sha256))
+                          ranking_names=tuple(checked), restore=(blob, receipt, runtime_sha256), joint_graph=graph)
 
     @torch.no_grad()
     def _load(self, documents, binding, *, ranking_names=None, restore=None, joint_graph=None):

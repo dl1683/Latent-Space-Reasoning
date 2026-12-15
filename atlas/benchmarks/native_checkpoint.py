@@ -69,6 +69,11 @@ def encode_serving(world, runtime):
                    counts=torch.tensor([world.corpus_tokens, world.writes + world.reused,
                                         world.cost.prefill_tokens + world.cost.skipped_prefill_tokens,
                                         *world.cost.packed_window_tokens], dtype=torch.int64))
+    joint = world.binding.joint_index
+    if joint is not None:
+        if joint.pointers != index.pointers or joint.center is not index.center:
+            raise ValueError("joint serving index must share pointer order and query center")
+        tensors["joint_rows"] = joint.rows.cpu().contiguous()
     blob = save(tensors)
     return blob, _receipt(blob, world.binding.digest, runtime, serving=True)
 
@@ -91,4 +96,7 @@ def decode_serving(blob, receipt, binding, runtime, slot_shape, width, device):
         raise ValueError("inactive serving pointer")
     pointers = tuple(snapshot.pointers[i] for i in ids)
     index = ValueIndex.from_centered(pointers, rows.to(device), center.to(device))
-    return slots.to(device), index, counts.tolist()
+    joint = None
+    if "joint_rows" in tensors:
+        joint = ValueIndex.from_centered(pointers, tensors["joint_rows"].to(device), index.center)
+    return slots.to(device), index, joint, counts.tolist()

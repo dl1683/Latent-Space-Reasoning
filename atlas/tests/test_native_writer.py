@@ -2158,6 +2158,8 @@ class NativeWriterTests(unittest.TestCase):
         live = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
         atlas = Atlas()
         data = {"a": b" ocean" * 200, "b": b" forest" * 170, "c": b" harbor" * 100}
+        if packed:
+            data["b"] = b" harbor" + b" forest" * 169
         calls = []
 
         def prefill(ids):
@@ -2173,7 +2175,7 @@ class NativeWriterTests(unittest.TestCase):
 
         def compare():
             calls.clear()
-            live.load_atlas(atlas, directory, data, enable_ranking=True)
+            live.load_atlas(atlas, directory, data, enable_ranking=True, enable_joint=packed)
             got = live._worlds.head().payload
             self.assertEqual(got.writes, len(calls))
             self.assertEqual(got.cost.prefill_tokens, sum(calls))
@@ -2181,13 +2183,15 @@ class NativeWriterTests(unittest.TestCase):
                              sum(t.nbytes for _, t in got.checkpoints) + sum(w.sums.nbytes for w in got.value_windows))
             calls.clear()
             fresh = session.NativeSession(reader, self.gated, params, **opts)
-            fresh.load_atlas(atlas, directory, data, enable_ranking=True)
+            fresh.load_atlas(atlas, directory, data, enable_ranking=True, enable_joint=packed)
             ref = fresh._worlds.head().payload
             self.assertEqual(got.cost.packed_window_tokens, tuple(calls) if packed else ())
             self.assertEqual(got.cost.skipped_prefill_tokens, sum(calls[:got.reused]))
             self.assertEqual(got.reused + got.writes, ref.writes)
             self.assertTrue(torch.equal(got.memory.global_slots, ref.memory.global_slots))
             a, b = got.binding.value_index, ref.binding.value_index
+            if packed:
+                self.assertTrue(torch.equal(got.binding.joint_index.rows, ref.binding.joint_index.rows))
             self.assertEqual(a.pointers, b.pointers)
             self.assertTrue(torch.equal(a.rows, b.rows))
             self.assertTrue(torch.equal(a.center, b.center))
@@ -2206,7 +2210,7 @@ class NativeWriterTests(unittest.TestCase):
             calls.clear()
             def resume(payload=blob, digest=runtime, target=restarted):
                 return target.restore_checkpoint(atlas, directory, data, payload,
-                                                 receipt=receipt, runtime_sha256=digest)
+                                                 receipt=receipt, runtime_sha256=digest, enable_joint=packed)
 
             with self.assertRaisesRegex(ValueError, "trusted receipt"):
                 resume(blob[:-1] + bytes([blob[-1] ^ 1]))
@@ -2239,6 +2243,12 @@ class NativeWriterTests(unittest.TestCase):
             ready = serving._worlds.head().payload
             self.assertEqual((ready.writes, ready.reused, ready.checkpoints), (0, first.writes, ()))
             self.assertTrue(torch.equal(ready.memory.global_slots, first.memory.global_slots))
+            if packed:
+                self.assertFalse(torch.equal(first.binding.joint_index.rows, first.binding.value_index.rows))
+                self.assertTrue(torch.equal(ready.binding.joint_index.rows, first.binding.joint_index.rows))
+                self.assertIs(ready.binding.joint_index.center, ready.binding.value_index.center)
+            else:
+                self.assertIsNone(ready.binding.joint_index)
             query = torch.linspace(-1., 1., 2048).view(1, 8, 2, 128)
             self.assertEqual(ready.binding.value_index.score({35: (None, query)}, 36, 2, 3),
                              first.binding.value_index.score({35: (None, query)}, 36, 2, 3))
@@ -2246,6 +2256,12 @@ class NativeWriterTests(unittest.TestCase):
             with patch.object(reader, "_prefill_cpu_ids", side_effect=AssertionError("unexpected prefill")), \
                     patch.object(reader, "tokenizer", side_effect=AssertionError("unexpected tokenizer")):
                 for pointer in ready.binding.value_index.pointers:
+                    if packed:
+                        self.assertEqual(serving.follow(pointer, version=served_version, method="joint"),
+                                         live.follow(pointer, version=first.version, method="joint"))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "enable_joint"):
+                            serving.follow(pointer, version=served_version, method="joint")
                     self.assertEqual(serving.follow(pointer, version=served_version, method="value"),
                                      live.follow(pointer, version=first.version, method="value"))
                 with self.assertRaisesRegex(ValueError, "focus"):
@@ -2263,6 +2279,16 @@ class NativeWriterTests(unittest.TestCase):
                 with patch.object(table, "rank", side_effect=[(a,), (a, b)]):
                     ledger = OpenLedger(paths, 2, 4096)
                     self.assertEqual([p for p, _ in read("harbor", ledger)], [a, b])
+                if packed:
+                    joint_read = serving.evidence_reader(version=served_version, strategy="latent_follow", joint=True)
+                    with patch.object(table, "rank", side_effect=AssertionError("unexpected baseline ranking")), \
+                            patch.object(ready.binding.joint_index, "rank", side_effect=[(b,), (b, a)]) as rank:
+                        ledger = OpenLedger(paths, 2, 4096)
+                        self.assertEqual([p for p, _ in joint_read("harbor", ledger)], [b, a])
+                        self.assertEqual((ledger.verified, rank.call_count), (2, 2))
+                else:
+                    with self.assertRaisesRegex(ValueError, "enable_joint"):
+                        serving.evidence_reader(version=served_version, strategy="latent_follow", joint=True)
                     self.assertEqual(ledger.verified, 2)
                 paths["a"].write_bytes(b"x" * len(data["a"]))
                 with patch.object(table, "rank", return_value=(a,)) as rank:
@@ -2275,6 +2301,8 @@ class NativeWriterTests(unittest.TestCase):
             self.assertNotEqual(first.version, version)
             self.assertEqual(calls, [])
             restored = restarted._worlds.head().payload
+            if packed:
+                self.assertTrue(torch.equal(restored.binding.joint_index.rows, ready.binding.joint_index.rows))
             self.assertEqual((restored.writes, restored.reused), (0, first.writes))
             self.assertTrue(torch.equal(restored.memory.global_slots, first.memory.global_slots))
             self.assertEqual(restored.binding.value_index.pointers, first.binding.value_index.pointers)
