@@ -255,7 +255,9 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     metadata, the encoder, and temporary working memory.
 
     Use rank.neighbors(pointer) to explore related sources without another
-    query. To persist the ranker with a caller-attested digest of the frozen
+    query. Use rank.plan(query_vector, max_opens=8, max_bytes=8192) to
+    choose complementary spans before opening them. Pass discount=0 for
+    the direct control. To persist the ranker with a caller-attested digest of the frozen
     encoder, prompts and compilation settings, keep the receipt separately::
 
         blob, receipt = rank.export(runtime_sha256=runtime)

@@ -9,6 +9,10 @@ The _capped rows fit the same top 16 proposals within each question's actual
 two-pass spend at eight opens or phrase-reserved spend at sixteen. Skip spans
 that do not fit. The cap comes from the baseline receipt. No passage content
 from that receipt is provided to the embedding ranker.
+
+Set plan_discount=.125 to rerank after each proposed read. Compare
+_plan with _static and _plan_capped with _static_capped. Both search
+the entire affordable table, including beyond the original top 16.
 """
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +26,8 @@ from atlas.benchmarks.native_session import bind_embeddings
 from atlas.engine import Atlas
 
 
-def replay(path, encode_documents, encode_query, *, title_last=False, int8=False, projection_rank=None):
+def replay(path, encode_documents, encode_query, *, title_last=False, int8=False, projection_rank=None,
+           plan_discount=None):
     data, cases, changed = _panel(path, 0, title_last, development=True)
     atlas = Atlas()
     short, full = {}, {}
@@ -54,6 +59,14 @@ def replay(path, encode_documents, encode_query, *, title_last=False, int8=False
                 receipt = _read(paths, row, budget or 1)
                 results.setdefault(arm + "_capped", []).append(receipt)
 
+        def planned(results, baseline, query, limit):
+            _, budget, opens = results[baseline][-1]
+            for suffix, n, size in (("", limit, 1024 * limit), ("_capped", opens, budget)):
+                for mode, rank in ranks.items():
+                    for policy, weight in (("_static", 0), ("_plan", plan_discount)):
+                        row = rank.plan(query, max_opens=n, max_bytes=size, discount=weight) if n and size else ()
+                        results.setdefault(mode + policy + suffix, []).append(_read(paths, row, size or 1))
+
         for question, _ in cases:
             query = encode_query(question)
             external = {mode: rank(query) for mode, rank in ranks.items()}
@@ -68,6 +81,9 @@ def replay(path, encode_documents, encode_query, *, title_last=False, int8=False
             record("two_pass", base)
             record("phrase_reserved", _reserved_follow_row(index, base, graph.rank(question)))
             capped(full, "phrase_reserved", external)
+            if plan_discount is not None:
+                planned(short, "two_pass", query, 8)
+                planned(full, "phrase_reserved", query, 16)
             for arm, pointers in external.items():
                 record(arm, index.shortlist(None, 16384, None, False, ranked=pointers, max_opens=16))
                 record(arm + "_two_pass", index.shortlist(
@@ -86,7 +102,10 @@ def replay(path, encode_documents, encode_query, *, title_last=False, int8=False
                 continue
             suffix = arm[len("joint"):]
             comparisons[arm] = {}
-            for ref in ("raw" + suffix, "centered" + suffix, "two_pass", "phrase_reserved"):
+            controls = ["raw" + suffix, "centered" + suffix, "two_pass", "phrase_reserved"]
+            if suffix.startswith("_plan"):
+                controls.append(arm.replace("_plan", "_static"))
+            for ref in controls:
                 if ref not in hits:
                     continue
                 right = hits[ref]
@@ -96,4 +115,6 @@ def replay(path, encode_documents, encode_query, *, title_last=False, int8=False
                                              **_support_sensitivity(groups, left, right))
         reports[budget] = dict(report, joint_comparisons=comparisons,
                                tensor_bytes={name: rank.tensor_bytes for name, rank in ranks.items()})
+        if plan_discount is not None:
+            reports[budget]["plan_discount"] = plan_discount
     return reports

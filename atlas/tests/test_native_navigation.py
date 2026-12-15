@@ -18,7 +18,7 @@ def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
     monkeypatch.setattr(replay, "_panel", lambda *a, **kw: (data, cases, set()))
     docs = Mock(return_value=torch.eye(20))
     queries = Mock(side_effect=[torch.eye(20)[0], torch.eye(20)[19]])
-    report = replay.replay(None, docs, queries)
+    report = replay.replay(None, docs, queries, plan_discount=.125)
     docs.assert_called_once_with(tuple(d.decode() for d in data.values()))
     assert queries.call_count == 2
     for budget, cap in (("8/8192", 8), ("16/16384", 16)):
@@ -28,9 +28,39 @@ def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
         base = arms["two_pass" if cap == 8 else "phrase_reserved"]
         assert arms["joint_capped"]["opens"] <= base["opens"]
         assert arms["joint_capped"]["bytes"] <= base["bytes"]
+        assert arms["joint_plan_capped"]["opens"] <= base["opens"]
+        assert arms["joint_plan_capped"]["bytes"] <= base["bytes"]
+        assert arms["joint_static"]["all_complete"] == arms["joint"]["all_complete"]
+        assert "joint_static" in report[budget]["joint_comparisons"]["joint_plan"]
         pairs = report[budget]["joint_comparisons"]["joint_two_pass"]["centered_two_pass"]
         assert pairs["wins"] - pairs["losses"] == (
             arms["joint_two_pass"]["all_complete"] - arms["centered_two_pass"]["all_complete"])
+
+
+def test_embedding_plan_preserves_query_and_only_discounts_selected_spans(tmp_path):
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings
+
+    data = {"a": b"first-long", "b": b"next", "c": b"last"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    vectors = torch.tensor([[1., 0.], [1., 0.], [0., 1.]])
+    query = torch.tensor([1., .9])
+    for options in ({}, {"int8": True}, {"int8": True, "projection_rank": 2}):
+        rank = bind_embeddings(atlas, tmp_path, data, lambda _: vectors, mode="raw", **options)
+        a, b, c = rank(query)
+        assert rank.plan(query, max_opens=2, max_bytes=14, discount=0) == (a, b)
+        assert rank.plan(query, max_opens=2, max_bytes=14) == (a, c)
+        assert rank.plan(query, max_opens=3, max_bytes=8) == (b, c)
+        assert rank.plan(query, max_opens=3, max_bytes=3) == ()
+        assert rank.plan(query, max_opens=6, max_bytes=18) == (a, c, b)
+        assert rank(query) == (a, b, c)
+        for bad in (float("nan"), -1, True, 1.1):
+            with pytest.raises(ValueError, match="discount"):
+                rank.plan(query, max_opens=2, max_bytes=14, discount=bad)
+        with pytest.raises(ValueError, match="limits"):
+            rank.plan(query, max_opens=0, max_bytes=14)
+    assert torch.equal(query, torch.tensor([1., .9]))
 
 
 def test_packed_embedding_projection_matches_low_rank_dot_products():
@@ -80,6 +110,8 @@ def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, 
         restored = restore()
         assert restored.tensor_bytes == original.tensor_bytes
         assert restored.neighbors(first) == neighbors
+        assert restored.plan(vectors[0], max_opens=2, max_bytes=100) == original.plan(
+            vectors[0], max_opens=2, max_bytes=100)
         with pytest.raises(TypeError, match="pointer"):
             restored.neighbors(first.unit_id)
         with pytest.raises(ValueError):
@@ -92,6 +124,8 @@ def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, 
     atlas.maintain(add_or_edit_sources=[("b", b"edit")], persist_dir=tmp_path)
     with pytest.raises(RuntimeError, match="generation changed"):
         restored.neighbors(first)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        restored.plan(vectors[0], max_opens=2, max_bytes=100)
     with pytest.raises(RuntimeError, match="generation changed"):
         restored.export(runtime_sha256=runtime)
     with pytest.raises(ValueError, match="trusted receipt"):

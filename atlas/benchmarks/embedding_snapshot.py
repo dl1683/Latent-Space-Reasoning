@@ -69,6 +69,50 @@ class EmbeddingRanker:
         rows = self._rows
         return self._select(rows.scores(q) if isinstance(rows, PackedEmbeddings) else rows @ q, k)
 
+    def plan(self, query_vector, *, max_opens, max_bytes, discount=.125):
+        """Plan complementary reads using only the snapshot and a single query.
+
+        After each affordable choice, subtract a fraction of the remaining
+        query's projection onto that span. This estimates coverage before
+        any evidence is read. Zero discount gives direct ranking with the
+        same caps. Each step scans the table. No query state persists.
+        """
+        if type(max_opens) is not int or max_opens < 1 or type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("expected positive integer open and byte limits")
+        if type(discount) not in (float, int) or not 0 <= discount <= 1:
+            raise ValueError("expected a coverage discount in [0, 1]")
+        self._binding.validate()
+        q = normalize(unit(query_vector, self._center.shape) - self._center, dim=0)
+        rows = self._rows
+        if isinstance(rows, PackedEmbeddings):
+            if rows.basis is not None:
+                q = rows.basis.project(q)
+            project = rows.documents.project
+            # Direction only. Positive per-row quantization scales cancel.
+            vectors = rows.documents.codes
+        else:
+            project, vectors = rows.mv, rows
+        remaining = torch.tensor([p.byte_end - p.byte_start for p in self._pointers], dtype=torch.int64)
+        chosen = []
+        for _ in range(min(max_opens, len(self._pointers))):
+            eligible = (remaining > 0) & (remaining <= max_bytes)
+            if not eligible.any():
+                break
+            scores = project(q)
+            if not torch.isfinite(scores).all():
+                raise ValueError("nonfinite embedding scores")
+            if scores.max() == scores.min():
+                break
+            i = int(scores.masked_fill(~eligible, -torch.inf).argmax())
+            chosen.append(self._pointers[i])
+            max_bytes -= int(remaining[i])
+            remaining[i] = 0
+            if discount:
+                direction = normalize(vectors[i].float(), dim=0)
+                q = q - discount * torch.dot(q, direction) * direction
+        self._binding.validate()
+        return tuple(chosen)
+
     def neighbors(self, pointer, *, k=4):
         """Explore positive cross-source dot products without a query encoder.
 
