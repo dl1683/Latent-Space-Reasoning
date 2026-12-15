@@ -12,7 +12,7 @@ import torch
 
 from atlas.benchmarks.native_answer_loss import (
     NativeWorldParameters, answer_loss, check_answer_parity, check_reader_parity,
-    prepare_world_batch, write_world,
+    prepare_world_batch, recurrent_gradients, write_world,
 )
 from atlas.gated_reader import GatedLatentReader
 from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len,
@@ -223,6 +223,78 @@ def public_inputs(tokenizer):
         if prompt != CHAT_SINK_PREFIX + body + suffix:
             raise ValueError("reader chat template does not match the public integration prompts")
     return docs, pairs, digest
+
+
+def check_recurrent_parity(reader: NativeKvReader, gated: GatedLatentReader, p: NativeWorldParameters, *,
+                           loss_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+    """Compare the complete two-window graph with sequential answer backward and replay.
+
+    Use a private deterministic eval reader with no outstanding gradients. The
+    reference holds both writer graphs and both questions simultaneously. Caller
+    admits that peak separately and supplies tolerances before execution.
+    """
+    from atlas.benchmarks.native_answer_loss import _aligned_cases, _writer_windows
+
+    if (reader.model.training or gated.training or p.training or not torch.is_grad_enabled()
+            or torch.is_inference_mode_enabled() or gated.gates_all_zero()
+            or reader.sink_prefix != CHAT_SINK_PREFIX or gated.base_model is not reader.model
+            or gated.attachment_mode != "additive" or active_kv_mask_len() is not None):
+        raise ValueError("expected active unmasked additive chat reader in eval mode with gradients")
+    if any(t.requires_grad for t in reader.model.parameters()):
+        raise ValueError("freeze the donor before parity")
+    params = {name: t for name, t in p.named_parameters() if t.requires_grad}
+    params.update({"adapter." + name: t for name, t in gated.adapters.named_parameters() if t.requires_grad})
+    groups = ("seeds", "project.", "transition.", "adapter.")
+    if any(not any(name.startswith(group) for name in params) for group in groups):
+        raise ValueError("require trainable seeds, projection, transition and adapters")
+    if any(t.grad is not None for t in params.values()):
+        raise ValueError("refusing to overwrite outstanding gradients")
+    docs, pairs, digest = public_inputs(reader.tokenizer)
+    eos = reader.tokenizer.eos_token_id
+    ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
+    limit = reader.sink_len + p.seeds.shape[1] + (ids.shape[1] - reader.sink_len + 1) // 2
+    windows = list(_writer_windows(ids, reader.sink_len, limit - p.seeds.shape[1]))
+    if len(windows) != 2 or eos not in reader.stop_ids:
+        raise ValueError("expected two windows and a configured EOS")
+    reader._check_seq_limit(limit)
+    cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len], eos, limit, raw=True)
+    examples = [(s.removeprefix("Question: ").removesuffix("\n" + CHAT_QUERY_TAIL), a) for s, a in pairs]
+
+    def reference():
+        first = write_world(reader, gated, reader._prefill_cpu_ids(windows[0]), p.seeds, p.project)
+        last = write_world(reader, gated, reader._prefill_cpu_ids(windows[1]), p.seeds, p.project, prior=first)
+        loss = torch.stack([answer_loss(reader, gated, None, last, q.to(reader.device), y.to(reader.device),
+                                        p.transition).loss for q, y in cases]).mean()
+        early, *grads = torch.autograd.grad(loss, (first, *params.values()))
+        if not torch.isfinite(early).all() or not torch.any(early):
+            raise FloatingPointError("no finite nonzero gradient to first window")
+        return loss.detach().cpu(), float(early.abs().max()), [g.detach().cpu() for g in grads]
+
+    try:
+        expected, early_peak, grads = reference()
+        actual = recurrent_gradients(reader, gated, p, docs, examples, eos_id=eos,
+                                     max_total_tokens=limit, max_corpus_tokens=512)
+        if not torch.isfinite(expected) or not torch.isfinite(expected.new_tensor(actual)):
+            raise FloatingPointError("nonfinite recurrent loss")
+        torch.testing.assert_close(expected.new_tensor(actual), expected, atol=loss_tol[0], rtol=loss_tol[1])
+        errors = {}
+        for (name, t), ref in zip(params.items(), grads, strict=True):
+            if t.grad is None or not torch.isfinite(t.grad).all() or not torch.isfinite(ref).all():
+                raise FloatingPointError(f"missing or nonfinite gradient for {name}")
+            got = t.grad.detach().cpu()
+            torch.testing.assert_close(got, ref, atol=grad_tol[0], rtol=grad_tol[1],
+                                       msg=lambda msg: f"{name}: {msg}")
+            errors[name] = float((got - ref).abs().max())
+        for group in groups:
+            if not any(torch.any(t.grad) and torch.any(ref)
+                       for (name, t), ref in zip(params.items(), grads) if name.startswith(group)):
+                raise RuntimeError(f"no shared gradient signal for {group}")
+        return dict(input_sha256=digest, window_tokens=[w.shape[1] for w in windows],
+                    first_slot_grad_max=early_peak, loss=actual, loss_abs=abs(actual - float(expected)),
+                    gradient_max_abs=errors)
+    finally:
+        for t in params.values():
+            t.grad = None
 
 
 def check_public_world(reader: NativeKvReader, gated: GatedLatentReader, p: NativeWorldParameters, *,

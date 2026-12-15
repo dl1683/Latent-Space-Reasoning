@@ -33,6 +33,60 @@ class NativeWriterTests(unittest.TestCase):
         return reader, tok
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_recurrent_parity_checks_every_trainable_and_preserves_pending_gradients(self):
+        from atlas.benchmarks import native_world_check as check
+        from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
+
+        reader, _ = self._recording_reader()
+        reader.model.parameters.return_value = ()
+        reader._prefill_cpu_ids = lambda ids: ids.float().mean() / 10000
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(37)
+            p = native.NativeWorldParameters(self.seeds, 512).eval()
+            adapter = self.gated.adapters = DonorCrossAttentionAdapter(512, 4096, 32).eval()
+        with torch.no_grad():
+            adapter.gate.fill_(0.3)
+
+        # Exercise production-width trainables without loading a donor. The
+        # algebraic residual and loss only test graph and gradient accounting.
+        def residual(slots):
+            return adapter._bridged(slots, ROLE_GLOBAL) * adapter.gate.repeat_interleave(128)
+
+        def write(r, g, bank, seeds, project, prior=None):
+            return project(seeds * bank + (0 if prior is None else residual(prior)))
+
+        def answer(r, g, bank, slots, q, y, transition):
+            self.assertIsNone(bank)
+            x = transition(residual(slots).mean(1))
+            return SimpleNamespace(loss=(x - y.shape[1]).square().mean())
+
+        def run():
+            return check.check_recurrent_parity(reader, self.gated, p, loss_tol=(0., 0.),
+                                                grad_tol=(1e-6, 1e-5))
+
+        tensors = [*p.parameters(), *adapter.parameters()]
+        with patch.object(native, "write_world", write), patch.object(check, "write_world", write), \
+                patch.object(native, "answer_loss", answer), patch.object(check, "answer_loss", answer):
+            report = run()
+            self.assertEqual(len(report["gradient_max_abs"]), len(tensors))
+            self.assertGreater(report["first_slot_grad_max"], 0)
+            self.assertTrue(all(t.grad is None for t in tensors))
+
+            def corrupt(*args, **kwargs):
+                loss = native.recurrent_gradients(*args, **kwargs)
+                adapter.bridge.bias.grad[0] += 1
+                return loss
+
+            with patch.object(check, "recurrent_gradients", corrupt), self.assertRaisesRegex(
+                    AssertionError, "adapter.bridge.bias"):
+                run()
+            self.assertTrue(all(t.grad is None for t in tensors))
+            p.seeds.grad = torch.ones_like(p.seeds)
+            with self.assertRaisesRegex(ValueError, "outstanding"):
+                run()
+            self.assertTrue(torch.all(p.seeds.grad == 1))
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_slot_only_training_replays_windows_and_matches_unbroken_gradient(self):
         from atlas.benchmarks.native_world_check import public_inputs
 
