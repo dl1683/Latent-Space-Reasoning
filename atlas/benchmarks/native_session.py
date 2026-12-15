@@ -37,6 +37,9 @@ class _Corpus(NamedTuple):
     memory: PreparedMemoryCache
     corpus_tokens: int
     writes: int
+    checkpoints: tuple[tuple[bytes, torch.Tensor], ...]
+    writer_stamp: tuple
+    reused: int
 
 
 class NativeSession:
@@ -44,7 +47,7 @@ class NativeSession:
 
     Load a complete authorized corpus, retain the returned version, and pass it
     with each question. No text is kept here. A replacement immediately retires
-    the old version and rebuilds from scratch without inheriting withdrawn facts.
+    the old version. By default every load rebuilds from scratch.
     A failed replacement leaves the session empty unless a newer load succeeded.
     Invalidate before any external withdrawal. This is local versioning only,
     without durable storage, multi-process revocation or source verification.
@@ -55,18 +58,40 @@ class NativeSession:
     window resets positions and reads the previous slots, then drops its KV.
     Only the final slots are available to questions. Order and boundaries
     can affect answers. This is not equivalent to exact full attention.
+
+    For edits to the same authorized corpus, reuse_writer_prefix=True retains
+    one private CPU slot snapshot and token digest per window. Each load still
+    tokenizes the entire corpus. Only an unbroken identical leading sequence
+    can skip donor work. Use fixed deterministic weights and execution settings.
+    Invalidate before withdrawals or changes of authorization or reader.
     """
 
     def __init__(self, reader: NativeKvReader, gated: GatedLatentReader,
                  params: NativeWorldParameters, *, max_total_tokens: int,
-                 slot_only_max_corpus_tokens: int | None = None):
+                 slot_only_max_corpus_tokens: int | None = None, reuse_writer_prefix: bool = False):
         if type(max_total_tokens) is not int or max_total_tokens < 1:
             raise ValueError("expected a positive context budget")
+        if reuse_writer_prefix and slot_only_max_corpus_tokens is None:
+            raise ValueError("prefix reuse requires the recurrent slot-only writer")
+        self._reuse = reuse_writer_prefix
         self._reader, self._gated, self._params = reader, gated, params
         self._limit = max_total_tokens
         self._slot_only_limit = slot_only_max_corpus_tokens
         self._worlds: Publication[_Corpus | None] = Publication(Pin(0, 0, None))
         self._device = Lock()
+
+    def _writer_stamp(self):
+        """Catch ordinary parameter updates between loads of a private frozen reader."""
+        if not self._reuse:
+            return ()
+        device = self._params.seeds.device.type
+        tensors = []
+        for module in (self._reader.model, self._gated.adapters, self._params):
+            for t in module.parameters():
+                if t.is_inference():
+                    raise ValueError("prefix reuse requires versioned parameters")
+                tensors.append((id(t), t._version, t.dtype, t.device, t.shape))
+        return tuple(tensors), torch.is_autocast_enabled(device), torch.get_autocast_dtype(device)
 
     def _check(self):
         if (self._reader.sink_prefix != CHAT_SINK_PREFIX or self._gated.base_model is not self._reader.model
@@ -160,6 +185,8 @@ class NativeSession:
         empty = Pin(old.epoch, old.version + 1, None)
         if not self._worlds.publish(old, empty):
             raise RuntimeError("concurrent corpus replacement")
+        previous = old.payload.checkpoints if old.payload is not None else ()
+        previous_stamp = old.payload.writer_stamp if old.payload is not None else ()
         del old
         with self._device:
             self._check()
@@ -170,6 +197,9 @@ class NativeSession:
             if not documents or isinstance(documents, str):
                 raise ValueError("expected a nonempty document sequence")
             reader, p = self._reader, self._params
+            stamp = self._writer_stamp()
+            if previous_stamp != stamp:
+                previous = ()
             if self._slot_only_limit is None:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
@@ -177,11 +207,22 @@ class NativeSession:
                 ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
                 windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
             slots = bank = None
-            writes = 0
+            writes = reused = 0
+            checkpoints = []
             for window in windows:
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
                 reader._check_seq_limit(window.shape[1] + p.seeds.shape[1], self._limit)
+                if self._reuse:
+                    digest = hashlib.sha256(window.contiguous().numpy().tobytes()).digest()
+                    if reused < len(previous) and previous[reused][0] == digest:
+                        checkpoints.append(previous[reused])
+                        reused += 1
+                        continue
+                    # Even if later windows match, their incoming state changed.
+                    previous = ()
+                    if reused and slots is None:
+                        slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
                 bank = reader._prefill_cpu_ids(window)
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
@@ -192,8 +233,14 @@ class NativeSession:
                 writes += 1
                 if self._slot_only_limit is not None:
                     bank = None
+                if self._reuse:
+                    checkpoints.append((digest, slots.detach().to("cpu", copy=True)))
+            if slots is None and reused:
+                slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
+            if self._writer_stamp() != stamp:
+                raise RuntimeError("writer changed during compilation")
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes)
+            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes, tuple(checkpoints), stamp, reused)
             new = Pin(empty.epoch, empty.version + 1, world)
             if not self._worlds.publish(empty, new):
                 raise RuntimeError("corpus retired during compilation")
@@ -209,6 +256,8 @@ class NativeSession:
             raise ValueError("expected a session version or None")
 
         def generate(world):
+            if world is not None and world.writer_stamp != self._writer_stamp():
+                raise RuntimeError("writer changed since load")
             bank, memory = (None, None) if world is None else (world.bank, world.memory)
             prompt = self._reader.sink_prefix + suffix if bank is None else suffix
             ids = self._reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")
@@ -220,6 +269,7 @@ class NativeSession:
             return dict(result, version=version, status="generated",
                         corpus_tokens=0 if world is None else world.corpus_tokens,
                         writer_passes=0 if world is None else world.writes,
+                        reused_windows=0 if world is None else world.reused,
                         global_slots=0 if world is None else self._params.seeds.shape[1])
 
         with self._device:
@@ -266,7 +316,7 @@ class _ResidentBackend:
             "reader_invocations": 1, "latent_steps": answer["latent_steps"],
             "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
             "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens,
-                              **{key: answer[key] for key in ("corpus_tokens", "writer_passes",
+                              **{key: answer[key] for key in ("corpus_tokens", "writer_passes", "reused_windows",
                                                              "memory_tokens", "global_slots", "prompt_tokens",
                                                              "generated_tokens", "forward_passes", "stop_reason")}},
         }

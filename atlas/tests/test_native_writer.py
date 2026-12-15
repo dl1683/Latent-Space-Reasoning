@@ -197,7 +197,7 @@ class NativeWriterTests(unittest.TestCase):
         atlas = Atlas()
         harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=2048)
         answer = dict(status="generated", text="resident orientation", version="private-version",
-                      memory_tokens=800, corpus_tokens=800, writer_passes=1,
+                      memory_tokens=800, corpus_tokens=800, writer_passes=1, reused_windows=0,
                       global_slots=32, prompt_tokens=18, generated_tokens=2,
                       forward_passes=6, latent_steps=2, stop_reason="stop_id")
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
@@ -225,10 +225,11 @@ class NativeWriterTests(unittest.TestCase):
             capped = server.handle(request)["result"]["structuredContent"]
             self.assertTrue(capped["partial"])
             self.assertIn("token limit", " ".join(capped["warnings"]))
-            ask.return_value = dict(answer, memory_tokens=0, writer_passes=4)
+            ask.return_value = dict(answer, memory_tokens=0, writer_passes=4, reused_windows=2)
             server.handle(request)
             first, second, third, slots = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(slots["memory_budget"]["writer_passes"], 4)
+            self.assertEqual(slots["memory_budget"]["reused_windows"], 2)
             self.assertNotIn(":prefix", json.dumps(slots))
             self.assertIn(":slots", json.dumps(slots))
             self.assertFalse(third["native_memory_success"])
@@ -291,6 +292,61 @@ class NativeWriterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different manifests"):
                 atlas.orient(query, k=2)
             self.assertEqual(ask.call_count, 2)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_recurrent_edits_reuse_only_the_unchanged_prefix(self):
+        from atlas.benchmarks import native_session as session, native_world_check as check
+
+        reader, _ = self._recording_reader()
+        reader.model.parameters.return_value = ()
+        self.gated.adapters.parameters.return_value = ()
+        seeds = self.seeds.detach().float()
+        params = SimpleNamespace(training=False, seeds=seeds, project=object(), transition=object(),
+                                 parameters=lambda: (seeds,))
+        cases, _, _, _ = check.routing_crossover(reader, check.public_routing_middle(), max_total_tokens=8192,
+                                                 max_corpus_tokens=50000, seed_count=32)
+        opts = dict(max_total_tokens=8192, slot_only_max_corpus_tokens=50000)
+        harness = session.NativeSession(reader, self.gated, params, **opts, reuse_writer_prefix=True)
+        calls = []
+
+        def prefill(ids):
+            calls.append(ids.shape[1])
+            return (ids * torch.arange(ids.shape[1])).sum()
+
+        def write(r, g, bank, seeds, project, prior=None):
+            return (torch.zeros(1, 32, 512, dtype=torch.float64) if prior is None else prior * 3) + bank
+
+        def load_and_compare(docs, reused):
+            before = len(calls)
+            version = harness.load(docs)
+            got = self.gated.prepare_memory.call_args.args[0].global_slots
+            result = harness.ask("Which file?", version=version)
+            self.assertEqual(result["reused_windows"], reused)
+            self.assertEqual(result["writer_passes"], len(calls) - before)
+            fresh = session.NativeSession(reader, self.gated, params, **opts)
+            before = len(calls)
+            fresh.load(docs)
+            self.assertEqual(result["writer_passes"] + reused, len(calls) - before)
+            self.assertTrue(torch.equal(got, self.gated.prepare_memory.call_args.args[0].global_slots))
+            return version
+
+        reader._prefill_cpu_ids = prefill
+        with patch.object(session, "write_world", write), patch.object(session, "generate_from_bank", return_value={}):
+            old = load_and_compare(cases[0, 0], 0)
+            load_and_compare(cases[0, 1], 3)
+            self.assertEqual(harness.ask("Old?", version=old)["status"], "abstained")
+            load_and_compare(cases[0, 1], 4)
+            load_and_compare(cases[1, 1], 0)
+            amended = load_and_compare((*cases[1, 1], "A new source"), 3)
+            seeds.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "changed since load"):
+                harness.ask("Which file?", version=amended)
+            load_and_compare(cases[1, 1], 0)
+            harness.invalidate()
+            load_and_compare(cases[1, 1], 0)
+            with self.assertRaises(ValueError):
+                harness.load([])
+            load_and_compare(cases[1, 1], 0)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_session_releases_every_bank_and_uses_only_final_slots(self):
