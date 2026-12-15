@@ -18,6 +18,8 @@ for the full MCP response and separate per-call receipts, even without pointers.
 To keep an accepted refinement, start with session.load_atlas(atlas, index_dir,
 sources). Pass the resulting version to refine, then pass version=result["version"]
 instead of sources to atlas_reader or orient_server on the same Atlas generation.
+For cross-source suggestions use load_atlas(..., enable_follow=True), then
+session.follow(pointer, version=version, focus="term") on a returned pointer.
 """
 from dataclasses import replace
 import hashlib
@@ -51,6 +53,7 @@ class _Binding(NamedTuple):
     pin: Pin
     directory: Path
     digest: str
+    follow_index: object | None = None
 
     def validate(self):
         from atlas.snapshot import _disk_manifest_token
@@ -59,6 +62,59 @@ class _Binding(NamedTuple):
                 or self.publication.is_fenced or self.publication.head() is not self.pin
                 or self.pin.payload.loaded_manifest_sha256 != self.digest):
             raise RuntimeError("Atlas generation changed or unavailable")
+
+    def follow(self, pointer, focus, method, k):
+        if self.follow_index is None:
+            raise ValueError("load_atlas with enable_follow=True is required")
+        self.validate()
+        result = self.follow_index.rank(pointer, focus, method, k)
+        self.validate()
+        return result
+
+
+def _verified_sources(atlas, index_dir, sources, enable_follow):
+    from atlas.chunk import redact_source_bytes_v3
+    from atlas.snapshot import is_withheld_path
+
+    directory = Path(index_dir).resolve()
+    publication = atlas._publication
+    pin = publication.head()
+    binding = _Binding(publication, pin, directory, pin.payload.loaded_manifest_sha256)
+    binding.validate()
+    census = pin.payload.source_obs
+    if not census or set(census) != set(sources):
+        raise ValueError("expected the complete active Atlas source census")
+    checked = {}
+    for name in sorted(census):
+        data = sources[name]
+        if (not isinstance(data, bytes) or is_withheld_path(name)
+                or hashlib.sha256(data).hexdigest() != census[name].get("content_sha256")
+                or redact_source_bytes_v3(data)[1]):
+            raise ValueError("unverified or withheld Atlas source")
+        checked[name] = data
+    binding.validate()
+    if enable_follow:
+        from atlas.benchmarks.native_follow import FollowIndex
+
+        pointers = (pin.payload.pointers[int(uid)] for uid in pin.payload.active_ids)
+        binding = binding._replace(follow_index=FollowIndex(pointers, checked))
+        binding.validate()
+    return binding, checked
+
+
+def bind_follow(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
+    """Build a local follow-up callable without a donor on verified UTF-8 sources.
+
+    Use follow = bind_follow(atlas, index_dir, sources), then
+    follow(pointer, focus="term", method="lexical", k=4). Rebind after edits.
+    Returns candidate pointers only. The harness must verify source bytes.
+    """
+    binding, _ = _verified_sources(atlas, index_dir, sources, True)
+
+    def follow(pointer, *, focus: str | None = None, method: str = "lexical", k: int = 4):
+        return binding.follow(pointer, focus, method, k)
+
+    return follow
 
 
 class _Corpus(NamedTuple):
@@ -212,29 +268,34 @@ class NativeSession:
         return OrientServer(atlas, backend=backend, index_dir=index_dir,
                             receipt_path=receipt_path, run_id=run_id)
 
-    def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes]) -> str:
+    def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
+                   enable_follow: bool = False) -> str:
         """Compile verified sources once and return the version for refinement or binding."""
-        from atlas.chunk import redact_source_bytes_v3
-        from atlas.snapshot import is_withheld_path
-
-        directory = Path(index_dir).resolve()
-        publication = atlas._publication
-        pin = publication.head()
-        binding = _Binding(publication, pin, directory, pin.payload.loaded_manifest_sha256)
-        binding.validate()
-        census = pin.payload.source_obs
-        if not census or set(census) != set(sources):
-            raise ValueError("expected the complete active Atlas source census")
-        documents = []
-        for name in sorted(census):
-            data = sources[name]
-            if (not isinstance(data, bytes) or is_withheld_path(name)
-                    or hashlib.sha256(data).hexdigest() != census[name].get("content_sha256")
-                    or redact_source_bytes_v3(data)[1]):
-                raise ValueError("unverified or withheld Atlas source")
-            documents.append(data.decode("utf-8"))
-        binding.validate()
+        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
+        documents = [data.decode("utf-8") for data in checked.values()]
         return self._load(documents, binding)
+
+    def follow(self, pointer, *, version: str, focus: str | None = None,
+               method: str = "lexical", k: int = 4):
+        """Return cross-source candidates from a verified, versioned index.
+
+        Use lexical for a focused term or directional for inferred contextual
+        links. Only indexed words present in the given span can be selected.
+        No source opens or donor calls. Verify returned spans before citing.
+        """
+        def rank(pin):
+            world = pin.payload
+            if world is None or world.version != version:
+                raise RuntimeError("resident corpus retired before follow-up")
+            binding = world.binding
+            if binding is None:
+                raise ValueError("load_atlas with enable_follow=True is required")
+            return binding.follow(pointer, focus, method, k)
+
+        read = self._worlds.read(rank)
+        if read.value is None:
+            raise RuntimeError("resident corpus retired during follow-up")
+        return read.value
 
     def _bind_atlas(self, atlas, index_dir, sources, version, max_new_tokens):
         if (sources is None) == (version is None):
@@ -246,11 +307,11 @@ class NativeSession:
                 or world.binding.publication is not atlas._publication
                 or world.binding.directory != Path(index_dir).resolve()):
             raise RuntimeError("version is not bound to this Atlas")
-        binding = world.binding
-        binding.validate()
+        world.binding.validate()
+        digest = world.binding.digest
 
         def orient(query, result):
-            if result.loaded_manifest_sha256 != binding.digest:
+            if result.loaded_manifest_sha256 != digest:
                 raise RuntimeError("orientation and resident corpus have different manifests")
             # The pinned generation checks the manifest on both sides of decoding.
             answer = self.ask(query, version=version, max_new_tokens=max_new_tokens)

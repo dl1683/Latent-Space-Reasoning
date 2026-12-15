@@ -477,6 +477,45 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
         self.gated.prepare_memory.assert_called_once()
 
+    def test_follow_respects_pointer_membership_and_retirement(self):
+        from atlas.benchmarks import native_session as session
+        from atlas.engine import Atlas
+
+        harness = self._exact_session()
+        atlas = Atlas()
+        sources = {"a.md": b"Agenda links orchard and meadow.",
+                   "b.md": b"Discuss orchard fruit.",
+                   "c.md": b"Explain meadow ecology."}
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+                session, "write_world", return_value=torch.ones(1, 32, 512)) as write:
+            atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
+            pointer = next(p for p in atlas.orient("Agenda", k=3).pointers if p.source_id == "a.md")
+            unindexed = harness.load_atlas(atlas, temp, sources)
+            with self.assertRaisesRegex(ValueError, "enable_follow"):
+                harness.follow(pointer, version=unindexed)
+            version = harness.load_atlas(atlas, temp, sources, enable_follow=True)
+            follow = session.bind_follow(atlas, temp, sources)
+            sources.clear()
+            write.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                harness.follow(pointer, version=unindexed)
+            with self.assertRaisesRegex(ValueError, "pointer"):
+                harness.follow(replace(pointer, sha256="0" * 64), version=version)
+            with self.assertRaisesRegex(ValueError, "focus"):
+                harness.follow(pointer, version=version, focus="fruit")
+            for method in ("lexical", "directional"):
+                for term, expected in (("orchard", "b.md"), ("meadow", "c.md")):
+                    hits = harness.follow(pointer, version=version, method=method, focus=term)
+                    self.assertEqual([p.source_id for p in hits], [expected])
+                    self.assertEqual(follow(pointer, method=method, focus=term), hits)
+                self.assertEqual(harness.follow(pointer, version=version, method=method, focus="Agenda"), ())
+            write.assert_not_called()
+            atlas.maintain(withdraw_sources=["b.md"])
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                harness.follow(pointer, version=version)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                follow(pointer)
+
     def test_mcp_adopts_refinement_only_on_original_live_atlas(self):
         from atlas.benchmarks import native_session as session
         from atlas.engine import Atlas

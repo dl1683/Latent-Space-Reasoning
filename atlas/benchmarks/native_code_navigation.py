@@ -33,6 +33,7 @@ import tempfile
 import numpy as np
 from scipy import sparse
 
+from atlas.benchmarks.native_follow import _destinations
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.chunk import tokenize_generic
 from atlas.engine import Atlas
@@ -145,36 +146,6 @@ def _paraphrase(cases):
     return [(q, call, definition) for q, (_, call, definition) in zip(queries, cases, strict=True)]
 
 
-def _destinations(streams, cross, idf):
-    """Weight occurrences by their left context across the entire corpus.
-
-    Reward predecessors followed once each by many rare terms. Normalize by
-    sqrt(frequency + 1) so an isolated bigram has little support. Store the
-    strongest occurrence per term per span. No labels, queries or syntax rules.
-    """
-    pairs = Counter((a, b) for seq in streams for a, b in zip(seq, seq[1:]))
-    totals, distinct = Counter(), Counter()
-    for (a, b), count in pairs.items():
-        totals[a] += count
-        if count == 1:
-            distinct[a] += idf[b] ** 2
-    strength = np.array([distinct[i] / np.sqrt(totals[i] + 1) for i in range(len(idf))])
-    top = int(strength.argmax())
-    dest = sparse.lil_matrix((len(streams), len(idf)))
-    without = sparse.lil_matrix(dest.shape)
-    only = sparse.lil_matrix(dest.shape)
-    for i, seq in enumerate(streams):
-        for a, b in zip(seq, seq[1:]):
-            if cross[b]:
-                value = strength[a] ** 2 * idf[b] / pairs[a, b]
-                dest[i, b] = max(dest[i, b], value)
-                if a == top:
-                    only[i, b] = idf[b]
-                else:
-                    without[i, b] = max(without[i, b], value)
-    return {"roles": dest.tocsr(), "drop_top": without.tocsr(), "top_only": only.tocsr()}, top
-
-
 def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
     data = _public_files(prose=prose)
     if prose:
@@ -246,9 +217,9 @@ def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
     links = (incidence @ sparse.diags(cross * idf**2 / np.maximum(df - 1, 1)) @ incidence.T).toarray()
     links[sources[:, None] == sources[None, :]] = 0
     shuffled = links[:, np.random.default_rng(42).permutation(n)]
-    routes, top = _destinations(streams, cross, idf)
+    routes, top = _destinations(streams, cross, idf, controls=True)
     rng = np.random.default_rng(42)
-    routes["permuted"] = _destinations([rng.permutation(s) for s in streams], cross, idf)[0]["roles"]
+    routes["permuted"] = _destinations([rng.permutation(s) for s in streams], cross, idf)
 
     def vector(text):
         v = np.zeros(len(vocab))
