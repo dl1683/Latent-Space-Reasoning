@@ -308,6 +308,34 @@ def test_training_separation_removes_whole_records_even_for_shared_distractors()
     assert list(_separate_records(records, reserved)) == [fresh]
 
 
+def test_development_split_excludes_replay_and_filters_fit_and_foreign(tmp_path, monkeypatch):
+    import json
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    ids = sorted(map(str, range(849)), key=lambda i: hashlib.sha256(i.encode()).digest())
+    rows = []
+    for i, key in enumerate(ids):
+        # 136 early records share a distractor with validation. Their
+        # non-overlapping paragraphs can still supply the foreign control.
+        title = " T768 " if 512 <= i < 648 else f"d{i}"
+        rows.append(dict(id=key, question=f"Q{i}", answer="response", paragraphs=[
+            dict(idx=0, title=f"t{i}", paragraph_text=f"body {i}", is_supporting=True),
+            dict(idx=1, title=title, paragraph_text=f"other {i}", is_supporting=False)]))
+    path = tmp_path / "train.jsonl"
+    path.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in reversed(rows)))
+    monkeypatch.setattr(replay, "TRAIN", hashlib.sha256(path.read_bytes()).hexdigest())
+    pool = {}
+    fit, train, _, _ = replay._panel(path, 0, development=True, training=True)
+    val, cases, _ = replay._panel(path, 0, development=True, foreign_pool=pool)
+    assert [q for q, _ in train] == [f"Q{i}" for i in range(648, 768)]
+    assert [q for q, _ in cases] == [f"Q{i}" for i in range(768, 848)]
+    assert not set(fit) & set(val) and not set(pool) & (set(fit) | set(val))
+    assert set(pool.values()) == {f"t{i}\nbody {i}".encode() for i in range(512, 648)} | {
+        b"t848\nbody 848", b"d848\nother 848"}
+    with pytest.raises(ValueError, match="panel 0"):
+        replay._panel(path, 1, development=True)
+
+
 def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
     from atlas.benchmarks import native_musique_navigation as replay
 

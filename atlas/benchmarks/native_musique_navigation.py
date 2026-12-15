@@ -30,11 +30,13 @@ from atlas.engine import Atlas
 TRAIN = "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a"
 
 
+def _normalize(text):
+    return " ".join(text.casefold().split())
+
+
 def _separate_records(records, reserved):
     """Exclude entire records if even a distractor overlaps a replay source."""
-    def normalize(text):
-        return " ".join(text.casefold().split())
-
+    normalize = _normalize
     ids = {r["id"] for r in reserved}
     questions = {normalize(r["question"]) for r in reserved}
     titles = {normalize(p["title"]) for r in reserved for p in r["paragraphs"]}
@@ -47,8 +49,27 @@ def _separate_records(records, reserved):
             yield r
 
 
+def _development_split(eligible):
+    """Hash-ordered TRAIN records already separated from the 512 replay questions."""
+    development = eligible[256:336]
+    fit = list(_separate_records(eligible[:256], development))
+    if not fit or len(development) != 80:
+        raise ValueError("insufficient source-disjoint development records")
+    return fit, development
+
+
+def _source(p, title_last):
+    title, body = p["title"], p["paragraph_text"]
+    raw = (title + "\n" + body).encode()
+    key = sha256(raw).hexdigest() + ".txt"
+    if title_last:
+        raw = (body + "\n" + title).encode()
+    safe = redact_source_bytes_v3(raw)[0]
+    return key, safe, safe != raw
+
+
 def _panel(path, panel, title_last=False, *, training=False, separate=False, first_hops=None,
-           seed_distractors=None):
+           seed_distractors=None, development=False, foreign_pool=None):
     if panel not in range(4):
         raise ValueError("expected train panel 0 through 3")
     digest = sha256()
@@ -62,14 +83,30 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
             return sha256(r["id"].encode()).digest()
 
         stream = map(json.loads, source)
-        if separate:
-            if not training or panel not in (0, 1):
+        if development and (panel != 0 or separate):
+            raise ValueError("development uses panel 0 without separate")
+        if separate or development:
+            if separate and (not training or panel not in (0, 1)):
                 raise ValueError("separate training supports panels 0 and 1 only")
             reserved = heapq.nsmallest(512, stream, key=order)
             source.seek(0)
             stream = _separate_records(map(json.loads, source), reserved)
-        records = heapq.nsmallest(128 * (panel + 1), stream, key=order)[128 * panel:]
-    if len({r["id"] for r in records}) != 128:
+        if development:
+            eligible = sorted(stream, key=order)
+            fit, validation = _development_split(eligible)
+            records = fit if training else validation
+            if foreign_pool is not None:
+                used = [p for r in fit + validation for p in r["paragraphs"]]
+                titles = {_normalize(p["title"]) for p in used}
+                bodies = {_normalize(p["paragraph_text"]) for p in used}
+                for r in eligible:
+                    for p in r["paragraphs"]:
+                        if _normalize(p["title"]) not in titles and _normalize(p["paragraph_text"]) not in bodies:
+                            key, safe, _ = _source(p, title_last)
+                            foreign_pool[key] = safe
+        else:
+            records = heapq.nsmallest(128 * (panel + 1), stream, key=order)[128 * panel:]
+    if len({r["id"] for r in records}) != ((120 if training else 80) if development else 128):
         raise ValueError("duplicate case IDs")
     data, cases, changed = {}, [], set()
     supervision = []
@@ -77,12 +114,8 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
         support, distractors = set(), set()
         by_index = {}
         for p in record["paragraphs"]:
-            raw = (p["title"] + "\n" + p["paragraph_text"]).encode()
-            key = sha256(raw).hexdigest() + ".txt"
-            if title_last:
-                raw = (p["paragraph_text"] + "\n" + p["title"]).encode()
-            safe, _ = redact_source_bytes_v3(raw)
-            if safe != raw:
+            key, safe, redacted = _source(p, title_last)
+            if redacted:
                 changed.add(key)
             data[key] = safe
             if p["is_supporting"]:
@@ -104,7 +137,8 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
     return dict(sorted(data.items())), cases, changed
 
 
-def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False):
+def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False,
+                   development=False):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -120,6 +154,11 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     guarantee semantic independence. All data remains exploratory train.
     The default intentionally reuses replay inputs for in-sample diagnostics.
 
+    For a fresh fit and validation pair use development=True, panel=0 on
+    both training_panel and run. Use only this fit for that comparison.
+    The other training options overlap these inputs. Both sides exclude
+    replay records and share no normalized questions, titles or bodies.
+
     follow=True retains the original cases and adds a private second query
     after one blind BM25 read when available. The second loss targets the
     same answer and only unread evidence. Each query has equal weight. No
@@ -127,7 +166,8 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
-    data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate)
+    data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate,
+                                               development=development)
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
@@ -665,7 +705,7 @@ def _measure_load(session, load):
 
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
-        trained_off=None):
+        trained_off=None, development=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -722,11 +762,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         arms.append("trained_off")
     first_hops = [] if oracle else None
     options = dict(first_hops=first_hops) if oracle else {}
+    if development:
+        options.update(development=True, foreign_pool={} if foreign else None)
     proposed = {}
     if follow and reach and not oracle:
         options["seed_distractors"] = []
     data, cases, changed = _panel(path, panel, title_last, **options)
-    metadata = {}
+    metadata = {"split": "source_disjoint_development"} if development else {}
     atlas = Atlas()
     with TemporaryDirectory() as folder, ExitStack() as cleanup:
         paths = {name: Path(folder) / name for name in data}
@@ -747,10 +789,11 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             if foreign:
                 if not measured:
                     raise ValueError("foreign controls require a NativeSession")
-                pool = {}
-                for other in range(4):
-                    if other != panel:
-                        pool.update(_panel(path, other, title_last)[0])
+                pool = options.get("foreign_pool", {})
+                if not development:
+                    for other in range(4):
+                        if other != panel:
+                            pool.update(_panel(path, other, title_last)[0])
                 capacity = session._limit - session._params.seeds.shape[1] if session._pack_documents else None
                 documents, metadata["foreign_control"] = _foreign_documents(
                     session._reader, data, pool, session._slot_only_limit, title_last, capacity=capacity)
@@ -893,6 +936,7 @@ if __name__ == "__main__":
     parser.add_argument("--panel", type=int, choices=range(4), default=0,
                         help="128 IDs per panel by hash. Paragraphs may overlap.")
     parser.add_argument("--title-last", action="store_true", help="Move paragraph titles to the end.")
+    parser.add_argument("--development", action="store_true", help="Use the separate 80-question TRAIN validation set.")
     parser.add_argument("--oracle", action="store_true", help="Charge one annotated first-hop seed per question.")
     parser.add_argument("--follow", action="store_true", help="Condition ranking on one verified passage.")
     parser.add_argument("--reach", action="store_true", help="Measure verified coverage beyond two_pass candidates.")
