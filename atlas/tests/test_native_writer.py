@@ -360,6 +360,60 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(writes, 3 * (len(windows) - 1) + 18)
         self.assertEqual(len(calls), 3 + len(windows) - 2 + 6)
 
+        from atlas.benchmarks.native_world_check import check_binding_transfer
+        from atlas.benchmarks.native_value_index import ValueIndex
+        params.training, params.transition = False, object()
+        control = SimpleNamespace(training=False)
+        self.gated.prepare_memory.side_effect = lambda memory: memory.global_slots
+        calls.clear()
+        seen = []
+        def rank(table, r, gated, bank, memory, query, transition, k):
+            self.assertIsNone(bank)
+            self.assertEqual(k, 1)
+            self.assertFalse(torch.is_grad_enabled())
+            seen.append(table)
+            if memory is None:
+                return () if transition is control else (pointers[0],)
+            # Script correct choices to test pair accounting, not model ability.
+            return tuple(labels[reference.index(int(memory))][0][0])
+
+        def evaluate(history):
+            return check_binding_transfer(reader, self.gated, params, worlds, grid=(3, 6),
+                                          max_total_tokens=128, max_corpus_tokens=1024,
+                                          training_worlds=history, trained_off=control)
+
+        other = Atlas()
+        other.maintain(add_or_edit_sources=[("old", b"Unrelated training source")])
+        training = [(["Different start", "Different end"], worlds[0][1]._replace(
+            pointers=other.snapshot.pointers, labels={"Previous?": ((), ())}))]
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            evaluate(worlds)
+        self.assertFalse(calls)
+        with patch.object(native, "write_world", write), patch.object(ValueIndex, "rank", rank):
+            report = evaluate(training)
+        self.assertEqual(len(calls), report["prefills"])
+        self.assertEqual(len(seen), report["query_forks"])
+        self.assertEqual(len(seen), 20)
+        self.assertTrue(all(t is seen[0] for t in seen))
+        q = report["questions"][0]
+        self.assertEqual(q["single_endpoint_ceiling"], 6)
+        self.assertEqual(q["correct"], dict(matched=18, off=6, trained_off=0))
+        for side, count in (("first", 18), ("last", 36)):
+            self.assertEqual(q["flips"][side], dict(
+                pairs=count, both_correct=dict(matched=count, off=0, trained_off=0)))
+
+        def first_only(table, r, gated, bank, memory, query, transition, k):
+            if memory is None:
+                return ()
+            row = reference.index(int(memory)) // 6
+            return (pointers[row],)
+
+        with patch.object(native, "write_world", write), patch.object(ValueIndex, "rank", first_only):
+            shortcut = evaluate(training)["questions"][0]
+        self.assertEqual(shortcut["correct"]["matched"], shortcut["single_endpoint_ceiling"])
+        self.assertGreater(shortcut["flips"]["first"]["both_correct"]["matched"], 0)
+        self.assertEqual(shortcut["flips"]["last"]["both_correct"]["matched"], 0)
+
     def _check_recurrent_fit(self, pointer_only, crossed=False):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan

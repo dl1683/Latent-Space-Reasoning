@@ -532,7 +532,7 @@ def _check_binding_targets(targets, rows, cols):
                 raise ValueError("crossed evidence targets must balance within each row and column")
 
 
-def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
+def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, evaluate=False):
     """Share immutable prefill work across independent endpoint permutations."""
     from torch.utils.checkpoint import checkpoint
 
@@ -579,6 +579,8 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
         if len({endpoints[side, i].numpy().tobytes() for i in range(size)}) != size:
             raise ValueError("each endpoint intervention must change tokens")
     _check_binding_targets(targets, rows, cols)
+    if evaluate and any(len(pos) != 1 for labels in targets for pos, _ in labels):
+        raise ValueError("top-one binding evaluation requires one target pointer per question")
 
     def write(window, seeds, *priors):
         bank = reader._prefill_cpu_ids(window)
@@ -593,6 +595,8 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
     builder = None
 
     def fork(window, *priors):
+        if evaluate:
+            return write(window, params.seeds, *priors)
         return checkpoint(write, window, params.seeds, *priors, use_reentrant=False)
 
     states = [fork(endpoints[0, i], None)[0] for i in range(rows)]
@@ -603,10 +607,17 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
     table = interior.finish()
     columns = [fork(endpoints[1, j], *states) for j in range(cols)]
     roots = [columns[j][i] for i in range(rows) for j in range(cols)]
+    return cases, table, targets, roots, len(reference)
+
+
+def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
+    cases, table, targets, roots, windows = _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid)
+    base = worlds[0][1]
+    rows, cols = grid
     batches = [_PointerBatch(cases, tuple(table.supervise(pos, negatives=neg, temperature=base.temperature,
                                                           weight=base.weight) for pos, neg in labels))
                for labels in targets]
-    return batches, roots, rows * (len(reference) - 1 + cols)
+    return batches, roots, rows * (windows - 1 + cols)
 
 
 def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
