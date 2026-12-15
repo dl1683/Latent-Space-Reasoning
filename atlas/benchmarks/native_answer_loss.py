@@ -549,7 +549,7 @@ def _check_binding_targets(targets, rows, cols):
                 raise ValueError("crossed evidence targets must balance within each row and column")
 
 
-def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, evaluate=False):
+def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, evaluate=False, banks=None):
     """Share immutable prefill work across independent endpoint permutations."""
     from torch.utils.checkpoint import checkpoint
 
@@ -599,8 +599,10 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
     if evaluate and any(len(pos) != 1 for labels in targets for pos, _ in labels):
         raise ValueError("top-one binding evaluation requires one target pointer per question")
 
-    def write(window, seeds, *priors):
-        bank = reader._prefill_cpu_ids(window)
+    replay = False
+
+    def write(key, window, seeds, *priors):
+        bank = reader._prefill_cpu_ids(window) if banks is None else banks.get(reader, window, key, replay)
         if builder is not None:
             with torch.no_grad():
                 builder.append(bank)
@@ -611,24 +613,28 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
     interior = builder
     builder = None
 
-    def fork(window, *priors):
+    def fork(key, window, *priors):
         if evaluate:
-            return write(window, params.seeds, *priors)
-        return checkpoint(write, window, params.seeds, *priors, use_reentrant=False)
+            return write(key, window, params.seeds, *priors)
+        return checkpoint(write, key, window, params.seeds, *priors, use_reentrant=False)
 
-    states = [fork(endpoints[0, i], None)[0] for i in range(rows)]
+    # One bank per fork, shared across its priors. The checkpoint receives
+    # the exact key so reverse replay cannot mix equal-length interventions.
+    states = [fork(("first", i), endpoints[0, i], None)[0] for i in range(rows)]
     builder = interior
-    for window in reference[1:-1]:
-        states = fork(window, *states)
+    for i, window in enumerate(reference[1:-1]):
+        states = fork(("interior", i), window, *states)
     builder = None
     table = interior.finish()
-    columns = [fork(endpoints[1, j], *states) for j in range(cols)]
+    columns = [fork(("last", j), endpoints[1, j], *states) for j in range(cols)]
+    replay = True
     roots = [columns[j][i] for i in range(rows) for j in range(cols)]
     return cases, table, targets, roots, len(reference)
 
 
-def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
-    cases, table, targets, roots, windows = _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid)
+def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid, *, banks=None):
+    cases, table, targets, roots, windows = _binding_graph(
+        reader, gated, params, worlds, limit, corpus_limit, grid, banks=banks)
     base = worlds[0][1]
     rows, cols = grid
     batches = [_PointerBatch(cases, tuple(table.supervise(pos, negatives=neg, temperature=base.temperature,
@@ -854,7 +860,7 @@ class MatchedWorldFit:
 
     def binding_step(self, worlds: Sequence[tuple[Sequence[str], EvidencePlan]], *,
                      max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None,
-                     grid: tuple[int, int] = (2, 2)) -> dict:
+                     grid: tuple[int, int] = (2, 2), replay_bytes: int = 0) -> dict:
         """Train on authorized counterfactual corpora, never on crossover probes.
 
         Supply worlds in row-major order. Rows change the first window and
@@ -864,14 +870,25 @@ class MatchedWorldFit:
         binary crossover. For grid=(3, 6), rows can select one of three keys
         and columns permute three destinations in all six possible ways.
         The prefix-free control sees identical inputs across versions.
+        Optional replay_bytes retains frozen CPU banks for checkpoint
+        backward within this step only, once per distinct endpoint or
+        shared interior window. Zero retains none.
         """
+        banks = _ReplayBanks(replay_bytes)
+        if replay_bytes and torch.device(self.reader.device).type != "cpu":
+            raise ValueError("replay retention requires a CPU reader")
+
         def prepare():
             batches, roots, writes = _binding_worlds(
-                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens, grid)
+                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens, grid, banks=banks)
             joint = partial(_backward_answers, self.reader, self.gated, batches, roots, self.params.transition)
             return batches, joint, writes
 
-        return dict(self._paired_step(prepare, max_grad_norm), objective="pointer_binding")
+        try:
+            result = self._paired_step(prepare, max_grad_norm)
+        finally:
+            banks.saved.clear()
+        return dict(result, objective="pointer_binding", writer_prefill=banks.cost)
 
     def _fit_windows(self, documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
                      pack_documents, evidence, max_grad_norm, replay_bytes, *, pointer_only):

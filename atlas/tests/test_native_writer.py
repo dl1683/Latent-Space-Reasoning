@@ -619,17 +619,16 @@ class NativeWriterTests(unittest.TestCase):
             def check_writer_gradients():
                 for p in (params.seeds, params.project.weight, params.transition.weight, self.gated.adapters.gate):
                     self.assertGreater(p.grad.abs().max().item(), 0.)
-                if not crossed:
-                    # Both arms have gradients when the recording optimizer runs.
-                    # Check every element without retaining large tensor copies.
-                    from hashlib import sha256
-                    snapshot = {}
-                    for label, module in (("joint", params), ("adapter", self.gated.adapters),
-                                          ("control", fit.control)):
-                        for name, p in module.named_parameters():
-                            if p.requires_grad:
-                                snapshot[label, name] = sha256(p.grad.detach().contiguous().numpy()).digest()
-                    gradient_snapshots.append(snapshot)
+                # Both arms have gradients when the recording optimizer runs.
+                # Check every element without retaining large tensor copies.
+                from hashlib import sha256
+                snapshot = {}
+                for label, module in (("joint", params), ("adapter", self.gated.adapters),
+                                      ("control", fit.control)):
+                    for name, p in module.named_parameters():
+                        if p.requires_grad:
+                            snapshot[label, name] = sha256(p.grad.detach().contiguous().numpy()).digest()
+                gradient_snapshots.append(snapshot)
                 if crossed:
                     # Compare shared checkpoint gradients with four independent
                     # histories under the very same downstream gradients.
@@ -723,20 +722,27 @@ class NativeWriterTests(unittest.TestCase):
         for arm in ("joint", "control"):
             self.assertGreater(report[arm + "_grad_norm"], 0)
             getattr(fit, arm + "_optimizer").step.assert_called_once()
-        if pointer_only and not crossed:
+        if pointer_only:
             tokens = sum(w.shape[1] for w in windows)
+            forks = len(windows) // 2
             self.assertEqual(report["writer_prefill"]["prefill_tokens"], tokens)
             first = windows[0].shape[1]
             # The recording bank expands a [length, 128] FP32 storage per K/V.
             cap = 2 * first * 128 * 4
             for budget in (cap, tokens * 128 * 4 * 2):
                 windows.clear()
+                roots.clear()
+                gradients.clear()
                 with patch.object(native, "write_world", write):
-                    cached = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512,
-                                              replay_bytes=budget)
+                    if crossed:
+                        cached = fit.binding_step(worlds, max_total_tokens=128, max_corpus_tokens=1024,
+                                                  replay_bytes=budget)
+                    else:
+                        cached = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512,
+                                                  replay_bytes=budget)
                 meter = cached.pop("writer_prefill")
                 self.assertEqual(cached, {k: v for k, v in report.items() if k != "writer_prefill"})
-                self.assertEqual(meter["reused_windows"], 1 if budget == cap else report["writes"])
+                self.assertEqual(meter["reused_windows"], 1 if budget == cap else forks)
                 self.assertEqual(meter["reused_tokens"], first if budget == cap else tokens // 2)
                 self.assertEqual(meter["prefill_tokens"], sum(w.shape[1] for w in windows))
                 self.assertEqual(meter["prefill_tokens"] + meter["reused_tokens"], tokens)
@@ -751,7 +757,10 @@ class NativeWriterTests(unittest.TestCase):
             self.gated.trunk_forward.side_effect = RuntimeError("interrupted reader")
             with patch.object(native, "_ReplayBanks", return_value=retained), \
                     patch.object(native, "write_world", write), self.assertRaisesRegex(RuntimeError, "interrupted"):
-                fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512, replay_bytes=cap)
+                if crossed:
+                    fit.binding_step(worlds, max_total_tokens=128, max_corpus_tokens=1024, replay_bytes=cap)
+                else:
+                    fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512, replay_bytes=cap)
             self.assertGreater(retained.cost["retained_bytes"], 0)
             self.assertFalse(retained.saved)
             self.assertTrue(all(p.grad is None for _, tensors in fit._arms for p in tensors))
