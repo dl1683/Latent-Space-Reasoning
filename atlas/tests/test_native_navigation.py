@@ -441,6 +441,22 @@ def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     assert session.invalidate.call_count == 2
 
 
+def test_feedback_coverage_never_unions_two_partial_top_16_lists():
+    from atlas.benchmarks.native_musique_navigation import _feedback_coverage, run
+
+    missing = {0: {"a", "b"}, 1: {"a"}, 2: {"c"}, 3: {"d"}}
+    rows = {0: ({"a"}, {"b"}, set()), 1: ({"a"}, {"a"}, set()),
+            2: (set(), set(), {"c"}), 4: ({"d"}, {"d"}, {"d"})}
+    report = _feedback_coverage({"read_matched": rows}, missing)["read_matched"]
+    assert report["required_sets"] == {"000": 1, "110": 1, "001": 1}
+    assert report["missing_pointers"] == {"100": 1, "010": 1, "110": 1, "001": 1}
+    assert report["calls"] == 4 and report["skipped_repairable"] == 1
+    with pytest.raises(ValueError, match="capped"):
+        _feedback_coverage({"off": {0: (set(range(17)), set(), set())}}, missing)
+    with pytest.raises(ValueError, match="blind reach"):
+        run(None, reach=True, step_diagnostics=True)
+
+
 def test_proposal_drift_distinguishes_partial_support_selection_and_verified_rescue():
     from collections import namedtuple
     from types import SimpleNamespace

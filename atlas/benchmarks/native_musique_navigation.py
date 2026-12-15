@@ -406,6 +406,30 @@ def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order, 
     return dict(counts)
 
 
+def _feedback_coverage(rankings, repairable):
+    """Three separate top-16 memberships per missing pointer and per required set.
+
+    Bits denote first, second, pooled in that order. For example, 100
+    means only the first list contained the item. Two complementary partial
+    lists do not count as a complete proposal. No selection or opening here.
+    """
+    report = {}
+    for label, by_case in rankings.items():
+        pointers, sets = Counter(), Counter()
+        for i, lists in by_case.items():
+            if len(lists) != 3 or any(len(row) > 16 for row in lists):
+                raise ValueError("expected three individually capped feedback rankings")
+            if i not in repairable:
+                continue
+            required = repairable[i]
+            sets["".join("1" if required <= row else "0" for row in lists)] += 1
+            for p in required:
+                pointers["".join("1" if p in row else "0" for row in lists)] += 1
+        report[label] = dict(calls=len(by_case), missing_pointers=pointers, required_sets=sets,
+                             skipped_repairable=len(repairable) - sum(sets.values()))
+    return report
+
+
 def _proposal_drift(index, data, cases, changed, seeds, distractors, repairable, proposed, results):
     """Grade existing proposals before tail selection, with no new reads.
 
@@ -705,7 +729,7 @@ def _measure_load(session, load):
 
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
-        trained_off=None, development=False):
+        trained_off=None, development=False, step_diagnostics=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -743,6 +767,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     The existing off arm and three-way state_specific_follow stay unchanged.
     Blind follow also reports exclusive_reads across two_pass and all
     reserved arms present. Compare counts only for identical sets of arms.
+    With reach=True and a native reader, step_diagnostics=True reports
+    feedback_coverage on repairable blind misses. Each key is a three-bit
+    string for first, second and pooled top-16 presence. Only pooled
+    candidates drive reads. Additional scoring time is charged to each rank.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -753,9 +781,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     arms = ["off", "matched"] + (["foreign"] if foreign else [])
-    if trained_off is not None:
+    if step_diagnostics or trained_off is not None:
         from atlas.benchmarks.native_session import NativeSession
 
+    if type(step_diagnostics) is not bool or (step_diagnostics and (
+            not reach or oracle or not isinstance(session, NativeSession))):
+        raise ValueError("step diagnostics require blind reach with a native reader")
+    if trained_off is not None:
         if (not isinstance(session, NativeSession) or session._slot_only_limit is None
                 or trained_off is session._params.transition or trained_off.training):
             raise ValueError("expected a recurrent session and an independent eval transition")
@@ -813,6 +845,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             else:
                 version = load_target()
         results = {}
+        feedback = {}
         comparisons = {}
         reserved_counts = {}
 
@@ -865,9 +898,17 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                         label = ("read_" if after_read else "") + arm
                         meter = costs["ranks"].setdefault(label, Counter())
                         start = perf_counter()
-                        pointers = session._rank(prompt, version=version, k=16, use_slots=arm in ("matched", "foreign"),
-                                                 control=control if arm == "foreign" else None, cost=meter,
-                                                 trained_off=trained_off if arm == "trained_off" else None)
+                        ranked = session._rank(prompt, version=version, k=16, use_slots=arm in ("matched", "foreign"),
+                                               control=control if arm == "foreign" else None, cost=meter,
+                                               trained_off=trained_off if arm == "trained_off" else None,
+                                               details=step_diagnostics, step_diagnostics=step_diagnostics)
+                        if step_diagnostics:
+                            pointers = ranked["pointers"]
+                            first, second = ranked["feedback_step_rankings"]
+                            feedback.setdefault(label, {})[case] = (
+                                set(first["pointers"]), set(second["pointers"]), set(pointers))
+                        else:
+                            pointers = ranked
                         meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000,
                                      abstentions=int(not pointers),
                                      prefix_fork_bytes=costs["loads"]["target"]["resident_prefix_bytes"])
@@ -916,6 +957,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             repairable = {}
             metadata["two_pass_tail_headroom"] = _tail_headroom(
                 paths, index, data, cases, changed, blind_rows, pools["entire_order"], repairable=repairable)
+            if step_diagnostics:
+                metadata["feedback_coverage"] = _feedback_coverage(feedback, repairable)
             if proposed:
                 metadata["proposal_drift"] = _proposal_drift(
                     index, data, cases, changed, seed_sources, options["seed_distractors"],

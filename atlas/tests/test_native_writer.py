@@ -128,7 +128,11 @@ class NativeWriterTests(unittest.TestCase):
     def test_foreign_replay_adds_independent_prefix_free_reader(self):
         self._check_foreign_replay(False, trained_off=SimpleNamespace(training=False))
 
-    def _check_foreign_replay(self, packed, trained_off=None):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_feedback_diagnostics_preserve_all_four_pooled_arms(self):
+        self._check_foreign_replay(False, trained_off=SimpleNamespace(training=False), diagnostics=True)
+
+    def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex
 
@@ -157,10 +161,23 @@ class NativeWriterTests(unittest.TestCase):
             seen.append((table, memory, ids))
             return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
 
+        def readout(*args, step_diagnostics):
+            self.assertTrue(step_diagnostics)
+            pooled = rank(*args)
+            alternate = tuple(p for p in args[0].pointers if p.source_id == "b")
+            return dict(pointers=pooled, feedback_step_rankings=(
+                dict(pointers=alternate), dict(pointers=alternate)))
+
         with patch.object(replay, "_panel", panel), patch.object(ValueIndex, "rank", rank), \
+                patch.object(ValueIndex, "readout", readout), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
             report = replay.run(None, session=harness, foreign=True, follow=True, reach=True,
-                                trained_off=trained_off)
+                                trained_off=trained_off, step_diagnostics=diagnostics)
+        if diagnostics:
+            self.assertEqual(report["feedback_coverage"].keys(), report["reader_cost"]["ranks"].keys())
+            self.assertEqual(sum(c["calls"] for c in report["feedback_coverage"].values()), 8)
+        else:
+            self.assertNotIn("feedback_coverage", report)
         drift = report["proposal_drift"]["support"]["arms"]
         for arm in ("matched", "off", "foreign"):
             self.assertEqual((drift[arm]["before"], drift[arm]["after"]), (int(arm == "matched"),) * 2)
