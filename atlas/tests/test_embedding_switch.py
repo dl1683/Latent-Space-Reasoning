@@ -1,9 +1,12 @@
+import pytest
+
 from atlas.benchmarks.embedding_switch import panel, summarize
 
 
-def test_switch_keeps_both_destinations_searchable():
-    old, original = panel(False)
-    new, edited = panel(True)
+@pytest.mark.parametrize("seed", [None, 17, 43, 91])
+def test_switch_keeps_both_destinations_searchable(seed):
+    old, original = panel(False, seed=seed)
+    new, edited = panel(True, seed=seed)
     assert len(old) == len(new) == 576
     assert old.keys() == new.keys()
     changes = {k for k in old if old[k] != new[k]}
@@ -29,3 +32,17 @@ def test_former_target_cannot_count_as_current_support():
     assert recovered
     assert rows["plan", 4, True] == [64, 0, 0, 64]
     assert rows["plan", 4, False] == [32, 32, 32, 0]
+
+
+def test_hints_truncate_positive_edges_in_stable_ranker_order():
+    from scipy.sparse import csr_matrix
+
+    from atlas.benchmarks.embedding_link_hints import _top_three
+
+    # Deliberately unsorted, including a tie at the cutoff and an explicit zero.
+    matrix = csr_matrix(([.2, .2, .8, .4, 0., .7], [4, 2, 3, 1, 0, 0], [0, 5, 6, 6, 6, 6]),
+                        shape=(5, 5))
+    hints = _top_three(matrix)
+    assert hints.tolist() == [[3, 1, 2], [0, 5, 5], [5]*3, [5]*3, [5]*3]
+    assert not hints.flags.writeable
+    assert hints.nbytes == 30

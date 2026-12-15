@@ -5,6 +5,10 @@ Use the frozen 8B setup in embedding_2wiki. Batch the 96 questions, original
 documents in key order and changed documents in key order as a single
 stable length sort with the corresponding question and document prompts.
 Call summarize(replay(encode_documents, encode_query)).
+For the assignment sweep in issue 6 comment 7731173425 use seed 17, 43,
+or 91 in BOTH replay and summarize, projection_rank 512 or 128, and
+check_hints=True. Keep the original frozen vectors and batch only new
+dispatch strings, deduplicated in seed, phase and source key order.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -16,7 +20,7 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.engine import Atlas
 
 
-def panel(edited):
+def panel(edited, *, seed=None):
     """Only the dispatch assignment changes. Opaque keys stay fixed across versions."""
     towns = "Ashford Tiverton Glenwood Fairhaven Redhill Westport Brockton Middleton".split()
     events = ("spring bird count", "quilt exhibition", "chamber recital", "canoe race",
@@ -30,10 +34,16 @@ def panel(edited):
     def key(kind, i):
         return sha256(f"switch-v1/{kind}/{i}".encode()).hexdigest()
 
+    assignments = list(range(192))
+    controls = set(range(0, 96, 3))
+    if seed is not None:
+        # Shuffle which service is assigned, preserving all competing notices.
+        assignments.sort(key=lambda j: key(f"assignment/{seed}", j))
+        controls = set(sorted(range(96), key=lambda i: key(f"control/{seed}", i))[:32])
     data, cases = {}, []
     for i, (town, event) in enumerate((t, e) for t in towns for e in events):
         answers = []
-        for j in (2 * i, 2 * i + 1):
+        for j in assignments[2 * i:2 * i + 2]:
             u = (73*j + 37) % 192
             v = (107*j + 51) % 192
             route = f"{names[u // 16]} {routes[u % 16]}"
@@ -41,7 +51,7 @@ def panel(edited):
             data[key("trip", j)] = f"{route} service departs from {place}. Be there ten minutes early."
             data[key("lost", j)] = f"Lost property from the {route} service is kept at the central office."
             answers.append((route, key("trip", j), place.encode()))
-        switched = i % 3 != 0
+        switched = i not in controls
         route, target, answer = answers[int(edited and switched)]
         data[key("dispatch", i)] = f"For the {event} in {town}, volunteers take the {route} service."
         data[key("public", i)] = f"Visitors to the {event} in {town} can park for free after noon."
@@ -129,10 +139,10 @@ class Routes:
             yield policy, pairs
 
 
-def replay(encode_documents, encode_query):
+def replay(encode_documents, encode_query, *, seed=None, projection_rank=512, check_hints=False):
     """Return verified read traces by phase. Source IDs are stable, pointers are not."""
     atlas = Atlas()
-    old, cases = panel(False)
+    old, cases = panel(False, seed=seed)
     queries = {q: encode_query(q) for q, *_ in cases}
     results = []
     with TemporaryDirectory() as tmp:
@@ -141,16 +151,23 @@ def replay(encode_documents, encode_query):
         writer = EmbeddingWriter(atlas, directory, encode_documents)
         prior = {}
         for edited in (False, True, False):
-            data, tasks = panel(edited)
+            data, tasks = panel(edited, seed=seed)
             changes = [(k, v) for k, v in data.items() if prior.get(k) != v]
             for k, v in changes:
                 paths[k].write_bytes(v)
             atlas.maintain(add_or_edit_sources=changes, persist_dir=directory)
-            rank, work = writer.bind(data, mode="joint_then_centered", int8=True, projection_rank=512)
+            rank, work = writer.bind(data, mode="joint_then_centered", int8=True, projection_rank=projection_rank)
             expected = {(k, 0, len(v), sha256(v).hexdigest()) for k, v in data.items()}
             if {locator(p) for p in rank._pointers} != expected:
                 raise ValueError("expected exactly one current span per source")
             routes = Routes(rank, data)
+            if check_hints:
+                from atlas.benchmarks.embedding_link_hints import LinkHints
+
+                hints = LinkHints(rank, data)
+                for p in rank._pointers:
+                    if hints.neighbors(p) != routes.propose(p, 3, "graph"):
+                        raise ValueError("compact routing order differs from graph")
             traces = {}
             for q, _, target, answer, _ in tasks:
                 for policy, pairs in routes.read(paths, q, queries[q]):
@@ -160,18 +177,23 @@ def replay(encode_documents, encode_query):
                     if any(p.source_id == target and answer not in raw for p, raw in pairs):
                         raise ValueError("incorrect departure notice")
                     traces[policy, q] = order
+                if check_hints:
+                    opened = hints.read(q, OpenLedger(paths, 4, 2048), queries.__getitem__)
+                    if tuple(p.source_id for p, _ in opened) != traces["graph", q]:
+                        raise ValueError("compact reader changed the graph read sequence")
             results.append((work, traces))
             prior = data
     return results
 
 
-def summarize(results):
+def summarize(results, *, seed=None):
     """Count old hits, current hits, hits on both, and former target reads after edits."""
     (_, before), (_, after), (_, restored) = results
     rows = {}
+    cases = panel(False, seed=seed)[1], panel(True, seed=seed)[1]
     for policy in sorted({name for name, _ in before}):
         for k in (2, 4):
-            for original, revised in zip(panel(False)[1], panel(True)[1], strict=True):
+            for original, revised in zip(*cases, strict=True):
                 q, dispatch, old, _, switched = original
                 current = revised[2]
                 prior = before[policy, q][:k]
