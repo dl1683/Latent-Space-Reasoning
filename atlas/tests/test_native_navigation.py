@@ -215,7 +215,7 @@ def test_restored_embedding_reader_can_refine_once_with_remaining_budget(tmp_pat
     original = bind_embeddings(atlas, directory, data, lambda _: vectors, mode="raw", int8=True)
     blob, receipt = original.export(runtime_sha256="a"*64)
     rank = restore_embeddings(atlas, directory, blob, receipt=receipt, runtime_sha256="a"*64)
-    encode = Mock(side_effect=lambda text: [1., 0.] if text == "initial" else [.1, 1.])
+    encode = Mock(side_effect=lambda text: [1., 0.] if text == "initial" else [0., 1.])
     read = rank.evidence_reader(encode, candidate_limit=2, discount=0)
 
     def names(pairs):
@@ -236,6 +236,14 @@ def test_restored_embedding_reader_can_refine_once_with_remaining_budget(tmp_pat
     assert (ledger.calls, ledger.verified, ledger.bytes_read) == (2, 2, 12)
     assert [call.args[0] for call in encode.call_args_list] == ["initial", "bridge"]
     steering.assert_called_once()
+
+    ledger = OpenLedger(paths, 4, 30)
+    assert names(read("initial", ledger, refine=refine, interleave=True)) == ("a", "c", "b", "d")
+    assert (ledger.calls, ledger.verified, ledger.bytes_read) == (4, 4, 22)
+    with pytest.raises(ValueError, match="interleave"):
+        read("initial", OpenLedger(paths, 4, 30), interleave=True)
+    assert names(read("initial", OpenLedger(paths, 4, 30), refine=lambda *_: "initial",
+                      interleave=True)) == ("a", "b", "d")
 
     encode.reset_mock()
     assert names(read("initial", OpenLedger(paths, 2, 30), refine=lambda *_: None)) == ("a", "b")

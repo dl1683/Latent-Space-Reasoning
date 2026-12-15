@@ -202,7 +202,7 @@ class EmbeddingRanker:
         """Bind a local query encoder to the planner and verified disk reads.
 
         Supply a fresh ledger over independently authorized paths for each
-        question. The encoder receives only the question. For example::
+        question. By default the encoder receives only the question. For example::
 
             read = rank.evidence_reader(encode_query, candidate_limit=128)
             ledger = OpenLedger(paths, max_calls=8, max_bytes=8192)
@@ -216,6 +216,9 @@ class EmbeddingRanker:
         replacement plan and additional query encoding per call. Already
         verified pointers are excluded before screening; only the remaining
         ledger budget is available. Stop takes precedence over refinement.
+        With interleave=True, alternate the new plan with the unconsumed
+        original plan, starting with the new plan. The ledger skips duplicates
+        and unaffordable spans across both orders.
         A rejected read raises and remains charged. Rebind after edits.
         """
         from atlas.benchmarks.verified_opens import read_ranked
@@ -225,10 +228,16 @@ class EmbeddingRanker:
         validate = self._binding.validate
         validate()
 
-        def read(question, ledger, *, stop=None, refine=None):
+        def read(question, ledger, *, stop=None, refine=None, interleave=False):
+            from itertools import zip_longest
+
             validate()
             if refine is not None and not callable(refine):
                 raise TypeError("expected a callable query refinement")
+            if type(interleave) is not bool or (interleave and refine is None):
+                raise ValueError("interleave requires a boolean and an active refinement")
+
+            original = []
 
             def propose(text, opened=()):
                 validate()
@@ -239,6 +248,12 @@ class EmbeddingRanker:
                                  discount=discount, candidate_limit=candidate_limit,
                                  exclude=tuple(p for p, _ in opened))
 
+            def initial(text):
+                order = propose(text)
+                if interleave:
+                    original.extend(order)
+                return order
+
             def replan(opened):
                 text = refine(question, opened)
                 validate()
@@ -246,9 +261,14 @@ class EmbeddingRanker:
                     return None
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError("refinement must be a nonempty query or None")
-                return propose(text, opened)
+                updated = propose(text, opened)
+                if not interleave:
+                    return updated
+                seen = {p for p, _ in opened}
+                tail = (p for p in original if p not in seen)
+                return tuple(p for pair in zip_longest(updated, tail) for p in pair if p is not None)
 
-            opened = read_ranked(ledger, question, propose, validate=validate, stop=stop,
+            opened = read_ranked(ledger, question, initial, validate=validate, stop=stop,
                                  replan=replan if refine is not None else None)
             validate()
             return opened
