@@ -80,20 +80,33 @@ def _verified_pair(ledger, p, validate):
     return p, raw
 
 
-def read_ranked(ledger, question, rank, *, validate=None):
-    """Read a trusted version-bound ranking directly, skipping spans that cannot fit."""
+def read_ranked(ledger, question, rank, *, validate=None, follow=None):
+    """Read a version-bound ranking, skipping spans that cannot fit.
+
+    Optional follow(text) replaces the remaining ranking once, after the
+    first affordable verified read. An empty follow-up ends the read.
+    """
     _check_request(ledger, question)
     if not ledger.max_calls or not ledger.max_bytes:
         return ()
-    pointers = rank(question)
-    if pointers is None:
-        raise ValueError("expected ranked pointers or an empty sequence")
     opened = []
-    for p in dict.fromkeys(pointers):
-        if ledger.calls >= ledger.max_calls or ledger.bytes_read >= ledger.max_bytes:
-            break
-        if p.byte_end - p.byte_start <= ledger.max_bytes - ledger.bytes_read:
-            opened.append(_verified_pair(ledger, p, validate))
+
+    def consume(pointers, *, first_only=False):
+        if pointers is None:
+            raise ValueError("expected ranked pointers or an empty sequence")
+        seen = {p for p, _ in opened}
+        for p in pointers:
+            if ledger.calls >= ledger.max_calls or ledger.bytes_read >= ledger.max_bytes:
+                break
+            if p not in seen and p.byte_end - p.byte_start <= ledger.max_bytes - ledger.bytes_read:
+                opened.append(_verified_pair(ledger, p, validate))
+                seen.add(p)
+                if first_only:
+                    break
+
+    consume(rank(question), first_only=follow is not None)
+    if follow is not None and opened and ledger.calls < ledger.max_calls and ledger.bytes_read < ledger.max_bytes:
+        consume(follow(follow_prompt(question, opened[0][1])))
     return tuple(opened)
 
 

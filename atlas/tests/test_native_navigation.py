@@ -265,6 +265,48 @@ def test_latent_evidence_without_lexical_overlap_or_a_follow_index(tmp_path):
         direct(question, unused)
     assert unused.rejected == 1
 
+    follow = session.evidence_reader(version="direct", strategy="latent_follow")
+    session.rank.reset_mock()
+    with pytest.raises(RuntimeError, match="unverified"):
+        follow(question, OpenLedger(paths, 2, 9))
+    assert session.rank.call_count == 1
+    paths["b"].write_bytes(data["b"])
+    session.rank.reset_mock()
+    session.rank.side_effect = [(a, b), (b, a, c, c)]
+    ledger = OpenLedger(paths, 3, 9)
+    assert follow(question, ledger) == ((b, data["b"]), (c, data["c"]))
+    assert ledger.verified == ledger.calls == 2 and ledger.bytes_read == 9
+    prompt = question + "\nAlready read passage:\nwharf"
+    assert [call.args for call in session.rank.call_args_list] == [(question,), (prompt,)]
+    session.rank.side_effect = [(b,), (b,), (), (a,), (b, c), ()]
+    assert follow(question, OpenLedger(paths, 1, 9)) == ((b, data["b"]),)
+    assert follow(question, OpenLedger(paths, 2, 5)) == ((b, data["b"]),)
+    assert follow(question, OpenLedger(paths, 2, 9)) == ()
+    assert follow(question, OpenLedger(paths, 2, 9)) == ()
+    assert follow(question, OpenLedger(paths, 2, 9)) == ((b, data["b"]),)
+
+    again = Mock(return_value=(c,))
+    session.rank_with_followup = Mock(return_value=((b,), again))
+    biased = session.evidence_reader(version="direct", strategy="latent_follow", gamma=1., gate_weighted=True)
+    assert biased(question, OpenLedger(paths, 2, 9)) == ((b, data["b"]), (c, data["c"]))
+    session.rank_with_followup.assert_called_once_with(question, version="direct", gamma=1., gate_weighted=True, k=16)
+    again.assert_called_once_with(prompt)
+    again.return_value = (replace(c, data_version=c.data_version + 1),)
+    ledger = OpenLedger(paths, 2, 9)
+    with pytest.raises(RuntimeError, match="generation"):
+        biased(question, ledger)
+    assert ledger.calls == 1
+
+    def retire(_):
+        publish("next", binding)
+        return (c,)
+
+    again.side_effect = retire
+    ledger = OpenLedger(paths, 2, 9)
+    with pytest.raises(RuntimeError, match="retired"):
+        biased(question, ledger)
+    assert ledger.calls == 1
+
 
 def test_disjoint_question_rescues_require_all_sources_and_keep_the_main_denominator():
     from atlas.benchmarks.native_musique_navigation import _grade

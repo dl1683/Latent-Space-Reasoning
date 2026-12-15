@@ -567,6 +567,10 @@ class NativeSession:
         over the same authorized paths for each question. Rebuild on edits.
         "latent" reads the top 16 ranked candidates directly, without a
         lexical index, even with a one-open budget. An empty rank abstains.
+        "latent_follow" takes the first affordable latent result and ranks
+        again with its verified text if budget remains. Only new pointers
+        from the second ranking are read. This also works without enable_follow.
+        An explicit gamma reuses the first ranking's attention for the second.
         "reserved" (default) and "reserved_or_latent" require enable_follow.
         The first twelve blind reads stay fixed. Only when a tail exists,
         rank using the first verified passage. An explicit gamma additionally
@@ -579,8 +583,9 @@ class NativeSession:
         import math
         from atlas.benchmarks.verified_opens import follow_reserved, read_ranked
 
-        if strategy not in ("reserved", "latent", "reserved_or_latent"):
+        if strategy not in ("reserved", "latent", "latent_follow", "reserved_or_latent"):
             raise ValueError("unknown evidence strategy")
+        needs_index = strategy in ("reserved", "reserved_or_latent")
         if strategy == "latent" and gamma is not None:
             raise ValueError("direct ranking has no follow-up bias")
         if gamma is not None and (type(gamma) not in (int, float) or not math.isfinite(gamma) or gamma < 0):
@@ -596,7 +601,7 @@ class NativeSession:
             binding = world.binding
             if binding is None or binding.value_index is None:
                 raise ValueError("load_atlas with enable_ranking=True is required")
-            if strategy != "latent" and binding.follow_index is None:
+            if needs_index and binding.follow_index is None:
                 raise ValueError("reserved reads require enable_follow=True")
             binding.validate()
             if self._worlds.head() is not pin or self._worlds.is_fenced:
@@ -606,7 +611,7 @@ class NativeSession:
         # Reuse the verified source index. Do not capture a retired world's
         # donor cache in a long-lived harness callback.
         index = None
-        if strategy != "latent":
+        if needs_index:
             from atlas.benchmarks.native_follow import NavigationIndex
 
             index = NavigationIndex(current().follow_index)
@@ -619,8 +624,17 @@ class NativeSession:
             return row
 
         def read(question, ledger):
+            again = None
+
             def direct(prompt):
-                pointers = self.rank(prompt, version=version, k=16)
+                nonlocal again
+                if again is not None:
+                    pointers = again(prompt)
+                elif strategy == "latent_follow" and gamma is not None:
+                    pointers, again = self.rank_with_followup(
+                        prompt, version=version, gamma=gamma, gate_weighted=gate_weighted, k=16)
+                else:
+                    pointers = self.rank(prompt, version=version, k=16)
                 snapshot = current().pin.payload
                 if any(p.unit_id not in snapshot.active_ids or snapshot.pointers[p.unit_id] != p for p in pointers):
                     raise RuntimeError("ranking does not match the active Atlas generation")
@@ -638,7 +652,8 @@ class NativeSession:
             if index is not None:
                 opened = follow_reserved(ledger, question, rank, navigate, validate=current)
             if not opened and strategy != "reserved":
-                opened = read_ranked(ledger, question, direct, validate=current)
+                opened = read_ranked(ledger, question, direct, validate=current,
+                                     follow=direct if strategy == "latent_follow" else None)
             current()
             return opened
 
