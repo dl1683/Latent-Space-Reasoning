@@ -101,6 +101,37 @@ files. The method cannot discover new candidates or adapt to their bytes.
 It uses a square matrix over the shortlist. See the
 [joint planning experiment](embedding_set_plan.py) for assumptions and results.
 
+## Choose again after a verified read
+
+Use `request.navigate` with a trusted local reader when the next choice
+depends on the actual evidence. The reader receives the question, all
+verified (pointer, bytes) pairs so far, and the remaining scheduled
+pointers in original order. Return one of those pointers or None to
+keep the next scheduled read. The first read is fixed and the last
+remaining pointer needs no selection. Use a separate reader state per
+request. A stateful reader can consume just the latest pair each time.
+
+```python
+from atlas.benchmarks.embedding_verified_navigation import selector
+
+# search is the same LocalSearch used to build the session.
+choose = selector(search, request, "repeat")
+ledger = OpenLedger(paths, 8, 3072)
+pending = request.navigate(ledger, choose, stream=True)
+first = next(pending, None)
+# Selection waits until the harness asks for another read.
+rest = tuple(pending)
+```
+
+Use a fresh ledger with the original limits. Keep it exclusive to the
+reader loop. The optional stop callback sees the updated verified prefix
+before another selection can run. Close the stream early to save the
+remaining reads. Completing the stream preserves the original set and
+byte cost. Selector compute and external calls must be accounted for
+separately. To reach sources outside the original set use request.record
+with replan instead. The example selector is a lexical control tested
+on UTF-8 text. It makes no model calls.
+
 ## Restart and refresh
 
 ```python

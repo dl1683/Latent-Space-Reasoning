@@ -76,6 +76,50 @@ class Request:
     def read(self, ledger, *, stream=False, stop=None):
         return self.preview.read(ledger, self.question, stream=stream, stop=stop)
 
+    def navigate(self, ledger, select, *, stream=False, stop=None):
+        """Select the next scheduled pointer after each verified read, keeping the lead."""
+        from atlas.benchmarks.verified_opens import read_ranked
+
+        if not callable(select) or (stop is not None and not callable(stop)):
+            raise TypeError("expected a selector and optional stopping rule")
+        validate = self.preview._validator(ledger)
+        report = self.describe()
+        scheduled = tuple(row[0] for row, meta in zip(self.preview._details, report["candidates"], strict=True)
+                          if meta["read"] is not None)
+        opened = ()
+
+        def usage():
+            return ledger.calls, ledger.verified, ledger.bytes_read, ledger.max_calls, ledger.max_bytes
+
+        def observe(pairs):
+            nonlocal opened
+            opened = pairs
+            if stop is None:
+                return False
+            before = usage()
+            done = stop(pairs)
+            if usage() != before:
+                raise RuntimeError("stopping rule changed the ledger")
+            return done
+
+        def rank(question):
+            pending = list(scheduled)
+            while pending:
+                index = 0
+                if opened and len(pending) > 1:
+                    before = usage()
+                    selected = select(question, opened, tuple(pending))
+                    validate()
+                    if before != usage():
+                        raise RuntimeError("selector changed the ledger")
+                    if selected is not None:
+                        if selected not in pending:
+                            raise ValueError("selector must choose a remaining scheduled pointer")
+                        index = pending.index(selected)
+                yield pending.pop(index)
+
+        return read_ranked(ledger, self.question, rank, stop=observe, stream=stream, validate=validate)
+
     def record(self, ledger, *, replan=None, stop=None):
         return self.preview.record(ledger, self.question, replan=replan, stop=stop)
 
