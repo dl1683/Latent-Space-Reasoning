@@ -192,7 +192,8 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
                              version: str, matched: Tensor, swapped: Tensor,
                              transition: Callable[[Tensor], Tensor], max_new_tokens: int,
                              reset: Tensor | None = None, stale: Tensor | None = None,
-                             without_prefix: bool = False) -> dict:
+                             without_prefix: bool = False,
+                             value_readout: tuple[object, int] | None = None) -> dict:
     """Run late questions against one frozen prefix with off, matched and foreign G.
 
     Offline only. Caller verifies snapshot custody, independent source assignment,
@@ -209,6 +210,13 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
     the same question suffixes. Only the chat header precedes each question,
     so off has no corpus input and matched/swapped have only their G slots.
     This changes positions and context. Compare within each condition first.
+
+    Optionally supply value_readout=(the current corpus ValueIndex, candidate
+    count). All arms use the same index before the first decode, including off.
+    The caller must pin that index to the same authorized corpus and donor.
+    Returned pointers and scores are candidates, not verified evidence. Empty
+    rankings stay empty; charge actual verified opens separately and compare
+    under identical byte/open budgets. Off still uses the corpus index.
     """
     if torch.is_inference_mode_enabled() or gated.training or reader.model.training:
         raise ValueError("use eval mode outside inference_mode for prepared memory")
@@ -221,6 +229,10 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
         raise ValueError("transition must be in eval mode")
     if not all(isinstance(s, str) and s.strip() for s in (version, *prompts, *prompts.values())):
         raise ValueError("expected nonempty version, case IDs and suffixes")
+    if value_readout is not None:
+        index, count = value_readout
+        if type(count) is not int or count < 1 or not callable(getattr(index, "score", None)):
+            raise ValueError("expected a value index and positive candidate count")
     if without_prefix:
         if reader.sink_prefix != CHAT_SINK_PREFIX:
             raise ValueError("the prefix-free diagnostic requires the chat header")
@@ -244,12 +256,14 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
     for name, slots in variants.items():
         memories[name] = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
     rows = {arm: [] for arm in memories}
+    readout_kw = {} if value_readout is None else {"_value_readout": value_readout}
     for case, prompt in prompts.items():
         if without_prefix:
             prompt = CHAT_SINK_PREFIX + prompt
         for arm, memory in memories.items():
             result = generate_from_bank(reader, bank, prompt, gated=gated, memory=memory,
-                                        transition=transition, latent_steps=2, max_new_tokens=max_new_tokens)
+                                        transition=transition, latent_steps=2, max_new_tokens=max_new_tokens,
+                                        **readout_kw)
             rows[arm].append(dict(result, case=case, version=version, status="generated",
                                   prefix_attached=not without_prefix))
     result = {"identical_slots": torch.equal(matched, swapped), **rows}
