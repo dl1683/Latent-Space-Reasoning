@@ -83,3 +83,36 @@ Qwen3-8B b968826d, NF4 double quantization, BF16 SDPA, thinking disabled,
 greedy decoding, 24 new tokens maximum. Deduplicate only byte-identical
 message lists (439 prompts). Sort by length, at most three per batch
 and 1050 padded input tokens. Pass predictions keyed like inputs to grade.
+
+## Answer results
+
+All exact answers also had complete evidence. Exact match uses
+embedding_selective.normalize. Of 64 questions per arm, the counts were
+
+| Method | Exact with full support | Two sources | Three sources |
+|---|---:|---:|---:|
+| Centered | 26 | 26 | 0 |
+| Forward | 30 | 30 | 0 |
+| Reverse | 27 | 27 | 0 |
+| Merged | 32 | 32 | 0 |
+| Weighted phrase routes | 26 | 26 | 0 |
+| Centered neighbors | 30 | 30 | 0 |
+| Native change | 28 | 28 | 0 |
+| Shuffled change | 25 | 23 | 2 |
+
+The merged direct view recovered six answers missed by centered search
+and lost none. The two views retrieved the same required evidence on
+every question. On the six gains their eight-passage sets shared five
+passages four times and seven twice. The two required passages occupied
+the same positions in five of those cases. The remaining passages and
+their order can affect the reader. This observation does not isolate a
+causal effect of any one distractor or show new evidence discovery.
+The reader frequently returned a depot when asked for a city. It never
+returned UNKNOWN despite the instruction, so exact answer evaluation
+must remain separate from evidence coverage.
+
+The 439 distinct prompts used 97013 unpadded input tokens. Summed
+batch times including tokenization, generation and decoding were
+85.27 seconds. The generation loop took approximately 936 seconds
+including thermal checks and cooldown. Peak allocated GPU memory was
+6096 MiB. No inference speed advantage is claimed.

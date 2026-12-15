@@ -1,4 +1,29 @@
-"""Matched causal context intervention. Purely synthetic, no retrieval labels used in capture."""
+"""Matched causal context intervention. Synthetic, no retrieval labels in capture.
+
+Frozen at 0b744206. Run capture_intervention with the same tokenizer
+and eval model as embedding_shipping_capture. The callback maps one
+flat sequence of IDs to final hidden states [length, 4096] as a CPU
+float32 array. All-ones attention mask, no KV cache. Pass outputs to
+assess. Shape is [world, hop, match, metric]. Match 0 is unrelated,
+1 related. Metric 0 is L2 change, 1 signed projection. Each subject's
+value change is projected on the other subject's upstream contrast.
+
+Observed on Qwen3-VL-Embedding-8B 2c4565515e, NF4 double, BF16 SDPA.
+The 48 forwards took 7.71 s including device transfers, excluding
+cooldown. Peak allocated GPU memory 5056 MiB. Minimum first endpoint
+cosine 0.999669 and minimum repeat cosine 0.9999998.
+
+    Mean over eight worlds    unrelated  related   difference   positive
+    Direct L2                  .19975    .26442      .06468        8/8
+    Direct projection          .17715    .24361      .06647        8/8
+    Indirect L2                .18503    .19397      .00894        5/8
+    Indirect projection        .16623    .17447      .00824        5/8
+
+There is a substantial shift even for unrelated records. The additional
+direct effect is consistent across these templates, with a repeated
+subject token. The indirect effect varies in sign. These results cannot
+establish semantic reasoning, reliable fact decoding, or retrieval gains.
+"""
 from hashlib import sha256
 from itertools import product
 import json
