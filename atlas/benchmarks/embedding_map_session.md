@@ -614,8 +614,9 @@ share the evaluation's scoring rule, first two reads and caps.
 `reader.row_bytes` counts only the two retained float32 token tables.
 The donor, pooled map, search, pointer metadata and temporaries cost extra.
 Tests with the pinned tokenizer and explicit arrays check reuse, replay
-parity, stale-state rejection and controlled choice changes. Quality
-requires the independent joint versus isolated development comparison.
+parity, stale-state rejection and controlled choice changes. The
+[live comparison](#live-joint-versus-isolated-8b-results) rejected
+automatic promotion for this reader.
 
 ### Fresh development comparison for independent review
 
@@ -677,7 +678,7 @@ audited whole-bank forwards. That totals 430 guarded forwards. The longest
 question used 58 tokens. At float32 the two joint content tables together
 would occupy 35127296 to 72417280 bytes per bank. This excludes isolated
 controls, independent rows, model weights, temporary buffers and indexes.
-These are input-derived sizes. GPU peak and quality remain unmeasured.
+These are input-derived sizes. See the live results below for GPU peaks.
 The driver checks the loaded model's declared snapshot path and quantization
 settings. The caller loads trusted files and enforces resource limits.
 
@@ -699,6 +700,90 @@ joint fails to beat isolated or repeated coverage fails to beat once
 and linked on the primary endpoint. A tie on saturated cases is
 inconclusive. These are small development panels, with two correlated
 questions per corpus. This protocol does not authorize a model launch.
+
+### Live joint versus isolated 8B results
+
+**Reject automatic MaxSim promotion.** The pinned public TRAIN run
+at 06fb6465 completed all 16 banks on December 15, 2026. The four-source
+group had two opportunities to improve over the linked plan. Joint
+recovered neither and lost four completed sets across four different
+banks. The two-source group had no room to improve at four calls after
+the shared first two reads. Retain global search and linked candidates.
+
+Each group has eight banks of two questions. Columns give supporting
+sentences at 3 calls / 1536 bytes, complete questions at 4 calls / 2048
+bytes, then sentences and bytes at four calls. Other bytes are outside
+annotated sources. All intervals were opened and hash verified.
+
+| Four sources, direct links | Sent /65 | Complete /16 | Sent /65 | Bytes | Other |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original and linked | 37 | 6 | 52 | 25742 | 2837 |
+| Unpaired heading | 38 | 6 | 52 | 25479 | 2768 |
+| Independent repeat | 33 | 1 | 47 | 25568 | 5009 |
+| Isolated static | 31 | 0 | 46 | 25647 | 5541 |
+| Isolated once | 33 | 1 | 47 | 25015 | 4456 |
+| Isolated repeat | 33 | 1 | 47 | 25568 | 5009 |
+| Joint static | 32 | 1 | 46 | 24650 | 4889 |
+| Joint once | 33 | 1 | 48 | 24930 | 4382 |
+| Joint repeat | 34 | 2 | 49 | 25414 | 4762 |
+| Joint forward | 32 | 1 | 47 | 25201 | 4817 |
+| Joint reverse | 31 | 0 | 45 | 25033 | 5565 |
+| Shifted joint | 28 | 1 | 43 | 24527 | 5093 |
+| Free suffix joint | 34 | 0 | 39 | 24801 | 6453 |
+| Free suffix isolated | 33 | 0 | 40 | 25266 | 6384 |
+
+| Two sources, no direct links | Sent /32 | Complete /16 | Sent /32 | Bytes | Other |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original and linked | 29 | 15 | 31 | 20672 | 8788 |
+| Unpaired heading | 28 | 15 | 31 | 21659 | 9775 |
+| Independent repeat | 30 | 15 | 31 | 22672 | 10788 |
+| Isolated static | 29 | 15 | 31 | 21908 | 10024 |
+| Isolated once | 30 | 15 | 31 | 22699 | 10815 |
+| Isolated repeat | 30 | 15 | 31 | 22672 | 10788 |
+| Joint static | 28 | 15 | 31 | 21907 | 10023 |
+| Joint once | 30 | 15 | 31 | 22310 | 10093 |
+| Joint repeat | 30 | 15 | 31 | 22346 | 10462 |
+| Joint forward | 30 | 15 | 31 | 21405 | 9521 |
+| Joint reverse | 28 | 15 | 31 | 21269 | 9385 |
+| Shifted joint | 26 | 14 | 30 | 21801 | 10392 |
+| Free suffix joint | 30 | 15 | 31 | 20992 | 8775 |
+| Free suffix isolated | 30 | 15 | 31 | 22344 | 10460 |
+
+Both isolated orders matched the isolated repeat totals in each group.
+Joint repeat versus isolated repeat at four calls won one and lost zero
+in the first group, all tied in the second. The first group's only
+repeat over once interaction was +1 in bank 3. Neither individual
+order beat its matched isolated control. Joint forward and reverse
+traces differed on 10/16 and 13/16 questions respectively. At three
+calls the two-source gain over linked was also achieved independently.
+With eight banks per group, one-bank differences are weak evidence.
+
+The [reviewer's coverage concern](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7747578456)
+remains possible. A contextual score can come from another source.
+However, static joint already lost five sets net against linked on
+four-source questions. Updating coverage gained one over static with
+no losses. The aggregate failure precedes that update. The run retained
+traces and diagnostics only, so an isolated-anchor counterfactual would
+require new captures. Do not retune on these banks.
+
+[Per-bank measurements](native_facet_measurements.csv) repeat resource
+fields at both read caps. Count each bank once. Banks 1–8 are four-source.
+Paired deltas use sentences at three calls and complete sets at four.
+Across accepted runs, 430 forwards took 1500.67 seconds including pacing
+and evaluation, excluding load, retries, preflight and between-bank waits.
+Peak PyTorch allocation was 5522939392 bytes, reservation 5693767680
+bytes and peak sampled device use 5606 MiB. Both boundary drifts were
+zero throughout (limit 0.001). Worst sampled SDPA error was 0.003951
+(limit 0.05). The sampled checks cannot prove absence of all leakage.
+
+An initial attempt tripped the 70 C cutoff on bank 1. Pauses every
+three layers on long passes allowed banks 1 and 2 to finish. Bank 3
+then exceeded the 120-second burst deadline during cooling. Discarded
+both incomplete attempts. For banks 3–16, paused after every layer on
+long passes and split the work into three separately guarded bursts
+with cooling and readmission between them. Kept the same thresholds,
+weights, masks, positions, inputs and scoring. Accepted peaks were
+59–68 C. These times measure the guarded pilot, not serving latency.
 
 ### Can one promotion change the result?
 
