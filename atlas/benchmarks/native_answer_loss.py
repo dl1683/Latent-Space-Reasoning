@@ -549,7 +549,8 @@ def _check_binding_targets(targets, rows, cols):
                 raise ValueError("crossed evidence targets must balance within each row and column")
 
 
-def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, evaluate=False, banks=None):
+def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, evaluate=False, banks=None,
+                   assignment_only=False):
     """Share immutable prefill work across independent endpoint permutations."""
     from torch.utils.checkpoint import checkpoint
 
@@ -596,6 +597,8 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
         if len({endpoints[side, i].numpy().tobytes() for i in range(size)}) != size:
             raise ValueError("each endpoint intervention must change tokens")
     _check_binding_targets(targets, rows, cols)
+    if assignment_only:
+        targets = _assignment_targets(targets)
     if evaluate and any(len(pos) != 1 for labels in targets for pos, _ in labels):
         raise ValueError("top-one binding evaluation requires one target pointer per question")
 
@@ -632,9 +635,21 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
     return cases, table, targets, roots, len(reference)
 
 
-def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid, *, banks=None):
+def _assignment_targets(targets):
+    """Limit supervision to destinations that really exchange roles across worlds.
+
+    The balanced grid has already established identical judged pools within
+    each question. No positives from unrelated questions enter the loss.
+    """
+    if any(len(pos) != 1 for labels in targets for pos, _ in labels):
+        raise ValueError("assignment-only fitting requires one target pointer per question")
+    choices = [frozenset().union(*(pos for pos, _ in cells)) for cells in zip(*targets, strict=True)]
+    return [[(pos, neg & pool) for (pos, neg), pool in zip(labels, choices, strict=True)] for labels in targets]
+
+
+def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid, *, banks=None, assignment_only=False):
     cases, table, targets, roots, windows = _binding_graph(
-        reader, gated, params, worlds, limit, corpus_limit, grid, banks=banks)
+        reader, gated, params, worlds, limit, corpus_limit, grid, banks=banks, assignment_only=assignment_only)
     base = worlds[0][1]
     rows, cols = grid
     batches = [_PointerBatch(cases, tuple(table.supervise(pos, negatives=neg, temperature=base.temperature,
@@ -860,7 +875,7 @@ class MatchedWorldFit:
 
     def binding_step(self, worlds: Sequence[tuple[Sequence[str], EvidencePlan]], *,
                      max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None,
-                     grid: tuple[int, int] = (2, 2), replay_bytes: int = 0) -> dict:
+                     grid: tuple[int, int] = (2, 2), replay_bytes: int = 0, assignment_only: bool = False) -> dict:
         """Train on authorized counterfactual corpora, never on crossover probes.
 
         Supply worlds in row-major order. Rows change the first window and
@@ -873,14 +888,23 @@ class MatchedWorldFit:
         Optional replay_bytes retains frozen CPU banks for checkpoint
         backward within this step only, once per distinct endpoint or
         shared interior window. Zero retains none.
+
+        For a separate fit, assignment_only=True ranks each target against
+        just the other destinations assigned to that question across the
+        balanced grid. Both arms keep the full centered table. Evaluate
+        against every pointer with check_binding_transfer. Loss scales
+        differ from full-pool fitting and cannot be compared directly.
         """
+        if type(assignment_only) is not bool:
+            raise ValueError("assignment_only must be boolean")
         banks = _ReplayBanks(replay_bytes)
         if replay_bytes and torch.device(self.reader.device).type != "cpu":
             raise ValueError("replay retention requires a CPU reader")
 
         def prepare():
             batches, roots, writes = _binding_worlds(
-                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens, grid, banks=banks)
+                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens, grid,
+                banks=banks, assignment_only=assignment_only)
             joint = partial(_backward_answers, self.reader, self.gated, batches, roots, self.params.transition)
             return batches, joint, writes
 
@@ -888,7 +912,8 @@ class MatchedWorldFit:
             result = self._paired_step(prepare, max_grad_norm)
         finally:
             banks.saved.clear()
-        return dict(result, objective="pointer_binding", writer_prefill=banks.cost)
+        return dict(result, objective="assignment_only" if assignment_only else "pointer_binding",
+                    writer_prefill=banks.cost)
 
     def _fit_windows(self, documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
                      pack_documents, evidence, max_grad_norm, replay_bytes, *, pointer_only):

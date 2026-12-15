@@ -2,10 +2,24 @@ from collections import Counter, defaultdict
 
 import pytest
 
+from atlas.benchmarks.native_answer_loss import _assignment_targets, _check_binding_targets
 from atlas.benchmarks.native_binding_panels import (
     _articles, _assignments, crossed_binding_orders, score_binding_orders,
 )
 from atlas.engine import Atlas
+
+
+def test_assignment_only_uses_each_questions_own_alternatives():
+    pool = frozenset("abcde")
+    targets = [[(frozenset(p), pool - {p}) for p in row] for row in ("ac", "bd", "bd", "ac")]
+    _check_binding_targets(targets, 2, 2)
+    focused = _assignment_targets(targets)
+    for cell, original in zip(focused, targets, strict=True):
+        for (pos, neg), (before, _), pair in zip(cell, original, ("ab", "cd"), strict=True):
+            assert pos == before and neg == set(pair) - pos
+    assert targets[0][0][1] == frozenset("bcde")
+    with pytest.raises(ValueError, match="one target"):
+        _assignment_targets([[(frozenset("ab"), frozenset("cd"))]])
 
 
 def test_distinct_article_sources_exclude_redactions_and_normalized_overlap():

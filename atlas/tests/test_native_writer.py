@@ -420,6 +420,10 @@ class NativeWriterTests(unittest.TestCase):
         self._check_recurrent_fit(pointer_only=True, crossed=True)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_binding_assignment_only_retains_table_and_reaches_writer(self):
+        self._check_recurrent_fit(pointer_only=True, crossed=True, assignment_only=True)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_three_way_bindings_hold_prompts_and_destination_table_fixed(self):
         from itertools import permutations
         from atlas.benchmarks.native_value_index import EvidencePlan
@@ -557,7 +561,7 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(case["flips"]["last"]["both_correct"]["matched_pause"], 0)
         self.assertEqual(case["flips"]["last"]["both_correct"]["matched"], 36)
 
-    def _check_recurrent_fit(self, pointer_only, crossed=False):
+    def _check_recurrent_fit(self, pointer_only, crossed=False, assignment_only=False):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
         from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
@@ -567,10 +571,13 @@ class NativeWriterTests(unittest.TestCase):
         reader.model.parameters.return_value = ()
         docs, _, _ = public_inputs(tok)
         names = ["goal.txt", "readme.txt"]
+        if assignment_only:
+            docs.append("An unrelated article.")
+            names.append("other.txt")
         atlas = Atlas()
         atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
         pointers = tuple(atlas.snapshot.pointers)
-        goal, readme = [[p for p in pointers if p.source_id == n] for n in names]
+        goal, readme = [[p for p in pointers if p.source_id == n] for n in names[:2]]
         plan = EvidencePlan(names, pointers, {"Which call?": (readme, goal)}, .1, 1.)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(73)
@@ -678,6 +685,9 @@ class NativeWriterTests(unittest.TestCase):
                     original = ValueIndex.supervise
                     def track(table, *args, **kwargs):
                         tables.append(table)
+                        if assignment_only:
+                            self.assertGreater(len(table.pointers), 2)
+                            self.assertEqual(set(args[0]) | set(kwargs["negatives"]), {goal[0], readme[0]})
                         return original(table, *args, **kwargs)
                     worlds = []
                     for i in range(2):
@@ -685,10 +695,14 @@ class NativeWriterTests(unittest.TestCase):
                             documents = [("red", "blue")[i], " north" * 100, *docs,
                                          " south" * 100, ("day", "night")[j]]
                             labels = {"Which call?": (goal, readme) if i != j else (readme, goal)}
+                            if assignment_only:
+                                target = goal[0] if i != j else readme[0]
+                                labels = {"Which call?": ((target,), set(pointers) - {target})}
                             worlds.append((documents, plan._replace(
                                 names=("first", "north", *names, "south", "last"), labels=labels)))
                     def run(rows):
-                        return fit.binding_step(rows, max_total_tokens=128, max_corpus_tokens=1024)
+                        return fit.binding_step(rows, max_total_tokens=128, max_corpus_tokens=1024,
+                                                assignment_only=assignment_only)
                     with self.assertRaisesRegex(ValueError, "crossed evidence"):
                         run([(d, worlds[0][1]) for d, _ in worlds])
                     with self.assertRaisesRegex(ValueError, "opposite intervention"):
@@ -696,7 +710,7 @@ class NativeWriterTests(unittest.TestCase):
                     self.assertFalse(windows)
                     with patch.object(ValueIndex, "supervise", track):
                         report = run(worlds)
-                    self.assertEqual(report["objective"], "pointer_binding")
+                    self.assertEqual(report["objective"], "assignment_only" if assignment_only else "pointer_binding")
                     self.assertEqual(report["questions"], 4)
                     self.assertEqual(len(tables), 4)
                     self.assertTrue(all(t is tables[0] for t in tables))
@@ -736,7 +750,7 @@ class NativeWriterTests(unittest.TestCase):
                 with patch.object(native, "write_world", write):
                     if crossed:
                         cached = fit.binding_step(worlds, max_total_tokens=128, max_corpus_tokens=1024,
-                                                  replay_bytes=budget)
+                                                  replay_bytes=budget, assignment_only=assignment_only)
                     else:
                         cached = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512,
                                                   replay_bytes=budget)
@@ -758,7 +772,8 @@ class NativeWriterTests(unittest.TestCase):
             with patch.object(native, "_ReplayBanks", return_value=retained), \
                     patch.object(native, "write_world", write), self.assertRaisesRegex(RuntimeError, "interrupted"):
                 if crossed:
-                    fit.binding_step(worlds, max_total_tokens=128, max_corpus_tokens=1024, replay_bytes=cap)
+                    fit.binding_step(worlds, max_total_tokens=128, max_corpus_tokens=1024, replay_bytes=cap,
+                                     assignment_only=assignment_only)
                 else:
                     fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512, replay_bytes=cap)
             self.assertGreater(retained.cost["retained_bytes"], 0)
