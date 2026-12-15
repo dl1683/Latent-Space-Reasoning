@@ -78,6 +78,21 @@ def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monke
         assert wins - losses == both["all_complete"] - arms["centered_both"]["all_complete"]
 
 
+def test_bridge_postings_keep_exact_tokens_and_large_span_ids():
+    from atlas.benchmarks.embedding_bridge import _Postings, _key
+
+    keys = [("a", "b"), ("a b",), ("a\0b",), ("港", "bay")]
+    for count in (65536, 65537):
+        entries = {_key(key): [i, count - 1] for i, key in enumerate(keys)}
+        entries[_key(("once",))] = [0]
+        index = _Postings(entries, count)
+        for i, key in enumerate(keys):
+            assert index.get(key).tolist() == [i, count - 1]
+        for key in (("a",), ("once",), ("港", "bay", "town")):
+            assert index.get(key) is None
+    assert _Postings({}, 1).get(("missing",)) is None
+
+
 def test_mixed_bridge_uses_two_verified_leads_and_respects_budget(tmp_path):
     from unittest.mock import Mock
     import torch

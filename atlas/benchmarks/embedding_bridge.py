@@ -5,6 +5,8 @@ The private in-memory phrase index is additional to the embedding snapshot.
 Rebuild it on edits. The reader accepts no gold labels or source text beyond
 what it verifies through its ledger.
 """
+from array import array
+from bisect import bisect_left
 from collections import defaultdict
 from hashlib import sha256
 from itertools import zip_longest
@@ -20,6 +22,37 @@ def _phrases(text):
     words = tokenize_generic(text)
     return {tuple(words[i:i + width]) for width in (1, 2, 3)
             for i in range(len(words) - width + 1)}
+
+
+def _key(phrase):
+    # 0xff cannot occur inside a UTF-8 token, including one containing NUL.
+    return b"\xff".join(word.encode() for word in phrase)
+
+
+class _Postings:
+    """Exact sorted keys and contiguous posting lists, without per-key arrays."""
+
+    def __init__(self, postings, count):
+        entries = sorted((key, ids) for key, ids in postings.items() if len(ids) > 1)
+        self.keys = b"".join(key for key, _ in entries)
+        self.starts = array("Q", [0])
+        self.offsets = array("Q", [0])
+        for key, ids in entries:
+            self.starts.append(self.starts[-1] + len(key))
+            self.offsets.append(self.offsets[-1] + len(ids))
+        dtype = np.uint16 if count <= 65536 else np.intp
+        self.ids = np.fromiter((i for _, ids in entries for i in ids), dtype=dtype, count=self.offsets[-1])
+
+    def _at(self, i):
+        return self.keys[self.starts[i]:self.starts[i + 1]]
+
+    def get(self, phrase):
+        key = _key(phrase)
+        n = len(self.starts) - 1
+        i = bisect_left(range(n), key, key=self._at)
+        if i == n or self._at(i) != key:
+            return None
+        return self.ids[self.offsets[i]:self.offsets[i + 1]]
 
 
 class BridgeIndex:
@@ -39,9 +72,9 @@ class BridgeIndex:
             if sha256(raw).hexdigest() != p.sha256:
                 raise ValueError("bridge source changed")
             for phrase in _phrases(raw.decode()):
-                postings[phrase].append(i)
+                postings[_key(phrase)].append(i)
         # Singletons cannot connect a verified lead to an unopened span.
-        self._postings = {g: np.asarray(ids, dtype=np.int32) for g, ids in postings.items() if len(ids) > 1}
+        self._postings = _Postings(postings, len(self._positions))
         rank._binding.validate()
 
     def _candidate(self, question, opened, policy):
