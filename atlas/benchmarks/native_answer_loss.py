@@ -344,6 +344,42 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
     return WorldBatch(bank, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
 
 
+def prepare_evidence_batches(reader: NativeKvReader, documents: Sequence[str],
+                             examples: Sequence[tuple[str, str]], evidence: EvidencePlan, *,
+                             eos_id: int, max_total_tokens: int) -> tuple[WorldBatch, WorldBatch]:
+    """Build paired (full text, exact prefix) batches for optional evidence training.
+
+    Use plain (question, answer) pairs as in recurrent_gradients. Both arms
+    receive identical frozen span objectives from one query-blind prefill.
+    The full-text arm replays the corpus and has no KV bank. It still uses
+    the corpus table for supervision. Keep prepare_world_batch for plain
+    answer-only baselines. Reserve room for writer seeds separately.
+    """
+    if (reader.sink_prefix != CHAT_SINK_PREFIX or not examples or not documents
+            or isinstance(documents, str) or eos_id not in reader.stop_ids
+            or torch.is_inference_mode_enabled()):
+        raise ValueError("expected chat documents, labeled examples and a stop ID outside inference mode")
+    docs = tuple(documents)
+    pairs = [(_question_suffix(q), a) for q, a in examples]
+    prefix = reader.strict_exact_prefix_ids(docs, max_total_tokens=max_total_tokens)
+    cases = _aligned_cases(reader, pairs, reader.sink_prefix + serialize_exact_prefix_units(docs),
+                           prefix, eos_id, max_total_tokens, raw=True)
+    builder, labels = evidence.prepare(reader, prefix, docs, [q for q, _ in examples])
+    bank = reader._prefill_cpu_ids(prefix)
+    with torch.no_grad():
+        builder.append(bank)
+        objectives = _finish_evidence(builder, labels, evidence)
+    raw = [(prompt.to(reader.device), y.to(reader.device)) for prompt, y in cases]
+    cached = [(prompt[:, prefix.shape[1]:].clone(), y.clone()) for prompt, y in raw]
+    return WorldBatch(None, raw, objectives), WorldBatch(bank, cached, objectives)
+
+
+def _finish_evidence(builder, labels, plan):
+    index = builder.finish()
+    return tuple(index.supervise(pos, negatives=neg, temperature=plan.temperature, weight=plan.weight)
+                 for pos, neg in labels)
+
+
 def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw):
     cases = []
 
@@ -416,11 +452,9 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
         state = checkpoint(write, window, state, seeds, use_reentrant=False)
     if builder is not None:
-        index = builder.finish()
+        evidence = _finish_evidence(builder, labels, evidence)
         # Backward replays write() in reverse. Never append replayed windows.
         builder = None
-        evidence = [index.supervise(pos, negatives=neg, temperature=evidence.temperature,
-                                    weight=evidence.weight) for pos, neg in labels]
     batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases], evidence)
     return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
 
@@ -467,6 +501,11 @@ def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,
         raise ValueError("parity requires eval mode")
     if raw.bank is not None or cached.bank is None or not raw.cases or len(raw.cases) != len(cached.cases):
         raise ValueError("expected paired full replay and cached cases")
+    if raw.evidence is not None or cached.evidence is not None:
+        if (raw.evidence is None or cached.evidence is None
+                or len(raw.evidence) != len(raw.cases) or len(cached.evidence) != len(cached.cases)
+                or any(a is not b for a, b in zip(raw.evidence, cached.evidence))):
+            raise ValueError("expected identical evidence objectives for paired questions")
     params = {"transition." + k: p for k, p in transition.named_parameters() if p.requires_grad}
     if not params:
         raise ValueError("expected a differentiable transition")

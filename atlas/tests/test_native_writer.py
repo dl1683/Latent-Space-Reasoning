@@ -173,6 +173,70 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(report["foreign_control"]["source_ids_sha256"], sha256(b"c\nd").hexdigest())
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_exact_evidence_shares_one_corpus_table_across_paired_controls(self):
+        from atlas.benchmarks.native_world_check import public_inputs
+        from atlas.benchmarks.native_value_index import EvidencePlan
+        from atlas.engine import Atlas
+        from transformers.cache_utils import DynamicCache
+
+        reader, tok = self._recording_reader()
+        docs, _, _ = public_inputs(tok)
+        names = ("goal.txt", "readme.txt")
+        atlas = Atlas()
+        atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
+        pointers = tuple(atlas.snapshot.pointers)
+        a, b = [[p for p in pointers if p.source_id == n] for n in names]
+        examples = [("Which call?", "orient"), ("Which command?", "maintain")]
+        plan = EvidencePlan(names, pointers, {"Which call?": (a, b), "Which command?": (b, a)}, .1, 1.)
+
+        def prefill(ids):
+            with torch.inference_mode():
+                v = torch.sin(ids.float().view(1, 1, -1, 1) * torch.linspace(.001, .01, 128))
+                v = v.expand(36, 8, -1, -1)
+                return v, v, ids.shape[1]
+
+        reader._prefill_cpu_ids = Mock(side_effect=prefill)
+        opts = dict(eos_id=tok.eos_token_id, max_total_tokens=512)
+        with self.assertRaisesRegex(ValueError, "pointer does not match"):
+            native.prepare_evidence_batches(reader, docs[::-1], examples, plan, **opts)
+        reader._prefill_cpu_ids.assert_not_called()
+        raw, cached = native.prepare_evidence_batches(reader, docs, examples, plan, **opts)
+        reader._prefill_cpu_ids.assert_called_once()
+        prefix = reader._prefill_cpu_ids.call_args.args[0]
+        self.assertTrue(torch.equal(prefix, reader.strict_exact_prefix_ids(docs, max_total_tokens=512)))
+        self.assertIsNone(raw.bank)
+        self.assertIs(raw.evidence, cached.evidence)
+        for (full, target), (suffix, labels) in zip(raw.cases, cached.cases):
+            self.assertTrue(torch.equal(full, torch.cat((prefix, suffix), 1)))
+            self.assertTrue(torch.equal(target, labels))
+
+        # Keep answer logits constant to isolate the pointer gradient.
+        embed = Mock(num_embeddings=151936)
+        embed.side_effect = lambda ids: ids.float()[:, :, None].expand(-1, -1, 4096)
+        reader.model.get_input_embeddings.return_value = embed
+        reader.model.lm_head.side_effect = lambda h: torch.zeros(1, h.shape[1], 151936)
+
+        def record(*, inputs_embeds, past_key_values, **kwargs):
+            cache = DynamicCache() if past_key_values is None else past_key_values
+            v = inputs_embeds[:, :, :1024].reshape(1, -1, 8, 128).transpose(1, 2)
+            for layer in (0, 35):
+                cache.update(v, v, layer)
+            return SimpleNamespace(past_key_values=cache, last_hidden_state=inputs_embeds)
+
+        self.gated.trunk_forward.side_effect = record
+        transition = torch.nn.LayerNorm(4096).eval()
+        with torch.no_grad():
+            transition.bias.copy_(torch.linspace(-1., 1., 4096))
+        def compare(other):
+            return native.check_reader_parity(reader, self.gated, raw, other, transition,
+                                              logits_tol=(0., 0.), grad_tol=(0., 0.))
+        with self.assertRaisesRegex(ValueError, "identical evidence"):
+            compare(cached._replace(evidence=cached.evidence[::-1]))
+        self.gated.trunk_forward.assert_not_called()
+        self.assertEqual(compare(cached)["cases"], 2)
+        reader._prefill_cpu_ids.assert_called_once()
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_evidence_reuses_forward_windows_only(self):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
