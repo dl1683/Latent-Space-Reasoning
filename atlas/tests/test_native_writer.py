@@ -279,8 +279,10 @@ class NativeWriterTests(unittest.TestCase):
         for transform, error, tol in ((lambda x: x + .01, "pointer scores", 0.),
                                       (lambda x: -x, "ordered pointer", 2.)):
             calls = []
-            def perturb(*args):
-                values = original(*args)
+            def perturb(*args, **kwargs):
+                values = original(*args, **kwargs)
+                if kwargs.get("selection") is not None:
+                    return values  # Perturb only the full serving comparison.
                 calls.append(1)
                 return transform(values) if len(calls) == 2 else values
             with patch.object(ValueIndex, "_scores", perturb), self.assertRaisesRegex(AssertionError, error):
@@ -1906,14 +1908,29 @@ class NativeWriterTests(unittest.TestCase):
         v = rows[42].reshape(1, 8, 1, 128).repeat(1, 1, 2, 1).requires_grad_()
         cache = {35: (None, v)}
         self.assertEqual(index.score(cache, 36, 2, 1)[0], (42,))
+        self.assertNotIn("_positions", vars(index))
         objective = index.supervise([7, 99], negatives=[8, 20], temperature=.1, weight=1.)
-        actual = objective(cache, 36, 2)
+        with patch.object(index, "_scores", wraps=index._scores) as scoring:
+            actual = objective(cache, 36, 2)
+            scoring.assert_called_once()
+            self.assertEqual(scoring.call_args.kwargs["selection"].tolist(), [7, 99, 8, 20])
+        captured = []
+        replayed = objective(cache, 36, 2, _capture=lambda table, s: captured.append((table, s)))
+        self.assertEqual(len(captured), 1)
+        table, full = captured[0]
+        self.assertIs(table, index)
+        self.assertFalse(full.requires_grad)
+        self.assertEqual(full.shape, (len(rows),))
+        self.assertEqual(full.argmax().item(), 42)
+        torch.testing.assert_close(actual, replayed)
         query = v[0].mean(1).flatten() - rows.mean(0)
         scores = torch.nn.functional.cosine_similarity(rows - rows.mean(0), query[None], dim=1)
         expected = torch.stack([-torch.log_softmax(scores[[i, 8, 20]] / .1, dim=0)[0]
                                 for i in (7, 99)]).mean()
         torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(torch.autograd.grad(actual, v)[0], torch.autograd.grad(expected, v)[0])
+        reference = torch.autograd.grad(expected, v)[0]
+        for loss in (actual, replayed):
+            torch.testing.assert_close(torch.autograd.grad(loss, v)[0], reference)
         for bad in ([], [7], [20, -1]):
             with self.assertRaises(ValueError):
                 index.supervise([7, 99], negatives=bad, temperature=.1, weight=1.)

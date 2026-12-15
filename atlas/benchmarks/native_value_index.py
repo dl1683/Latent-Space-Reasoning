@@ -5,7 +5,7 @@ transform. Compare span means with the last two private query rows in that
 same space. This is a similarity hypothesis, not attention attribution.
 """
 from bisect import bisect_left, bisect_right
-from functools import partial
+from functools import cached_property, partial
 from hashlib import sha256
 import math
 from time import perf_counter
@@ -231,15 +231,24 @@ class ValueIndex:
         order = torch.argsort(scores, descending=True, stable=True)[:k]
         return tuple(self.pointers[i] for i in order.tolist()), tuple(scores[order].tolist())
 
-    def _scores(self, cache, layers, length):
+    def _scores(self, cache, layers, length, *, selection=None):
         values = _extract_cache_layer_kv(cache, layers - 1)[1]
         if length < 2 or values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
             raise RuntimeError("unexpected private query cache layout")
         query = values[0, :, -2:].float().mean(1).flatten() - self.center
-        scores = self.rows @ normalize(query, dim=0)
+        rows = self.rows if selection is None else self.rows.index_select(0, selection)
+        scores = rows @ normalize(query, dim=0)
         if not torch.isfinite(scores).all():
             raise ValueError("nonfinite query values")
         return scores
+
+    @cached_property
+    def _positions(self):
+        # Only supervision needs a reverse lookup. Keep serving sessions lean.
+        positions = {p: i for i, p in enumerate(self.pointers)}
+        if len(positions) != len(self.pointers):
+            raise ValueError("duplicate pointers in evidence index")
+        return positions
 
     def supervise(self, positives, *, temperature, weight, negatives=None):
         """Bind one question's complete set of required pointers for offline training.
@@ -254,33 +263,39 @@ class ValueIndex:
             raise ValueError("expected frozen value rows created outside inference mode")
         _check_scale(temperature, weight)
         required = set(positives)
-        indices = [i for i, p in enumerate(self.pointers) if p in required]
-        if (not required or len(indices) != len(required) or len(indices) == len(self.pointers)
-                or {self.pointers[i] for i in indices} != required):
+        positions = self._positions
+        if not required or len(required) == len(self.pointers) or any(p not in positions for p in required):
             raise ValueError("expected known positive pointers and at least one negative")
-        judged = None
+        indices = sorted(positions[p] for p in required)
+        selection = None
         if negatives is not None:
             pool = set(negatives)
-            judged = [i for i, p in enumerate(self.pointers) if p in pool]
-            if (not pool or pool & required or len(judged) != len(pool)
-                    or {self.pointers[i] for i in judged} != pool):
+            if not pool or pool & required or any(p not in positions for p in pool):
                 raise ValueError("expected known negative pointers disjoint from positives")
+            # Keep only row IDs per question. The center still uses the whole
+            # corpus, and both fitted arms draw from the same frozen table.
+            judged = sorted(positions[p] for p in pool)
+            selection = torch.tensor(indices + judged, dtype=torch.long, device=self.rows.device)
 
         def loss(cache, layers, length, *, _capture=None):
-            scores = self._scores(cache, layers, length)
+            scores = self._scores(cache, layers, length, selection=selection)
             if not scores.requires_grad:
                 raise RuntimeError("feedback values detached from the training graph")
             if _capture is not None:
-                _capture(self, scores.detach())
+                # Parity checks always compare the full serving ranking, while
+                # exercising the same loss and backward path as ordinary fitting.
+                with torch.no_grad():
+                    _capture(self, scores.detach() if selection is None else self._scores(cache, layers, length))
             logits = scores.float() / temperature
             # Rank every positive against the same negatives. Required
             # passages never compete with one another for probability mass.
-            if judged is None:
+            if selection is None:
                 competitors = logits.clone()
                 competitors[indices] = -torch.inf
+                positives = logits[indices]
             else:
-                competitors = logits[judged]
-            cost = torch.nn.functional.softplus(competitors.logsumexp(0) - logits[indices]).mean()
+                positives, competitors = logits[:len(indices)], logits[len(indices):]
+            cost = torch.nn.functional.softplus(competitors.logsumexp(0) - positives).mean()
             if not torch.isfinite(cost * weight):
                 raise FloatingPointError("nonfinite pointer loss")
             return cost * weight
