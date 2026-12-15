@@ -117,6 +117,30 @@ def bind_follow(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     return follow
 
 
+def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
+    """Compile a public corpus once. Return a byte-bounded shortlist function.
+
+    Call navigate(question, max_bytes=...) for span scores and cross-source
+    suggestions. Use linked=False to omit suggestions, method="region" for
+    neighboring context or "bm25" for exact words. The cap charges full pointer
+    lengths, including overlaps. No evidence is opened. Verify before citing.
+    """
+    from atlas.benchmarks.native_follow import NavigationIndex
+
+    binding, _ = _verified_sources(atlas, index_dir, sources, True)
+    index = NavigationIndex(binding.follow_index)
+    binding = binding._replace(follow_index=None)
+    binding.validate()
+
+    def navigate(question: str, *, max_bytes: int, method: str = "local", linked: bool = True):
+        binding.validate()
+        result = index.shortlist(question, max_bytes, method, linked)
+        binding.validate()
+        return result
+
+    return navigate
+
+
 class _Corpus(NamedTuple):
     version: str
     bank: tuple[torch.Tensor, torch.Tensor, int] | None

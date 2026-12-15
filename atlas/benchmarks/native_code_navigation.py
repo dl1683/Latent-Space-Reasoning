@@ -39,7 +39,7 @@ import tempfile
 import numpy as np
 from scipy import sparse
 
-from atlas.benchmarks.native_follow import _destinations
+from atlas.benchmarks.native_follow import _destinations, _features
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.chunk import tokenize_generic
 from atlas.engine import Atlas
@@ -150,42 +150,6 @@ def _paraphrase(cases):
     if len(set(queries)) != len(cases) or any(not q.strip() for q in queries):
         raise ValueError("expected one distinct question per original case")
     return [(q, call, definition) for q, (_, call, definition) in zip(queries, cases, strict=True)]
-
-
-def _features(x, vocab, *, grams):
-    """Build a sparse entry representation from the scrubbed vocabulary."""
-    def parts(word):
-        for part in word.casefold().split("_"):
-            if not part:
-                continue
-            if grams:
-                padded = "^" + part + "$"
-                yield from (padded[i:i + 3] for i in range(len(part)))
-            else:
-                yield part
-
-    features, rows, cols = {}, [], []
-    for word, j in vocab.items():
-        for item in parts(word):
-            rows.append(j)
-            cols.append(features.setdefault(item, len(features)))
-    transform = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)),
-                                  shape=(len(vocab), len(features)))
-    counts = x @ transform
-    weights = np.log((x.shape[0] + 1) / (counts.getnnz(axis=0) + .5))
-    counts.data = (1 + np.log(counts.data)) * weights[counts.indices]
-    lengths = np.sqrt(counts.multiply(counts).sum(1).A1)
-    matrix = sparse.diags(1 / np.maximum(lengths, 1e-9)) @ counts
-
-    def score(query):
-        q = np.zeros(len(features))
-        for word in tokenize_generic(query):
-            for item in parts(word):
-                if item in features:
-                    q[features[item]] = 1
-        return matrix @ (q * weights)
-
-    return score
 
 
 def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):

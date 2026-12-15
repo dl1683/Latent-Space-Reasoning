@@ -107,3 +107,103 @@ class FollowIndex:
             if candidate.source_id != pointer.source_id:
                 result.append(candidate)
         return tuple(result)
+
+
+def _features(x, vocab, *, grams):
+    """Build a sparse entry representation from the scrubbed vocabulary."""
+    def parts(word):
+        for part in word.casefold().split("_"):
+            if not part:
+                continue
+            if grams:
+                padded = "^" + part + "$"
+                yield from (padded[i:i + 3] for i in range(len(part)))
+            else:
+                yield part
+
+    features, rows, cols = {}, [], []
+    for word, j in vocab.items():
+        for item in parts(word):
+            rows.append(j)
+            cols.append(features.setdefault(item, len(features)))
+    transform = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)),
+                                  shape=(len(vocab), len(features)))
+    counts = x @ transform
+    weights = np.log((x.shape[0] + 1) / (counts.getnnz(axis=0) + .5))
+    counts.data = (1 + np.log(counts.data)) * weights[counts.indices]
+    lengths = np.sqrt(counts.multiply(counts).sum(1).A1)
+    matrix = sparse.diags(1 / np.maximum(lengths, 1e-9)) @ counts
+
+    def score(query):
+        q = np.zeros(len(features))
+        for word in tokenize_generic(query):
+            for item in parts(word):
+                if item in features:
+                    q[features[item]] = 1
+        return matrix @ (q * weights)
+
+    return score
+
+
+class NavigationIndex:
+    """Public development index. Use bind_navigation for generation checks."""
+
+    def __init__(self, index):
+        order = sorted(range(len(index.pointers)), key=lambda i: (
+            index.pointers[i].source_id, index.pointers[i].byte_start))
+        self.pointers = tuple(index.pointers[i] for i in order)
+        self.sizes = [p.byte_end - p.byte_start for p in self.pointers]
+        self.minimum = min(self.sizes)
+        self.lexical = index.lexical[order]
+        self.vocab = index.vocab
+        sources = np.array([p.source_id for p in self.pointers])
+        n = len(order)
+        incidence = self.lexical.sign()
+        self.local = _features(incidence, self.vocab, grams=True)
+        # Pool the four neighboring spans on either side, within source.
+        rows, cols = [], []
+        for i in range(n):
+            for j in range(max(0, i - 4), min(n, i + 5)):
+                if sources[i] == sources[j]:
+                    rows.append(i)
+                    cols.append(j)
+        pool = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+        self.region = _features(pool @ incidence, self.vocab, grams=True)
+
+        # Retain only the strongest cross-source destination per span.
+        # Bound the intermediate product even if shared terms are ubiquitous.
+        postings = index.directional[order].T.tocsr()
+        self.dest = np.full(n, n)
+        for start in range(0, n, 64):
+            edges = incidence[start:start + 64] @ postings
+            edges.sort_indices()
+            for offset in range(edges.shape[0]):
+                i = start + offset
+                left, right = edges.indptr[offset:offset + 2]
+                targets = edges.indices[left:right]
+                valid = sources[targets] != sources[i]
+                if valid.any():
+                    self.dest[i] = targets[valid][np.argmax(edges.data[left:right][valid])]
+
+    def shortlist(self, question, max_bytes, method, linked, *, _control=None):
+        if type(max_bytes) is not int or max_bytes < 1 or type(linked) is not bool:
+            raise ValueError("expected a positive byte budget and boolean linked")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("expected a nonempty question")
+        if method == "bm25":
+            terms = sorted({self.vocab[t] for t in tokenize_generic(question) if t in self.vocab})
+            scores = self.lexical[:, terms].sum(axis=1).A1
+        elif method in ("local", "region"):
+            scores = (self.local if method == "local" else self.region)(question)
+        else:
+            raise ValueError("expected bm25, local or region")
+        dest = self.dest if _control is None else _control
+        chosen = {}
+        for i in np.argsort(-scores, kind="stable"):
+            if scores[i] <= 0 or max_bytes < self.minimum:
+                break
+            for j in (i, dest[i]) if linked else (i,):
+                if j < len(self.pointers) and j not in chosen and self.sizes[j] <= max_bytes:
+                    chosen[j] = self.pointers[j]
+                    max_bytes -= self.sizes[j]
+        return tuple(chosen.values())
