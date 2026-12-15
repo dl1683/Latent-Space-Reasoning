@@ -6,10 +6,81 @@ Historical receipt metrics remain unchanged. No model or corpus replay.
 from __future__ import annotations
 
 import unicodedata
+from collections import Counter
+from collections.abc import Iterable
 
 
 def normalize(answer: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", answer).casefold().split()).rstrip(".!? ")
+
+
+def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dict],
+                           memory_on: Iterable[dict]) -> dict:
+    """Compare two free-generation runs on the same assigned short-answer pairs.
+
+    Each manifest row has nonempty string case, version and target fields. Each
+    output row uses the same IDs plus status (generated, fallback, abstained,
+    aborted or missing) and, for generated answers, the full text in gen.
+    Pass capped generations as generated. Never truncate to the target length.
+    Use separate calls for fixed-pointer and routed runs.
+
+    The caller controls the intervention and verifies provenance. Counts alone
+    cannot establish attribution. Only aggregates leave this function.
+    pair_transitions[i][j] counts pairs with i correct versions off and j on.
+    """
+    def key(row):
+        ids = row.get("case"), row.get("version")
+        if not all(isinstance(x, str) and x.strip() for x in ids):
+            raise ValueError("expected nonempty string case and version IDs")
+        return ids
+
+    targets = {}
+    pairs = {}
+    for row in manifest:
+        k = key(row)
+        if k in targets:
+            raise ValueError("duplicate assigned case/version")
+        target = normalize(row["target"]) if isinstance(row.get("target"), str) else ""
+        if not target:
+            raise ValueError("expected a nonempty target")
+        targets[k] = target
+        pairs.setdefault(k[0], []).append(k)
+    if not pairs or any(len(keys) != 2 or len({targets[k] for k in keys}) != 2
+                        for keys in pairs.values()):
+        raise ValueError("each case needs two distinct normalized targets")
+
+    def score(rows):
+        outcomes = {}
+        statuses = Counter()
+        for row in rows:
+            k = key(row)
+            if k not in targets or k in outcomes:
+                raise ValueError("unassigned or duplicate output case/version")
+            status = row.get("status")
+            if status not in ("generated", "fallback", "abstained", "aborted", "missing"):
+                raise ValueError("unknown output status")
+            if status == "generated" and not isinstance(row.get("gen"), str):
+                raise ValueError("generated output requires full answer text")
+            statuses[status] += 1
+            outcomes[k] = status == "generated" and normalize(row["gen"]) == targets[k]
+        statuses["missing"] += len(targets) - len(outcomes)
+        correct = {k for k, ok in outcomes.items() if ok}
+        complete = {case for case, keys in pairs.items() if correct.issuperset(keys)}
+        return correct, complete, dict(statuses)
+
+    def compare(off, on, total):
+        return {"assigned": total, "off_correct": len(off), "on_correct": len(on),
+                "repairs": len(on - off), "regressions": len(off - on)}
+
+    off, off_pairs, off_status = score(memory_off)
+    on, on_pairs, on_status = score(memory_on)
+    transitions = [[0] * 3 for _ in range(3)]
+    for keys in pairs.values():
+        transitions[len(off.intersection(keys))][len(on.intersection(keys))] += 1
+    return {"answers": compare(off, on, len(targets)),
+            "pairs": compare(off_pairs, on_pairs, len(pairs)),
+            "pair_transitions": transitions,
+            "off_status": off_status, "on_status": on_status}
 
 
 def audit_arm(rows: dict, answers: list[tuple[str, str]]) -> dict:

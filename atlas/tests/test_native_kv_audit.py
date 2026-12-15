@@ -1,5 +1,5 @@
 import unittest
-from atlas.benchmarks.native_kv_audit import audit_arm
+from atlas.benchmarks.native_kv_audit import audit_arm, compare_memory_answers
 
 ANSWERS = [(' Lisbon', ' Nairobi'), (' Rust', ' Python')]
 
@@ -9,6 +9,53 @@ def rows(a, b, c, d):
         '0': [{'case': 0, 'gen': a, 'gen_correct': True}, {'case': 1, 'gen': b, 'gen_correct': True}],
         '1': [{'case': 0, 'gen': c, 'gen_correct': True}, {'case': 1, 'gen': d, 'gen_correct': True}],
     }
+
+
+class MemoryComparisonTest(unittest.TestCase):
+    def setUp(self):
+        self.manifest = [
+            {"case": case, "version": version, "target": target}
+            for case, answers in zip(("city", "language"), ANSWERS)
+            for version, target in zip(("before", "after"), answers)
+        ]
+        self.good = [dict(case=r["case"], version=r["version"], status="generated",
+                          gen=r["target"].upper() + ".") for r in self.manifest]
+
+    def test_paired_changes_ignore_order(self):
+        off = self.good[:3] + [dict(self.good[3], gen="Python or Rust")]
+        on = [dict(self.good[0], gen="Not Lisbon")] + self.good[1:]
+        result = compare_memory_answers(self.manifest, memory_off=off, memory_on=on)
+        self.assertEqual(result, compare_memory_answers(reversed(self.manifest),
+                                                       memory_off=off[2:] + off[:2], memory_on=reversed(on)))
+        self.assertEqual(result["answers"], dict(assigned=4, off_correct=3, on_correct=3,
+                                                  repairs=1, regressions=1))
+        self.assertEqual(result["pairs"], dict(assigned=2, off_correct=1, on_correct=1,
+                                                repairs=1, regressions=1))
+        self.assertEqual(result["pair_transitions"], [[0, 0, 0], [0, 0, 1], [0, 1, 0]])
+
+    def test_one_correct_version_can_switch_sides(self):
+        result = compare_memory_answers(self.manifest, memory_off=self.good[:1], memory_on=self.good[1:2])
+        self.assertEqual(result["pair_transitions"], [[1, 0, 0], [0, 1, 0], [0, 0, 0]])
+        self.assertEqual(result["answers"]["repairs"], 1)
+        self.assertEqual(result["answers"]["regressions"], 1)
+        self.assertEqual(result["pairs"]["repairs"], 0)
+
+    def test_non_generation_never_earns_credit(self):
+        on = [dict(r, status=s) for r, s in zip(self.good, ("fallback", "abstained", "aborted"))]
+        result = compare_memory_answers(self.manifest, memory_off=self.good, memory_on=on)
+        self.assertEqual(result["on_status"], dict(fallback=1, abstained=1, aborted=1, missing=1))
+        self.assertEqual(result["answers"]["regressions"], 4)
+        self.assertEqual(result["pairs"]["regressions"], 2)
+
+    def test_ambiguous_targets_and_invalid_rows(self):
+        for manifest in ([], self.manifest[:-1], self.manifest * 2,
+                         [self.manifest[0], dict(self.manifest[1], target="Lisbon!")]):
+            with self.assertRaises(ValueError):
+                compare_memory_answers(manifest, memory_off=[], memory_on=[])
+        for outputs in (self.good * 2, [dict(self.good[0], version="unknown")],
+                        [dict(self.good[0], status="score_only")], [dict(self.good[0], gen=None)]):
+            with self.assertRaises(ValueError):
+                compare_memory_answers(self.manifest, memory_off=[], memory_on=outputs)
 
 
 class NativeKvAuditTest(unittest.TestCase):
