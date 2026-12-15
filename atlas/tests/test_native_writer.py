@@ -582,6 +582,66 @@ class NativeWriterTests(unittest.TestCase):
         for arm in ("first", "last"):
             self.assertEqual(sum(r["correct"][arm] for r in report["rows"]), 4)
 
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_packing_crossover_shares_one_query_and_identical_candidates(self):
+        from atlas.benchmarks import native_world_check as check
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        reader, _ = self._recording_reader()
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=None)
+        self.gated.prepare_memory.side_effect = lambda m: m.global_slots
+        prefills, writes, queries, scores = [], [], [], []
+
+        def prefill(ids):
+            prefills.append(ids.shape[1])
+            # Local positions give the two layouts distinct value tables.
+            values = torch.arange(ids.shape[1]).float()[None, None, :, None].expand(1, 8, -1, 128)
+            return None, values, ids.shape[1]
+
+        def write(*args, prior):
+            writes.append(prior)
+            return torch.full((1, 32, 512), len(writes), dtype=torch.float32)
+
+        def forward(index, reader, gated, bank, memory, ids, transition):
+            self.assertIsNone(bank)
+            cache = object()
+            queries.append((memory, cache))
+            return cache, ids.shape[1] + 2
+
+        def score(index, cache, layers, length, k):
+            self.assertIs(cache, queries[-1][1])
+            self.assertEqual((layers, k), (36, 1))
+            scores.append(index)
+            memory = queries[-1][0]
+            if memory is None:
+                return (), ()
+            # An interaction confined to the packed writer and fixed table.
+            use_b = memory[0, 0, 0] > 12 and index is scores[0]
+            name = "LESSONS.md" if use_b else "README.md"
+            return (next(p for p in index.pointers if p.source_id == name),), (1.,)
+
+        reader._prefill_cpu_ids = prefill
+        with patch.object(check, "write_world", write), patch.object(ValueIndex, "_forward", forward), \
+                patch.object(ValueIndex, "score", score):
+            report = check.check_pointer_crossover(reader, self.gated, params, compare_packing=True)
+        self.assertEqual(report["window_tokens"]["fixed"], [8160, 8160, 8160, 3875])
+        self.assertEqual(report["window_tokens"]["packed"], [27, 8160, 815, 7793, 8160, 3382, 27])
+        self.assertEqual((len(prefills), len(writes), len(queries), len(scores)), (15, 30, 34, 68))
+        self.assertEqual(report["available_before_intersection"], {"fixed": 86, "packed": 143})
+        self.assertEqual(report["prefill_tokens"], {"fixed": sum(prefills[:6]), "packed": sum(prefills[6:])})
+        self.assertEqual((report["prefills"], report["writer_calls"], report["query_forks"]), (15, 30, 34))
+        fixed, packed = scores[:2]
+        self.assertEqual(scores, [fixed, packed] * 34)
+        self.assertEqual(fixed.pointers, packed.pointers)
+        self.assertEqual(len(fixed.pointers), 86)
+        self.assertFalse(torch.equal(fixed.center, packed.center))
+        for writer, by_table in report["by_writer_then_table"].items():
+            for table, result in by_table.items():
+                expected = "LESSONS.md" if (writer, table) == ("packed", "fixed") else "README.md"
+                self.assertEqual([r["picks"]["matched"] for r in result["rows"]], [expected] * 8)
+                self.assertTrue(all(r["picks"]["off"] is None for r in result["rows"]))
+                self.assertFalse(any(a["matched"] for a in result["all_four"].values()))
+
     def _exact_session(self, limit=512):
         from atlas.benchmarks.native_session import NativeSession
 

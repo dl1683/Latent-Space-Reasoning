@@ -200,12 +200,23 @@ class ValueIndex:
     def rank(self, reader, gated, bank, memory, ids, transition, k):
         return self.readout(reader, gated, bank, memory, ids, transition, k)["pointers"]
 
-    def readout(self, reader, gated, bank, memory, ids, transition, k):
+    def _forward(self, reader, gated, bank, memory, ids, transition):
         out, length, _ = _query_forward(
             reader, bank, ids, partial(gated.trunk_forward, memory=memory),
             pos_base=0 if bank is None else bank[2], latent_steps=2, update="feedback", transition=transition)
+        return out.past_key_values, length
+
+    def rank_pair(self, other, reader, gated, memory, ids, transition, k):
+        """Offline layout comparison on one private, prefix-free query."""
+        if self.pointers != other.pointers:
+            raise ValueError("expected identical ordered pointer tables")
+        cache, length = self._forward(reader, gated, None, memory, ids, transition)
+        return tuple(table.score(cache, reader.n_layers, length, k)[0] for table in (self, other))
+
+    def readout(self, reader, gated, bank, memory, ids, transition, k):
+        cache, length = self._forward(reader, gated, bank, memory, ids, transition)
         start = perf_counter()
-        pointers, scores = self.score(out.past_key_values, reader.n_layers, length, k)
+        pointers, scores = self.score(cache, reader.n_layers, length, k)
         return dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers),
                     readout_ms=(perf_counter() - start) * 1000)
 

@@ -28,14 +28,15 @@ def public_routing_middle():
             for name in ("GOAL", "README", "LESSONS", "DESIGN", "ARCHITECTURE")]
 
 
-def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, seed_count):
+def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, seed_count,
+                      pack_documents=False):
     """Public diagnostic. Surround authorized distractors with two independent permutations.
 
     Only the first and last windows may vary. Each individual document has the
     same word inventory across variants. Neither endpoint identifies the file
     alone. The caller supplies sanitized text unrelated to these assignments.
     """
-    from atlas.benchmarks.native_answer_loss import _writer_windows
+    from atlas.benchmarks.native_answer_loss import _packed_windows, _writer_windows
     from atlas.kv_reader import _CHAT_CONTROL_RE
 
     if isinstance(middle, str):
@@ -53,7 +54,9 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
             last = f"Reading list. Cedar opens {files[late]}. Maple opens {files[1 - late]}."
             docs = (first, *middle, last)
             ids = reader._framed_cpu_ids(docs, max_total_tokens=max_corpus_tokens)
-            windows = list(_writer_windows(ids, reader.sink_len, max_total_tokens - seed_count))
+            capacity = max_total_tokens - seed_count
+            windows = list(_packed_windows(reader, ids, docs, capacity) if pack_documents
+                           else _writer_windows(ids, reader.sink_len, capacity))
             if len(windows) < 2:
                 raise ValueError("need distinct first and last writer windows")
             if (first not in reader.tokenizer.decode(windows[0][0].tolist(), clean_up_tokenization_spaces=False)
@@ -63,7 +66,7 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
                 reference = windows
                 for w in windows:
                     reader._check_seq_limit(w.shape[1] + seed_count, max_total_tokens)
-            if (len(windows) != len(reference) or windows[-1].shape != reference[-1].shape
+            if ([w.shape for w in windows] != [w.shape for w in reference]
                     or any(not torch.equal(a, b) for a, b in zip(reference[1:-1], windows[1:-1]))):
                 raise ValueError("misaligned intervening tokens or window lengths")
             for side, key, window in (("first", early, windows[0]), ("last", late, windows[-1])):
@@ -78,15 +81,21 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
 
 
 @torch.no_grad()
-def check_pointer_crossover(reader, gated, params, *, max_total_tokens=8192, max_corpus_tokens=50000):
+def check_pointer_crossover(reader, gated, params, *, max_total_tokens=8192, max_corpus_tokens=50000,
+                            compare_packing=False):
     """Offline public intervention for an already admitted frozen recurrent reader.
 
-    Change only G at read time. Build one value index from the invariant inner
+    Within a table change only G at read time. Build the index from the invariant inner
     windows. Both target files must fit entirely there. Grade the top pointer's
     file among all covered files. This probes assignment binding, not general QA.
     Do not train or select a checkpoint on these development questions.
+
+    compare_packing crosses fixed and document-packed writer states with
+    both local value tables. Restrict both tables to the same invariant
+    spans before centering. Each query fork scores both tables. Window
+    counts and endpoint contexts may differ between writer layouts.
     """
-    from atlas.benchmarks.native_answer_loss import _question_suffix, _writer_windows
+    from atlas.benchmarks.native_answer_loss import _packed_windows, _question_suffix, _writer_windows
     from atlas.benchmarks.native_session import NativeSession
     from atlas.benchmarks.native_value_index import ValueBuilder
     from atlas.chunk import redact_source_bytes_v3
@@ -105,21 +114,35 @@ def check_pointer_crossover(reader, gated, params, *, max_total_tokens=8192, max
     if any(redact_source_bytes_v3(text.encode())[1] for text in middle):
         raise ValueError("unverified public fixture")
     seeds = params.seeds.shape[1]
-    worlds, questions, files, endpoints = routing_crossover(
-        reader, middle, max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens, seed_count=seeds)
+    if type(compare_packing) is not bool:
+        raise ValueError("compare_packing must be boolean")
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=[(name, text.encode()) for name, text in zip(names, middle, strict=True)])
     pointers = atlas.snapshot.pointers
-    builder = None
-    for case in worlds.values():
-        ids = reader._framed_cpu_ids(case, max_total_tokens=max_corpus_tokens)
-        windows = list(_writer_windows(ids, reader.sink_len, max_total_tokens - seeds))
-        coverage = (windows[0].shape[1], ids.shape[1] - windows[-1].shape[1] + reader.sink_len)
-        candidate = ValueBuilder(reader, ids, case, ("first", *names, "last"), pointers, coverage=coverage)
-        if builder is not None and candidate.spans != builder.spans:
-            raise ValueError("pointer alignment changed across interventions")
-        builder = candidate
-    counts = {name: sum(p.source_id == name for p, _, _ in builder.spans) for name in names}
+    layouts = {}
+    capacity = max_total_tokens - seeds
+    for packed in ((False, True) if compare_packing else (False,)):
+        worlds, questions, files, endpoints = routing_crossover(
+            reader, middle, max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens,
+            seed_count=seeds, pack_documents=packed)
+        builder = None
+        for case in worlds.values():
+            ids = reader._framed_cpu_ids(case, max_total_tokens=max_corpus_tokens)
+            windows = list(_packed_windows(reader, ids, case, capacity) if packed
+                           else _writer_windows(ids, reader.sink_len, capacity))
+            coverage = (windows[0].shape[1], ids.shape[1] - windows[-1].shape[1] + reader.sink_len)
+            candidate = ValueBuilder(reader, ids, case, ("first", *names, "last"), pointers, coverage=coverage)
+            if builder is not None and candidate.spans != builder.spans:
+                raise ValueError("pointer alignment changed across interventions")
+            builder = candidate
+        layouts["packed" if packed else "fixed"] = windows, endpoints, builder
+    available = {label: len(b.spans) for label, (_, _, b) in layouts.items()}
+    common = set.intersection(*(set(b.spans) for _, _, b in layouts.values()))
+    for _, _, b in layouts.values():
+        b.spans = [span for span in b.spans if span in common]
+        if b.spans != layouts["fixed"][2].spans:
+            raise ValueError("candidate order differs between writer layouts")
+    counts = {name: sum(p.source_id == name for p, _, _ in common) for name in names}
     if not all(counts.values()) or any(counts[f] != sum(p.source_id == f for p in pointers) for f in files):
         raise ValueError("need all target spans and five candidate files inside common windows")
     prompts = []
@@ -134,47 +157,68 @@ def check_pointer_crossover(reader, gated, params, *, max_total_tokens=8192, max
     def write(bank, prior=None):
         return write_world(reader, gated, bank, params.seeds, params.project, prior=prior)
 
-    early = [write(reader._prefill_cpu_ids(endpoints["first", i])) for i in range(2)]
-    states = early
-    for window in windows[1:-1]:
-        bank = reader._prefill_cpu_ids(window)
-        builder.append(bank)
-        states = [write(bank, prior) for prior in states]
-        del bank
-    index = builder.finish()
-    late, full = [], {}
-    for j in range(2):
-        bank = reader._prefill_cpu_ids(endpoints["last", j])
-        late.append(write(bank))
-        for i in range(2):
-            full[i, j] = write(bank, states[i])
-        del bank
+    tables, histories, schedules = {}, {}, {}
+    for label, (windows, endpoints, builder) in layouts.items():
+        schedules[label] = [w.shape[1] for w in windows]
+        early = [write(reader._prefill_cpu_ids(endpoints["first", i])) for i in range(2)]
+        states = early
+        for window in windows[1:-1]:
+            bank = reader._prefill_cpu_ids(window)
+            builder.append(bank)
+            states = [write(bank, prior) for prior in states]
+            del bank
+        tables[label] = builder.finish()
+        late, full = [], {}
+        for j in range(2):
+            bank = reader._prefill_cpu_ids(endpoints["last", j])
+            late.append(write(bank))
+            for i in range(2):
+                full[i, j] = write(bank, states[i])
+            del bank
+        histories[label] = early, late, full
 
     def predict(slots):
         memory = None if slots is None else gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-        guesses = []
+        guesses = {key: [] for key in tables}
+        index = tables["fixed"]
         for tokens in prompts:
-            top = index.rank(reader, gated, None, memory, tokens, params.transition, 1)
-            guesses.append(top[0].source_id if top else None)
+            if compare_packing:
+                tops = index.rank_pair(tables["packed"], reader, gated, memory, tokens, params.transition, 1)
+            else:
+                tops = (index.rank(reader, gated, None, memory, tokens, params.transition, 1),)
+            for label, top in zip(tables, tops, strict=True):
+                guesses[label].append(top[0].source_id if top else None)
         return guesses
 
     off = predict(None)
-    first, last = [predict(s) for s in early], [predict(s) for s in late]
-    predictions = {key: predict(s) for key, s in full.items()}
-    rows = []
-    for (i, j), answers in predictions.items():
-        arms = dict(matched=answers, swap_first=predictions[1-i, j], swap_last=predictions[i, 1-j],
-                    first=first[i], last=last[j], off=off)
-        for q, question in enumerate(questions):
-            target = files[i ^ j ^ q]
-            picks = {name: guesses[q] for name, guesses in arms.items()}
-            rows.append(dict(early=i, late=j, question=question, target=target, picks=picks,
-                             correct={name: guess == target for name, guess in picks.items()}))
-    return dict(rows=rows, indexed_spans=counts, corpus_tokens=ids.shape[1],
-                shared_windows=len(windows) - 2, prefills=len(windows) + 2,
-                writer_calls=2 * len(windows) + 4, query_forks=9 * len(prompts),
-                all_four={q: {name: all(r["correct"][name] for r in rows if r["question"] == q)
-                              for name in arms} for q in questions})
+    comparisons = {}
+    for writer, (early, late, full) in histories.items():
+        first, last = [predict(s) for s in early], [predict(s) for s in late]
+        predictions = {key: predict(s) for key, s in full.items()}
+        comparisons[writer] = {}
+        for table in tables:
+            rows = []
+            for (i, j), answers in predictions.items():
+                arms = dict(matched=answers, swap_first=predictions[1-i, j], swap_last=predictions[i, 1-j],
+                            first=first[i], last=last[j], off=off)
+                for q, question in enumerate(questions):
+                    target = files[i ^ j ^ q]
+                    picks = {name: guesses[table][q] for name, guesses in arms.items()}
+                    rows.append(dict(early=i, late=j, question=question, target=target, picks=picks,
+                                     correct={name: guess == target for name, guess in picks.items()}))
+            comparisons[writer][table] = dict(rows=rows, all_four={
+                q: {name: all(r["correct"][name] for r in rows if r["question"] == q)
+                    for name in arms} for q in questions})
+    report = dict(indexed_spans=counts, corpus_tokens=ids.shape[1],
+                  prefills=sum(len(w) + 2 for w in schedules.values()),
+                  writer_calls=sum(2 * len(w) + 4 for w in schedules.values()),
+                  query_forks=(1 + 8 * len(histories)) * len(prompts))
+    if compare_packing:
+        # Two variants of each endpoint and one copy of each invariant window.
+        prefill_tokens = {name: sum(w) + w[0] + w[-1] for name, w in schedules.items()}
+        return dict(report, window_tokens=schedules, prefill_tokens=prefill_tokens,
+                    available_before_intersection=available, by_writer_then_table=comparisons)
+    return dict(report, shared_windows=len(windows) - 2, **comparisons["fixed"]["fixed"])
 
 
 @torch.no_grad()
