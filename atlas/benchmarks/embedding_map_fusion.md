@@ -268,3 +268,61 @@ truncating would lose a complete set and whether the term rule stopped.
 Uniform random stops within each remaining-call count match actual call
 savings exactly. Their probability of zero losses at six is 0.194 on
 2Wiki and 0.976 on MuSiQue, about 0.19 jointly. Keep this control offline.
+
+## Use agreement to choose a checkpoint
+
+The preview can guide how far to read before asking the harness whether
+to continue. This experimental policy keeps the existing order. Count the
+first two affordable proposals and every other affordable proposal that
+appears on both expanded shortlists or has a heading expansion or link vote.
+Use the count as a prefix length. The actual prefix can include other spans.
+
+```python
+from itertools import islice
+from atlas.benchmarks.embedding_map_agreement import selections
+
+plan = bank.preview(vector, max_calls=8, max_bytes=3072,
+                    search_order=search_order, rerank_links=True)
+checkpoint = len(selections(plan.describe())["links"])
+pending = plan.read(OpenLedger(paths, 8, 3072), question, stream=True)
+first = tuple(islice(pending, checkpoint))
+# Continue with the same iterator if the evidence is insufficient.
+```
+
+On the same merged TRAIN replay this prefix used 2,691 of 3,598 calls
+and 996,526 of 1,256,945 bytes. It retained 390 of 401 complete sets.
+Four of the eleven lost sets needed more than two sources. Resuming every
+iterator recovered the original results on all 480 questions. Savings
+apply only if stopping at the checkpoint. No default cutoff changed.
+
+| Panel and policy | Calls | Selected | Prefix | Shuffled prefix mean (SD) |
+|---|---:|---:|---:|---:|
+| 2Wiki full | 3027 | 350 | 350 | 350 (0) |
+| Both lists | 2210 | 330 | 334 | 321.09 (3.83) |
+| Both or links | 2306 | 341 | 343 | 327.01 (3.51) |
+| Both or top four | 2691 | 336 | 343 | 344.68 (1.86) |
+| Any of the three | 2767 | 347 | 347 | 346.58 (1.54) |
+| Links or top four | 2306 | 342 | 343 | 335.91 (2.42) |
+| MuSiQue full | 571 | 51 | 51 | 51 (0) |
+| Both lists | 365 | 44 | 47 | 45.18 (1.52) |
+| Both or links | 385 | 44 | 47 | 46.17 (1.41) |
+| Both or top four | 508 | 50 | 50 | 50.21 (0.57) |
+| Any of the three | 522 | 50 | 50 | 50.43 (0.54) |
+| Links or top four | 454 | 49 | 49 | 49.64 (0.67) |
+
+Every rule protects the first two reads. Top four means on either input
+list. Selected keeps matching verified opens without refill. Prefix takes
+the same number per question from the front. Bytes can differ. Use
+[matched_prefix_control](embedding_map_agreement.py) on triples of full
+read count, checkpoint count and earliest complete prefix length (None
+when incomplete). It computes exact moments for permuting checkpoint
+counts within panel and full read count. This keeps total calls fixed.
+
+A more even allocation at the same call total gives every 2Wiki question
+up to five reads and a uniformly chosen 316 of 379 eligible questions a
+sixth. Expected completions are 330 + 9 × 316/379 = 337.50. MuSiQue gets
+four reads plus a fifth for 65 of 78, yielding 45 + 3 × 65/78 = 47.50.
+Thus the 343/47 result shows an advantage on 2Wiki alone. Links or top
+four also reaches 343 with the same 2Wiki calls. The evidence does not
+isolate agreement as the cause. These policies were compared on previously
+examined questions.
