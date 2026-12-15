@@ -54,7 +54,9 @@ def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monke
     docs = Mock(return_value=torch.eye(20))
     query = Mock(return_value=torch.eye(20)[0])
     follow = Mock(return_value=torch.eye(20)[1])
-    reports = replay.replay_refinement(None, docs, query, follow, projection_rank=20, budgets=(6, 8, 16))
+    policies = ("immediate", "deferred", "second", "both", *replay.BridgeIndex.policies)
+    reports = replay.replay_refinement(None, docs, query, follow, projection_rank=20,
+                                       budgets=(6, 8, 16), policies=policies)
     docs.assert_called_once()
     query.assert_called_once_with("port")
     prompts = [call.args[0] for call in follow.call_args_list]
@@ -64,7 +66,9 @@ def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monke
         assert report["gap_questions"] == 1
         arms = report["arms"]
         base = arms["phrase_reserved" if k == 16 else "two_pass"]
-        assert len(arms) == 9
+        assert len(arms) == 1 + 2 * len(policies)
+        paired = report["support_sensitivity"]["joint_then_centered_mixed_bridge"]
+        assert paired["centered_mixed_bridge"]["leave_one_out_net"] is None
         for arm in arms.values():
             assert arm["opens"] <= base["opens"] <= k
             assert arm["bytes"] <= base["bytes"]
@@ -72,6 +76,49 @@ def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monke
         both = arms["joint_then_centered_both"]
         wins, losses = both["centered_both_wins_losses"]
         assert wins - losses == both["all_complete"] - arms["centered_both"]["all_complete"]
+
+
+def test_mixed_bridge_uses_two_verified_leads_and_respects_budget(tmp_path):
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks.embedding_bridge import BridgeIndex
+    from atlas.benchmarks.native_session import bind_embeddings
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    data = {"a": b"alpha", "b": b"beta", "c": b"alpha beta", "d": b"noise"}
+    paths = {key: tmp_path / key for key in data}
+    for key, path in paths.items():
+        path.write_bytes(data[key])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    vectors = torch.eye(4)
+    vectors[2, :2] = .1
+    rank = bind_embeddings(atlas, directory, data, lambda _: vectors, mode="raw", int8=True)
+    with pytest.raises(ValueError, match="source changed"):
+        BridgeIndex(rank, dict(data, c=b"wrong"))
+    bridge = BridgeIndex(rank, data)
+    query = lambda q: [1., .9, 0., .5]
+    follow = Mock(return_value=[0., 0., 0., 1.])
+    ledger = OpenLedger(paths, 3, 19)
+    stream = bridge.read("q", ledger, query, follow, stream=True)
+    assert [next(stream)[1], next(stream)[1]] == [b"alpha", b"beta"]
+    follow.assert_not_called()
+    assert [raw for _, raw in stream] == [b"alpha beta"]
+    assert (ledger.calls, ledger.verified, ledger.bytes_read) == (3, 3, 19)
+    follow.assert_called_once_with("q\nAlready read passage:\nalpha")
+    for question, budget, policy in (("q", 14, "mixed_bridge"), ("alpha", 19, "mixed_bridge"),
+                                     ("q", 19, "probe")):
+        pairs = bridge.read(question, OpenLedger(paths, 3, budget), query, follow, policy=policy)
+        assert [raw for _, raw in pairs] == [b"alpha", b"beta", b"noise"]
+    paths["b"].write_bytes(b"oops")
+    follow.reset_mock()
+    with pytest.raises(RuntimeError, match="unverified"):
+        bridge.read("q", OpenLedger(paths, 3, 19), query, follow)
+    follow.assert_not_called()
+    atlas.maintain(add_or_edit_sources=[("a", b"changed")], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        bridge.read("q", OpenLedger(paths, 3, 19), query, follow)
 
 
 def test_embedding_plan_preserves_query_and_only_discounts_selected_spans(tmp_path):

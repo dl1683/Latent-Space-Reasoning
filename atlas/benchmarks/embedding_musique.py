@@ -17,6 +17,7 @@ the entire affordable table, including beyond the original top 16.
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from atlas.benchmarks.embedding_bridge import BridgeIndex
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex, PhraseGraph
 from atlas.benchmarks.native_musique_navigation import (
     _ReadReceipt, _completion_cost, _disjoint_supports, _grade, _panel, _read, _reserved_follow_row, _short_budget_rows,
@@ -49,13 +50,18 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
     Second and both use the same delay. Each arm gets its own ledger capped
     by actual two_pass spend at 6/8 or phrase_reserved at 16. Never use
     annotated sources for steering. Cache vectors separately by prompt role.
+    For each paired comparison, support_sensitivity reports the range of
+    net wins after dropping one group of questions linked by shared support.
+    Grouping happens only after retrieval.
+    For the optional two-lead comparison pass
+    policies=("immediate", *BridgeIndex.policies).
     """
     if not budgets or any(type(k) is not int or k not in (6, 8, 16) for k in budgets) or len(set(budgets)) != len(budgets):
         raise ValueError("expected distinct budgets from 6, 8, 16")
-    if (not policies or not set(policies) <= {"immediate", "deferred", "second", "both"}
+    if (not policies or not set(policies) <= {"immediate", "deferred", "second", "both", *BridgeIndex.policies}
             or len(set(policies)) != len(policies)):
         raise ValueError("expected distinct refinement policies")
-    callbacks = {policy: _feedback_policy(policy) for policy in policies}
+    callbacks = {p: _feedback_policy(p) for p in policies if p not in BridgeIndex.policies}
     first = []
     data, cases, changed = _panel(path, 0, development=True, first_hops=first)
     atlas = Atlas()
@@ -79,6 +85,8 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
         ranks = {mode: bind_embeddings(atlas, root / "index", data, reuse, mode=mode,
                                        int8=True, projection_rank=projection_rank)
                  for mode in ("centered", "joint_then_centered")}
+        bridges = {mode: BridgeIndex(rank, data) for mode, rank in ranks.items()
+                   if len(callbacks) < len(policies)}
         for question, _ in cases:
             vector = encode_query(question)
             followups = {}
@@ -99,9 +107,12 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
                 _, size, calls = receipt
                 for mode, rank in ranks.items():
                     read = rank.evidence_reader(encode, candidate_limit=128)
-                    for policy, refine in callbacks.items():
+                    for policy in policies:
                         ledger = OpenLedger(paths, calls, size)
-                        pairs = read(question, ledger, refine=refine, interleave=True)
+                        if policy in callbacks:
+                            pairs = read(question, ledger, refine=callbacks[policy], interleave=True)
+                        else:
+                            pairs = bridges[mode].read(question, ledger, encode, encode, policy=policy)
                         intervals, trace = {}, []
                         for p, _ in pairs:
                             intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
@@ -110,6 +121,7 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
                         arms.setdefault(mode + "_" + policy, []).append(row)
     gaps = [i for i, (zero, (_, gold)) in enumerate(zip(_disjoint_supports(data, cases), cases, strict=True))
             if zero and not gold & changed]
+    groups = _support_components(cases)
     reports = {}
     for k, arms in results.items():
         report = _grade(arms, data, cases, changed, first_hops=first)
@@ -117,13 +129,17 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
                        for row, (_, gold) in zip(rows, cases, strict=True)]
                 for name, rows in arms.items()}
         report["gap_questions"] = len(gaps)
+        report["support_groups"] = len(groups)
+        report["support_sensitivity"] = {}
         for name, flags in hits.items():
             report["arms"][name]["gap_questions_complete"] = sum(flags[i] for i in gaps)
         for mode in ranks:
             for policy in policies:
                 name = mode + "_" + policy
-                for ref in (mode + "_immediate", mode + "_deferred", "centered_" + policy):
+                comparisons = report["support_sensitivity"][name] = {}
+                for ref in (mode + "_immediate", mode + "_deferred", mode + "_probe", "centered_" + policy):
                     if ref in hits and ref != name:
+                        comparisons[ref] = _support_sensitivity(groups, hits[name], hits[ref])
                         report["arms"][name][ref + "_wins_losses"] = [
                             sum(a and not b for a, b in zip(left, right, strict=True))
                             for left, right in ((hits[name], hits[ref]), (hits[ref], hits[name]))]
