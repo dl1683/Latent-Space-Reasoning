@@ -79,13 +79,17 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
 
 @torch.no_grad()
 def check_routing_crossover(reader, gated, params, middle, *, max_total_tokens=8192,
-                            max_corpus_tokens=500000, max_new_tokens=16):
+                            max_corpus_tokens=500000, max_new_tokens=16, compare_maintenance=False):
     """Run a frozen reader on the four worlds. No fitting or model loading.
 
     Reuse deterministic control answers for worlds with identical inputs.
     Require all four correct for each question. A swapped early history is
     exactly the opposite row in the same column. This tests binding only,
     not benefit versus search. Never train or select checkpoints on this probe.
+
+    Optionally replay the worlds with prefix reuse, changing one endpoint per
+    edit. Compare visible answers and stop reasons to fresh compilation. Equal
+    outputs can still be wrong, and need not imply equal hidden states.
     """
     from atlas.benchmarks.native_session import NativeSession
     from atlas.gated_reader import LatentMemoryInput
@@ -110,6 +114,26 @@ def check_routing_crossover(reader, gated, params, middle, *, max_total_tokens=8
         off = [session.ask(q, version=None, max_new_tokens=max_new_tokens) for q in questions]
     finally:
         session.invalidate()
+
+    maintenance = []
+    if compare_maintenance:
+        maintained = NativeSession(reader, gated, params, max_total_tokens=max_total_tokens,
+                                   slot_only_max_corpus_tokens=max_corpus_tokens, reuse_writer_prefix=True)
+        try:
+            for key in ((0, 0), (0, 1), (1, 1), (1, 0)):
+                version = maintained.load(cases[key])
+                edited = [maintained.ask(q, version=version, max_new_tokens=max_new_tokens) for q in questions]
+                cold = answers[key]
+                warm_cost = edited[0]["compilation"]
+                cold_cost = cold[0]["compilation"]
+                if warm_cost["prefill_tokens"] + warm_cost["skipped_prefill_tokens"] != cold_cost["prefill_tokens"]:
+                    raise RuntimeError("maintained and fresh window accounting differ")
+                maintenance.append(dict(early=key[0], late=key[1], reused_windows=edited[0]["reused_windows"],
+                                        fresh=cold_cost, maintained=warm_cost,
+                                        differences=[q for q, a, b in zip(questions, cold, edited, strict=True)
+                                                     if (a["text"], a["stop_reason"]) != (b["text"], b["stop_reason"])]))
+        finally:
+            maintained.invalidate()
 
     isolated = {}
     for key, window in endpoints.items():
@@ -136,7 +160,7 @@ def check_routing_crossover(reader, gated, params, middle, *, max_total_tokens=8
                              corpus_tokens=full[k]["corpus_tokens"], writer_passes=full[k]["writer_passes"],
                              stops={name: arm[k]["stop_reason"] for name, arm in arms.items()},
                              responses={name: arm[k]["text"] for name, arm in arms.items()}))
-    return {"rows": rows, "all_four": {
+    return {"rows": rows, "maintenance": maintenance, "all_four": {
         q: {name: all(r["correct"][name] for r in rows if r["question"] == q) for name in arms}
         for q in questions}}
 

@@ -153,7 +153,10 @@ class NativeWriterTests(unittest.TestCase):
         from atlas.benchmarks import native_session as session, native_world_check as check
 
         reader, _ = self._recording_reader()
-        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        reader.model.parameters.return_value = ()
+        self.gated.adapters.parameters.return_value = ()
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object(),
+                                 parameters=lambda: (self.seeds,))
         reader._prefill_cpu_ids = Mock(return_value=self.bank)
         with self.assertRaisesRegex(ValueError, "distinct"):
             check.check_routing_crossover(reader, self.gated, params, [])
@@ -167,16 +170,22 @@ class NativeWriterTests(unittest.TestCase):
 
         a, b = "README.md", "LESSONS.md"
         transcript = [reply(x) for x in (a, b, b, a, b, a, a)] + [reply(b, "token_limit"), reply(a), reply(a)]
+        # In maintenance order only the last stop reason differs from fresh.
+        transcript += [transcript[i] for i in (0, 1, 2, 3, 6, 7, 4)] + [reply(a, "token_limit")]
         slots = torch.ones(1, 32, 512)
         with patch.object(session, "write_world", return_value=slots), \
                 patch.object(check, "write_world", return_value=slots) as isolated, \
                 patch.object(session, "generate_from_bank", side_effect=transcript) as full, \
                 patch.object(check, "generate_from_bank", return_value=reply(a)) as controls:
-            report = check.check_routing_crossover(reader, self.gated, params, check.public_routing_middle())
+            report = check.check_routing_crossover(reader, self.gated, params, check.public_routing_middle(),
+                                                   compare_maintenance=True)
+        edits = report["maintenance"]
+        self.assertEqual([m["reused_windows"] for m in edits], [0, 3, 0, 3])
+        self.assertEqual([m["differences"] for m in edits], [[], [], [], [report["rows"][1]["question"]]])
         self.assertEqual(isolated.call_count, 4)
         self.assertEqual(controls.call_count, 16)
         self.assertTrue(all(c.args[1] is None for c in full.call_args_list + controls.call_args_list))
-        self.assertEqual([c.args[2] for c in full.call_args_list], [c.args[2] for c in full.call_args_list[:2]] * 5)
+        self.assertEqual([c.args[2] for c in full.call_args_list], [c.args[2] for c in full.call_args_list[:2]] * 9)
         for call in controls.call_args_list:
             self.assertEqual("Reading list." in call.args[2], call.kwargs["memory"] is None)
         rows = report["rows"]
@@ -198,6 +207,7 @@ class NativeWriterTests(unittest.TestCase):
         harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=2048)
         answer = dict(status="generated", text="resident orientation", version="private-version",
                       memory_tokens=800, corpus_tokens=800, writer_passes=1, reused_windows=0,
+                      compilation={"prefill_tokens": 800},
                       global_slots=32, prompt_tokens=18, generated_tokens=2,
                       forward_passes=6, latent_steps=2, stop_reason="stop_id")
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
@@ -230,6 +240,7 @@ class NativeWriterTests(unittest.TestCase):
             first, second, third, slots = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(slots["memory_budget"]["writer_passes"], 4)
             self.assertEqual(slots["memory_budget"]["reused_windows"], 2)
+            self.assertEqual(slots["memory_budget"]["compilation"]["prefill_tokens"], 800)
             self.assertNotIn(":prefix", json.dumps(slots))
             self.assertIn(":slots", json.dumps(slots))
             self.assertFalse(third["native_memory_success"])
@@ -323,10 +334,17 @@ class NativeWriterTests(unittest.TestCase):
             result = harness.ask("Which file?", version=version)
             self.assertEqual(result["reused_windows"], reused)
             self.assertEqual(result["writer_passes"], len(calls) - before)
+            cost = result["compilation"]
+            self.assertEqual(cost["prefill_tokens"], sum(calls[before:]))
+            self.assertEqual(cost["seed_tokens"], result["writer_passes"] * seeds.shape[1])
+            self.assertGreaterEqual(cost["serialization_ms"], 0)
+            self.assertEqual(cost, harness.ask("Again?", version=version)["compilation"])
             fresh = session.NativeSession(reader, self.gated, params, **opts)
             before = len(calls)
             fresh.load(docs)
             self.assertEqual(result["writer_passes"] + reused, len(calls) - before)
+            self.assertEqual(cost["skipped_prefill_tokens"], sum(calls[before:before + reused]))
+            self.assertEqual(cost["checkpoint_tensor_bytes"], (len(calls) - before) * got.numel() * got.element_size())
             self.assertTrue(torch.equal(got, self.gated.prepare_memory.call_args.args[0].global_slots))
             return version
 

@@ -19,6 +19,7 @@ from dataclasses import replace
 import hashlib
 from pathlib import Path
 from threading import Lock
+from time import perf_counter
 from typing import Mapping, NamedTuple, Sequence
 from uuid import uuid4
 
@@ -31,6 +32,15 @@ from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len
 from atlas.native_generate import generate_from_bank
 
 
+class _CompileCost(NamedTuple):
+    """Per-version work. Count once per pin, even when many questions share it."""
+    prefill_tokens: int
+    skipped_prefill_tokens: int
+    seed_tokens: int
+    checkpoint_tensor_bytes: int
+    serialization_ms: float
+
+
 class _Corpus(NamedTuple):
     version: str
     bank: tuple[torch.Tensor, torch.Tensor, int] | None
@@ -40,6 +50,7 @@ class _Corpus(NamedTuple):
     checkpoints: tuple[tuple[bytes, torch.Tensor], ...]
     writer_stamp: tuple
     reused: int
+    cost: _CompileCost
 
 
 class NativeSession:
@@ -200,14 +211,16 @@ class NativeSession:
             stamp = self._writer_stamp()
             if previous_stamp != stamp:
                 previous = ()
+            start = perf_counter()
             if self._slot_only_limit is None:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
             else:
                 ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
                 windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
+            serialization_ms = (perf_counter() - start) * 1000
             slots = bank = None
-            writes = reused = 0
+            writes = reused = prefill = skipped = 0
             checkpoints = []
             for window in windows:
                 if self._worlds.head() is not empty:
@@ -218,12 +231,14 @@ class NativeSession:
                     if reused < len(previous) and previous[reused][0] == digest:
                         checkpoints.append(previous[reused])
                         reused += 1
+                        skipped += window.shape[1]
                         continue
                     # Even if later windows match, their incoming state changed.
                     previous = ()
                     if reused and slots is None:
                         slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
                 bank = reader._prefill_cpu_ids(window)
+                prefill += window.shape[1]
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
                 if slots is None:
@@ -240,7 +255,9 @@ class NativeSession:
             if self._writer_stamp() != stamp:
                 raise RuntimeError("writer changed during compilation")
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes, tuple(checkpoints), stamp, reused)
+            cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1],
+                                sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms)
+            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes, tuple(checkpoints), stamp, reused, cost)
             new = Pin(empty.epoch, empty.version + 1, world)
             if not self._worlds.publish(empty, new):
                 raise RuntimeError("corpus retired during compilation")
@@ -248,7 +265,12 @@ class NativeSession:
 
     @torch.no_grad()
     def ask(self, question: str, *, version: str | None, max_new_tokens: int = 32) -> dict:
-        """Pass None for query only. Never silently answer against a different version."""
+        """Pass None for query only. Count compilation once per version across calls.
+
+        Prefill counts include each repeated header. Serialization measures CPU
+        input preparation, excluding window assembly, checkpoint hashing and donor
+        calls. Checkpoint bytes count only the retained CPU slot tensor payload.
+        """
         suffix = _question_suffix(question)
         if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 512:
             raise ValueError("invalid generation budget")
@@ -270,6 +292,7 @@ class NativeSession:
                         corpus_tokens=0 if world is None else world.corpus_tokens,
                         writer_passes=0 if world is None else world.writes,
                         reused_windows=0 if world is None else world.reused,
+                        compilation=None if world is None else world.cost._asdict(),
                         global_slots=0 if world is None else self._params.seeds.shape[1])
 
         with self._device:
@@ -317,6 +340,7 @@ class _ResidentBackend:
             "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
             "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens,
                               **{key: answer[key] for key in ("corpus_tokens", "writer_passes", "reused_windows",
+                                                             "compilation",
                                                              "memory_tokens", "global_slots", "prompt_tokens",
                                                              "generated_tokens", "forward_passes", "stop_reason")}},
         }
