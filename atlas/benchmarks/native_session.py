@@ -208,6 +208,72 @@ def _ranking_sources(atlas, index_dir, sources, enable_follow, enable_joint):
     return binding, checked, graph
 
 
+def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], encode_documents,
+                    *, mode="joint"):
+    """Compile a verified snapshot with any trusted local text embedding function.
+
+    encode_documents receives a tuple of UTF-8 span strings once and returns
+    one real vector per span in that order. Batch inside the encoder. Use
+    the same frozen embedding space and its query prompt for each question::
+
+        rank = bind_embeddings(atlas, directory, sources, encode_documents)
+        seeds = rank(encode_query(question), k=16)
+        row = navigate(question, ranked=seeds, method="two_pass", max_opens=8, max_bytes=8192)
+
+    Bind navigate to the same snapshot with bind_navigation. Verify returned
+    candidates before using them. Rebind both after edits. Modes are unit
+    cosine ("raw"), mean subtraction after unit normalization ("centered")
+    and added incoming phrase context ("joint"). Only the chosen table is
+    retained. Query inputs are single vectors. No encoder runs at lookup.
+    """
+    from atlas.benchmarks.native_value_index import ValueIndex
+
+    if mode not in ("raw", "centered", "joint"):
+        raise ValueError("unknown embedding mode")
+    binding, checked, graph = _ranking_sources(atlas, index_dir, sources, False, mode == "joint")
+    pointers = tuple(sorted((binding.pin.payload.pointers[int(uid)] for uid in binding.pin.payload.active_ids),
+                            key=lambda p: (p.source_id, p.byte_start)))
+
+    def unit(value, shape):
+        x = torch.as_tensor(value).detach()
+        if x.shape != shape or not x.is_floating_point():
+            raise ValueError("expected floating point embeddings of the configured shape")
+        x = x.to(device="cpu", dtype=torch.float32)
+        norm = x.norm(dim=-1, keepdim=True)
+        if not torch.isfinite(norm).all() or (norm <= 0).any():
+            raise ValueError("expected finite nonzero embeddings")
+        return x / norm
+
+    spans = tuple(checked[p.source_id][p.byte_start:p.byte_end].decode() for p in pointers)
+    if len(spans) < 2:
+        raise ValueError("expected at least two spans")
+    matrix = torch.as_tensor(encode_documents(spans))
+    binding.validate()
+    if matrix.ndim != 2:
+        raise ValueError("expected a matrix of span embeddings")
+    width = matrix.shape[1]
+    rows = unit(matrix, (len(spans), width))
+    if mode == "raw":
+        table = ValueIndex.from_centered(pointers, rows, torch.zeros(width, dtype=torch.float32))
+    else:
+        table = ValueIndex(pointers, rows)
+        if graph is not None:
+            table = table.joint(graph)
+    binding.validate()
+
+    def rank(query_vector, *, k=16):
+        if type(k) is not int or k < 1:
+            raise ValueError("expected a positive candidate count")
+        binding.validate()
+        query = unit(query_vector, (width,)) - table.center
+        scores = table.rows @ torch.nn.functional.normalize(query, dim=0)
+        result, _ = table._rank_scores(scores, k)
+        binding.validate()
+        return result
+
+    return rank
+
+
 def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes], *, phrase_graph=False):
     """Compile a public corpus once. Return a byte-bounded shortlist function.
 

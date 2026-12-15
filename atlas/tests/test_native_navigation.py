@@ -8,6 +8,63 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks import embedding_musique as replay
+
+    data = {f"s{i:02d}": f"port passage {i}".encode() for i in range(20)}
+    cases = [("port", {"s00", "s01"}), ("inland", {"s18", "s19"})]
+    monkeypatch.setattr(replay, "_panel", lambda *a, **kw: (data, cases, set()))
+    docs = Mock(return_value=torch.eye(20))
+    queries = Mock(side_effect=[torch.eye(20)[0], torch.eye(20)[19]])
+    report = replay.replay(None, docs, queries)
+    docs.assert_called_once_with(tuple(d.decode() for d in data.values()))
+    assert queries.call_count == 2
+    for budget, cap in (("8/8192", 8), ("16/16384", 16)):
+        arms = report[budget]["arms"]
+        assert arms["joint"]["opens"] <= cap * len(cases)
+        assert arms["joint_two_pass"]["opens"] <= cap * len(cases)
+        base = arms["two_pass" if cap == 8 else "phrase_reserved"]
+        assert arms["joint_capped"]["opens"] <= base["opens"]
+        assert arms["joint_capped"]["bytes"] <= base["bytes"]
+        pairs = report[budget]["joint_comparisons"]["joint_two_pass"]["centered_two_pass"]
+        assert pairs["wins"] - pairs["losses"] == (
+            arms["joint_two_pass"]["all_complete"] - arms["centered_two_pass"]["all_complete"])
+
+
+def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_path):
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings
+
+    data = {"z": b"north", "a": b"west coast", "b": b"coast harbor"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    received = []
+
+    def encode(spans):
+        received.append(spans)
+        return torch.eye(3)
+
+    rank = bind_embeddings(atlas, tmp_path, data, encode)
+    assert rank([0., 1., 0.], k=1)[0].source_id == "b"
+    assert rank([0., 0., 2.], k=1)[0].source_id == "z"
+    assert received == [("west coast", "coast harbor", "north")]
+    for invalid in ([0., 0., 0.], [1., float("nan"), 1.], [1., 0.], [0, 1, 0]):
+        with pytest.raises(ValueError):
+            rank(invalid)
+    for mode in ("raw", "centered"):
+        control = bind_embeddings(atlas, tmp_path, data, encode, mode=mode)
+        assert control([1., 0., 0.], k=1)[0].source_id == "a"
+    with pytest.raises(ValueError):
+        bind_embeddings(atlas, tmp_path, data, lambda _: torch.eye(2))
+    with pytest.raises(ValueError, match="unverified"):
+        bind_embeddings(atlas, tmp_path, dict(data, b=b"edited"), encode)
+    atlas.maintain(add_or_edit_sources=[("a", b"changed")])
+    with pytest.raises(RuntimeError, match="generation changed"):
+        rank([1., 0., 0.])
+
+
 def test_joint_values_receive_incoming_context_in_pointer_order():
     from types import SimpleNamespace
     import torch
