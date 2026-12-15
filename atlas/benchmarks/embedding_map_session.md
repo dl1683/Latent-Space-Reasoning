@@ -2390,3 +2390,44 @@ support sets fit the original caps for just 235/480 and 50/80 cases.
 Keep the explicit link baselines in future comparisons. These results
 do not justify replacing ordinary search or establish an advantage
 from contextualizing the encoder.
+
+#### Which misses can one-hop links reach?
+
+Call `diagnose(list(map(len, bodies)), rows, links, questions, targets)`
+on the inputs to `embedding_pair_rows.evaluate`. This post-hoc analysis
+simulates whole-source costs from lengths. Question and Endpoint
+completion indicators match all 560 earlier eight-call receipts.
+No further payloads are opened. A linked miss means every missing
+support has a direct title link in either direction to a passage
+selected by Question. A feasible set fits with the same first lead
+under eight calls and that question's actual byte spend.
+
+| Corpus | Question misses | Feasible misses | Linked misses | Both | Endpoint recoveries | Endpoint losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2Wiki | 172 | 150 | 123 | 106 | 90 | 10 |
+| MuSiQue | 23 | 23 | 4 | 4 | 3 | 4 |
+
+Every recovery fell in the feasible linked group. The fraction recovered
+there looks similar, though MuSiQue has only four such cases. The chance
+to recover through links differs sharply. Across all questions, the new
+sources selected by Endpoint include 157 relevant and 507 irrelevant
+passages in 2Wiki, displacing 16 relevant passages. On MuSiQue the
+counts are 3, 57 and 4. Allowing the full 4,096 bytes brings Endpoint
+to 402 and 57 complete sets. Removing the byte cap while retaining
+the same lead and eight calls brings it to 424 and 60.
+
+For misses outside that one-hop neighborhood, pool the eight closest
+passages by 8B cosine from each selected source, excluding all already
+selected or linked IDs. Compare with the same number of distinct new
+IDs from the question ranking after identical exclusions. Measure
+whether the new pool plus existing links covers all missing supports.
+
+| Corpus | Misses outside links | New candidates in total | Neighbor coverage | Question coverage | Neighbor only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2Wiki | 49 | 2,018 | 23 | 29 | 6 |
+| MuSiQue | 19 | 539 | 9 | 12 | 1 |
+
+These are candidate pools, often much larger than the remaining read
+budget. All seven neighbor-only cases were feasible, but identifying
+the right passages without labels remains open. Keep the question
+ranking as a control for any learned expansion policy.

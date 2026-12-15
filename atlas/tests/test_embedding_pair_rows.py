@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from atlas.benchmarks.embedding_pair_rows import PairRows, evaluate, read
+from atlas.benchmarks.embedding_pair_rows import PairRows, diagnose, evaluate, read
 from atlas.benchmarks.verified_opens import OpenLedger
 
 
@@ -48,3 +48,20 @@ def test_affordable_lead_and_actual_question_spend():
         assert full[0][arm] and full[0][arm+"_bytes"] == 5
         assert not capped[0][arm] and capped[0][arm+"_bytes"] <= 3
         assert capped[0][arm+"_opens"] == 2
+
+
+def test_diagnosis_separates_link_availability_from_affordability():
+    rows = np.eye(12, dtype=np.float32)
+    query = np.arange(12, 0, -1, dtype=np.float32)
+    links = csr_matrix(([1], ([0], [9])), shape=(12, 12))
+    sizes = [1]*12
+    sizes[9] = 10
+    blocked, missing, complete = diagnose(
+        sizes, rows, links, [query]*3, [{0, 9}, {0, 11}, {0, 1}])
+    assert blocked["missing_linked"] and not blocked["fits"]
+    assert not blocked["endpoint"] and blocked["at_cap"]
+    assert not missing["missing_linked"] and missing["fits"]
+    assert missing["latent_count"] == 3
+    assert missing["latent_reach"] and missing["question_reach"]
+    assert complete["question"] and not complete["latent_count"]
+    assert not blocked["latent_reach"] and not complete["question_reach"]

@@ -1,5 +1,6 @@
 """Score a normalized sum for each linked source pair without storing dense pair rows."""
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -51,6 +52,66 @@ def read(ledger, receipts, order):
             raise RuntimeError("unverified source")
         selected.add(int(i))
     return selected
+
+
+def diagnose(sizes, rows, links, questions, targets):
+    """Post-hoc eight-call diagnostics. Gold selects the analysis slice only.
+
+    For missed sets outside the graph frontier, compare extra candidate
+    coverage at equal count. Neither expansion is a deployed read policy.
+    """
+    rows, questions = unit(rows), unit(questions)
+    graph = links.maximum(links.T).tocsr()
+    pairs = PairRows(rows, graph)
+    if len(sizes) != len(rows) or min(sizes) <= 0 or min(sizes) > 4096:
+        raise ValueError("expected aligned positive sizes and an affordable lead")
+    total_bytes = sum(map(int, sizes))
+
+    def pick(order, cap):
+        chosen = set()
+        for i in order:
+            if len(chosen) == 8 or not cap:
+                break
+            if i not in chosen and sizes[i] <= cap:
+                chosen.add(i)
+                cap -= int(sizes[i])
+        return chosen
+
+    for q, target in zip(questions, targets, strict=True):
+        scores = rows @ q
+        order = np.argsort(-scores, kind="stable")
+        lead = next(i for i in order if sizes[i] <= 4096)
+        base = pick(order, 4096)
+        spend = sum(int(sizes[i]) for i in base)
+        plan = [lead, *pairs.rank(scores, order, endpoint=True)]
+        actual = pick(plan, spend)
+        relaxed = pick(plan, 4096)
+        unlimited = pick(plan, total_bytes)
+        neighbors = {j for i in base for j in graph.getrow(i).indices}
+        missing = target - base
+        extras = actual - base
+        # Diagnostic only. Build proposals without the target. Count only
+        # novel IDs and give question continuation the same number of slots.
+        latent = set()
+        excluded = base | neighbors
+        if missing and not missing <= neighbors:
+            for i in sorted(base):
+                nearest = np.argsort(-(rows @ rows[i]), kind="stable")
+                latent.update(islice((j for j in nearest if j not in excluded), 8))
+        continuation = set(islice((i for i in order if i not in excluded), len(latent)))
+        yield dict(question=int(not missing), endpoint=int(target <= actual),
+                   at_cap=int(target <= relaxed), calls_only=int(target <= unlimited),
+                   linked_support=int(any(target.intersection(graph.getrow(i).indices)
+                                          for i in target)),
+                   missing_linked=int(missing <= neighbors),
+                   latent_count=len(latent),
+                   latent_reach=int(bool(latent) and missing <= neighbors | latent),
+                   question_reach=int(bool(continuation) and missing <= neighbors | continuation),
+                   within_eight=int(target <= set(order[:8])),
+                   fits=int(sum(sizes[i] for i in target | {lead}) <= spend
+                            and len(target | {lead}) <= 8),
+                   promoted_hits=len(extras & target), promoted_misses=len(extras - target),
+                   displaced_hits=len((base - actual) & target))
 
 
 def replay(wiki, musique, docs, queries, *, budgets=((2, 1024), (8, 4096)), matched=False):
