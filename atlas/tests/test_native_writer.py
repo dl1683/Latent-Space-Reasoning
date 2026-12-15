@@ -447,7 +447,7 @@ class NativeWriterTests(unittest.TestCase):
 
         def write(r, g, bank, seeds, project, prior=None):
             state = project(seeds) + (0 if prior is None else prior * .5)
-            if crossed:
+            if crossed or pointer_only:
                 state = (state + bank[1][-1, 0, :, 0].mean()).tanh()
             return state
 
@@ -568,6 +568,37 @@ class NativeWriterTests(unittest.TestCase):
         for arm in ("joint", "control"):
             self.assertGreater(report[arm + "_grad_norm"], 0)
             getattr(fit, arm + "_optimizer").step.assert_called_once()
+        if pointer_only and not crossed:
+            tokens = sum(w.shape[1] for w in windows)
+            self.assertEqual(report["writer_prefill"]["prefill_tokens"], tokens)
+            first = windows[0].shape[1]
+            # The recording bank expands a [length, 128] FP32 storage per K/V.
+            cap = 2 * first * 128 * 4
+            for budget in (cap, tokens * 128 * 4 * 2):
+                windows.clear()
+                with patch.object(native, "write_world", write):
+                    cached = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512,
+                                              replay_bytes=budget)
+                meter = cached.pop("writer_prefill")
+                self.assertEqual(cached, {k: v for k, v in report.items() if k != "writer_prefill"})
+                self.assertEqual(meter["reused_windows"], 1 if budget == cap else report["writes"])
+                self.assertEqual(meter["reused_tokens"], first if budget == cap else tokens // 2)
+                self.assertEqual(meter["prefill_tokens"], sum(w.shape[1] for w in windows))
+                self.assertEqual(meter["prefill_tokens"] + meter["reused_tokens"], tokens)
+                self.assertLessEqual(meter["retained_bytes"], budget)
+
+    def test_replay_limit_charges_backing_storage_and_keeps_no_oversize_view(self):
+        reader = self.reader
+        big = torch.zeros(1024, dtype=torch.float32)
+        reader._prefill_cpu_ids = Mock(return_value=(big[:1], big[1:2], 1))
+        cache = native._ReplayBanks(8)
+        cache.get(reader, None, 0, False)
+        cache.get(reader, None, 0, True)
+        self.assertFalse(cache.saved)
+        self.assertEqual(reader._prefill_cpu_ids.call_count, 2)
+        for limit in (-1, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "byte limit"):
+                native._ReplayBanks(limit)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_evidence_reuses_forward_windows_only(self):

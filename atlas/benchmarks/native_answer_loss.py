@@ -620,8 +620,38 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
     return batches, roots, rows * (windows - 1 + cols)
 
 
+class _ReplayBanks:
+    """Retain whole immutable CPU prefills for one backward pass only."""
+
+    def __init__(self, limit):
+        if type(limit) is not int or limit < 0:
+            raise ValueError("expected a nonnegative CPU replay byte limit")
+        self.limit = limit
+        self.saved = {}
+        self.cost = dict(retained_bytes=0, reused_windows=0, reused_tokens=0, prefill_tokens=0)
+
+    def get(self, reader, window, index, replay):
+        if replay and index in self.saved:
+            bank = self.saved.pop(index)
+            self.cost["reused_windows"] += 1
+            self.cost["reused_tokens"] += bank[2]
+            return bank
+        bank = reader._prefill_cpu_ids(window)
+        self.cost["prefill_tokens"] += bank[2]
+        if not replay and self.limit:
+            k, v, _ = bank
+            if any(t.device.type != "cpu" or t.requires_grad for t in (k, v)):
+                raise ValueError("replay retention requires frozen CPU banks")
+            # Charge backing storage, including any bytes outside a tensor view.
+            size = sum(t.untyped_storage().nbytes() for t in (k, v))
+            if size <= self.limit - self.cost["retained_bytes"]:
+                self.saved[index] = bank
+                self.cost["retained_bytes"] += size
+        return bank
+
+
 def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
-                     max_corpus_tokens, pack_documents, evidence, pointer_only=False):
+                     max_corpus_tokens, pack_documents, evidence, pointer_only=False, banks=None):
     """Build one query-blind state and one shared set of prefix-free training cases."""
     from torch.utils.checkpoint import checkpoint
 
@@ -657,8 +687,10 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
         builder, labels = evidence.prepare(reader, ids, documents, questions, offsets=offsets)
         del offsets
 
-    def write(window, prior, seed_input):
-        bank = reader._prefill_cpu_ids(window)
+    replay = False
+
+    def write(window, prior, seed_input, index):
+        bank = reader._prefill_cpu_ids(window) if banks is None else banks.get(reader, window, index, replay)
         if builder is not None:
             with torch.no_grad():
                 builder.append(bank)
@@ -671,8 +703,9 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
     writes = 0
     for window in windows:
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
-        state = checkpoint(write, window, state, seeds, use_reentrant=False)
+        state = checkpoint(write, window, state, seeds, writes, use_reentrant=False)
         writes += 1
+    replay = True
     if builder is not None:
         evidence = _finish_evidence(builder, labels, evidence)
         # Backward replays write() in reverse. Never append replayed windows.
@@ -769,35 +802,38 @@ class MatchedWorldFit:
     def recurrent_step(self, documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
                        eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
                        pack_documents: bool = False, evidence: EvidencePlan | None = None,
-                       max_grad_norm: float | None = None) -> dict:
+                       max_grad_norm: float | None = None, replay_bytes: int = 0) -> dict:
         """Fit slot-only memory against a separately trained prefix-free transition.
 
         Both see identical question/answer tensors and, with an EvidencePlan,
         score the same frozen corpus table. Only the joint arm sees the final
         recurrent state. Count forward windows once, excluding backward replay.
         This control complements the same-transition memory-off ablation.
+        On CPU replay_bytes optionally retains complete frozen banks for
+        backward. The cap excludes active windows, forks and allocator overhead.
         """
         if evidence is not None and not isinstance(evidence, EvidencePlan):
             raise ValueError("expected a shared EvidencePlan")
         return self._fit_windows(documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
-                                 pack_documents, evidence, max_grad_norm, pointer_only=False)
+                                 pack_documents, evidence, max_grad_norm, replay_bytes, pointer_only=False)
 
     def pointer_step(self, documents: Sequence[str], evidence: EvidencePlan, *,
                      max_total_tokens: int, max_corpus_tokens: int, pack_documents: bool = False,
-                     max_grad_norm: float | None = None) -> dict:
+                     max_grad_norm: float | None = None, replay_bytes: int = 0) -> dict:
         """Fit a retrieval-only writer and independent control from labeled pointers.
 
         Use a fresh fit. Every question in evidence.labels contributes once.
         Run the same two private updates as NativeSession.rank, without answer
         text, EOS targets or vocabulary projection. Evaluate with rank/lookup.
         This experiment cannot qualify an answer generator.
+        Optional CPU replay_bytes has the same meaning as in recurrent_step.
         """
         if (not isinstance(evidence, EvidencePlan) or not evidence.labels
                 or type(evidence.weight) not in (float, int) or not math.isfinite(evidence.weight)
                 or evidence.weight <= 0):
             raise ValueError("expected a nonempty EvidencePlan with positive weight")
         return self._fit_windows(documents, tuple(evidence.labels), None, max_total_tokens, max_corpus_tokens,
-                                 pack_documents, evidence, max_grad_norm, pointer_only=True)
+                                 pack_documents, evidence, max_grad_norm, replay_bytes, pointer_only=True)
 
     def binding_step(self, worlds: Sequence[tuple[Sequence[str], EvidencePlan]], *,
                      max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None,
@@ -821,16 +857,24 @@ class MatchedWorldFit:
         return dict(self._paired_step(prepare, max_grad_norm), objective="pointer_binding")
 
     def _fit_windows(self, documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
-                     pack_documents, evidence, max_grad_norm, *, pointer_only):
+                     pack_documents, evidence, max_grad_norm, replay_bytes, *, pointer_only):
+        banks = _ReplayBanks(replay_bytes)
+        if replay_bytes and torch.device(self.reader.device).type != "cpu":
+            raise ValueError("replay retention requires a CPU reader")
+
         def prepare():
             batch, state, writes = _recurrent_world(
                 self.reader, self.gated, self.params, documents, examples, eos_id=eos_id,
                 max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens,
-                pack_documents=pack_documents, evidence=evidence, pointer_only=pointer_only)
+                pack_documents=pack_documents, evidence=evidence, pointer_only=pointer_only, banks=banks)
             joint = partial(_backward_answers, self.reader, self.gated, [batch], [state], self.params.transition)
             return [batch], joint, writes
 
-        result = self._paired_step(prepare, max_grad_norm)
+        try:
+            result = self._paired_step(prepare, max_grad_norm)
+        finally:
+            banks.saved.clear()
+        result["writer_prefill"] = banks.cost
         if pointer_only:
             result["objective"] = "pointer_only"
         return result
