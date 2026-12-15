@@ -153,7 +153,7 @@ class EmbeddingRanker:
         rows = self._rows
         return self._select(rows.scores(q) if isinstance(rows, PackedEmbeddings) else rows @ q, k)
 
-    def plan(self, query_vector, *, max_opens, max_bytes, discount=.125, candidate_limit=None):
+    def plan(self, query_vector, *, max_opens, max_bytes, discount=.125, candidate_limit=None, exclude=()):
         """Plan complementary reads using only the snapshot and a single query.
 
         After each affordable choice, subtract a fraction of the remaining
@@ -161,23 +161,29 @@ class EmbeddingRanker:
         any evidence is read. Zero discount gives direct ranking with the
         same caps. Set candidate_limit to screen affordable spans once by
         initial similarity and plan within that many spans. The shortlist
-        can miss later matches. No query state persists.
+        can miss later matches. Exclude already verified pointers before
+        screening and discounting when replanning. No query state persists.
         """
         q = self._query(query_vector)
         selection = None
-        if candidate_limit is not None:
-            if type(candidate_limit) is not int or candidate_limit < 1:
-                raise ValueError("expected a positive candidate limit")
-            if candidate_limit < len(self._pointers):
+        excluded = set(exclude)
+        if not excluded.issubset(self._pointers):
+            raise ValueError("excluded pointer is not in this snapshot")
+        if candidate_limit is not None and (type(candidate_limit) is not int or candidate_limit < 1):
+            raise ValueError("expected a positive candidate limit")
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("expected a positive integer byte limit")
+        if excluded or (candidate_limit is not None and candidate_limit < len(self._pointers)):
+            eligible = torch.tensor([p not in excluded and p.byte_end - p.byte_start <= max_bytes
+                                     for p in self._pointers])
+            selection = eligible.nonzero().flatten()
+            if candidate_limit is not None and candidate_limit < len(self._pointers):
                 rows = self._rows
                 scores = rows.documents.project(q) if isinstance(rows, PackedEmbeddings) else rows @ q
                 if not torch.isfinite(scores).all():
                     raise ValueError("nonfinite screening scores")
-                if type(max_bytes) is not int or max_bytes < 1:
-                    raise ValueError("expected a positive integer byte limit")
-                affordable = torch.tensor([p.byte_end - p.byte_start <= max_bytes for p in self._pointers])
                 order = torch.argsort(scores, descending=True, stable=True)
-                selection = order[affordable[order]][:candidate_limit].sort().values
+                selection = order[eligible[order]][:candidate_limit].sort().values
                 if scores.max() == scores.min():
                     selection = selection[:0]
         return self._plan(q, max_opens, max_bytes, discount, selection)
@@ -205,6 +211,11 @@ class EmbeddingRanker:
         Optional read(..., stop=callback) asks the harness whether to stop
         after each verified (pointer, bytes) pair. It receives all pairs
         so far. No ground truth or automatic stopping heuristic is assumed.
+        Optional refine(question, opened) may return a new query after a
+        verified read, or None to keep the current order. At most one
+        replacement plan and additional query encoding per call. Already
+        verified pointers are excluded before screening; only the remaining
+        ledger budget is available. Stop takes precedence over refinement.
         A rejected read raises and remains charged. Rebind after edits.
         """
         from atlas.benchmarks.verified_opens import read_ranked
@@ -214,15 +225,31 @@ class EmbeddingRanker:
         validate = self._binding.validate
         validate()
 
-        def read(question, ledger, *, stop=None):
+        def read(question, ledger, *, stop=None, refine=None):
             validate()
+            if refine is not None and not callable(refine):
+                raise TypeError("expected a callable query refinement")
 
-            def propose(text):
+            def propose(text, opened=()):
+                validate()
                 vector = encode_query(text)
-                return self.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
-                                 discount=discount, candidate_limit=candidate_limit)
+                validate()
+                return self.plan(vector, max_opens=ledger.max_calls - ledger.calls,
+                                 max_bytes=ledger.max_bytes - ledger.bytes_read,
+                                 discount=discount, candidate_limit=candidate_limit,
+                                 exclude=tuple(p for p, _ in opened))
 
-            opened = read_ranked(ledger, question, propose, validate=validate, stop=stop)
+            def replan(opened):
+                text = refine(question, opened)
+                validate()
+                if text is None:
+                    return None
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("refinement must be a nonempty query or None")
+                return propose(text, opened)
+
+            opened = read_ranked(ledger, question, propose, validate=validate, stop=stop,
+                                 replan=replan if refine is not None else None)
             validate()
             return opened
 

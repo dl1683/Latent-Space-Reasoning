@@ -80,22 +80,29 @@ def _verified_pair(ledger, p, validate):
     return p, raw
 
 
-def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None):
+def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None, replan=None):
     """Read a version-bound ranking, skipping spans that cannot fit.
 
     Optional follow(text) replaces the remaining ranking once, after the
     first affordable verified read. An empty follow-up ends the read.
     Optional stop(opened) sees an immutable tuple of verified pairs after
     each successful read. Returning True ends both stages immediately.
+    Optional replan(opened) can return None to defer or a replacement order
+    once, after a verified read. Empty replacement ends the read. The same
+    ledger and seen pointers apply, and stop takes precedence. Incompatible
+    with follow.
     """
     _check_request(ledger, question)
     if stop is not None and not callable(stop):
         raise TypeError("expected a callable stopping rule")
+    if replan is not None and (not callable(replan) or follow is not None):
+        raise TypeError("replan must be callable and cannot be combined with follow")
     if not ledger.max_calls or not ledger.max_bytes:
         return ()
     opened = []
 
     def consume(pointers, *, first_only=False):
+        nonlocal replan
         if pointers is None:
             raise ValueError("expected ranked pointers or an empty sequence")
         seen = {p for p, _ in opened}
@@ -113,6 +120,14 @@ def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None
                         raise TypeError("stopping rule must return a boolean")
                     if done:
                         return True
+                if (replan is not None and ledger.calls < ledger.max_calls
+                        and ledger.bytes_read < ledger.max_bytes):
+                    replacement = replan(tuple(opened))
+                    if validate is not None:
+                        validate()
+                    if replacement is not None:
+                        replan = None
+                        return consume(replacement)
                 if first_only:
                     break
         return False

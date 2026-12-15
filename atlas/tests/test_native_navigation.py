@@ -198,6 +198,72 @@ def test_restored_embedding_reader_stops_on_verified_bytes_and_rejects_edits(tmp
         read("q", OpenLedger(paths, 3, 99), stop=edit)
 
 
+def test_restored_embedding_reader_can_refine_once_with_remaining_budget(tmp_path):
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings, restore_embeddings
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    data = {"a": b"lead", "b": b"noise", "c": b"evidence", "d": b"other"}
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    vectors = torch.tensor([[1., 0.], [.9, .1], [0., 1.], [.1, .7]])
+    original = bind_embeddings(atlas, directory, data, lambda _: vectors, mode="raw", int8=True)
+    blob, receipt = original.export(runtime_sha256="a"*64)
+    rank = restore_embeddings(atlas, directory, blob, receipt=receipt, runtime_sha256="a"*64)
+    encode = Mock(side_effect=lambda text: [1., 0.] if text == "initial" else [.1, 1.])
+    read = rank.evidence_reader(encode, candidate_limit=2, discount=0)
+
+    def names(pairs):
+        return tuple(p.source_id for p, _ in pairs)
+
+    assert names(read("initial", OpenLedger(paths, 2, 30))) == ("a", "b")
+    encode.reset_mock()
+
+    def refine(question, opened):
+        assert question == "initial"
+        assert names(opened) == ("a",)
+        assert opened[0][1] == b"lead"
+        return "bridge"
+
+    steering = Mock(side_effect=refine)
+    ledger = OpenLedger(paths, 2, 30)
+    assert names(read("initial", ledger, refine=steering)) == ("a", "c")
+    assert (ledger.calls, ledger.verified, ledger.bytes_read) == (2, 2, 12)
+    assert [call.args[0] for call in encode.call_args_list] == ["initial", "bridge"]
+    steering.assert_called_once()
+
+    encode.reset_mock()
+    assert names(read("initial", OpenLedger(paths, 2, 30), refine=lambda *_: None)) == ("a", "b")
+    encode.assert_called_once_with("initial")
+    steering.reset_mock()
+    assert names(read("initial", OpenLedger(paths, 2, 30), stop=lambda _: True,
+                      refine=steering)) == ("a",)
+    steering.assert_not_called()
+    assert names(read("initial", OpenLedger(paths, 1, 30), refine=steering)) == ("a",)
+    steering.assert_not_called()
+
+    # A previous pointer must not occupy the only remaining shortlist slot.
+    narrow = rank.evidence_reader(encode, candidate_limit=1, discount=0)
+    assert names(narrow("initial", OpenLedger(paths, 2, 30),
+                        refine=lambda *_: "initial")) == ("a", "b")
+    with pytest.raises(ValueError, match="nonempty query"):
+        read("initial", OpenLedger(paths, 2, 30), refine=lambda *_: "")
+
+    def invalidate(*_):
+        atlas.maintain(add_or_edit_sources=[("a", b"changed")], persist_dir=directory)
+        return "bridge"
+
+    encode.reset_mock()
+    with pytest.raises(RuntimeError, match="generation changed"):
+        read("initial", OpenLedger(paths, 2, 30), refine=invalidate)
+    encode.assert_called_once_with("initial")
+
+
 def test_embedding_writer_reuses_content_and_recomputes_global_context(tmp_path):
     import torch
     from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, EmbeddingWork
