@@ -74,7 +74,7 @@ def _suffix(plan, ledger, pointers, scores, once, *, static=False):
 
 
 def compare(bank, request, vector, paths, pointers, query_rows, views, independent, *,
-            include_suffix=False, include_factorial=False):
+            include_suffix=False, include_factorial=False, audit=None):
     """Hold two verified reads fixed, then allow one new active span.
 
     All arrays must follow the supplied snapshot's canonical pointer order.
@@ -127,6 +127,8 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
         if scores is not None and trace.opened[:2] != results["linked"][:2]:
             raise RuntimeError("changed verified prefix")
         results[name] = trace.opened
+        if name == "linked":
+            baseline = trace
         if include_suffix and scores is not None:
             ledger = OpenLedger(paths, plan.preview.max_calls, plan.preview.max_bytes)
             pairs = _suffix(plan, ledger, pointers, scores, mode == "once", static=mode == "static")
@@ -134,11 +136,22 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
             if order[:3] != trace.opened[:3] or ledger.verified != len(order):
                 raise RuntimeError("suffix changed first promotion or verification")
             results["suffix_" + name] = order
+    if audit is not None:
+        from atlas.benchmarks.adaptive_discovery import _span
+        from atlas.benchmarks.embedding_fourth import read
+
+        ledger = OpenLedger(paths, plan.preview.max_calls, plan.preview.max_bytes)
+        pairs = read(bank, request, vector, ledger)
+        order = tuple(_span(p) for p, _ in pairs)
+        if order[:2] != baseline.opened[:2] or ledger.calls != ledger.verified:
+            raise RuntimeError("unmatched heading control")
+        results["heading"] = order
+        audit.append(baseline)
     return results
 
 
 def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False,
-             include_factorial=False, framed=False):
+             include_factorial=False, framed=False, boundary_limit=None):
     """Use caller-admitted callbacks only. No labels enter this routine.
 
     independent(texts, is_query) returns (pooled numpy rows, content numpy
@@ -146,6 +159,8 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
     four SDPA errors. With framed=True independent receives the exact
     (ids, offsets) pairs used here instead of raw texts. Use that mode for
     acquisition. Keep each panel separate and release it before the next.
+    A predeclared boundary_limit enables the drift gate, heading control
+    and a third return value with private traces for post-hoc reach checks.
     """
     from pathlib import Path
     from tempfile import TemporaryDirectory
@@ -156,6 +171,9 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
     from atlas.benchmarks.native_facet_panel import QUERY
     from atlas.engine import Atlas
 
+    if boundary_limit is not None and (type(boundary_limit) not in (int, float)
+                                       or not np.isfinite(boundary_limit) or boundary_limit < 0):
+        raise ValueError("expected nonnegative finite boundary limit")
     with TemporaryDirectory() as directory:
         root = Path(directory)
         paths = {}
@@ -180,12 +198,17 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
         pointers = _embedding_pointers(bank._binding)
         records, positions = zip(*frames)
         views, errors = capture(records, positions)
+        if boundary_limit is not None:
+            drift = boundary_drift(views)
+            if max(drift) > boundary_limit:
+                raise RuntimeError(f"boundary drift {drift} exceeds {boundary_limit}")
         for arm in (*views, cached):
             if len(arm) != len(pointers) or any(
                     row.shape != (len(pos), 4096) for row, pos in zip(arm, positions, strict=True)):
                 raise ValueError("inconsistent document content alignment")
         search = LocalSearch(bank, data)
         results = {3: [], 4: []}
+        traces = {cap: [] if boundary_limit is not None else None for cap in results}
         for question in questions:
             ids, pos = frame(tokenizer, question, system=QUERY)
             if len(ids) > 128:
@@ -200,5 +223,10 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
                 request = session.plan(question, max_calls=cap, max_bytes=512 * cap)
                 results[cap].append(compare(bank, request, vector, paths, pointers, rows, views,
                                             cached, include_suffix=include_suffix,
-                                            include_factorial=include_factorial))
+                                            include_factorial=include_factorial, audit=traces[cap]))
+        if boundary_limit is not None:
+            from atlas.benchmarks.adaptive_discovery import _span
+
+            return results, errors, dict(drift=drift, active=tuple(map(_span, pointers)),
+                                         traces=traces)
         return results, errors

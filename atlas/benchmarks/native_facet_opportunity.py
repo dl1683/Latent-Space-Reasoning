@@ -1,7 +1,131 @@
-"""Offline upper bounds for one adaptive span promotion. Never serve labels."""
+"""Offline upper bounds for one adaptive span promotion. Never serve labels.
+
+Search-only reference on native_facet_panel.panels, both strata, using
+LocalSearch(question) and adaptive_discovery.record with a fresh OpenLedger
+at each budget. After reads use embedding_sentence_audit.annotations on the
+two original cases per bank. Pass the complete active span list and the
+unchanged trace to sentence_opportunity. Counts below sum over 8 banks
+and 16 questions per stratum. All limits condition on the first two opens.
+
+Sources  Calls/bytes  Sentences   One  Free  Improvable    Complete/one/free
+      4       3/1536      31/65    41    41    9 in 7 banks        0/0/0
+      4       4/2048      34/65    49    56   14 in 8 banks        0/0/7
+      2       3/1536      29/32    29    29    0 in 0 banks      13/13/13
+      2       4/2048      29/32    32    32    3 in 3 banks      13/16/16
+
+One permits a single promotion before resuming the original order. Free
+permits any affordable suffix. Improvable counts possible sentence gains
+with one promotion. These are hindsight ceilings on lexical prefixes.
+
+For an admitted 8B acquisition, use native_facet_reads.evaluate with
+framed=True, include_factorial=True, include_suffix=True and the separately
+predeclared boundary_limit. Keep results, SDPA errors and audit per bank.
+Use paired_report(labels, results, audit) on the same two questions in
+that order. Report both drift maxima and recompute reach from each bank's
+actual linked traces. Count positive and negative per-question deltas
+separately, keeping each pair together for any resampling per stratum.
+Three calls grade sentences, four calls grade complete sets. Suffix arms
+and interaction contrasts are secondary. No neural results reported here.
+"""
 from collections import Counter, defaultdict
+from itertools import combinations
 
 from atlas.benchmarks.discovery_audit import _covers, _intervals
+from atlas.benchmarks.embedding_sentence_audit import covered
+
+
+def paired_report(labels, results, audit):
+    """One pinned bank, two questions. Keep banks intact when aggregating.
+
+    Only call after the final verified read. No source IDs in the report.
+    Positive interaction means updating beyond the lead helped the joint
+    representation more than it helped the position-matched isolated one.
+    """
+    from atlas.benchmarks.embedding_hybrid_controls import assess
+
+    if len(labels) != 2:
+        raise ValueError("expected two questions sharing one bank")
+    report = {}
+    for cap in (3, 4):
+        reach = Counter()
+        deltas = {}
+        metric = "sentences" if cap == 3 else "full"
+        for label, row, trace in zip(labels, results[cap], audit["traces"][cap], strict=True):
+            if (trace.calls != cap or trace.budget != 512 * cap
+                    or trace.opened != row["linked"]):
+                raise ValueError("expected matching linked trace")
+            bounds = sentence_opportunity(label, audit["active"], trace)
+            reach.update(bounds)
+            _, scores = assess([label], [row], set(), prefix=cap)
+            values = {name: score[metric] for name, score in scores.items()}
+            for prefix in ("", "suffix_"):
+                joint = values[prefix+"joint"]
+                separate = values[prefix+"separate"]
+                contrasts = {
+                    "joint_minus_isolated": joint - separate,
+                    "static_difference": values[prefix+"static_joint"] - values[prefix+"static_separate"],
+                    "interaction": (joint - values[prefix+"once"]) -
+                                   (separate - values[prefix+"once_separate"]),
+                }
+                for name in ("once", "wrong", "independent"):
+                    contrasts["joint_minus_"+name] = joint - values[prefix+name]
+                for name in ("linked", "heading", "base"):
+                    contrasts["joint_minus_"+name] = joint - values[name]
+                for order in ("forward", "reverse"):
+                    contrasts[order] = values[prefix+"joint_"+order] - values[prefix+"separate_"+order]
+                for name, delta in contrasts.items():
+                    deltas.setdefault(prefix+name, []).append(delta)
+        _, scores = assess(labels, results[cap], set(), prefix=cap)
+        report[cap] = dict(metric=metric, reach=dict(reach), deltas=deltas,
+                           scores={k: {m: v[m] for m in ("full", "sentences", "bytes", "irrelevant")}
+                                   for k, v in scores.items()})
+    return report
+
+
+def sentence_opportunity(label, active, trace):
+    """Exact sentence headroom after two reads on the pinned 3/4-call banks.
+
+    Unlike complete-set reach, a sentence improvement can still occur when
+    some required sources cannot fit. Preserve adjacent labels separately.
+    """
+    if trace.calls not in (3, 4):
+        raise ValueError("expected a three- or four-call plan")
+    active = set(active)
+    result = opportunity(label, active, trace)
+    fixed = trace.opened[:2]
+
+    def score(order):
+        by_source = defaultdict(list)
+        for s, a, b in order:
+            by_source[s].append((a, b))
+        return sum(covered(by_source[s], a, b)
+                   for s, spans in label.items() for a, b in spans)
+
+    baseline = score(trace.opened)
+    result.update(sentences=sum(map(len, label.values())), observed=baseline,
+                  one_sentences=baseline, free_sentences=baseline)
+    if len(fixed) == 2:
+        room = trace.budget - sum(b-a for _, a, b in fixed)
+        options = [p for p in active.difference(fixed) if p[2]-p[1] <= room]
+        for p in options:
+            promoted = _take((*fixed, p, *trace.initial), trace.calls, trace.budget)
+            hits = score(promoted)
+            result["one_sentences"] = max(result["one_sentences"], hits)
+            if hits < baseline:
+                result["sentence_risk"] = 1
+        # A free suffix only needs spans from labeled sources. Dropping
+        # everything else leaves the same coverage and cannot increase cost.
+        useful = [p for p in options if p[0] in label]
+        for n in range(1, trace.calls - 1):
+            for tail in combinations(useful, n):
+                if sum(b-a for _, a, b in tail) <= room:
+                    result["free_sentences"] = max(result["free_sentences"], score((*fixed, *tail)))
+    for name in ("one", "free"):
+        best = result[name+"_sentences"]
+        result[name+"_improvable"] = int(best > baseline)
+        if (best == result["sentences"]) != bool(result[name]):
+            raise RuntimeError("inconsistent sentence and complete-set reach")
+    return result
 
 
 def _take(order, calls, budget):

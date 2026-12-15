@@ -4,7 +4,23 @@ from random import Random
 import pytest
 
 from atlas.benchmarks.adaptive_discovery import Trace
-from atlas.benchmarks.native_facet_opportunity import opportunity
+from atlas.benchmarks.native_facet_opportunity import opportunity, sentence_opportunity
+
+
+def test_partial_reach_with_split_sentences_and_no_complete_set():
+    a, b, c, d = [(s, 0, 4) for s in "abcd"]
+    extra = ("a", 4, 8)
+    labels = {"a": [(0, 2), (2, 6)], "c": [(0, 2), (2, 4)], "d": [(0, 4)]}
+    active = (a, b, c, d, extra)
+    trace = Trace((a, b, d), None, 0, (a, b, d), 4, 16)
+    r = sentence_opportunity(labels, active, trace)
+    assert r["sentences"] == 5 and r["observed"] == 2
+    assert r["one_sentences"] == r["free_sentences"] == 4
+    assert r["one_improvable"] == 1 and r["free"] == 0
+    trace = Trace((a, b, c), None, 0, (a, b, c), 3, 12)
+    r = sentence_opportunity(labels, active, trace)
+    assert r["observed"] == r["one_sentences"] == 3
+    assert r["sentence_risk"] and not r["one_improvable"]
 
 
 def test_one_promotion_against_exhaustive_suffixes():

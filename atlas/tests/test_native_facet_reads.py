@@ -106,12 +106,23 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
         assert batch == tuple(frame(tok, t, **({"system": QUERY} if query else {})) for t in texts)
         return independent(texts, query)
 
-    results, errors = evaluate(data, questions, tok, exact, capture, include_suffix=True,
-                               include_factorial=True, framed=True)
+    results, errors, audit = evaluate(data, questions, tok, exact, capture, include_suffix=True,
+                                      include_factorial=True, framed=True, boundary_limit=0.)
+    assert audit["drift"] == (0., 0.) and len(audit["active"]) == len(data)
+    from atlas.benchmarks.native_facet_opportunity import paired_report
+
+    report = paired_report([{"1": [(0, 2)]}, {"2": [(0, 2)]}], results, audit)
+    for cap in (3, 4):
+        assert report[cap]["reach"]["questions"] == 2
+        assert report[cap]["deltas"]["joint_minus_isolated"] == [0, 0]
+        assert report[cap]["deltas"]["suffix_interaction"] == [0, 0]
+        assert report[cap]["deltas"]["reverse"] == [0, 0]
     assert calls == ["docs", "capture", "query", "query"] and errors == (0.,) * 4
     for cap, rows in results.items():
         assert len(rows) == 2
-        for row in rows:
+        for row, trace in zip(rows, audit["traces"][cap], strict=True):
+            assert trace.opened == row["linked"] and trace.replacement is None
+            assert row["heading"][:2] == trace.opened[:2]
             assert row["joint"] == row["separate"] == row["joint_reverse"]
             assert row["suffix_joint"] == row["suffix_separate"]
             assert row["joint"][:3] == row["suffix_joint"][:3]
@@ -126,3 +137,12 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
     with pytest.raises(ValueError, match="document content"):
         evaluate(data, ["one"], tok, independent,
                  lambda ids, pos: capture(ids, pos[:-1]))
+
+    def drifted(ids, pos):
+        views, errors = capture(ids, pos)
+        return views._replace(joint_forward=tuple(2*x for x in views[0])), errors
+
+    calls.clear()
+    with pytest.raises(RuntimeError, match="boundary drift"):
+        evaluate(data, ["one"], tok, independent, drifted, boundary_limit=0.)
+    assert calls == ["docs", "capture"]
