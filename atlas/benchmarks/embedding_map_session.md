@@ -56,6 +56,84 @@ the other plan to the harness. Charge external search, model and setup
 costs separately. This switch isolates planning with an existing index.
 It does not remove the setup cost of constructing the session.
 
+## Surface connections before planning reads
+
+A harness can request terms absent from its question with two local span
+pointers per term. This uses the compressed 8B map and the corpus term
+index without invoking search or opening files. No source pairs are
+materialized at build time. All sources can contribute, even when only
+two contain a term. Pass the question's original query vector.
+
+```python
+from atlas.benchmarks.embedding_associations import Associations
+from atlas.benchmarks.embedding_pair_terms import PairIndex
+
+index = PairIndex(bank, Associations(bank, search))
+report = index.suggest(question, encode_query(question), limit=8)
+if report["terms"]:
+    reads = index.read(OpenLedger(paths, 2, 1536), report, rank=1)
+```
+
+Keep reports private. The optional read checks both original spans
+against current pointers and verifies the term in both. If the budget
+cannot fit both, neither is opened. A shared term can be ambiguous and
+does not prove a factual relationship.
+
+Let w be reciprocal rank among all source codes. For each term let M
+be the sum of w over distinct sources containing it and S the sum of
+their squared weights. The pairs score uses sqrt(M² − S) times source
+IDF, computed with two sparse products. This removes all self-products.
+Sum uses M, self uses sqrt(S), average divides the pair signal by
+sqrt(n(n−1)) for n sources, and best uses the geometric mean of the two
+highest weights. Each uses the same IDF and excludes question terms and
+single-source terms. For all of these controls return the first matching
+span from each of the two highest-weight sources. Uniform gives every
+source one vote for term scoring while keeping the same example choice.
+Wrong shifts the weights by half the source table before both steps.
+
+### Do both proposed spans contain the term in labeled evidence?
+
+Use the same 6606-source TRAIN bank and the first 560 prose questions.
+Only 404 have an unasked term shared by annotated bytes of at least two
+unchanged support sources. Include all 560 in the denominator.
+
+```python
+from atlas.benchmarks.embedding_pair_terms import grade
+
+reports = [index.compare(q, v) for q, v in zip(questions[:560], vectors[:560], strict=True)]
+totals, results = grade(data, questions[:560], labels[:560], changed, reports)
+```
+
+Vocabulary counts a top-eight term present in two required sources'
+annotated bytes anywhere. Paired requires it in the overlap between each
+proposed span and its own annotated bytes. First uses only the top term.
+No direct uses the 380 questions without heading links between required
+sources. The last column is median source frequency across suggestions.
+
+| Mode | Vocabulary | Paired first | Paired top 8 | No direct top 8 | Median sources |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| pairs | 354 | 165 | 239 | 150 | 154 |
+| sum | 352 | 153 | 261 | 152 | 35 |
+| self | 208 | 71 | 159 | 58 | 6 |
+| average | 147 | 47 | 119 | 31 | 3 |
+| best | 293 | 71 | 210 | 131 | 37 |
+| uniform | 203 | 24 | 146 | 78 | 836 |
+| wrong | 115 | 0 | 0 | 0 | 418 |
+
+The default pairs mode prioritizes the first suggestion. For a list use
+`mode="sum"`, which won 35 and lost 13 top-eight cases against pairs.
+On the 80 MuSiQue questions pairs trailed sum both first (21 vs 24) and
+top eight (34 vs 40). The earlier proposal-restricted
+`Associations.suggest(request, weighting="map")` gave 83 first and 220
+top-eight paired hits under the same grader. Its outside-occurrence
+filter and smaller candidate pool differ. Only the table above holds
+the candidate vocabulary fixed.
+
+These are retrospective pointer checks against annotations. The replay
+did not execute 560 live ledger sessions or test downstream answers.
+The method combines independently encoded sources using corpus-wide
+postings. It does not require a joint transformer forward.
+
 ## Find a third source after two leads
 
 Use `Associations(bank, search).connections(left_id, right_id, question=q)`
