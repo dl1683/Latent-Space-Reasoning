@@ -137,6 +137,12 @@ class MapSession:
         self._encode_query = encode_query
         self._search = search
 
+    def survey(self, topics):
+        """Compare free-form topics across the whole map without search or verified reads."""
+        from atlas.benchmarks.embedding_survey import Survey
+
+        return Survey(self._bank, self._encode_query, topics)
+
     def plan(self, question, *, max_calls=8, max_bytes=3072):
         if not isinstance(question, str) or not question.strip():
             raise ValueError("expected a nonempty question")

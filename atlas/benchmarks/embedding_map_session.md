@@ -132,6 +132,97 @@ separately. To reach sources outside the original set use request.record
 with replan instead. The example selector is a lexical control tested
 on UTF-8 text. It makes no model calls.
 
+## Survey the whole collection before choosing a search
+
+Give the session two or more free-form topic prompts. It embeds each
+prompt once and compares every source with every prompt using only the
+binary map. No search callback or raw source reads are needed. The view
+stores one float32 value per topic and source plus the assignments. Keep
+the results private and discard the view on edits.
+
+```python
+topics = ["Python source code", "Science, research and technology",
+          "Music, singers, bands and albums", "Geography, cities and countries"]
+view = session.survey(topics)
+overview = view.describe(examples=2)
+code_pointers = view.members(topics[0])
+joint_pointers = view.between(topics[0], topics[1])
+verified = view.read(OpenLedger(paths, 3, 3072), topics[0], also=topics[1])
+```
+
+Each source goes to the highest scoring prompt. Exact ties are counted
+separately. The counts are relative preferences among the supplied topics.
+A source can be a weak match to every topic and still have a winner.
+Changing the alternatives can change the counts substantially. The
+summary includes opening pointers with SHA-256 digests for examples. Members
+are ordered by alignment within a topic. Between ranks **all** sources by
+their weaker score for a pair. This suggests places to look even when
+neither topic won the assignment. It cannot establish a relationship.
+Only read opens files, verifies the requested bytes and charges the
+ledger. Omit also to inspect assigned examples for just one topic.
+
+### Public development check
+
+Using the 8B encoder settings in embedding_2wiki, we encoded 20 new
+English topic prompts as queries in a single length-sorted pool. For the
+mixed snapshot from embedding_code_transfer and a fresh rebuild without
+its 512 CosQA sources, we exported and restored both binary modes and ran
+each group below independently. Raw compares the same normalized query
+vectors with the original independent unit source rows. Each entry lists
+the number of CosQA sources assigned to the first prompt, the number of
+other sources also assigned there, and the number assigned there on the
+separate 6094-source prose-only rebuild.
+
+| Topic group | Raw | Uncentered signs (live) | Centered signs (bits) |
+|---|---:|---:|---:|
+| A | 467 / 258 / 258 | 459 / 311 / 311 | 511 / 2377 / 2959 |
+| B | 506 / 502 / 502 | 506 / 568 / 568 | 511 / 2296 / 3125 |
+| C | 510 / 0 / 0 | 509 / 0 / 0 | 512 / 27 / 85 |
+| D | 492 / 1 / 1 | 487 / 2 / 2 | 512 / 346 / 702 |
+
+The exact prompt groups in order are
+
+```json
+{
+  "A": [
+    "Source code implementing a computer program",
+    "Encyclopedia articles about people, places, or events"
+  ],
+  "B": [
+    "Functions, methods, and programming syntax",
+    "Factual descriptions written in ordinary prose"
+  ],
+  "C": [
+    "Python source code",
+    "Sports teams, athletes and competitions",
+    "Films, actors and television series",
+    "Music, singers, bands and albums",
+    "Books, authors, literature and poetry",
+    "Political leaders, elections and government",
+    "History, wars and military service",
+    "Geography, cities and countries",
+    "Science, research and technology",
+    "Schools, education and universities",
+    "Art, architecture and museums",
+    "Companies, products and business"
+  ],
+  "D": [
+    "How do I implement this in a programming language?",
+    "Who was this person and what did they do?",
+    "Which places are described here?",
+    "What is the story of this event?"
+  ]
+}
+```
+
+These are caller inputs for reproduction. The session has no built-in
+taxonomy. This is a format contrast using collection membership as a
+proxy. It does not grade the other topics, mixed-topic pointers, or
+answer quality. Centering changes the meaning of comparisons across
+prompts. In particular, the default centered mode assigned 2959 prose
+sources to programming in group A on a corpus with no CosQA. Do not use
+this as an inventory, absence detector or automatic search filter.
+
 ## Restart and refresh
 
 ```python
