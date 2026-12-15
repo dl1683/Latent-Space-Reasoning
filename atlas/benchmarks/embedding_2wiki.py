@@ -52,7 +52,7 @@ from atlas.benchmarks.native_musique_navigation import _normalize, _panel, _sour
 TRAIN = "954842f2fade23d31438483304b298626adee4767bb467c2ae78cc5ce313d613"
 
 
-def _select(records, previous, questions, count, *, skip=0):
+def _select(records, previous, questions, count, *, skip=0, grouped=False):
     titles, bodies = set(), set()
     for raw in previous.values():
         title, _, body = raw.decode().partition("\n")
@@ -60,6 +60,7 @@ def _select(records, previous, questions, count, *, skip=0):
         bodies.add(_normalize(body))
     seen = {_normalize(q) for q, _ in questions}
     data, cases, changed = {}, [], set()
+    groups = []
     for record in records:
         q = record["question"]
         context = record["context"]
@@ -75,9 +76,12 @@ def _select(records, previous, questions, count, *, skip=0):
         if len(supports) < 2 or not supports.issubset(names):
             continue
         gold = set()
+        group = {}
         for title, body in zip(names, texts, strict=True):
             key, safe, altered = _source(dict(title=title, paragraph_text=body), False)
             data[key] = safe
+            if grouped:
+                group[key] = safe
             if altered:
                 changed.add(key)
             if title in supports:
@@ -86,12 +90,16 @@ def _select(records, previous, questions, count, *, skip=0):
         titles.update(new_titles)
         bodies.update(new_bodies)
         cases.append((q, gold))
+        if grouped and not skip:
+            groups.append((group, (q, gold), changed.intersection(group)))
         if skip and len(cases) == skip:
             # Retain all text exclusions but start an independent corpus.
             data, cases, changed = {}, [], set()
             skip = 0
             continue
         if not skip and len(cases) == count:
+            if grouped:
+                return groups
             return dict(sorted(data.items())), cases, changed
     raise ValueError("insufficient disjoint training records")
 
@@ -111,7 +119,16 @@ def selective_panel(path, musique_train):
     return _training_panels(path, musique_train, (240,))[0]
 
 
-def _training_panels(path, musique_train, offsets):
+def coverage_panel(path, musique_train):
+    """Fifth TRAIN group, retaining exclusions from the first 320 records.
+
+    The original 2048-candidate prefix runs out before this group is
+    complete. Extend the same hash ordering without changing prior groups.
+    """
+    return _training_panels(path, musique_train, (320,), candidate_count=4096)[0]
+
+
+def _training_panels(path, musique_train, offsets, *, candidate_count=2048, grouped=False):
     with path.open("rb") as source:
         if file_digest(source, "sha256").hexdigest() != TRAIN:
             raise ValueError("expected pinned 2Wiki training shard")
@@ -120,7 +137,7 @@ def _training_panels(path, musique_train, offsets):
         source.seek(0)
         table = pq.ParquetFile(source)
         ids = table.read(columns=["id"])["id"].to_pylist()
-        candidates = nsmallest(2048, range(len(ids)), key=lambda i: sha256(ids[i].encode()).digest())
+        candidates = nsmallest(candidate_count, range(len(ids)), key=lambda i: sha256(ids[i].encode()).digest())
         wanted = set(candidates)
         rows, start = {}, 0
         for chunk in table.iter_batches(batch_size=1024, columns=["question", "context", "supporting_facts.title"],
@@ -130,7 +147,7 @@ def _training_panels(path, musique_train, offsets):
                 rows.update(zip(keep, chunk.take([i - start for i in keep]).to_pylist(), strict=True))
             start += len(chunk)
     previous, questions, _ = _panel(musique_train, 0, development=True)
-    return [_select((rows[i] for i in candidates), previous, questions, 80, skip=skip)
+    return [_select((rows[i] for i in candidates), previous, questions, 80, skip=skip, grouped=grouped)
             for skip in offsets]
 
 
