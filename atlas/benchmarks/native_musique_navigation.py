@@ -430,6 +430,49 @@ def _feedback_coverage(rankings, repairable):
     return report
 
 
+def _paired_feedback(rankings, repairable):
+    """Compare matched evidence with controls on the same question and prompt.
+
+    Classify a split only when neither step covers the whole missing set.
+    The union diagnoses complementarity, never a successful top-16. Check
+    each control list separately before checking the union of controls.
+    """
+    report = {}
+    for prefix in ("", "read_"):
+        matched = rankings.get(prefix + "matched")
+        controls = [prefix + arm for arm in ("off", "foreign", "trained_off")
+                    if prefix + arm in rankings]
+        if matched is None or not controls:
+            continue
+        common = repairable.keys() & matched.keys()
+        for label in controls:
+            common.intersection_update(rankings[label])
+        counts = {}
+        for i in sorted(common):
+            required = repairable[i]
+            first, second, pooled = matched[i]
+            one = required <= first or required <= second
+            if required <= pooled:
+                kind = "pooled_and_step" if one else "pooled_only"
+            elif one:
+                kind = "lost_by_pooling"
+            elif required <= first | second:
+                kind = "split_across_steps"
+            else:
+                kind = "incomplete"
+            rows = [row for label in controls for row in rankings[label][i]]
+            if any(required <= row for row in rows):
+                overlap = "single_control_list"
+            elif required <= set().union(*rows):
+                overlap = "across_control_lists"
+            else:
+                overlap = "absent_from_control_union"
+            counts.setdefault(kind, Counter())[overlap] += 1
+        report[prefix + "matched"] = dict(controls=controls, paired=len(common),
+                                           skipped=len(repairable) - len(common), counts=counts)
+    return report
+
+
 def _proposal_drift(index, data, cases, changed, seeds, distractors, repairable, proposed, results):
     """Grade existing proposals before tail selection, with no new reads.
 
@@ -770,7 +813,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     With reach=True and a native reader, step_diagnostics=True reports
     feedback_coverage on repairable blind misses. Each key is a three-bit
     string for first, second and pooled top-16 presence. Only pooled
-    candidates drive reads. Additional scoring time is charged to each rank.
+    candidates drive reads. paired_feedback compares those same questions
+    against all available controls, separating split evidence from complete
+    lists. Additional scoring time is charged to each rank.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -959,6 +1004,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 paths, index, data, cases, changed, blind_rows, pools["entire_order"], repairable=repairable)
             if step_diagnostics:
                 metadata["feedback_coverage"] = _feedback_coverage(feedback, repairable)
+                metadata["paired_feedback"] = _paired_feedback(feedback, repairable)
             if proposed:
                 metadata["proposal_drift"] = _proposal_drift(
                     index, data, cases, changed, seed_sources, options["seed_distractors"],

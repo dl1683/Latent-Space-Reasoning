@@ -457,6 +457,29 @@ def test_feedback_coverage_never_unions_two_partial_top_16_lists():
         run(None, reach=True, step_diagnostics=True)
 
 
+def test_paired_feedback_compares_same_question_without_crediting_control_unions():
+    from atlas.benchmarks.native_musique_navigation import _paired_feedback
+
+    a, b, both, empty = {"a"}, {"b"}, {"a", "b"}, set()
+    required = dict.fromkeys(range(6), both)
+    matched = {0: (a, b, empty), 1: (both, b, a), 2: (a, b, both),
+               3: (both, a, both), 4: (a, a, a), 5: (a, b, empty)}
+    off = dict.fromkeys(required, (a, empty, empty))
+    foreign = {**off, 1: (empty, b, empty), 2: (empty, empty, both)}
+    fitted = {i: off[i] for i in range(5)}
+    report = _paired_feedback(dict(matched=matched, off=off, foreign=foreign,
+                                   trained_off=fitted, read_matched=matched, read_off=foreign), required)
+    assert report["matched"] == dict(
+        controls=["off", "foreign", "trained_off"], paired=5, skipped=1,
+        counts=dict(split_across_steps={"absent_from_control_union": 1},
+                    lost_by_pooling={"across_control_lists": 1},
+                    pooled_only={"single_control_list": 1},
+                    pooled_and_step={"absent_from_control_union": 1},
+                    incomplete={"absent_from_control_union": 1}))
+    assert report["read_matched"]["paired"] == 6
+    assert report["read_matched"]["counts"]["split_across_steps"] == {"absent_from_control_union": 2}
+
+
 def test_proposal_drift_distinguishes_partial_support_selection_and_verified_rescue():
     from collections import namedtuple
     from types import SimpleNamespace
