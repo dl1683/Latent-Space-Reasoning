@@ -282,6 +282,46 @@ class GatedGenerateTests(unittest.TestCase):
         for stored, before in zip(bank[:2], original):
             self.assertTrue(torch.equal(stored, before))
 
+    def test_answer_and_eos_gradients_match_serial_and_chunked_teacher_forcing(self):
+        """An exact frozen prefix supports two private differentiable updates and a live G."""
+        r, gated = self._pair(gate=0.5)
+        with torch.no_grad():
+            prefix = r.model.model(**r.tokenizer("source"), use_cache=True).past_key_values
+            bank = NativeKvReader._stack_cache(r, prefix)
+        slots = self.mem.global_slots.clone().requires_grad_()
+        embed = r.model.get_input_embeddings()
+        transition = torch.nn.Linear(embed.embedding_dim, embed.embedding_dim)
+        targets = torch.tensor([[17, 41, 23, r.model.config.eos_token_id]])
+
+        def evaluate(serial):
+            memory = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+            cache = r._build_dynamic_cache(*bank)
+
+            def step(rows):
+                return gated.trunk_forward(inputs_embeds=rows, memory=memory, use_cache=True,
+                                           past_key_values=cache).last_hidden_state
+
+            h = step(embed(r.tokenizer("query")["input_ids"]))[:, -1:]
+            first_update = transition(h)
+            second_update = transition(step(first_update))
+            # The second update predicts the first answer. The final answer predicts EOS.
+            rows = torch.cat((second_update, embed(targets[:, :-1])), dim=1)
+            hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
+            logits = r.model.lm_head(hidden)
+            loss = torch.nn.functional.cross_entropy(logits[0], targets[0])
+            grads = torch.autograd.grad(loss, (slots, transition.weight, first_update, second_update))
+            return logits.detach(), grads
+
+        serial, serial_grads = evaluate(True)
+        chunked, chunked_grads = evaluate(False)
+        torch.testing.assert_close(serial, chunked, atol=1e-5, rtol=1e-5)
+        for name, a, b in zip(("G", "transition", "update 1", "update 2"), serial_grads, chunked_grads):
+            with self.subTest(gradient=name):
+                for grad in (a, b):
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertGreater(grad.norm().item(), 0)
+                torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-4)
+
     def test_generate_from_bank_prepares_memory_under_no_grad(self):
         """#1064: a raw LatentMemoryInput is prepared once, inside no_grad (an immutable, K/V-memoized snapshot)."""
         r, gated = self._pair(gate=2.0)
