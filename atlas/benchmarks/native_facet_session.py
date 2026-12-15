@@ -7,6 +7,7 @@ from atlas.benchmarks.native_facet_framing import frame
 from atlas.benchmarks.native_facet_navigation import facets
 from atlas.benchmarks.native_facet_panel import QUERY
 from atlas.benchmarks.native_facet_reads import acquire, promotion
+from atlas.benchmarks.native_session import _embedding_pointers
 
 
 class JointSession:
@@ -52,22 +53,46 @@ class JointRequest:
     """The original plan is available for an explicit same-budget control."""
 
     def __init__(self, linked, pointers, scores):
+        pointers = tuple(pointers)
+        binding = linked.preview._binding
+        binding.validate()
+        if pointers != _embedding_pointers(binding):
+            raise ValueError("expected all canonical active pointers")
+        scores = np.array(scores, dtype=np.float64, copy=True)
+        if (scores.ndim != 2 or scores.shape[0] != len(pointers) or not scores.shape[1]
+                or not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any()):
+            raise ValueError("expected aligned facet affinities")
         self.linked, self._pointers, self._scores = linked, pointers, scores
 
     def describe(self, *, limit=8):
-        """Static affinities before any read. These can reflect other sources."""
+        """Advisory affinities and additional coverage beyond scheduled reads."""
         if type(limit) is not int or limit < 1:
             raise ValueError("expected positive limit")
         report = self.linked.describe()
-        initial = {row[0] for row in self.linked.preview._details}
+        candidates = {detail[0]: row for detail, row in zip(
+            self.linked.preview._details, report["candidates"], strict=True)}
+        scheduled = [i for i, p in enumerate(self._pointers)
+                     if p in candidates and candidates[p]["read"] is not None]
+        covered = self._scores[scheduled].max(axis=0, initial=0.)
+        gain = np.maximum(self._scores - covered, 0.).mean(axis=1)
         values = self._scores.mean(axis=1)
-        order = np.argsort(-values, kind="stable")[:limit]
-        report["joint"] = [dict(pointer=self._pointers[i].to_dict(), affinity=float(values[i]),
-                                outside_plan=self._pointers[i] not in initial) for i in order]
+
+        def describe_row(i):
+            p = self._pointers[i]
+            candidate = candidates.get(p, {})
+            return dict(pointer=p.to_dict(), affinity=float(values[i]), additional_affinity=float(gain[i]),
+                        planned_read=candidate.get("read"), skip=candidate.get("skip", "not_ranked"),
+                        outside_plan=candidate.get("read") is None)
+
+        report["joint"] = [describe_row(i) for i in np.argsort(-values, kind="stable")[:limit]]
+        order = np.argsort(-gain, kind="stable")
+        report["joint_alternatives"] = [describe_row(i) for i in order[:limit] if gain[i] > 0]
         self.linked.preview._binding.validate()
         return report
 
-    def record(self, ledger, *, stop=None):
-        """Use the matched replay's single adaptive promotion after two verified opens."""
-        return self.linked.record(ledger, replan=promotion(self.linked, self._pointers, self._scores),
-                                  stop=stop)
+    def record(self, ledger, *, stop=None, experimental_promotion=False):
+        """Keep the linked plan by default. Opt in only to reproduce the pilot."""
+        if type(experimental_promotion) is not bool:
+            raise TypeError("expected boolean experimental_promotion")
+        replan = promotion(self.linked, self._pointers, self._scores) if experimental_promotion else None
+        return self.linked.record(ledger, replan=replan, stop=stop)

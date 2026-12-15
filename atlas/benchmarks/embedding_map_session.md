@@ -599,18 +599,26 @@ reader = JointSession(atlas, directory, data, tokenizer, independent, capture,
                       boundary_limit=boundary_limit)
 for question in questions:
     request = reader.plan(question)
-    guide = request.describe()   # includes joint candidates outside the linked plan
+    guide = request.describe()
+    suggestions = guide["joint_alternatives"]  # advisory only, no source reads
     pairs, trace = request.record(OpenLedger(paths, 4, 2048))
     # Use only verified pairs to ground the answer.
 ```
 
 Each plan encodes the question once and scores every retained span.
 The guide reports mean affinity before any reads. A high affinity can
-reflect context borrowed from a different source. After two verified
-reads the reader can promote one affordable span based on residual
-token coverage and resume the original order. For the linked control,
-use `request.linked.record` with a separate fresh ledger. The two paths
-share the evaluation's scoring rule, first two reads and caps.
+reflect context borrowed from a different source. `joint_alternatives`
+ranks spans by their mean positive improvement over the best scheduled
+score for each query token. Each alternative is compared independently
+to the same plan. Overlapping suggestions can duplicate one another.
+`outside_plan` now includes ranked spans skipped for call or byte limits.
+Check `skip` and `planned_read` before deciding what to investigate.
+These hints establish neither factual support nor affordability.
+
+**Behavior change.** By default `request.record` executes the linked
+plan unchanged. To replay the original single promotion after two
+verified opens, pass `experimental_promotion=True` with a fresh ledger.
+The comparison uses the same question encoding and budget.
 `reader.row_bytes` counts only the two retained float32 token tables.
 The donor, pooled map, search, pointer metadata and temporaries cost extra.
 Tests with the pinned tokenizer and explicit arrays check reuse, replay

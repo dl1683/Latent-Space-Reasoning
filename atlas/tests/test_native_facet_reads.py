@@ -169,7 +169,9 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment(tmp_path)
         ledger = OpenLedger(paths, 4, 2048)
         pairs, trace = request.record(ledger)
         assert ledger.verified == len(pairs) == 4
-        assert trace.opened == expected["joint"]
+        assert trace.opened == expected["linked"]
+        replay = request.record(OpenLedger(paths, 4, 2048), experimental_promotion=True)
+        assert replay[1].opened == expected["joint"]
         assert request.linked.record(OpenLedger(paths, 4, 2048))[1].opened == expected["linked"]
     atlas.maintain(withdraw_sources=["1"], persist_dir=directory)
     with pytest.raises(RuntimeError, match="generation"):
@@ -203,6 +205,32 @@ def test_joint_signal_changes_only_post_prefix_choice(tmp_path):
         request = JointRequest(plan, bank.pointers, scores)
         assert request.describe()["joint"][1]["outside_plan"]
         pairs, _ = request.record(OpenLedger(paths, 4, 4))
+        assert "".join(p.source_id for p, _ in pairs) == "abcd"
+        pairs, _ = request.record(OpenLedger(paths, 4, 4), experimental_promotion=True)
         assert "".join(p.source_id for p, _ in pairs) == expected
-        pairs, _ = request.record(OpenLedger(paths, 4, 4), stop=lambda opened: len(opened) == 2)
+        pairs, _ = request.record(OpenLedger(paths, 4, 4), experimental_promotion=True,
+                                  stop=lambda opened: len(opened) == 2)
         assert "".join(p.source_id for p, _ in pairs) == "ab"
+
+    # Distinguish ranked but over budget from absent and redundant suggestions.
+    for calls, size, reason in ((2, 4, "call_limit"), (4, 2, "byte_limit")):
+        short = session.plan("question", search_only=True, max_calls=calls, max_bytes=size)
+        scores = np.array([[1., 0.], [.5, 0.], [.9, 0.], [0., .7], [0., .8], [.8, 0.]])
+        request = JointRequest(short, bank.pointers, scores)
+        scores.fill(0.)
+        guide = request.describe()
+        assert guide["joint"][0]["planned_read"] == 1
+        assert not guide["joint"][0]["outside_plan"]
+        assert [(r["pointer"]["source_id"], r["skip"], r["additional_affinity"])
+                for r in guide["joint_alternatives"]] == [("e", "not_ranked", .4), ("d", reason, .35)]
+        assert all(r["outside_plan"] for r in guide["joint_alternatives"])
+        assert request.describe(limit=1)["joint_alternatives"] == guide["joint_alternatives"][:1]
+        ledger = OpenLedger(paths, calls, size)
+        with pytest.raises(TypeError):
+            request.record(ledger, experimental_promotion="false")
+        assert ledger.calls == 0
+        assert request.record(ledger)[1].opened == short.record(OpenLedger(paths, calls, size))[1].opened
+    with pytest.raises(ValueError, match="canonical"):
+        JointRequest(short, bank.pointers[::-1], scores)
+    with pytest.raises(ValueError, match="affinities"):
+        JointRequest(short, bank.pointers, scores[:-1])
