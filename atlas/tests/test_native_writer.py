@@ -1292,6 +1292,34 @@ class NativeWriterTests(unittest.TestCase):
                 self.assertIs(call.args[1], self.bank)
                 self.assertIs(call.kwargs["memory"], None if not i else snapshots[i - 1])
 
+    @patch.object(native, "generate_from_bank")
+    def test_pointer_controls_reuse_one_index_including_off(self, generate):
+        self.gated.training = self.reader.model.training = False
+        matched = torch.ones(1, 32, 512)
+        foreign = -matched
+        index = Mock()
+        readout = (index, 16)
+        self.gated.prepare_memory.side_effect = [object(), object()]
+        generate.return_value = dict(text="answer", pointers=(), pointer_scores=())
+        kwargs = dict(version="current", matched=matched, swapped=foreign,
+                      transition=lambda x: x, max_new_tokens=48)
+        args = (self.reader, self.gated, self.bank, {"a": "Which?", "b": "Where?"})
+        for bad in ((index, 0), (index, True), (object(), 16)):
+            with self.assertRaisesRegex(ValueError, "value index"):
+                native.generate_memory_controls(*args, **kwargs, value_readout=bad)
+        self.gated.prepare_memory.assert_not_called()
+        generate.assert_not_called()
+        rows = native.generate_memory_controls(*args, **kwargs, value_readout=readout)
+        self.assertEqual(generate.call_count, 6)
+        for i, call in enumerate(generate.call_args_list):
+            self.assertIs(call.args[1], self.bank)
+            self.assertIs(call.kwargs["_value_readout"], readout)
+            self.assertEqual(call.kwargs["latent_steps"], 2)
+            self.assertEqual(call.kwargs["memory"] is None, i % 3 == 0)
+        self.assertEqual(self.gated.prepare_memory.call_count, 2)
+        for arm in ("off", "matched", "swapped"):
+            self.assertEqual([row["pointers"] for row in rows[arm]], [(), ()])
+
     def test_initial_and_revision_use_separate_forks(self):
         def record(**kw):
             cache = kw["past_key_values"]

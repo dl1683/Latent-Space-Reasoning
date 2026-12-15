@@ -100,6 +100,38 @@ class TestNativeGenerate(unittest.TestCase):
         self.assertEqual(r.decode_args[1], 12)
         self.assertEqual(checks, ["native_query_prefill", "native_latent_step", "native_latent_step", "native_free_decode"])
 
+    def test_pointer_readout_before_decode_with_slots_off(self):
+        # Recording doubles only; no donor model is instantiated.
+        r = FakeReader()
+        r.n_layers = 36
+        gated = mock.Mock(spec=GatedLatentReader)
+        gated.base_model = r.model
+        gated.trunk_forward.side_effect = lambda memory, **kw: r.forward(**kw)
+        decode = r._greedy_decode
+        r._greedy_decode = lambda *a, forward=None, **kw: decode(*a, **kw)
+        index = mock.Mock()
+        index.pointers = ("a", "b")
+
+        def score(cache, layers, length, k):
+            self.assertEqual((layers, length, k), (36, 12, 2))
+            self.assertEqual(len(r.calls), 3)
+            self.assertEqual(r.head_calls, 0)
+            self.assertEqual(r.decoded, [])
+            return (), ()
+
+        index.score.side_effect = score
+        result = generate_from_bank(r, (3, 0, 8), "q", gated=gated,
+                                    memory=None, transition=lambda h: h, latent_steps=2,
+                                    max_new_tokens=1, _value_readout=(index, 2))
+        self.assertEqual(result["pointers"], ())
+        self.assertEqual(result["indexed_spans"], 2)
+        self.assertEqual(result["forward_passes"], 3)
+        self.assertEqual(r.head_calls, 1)
+        self.assertEqual([c.kwargs["memory"] for c in gated.trunk_forward.call_args_list],
+                         [None, None, None])
+        index.score.assert_called_once()
+        gated.prepare_memory.assert_not_called()
+
     def test_pause_has_same_forward_count_and_positions(self):
         a, b = FakeReader(), FakeReader()
         x = generate_from_bank(a, (3, 0, 8), "q", latent_steps=2)
