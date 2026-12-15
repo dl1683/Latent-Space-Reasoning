@@ -21,6 +21,7 @@ from atlas.benchmarks.native_code_banks import _rank
 from atlas.benchmarks.native_facet_pilot import REVISION
 from atlas.benchmarks.native_multimodal import input_digest, prepare, source_digest
 from atlas.benchmarks.native_multimodal_reads import Sources
+from atlas.benchmarks.native_multimodal_map import hide_titles
 from atlas.benchmarks.verified_opens import OpenLedger
 
 
@@ -238,11 +239,20 @@ def main():
     torch.set_num_threads(1)
     processor = AutoProcessor.from_pretrained(args.processor, local_files_only=True)
     config = Qwen3VLConfig.from_pretrained(args.processor, local_files_only=True)
-    for pin, ids, records, cases in panel(args.dataset, args.images):
+    for hidden, (pin, ids, records, cases) in zip(
+            _csv("hidden"), panel(args.dataset, args.images), strict=True):
+        masked = hide_titles(records)
+        if hidden["bank"] != pin["bank"] or source_digest(masked) != hidden["source_digest"]:
+            raise ValueError("hidden source mismatch")
         for name, order in (("reverse", records[::-1]), ("forward", records)):
             batch = prepare(processor, config, order, max_tokens=4096)
             if input_digest(batch) != pin[name] or batch["input_ids"].numel() != int(pin["tokens"]):
                 raise ValueError(f"{name} input mismatch")
+            neutral = prepare(processor, config, hide_titles(order), max_tokens=4096)
+            if (input_digest(neutral) != hidden[name]
+                    or neutral["input_ids"].numel() != int(hidden["tokens"])
+                    or not torch.equal(neutral["pixel_values"], batch["pixel_values"])):
+                raise ValueError(f"{name} hidden input mismatch")
         costs = dict(zip(ids, torch.bincount(batch["owners"]).tolist(), strict=True))
         verify_controls(ids, records, cases, costs)
         print(pin["bank"][:6], sum(costs.values()), "verified")

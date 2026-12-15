@@ -2105,3 +2105,38 @@ model load. Peak sampled GPU use was 5,762 MiB at a peak temperature
 of 65 °C across six bursts. The GPU lease returned to idle.
 No query was encoded. This checks the capture path only. A quality
 test still needs identical queries and read budgets across masks.
+
+#### Reusable terminal maps and image-title control
+
+The [map builder](native_multimodal_map.py) accepts an admitted donor,
+processor, canonical IDs and records, the chosen bank pin and the same
+guards as `capture_orders`. For `hidden=True` supply the matching
+[hidden pin](native_multimodal_hidden.csv). This replaces every image
+title with "Image" before tokenization and keeps text, tables and record
+order intact. The offline replay above checks both conditions in both
+orders, including exact equality of processed pixels. The hidden banks
+span 3,144 to 4,030 tokens. Title removal can change absolute positions.
+Compare joint and isolated within each condition. Text and tables can
+still name entities, so hiding titles alone cannot establish pixel use.
+
+One capture returns six maps. For each mask normalize each source's
+4096-dimensional terminal vector separately in each order, sum the
+aligned vectors and normalize again. Retain both individual orders for
+diagnosis. The combined FP32 matrix costs 16 KiB per source per mask,
+excluding metadata. No question enters the build.
+
+```python
+# Reuse a single CPU query terminal across every map.
+ranking = maps["joint"].rank(query)  # all (source ID, cosine) pairs
+reads = maps["joint"].read(sources, ledger, query)
+```
+
+The general ranking needs only the map and query. The paired benchmark
+uses `Sources.bind(ids, records)` with original records for verification
+and a fresh two-call ledger per arm. Select the highest-ranked non-image
+and image before opening either, with canonical ties. No title follow
+or lexical reranking. Score both supports together and count paired
+wins and losses against isolated on the same questions. Report the
+12-bank and 10-bank subsets separately, including order disagreement
+and the eight failed Follow leads. This is a proposed quality protocol.
+The technical check above produced no question scores.

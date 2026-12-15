@@ -172,3 +172,50 @@ def test_linked_first_read_uses_title_membership_and_falls_back(tmp_path):
         assert bank.lexical(OpenLedger(paths, 2, 80), "concert", "follow")[0][0] == "a"
         reads = bank.lexical(OpenLedger(paths, 2, 80), "concert", "linked")
         assert [s for s, _ in reads] == [first, "c"]
+
+
+def test_terminal_maps_share_capture_and_reuse_across_questions(monkeypatch, tmp_path):
+    from atlas.benchmarks import native_multimodal_map as mm
+    from atlas.benchmarks.native_facet_capture import TokenViews
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    ids = ("a", "b", "c", "d")
+    records = (("one", None), ("two", None), ("three", b"3"), ("four", b"4"))
+    bank = mm.Sources.bind(ids, records)
+    paths = {k: tmp_path / k for k in ids}
+    for k, (body, raw) in zip(ids, records):
+        paths[k].write_bytes(raw or body.encode())
+    x, y = torch.eye(2, 4096)
+    forward = torch.stack([x, y, x, y])
+    reverse = torch.stack([x, y, 100*y, 100*x])
+    calls = []
+
+    def capture(model, processor, inputs, expected, **kwargs):
+        calls.append(inputs)
+        assert expected == ("source", "f", "r")
+        return None, TokenViews(forward, reverse, reverse, reverse), (), ()
+
+    monkeypatch.setattr(mm, "capture_orders", capture)
+    pin = dict(source_digest="source", forward="f", reverse="r")
+    maps, _, _ = mm.build_maps(None, None, ids, records, pin, hidden=True)
+    assert calls == [records[:2] + (("Image", b"3"), ("Image", b"4"))]
+    assert len(maps) == 6
+    forward.zero_()
+    assert maps["joint"].vectors[2, :2].tolist() == pytest.approx([2**-.5]*2)
+    for name, q, expected in (("joint_forward", x, "ac"), ("joint_reverse", x, "ad"),
+                              ("joint", x, "ac"), ("joint", y, "bc"),
+                              ("isolated", x, "ad"), ("isolated", y, "bc")):
+        ledger = OpenLedger(paths, 2, 10)
+        reads = maps[name].read(bank, ledger, q)
+        assert "".join(k for k, _ in reads) == expected and ledger.verified == 2
+    assert len(calls) == 1
+    for edit in (("edited", b"4"), ("four", b"new")):
+        ledger = OpenLedger(paths, 2, 10)
+        with pytest.raises(ValueError, match="changed"):
+            maps["joint"].read(mm.Sources.bind(ids, records[:-1]+(edit,)), ledger, x)
+        assert ledger.calls == 0
+    for bad in (x*0, x*float("nan"), x[:3]):
+        with pytest.raises(ValueError):
+            maps["joint"].rank(bad)
+    with pytest.raises(ValueError, match="cancelling"):
+        mm.SourceMap.build(bank, reverse, -reverse)
