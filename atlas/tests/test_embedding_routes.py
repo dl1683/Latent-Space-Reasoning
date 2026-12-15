@@ -30,6 +30,68 @@ def fixture():
     return rank, data, state
 
 
+def test_whole_source_reader_verifies_siblings_and_rejects_edits(tmp_path):
+    from atlas.benchmarks.embedding_conditional_routes import WholeSourceReader
+    from atlas.benchmarks.verified_opens import OpenLedger
+    from atlas.engine import Atlas
+
+    atlas = Atlas()
+    raw = b"Here is a sentence. " * 150
+    atlas.maintain(add_or_edit_sources=[("x", raw)], persist_dir=tmp_path / "index")
+    pointers = tuple(atlas.snapshot.pointers)
+    assert len(pointers) > 1
+    rank = SimpleNamespace(_pointers=pointers, _binding=SimpleNamespace(validate=lambda: None))
+    reader = WholeSourceReader(rank)
+    path = tmp_path / "x"
+    path.write_bytes(raw)
+    paths = {"x": path}
+    ledger = OpenLedger(paths, len(pointers), len(raw))
+    pairs = reader.read(ledger, "query", pointers[-1:])
+    assert b"".join(text for _, text in pairs) == raw
+    assert (ledger.calls, ledger.bytes_read) == (len(pointers), len(raw))
+    path.write_bytes(b"!" + raw[1:])
+    with pytest.raises(RuntimeError):
+        reader.read(OpenLedger(paths, len(pointers), len(raw)), "query", pointers[-1:])
+
+
+def test_whole_plan_charges_every_span_or_skips_the_source():
+    from atlas.benchmarks.embedding_conditional_routes import whole_plan
+
+    pointer = namedtuple("Span", "source_id byte_start byte_end")
+    a, b, c = pointer("a", 0, 2), pointer("a", 2, 5), pointer("b", 0, 1)
+    sources = {"a": (b, a), "b": (c,)}
+    assert whole_plan([b, c], sources, calls=2, budget=5) == (a, b)
+    assert whole_plan([b, a, c], sources, calls=3, budget=4) == (c,)
+    assert whole_plan([b, c], sources, calls=1, budget=6) == (c,)
+    assert whole_plan([c, b, a], sources, calls=3, budget=6) == (c, a, b)
+    with pytest.raises(ValueError, match="source map"):
+        whole_plan([a], {"a": (a, c)}, calls=2, budget=3)
+
+
+def test_conditional_routes_use_unexplained_direction_and_validate():
+    from scipy.sparse import csr_matrix
+    from atlas.benchmarks.embedding_conditional_routes import ConditionalRoutes
+
+    rank, _, state = fixture()
+    p = rank._pointers
+    graph = SimpleNamespace(index=SimpleNamespace(pointers=p),
+                            links=csr_matrix(([.7, .3], ([3, 3], [4, 5])), shape=(9, 9)))
+    rank._rows.documents.codes[5] = torch.tensor([0, 1])
+    rank._follow._rows.documents.codes[4] = torch.tensor([0, 1])
+    routes = ConditionalRoutes(rank, graph)
+    query = torch.tensor([1., 1.])
+    assert routes.propose(query, p[:4], mode="plain") == p[4:6]
+    assert routes.propose(query, p[:4], mode="center") == (p[4],)
+    assert routes.propose(query, p[:4]) == (p[5],)
+    assert routes.propose(query, p[:4], mode="permuted") == (p[4],)
+    assert not routes.propose(torch.tensor([1., 0.]), p[:4])
+    with pytest.raises(ValueError, match="unknown lead"):
+        routes.propose(query, (*p[:3], None))
+    state["stale"] = True
+    with pytest.raises(RuntimeError, match="stale"):
+        routes.propose(query, p[:4])
+
+
 def test_five_destinations_survive_three_exclusions_and_reordered_pointers():
     rank, data, state = fixture()
     table = RouteTable(rank, data)
