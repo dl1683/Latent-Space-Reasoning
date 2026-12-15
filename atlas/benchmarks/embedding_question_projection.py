@@ -96,8 +96,8 @@ def evaluate(models, test):
     return results
 
 
-def replay(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query):
-    """Fit once on groups one through five. Rebuild each evaluation map separately."""
+def corpora(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query):
+    """Yield the fit corpus first, then the disjoint evaluation corpora."""
     from atlas.benchmarks.embedding_2wiki import _training_panels
     from atlas.benchmarks.embedding_anchor_navigation import prepare_corpus
     from atlas.benchmarks.native_musique_navigation import _panel
@@ -108,10 +108,9 @@ def replay(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query):
     bodies, rows, links, questions, targets = prepare_corpus(data, cases, wiki_docs, wiki_query)
     if len(bodies) != 4000 or len(cases) != 400 or sum(map(len, targets)) != 958:
         raise ValueError("unexpected fit panel")
-    models = [Projection.fit(rows, links, questions, targets, joint=flag) for flag in (False, True)]
+    yield "fit", (bodies, rows, links, questions, targets), None
     seen = set(bodies)
     prompts = {q for q, _ in cases}
-    results = {}
     for name, (data, cases, changed), docs, query in (
             ("sixth", panels[5], wiki_docs, wiki_query),
             ("mu80", _panel(musique, 0, development=True), mu_docs, mu_query)):
@@ -119,7 +118,18 @@ def replay(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query):
             raise ValueError("overlapping or incomplete panel")
         seen.update(data.values())
         prompts.update(q for q, _ in cases)
-        results[name] = evaluate(models, prepare_corpus(data, cases, docs, query))
-        for result, (_, supports) in zip(results[name], cases, strict=True):
-            result["altered"] = bool(changed.intersection(supports))
+        yield name, prepare_corpus(data, cases, docs, query), [
+            bool(changed.intersection(supports)) for _, supports in cases]
+
+
+def replay(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query):
+    """Fit once on groups one through five. Rebuild each evaluation map separately."""
+    banks = corpora(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query)
+    _, (_, rows, links, questions, targets), _ = next(banks)
+    models = [Projection.fit(rows, links, questions, targets, joint=flag) for flag in (False, True)]
+    results = {}
+    for name, test, altered in banks:
+        results[name] = evaluate(models, test)
+        for result, flag in zip(results[name], altered, strict=True):
+            result["altered"] = flag
     return results

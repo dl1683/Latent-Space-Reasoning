@@ -2484,3 +2484,62 @@ neighbor context. The objective rewards predicting a question from each
 individual passage. It never penalizes selecting several passages that
 cover the same part of a question. A future training comparison should
 directly measure the value of an additional passage given prior reads.
+
+#### Predicting remaining evidence after one verified read
+
+[Remaining evidence replay](embedding_remaining.py) takes the same
+arguments and disjoint fit and evaluation corpora as Projection. The
+8B encoder stays frozen. The learned readout receives the question q
+and the embedding a of its first affordable verified source. No oracle
+lead or second encoder call. The first read is charged. Its identity
+is predictable from the index, so this experiment does not establish
+that a model can reason over newly read text.
+
+For each unit source row x store n, the normalized sum of adjacent
+unit rows on the bidirectional title graph, zero when isolated. With
+four learned 4,096-coordinate weight vectors, score by
+`x·(w0*q + w1*a) + n·(w2*q + w3*a)`, where * multiplies elementwise.
+This is equivalent to a query-independent map with two rows per
+source, `w0*x + w2*n` and `w1*x + w3*n`. The evaluated implementation
+stores x and n so all arms can share them. Ranking can use the entire
+bank without re-encoding any document.
+
+On each of 400 fit questions remove the actual lead from the labeled
+supports. Place equal target mass on all remaining supports. Fill a
+64-source training pool with the highest question-ranked non-supports
+excluding the lead. Use cross entropy with scores scaled by 30 plus
+0.25 times mean squared deviation from initial weights (w0 ones, others
+zero). Fit the four channel masks in parallel with Adam, learning rate
+0.03, four epochs, batches of 16, NumPy seed 27. No evaluation selection.
+Question fit uses w0, Lead adds w1, Graph adds w2 to w0, Joint uses all
+four. Endpoint retains the preceding explicit higher-score control.
+
+Test with all candidates, one frozen fit on both corpora, the preceding
+eight-call cap and per-question byte limits. Each learned arm ranks
+after opening the lead and excludes it from subsequent reads. The two
+mismatch checks permute either the lead vector lookup or neighbor rows
+with seed 27 while retaining the correct first open. Channel mean is a
+post-hoc diagnostic replacing each learned Joint vector by its mean
+without refitting. It does not evaluate a separately trained scalar model.
+
+| Arm | 2Wiki complete / 80 | Opens | Bytes | MuSiQue complete / 80 | Opens | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Question | 55 | 626 | 233,853 | 57 | 619 | 268,007 |
+| Endpoint | 67 | 605 | 226,261 | 56 | 613 | 262,408 |
+| Question fit | 55 | 609 | 226,944 | 58 | 583 | 262,946 |
+| Lead | 55 | 601 | 226,602 | 53 | 545 | 260,770 |
+| Graph | 65 | 610 | 222,380 | 58 | 581 | 261,007 |
+| Joint | 68 | 594 | 223,219 | 55 | 568 | 260,305 |
+| Mismatched lead | 62 | 605 | 224,897 | 51 | 566 | 261,993 |
+| Mismatched neighbors | 51 | 594 | 220,545 | 48 | 575 | 256,889 |
+| Channel mean | 43 | 569 | 223,103 | 18 | 554 | 254,310 |
+
+The replay used 10,617 verified opens. Scoring altered support as a
+miss subtracts one from each 2Wiki count. Joint vs Endpoint wins/loses
+4/3 on 2Wiki and 10/11 on MuSiQue. Joint, Graph and Endpoint each
+complete 123/160 overall. Joint succeeds on nine cases outside the union
+of Question and Endpoint, one on 2Wiki and eight on MuSiQue. Only three
+remain unique when the other learned masks are included. This overlap
+analysis is label-assisted. It does not supply a policy for choosing the
+winner. Keep these exploratory TRAIN results separate from the native
+joint encoder experiment and retain the explicit link control.
