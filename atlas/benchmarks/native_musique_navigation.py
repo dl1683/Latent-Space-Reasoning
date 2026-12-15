@@ -5,8 +5,8 @@ Source: StonyBrookNLP/MuSiQue v1.0 (CC BY 4.0). Select 128 records by
 lowest SHA256 of question ID, deduplicate every candidate title + paragraph
 by content, sanitize, then sort by opaque digest. No query-specific pool at
 search time. Labels describe whole paragraphs, not minimal evidence spans.
-Both panels are exploratory training data. The second uses the next 128
-IDs by hash and can share paragraphs with the first. Count a support only
+All panels are exploratory training data. Each uses 128 consecutive
+IDs by hash and can share paragraphs with other panels. Count a support only
 if unchanged and every byte was read. Redactions remain in the denominator.
 paired_capped uses the strict prefix fitting the actual BM25 read length.
 """
@@ -28,9 +28,9 @@ from atlas.engine import Atlas
 TRAIN = "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a"
 
 
-def _panel(path, panel):
-    if panel not in (0, 1):
-        raise ValueError("expected train panel 0 or 1")
+def _panel(path, panel, title_last=False):
+    if panel not in range(4):
+        raise ValueError("expected train panel 0 through 3")
     digest = sha256()
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -48,6 +48,8 @@ def _panel(path, panel):
         for p in record["paragraphs"]:
             raw = (p["title"] + "\n" + p["paragraph_text"]).encode()
             key = sha256(raw).hexdigest() + ".txt"
+            if title_last:
+                raw = (p["paragraph_text"] + "\n" + p["title"]).encode()
             safe, _ = redact_source_bytes_v3(raw)
             if safe != raw:
                 changed.add(key)
@@ -106,7 +108,7 @@ def _grade(results, data, cases, changed):
         stats[arm] = dict(counts)
         successes[arm] = np.array(full)
     for arm, full in successes.items():
-        for ref in ("bm25", "local", "local_linked"):
+        for ref in ("bm25", "local", "local_linked", "paired"):
             base = successes[ref]
             stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
     return dict(questions=len(cases), supports=sum(len(s) for _, s in cases),
@@ -114,8 +116,8 @@ def _grade(results, data, cases, changed):
                 disjoint=sum(map(len, disjoint)), arms=stats)
 
 
-def run(path, panel=0):
-    data, cases, changed = _panel(path, panel)
+def run(path, panel=0, title_last=False):
+    data, cases, changed = _panel(path, panel, title_last)
     atlas = Atlas()
     with TemporaryDirectory() as folder:
         paths = {name: Path(folder) / name for name in data}
@@ -129,6 +131,8 @@ def run(path, panel=0):
         for q, _ in cases:
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
             results.setdefault("paired", []).append(_read(paths, paired))
+            two_pass = index.shortlist(q, 16384, "two_pass", False, max_opens=16)
+            results.setdefault("two_pass", []).append(_read(paths, two_pass))
             for name in ("novel", "residual", "permuted"):
                 order = index._pair_order(q, 16, control=name)
                 row = index.shortlist(None, 16384, None, False, max_opens=16,
@@ -143,13 +147,15 @@ def run(path, panel=0):
                     results.setdefault(method + kind, []).append(_read(paths, row))
             budget = results["bm25"][-1][1]
             results.setdefault("paired_capped", []).append(_read(paths, paired, budget))
-    return dict(train_sha256=TRAIN, panel=panel, sources=len(data), spans=len(pointers),
+            results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
+    return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
                 source_bytes=sum(map(len, data.values())), **_grade(results, data, cases, changed))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("--panel", type=int, choices=(0, 1), default=0,
-                        help="0 for first 128 IDs by hash, 1 for next 128. Paragraphs may overlap.")
+    parser.add_argument("--panel", type=int, choices=range(4), default=0,
+                        help="128 IDs per panel by hash. Paragraphs may overlap.")
+    parser.add_argument("--title-last", action="store_true", help="Move paragraph titles to the end.")
     print(json.dumps(run(**vars(parser.parse_args()))))

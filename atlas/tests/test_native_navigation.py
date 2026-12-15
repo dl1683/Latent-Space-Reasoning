@@ -74,3 +74,18 @@ def test_whole_paragraph_coverage():
     assert _complete([(3, 7), (0, 4), (7, 11)], 11)
     assert not _complete([(0, 4), (5, 11)], 11)
     assert not _complete([(0, 10)], 11)
+
+
+def test_second_pass_can_reach_a_span_without_question_words(tmp_path):
+    data = {"seed": b"ferry departure pier lighthouse",
+            "direct": b"ferry timetable terminal",
+            "pair": b"pier timetable weather",
+            "bridge": b"lighthouse harbor records",
+            "later": b"market garden lighthouse"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    navigate = bind_navigation(atlas, tmp_path, data)
+    opts = dict(method="two_pass", max_bytes=512, max_opens=4)
+    hits = navigate("ferry departure timetable", **opts)
+    assert [p.source_id for p in hits] == ["seed", "direct", "pair", "bridge"]
+    assert not navigate("zzzzzz", **opts)

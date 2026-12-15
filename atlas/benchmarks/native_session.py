@@ -141,6 +141,8 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     max_bytes=16384, max_opens=16). BM25 seeds nominate other sources by
     shared terms outside the query and query terms absent from each seed.
     This mode already adds follow-ups and omits the directional links.
+    method="two_pass" splits follow-ups between this rule and a second
+    match on non-query terms occurring early in the destination passage.
 
     To keep an external ranking, pass navigate(ranked=result.pointers,
     max_bytes=16384, max_opens=8) instead. Inserts up to one cross-source
@@ -159,7 +161,7 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
                  linked: bool | None = None, max_opens: int | None = None, ranked=None):
         binding.validate()
         if linked is None:
-            linked = method != "paired"
+            linked = method not in ("paired", "two_pass")
         result = index.shortlist(question, max_bytes, method, linked, max_opens=max_opens, ranked=ranked)
         binding.validate()
         return result

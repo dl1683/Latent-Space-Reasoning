@@ -81,6 +81,13 @@ class FollowIndex:
         norm = np.repeat(.25 + .75 * lengths / lengths.mean(), np.diff(bm.indptr))
         bm.data = idf[bm.indices] * 2.2 * bm.data / (bm.data + 1.2 * norm)
         self.lexical = bm
+        self.early = bm.copy()
+        for i, seq in enumerate(streams):
+            first = {}
+            for position, term in enumerate(seq):
+                first.setdefault(term, position + 1)
+            start, end = bm.indptr[i:i + 2]
+            self.early.data[start:end] /= np.sqrt([first[t] for t in bm.indices[start:end]])
         self.directional = _destinations(streams, cross, idf)
 
     def rank(self, pointer: Pointer, focus: str | None, method: str, k: int):
@@ -156,6 +163,7 @@ class NavigationIndex:
         self.sizes = [p.byte_end - p.byte_start for p in self.pointers]
         self.minimum = min(self.sizes)
         self.lexical = index.lexical[order]
+        self.early = index.early[order]
         self.vocab = index.vocab
         sources = np.array([p.source_id for p in self.pointers])
         self.sources = sources
@@ -192,10 +200,10 @@ class NavigationIndex:
             raise ValueError("expected a positive byte budget and boolean linked")
         if max_opens is not None and (type(max_opens) is not int or max_opens < 1):
             raise ValueError("expected a positive open limit")
-        if method == "paired":
+        if method in ("paired", "two_pass"):
             if ranked is not None or linked:
                 raise ValueError("paired search takes a question without additional directional links")
-            order = self._pair_order(question, max_opens)
+            order = self._pair_order(question, max_opens, two_pass=method == "two_pass")
         elif ranked is None:
             scores = self._scores(question, "local" if method is None else method)
             order = np.argsort(-scores, kind="stable")
@@ -223,7 +231,7 @@ class NavigationIndex:
                     max_bytes -= self.sizes[j]
         return tuple(chosen.values())
 
-    def _pair_order(self, question, max_opens, *, control=None):
+    def _pair_order(self, question, max_opens, *, two_pass=False, control=None):
         """Find a complementary passage for each of up to eight BM25 seeds.
 
         Reward rare seed terms outside the question and question terms
@@ -252,7 +260,18 @@ class NavigationIndex:
             scores = residual
         elif control not in (None, "permuted"):
             raise ValueError("unknown paired control")
-        scores[self.sources[:, None] == self.sources[seeds]] = 0
+        if two_pass:
+            # Split the follow-up slots between two distinct objectives for
+            # the highest-ranked seeds. No query overlap needed on pass two.
+            early = (self.early @ seed_terms.T).toarray() - (self.early[:, terms] @ seed_terms[:, terms].T).toarray()
+            early[early < 1e-8] = 0
+            first = (len(seeds) + 1) // 2
+            second = len(seeds) - first
+            scores = np.column_stack((scores[:, :first], early[:, :second]))
+            seeds_for_columns = np.concatenate((seeds[:first], seeds[:second]))
+        else:
+            seeds_for_columns = seeds
+        scores[self.sources[:, None] == self.sources[seeds_for_columns]] = 0
         chosen = list(seeds)
         for column in scores.T:
             column[chosen] = 0
