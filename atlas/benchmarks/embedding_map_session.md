@@ -36,6 +36,45 @@ The stop callback receives the accumulated verified (pointer, bytes) pairs after
 
 Omit search for map-only planning. To use an existing search backend, supply `search(question)` returning a finite ranking of current Atlas Pointer objects. Fusion takes up to 16 distinct search results and validates every supplied pointer. The ledger covers execution only. Account separately for any reads or calls inside your callbacks.
 
+## Allocate the remaining budget with a local reader
+
+Use this opt-in step when the reader can assign a utility to each proposed
+span. This example uses the hybrid ranking's own scores. Replace the
+callback with a local model to test a different estimate.
+
+```python
+request = session.plan(question, max_calls=8, max_bytes=3072)
+
+
+def score(question, candidates):
+    return [row["final_score"] for row in candidates]
+
+
+plan = request.allocate(score)
+selected = sorted((r for r in plan.describe()["candidates"] if r["read"]),
+                  key=lambda r: r["read"])
+pairs, trace = plan.record(OpenLedger(paths, 8, 3072))
+```
+
+The first affordable read stays fixed. The callback runs once before
+opening sources if a lead exists. It sees a copy of candidate metadata
+in the original ranking order. Supply one finite nonnegative number per
+candidate, including skipped spans and the fixed lead. Zero excludes
+an optional span. Map-only rankings need your own scorer since their
+final scores are null. Any work performed by the scorer is separate
+from the ledger.
+
+The planner maximizes summed utility within the remaining byte and call
+limits, then orders its selections by utility. This assumes additive
+values and does not model interactions between future reads. Use short
+lists like the default hybrid pool. Each call count retains a frontier
+of possible byte costs. The preview keeps the original rank order for
+comparison and adds original_read, original_skip and utility. Sort by
+read for execution order. For lazy verification use plan.read with
+stream=True and a fresh matching ledger. The trace from plan.record
+retains the original pool and applies the chosen tail after the lead.
+See [budget comparison](embedding_budget_plan.py) for measured limits.
+
 ## Restart and refresh
 
 ```python

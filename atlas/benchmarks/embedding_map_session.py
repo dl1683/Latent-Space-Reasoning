@@ -54,6 +54,12 @@ class Request:
     def describe(self):
         return self.preview.describe()
 
+    def allocate(self, score):
+        """Keep the first read and allocate the remaining budget using local reader scores."""
+        from atlas.benchmarks.embedding_budget_plan import allocate
+
+        return allocate(self, score)
+
     def read(self, ledger, *, stream=False, stop=None):
         return self.preview.read(ledger, self.question, stream=stream, stop=stop)
 
