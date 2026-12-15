@@ -54,6 +54,11 @@ def test_transfer_panel_excludes_shared_questions_titles_and_distractors(tmp_pat
             record("e", "sixth", "DELTA"), record("f", "last", "final")]
     data, cases, changed = _select(rows, previous, questions, 2)
     assert [q for q, _ in cases] == ["c", "f"]
+    later, remaining, altered = _select(rows, previous, questions, 1, skip=1)
+    assert remaining == cases[1:] and len(later) == 3 and not altered
+    assert later.keys() <= data.keys() and not later.keys() & cases[0][1]
+    with pytest.raises(ValueError, match="insufficient disjoint"):
+        _select(rows, previous, questions, 1, skip=2)
     assert not changed and len(data) == 6 and len(_support_components(cases)) == 2
     for question, support in cases:
         assert {data[n].decode().splitlines()[0] for n in support} == {

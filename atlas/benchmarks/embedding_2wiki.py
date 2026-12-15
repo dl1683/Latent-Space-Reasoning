@@ -52,7 +52,7 @@ from atlas.benchmarks.native_musique_navigation import _normalize, _panel, _sour
 TRAIN = "954842f2fade23d31438483304b298626adee4767bb467c2ae78cc5ce313d613"
 
 
-def _select(records, previous, questions, count):
+def _select(records, previous, questions, count, *, skip=0):
     titles, bodies = set(), set()
     for raw in previous.values():
         title, _, body = raw.decode().partition("\n")
@@ -86,13 +86,18 @@ def _select(records, previous, questions, count):
         titles.update(new_titles)
         bodies.update(new_bodies)
         cases.append((q, gold))
-        if len(cases) == count:
+        if skip and len(cases) == skip:
+            # Retain all text exclusions but start an independent corpus.
+            data, cases, changed = {}, [], set()
+            skip = 0
+            continue
+        if not skip and len(cases) == count:
             return dict(sorted(data.items())), cases, changed
     raise ValueError("insufficient disjoint training records")
 
 
-def panel(path, musique_train):
-    """Take the first 80 eligible records among 2048 lowest SHA256 question IDs."""
+def panel(path, musique_train, *, replication=False):
+    """Take the first or second 80 eligible records among 2048 lowest SHA256 IDs."""
     with path.open("rb") as source:
         if file_digest(source, "sha256").hexdigest() != TRAIN:
             raise ValueError("expected pinned 2Wiki training shard")
@@ -111,7 +116,7 @@ def panel(path, musique_train):
                 rows.update(zip(keep, chunk.take([i - start for i in keep]).to_pylist(), strict=True))
             start += len(chunk)
     previous, questions, _ = _panel(musique_train, 0, development=True)
-    return _select((rows[i] for i in candidates), previous, questions, 80)
+    return _select((rows[i] for i in candidates), previous, questions, 80, skip=80 if replication else 0)
 
 
 def replay(path, musique_train, encode_documents, encode_query, encode_followup):

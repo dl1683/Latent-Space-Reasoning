@@ -26,23 +26,29 @@ def _top_three(matrix):
 class LinkHints:
     """Three position IDs per span. The ranker supplies generation checks and pointers."""
 
-    def __init__(self, rank, sources):
+    def __init__(self, rank, sources=None):
+        """Omit sources for unrestricted policies on an existing packed ranker."""
         from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex, PhraseGraph
 
         rank._binding.validate()
+        self._rank = rank
+        self._ids = None
+        if sources is None:
+            return
         graph = PhraseGraph(NavigationIndex(FollowIndex(rank._pointers, sources)), sources)
         order = {p: i for i, p in enumerate(graph.index.pointers)}
         indices = [order[p] for p in rank._pointers]
         self._ids = _top_three(graph.links[indices][:, indices].tocsr())
-        self._rank = rank
         rank._binding.validate()
 
     @property
     def table_bytes(self):
-        return self._ids.nbytes
+        return 0 if self._ids is None else self._ids.nbytes
 
     def neighbors(self, lead):
         self._rank._binding.validate()
+        if self._ids is None:
+            raise ValueError("link policies require a compiled table")
         pointers = self._rank._pointers
         i = pointers.index(lead)
         return tuple(pointers[j] for j in self._ids[i] if j < len(pointers))
@@ -66,10 +72,12 @@ class LinkHints:
                            replan=lambda opened: self.neighbors(opened[0][0]), stop=stop)
 
     def read_choice(self, question, ledger, encode_query, *, policy="gate", stop=None,
-                    encode_followup=None):
+                    encode_followup=None, centered_plan=False):
         """Consider one link from the verified lead for the final read.
 
-        Keep the ordinary joint plan until the last slot. Compare the first
+        Keep the ordinary joint plan until the last slot. Set centered_plan
+        to switch both the first lead and the fallback to the centered view.
+        Compare the first
         three cross-source hints against the plan using the centered query
         component orthogonal to the lead. 'gate' keeps the ordinary choice
         on ties or if the best link scores below zero. 'query' always takes
@@ -99,14 +107,15 @@ class LinkHints:
             raise ValueError("expected a local follow-up encoder")
         if rank._follow is None:
             raise ValueError("expected a joint_then_centered ranker")
+        planner = rank._follow if centered_plan else rank
         plan = ()
         vector = None
 
         def initial(text):
             nonlocal plan, vector
             vector = encode_query(text)
-            plan = rank.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
-                             candidate_limit=128)
+            plan = planner.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
+                                candidate_limit=128)
             return plan
 
         def choose(opened):
