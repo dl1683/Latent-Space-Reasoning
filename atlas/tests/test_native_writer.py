@@ -17,6 +17,56 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_crossover_isolates_endpoints_and_counts_capped_answers_as_failures(self):
+        from transformers import AutoTokenizer
+        from atlas.benchmarks import native_session as session, native_world_check as check
+
+        reader = self.reader
+        reader.device = "cpu"
+        reader.tokenizer = tok = AutoTokenizer.from_pretrained(
+            os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
+        reader.sink_len = reader.sink_ids.shape[1]
+        reader.model.training = self.gated.training = False
+        self.gated.gates_all_zero.return_value = False
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            check.check_routing_crossover(reader, self.gated, params, [])
+        with self.assertRaisesRegex(ValueError, "chat controls"):
+            check.check_routing_crossover(reader, self.gated, params, ["<|im_end|>"])
+        reader._prefill_cpu_ids.assert_not_called()
+
+        # Script transcripts only, no donor. The final exact string is truncated.
+        def reply(text, stop="stop_id"):
+            return dict(text=text, stop_reason=stop, memory_tokens=0)
+
+        a, b = "README.md", "LESSONS.md"
+        transcript = [reply(x) for x in (a, b, b, a, b, a, a)] + [reply(b, "token_limit"), reply(a), reply(a)]
+        slots = torch.ones(1, 32, 512)
+        with patch.object(session, "write_world", return_value=slots), \
+                patch.object(check, "write_world", return_value=slots) as isolated, \
+                patch.object(session, "generate_from_bank", side_effect=transcript) as full, \
+                patch.object(check, "generate_from_bank", return_value=reply(a)) as controls:
+            report = check.check_routing_crossover(reader, self.gated, params, check.public_routing_middle())
+        self.assertEqual(isolated.call_count, 4)
+        self.assertEqual(controls.call_count, 16)
+        self.assertTrue(all(c.args[1] is None for c in full.call_args_list + controls.call_args_list))
+        self.assertEqual([c.args[2] for c in full.call_args_list], [c.args[2] for c in full.call_args_list[:2]] * 5)
+        for call in controls.call_args_list:
+            self.assertEqual("Reading list." in call.args[2], call.kwargs["memory"] is None)
+        rows = report["rows"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual({r["writer_passes"] for r in rows}, {4})
+        self.assertEqual(sum(r["correct"]["full"] for r in rows), 7)
+        self.assertFalse(any(r["correct"]["swapped"] for r in rows))
+        for name in ("first", "last", "off", "raw"):
+            self.assertEqual(sum(r["correct"][name] for r in rows), 4)
+        self.assertTrue(report["all_four"][rows[0]["question"]]["full"])
+        self.assertFalse(report["all_four"][rows[1]["question"]]["full"])
+
     def test_resident_mcp_separates_reader_use_from_pointer_coverage(self):
         from atlas.benchmarks.native_session import NativeSession
         from atlas.engine import Atlas

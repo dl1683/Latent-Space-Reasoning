@@ -20,6 +20,127 @@ from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, 
 from atlas.native_generate import generate_from_bank
 
 
+def public_routing_middle():
+    """Fixed repository distractors for the development crossover."""
+    root = Path(__file__).resolve().parents[2]
+    rev = "b0dc20e68619bf40a086f0c002a16005f6d5b89f"
+    return [subprocess.check_output(["git", "show", rev + ":" + name + ".md"], cwd=root).decode()
+            for name in ("GOAL", "README", "LESSONS", "DESIGN", "ARCHITECTURE")]
+
+
+def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, seed_count):
+    """Public diagnostic. Surround authorized distractors with two independent permutations.
+
+    Only the first and last windows may vary. Each individual document has the
+    same word inventory across variants. Neither endpoint identifies the file
+    alone. The caller supplies sanitized text unrelated to these assignments.
+    """
+    from atlas.benchmarks.native_session import _writer_windows
+    from atlas.kv_reader import _CHAT_CONTROL_RE
+
+    if isinstance(middle, str):
+        raise TypeError("expected a sequence of documents")
+    middle = tuple(middle)
+    if any(_CHAT_CONTROL_RE.search(text) for text in middle):
+        raise ValueError("remove chat controls from distractors")
+    routes = ("Cedar", "Maple")
+    files = ("README.md", "LESSONS.md")
+    cases, endpoints = {}, {}
+    reference = None
+    for early in range(2):
+        for late in range(2):
+            first = f"Review assignments. Oriole uses {routes[early]}. Kestrel uses {routes[1 - early]}."
+            last = f"Reading list. Cedar opens {files[late]}. Maple opens {files[1 - late]}."
+            docs = (first, *middle, last)
+            ids = reader._framed_cpu_ids(docs, max_total_tokens=max_corpus_tokens)
+            windows = list(_writer_windows(ids, reader.sink_len, max_total_tokens - seed_count))
+            if len(windows) < 2:
+                raise ValueError("need distinct first and last writer windows")
+            if (first not in reader.tokenizer.decode(windows[0][0].tolist(), clean_up_tokenization_spaces=False)
+                    or last not in reader.tokenizer.decode(windows[-1][0].tolist(), clean_up_tokenization_spaces=False)):
+                raise ValueError("a routing document straddles a writer boundary")
+            if reference is None:
+                reference = windows
+                for w in windows:
+                    reader._check_seq_limit(w.shape[1] + seed_count, max_total_tokens)
+            if (len(windows) != len(reference) or windows[-1].shape != reference[-1].shape
+                    or any(not torch.equal(a, b) for a, b in zip(reference[1:-1], windows[1:-1]))):
+                raise ValueError("misaligned intervening tokens or window lengths")
+            for side, key, window in (("first", early, windows[0]), ("last", late, windows[-1])):
+                if not torch.equal(endpoints.setdefault((side, key), window), window):
+                    raise ValueError("endpoint depends on the opposite assignment")
+            cases[early, late] = docs
+    if any(torch.equal(endpoints[side, 0], endpoints[side, 1]) for side in ("first", "last")):
+        raise ValueError("missing endpoint intervention")
+    questions = tuple(f"Which file should the {bird} review open? Return only the filename."
+                      for bird in ("Oriole", "Kestrel"))
+    return cases, questions, files, endpoints
+
+
+@torch.no_grad()
+def check_routing_crossover(reader, gated, params, middle, *, max_total_tokens=8192,
+                            max_corpus_tokens=500000, max_new_tokens=16):
+    """Run a frozen reader on the four worlds. No fitting or model loading.
+
+    Reuse deterministic control answers for worlds with identical inputs.
+    Require all four correct for each question. A swapped early history is
+    exactly the opposite row in the same column. This tests binding only,
+    not benefit versus search. Never train or select checkpoints on this probe.
+    """
+    from atlas.benchmarks.native_session import NativeSession
+    from atlas.gated_reader import LatentMemoryInput
+
+    cases, questions, files, endpoints = routing_crossover(
+        reader, middle, max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens,
+        seed_count=params.seeds.shape[1])
+    session = NativeSession(reader, gated, params, max_total_tokens=max_total_tokens,
+                            slot_only_max_corpus_tokens=max_corpus_tokens)
+    raw_prompts = {}
+    for key, docs in cases.items():
+        base = CHAT_SINK_PREFIX + serialize_exact_prefix_units([docs[0], docs[-1]])
+        raw_prompts[key] = [base + f"Question: {q}\n" + CHAT_QUERY_TAIL for q in questions]
+        for prompt in raw_prompts[key]:
+            length = len(reader.tokenizer(prompt, add_special_tokens=True)["input_ids"])
+            reader._check_seq_limit(length + 2 + max_new_tokens, max_total_tokens)
+    answers = {}
+    try:
+        for key, docs in cases.items():
+            version = session.load(docs)
+            answers[key] = [session.ask(q, version=version, max_new_tokens=max_new_tokens) for q in questions]
+        off = [session.ask(q, version=None, max_new_tokens=max_new_tokens) for q in questions]
+    finally:
+        session.invalidate()
+
+    isolated = {}
+    for key, window in endpoints.items():
+        slots = write_world(reader, gated, reader._prefill_cpu_ids(window), params.seeds, params.project)
+        memory = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+        isolated[key] = [generate_from_bank(
+            reader, None, CHAT_SINK_PREFIX + f"Question: {q}\n" + CHAT_QUERY_TAIL,
+            gated=gated, memory=memory, transition=params.transition, latent_steps=2,
+            max_new_tokens=max_new_tokens) for q in questions]
+
+    rows = []
+    for (i, j), full in answers.items():
+        # Oracle evidence isolates failure to follow the task even with both sources.
+        raw = [generate_from_bank(reader, None, prompt, gated=gated, memory=None,
+                                  transition=params.transition, latent_steps=2, max_new_tokens=max_new_tokens)
+               for prompt in raw_prompts[i, j]]
+        arms = dict(full=full, swapped=answers[1 - i, j], first=isolated["first", i],
+                    last=isolated["last", j], off=off, raw=raw)
+        for k, question in enumerate(questions):
+            target = files[i ^ j ^ k]
+            correct = {name: arm[k]["stop_reason"] != "token_limit" and arm[k]["text"].strip() == target
+                       for name, arm in arms.items()}
+            rows.append(dict(early=i, late=j, question=question, target=target, correct=correct,
+                             corpus_tokens=full[k]["corpus_tokens"], writer_passes=full[k]["writer_passes"],
+                             stops={name: arm[k]["stop_reason"] for name, arm in arms.items()},
+                             responses={name: arm[k]["text"] for name, arm in arms.items()}))
+    return {"rows": rows, "all_four": {
+        q: {name: all(r["correct"][name] for r in rows if r["question"] == q) for name in arms}
+        for q in questions}}
+
+
 @torch.no_grad()
 def generate_reader_baselines(reader: NativeKvReader, documents: list[str], prompts: dict[str, str], *,
                               version: str, max_total_tokens: int, max_new_tokens: int,
