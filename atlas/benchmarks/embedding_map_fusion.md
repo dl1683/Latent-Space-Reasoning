@@ -103,3 +103,49 @@ makes 8 and 10 feasible, versus 2 and 5 when adding only 32 from each.
 These are overlapping hindsight ceilings. No such expansion was used in
 the reported reads. Selection has the most headroom on 2Wiki. On MuSiQue
 the pool itself excludes the answer evidence more often than selection fails.
+
+## Optional link reranking
+
+Pass `rerank_links=True` with `search_order` to either `bank.read` or
+`bank.hybrid_plan`. The default stays off. This can also be used with
+`expand=False` to disable the initial heading expansion while retaining
+one final reordering. It uses the same compiled heading graph, no further
+encoder calls and no preliminary document reads.
+
+Start with the fused scores above. Of the first eight proposals, only the
+first occurrence of each source votes. For each outgoing heading link,
+add the original score of the voter times the stored edge weight to the
+target opening span if present. The weight is the inverse square root
+of the one-based token position of the first matching heading in the body.
+Sum bonuses once and sort stably. No new candidates enter the plan.
+An in-memory source ID lookup is additional Python metadata. The serialized
+map and matrix sizes are unchanged.
+
+On the same TRAIN replay, compare using the strongest incoming vote alone,
+also crediting reverse edges, rotating bonus destinations seven slots
+within the plan, and widening the pool. For widening, append unseen pointers
+from the first 128 unexpanded map and first 128 BM25 results, in that order
+with zero starting score. Keep the same eight voters.
+
+| Ranking | 2Wiki /400 | MuSiQue /80 |
+|---|---:|---:|
+| Fusion | 336 | 51 |
+| Sum of votes | 350 | 51 |
+| Strongest vote | 349 | 51 |
+| Forward and reverse | 341 | 52 |
+| Rotated destinations | 326 | 51 |
+| Wider pool with sum | 350 | 51 |
+
+Against fusion alone the sum wins 17 and loses 3 on 2Wiki, with no
+MuSiQue outcome changes. All 480 API orders matched the independent
+calculation, and all baseline intervals reproduced. Verified reads with
+the sum used 3,027 calls and 1,029,162 bytes on 2Wiki (618,695 outside
+annotated sources) and 571 calls and 227,783 bytes on MuSiQue (168,783
+outside). The 2Wiki gains cost 3,981 more bytes in aggregate.
+
+The discovery audit counts 64 and 20 required question/source pairs
+beyond pooled lexical controls. Also pooling the standalone map and original
+fusion leaves 4 and 0. This recovers some selection misses through explicit
+links. The strongest-vote result leaves little evidence that combining
+multiple votes is essential. This is exploratory reuse of the same questions.
+The MuSiQue result gives no reason to expect a universal improvement.

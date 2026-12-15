@@ -19,7 +19,7 @@ def test_packed_lookup_matches_unpacked_sign_dot_product():
 
 
 def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
-    data = {str(i): f"Frost Lake {i}\nA story about Frost Lake 5.".encode() for i in range(6)}
+    data = {str(i): f"Frost Lake {i}\nGlacier mountain river Frost Lake 5.".encode() for i in range(6)}
     paths = {s: tmp_path / s for s in data}
     for s, raw in data.items():
         paths[s].write_bytes(raw)
@@ -49,6 +49,22 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
     assert restored.read(ledger, "q", rows[0], search_order=[order[1]])[0][0] == order[1]
     assert ledger.calls == ledger.verified == 1
     from dataclasses import replace
+    promoted = restored.hybrid_plan(rows[0], order, rerank_links=True)
+    assert set(promoted) == set(order)
+    assert promoted == bank.hybrid_plan(rows[0], order, rerank_links=True)
+    ledger = OpenLedger(paths, 1, 512)
+    with pytest.raises(ValueError, match="search order"):
+        bank.read(ledger, "q", rows[0], rerank_links=True)
+    pairs = restored.read(ledger, "q", rows[0], search_order=order, rerank_links=True)
+    assert pairs[0][0] == promoted[0] and ledger.verified == 1
+    # Two spans from one source give only the first vote. A destination
+    # outside the plan must never be inserted by the reranker.
+    a, b, target = (next(p for p in order if p.source_id == s) for s in ("0", "1", "5"))
+    sibling = replace(a, byte_start=1)
+    assert restored._rerank_links((a, sibling), {a: 1., sibling: .9}) == (a, sibling)
+    ranked = (a, sibling, b, target)
+    scores = dict(zip(ranked, (1., .98, .8, .01)))
+    assert restored._rerank_links(ranked, scores) == (a, sibling, target, b)
     with pytest.raises(ValueError, match="generation"):
         restored.hybrid_plan(rows[0], [*order, replace(order[0], sha256="f" * 64)])
     with pytest.raises(ValueError, match="receipt"):

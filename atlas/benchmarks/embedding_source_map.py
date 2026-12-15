@@ -180,6 +180,7 @@ class SourceMap:
 
     def _attach(self, links):
         self.pos = {p: i for i, p in enumerate(self.pointers)}
+        self._source_pos = {p.source_id: i for p, i in self.pos.items()}
         bank = SimpleNamespace(rank=SimpleNamespace(_binding=self._binding), pos=self.pos,
                                pointers=self.pointers, shuffle=np.random.default_rng(27).permutation(len(self.pos)))
         self.mentions = MentionIndex.from_compiled(bank, links)
@@ -265,9 +266,24 @@ class SourceMap:
         extra = self.mentions.propose(order[:4])
         return tuple(dict.fromkeys((*order[:4], *extra, *order[4:])))
 
-    def hybrid_plan(self, vector, search_order, *, expand=True):
+    def _rerank_links(self, order, scores):
+        """One hop from the first eight proposals. No new candidates or reads."""
+        bonus = {}
+        seen = set()
+        for p in order[:8]:
+            if p.source_id in seen:
+                continue
+            seen.add(p.source_id)
+            row = self.mentions.links.getrow(self._source_pos[p.source_id])
+            for j, weight in zip(row.indices, row.data, strict=True):
+                target = self.pointers[j]
+                if target in scores:
+                    bonus[target] = bonus.get(target, 0.) + scores[p] * float(weight)
+        return tuple(sorted(order, key=lambda p: scores[p] + bonus.get(p, 0.), reverse=True))
+
+    def hybrid_plan(self, vector, search_order, *, expand=True, rerank_links=False):
         """Fuse up to 16 distinct pointers per arm. Stable ties favor map order."""
-        from atlas.benchmarks.embedding_search_seeds import fuse
+        from atlas.benchmarks.embedding_search_seeds import fusion_scores
         from atlas.snapshot import Pointer
 
         self._binding.validate()
@@ -282,17 +298,22 @@ class SourceMap:
         order = self.rank(vector)
         if expand:
             order = self.expand(order)
-        result = fuse(order[:16], tuple(unique))
+        scores = fusion_scores(order[:16], tuple(unique))
+        result = tuple(sorted(scores, key=scores.get, reverse=True))
+        if rerank_links:
+            result = self._rerank_links(result, scores)
         self._binding.validate()
         return result
 
-    def read(self, ledger, question, vector, *, expand=True, search_order=None):
+    def read(self, ledger, question, vector, *, expand=True, search_order=None, rerank_links=False):
         if search_order is None:
+            if rerank_links:
+                raise ValueError("link reranking requires a search order")
             order = self.rank(vector, k=max(16, ledger.max_calls))
             if expand:
                 order = self.expand(order)
         else:
-            order = self.hybrid_plan(vector, search_order, expand=expand)
+            order = self.hybrid_plan(vector, search_order, expand=expand, rerank_links=rerank_links)
         return read_ranked(ledger, question, lambda _: order, validate=self._binding.validate)
 
 

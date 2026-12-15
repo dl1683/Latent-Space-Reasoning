@@ -41,12 +41,18 @@ from atlas.benchmarks.native_session import bind_embeddings
 from atlas.engine import Atlas
 
 
-def fuse(lexical, latent):
-    """Reciprocal rank fusion with a four-seed search horizon."""
+def fusion_scores(lexical, latent):
+    """Reciprocal ranks in first-occurrence order for stable tie breaking."""
     scores = Counter()
     for ranking in (lexical, latent):
         for position, pointer in enumerate(ranking, 1):
             scores[pointer] += 1 / (4 + position)
+    return scores
+
+
+def fuse(lexical, latent):
+    """Reciprocal rank fusion with a four-seed search horizon."""
+    scores = fusion_scores(lexical, latent)
     return tuple(sorted(scores, key=scores.get, reverse=True))
 
 
