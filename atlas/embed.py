@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -692,11 +692,74 @@ def _transformer_fingerprint_fields(enc: LocalTransformerEncoder) -> dict[str, A
     }
 
 
+_REUSE_ONNX_RECIPE_VERSION = 1
+_HEX64 = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX64
+
+
+def _onnx_fingerprint_fields(enc: "OnnxCpuEncoder") -> dict[str, Any] | None:
+    """Recipe fields of an ONNX CPU encoder bound to its pinned ONNX + tokenizer digests, or None (reuse
+    disabled, full encoding).
+
+    Reuse is `singleton_bs1` only: at `batch_size == 1` every `sess.run` sees `B == 1` and
+    `seq == len(ids)`, so there is no padding and no cross-row interaction by construction. No finite probe
+    can certify batch-invariance of an arbitrary graph (dynamic INT8 quantization over `[B, T, H]`, a
+    nonzero `[PAD]` row, an `If(B > 2)` branch), so any other batch size returns None before anything is
+    hashed or loaded. Also None: missing runtime metadata, unreadable / unloadable artifacts, a session
+    that fails the cached singleton determinism check, or unpinned digests.
+
+    The digests are pinned once per encoder and survive close(), so every (re)load verifies the exact
+    bound bytes (fail-closed on change). An already-loaded session or an all-reuse update does not
+    re-read disk: the fingerprint guarantees artifact identity across load/reload, not continuous
+    filesystem monitoring. Thread count is runtime-only."""
+    with enc._load_lock:
+        if enc._batch_size != 1:
+            return None
+    ort_ver, tok_ver = _dist_version("onnxruntime"), _dist_version("tokenizers")
+    if not ort_ver or not tok_ver:
+        return None
+    try:
+        mid = enc.model_id  # takes _load_lock itself (non-reentrant): never called while holding it
+    except OSError:
+        return None
+    if enc._singleton_deterministic is None:
+        try:  # the one-time singleton determinism check runs on (verified) load
+            enc._ensure_loaded()
+        except (OSError, ValueError, RuntimeError):  # ORT / tokenizer load errors arrive as ValueError
+            return None
+    with enc._load_lock:
+        onnx_sha, tok_sha, batch_size, det = (
+            enc._onnx_sha256, enc._tok_sha256, enc._batch_size, enc._singleton_deterministic,
+        )
+    if batch_size != 1 or det is not True or not (_is_sha256_hex(onnx_sha) and _is_sha256_hex(tok_sha)):
+        return None
+    return {
+        "class": "OnnxCpuEncoder",
+        "model_id": mid,
+        "onnx_sha256": onnx_sha,
+        "tokenizer_sha256": tok_sha,
+        "pooling": enc._pooling,
+        "doc_prefix": enc._doc_prefix,
+        "max_length": enc._max_length,
+        "native_dim": enc._native_dim,
+        "dim": enc._dim,
+        "projection": {"kind": "qr", "seed": enc._seed} if enc._proj is not None else {"kind": "none"},
+        "backend": "onnxruntime-cpu",
+        "reuse_mode": "singleton_bs1",
+        "recipe_version": _REUSE_ONNX_RECIPE_VERSION,
+        "libs": {"onnxruntime": ort_ver, "tokenizers": tok_ver},
+    }
+
+
 def _encoder_fingerprint(encoder: Any) -> str | None:
     """Content fingerprint of everything a unit vector depends on besides its input text, or None
-    when reuse is unsupported for this encoder (only the exact built-in hashing class and the supported
-    CPU transformer recipe qualify; subclasses and other backends always re-encode). A transformer
-    fingerprint is bound to checkpoint digests for the lifetime of its loaded weights (see close())."""
+    when reuse is unsupported for this encoder (only the exact built-in hashing class, the supported
+    CPU transformer recipe and the exact ONNX CPU class qualify; subclasses and other backends always
+    re-encode). A transformer fingerprint is bound to checkpoint digests for the lifetime of its loaded
+    weights (see close()); an ONNX fingerprint to the encoder's pinned artifact digests."""
     if type(encoder) is HashingEncoder:
         fields: dict[str, Any] | None = {
             "class": "HashingEncoder",
@@ -708,6 +771,8 @@ def _encoder_fingerprint(encoder: Any) -> str | None:
         }
     elif type(encoder) is LocalTransformerEncoder:
         fields = _transformer_fingerprint_fields(encoder)
+    elif type(encoder) is OnnxCpuEncoder:
+        fields = _onnx_fingerprint_fields(encoder)
     else:
         fields = None
     if fields is None:
@@ -715,6 +780,40 @@ def _encoder_fingerprint(encoder: Any) -> str | None:
     return hashlib.sha256(
         json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
+
+
+def _encoder_tx_state(
+    encoder: Any, fingerprint: Callable[[Any], str | None] = _encoder_fingerprint,
+) -> tuple[str | None, int | None]:
+    """`(fingerprint, runtime generation)` bracketing one encode transaction. Callers compare the value
+    taken before `encode_units` with the one taken after it and abort on any difference.
+
+    For the exact ONNX CPU class the generation is `_batch_gen`, which every `set_batch_size` bumps, so an
+    ABA interleaving (`1 -> 16 -> 1` while encoding) is detected even though the fingerprint before and
+    after is identical. The fingerprint is sandwiched between two generation reads under `_load_lock` (it
+    cannot hold that non-reentrant lock itself); if the generation moved, ValueError is raised (fail-closed:
+    an unstable capture never silently disables the drift check). The generation is never part of a
+    persisted reuse key. `fingerprint` is injectable so callers keep resolving it through their own module
+    global."""
+    if type(encoder) is not OnnxCpuEncoder:
+        return fingerprint(encoder), None
+    gen = _encoder_batch_gen(encoder)
+    fp = fingerprint(encoder)
+    if _encoder_batch_gen(encoder) != gen:
+        raise ValueError(_BATCH_GEN_DRIFT_MSG)
+    return fp, gen
+
+
+_BATCH_GEN_DRIFT_MSG = "encoder batch_size changed concurrently during fingerprinting/encoding (fail-closed)"
+
+
+def _encoder_batch_gen(encoder: Any) -> int | None:
+    """The exact ONNX CPU class's runtime batch-size generation (read under `_load_lock`), else None.
+    Snapshot transactions bracket every `encode_units` with it, reuse-eligible or not (INT8, keyless)."""
+    if type(encoder) is not OnnxCpuEncoder:
+        return None
+    with encoder._load_lock:
+        return encoder._batch_gen
 
 
 def discover_default_nomic_snapshot() -> Path | None:
@@ -903,6 +1002,10 @@ class OnnxCpuEncoder:
         self._inputs: frozenset[str] = frozenset()
         self._out_name = ""
         self._pad_id = 0
+        # One-time singleton (batch_size == 1) determinism check on first load; survives close() because a
+        # reload must verify the same pinned bytes (fail-closed otherwise).
+        self._singleton_deterministic: bool | None = None
+        self._batch_gen = 0  # bumped by every set_batch_size: the ABA-proof encode transaction token
         self.session_options: Any = None  # the exact ort.SessionOptions used (inspectable)
 
     @property
@@ -941,61 +1044,150 @@ class OnnxCpuEncoder:
                 self._model_id_cache = f"onnx:{self._slug}:d={self._dim}:pool={self._pooling}:{fp12}"
             return self._model_id_cache
 
+    def set_batch_size(self, batch_size: int) -> None:
+        """Runtime mini-batch size (1..ONNX_MAX_BATCH). Never part of `model_id`; reuse requires exactly 1.
+        Every call (even an unchanged value) bumps `_batch_gen`, so an in-flight encode transaction aborts."""
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= ONNX_MAX_BATCH:
+            raise ValueError(f"batch_size must be an int in 1..{ONNX_MAX_BATCH} (got {batch_size!r})")
+        with self._load_lock:
+            self._batch_size = int(batch_size)
+            self._batch_gen += 1
+
     def _ensure_loaded(self) -> None:
         if self._sess is not None:
             return
         with self._load_lock:
-            if self._sess is not None:
-                return
-            import onnxruntime as ort
-            from tokenizers import Tokenizer
+            self._ensure_loaded_locked()
 
-            # Hash-then-execute from ONE read under _load_lock: model_id and executed bytes cannot race.
-            onnx_bytes = self._onnx_path.read_bytes()
-            tok_bytes = self._tok_path.read_bytes()
-            onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
-            tok_sha = hashlib.sha256(tok_bytes).hexdigest()
-            if self._onnx_sha256 is not None and (onnx_sha, tok_sha) != (self._onnx_sha256, self._tok_sha256):
-                raise ValueError("ONNX model or tokenizer changed on disk after encoder id was bound (fail-closed)")
+    def _ensure_loaded_locked(self) -> None:
+        """Load the session; the caller already holds `_load_lock` (non-reentrant: never reacquired)."""
+        if self._sess is not None:
+            return
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        # Hash-then-execute from ONE read under _load_lock: model_id and executed bytes cannot race.
+        onnx_bytes = self._onnx_path.read_bytes()
+        tok_bytes = self._tok_path.read_bytes()
+        onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+        tok_sha = hashlib.sha256(tok_bytes).hexdigest()
+        if self._onnx_sha256 is not None and (onnx_sha, tok_sha) != (self._onnx_sha256, self._tok_sha256):
+            raise ValueError("ONNX model or tokenizer changed on disk after encoder id was bound (fail-closed)")
+        try:
             tok = Tokenizer.from_buffer(tok_bytes)
-            tok.no_padding()
-            tok.enable_truncation(max_length=self._max_length)
-            pad = tok.token_to_id("[PAD]")
-            so = ort.SessionOptions()
-            so.intra_op_num_threads = self._threads
-            so.inter_op_num_threads = 1
-            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        except Exception as exc:  # noqa: BLE001 - tokenizers raises bare Exception subclasses
+            raise ValueError(f"tokenizer {self._tok_path} failed to load: {exc} (fail-closed)") from exc
+        tok.no_padding()
+        tok.enable_truncation(max_length=self._max_length)
+        pad = tok.token_to_id("[PAD]")
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = self._threads
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        try:
             sess = ort.InferenceSession(onnx_bytes, sess_options=so, providers=["CPUExecutionProvider"])
-            del onnx_bytes, tok_bytes
-            inputs = frozenset(i.name for i in sess.get_inputs())
-            if "input_ids" not in inputs:
-                raise ValueError(f"ONNX model {self._onnx_path} has no 'input_ids' input (fail-closed)")
-            out = sess.get_outputs()[0]
-            width = out.shape[-1] if out.shape else None
-            if isinstance(width, int) and width != self._native_dim:
-                raise ValueError(f"ONNX output width {width} != native_dim {self._native_dim} (fail-closed)")
-            if self._onnx_sha256 is None:
-                self._onnx_sha256, self._tok_sha256 = onnx_sha, tok_sha  # pin atomically on successful load
-            self._tok, self._pad_id = tok, 0 if pad is None else int(pad)
-            self._inputs, self._out_name = inputs, out.name
-            self.session_options = so
-            self._sess = sess
+        except Exception as exc:  # noqa: BLE001 - ORT errors (e.g. InvalidProtobuf) derive from bare Exception
+            raise ValueError(f"ONNX model {self._onnx_path} failed to load: {exc} (fail-closed)") from exc
+        del onnx_bytes, tok_bytes
+        inputs = frozenset(i.name for i in sess.get_inputs())
+        if "input_ids" not in inputs:
+            raise ValueError(f"ONNX model {self._onnx_path} has no 'input_ids' input (fail-closed)")
+        out = sess.get_outputs()[0]
+        width = out.shape[-1] if out.shape else None
+        if isinstance(width, int) and width != self._native_dim:
+            raise ValueError(f"ONNX output width {width} != native_dim {self._native_dim} (fail-closed)")
+        pad_id = 0 if pad is None else int(pad)
+        if self._singleton_deterministic is None:
+            self._singleton_deterministic = self._probe_singleton_locked(sess, tok, inputs, out.name, pad_id)
+        if self._onnx_sha256 is None:
+            self._onnx_sha256, self._tok_sha256 = onnx_sha, tok_sha  # pin atomically on successful load
+        self._tok, self._pad_id = tok, pad_id
+        self._inputs, self._out_name = inputs, out.name
+        self.session_options = so
+        self._sess = sess
+
+    def supports_singleton_reuse(self) -> bool:
+        """True iff the loaded artifact passed the singleton determinism check (loads it; load errors raise)."""
+        with self._load_lock:
+            self._ensure_loaded_locked()
+            return self._singleton_deterministic is True
+
+    def _probe_singleton_locked(
+        self, sess: Any, tok: Any, inputs: frozenset[str], out_name: str, pad_id: int,
+    ) -> bool:
+        """Singleton determinism of a freshly built session (caller holds `_load_lock`): two distinct
+        non-pad vocabulary tokens, each encoded twice at batch size 1, give finite, non-degenerate
+        (norm > 0.5) vectors that repeat within max_abs 1e-6. Any probe error fails closed (False)."""
+        try:
+            vocab = sorted(tok.get_vocab().items(), key=lambda kv: kv[1])
+            cands = [w for w, i in vocab if i != pad_id and w.isascii() and w.isalpha() and len(w) >= 3]
+            if len(cands) < 2:
+                cands = [w for w, i in vocab if i != pad_id and w and w.isprintable() and not w.isspace()]
+            cands = list(dict.fromkeys(cands))
+            if len(cands) < 2:
+                return False
+            # Prefer the 1/3 and 2/3 vocabulary positions, then scan the rest. Distinct strings can collapse
+            # to one token sequence (a lowercasing normalizer maps "Alpha" and "alpha" to the same id), so
+            # the two probes must differ in their ENCODED ids, which must be non-empty and pad-free.
+            first = (len(cands) // 3, (2 * len(cands)) // 3)
+            order = list(dict.fromkeys([*first, *range(len(cands))]))
+            picked: list[str] = []
+            seen: set[tuple[int, ...]] = set()
+            for idx in order:
+                ids = tuple(int(t) for t in tok.encode(self._doc_prefix + cands[idx]).ids)
+                if not ids or any(t == pad_id for t in ids) or ids in seen:
+                    continue
+                seen.add(ids)
+                picked.append(cands[idx])
+                if len(picked) == 2:
+                    break
+            if len(picked) < 2:
+                return False
+            s1, s2 = picked
+
+            def run(text: str) -> np.ndarray:
+                return self._run_batch_raw(sess, tok, inputs, out_name, pad_id, [text], self._doc_prefix, 1)[0]
+
+            for text in (s1, s2):
+                va, vb = run(text), run(text)
+                for v in (va, vb):
+                    if not (bool(np.isfinite(v).all()) and float(np.linalg.norm(v)) > 0.5):
+                        return False
+                if float(np.abs(va - vb).max()) > 1e-6:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - a check that cannot run never certifies reuse (fail-closed)
+            return False
 
     def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
         n = len(texts)
         if n == 0:
             return np.zeros((0, self._dim), dtype=np.float32)
-        self._ensure_loaded()
-        encs = self._tok.encode_batch([prefix + t for t in texts])
+        with self._load_lock:  # one consistent session snapshot; a concurrent close() cannot tear it
+            self._ensure_loaded_locked()
+            sess, tok, inputs = self._sess, self._tok, self._inputs
+            out_name, pad_id, batch_size = self._out_name, self._pad_id, self._batch_size
+        return self._run_batch_raw(sess, tok, inputs, out_name, pad_id, texts, prefix, batch_size)
+
+    def _run_batch_raw(
+        self, sess: Any, tok: Any, inputs: frozenset[str], out_name: str, pad_id: int,
+        texts: Sequence[str], prefix: str, batch_size: int,
+    ) -> np.ndarray:
+        """Pure forward over explicit session references (never takes `_load_lock`): length-sorted
+        mini-batches of `batch_size`, exact input order restored, projected + L2-normalized `[N, dim]`."""
+        n = len(texts)
+        if n == 0:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        encs = tok.encode_batch([prefix + t for t in texts])
         lens = np.fromiter((len(e.ids) for e in encs), dtype=np.int64, count=n)
         order = np.argsort(-lens, kind="stable")  # longest first: minimal padding per batch
         raw = np.empty((n, self._native_dim), dtype=np.float32)
-        for b0 in range(0, n, self._batch_size):
-            sel = order[b0 : b0 + self._batch_size]
+        for b0 in range(0, n, batch_size):
+            sel = order[b0 : b0 + batch_size]
             seq = int(lens[sel].max())
-            ids = np.full((sel.size, seq), self._pad_id, dtype=np.int64)
+            ids = np.full((sel.size, seq), pad_id, dtype=np.int64)
             mask = np.zeros((sel.size, seq), dtype=np.int64)
             tt = np.zeros((sel.size, seq), dtype=np.int64)
             for r, i in enumerate(sel.tolist()):
@@ -1006,9 +1198,9 @@ class OnnxCpuEncoder:
                 tt[r, :m] = e.type_ids
             feed = {
                 k: v for k, v in (("input_ids", ids), ("attention_mask", mask), ("token_type_ids", tt))
-                if k in self._inputs
+                if k in inputs
             }
-            out = np.asarray(self._sess.run([self._out_name], feed)[0], dtype=np.float32)
+            out = np.asarray(sess.run([out_name], feed)[0], dtype=np.float32)
             # Fail closed on any shape but [B, H] or [B, T>=1, H]: a [1, H] row would otherwise broadcast
             # into every row of the batch.
             if out.ndim not in (2, 3):
@@ -1039,9 +1231,11 @@ class OnnxCpuEncoder:
         return self.encode_queries([text])[0]
 
     def close(self) -> None:
-        """Release the session; idempotent, and the next encode lazily reloads."""
-        self._sess = None
-        self._tok = None
+        """Release the session; idempotent, and the next encode lazily reloads. The id and the pinned
+        artifact digests survive, so a reload verifies exactly the bound bytes (fail-closed on change)."""
+        with self._load_lock:
+            self._sess = None
+            self._tok = None
 
 
 BGE_NATIVE_DIM = 384

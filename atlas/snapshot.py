@@ -51,7 +51,9 @@ from .chunk import (
     redact_source_bytes_v3,
     tokenize_generic,
 )
-from .embed import Encoder, _encoder_fingerprint, validate_encoder_for_snapshot
+from .embed import (
+    Encoder, _encoder_batch_gen, _encoder_fingerprint, _encoder_tx_state, validate_encoder_for_snapshot,
+)
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
 from .wsp import fit_shrinkage_whitener
@@ -100,12 +102,66 @@ def _sanitized_units(units: list[RawUnit], data: bytes, tokenizer_version: int) 
     secret straddling a chunk boundary is caught; pointers (bytes, lines, sha256) stay raw."""
     if tokenizer_version < TOKENIZER_VERSION_V3 or not units:
         return units
-    redacted, intervals = redact_source_bytes_v3(data)
-    if not intervals:
+    return _sanitized_units_from_redacted(units, *redact_source_bytes_v3(data), tokenizer_version)
+
+
+def _sanitized_units_from_redacted(
+    units: list[RawUnit], redacted: bytes, intervals: Sequence[tuple[int, int]], tokenizer_version: int,
+) -> list[RawUnit]:
+    """`_sanitized_units` over an already computed whole-source `redact_source_bytes_v3(raw)` result."""
+    if tokenizer_version < TOKENIZER_VERSION_V3 or not units or not intervals:
         return units
     return [
         _dc_replace(u, text=redacted[u.byte_start:u.byte_end].decode("utf-8", errors="replace")) for u in units
     ]
+
+
+def _redact_units_and_lines(
+    source_id: str, data: bytes, units: list[RawUnit], tokenizer_version: int,
+) -> tuple[list[RawUnit], tuple[bytes, ...] | None]:
+    """Sanitized units plus redacted line digests (None for a withheld path) of ONE source from at most
+    ONE `redact_source_bytes_v3` pass, shared by both consumers (identical to the two wrappers)."""
+    lines: tuple[bytes, ...] | None = None if is_withheld_path(source_id) else ()
+    need_units = tokenizer_version >= TOKENIZER_VERSION_V3 and bool(units)
+    if not data or not (need_units or lines is not None):
+        return units, lines
+    redacted, intervals = redact_source_bytes_v3(data)
+    if need_units:
+        units = _sanitized_units_from_redacted(units, redacted, intervals, tokenizer_version)
+    if lines is not None:
+        lines = _redacted_line_hashes_from_redacted(redacted, intervals)
+    return units, lines
+
+
+def _frozen_sources(sources: Iterable[tuple[str, Any]]) -> tuple[tuple[str, bytes], ...]:
+    """Immutable `(source_id, bytes)` copies of caller-owned sources, taken once; a non-bytes-like
+    payload raises TypeError (fail-closed, never `bytes(int)` zero-fill)."""
+    out: list[tuple[str, bytes]] = []
+    for sid, data in sources:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"source {sid!r}: data must be bytes-like (got {type(data).__name__})")
+        out.append((sid, bytes(data)))
+    return tuple(out)
+
+
+# Historical chunking / sub-span defaults: also what a legacy manifest omitting the keys was built with.
+_CHUNK_CONFIG_DEFAULTS = {"max_subspans": 4, "min_bytes": 300, "max_bytes": 1024, "overlap_bytes": 0}
+
+
+def _check_chunk_config(max_subspans: Any, min_bytes: Any, max_bytes: Any, overlap_bytes: Any) -> tuple[int, int, int, int]:
+    """Validated `(max_subspans, min_bytes, max_bytes, overlap_bytes)` (the `chunk_bytes` bounds plus
+    max_subspans >= 1); ValueError on a bool, a non-int or an out-of-range value (fail-closed)."""
+    vals = {"max_subspans": max_subspans, "min_bytes": min_bytes, "max_bytes": max_bytes, "overlap_bytes": overlap_bytes}
+    for name, v in vals.items():
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+            raise ValueError(f"{name} must be an int (got {v!r})")
+    ms, lo, hi, ov = (int(v) for v in vals.values())
+    if ms < 1 or lo < 1 or hi < lo or not 0 <= ov < lo:
+        raise ValueError(
+            f"invalid chunk config {vals!r}: require max_subspans >= 1, 0 < min_bytes <= max_bytes, "
+            "0 <= overlap_bytes < min_bytes"
+        )
+    return ms, lo, hi, ov
 
 
 def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: int) -> list[str]:
@@ -749,7 +805,13 @@ def _redacted_line_hashes(raw: bytes) -> tuple[bytes, ...]:
     where, or whether, it contains NUL bytes."""
     if not raw:
         return ()
-    redacted, intervals = redact_source_bytes_v3(raw)
+    return _redacted_line_hashes_from_redacted(*redact_source_bytes_v3(raw))
+
+
+def _redacted_line_hashes_from_redacted(redacted: bytes, intervals: Sequence[tuple[int, int]]) -> tuple[bytes, ...]:
+    """`_redacted_line_hashes` over an already computed `redact_source_bytes_v3(raw)` result (same length)."""
+    if not redacted:
+        return ()
     if not intervals:
         return _line_hashes_lf(redacted.replace(b"\x00", b"\x00\x00"))
     merged: list[list[int]] = []
@@ -1165,8 +1227,16 @@ class AtlasSnapshot:
         include_source_context: bool = True,
         tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
         dense_storage: str = "fp32",
+        max_subspans: int = 4,
+        min_bytes: int = 300,
+        max_bytes: int = 1024,
+        overlap_bytes: int = 0,
     ) -> None:
         self.dim = int(dim)
+        # Persisted chunking / sub-span defaults every maintain() inherits unless overridden per call.
+        self.max_subspans, self.min_bytes, self.max_bytes, self.overlap_bytes = _check_chunk_config(
+            max_subspans, min_bytes, max_bytes, overlap_bytes
+        )
         if dense_storage not in DENSE_STORAGE_MODES:
             raise ValueError(f"dense_storage must be one of {DENSE_STORAGE_MODES} (got {dense_storage!r})")
         # "int8": unit-norm INT8 code columns + float32 inv-norm columns (FORMAT_V4 on save).
@@ -2310,7 +2380,7 @@ class AtlasSnapshot:
         `empty_sources` are authorized readable 0-byte files: observed in the source census
         (no units, no vectors). Duplicates or overlap with `sources` fail closed.
         """
-        sources = list(sources)
+        sources = _frozen_sources(sources)  # materialized once: chunking, redaction and census see these bytes
         source_ids = _source_id_set("sources", (sid for sid, _ in sources))
         empties = _source_id_set("empty_sources", empty_sources)
         if set(empties) & set(source_ids):
@@ -2318,30 +2388,43 @@ class AtlasSnapshot:
         if "redacted_text_provenance" in kwargs:
             raise TypeError("build_from_sources derives redaction provenance itself")
         tv = _check_tokenizer_version(kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_CURRENT))
+        max_subspans, min_bytes, max_bytes, overlap_bytes = _check_chunk_config(
+            max_subspans, min_bytes, max_bytes, overlap_bytes
+        )
         raw_units: list[RawUnit] = []
+        line_hashes: dict[str, tuple[bytes, ...]] = {}
         for source_id, data in sources:
-            raw_units.extend(_sanitized_units(
-                chunk_bytes(
-                    source_id,
-                    data,
-                    min_bytes=min_bytes,
-                    max_bytes=max_bytes,
-                    overlap_bytes=overlap_bytes,
-                ),
-                data,
+            # ONE whole-source v3 redaction per source feeds both unit sanitization and line digests.
+            units, lines = _redact_units_and_lines(
+                source_id, data,
+                chunk_bytes(source_id, data, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes),
                 tv,
-            ))
+            )
+            raw_units.extend(units)
+            if lines is not None:
+                line_hashes[source_id] = lines
         use_ctx = bool(kwargs.get("include_source_context", True))
         texts = _encoder_texts(raw_units, use_ctx, tv)
         # Bound BEFORE encoding: the weights that load next must be exactly the fingerprinted checkpoint.
-        fp = None if kwargs.get("dense_storage", "fp32") == "int8" else _encoder_fingerprint(encoder)
+        # The runtime generation makes the bracket ABA-proof (an ONNX `1 -> 16 -> 1` batch-size flip mid-encode)
+        # and is checked unconditionally: INT8 builds never mix batch sizes either.
+        if kwargs.get("dense_storage", "fp32") == "int8":
+            fp, tx_gen = None, None
+            gen_before = _encoder_batch_gen(encoder)
+        else:
+            fp, tx_gen = _encoder_tx_state(encoder, _encoder_fingerprint)  # raises on an unstable capture
+            gen_before = tx_gen
         routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
-        if fp is not None and _encoder_fingerprint(encoder) != fp:
+        if gen_before is not None and _encoder_batch_gen(encoder) != gen_before:
+            raise ValueError(_FP_DRIFT_MSG)  # the batch size moved during the routing or sub-span pass
+        if fp is not None and _encoder_tx_state(encoder, _encoder_fingerprint) != (fp, tx_gen):
             # The recipe changed while encoding: the vectors may mix precisions, so build nothing.
             raise ValueError(_FP_DRIFT_MSG)
         snap = cls.build_from_precomputed(
             raw_units, routing, multivecs, encoder_id=encoder.model_id,
-            redacted_text_provenance=tv >= TOKENIZER_VERSION_V3, **{**kwargs, "include_source_context": use_ctx},
+            redacted_text_provenance=tv >= TOKENIZER_VERSION_V3,
+            **{**kwargs, "include_source_context": use_ctx, "max_subspans": max_subspans, "min_bytes": min_bytes,
+               "max_bytes": max_bytes, "overlap_bytes": overlap_bytes},
         )
         if fp is not None and not snap._is_q8:  # every unit is active, in unit-id order
             snap._reuse_keys = _unit_reuse_keys(raw_units, texts, fp, tv, use_ctx, max_subspans)
@@ -2355,7 +2438,7 @@ class AtlasSnapshot:
                 units_per_source.get(sid, 0), 0, "initial",
             )
             if not is_withheld_path(sid):  # a withheld path keeps no line digests at all
-                snap._active_line_hashes[sid] = _redacted_line_hashes(data)
+                snap._active_line_hashes[sid] = line_hashes.get(sid, ())  # observed empty files: ()
             snap.next_occurrence_id += 1
         return snap
 
@@ -2559,9 +2642,10 @@ class AtlasSnapshot:
         withdraw_sources: Sequence[str] = (),
         empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
-        max_subspans: int = 4,
-        min_bytes: int = 300,
-        max_bytes: int = 1024,
+        max_subspans: int | None = None,
+        min_bytes: int | None = None,
+        max_bytes: int | None = None,
+        overlap_bytes: int | None = None,
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
@@ -2572,6 +2656,8 @@ class AtlasSnapshot:
         epoch_id + 1 on top of the same bump), so every published head is a strict
         successor (epoch in {e, e+1}, version == v + 1). `empty_sources` are observed
         0-byte files (census only); duplicate or conflicting source ids raise ValueError.
+        Omitted (None) chunking / sub-span settings inherit the snapshot's persisted ones; explicit
+        values apply to this call only (chunking, reuse keys, encoding) and never change them.
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
@@ -2586,6 +2672,7 @@ class AtlasSnapshot:
                 max_subspans=max_subspans,
                 min_bytes=min_bytes,
                 max_bytes=max_bytes,
+                overlap_bytes=overlap_bytes,
                 enrich=enrich,
                 rotate_epoch=rotate_epoch,
                 new_edge_scorer=new_edge_scorer,
@@ -2604,9 +2691,10 @@ class AtlasSnapshot:
         withdraw_sources: Sequence[str] = (),
         empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
-        max_subspans: int = 4,
-        min_bytes: int = 300,
-        max_bytes: int = 1024,
+        max_subspans: int | None = None,
+        min_bytes: int | None = None,
+        max_bytes: int | None = None,
+        overlap_bytes: int | None = None,
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
@@ -2614,17 +2702,29 @@ class AtlasSnapshot:
         """Apply maintenance to a private candidate; callers own rollback."""
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        # Resolved once (None -> persisted default); call-local, the persisted attributes never change here.
+        max_subspans, min_bytes, max_bytes, overlap_bytes = _check_chunk_config(
+            self.max_subspans if max_subspans is None else max_subspans,
+            self.min_bytes if min_bytes is None else min_bytes,
+            self.max_bytes if max_bytes is None else max_bytes,
+            self.overlap_bytes if overlap_bytes is None else overlap_bytes,
+        )
+        # Materialized ONCE, before validation: every consumer below (id validation, chunking, redaction,
+        # encoding, provenance, withdrawal) sees exactly these bytes, never the caller-owned (mutable)
+        # sequence or buffers again.
+        sources_frozen = _frozen_sources(add_or_edit_sources)
+        del add_or_edit_sources
         self._ensure_raw_q8_validated()  # never extend a lazily loaded, unscanned INT8 raw column
         # The in-memory state no longer IS the loaded manifest; save() re-stamps the committed digest.
         self._loaded_manifest_sha256 = ""
-        add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in add_or_edit_sources))
+        add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in sources_frozen))
         empty_ids = _source_id_set("empty_sources", empty_sources)
         withdraw_ids = set(_source_id_set("withdraw_sources", withdraw_sources))
         if set(add_ids) & set(empty_ids):
             raise ValueError("a source_id cannot be both added/edited and empty")
         if (set(add_ids) | set(empty_ids)) & withdraw_ids:
             raise ValueError("a source_id cannot be both added/edited/empty and withdrawn")
-        if add_or_edit_sources and encoder is None:
+        if sources_frozen and encoder is None:
             raise ValueError("encoder is required when adding or editing sources")
         if not self.dense_loaded:
             raise ValueError("maintain: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
@@ -2652,21 +2752,31 @@ class AtlasSnapshot:
                 and prev_keys.shape == (prev_active.shape[0], _REUSE_KEY_BYTES)
             )
             staged_keys: np.ndarray | None = None
-            if add_or_edit_sources:
+            staged_lines: dict[str, tuple[bytes, ...]] = {}
+            if sources_frozen:
                 assert encoder is not None
                 tv = self.tokenizer_version
-                for src_id, data in add_or_edit_sources:
-                    # v3: redaction is recomputed over the FULL edited source, never chunk-local.
-                    staged_new_units.extend(_sanitized_units(
-                        chunk_bytes(
-                            src_id, data, min_bytes=min_bytes, max_bytes=max_bytes
-                        ),
-                        data,
+                for src_id, raw in sources_frozen:
+                    # v3: redaction is recomputed over the FULL edited source, never chunk-local, and
+                    # ONE pass per source feeds both the unit texts and the provenance line digests.
+                    units, lines = _redact_units_and_lines(
+                        src_id, raw,
+                        chunk_bytes(src_id, raw, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes),
                         tv,
-                    ))
+                    )
+                    staged_new_units.extend(units)
+                    if lines is not None:
+                        staged_lines[src_id] = lines
                 if staged_new_units:
                     texts = _encoder_texts(staged_new_units, self.include_source_context, tv)
-                    fp = _encoder_fingerprint(encoder) if keys_valid else None
+                    # The batch-size generation brackets EVERY encode (INT8 and keyless included); the
+                    # fingerprint only when the reuse keys are valid. An unstable capture raises (fail-closed).
+                    if keys_valid:
+                        fp, tx_gen = _encoder_tx_state(encoder, _encoder_fingerprint)
+                        gen_before = tx_gen
+                    else:
+                        fp, tx_gen = None, None
+                        gen_before = _encoder_batch_gen(encoder)
                     hits: dict[int, int] = {}  # staged index -> previously active unit id
                     if fp is not None:
                         staged_keys = _unit_reuse_keys(
@@ -2685,9 +2795,12 @@ class AtlasSnapshot:
                         routing, multivecs = encoder.encode_units(
                             [texts[i] for i in misses], max_subspans=max_subspans,
                         )
-                    if fp is not None and _encoder_fingerprint(encoder) != fp:
-                        # The recipe changed while encoding: the new vectors may mix precisions (and with cached
-                        # rows). Raise before any live state is touched; maintain() discards the candidate.
+                    if gen_before is not None and _encoder_batch_gen(encoder) != gen_before:
+                        raise ValueError(_FP_DRIFT_MSG)  # batch size moved mid-encode (ABA included)
+                    if fp is not None and _encoder_tx_state(encoder, _encoder_fingerprint) != (fp, tx_gen):
+                        # The recipe or runtime generation changed while encoding (incl. an ABA batch-size flip):
+                        # the new vectors may mix precisions (and with cached rows). Raise before any live state
+                        # is touched; maintain() discards the candidate.
                         raise ValueError(_FP_DRIFT_MSG)
                     staged_X_new = np.empty((len(staged_new_units), self.dim), dtype=np.float32)
                     staged_mv_quant = [None] * len(staged_new_units)  # type: ignore[list-item]
@@ -2718,15 +2831,15 @@ class AtlasSnapshot:
                     ]
 
             provenance = self._plan_provenance(
-                add_or_edit_sources, empty_ids, withdraw_ids,
-                Counter(u.source_id for u in staged_new_units), v_start + 1,
+                sources_frozen, empty_ids, withdraw_ids,
+                Counter(u.source_id for u in staged_new_units), v_start + 1, line_hashes=staged_lines,
             )
 
             if new_edge_scorer is not None:
                 self.edge_scorer = new_edge_scorer
 
             to_withdraw = withdraw_ids | set(empty_ids)
-            for src_id, _ in add_or_edit_sources:
+            for src_id, _ in sources_frozen:
                 if src_id in self.source_to_units:
                     to_withdraw.add(src_id)
             to_withdraw &= self.source_to_units.keys()
@@ -2861,16 +2974,21 @@ class AtlasSnapshot:
 
     def _plan_provenance(
         self,
-        add_or_edit_sources: Sequence[tuple[str, bytes]],
+        sources_frozen: Sequence[tuple[str, bytes]],
         empty_ids: Sequence[str],
         withdraw_ids: set[str],
         units_per_source: Mapping[str, int],
         next_v: int,
+        *,
+        line_hashes: Mapping[str, tuple[bytes, ...]],
     ) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[bytes, ...]], list[str], list[list[int]], int]:
         """Stage census updates without mutating anything (source membership != unit membership).
 
         Returns (entry updates, line-fingerprint updates, removed source ids, keyless
         retirements, next occurrence id). Re-adding after withdrawal is a NEW occurrence.
+        `sources_frozen` are the exact materialized bytes the units were staged from, and `line_hashes`
+        their digests from that same staging redaction pass: never recomputed here. A non-withheld,
+        non-empty source without a pre-staged entry raises RuntimeError (fail-closed).
         """
         census, s2u = self.source_census, self.source_to_units
         lines_store: dict[str, tuple[bytes, ...]] | None = None
@@ -2894,13 +3012,18 @@ class AtlasSnapshot:
                 retired.append([int(prev["occurrence_id"]), int(next_v)])
             elif sid in fingerprints():
                 removed.append(sid)
-        items = [(sid, bytes(data)) for sid, data in add_or_edit_sources] + [(sid, b"") for sid in empty_ids]
+        items = [*sources_frozen, *((sid, b"") for sid in empty_ids)]
         for sid, data in items:
             sha = hashlib.sha256(data).hexdigest()
             # Secret paths keep no digests and no edit-provenance side channels (raw sha stays
             # internal custody only); every other source fingerprints its v3-redacted bytes.
             secret = is_withheld_path(sid)
-            lines = () if secret else _redacted_line_hashes(data)
+            if secret or not data:
+                lines: tuple[bytes, ...] = ()
+            elif sid in line_hashes:
+                lines = line_hashes[sid]
+            else:
+                raise RuntimeError(f"missing pre-staged line hashes for source {sid!r} (fail-closed)")
             n_units = int(units_per_source.get(sid, 0))
             prev = census.get(sid)
             indexed = bool(s2u.get(sid))
@@ -3146,6 +3269,10 @@ class AtlasSnapshot:
             "whiten": self.whiten,
             "whiten_shrinkage": self.whiten_shrinkage,
             "include_source_context": self.include_source_context,
+            "max_subspans": self.max_subspans,
+            "min_bytes": self.min_bytes,
+            "max_bytes": self.max_bytes,
+            "overlap_bytes": self.overlap_bytes,
         }
 
     def save(
@@ -3620,6 +3747,9 @@ class AtlasSnapshot:
             include_source_context=bool(meta.get("include_source_context", False)),
             tokenizer_version=tv,
             dense_storage="int8" if fmt == FORMAT_V4 else "fp32",
+            # Legacy manifests omit these: historical defaults (any custom legacy setting is unrecoverable).
+            # Present values are validated fail-closed by the constructor.
+            **{k: meta.get(k, v) for k, v in _CHUNK_CONFIG_DEFAULTS.items()},
         )
         snap.epoch_id = int(meta["epoch_id"])
         snap.data_version = int(meta["data_version"])

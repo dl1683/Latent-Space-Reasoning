@@ -1,7 +1,9 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient]
+                               [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--no-moments]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
+                               [--tail-lift | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
 deleted ones. `orient` reads only the persisted snapshot (zero raw file reads, zero cloud
@@ -25,15 +27,15 @@ from .__main__ import (
 )
 from .chunk import _IGNORE_DIRS, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
-    HARRIER_NATIVE_DIM, Encoder, discover_default_bge_snapshot, discover_default_nomic_snapshot,
-    validate_encoder_for_snapshot,
+    HARRIER_NATIVE_DIM, ONNX_MAX_BATCH, Encoder, OnnxCpuEncoder, discover_default_bge_snapshot,
+    discover_default_nomic_snapshot, validate_encoder_for_snapshot,
 )
 from .engine import Atlas
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import (
-    _ABSENT_MANIFEST_TOKEN, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict, _disk_key, _os_unlock, _read_manifest_bytes,
-    _try_os_lock,
+    _ABSENT_MANIFEST_TOKEN, _CHUNK_CONFIG_DEFAULTS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
+    _check_chunk_config, _disk_key, _os_unlock, _read_manifest_bytes, _try_os_lock,
 )
 import contextlib
 import hashlib
@@ -47,6 +49,94 @@ _SKIP_DIRS = frozenset(_IGNORE_DIRS)  # the canonical scanner's skip set (incl. 
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _CLI_LOCKS: dict[str, threading.Lock] = {}
 _CLI_LOCKS_GUARD = threading.Lock()
+# `maintain --fast-cpu` preset for an ONNX index: one routing pass per unit (no sub-spans), 2 KiB chunks,
+# no moment forest, FP32 dense storage (the reuse-capable storage) and runtime batch size 1: the only ONNX
+# batch size whose vectors are batch-composition-free by construction (no padding, no cross-row
+# interaction), hence the only one that keeps exact vector reuse (`reuse_mode = singleton_bs1`).
+_FAST_CPU = {"max_subspans": 1, "max_bytes": 2048, "enable_moments": False, "dense_storage": "fp32", "batch_size": 1}
+_FAST_CPU_STRUCTURE = ("max_subspans", "max_bytes", "enable_moments")
+_UNPINNED: Any = object()  # `_encoder(meta=...)` default: read the manifest from disk (not generation-pinned)
+
+
+def _positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 1
+
+
+def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolved `maintain` settings `{max_subspans, max_bytes, enable_moments, batch_size, fast_cpu}` against
+    the pinned, validated manifest `meta` (None = new index); SystemExit on any invalid or conflicting
+    combination, so every rejection happens before a scan or mutation. An existing index keeps its
+    persisted structure (explicit values must match it); `batch_size` is the runtime value (None = the
+    encoder's default; always 1 under `--fast-cpu`, which rejects any other explicit value here, i.e.
+    before the index directory or lockfile exists)."""
+    ms, mb, bs = (getattr(args, k, None) for k in ("max_subspans", "max_bytes", "batch_size"))
+    no_moments, fast = bool(getattr(args, "no_moments", False)), bool(getattr(args, "fast_cpu", False))
+    onnx = getattr(args, "onnx_model", None) is not None
+    min_bytes = _CHUNK_CONFIG_DEFAULTS["min_bytes"]
+    if ms is not None and not _positive_int(ms):
+        raise SystemExit(f"--max-subspans must be an integer >= 1 (got {ms!r})")
+    if mb is not None and not (_positive_int(mb) and mb >= min_bytes):
+        raise SystemExit(f"--max-bytes must be an integer >= {min_bytes} (got {mb!r})")
+    if bs is not None and not (_positive_int(bs) and bs <= ONNX_MAX_BATCH):
+        raise SystemExit(f"--batch-size must be an integer in 1..{ONNX_MAX_BATCH} (got {bs!r})")
+    for flag, on in (("--batch-size", bs is not None), ("--fast-cpu", fast)):
+        if on and not onnx:
+            raise SystemExit(f"{flag} requires --onnx-model (fail-closed)")
+    if onnx and getattr(args, "salient", False):
+        raise SystemExit("--salient uses the torch token-state encoder; cannot combine with --onnx-model (fail-closed)")
+    if fast:
+        explicit = {"max_subspans": ms, "max_bytes": mb, "dense_storage": getattr(args, "dense_storage", None),
+                    "batch_size": bs}
+        bad = {k: v for k, v in explicit.items() if v is not None and v != _FAST_CPU[k]}
+        if bad:
+            raise SystemExit(f"--fast-cpu conflicts with explicit {bad} (preset {_FAST_CPU}; exact ONNX reuse "
+                             "holds only at batch size 1) (fail-closed)")
+        bs = _FAST_CPU["batch_size"]
+    if meta is None:
+        if fast:
+            return {**{k: _FAST_CPU[k] for k in _FAST_CPU_STRUCTURE}, "batch_size": bs, "fast_cpu": True}
+        return {"max_subspans": _CHUNK_CONFIG_DEFAULTS["max_subspans"] if ms is None else ms,
+                "max_bytes": _CHUNK_CONFIG_DEFAULTS["max_bytes"] if mb is None else mb,
+                "enable_moments": not no_moments, "batch_size": bs, "fast_cpu": False}
+    if str(meta.get("encoder_id", "")).startswith("onnx:") and not onnx:
+        raise SystemExit("Existing index was built with the ONNX encoder: pass --onnx-model (fail-closed)")
+    have = {k: meta.get(k, _CHUNK_CONFIG_DEFAULTS[k]) for k in ("max_subspans", "max_bytes")}
+    have["enable_moments"] = meta.get("enable_moments", True)
+    for flag, want, key in (("--max-subspans", ms, "max_subspans"), ("--max-bytes", mb, "max_bytes")):
+        if want is not None and want != have[key]:
+            raise SystemExit(f"{flag} {want} conflicts with the existing index ({key}={have[key]!r}); "
+                             "rebuild the index to change it (fail-closed)")
+    if no_moments and have["enable_moments"] is not False:
+        raise SystemExit("--no-moments conflicts with the existing index (enable_moments=True) (fail-closed)")
+    if fast and ({k: have[k] for k in _FAST_CPU_STRUCTURE} != {k: _FAST_CPU[k] for k in _FAST_CPU_STRUCTURE}
+                 or manifest_dense_storage(meta) != _FAST_CPU["dense_storage"]):
+        raise SystemExit(f"--fast-cpu: the existing index was not built with the fast preset ({have}); "
+                         "rebuild it with --fast-cpu (fail-closed)")
+    return {**have, "batch_size": bs, "fast_cpu": fast}
+
+
+def _runtime_batch_size(enc: Encoder, settings: dict[str, Any]) -> int | None:
+    """Apply the runtime ONNX batch size (None = untouched encoder default); SystemExit before any scan.
+
+    `--fast-cpu` (batch size 1) additionally loads the model and requires it to pass the singleton
+    determinism check, so a corrupt / unloadable artifact or a non-deterministic one (which could never
+    reuse) fails closed before the corpus is scanned. Without `--fast-cpu` any valid size is applied;
+    reuse is then gated by the fingerprint itself (off above 1)."""
+    bs, fast = settings["batch_size"], settings["fast_cpu"]
+    if bs is None and not fast:
+        return None
+    if type(enc) is not OnnxCpuEncoder:
+        raise SystemExit("--batch-size / --fast-cpu require the ONNX CPU encoder (fail-closed)")
+    enc.set_batch_size(bs)
+    if fast:
+        try:
+            deterministic = enc.supports_singleton_reuse()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SystemExit(f"--fast-cpu: failed to load the ONNX model: {exc} (fail-closed)") from exc
+        if not deterministic:
+            raise SystemExit("--fast-cpu: the ONNX model failed the batch-size-1 determinism check, so its "
+                             "vectors can never be reused (fail-closed)")
+    return bs
 
 
 @contextlib.contextmanager
@@ -75,21 +165,30 @@ def _cli_maintain_lock(index: Path, timeout_s: float = 120.0):
         tlock.release()
 
 
-def _encoder(index: Path, name: str, onnx_model: Path | None = None, dim: int | None = None) -> Encoder:
+def _encoder(
+    index: Path, name: str, onnx_model: Path | None = None, dim: int | None = None, *, meta: Any = _UNPINNED,
+) -> Encoder:
     """Existing index: restore and strictly verify its exact encoder_id (the centralized read-side
     rule). New index: bge, nomic, qwen, harrier or hashing, at `dim` or the encoder's default (native
     384 for BGE incl. ONNX, harrier native, else 256). `onnx_model` selects the torch-free BGE ONNX CPU
-    encoder (BGE only, fail-closed); everything else is pinned to `device="cpu"`."""
+    encoder (BGE only, fail-closed); everything else is pinned to `device="cpu"`. `meta` is the caller's
+    generation-pinned parsed manifest (None = pinned as a new index): no second manifest read."""
     if onnx_model is not None and name not in ("auto", "bge"):
         raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {name}.")
     manifest = index / "manifest.json"
-    if manifest.exists():
+    if meta is _UNPINNED:
         try:
-            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            meta = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else None
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
+    if meta is not None:
+        try:
             if not isinstance(meta, dict) or "dim" not in meta:
                 raise ValueError("manifest missing required 'dim'")
             onnx_kw = {} if onnx_model is None else {"onnx_model": Path(onnx_model)}
-            enc = _infer_encoder_from_manifest(index, None if name == "auto" else _ENCODERS[name], device="cpu", **onnx_kw)
+            enc = _infer_encoder_from_manifest(
+                index, None if name == "auto" else _ENCODERS[name], device="cpu", meta=meta, **onnx_kw,
+            )
             want_id = str(meta.get("encoder_id", ""))
             if want_id:
                 try:
@@ -112,18 +211,31 @@ def _encoder(index: Path, name: str, onnx_model: Path | None = None, dim: int | 
     return _make_encoder(resolved, dim=default_build_dim(resolved) if dim is None else int(dim), device="cpu")
 
 
-def _pin_index_settings(index: Path, args: argparse.Namespace) -> bytes | None:
-    """Pinned manifest bytes of an existing index (None for a new one). An explicit `--dense-storage` /
-    `--dim` that conflicts with the index fails closed HERE: before any lockfile, scan or encoder load."""
+def _pin_index_settings(
+    index: Path, args: argparse.Namespace,
+) -> tuple[bytes | None, dict[str, Any] | None, dict[str, Any]]:
+    """`(pinned manifest bytes, parsed manifest, resolved maintain settings)` of an existing index
+    (`(None, None, settings)` for a new one), parsed exactly once. A malformed manifest, an invalid
+    persisted chunk / moments setting, an explicit `--dense-storage` / `--dim` that conflicts with the
+    index, and every invalid `maintain` setting combination (`_maintain_settings`) fail closed HERE:
+    before any lockfile, scan or encoder load."""
+    if getattr(args, "onnx_model", None) is not None and (index / SALIENT_FILE).exists():
+        raise SystemExit(f"--onnx-model cannot maintain the existing {SALIENT_FILE} bank (fail-closed)")
     raw = _read_manifest_bytes(index / "manifest.json")
     if raw is None:
-        return None
+        return None, None, _maintain_settings(args, None)
     try:
         meta = json.loads(raw.decode("utf-8"))
         if not isinstance(meta, dict) or "dim" not in meta:
             raise ValueError("manifest missing required 'dim'")
-    except ValueError as exc:
-        raise SystemExit(f"Malformed atlas manifest at {index / 'manifest.json'}: {exc}") from exc
+        # The persisted structure every later maintain inherits: the same validator load() applies
+        # (legacy manifests omitting a key get the historical default), so `max_subspans: true` or an
+        # out-of-range overlap never reaches the explicit-flag comparisons or a scan.
+        _check_chunk_config(*(meta.get(k, v) for k, v in _CHUNK_CONFIG_DEFAULTS.items()))
+        if "enable_moments" in meta and not isinstance(meta["enable_moments"], bool):
+            raise ValueError(f"enable_moments must be a bool (got {meta['enable_moments']!r})")
+    except (ValueError, TypeError) as exc:
+        raise SystemExit(f"Malformed atlas manifest at {index / 'manifest.json'}: {exc} (fail-closed)") from exc
     want = getattr(args, "dense_storage", None)
     have = manifest_dense_storage(meta)
     if want is not None and want != have:
@@ -134,7 +246,7 @@ def _pin_index_settings(index: Path, args: argparse.Namespace) -> bytes | None:
     dim = getattr(args, "dim", None)
     if dim is not None and dim != meta["dim"]:
         raise SystemExit(f"--dim {dim} conflicts with the existing index (dim={meta['dim']!r}) (fail-closed)")
-    return raw
+    return raw, meta, _maintain_settings(args, meta)
 
 
 def _is_qwen(enc: Encoder) -> bool:
@@ -146,6 +258,8 @@ def _check_salient_encoder_supported(enc: Encoder) -> None:
     mid = enc.model_id.lower()
     if _is_qwen(enc):
         raise SystemExit("--salient does not support the qwen encoder (fail-closed)")
+    if isinstance(enc, OnnxCpuEncoder) or mid.startswith("onnx:"):
+        raise SystemExit("--salient does not support the ONNX encoder (fail-closed)")
     if "harrier" in mid:
         raise SystemExit("--salient does not support the harrier encoder (fail-closed)")
 
@@ -208,19 +322,22 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
     with _cli_maintain_lock(index):
         # Authoritative pin under the lock: a maintain that waited sees the holder's publication and
         # re-checks its explicit settings against THAT generation (never a stale pre-lock read).
-        pinned_raw = _pin_index_settings(index, args)
-        enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None), getattr(args, "dim", None))
-        if (index / "manifest.json").exists():
+        pinned_raw, pinned_meta, settings = _pin_index_settings(index, args)
+        enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None), getattr(args, "dim", None),
+                       meta=pinned_meta)
+        if pinned_meta is not None:
             try:  # write-side custody before any scan/encode (e.g. a read-only legacy ONNX attach)
-                meta = json.loads((index / "manifest.json").read_text(encoding="utf-8"))
-                validate_encoder_for_snapshot(meta.get("encoder_id"), meta.get("dim"), enc, for_write=True)
+                validate_encoder_for_snapshot(pinned_meta.get("encoder_id"), pinned_meta.get("dim"), enc,
+                                              for_write=True)
             except ValueError as exc:
                 raise SystemExit(f"maintain: {exc}") from exc
+        # Runtime-only, fresh and restored ONNX encoders alike; --fast-cpu verifies the artifact pre-scan.
+        _runtime_batch_size(enc, settings)
         salient_path = index / SALIENT_FILE
         if _is_qwen(enc) and (args.salient or salient_path.exists()):
             raise SystemExit("Qwen atlases do not support --salient or an existing salient bank (fail-closed).")
         existing_bank =_load_bank(salient_path) if salient_path.exists() else None
-        manifest_exists = (index / "manifest.json").exists()
+        manifest_exists = pinned_meta is not None  # the generation pinned under the lock (no re-read)
         linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
         kv_dir = linked_kv if linked_kv is not None else (default_kv if default_kv.exists() else None)
@@ -257,8 +374,11 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
                 for sid, uids in atlas.snapshot.source_to_units.items() if uids
             }
         else:
+            # The resolved structure is persisted on the snapshot; every later maintain inherits it.
             fresh = AtlasSnapshot(
                 dim=enc.dim, encoder_id=enc.model_id, dense_storage=getattr(args, "dense_storage", None) or "fp32",
+                max_subspans=settings["max_subspans"], max_bytes=settings["max_bytes"],
+                enable_moments=settings["enable_moments"],
             )
             # First publication CAS: save() refuses if a peer (e.g. `build`, which does not take the
             # CLI maintenance lock) creates the manifest after the absence observed above.
@@ -359,6 +479,20 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     cap = int(args.max_per_source) or None
     if args.sig_2hop and args.salient:
         raise SystemExit("Cannot combine --sig-2hop and --salient")
+    evidence, hybrid, folder = (bool(getattr(args, k, False)) for k in ("evidence_set", "hybrid_bm25", "folder_diversity"))
+    tail, fusion = bool(getattr(args, "tail_lift", False)), getattr(args, "fusion_mode", None)
+    if args.salient and (evidence or hybrid or folder or tail or fusion is not None):
+        raise SystemExit("--evidence-set / --hybrid-bm25 / --folder-diversity / --fusion-mode / --tail-lift "
+                         "cannot combine with --salient (fail-closed)")
+    if tail:  # the mcp_orient tail_lift recipe: evidence set + BM25F hybrid + folder diversity
+        if fusion == "rrf":
+            raise SystemExit("--tail-lift conflicts with --fusion-mode rrf (fail-closed)")
+        evidence = hybrid = folder = True
+        fusion = "tail_lift"
+    fusion = fusion or "rrf"
+    if fusion == "tail_lift" and not (evidence and hybrid):
+        raise SystemExit("--fusion-mode tail_lift requires --evidence-set and --hybrid-bm25 (or --tail-lift) "
+                         "(fail-closed)")
     index = Path(args.index)
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
@@ -375,9 +509,19 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"Failed to load atlas at {index}: {exc}") from exc
     if bank is None:
+        # New modifiers are passed only when set: the unmodified CLI path keeps its legacy call exactly.
+        extra: dict[str, Any] = {}
+        if hybrid:
+            extra["hybrid_bm25"] = True
+        if folder:
+            extra["folder_diversity"] = True
+        if evidence:  # mcp_orient parity: seeds never fewer than the pointer budget
+            extra.update(evidence_set=True, n_seeds=max(8, int(args.k)))
+        if fusion != "rrf":
+            extra["fusion_mode"] = fusion
         res = atlas.orient(
             args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0)),
-            max_per_source=cap,
+            max_per_source=cap, **extra,
         )
         if args.json:
             return res.to_dict()
@@ -438,6 +582,18 @@ def main(argv: list[str] | None = None) -> int:
                      help="routing width for a NEW index (default: 384 for bge/--onnx-model, else 256)")
     p_m.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,
                      help="dense columns for a NEW index (default fp32); an existing index keeps its own")
+    p_m.add_argument("--max-subspans", type=int, default=None,
+                     help="sub-span vectors per unit for a NEW index (>= 1, default 4); an existing index keeps its own")
+    p_m.add_argument("--max-bytes", type=int, default=None,
+                     help="max chunk bytes for a NEW index (>= 300, default 1024); an existing index keeps its own")
+    p_m.add_argument("--no-moments", action="store_true", default=False,
+                     help="build a NEW index without the moment forest")
+    p_m.add_argument("--batch-size", type=int, default=None,
+                     help=f"ONNX mini-batch size (1..{ONNX_MAX_BATCH}; requires --onnx-model; runtime-only)")
+    p_m.add_argument("--fast-cpu", action="store_true", default=False,
+                     help="consumer-CPU ONNX preset for a NEW index (requires --onnx-model): --max-subspans 1 "
+                          "--max-bytes 2048 --no-moments --dense-storage fp32 --batch-size 1 (the only ONNX "
+                          "batch size with exact vector reuse)")
 
     p_o = sub.add_parser("orient", help="Orient a question over the snapshot (no raw reads)")
     p_o.add_argument("query")
@@ -454,6 +610,14 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_o.add_argument("--json", action="store_true")
     p_o.add_argument("--salient", action="store_true", default=False, help=sal_help)
+    p_o.add_argument("--evidence-set", action="store_true", default=False, help="multi-facet evidence-set selection")
+    p_o.add_argument("--hybrid-bm25", action="store_true", default=False, help="fuse candidates with snapshot BM25")
+    p_o.add_argument("--folder-diversity", action="store_true", default=False,
+                     help="reserve at most one slot per qualified top-level folder")
+    p_o.add_argument("--fusion-mode", choices=("rrf", "tail_lift"), default=None,
+                     help="evidence-set fusion (default rrf; tail_lift needs --evidence-set --hybrid-bm25)")
+    p_o.add_argument("--tail-lift", action="store_true", default=False,
+                     help="= --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode tail_lift")
 
     args = parser.parse_args(argv)
     if args.onnx_model is not None and args.salient:

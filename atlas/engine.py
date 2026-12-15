@@ -3740,7 +3740,10 @@ class Atlas:
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
-        max_subspans: int = 4,
+        max_subspans: int | None = None,
+        min_bytes: int | None = None,
+        max_bytes: int | None = None,
+        overlap_bytes: int | None = None,
         persist_dir: str | Path | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> MaintenanceReport:
@@ -3759,6 +3762,9 @@ class Atlas:
         revocation and before the head is published; with `persist_dir` it runs under the
         Tier-0 writer lock after the CAS and before the manifest swap. Raising from it aborts
         the transaction with zero revocation and zero swap.
+
+        Omitted (None) `max_subspans` / `min_bytes` / `max_bytes` / `overlap_bytes` inherit the snapshot's
+        persisted settings; explicit values are call-local and never change the persisted ones.
         """
         with self._maintenance_lock:
             # Write-side custody BEFORE any encode: an encoderless reader, a read-only legacy
@@ -3781,6 +3787,9 @@ class Atlas:
                     empty_sources=empty_sources,
                     encoder=self.encoder if add_or_edit_sources else None,
                     max_subspans=max_subspans,
+                    min_bytes=min_bytes,
+                    max_bytes=max_bytes,
+                    overlap_bytes=overlap_bytes,
                     enrich=enrich,
                     rotate_epoch=rotate_epoch,
                     new_edge_scorer=new_edge_scorer,

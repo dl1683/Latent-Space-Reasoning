@@ -362,7 +362,9 @@ class HarrierEntrypointTests(_TmpCase):
         (self.root / "manifest.json").write_text(json.dumps({"dim": HARRIER_NATIVE_DIM, "encoder_id": "h"}), encoding="utf-8")
         with mock.patch.object(cli, "_infer_encoder_from_manifest", return_value=SimpleNamespace(model_id="h")) as inf:
             cli._encoder(self.root, "harrier")
-        inf.assert_called_once_with(self.root, "harrier", device="cpu")
+        # The already-parsed manifest is passed through: the restore never re-reads manifest.json.
+        inf.assert_called_once_with(self.root, "harrier", device="cpu",
+                                    meta={"dim": HARRIER_NATIVE_DIM, "encoder_id": "h"})
 
     def test_mcp_orient_accepts_harrier_choice(self) -> None:
         def parse_error(encoder: str) -> str:
@@ -1358,11 +1360,293 @@ class EncoderReuseFingerprintTests(_TmpCase):
         np.testing.assert_array_equal(snap._X, before_x)
         np.testing.assert_array_equal(snap._reuse_keys, before_keys)
 
-    def test_onnx_encoder_falls_back(self) -> None:
+
+class OnnxReuseFingerprintTests(_TmpCase):
+    """The exact ONNX CPU class reuses only at batch size 1 (`singleton_bs1`) under its pinned artifact
+    digests and a passed singleton determinism check (fail-closed otherwise)."""
+
+    WORDS = OnnxCpuEncoderTests.WORDS
+    _tiny_model = OnnxCpuEncoderTests._tiny_model
+
+    def _encoder(self, onnx_path: Path, tok_path: Path, **kw):
+        return OnnxCpuEncoderTests._encoder(self, onnx_path, tok_path, **{"batch_size": 1, **kw})
+
+    def _graph_model(self, kind: str) -> tuple[Path, Path]:
+        """Sum-pooled 8-wide export over the tiny vocabulary (`[PAD]` row zero), varied by `kind`:
+        `if_b_gt_2`: Astra's counterexample, `If(B > 2)` adds a bias row (exact at B <= 2, moved at B >= 3);
+        `mean_pad`: mean pooling with a nonzero `[PAD]` row (padding inside a batch moves a vector);
+        `random`: unseeded RandomNormalLike noise on the output (non-deterministic even alone);
+        `zero`: an all-zero embedding (degenerate vectors)."""
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        _, tok_path, _, vocab = self._tiny_model()
+        emb = np.random.default_rng(5).standard_normal((len(vocab), 8)).astype(np.float32)
+        if kind == "zero":
+            emb[:] = 0.0
+        elif kind != "mean_pad":
+            emb[vocab["[PAD]"]] = 0.0
+        init = [numpy_helper.from_array(emb, "emb")]
+        if kind != "mean_pad":  # ReduceSum-17 takes axes as an input (ReduceMean-17 as an attribute)
+            init.append(numpy_helper.from_array(np.array([1], np.int64), "axes"))
+        pool = (helper.make_node("ReduceMean", ["h"], ["pooled"], axes=[1], keepdims=0) if kind == "mean_pad"
+                else helper.make_node("ReduceSum", ["h", "axes"], ["pooled"], keepdims=0))
+        nodes = [helper.make_node("Gather", ["emb", "input_ids"], ["h"], axis=0), pool]
+        if kind == "if_b_gt_2":
+            init += [numpy_helper.from_array(np.array(0, np.int64), "zero_idx"),
+                     numpy_helper.from_array(np.array(2, np.int64), "two"),
+                     numpy_helper.from_array(np.full(8, 0.447, np.float32), "bump")]
+            branch = lambda name, node: helper.make_graph(  # noqa: E731
+                [node], name, [], [helper.make_tensor_value_info("out", TensorProto.FLOAT, ["b", 8])])
+            nodes += [
+                helper.make_node("Shape", ["input_ids"], ["shp"]),
+                helper.make_node("Gather", ["shp", "zero_idx"], ["bsz"], axis=0),
+                helper.make_node("Greater", ["bsz", "two"], ["cond"]),
+                helper.make_node("If", ["cond"], ["out"],
+                                 then_branch=branch("then", helper.make_node("Add", ["pooled", "bump"], ["out"])),
+                                 else_branch=branch("else", helper.make_node("Identity", ["pooled"], ["out"]))),
+            ]
+        elif kind == "random":
+            nodes += [helper.make_node("RandomNormalLike", ["pooled"], ["noise"], scale=0.5),
+                      helper.make_node("Add", ["pooled", "noise"], ["out"])]
+        else:
+            nodes.append(helper.make_node("Identity", ["pooled"], ["out"]))
+        graph = helper.make_graph(
+            nodes, kind, [helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["b", "s"])],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, ["b", 8])], initializer=init,
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+        path = self.root / f"{kind}.onnx"
+        onnx.save(model, str(path))
+        return path, tok_path
+
+    def test_fingerprint_binds_artifacts_and_survives_close_reload(self) -> None:
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        fp0 = _encoder_fingerprint(self._encoder(onnx_path, tok_path))  # unloaded: loads, pins and checks
+        self.assertIsInstance(fp0, str)
+        self.assertEqual(_encoder_fingerprint(self._encoder(onnx_path, tok_path)), fp0)
+        self.assertNotEqual(_encoder_fingerprint(self._encoder(onnx_path, tok_path, dim=3)), fp0)
+        self.assertNotEqual(_encoder_fingerprint(self._encoder(onnx_path, tok_path, doc_prefix="d: ")), fp0)
+        enc = self._encoder(onnx_path, tok_path)
+        enc.encode(["alpha"])  # load before fingerprint: the load pins the same digests
+        self.assertEqual(_encoder_fingerprint(enc), fp0)
+        pins = (enc.model_id, enc._onnx_sha256, enc._tok_sha256)
+        enc.close()
+        self.assertIsNone(enc._sess)
+        self.assertEqual((enc.model_id, enc._onnx_sha256, enc._tok_sha256), pins)  # identity survives close()
+        self.assertEqual(_encoder_fingerprint(enc), fp0)
+        enc.encode(["beta"])  # reload verifies the bound bytes
+        self.assertEqual(_encoder_fingerprint(enc), fp0)
+
+    def test_artifact_replacement_fails_closed(self) -> None:
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        pristine = {p: p.read_bytes() for p in (onnx_path, tok_path)}
+        other_onnx, _, _, _ = self._tiny_model(seed=11, name="other.onnx")
+        fp0 = _encoder_fingerprint(self._encoder(onnx_path, tok_path))
+        for target, swapped in ((onnx_path, other_onnx.read_bytes()), (tok_path, pristine[tok_path] + b"\n")):
+            with self.subTest(target=target.name):
+                for p, b in pristine.items():
+                    p.write_bytes(b)
+                enc = self._encoder(onnx_path, tok_path)
+                enc.encode(["alpha"])
+                target.write_bytes(swapped)
+                self.assertEqual(_encoder_fingerprint(enc), fp0)  # pinned identity, never the new bytes
+                enc.close()
+                with self.assertRaisesRegex(ValueError, "changed on disk"):
+                    enc.encode(["alpha"])
+                self.assertNotEqual(_encoder_fingerprint(self._encoder(onnx_path, tok_path)), fp0)
+
+    def test_missing_metadata_unreadable_corrupt_or_tampered_pins_and_subclasses_return_none(self) -> None:
         from atlas.embed import OnnxCpuEncoder
-        (self.root / "m.onnx").write_bytes(b"onnx")
-        (self.root / "tokenizer.json").write_text("{}", encoding="utf-8")
-        self.assertIsNone(_encoder_fingerprint(OnnxCpuEncoder(self.root / "m.onnx", self.root / "tokenizer.json")))
+
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        for missing in ("onnxruntime", "tokenizers"):
+            with self.subTest(missing=missing), mock.patch(
+                "atlas.embed._dist_version", side_effect=lambda n, m=missing: "" if n == m else "1.0"
+            ):
+                self.assertIsNone(_encoder_fingerprint(self._encoder(onnx_path, tok_path)))
+        enc = self._encoder(onnx_path, tok_path)
+        enc.encode(["alpha"])  # loaded and checked: only the digest-shape check can reject now
+        self.assertIsInstance(_encoder_fingerprint(enc), str)
+        enc._onnx_sha256 = "NOT-A-DIGEST"
+        self.assertIsNone(_encoder_fingerprint(enc))
+        copy = self.root / "copy.onnx"
+        copy.write_bytes(onnx_path.read_bytes())
+        gone = self._encoder(copy, tok_path)
+        copy.unlink()  # never hashed: model_id raises OSError
+        self.assertIsNone(_encoder_fingerprint(gone))
+        # Corrupt artifacts: the ORT / tokenizer load error is translated, never an uncaught InvalidProtobuf.
+        bad_onnx, bad_tok = self.root / "corrupt.onnx", self.root / "corrupt_tok.json"
+        bad_onnx.write_bytes(b"\x08\x07 definitely not a protobuf model")
+        bad_tok.write_bytes(b"{not json")
+        for o, t in ((bad_onnx, tok_path), (onnx_path, bad_tok)):
+            with self.subTest(corrupt=(o.name, t.name)):
+                broken = self._encoder(o, t)
+                self.assertIsNone(_encoder_fingerprint(broken))
+                with self.assertRaisesRegex(ValueError, "failed to load"):
+                    broken.supports_singleton_reuse()
+
+        class Sub(OnnxCpuEncoder):
+            pass
+
+        self.assertIsNone(_encoder_fingerprint(Sub(onnx_path, tok_path, dim=4, native_dim=8, batch_size=1)))
+
+    def test_batch_size_above_one_never_fingerprints_and_never_loads(self) -> None:
+        from atlas.embed import _onnx_fingerprint_fields
+
+        if_path, tok_path = self._graph_model("if_b_gt_2")
+        tiny_path, _, _, _ = self._tiny_model()
+        for path in (tiny_path, if_path):
+            for bs in (2, 16, 32):
+                with self.subTest(model=path.name, bs=bs):
+                    enc = self._encoder(path, tok_path, batch_size=bs)
+                    self.assertIsNone(_encoder_fingerprint(enc))
+                    # The gate is first: nothing hashed, loaded or checked.
+                    self.assertEqual((enc._sess, enc._model_id_cache, enc._singleton_deterministic), (None, None, None))
+            enc = self._encoder(path, tok_path)
+            self.assertEqual(_onnx_fingerprint_fields(enc)["reuse_mode"], "singleton_bs1")
+
+    def test_if_batch_gt_two_counterexample_reuses_only_at_batch_size_one(self) -> None:
+        """Astra P1 #1a: a finite B=1/B=2 probe would pass this graph; only `batch_size == 1` is safe."""
+        path, tok_path = self._graph_model("if_b_gt_2")
+        texts = ["alpha", "beta gamma", "delta epsilon zeta", "gamma"]
+        enc = self._encoder(path, tok_path)
+        self.assertTrue(enc.supports_singleton_reuse())
+        fp1 = _encoder_fingerprint(enc)
+        self.assertIsInstance(fp1, str)
+        ref = enc.encode(texts)
+        outs = {}
+        for bs in (2, 3, 16, 32):
+            enc.set_batch_size(bs)
+            self.assertIsNone(_encoder_fingerprint(enc))
+            outs[bs] = enc.encode(texts)
+        self.assertEqual(float(np.abs(outs[2] - ref).max()), 0.0)  # premise: B <= 2 is exact ...
+        for bs in (3, 16, 32):  # ... and B >= 3 is not
+            self.assertGreater(float(np.abs(outs[bs] - ref).max()), 1e-3, bs)
+        enc.set_batch_size(1)
+        self.assertEqual(_encoder_fingerprint(enc), fp1)
+        np.testing.assert_array_equal(enc.encode(texts), ref)
+
+    def test_singleton_check_caches_across_close_and_rejects_nondeterministic_or_degenerate(self) -> None:
+        from atlas.embed import OnnxCpuEncoder
+
+        dep_path, tok_path = self._graph_model("mean_pad")  # batch-dependent, yet exact alone
+        dep = self._encoder(dep_path, tok_path)
+        self.assertTrue(dep.supports_singleton_reuse())
+        fp1 = _encoder_fingerprint(dep)
+        self.assertIsInstance(fp1, str)
+        with mock.patch.object(OnnxCpuEncoder, "_probe_singleton_locked", side_effect=AssertionError("re-probed")):
+            dep.close()
+            dep.encode(["alpha"])  # the reload re-verifies the pinned bytes; the cached check survives close()
+        self.assertEqual(_encoder_fingerprint(dep), fp1)
+        rnd_path, _ = self._graph_model("random")
+        rnd = self._encoder(rnd_path, tok_path)
+        a, b = rnd.encode(["alpha"]), rnd.encode(["alpha"])
+        self.assertGreater(float(np.abs(a - b).max()), 1e-3)  # premise: really non-deterministic
+        self.assertFalse(rnd.supports_singleton_reuse())
+        self.assertIsNone(_encoder_fingerprint(rnd))
+        zero_path, _ = self._graph_model("zero")
+        zero = self._encoder(zero_path, tok_path)
+        self.assertFalse(zero.supports_singleton_reuse())
+        self.assertIsNone(_encoder_fingerprint(zero))
+        enc = self._encoder(dep_path, tok_path)
+        enc._ensure_loaded()
+        tiny_vocab = SimpleNamespace(get_vocab=lambda: {"[PAD]": 0, "alpha": 2})
+        self.assertFalse(enc._probe_singleton_locked(enc._sess, tiny_vocab, enc._inputs, enc._out_name, 0))
+        with mock.patch.object(OnnxCpuEncoder, "_run_batch_raw", side_effect=RuntimeError("ort failure")):
+            self.assertFalse(enc._probe_singleton_locked(enc._sess, enc._tok, enc._inputs, enc._out_name, 0))
+
+    def test_set_batch_size_validates_bumps_generation_and_is_numerically_inert(self) -> None:
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        enc = self._encoder(onnx_path, tok_path)
+        fp = _encoder_fingerprint(enc)
+        self.assertIsInstance(fp, str)
+        for bad in (0, -1, 33, True, 1.5, "4", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                enc.set_batch_size(bad)
+        self.assertEqual((enc._batch_size, enc._batch_gen), (1, 0))
+        for want_gen, bs in enumerate((1, 16, 1), start=1):  # every call bumps, even an unchanged value
+            enc.set_batch_size(bs)
+            self.assertEqual((enc._batch_size, enc._batch_gen), (bs, want_gen))
+        self.assertEqual(_encoder_fingerprint(enc), fp)  # the generation is never part of the identity
+        words = self.WORDS[2:]
+        rng = np.random.default_rng(0)
+        texts = [" ".join(rng.choice(words, size=int(rng.integers(1, 40)))) for _ in range(70)]
+        outs = {}
+        for bs in (1, 16, 32):
+            enc.set_batch_size(bs)
+            self.assertEqual(_encoder_fingerprint(enc), fp if bs == 1 else None)
+            outs[bs] = (enc.encode(texts), enc.encode_units(texts, max_subspans=4))
+            perm = rng.permutation(len(texts))[:23]  # a different batch composition
+            np.testing.assert_allclose(enc.encode([texts[i] for i in perm]), outs[bs][0][perm], atol=1e-4)
+        ref, (ref_r, ref_mv) = outs[1][0], outs[1][1]
+        for bs in (16, 32):  # this CLS export is batch-invariant, though only batch size 1 may reuse
+            routing, (units_r, units_mv) = outs[bs][0], outs[bs][1]
+            for a, b in ((routing, ref), (units_r, ref_r), (np.vstack(units_mv), np.vstack(ref_mv))):
+                self.assertLessEqual(float(np.abs(a - b).max()), 1e-4)
+                cos = np.sum(a * b, axis=1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+                self.assertGreaterEqual(float(cos.min()), 0.9999)
+
+    def test_encoder_tx_state_brackets_the_runtime_generation(self) -> None:
+        from atlas.embed import _encoder_tx_state
+
+        hashing = HashingEncoder(dim=16)
+        self.assertEqual(_encoder_tx_state(hashing), (_encoder_fingerprint(hashing), None))
+        onnx_path, tok_path, _, _ = self._tiny_model()
+        enc = self._encoder(onnx_path, tok_path)
+        fp = _encoder_fingerprint(enc)
+        self.assertEqual(_encoder_tx_state(enc), (fp, 0))
+        before = _encoder_tx_state(enc)
+        enc.set_batch_size(16)
+        enc.set_batch_size(1)  # ABA: same batch size and fingerprint, new generation
+        self.assertEqual(_encoder_fingerprint(enc), fp)
+        self.assertEqual(_encoder_tx_state(enc), (fp, 2))
+        self.assertNotEqual(_encoder_tx_state(enc), before)
+
+        def racing(e):  # the generation moves while the fingerprint is being computed
+            e.set_batch_size(1)
+            return _encoder_fingerprint(e)
+
+        with self.assertRaisesRegex(ValueError, "batch_size changed concurrently"):  # never a silent (None, None)
+            _encoder_tx_state(enc, racing)
+        self.assertEqual(_encoder_tx_state(enc, lambda e: "injected"), ("injected", 3))  # caller's fingerprint fn
+
+    def test_singleton_probe_requires_distinct_encoded_ids(self) -> None:
+        """Astra P1 #1a: "Alpha" and "alpha" are distinct vocabulary strings, yet a lowercasing normalizer
+        encodes both as `[2]`; two identical probes certify nothing, so reuse stays off."""
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+        from tokenizers import Tokenizer, models, normalizers, pre_tokenizers
+
+        self._tiny_model()  # skips when the optional ONNX dependencies are absent
+        vocab = {"[PAD]": 0, "[UNK]": 1, "alpha": 2, "Alpha": 3}
+        emb = np.random.default_rng(7).standard_normal((len(vocab), 8)).astype(np.float32)
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["emb", "input_ids"], ["last_hidden_state"], axis=0)], "lower",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["b", "s"])],
+            [helper.make_tensor_value_info("last_hidden_state", TensorProto.FLOAT, ["b", "s", 8])],
+            initializer=[numpy_helper.from_array(emb, "emb")],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+        onnx_path = self.root / "lower.onnx"
+        onnx.save(model, str(onnx_path))
+        for lower in (True, False):
+            with self.subTest(lowercase=lower):
+                tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+                tok.pre_tokenizer = pre_tokenizers.Whitespace()
+                if lower:
+                    tok.normalizer = normalizers.Lowercase()
+                    self.assertEqual([tok.encode(w).ids for w in ("Alpha", "alpha")], [[2], [2]])  # premise
+                tok_path = self.root / f"lower_{lower}.json"
+                tok.save(str(tok_path))
+                enc = self._encoder(onnx_path, tok_path)
+                self.assertIs(enc.supports_singleton_reuse(), not lower)  # control: distinct ids certify
+                if lower:
+                    self.assertIsNone(_encoder_fingerprint(enc))
+                else:
+                    self.assertIsInstance(_encoder_fingerprint(enc), str)
 
 
 if __name__ == "__main__":
