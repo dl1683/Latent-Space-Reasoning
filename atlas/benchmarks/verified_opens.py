@@ -57,3 +57,42 @@ class OpenLedger:
             return None
         self.verified += 1
         return data
+
+
+def follow_verified(ledger, seed, question, rank, navigate, *, condition=True):
+    """Read one candidate, then request more evidence within the same budget.
+
+    For a fixed public UTF-8 snapshot, pass a fresh OpenLedger, a rank(text)
+    callable (e.g. a version-bound session.rank) and bind_navigation's result.
+    Return verified (pointer, bytes) pairs in read order. With condition=False
+    charge the same initial open but send only the question to the ranker.
+    """
+    if ledger.calls or ledger.bytes_read or ledger.budget_denied:
+        raise ValueError("expected a fresh ledger")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("expected a nonempty question")
+
+    def read(p):
+        raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
+        if raw is None:
+            raise RuntimeError("unverified or over-budget read")
+        return p, raw
+
+    if not ledger.max_calls or not ledger.max_bytes or not navigate(
+            ranked=(seed,), linked=False, max_bytes=ledger.max_bytes, max_opens=1):
+        raise ValueError("seed unavailable within budget")
+    opened = [read(seed)]
+    calls = ledger.max_calls - ledger.calls
+    budget = ledger.max_bytes - ledger.bytes_read
+    if not calls or not budget:
+        return tuple(opened)
+    prompt = question
+    if condition:
+        prompt += "\nAlready read passage:\n" + opened[0][1].decode("utf-8")
+    ranked = rank(prompt)
+    if ranked is None:
+        raise ValueError("expected ranked pointers or an empty sequence")
+    more = navigate(ranked=(p for p in ranked if p != seed), linked=False,
+                    max_bytes=budget, max_opens=calls)
+    opened.extend(read(p) for p in more)
+    return tuple(opened)

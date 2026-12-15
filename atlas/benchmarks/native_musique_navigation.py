@@ -22,7 +22,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
-from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
 from atlas.chunk import redact_source_bytes_v3, tokenize_generic
 from atlas.engine import Atlas
 
@@ -214,6 +214,26 @@ def _read(paths, row, budget=16384):
     return intervals, ledger.bytes_read, ledger.verified
 
 
+def _lexical(index, prompt):
+    scores = index._scores(prompt, "bm25")
+    return [index.pointers[i] for i in np.argsort(-scores, kind="stable")[:16] if scores[i] > 0]
+
+
+def _follow(paths, index, seed, question, rank, *, condition):
+    if seed is None:
+        return {}, 0, 0
+    ledger = OpenLedger(paths, 16, 16384)
+
+    def navigate(**kwargs):
+        return index.shortlist(None, method=None, **kwargs)
+
+    opened = follow_verified(ledger, seed, question, rank, navigate, condition=condition)
+    intervals = {}
+    for p, _ in opened:
+        intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+    return intervals, ledger.bytes_read, ledger.verified
+
+
 def _grade(results, data, cases, changed, first_hops=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
@@ -246,7 +266,9 @@ def _grade(results, data, cases, changed, first_hops=None):
         successes[arm] = np.array(full)
     for arm, full in successes.items():
         for ref in ("bm25", "local", "local_linked", "paired", "two_pass", "atlas",
-                    "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed"):
+                    "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
+                    "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
+                    "read_bm25", "read_off", "read_foreign"):
             if ref not in successes:
                 continue
             base = successes[ref]
@@ -275,7 +297,7 @@ def _first_hop_rows(index, question, first, blind):
     return fixed, expanded
 
 
-def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False):
+def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -285,7 +307,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     substitutes recurrent slots from equal-length training text. Only the
     target index can return pointers. The control excludes exact paragraph
     duplicates, though entities and near-duplicates may overlap. Supplying a
-    session runs the donor. The command-line replay remains donor-free.
+    session runs the donor. follow=True adds one conditioned query per arm
+    after the same verified BM25 open (annotated first hop with oracle=True),
+    compared with the original ranking after charging the same seed. No
+    initial hit means all follow arms abstain. The CLI remains donor-free.
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
@@ -333,6 +358,11 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 fixed, expanded = _first_hop_rows(index, q, first_hops[case], two_pass)
                 results.setdefault("oracle_fixed", []).append(_read(paths, fixed))
                 results.setdefault("oracle_expanded", []).append(_read(paths, expanded))
+            if follow:
+                seed = fixed[0] if oracle else next(iter(_lexical(index, q)), None)
+                for label, condition in (("seed_bm25", False), ("read_bm25", True)):
+                    results.setdefault(label, []).append(
+                        _follow(paths, index, seed, q, lambda t: _lexical(index, t), condition=condition))
             for name in ("novel", "residual", "permuted"):
                 order = index._pair_order(q, 16, control=name)
                 row = index.shortlist(None, 16384, None, False, max_opens=16,
@@ -342,15 +372,22 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             external = {"atlas": seeds}
             if session is not None:
                 for arm in (("off", "matched", "foreign") if foreign else ("off", "matched")):
-                    if arm == "foreign":
-                        ranked = session._rank(q, version=version, k=16, use_slots=True, control=control)
-                    else:
-                        ranked = session.rank(q, version=version, k=16, use_slots=arm == "matched")
+                    def rank(prompt, arm=arm):
+                        if arm == "foreign":
+                            return session._rank(prompt, version=version, k=16, use_slots=True, control=control)
+                        return session.rank(prompt, version=version, k=16, use_slots=arm == "matched")
+
+                    ranked = rank(q)
                     if ranked is None:
                         raise RuntimeError("expected a pointer sequence, including for abstentions")
                     external[arm] = tuple(ranked)
                     row = index.shortlist(None, 16384, None, False, ranked=external[arm], max_opens=16)
                     results.setdefault(arm, []).append(_read(paths, row))
+                    if follow:
+                        results.setdefault("seed_" + arm, []).append(
+                            _follow(paths, index, seed, q, lambda _: external[arm], condition=False))
+                        results.setdefault("read_" + arm, []).append(
+                            _follow(paths, index, seed, q, rank, condition=True))
                 for baseline in (("off", "foreign") if foreign else ("off",)):
                     left, right = external["matched"], external[baseline]
                     counts = comparisons.setdefault("matched_vs_" + baseline, Counter())
@@ -385,4 +422,5 @@ if __name__ == "__main__":
                         help="128 IDs per panel by hash. Paragraphs may overlap.")
     parser.add_argument("--title-last", action="store_true", help="Move paragraph titles to the end.")
     parser.add_argument("--oracle", action="store_true", help="Charge one annotated first-hop seed per question.")
+    parser.add_argument("--follow", action="store_true", help="Condition ranking on one verified passage.")
     print(json.dumps(run(**vars(parser.parse_args()))))

@@ -8,6 +8,40 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_verified_follow_up_charges_first_span_and_rejects_tampering(tmp_path):
+    from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
+
+    data = {"first": b"ferry terminal", "next": b"terminal at the pier", "tail": b"unused passage"}
+    paths = {n: tmp_path / n for n in data}
+    for n, f in paths.items():
+        f.write_bytes(data[n])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    navigate = bind_navigation(atlas, directory, data)
+    pointers = {p.source_id: p for p in atlas.snapshot.pointers}
+    seed = pointers["first"]
+    seen = []
+
+    def rank(text):
+        seen.append(text)
+        return [seed, pointers["next"], pointers["next"], pointers["tail"]]
+
+    for condition in (False, True):
+        ledger = OpenLedger(paths, 3, len(data["first"] + data["next"]))
+        opened = follow_verified(ledger, seed, "where?", rank, navigate, condition=condition)
+        assert [raw for _, raw in opened] == [data["first"], data["next"]]
+        assert ledger.verified == ledger.calls == 2
+        assert ledger.bytes_read == ledger.max_bytes
+    assert seen == ["where?", "where?\nAlready read passage:\nferry terminal"]
+    assert len(follow_verified(OpenLedger(paths, 1, 100), seed, "where?", rank, navigate)) == 1
+    assert len(follow_verified(OpenLedger(paths, 3, 100), seed, "where?", lambda _: (), navigate)) == 1
+    paths["first"].write_bytes(b"wrong terminal")
+    with pytest.raises(RuntimeError, match="unverified"):
+        follow_verified(OpenLedger(paths, 3, 100), seed, "where?", rank, navigate)
+    assert len(seen) == 2
+
+
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
             "two": b"Historic waterfront path leads to the harbor terminal.",
@@ -183,3 +217,28 @@ def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     with pytest.raises(RuntimeError, match="failed load"):
         replay.run(None, session=session)
     assert session.invalidate.call_count == 2
+
+
+def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
+    from unittest.mock import Mock
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"start": b"ferry lighthouse", "end": b"lighthouse harbor"}
+    cases = [("ferry", {"start", "end"}), ("unknownzzz", {"start", "end"})]
+    monkeypatch.setattr(replay, "_panel", lambda *args: (data, cases, set()))
+    session = Mock()
+
+    def load(atlas, *args, **kwargs):
+        end = next(p for p in atlas.snapshot.pointers if p.source_id == "end")
+        session.rank.side_effect = lambda q, **kw: (end,) if "lighthouse" in q and kw["use_slots"] else ()
+        return "version"
+
+    session.load_atlas.side_effect = load
+    arms = replay.run(None, session=session, follow=True)["arms"]
+    assert arms["read_matched"]["seed_matched_wins_losses"] == [1, 0]
+    assert arms["read_matched"]["read_off_wins_losses"] == [1, 0]
+    assert arms["read_matched"]["opens"] == 2
+    assert arms["read_matched"]["abstentions"] == 1
+    assert arms["seed_matched"]["opens"] == 1
+    assert [c.args[0] for c in session.rank.call_args_list] == [
+        "ferry", "ferry\nAlready read passage:\nferry lighthouse"] * 2 + ["unknownzzz"] * 2
