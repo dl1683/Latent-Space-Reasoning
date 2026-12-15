@@ -6,7 +6,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
-from atlas.kv_reader import NativeKvReader, active_kv_mask_len
+from atlas.kv_reader import NativeKvReader, active_kv_mask_len, serialize_exact_prefix_units
 
 
 class AnswerPass(NamedTuple):
@@ -146,6 +146,45 @@ class WorldBatch(NamedTuple):
     """One exact bank and the question/answer ID pairs belonging to that revision."""
     bank: tuple[Tensor, Tensor, int]
     cases: Sequence[tuple[Tensor, Tensor]]
+
+
+def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
+                        examples: Sequence[tuple[str, str]], *, eos_id: int,
+                        max_total_tokens: int) -> WorldBatch:
+    """Offline only: check full prompts against cached suffixes, then prefill once.
+
+    Supply authorized, sanitized documents and (exact generation suffix, answer
+    text without EOS) pairs. Match the tokenizer settings of generate_from_bank.
+    Full-text tokenization here checks boundaries, never runs the donor per case.
+    Only the query-independent document IDs enter the shared cache. Reserve any
+    extra room needed for writer seeds or free generation separately.
+    """
+    if not documents or not examples or eos_id not in reader.stop_ids:
+        raise ValueError("expected documents, examples and a configured stop ID")
+    prefix = reader.strict_exact_prefix_ids(documents, max_total_tokens=max_total_tokens)
+    base = reader.sink_prefix + serialize_exact_prefix_units(documents)
+    cases = []
+
+    def ids(text, special):
+        return reader.tokenizer(text, add_special_tokens=special, truncation=False,
+                                return_tensors="pt")["input_ids"]
+
+    for index, (suffix, answer) in enumerate(examples):
+        query = ids(suffix, False)
+        prompt = ids(base + suffix, True)
+        if not query.numel() or not torch.equal(torch.cat((prefix, query), dim=1), prompt):
+            raise ValueError(f"case {index}: corpus/query token boundary mismatch")
+        full = ids(base + suffix + answer, True)
+        if not torch.equal(full[:, :prompt.shape[1]], prompt):
+            raise ValueError(f"case {index}: query/answer token boundary mismatch")
+        target = full[:, prompt.shape[1]:].clone()
+        if not target.numel() or any(t in reader.stop_ids for t in target[0].tolist()):
+            raise ValueError(f"case {index}: expected answer text without stop IDs")
+        target = torch.cat((target, target.new_tensor([[eos_id]])), dim=1)
+        reader._check_seq_limit(prompt.shape[1] + 2 + target.shape[1], max_total_tokens)
+        cases.append((query, target))
+    bank = reader._prefill_cpu_ids(prefix)
+    return WorldBatch(bank, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
 
 
 def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,

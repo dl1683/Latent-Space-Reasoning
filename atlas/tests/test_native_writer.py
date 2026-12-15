@@ -1,5 +1,7 @@
 """Cache and tensor contract for private world proposals. No donor inference."""
+import os
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,10 +9,52 @@ import torch
 
 from atlas.benchmarks import native_answer_loss as native
 from atlas.benchmarks.native_answer_loss import WorldBatch, world_gradients, write_world
-from atlas.kv_reader import NativeKvReader
+from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, serialize_exact_prefix_units
 
 
 class NativeWriterTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_corpus_once_with_late_questions(self):
+        """Only the tokenizer is loaded. Record the actual IDs sent to prefill."""
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
+        reader = self.reader
+        reader.device = "cpu"
+        reader.tokenizer = tok
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
+        reader.sink_len = reader.sink_ids.shape[1]
+        reader.stop_ids = (tok.eos_token_id,)
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        root = Path(__file__).resolve().parents[2]
+        docs = [(root / name).read_text(encoding="utf-8") for name in ("GOAL.md", "README.md")]
+        base = CHAT_SINK_PREFIX + serialize_exact_prefix_units(docs)
+        pairs = [("Question: " + q + "\n" + CHAT_QUERY_TAIL, answer) for q, answer in (
+            ("What protocol connects a harness?", "MCP"),
+            ("Which command reconciles edits?", "maintain --sync"))]
+
+        def prepare(rows, limit=8192):
+            return native.prepare_world_batch(reader, docs, rows, eos_id=tok.eos_token_id,
+                                              max_total_tokens=limit)
+
+        q, a = pairs[-1]
+        for bad, reason in [(("\n" + q, a), "corpus/query"), (("Answer: ", "Paris"), "query/answer"),
+                            ((q, a + tok.eos_token), "without stop")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                prepare([pairs[0], bad])
+        with self.assertRaisesRegex(ValueError, "Sequence overflow"):
+            prepare(pairs, len(tok(base)["input_ids"]))
+        reader._prefill_cpu_ids.assert_not_called()
+        batch = prepare(pairs)
+        reader._prefill_cpu_ids.assert_called_once()
+        prefix = reader._prefill_cpu_ids.call_args.args[0]
+        self.assertEqual(prefix[0].tolist(), tok(base)["input_ids"])
+        self.assertIs(batch.bank, self.bank)
+        for (q, a), (query, target) in zip(pairs, batch.cases, strict=True):
+            self.assertEqual(torch.cat((prefix, query, target), dim=1)[0].tolist(),
+                             tok(base + q + a)["input_ids"] + [tok.eos_token_id])
+
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
         self.reader.n_layers = 36
