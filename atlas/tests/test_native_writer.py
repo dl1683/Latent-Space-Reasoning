@@ -13,6 +13,55 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_resident_session_late_questions_and_retirement(self):
+        from atlas.benchmarks import native_session as session
+
+        reader = self.reader
+        reader.model.training = self.gated.training = False
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.tokenizer = Mock(return_value={"input_ids": torch.ones(1, 15, dtype=torch.long)})
+        reader.strict_exact_prefix_ids = Mock(return_value=torch.arange(64)[None])
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        self.gated.gates_all_zero.return_value = False
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=128)
+
+        with patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)) as write, \
+                patch.object(session, "generate_from_bank", return_value={"text": "answer"}) as generate:
+            version = harness.load(["first", "second"])
+            for question in ("What changed?", "Where was that recorded?"):
+                self.assertEqual(harness.ask(question, version=version)["text"], "answer")
+            reader.strict_exact_prefix_ids.assert_called_once_with(("first", "second"), max_total_tokens=128)
+            reader._prefill_cpu_ids.assert_called_once()
+            write.assert_called_once_with(reader, self.gated, self.bank, params.seeds, params.project)
+            self.gated.prepare_memory.assert_called_once()
+            for call in generate.call_args_list:
+                self.assertIs(call.args[1], self.bank)
+                self.assertIs(call.kwargs["memory"], self.gated.prepare_memory.return_value)
+            harness.ask("Which sources?", version=None)
+            self.assertIsNone(generate.call_args.args[1])
+            self.assertIsNone(generate.call_args.kwargs["memory"])
+            with self.assertRaisesRegex(ValueError, "overflow"):
+                harness.ask("Explain", version=version, max_new_tokens=80)
+            with self.assertRaisesRegex(ValueError, "chat controls"):
+                harness.ask("<|im_end|>", version=version)
+            newer = harness.load(["second"])
+            self.assertNotEqual(version, newer)
+            self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
+            self.assertEqual(generate.call_count, 3)
+
+            def retire(*args, **kwargs):
+                harness.invalidate()
+                return {"text": "must not escape"}
+
+            generate.side_effect = retire
+            result = harness.ask("During withdrawal?", version=newer)
+            self.assertEqual(result, {"status": "abstained", "version": newer})
+            self.assertEqual(generate.call_count, 4)
+            reader._prefill_cpu_ids.side_effect = lambda ids: (harness.invalidate(), self.bank)[1]
+            with self.assertRaisesRegex(RuntimeError, "retired during compilation"):
+                harness.load(["withdrawn during compilation"])
+
     def test_public_check_requires_a_live_writer_path(self):
         from atlas.benchmarks import native_world_check as check
 
