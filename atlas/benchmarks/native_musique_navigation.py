@@ -318,18 +318,66 @@ def _complete(intervals, size):
     return end == size
 
 
+class _ReadReceipt(tuple):
+    """Preserve the existing three-field result and attach ordered verified spans."""
+    def __new__(cls, intervals, size, calls, trace):
+        result = super().__new__(cls, (intervals, size, calls))
+        result.trace = tuple(trace)
+        return result
+
+
+def _completion_cost(row, support, data, changed):
+    """First verified prefix covering every unchanged annotated paragraph."""
+    if not support or support & changed:
+        return None
+    intervals, covered, size = {}, set(), 0
+    for calls, (name, start, end) in enumerate(row.trace, 1):
+        size += end - start
+        if name not in support or name in covered:
+            continue
+        spans = intervals.setdefault(name, [])
+        spans.append((start, end))
+        if _complete(spans, len(data[name])):
+            covered.add(name)
+            if covered == support:
+                return calls, size
+    return None
+
+
+def _prefix_completion(results, data, cases, changed):
+    """Offline prefix frontiers, not a smaller-budget rerun or a stopping policy."""
+    caps = ((1, 512), (4, 2048), (8, 8192), (12, 16384), (16, 16384))
+    costs = {arm: [_completion_cost(row, support, data, changed)
+                   for row, (_, support) in zip(rows, cases, strict=True)]
+             for arm, rows in results.items()}
+    report = {}
+    for opens, size in caps:
+        flags = {arm: [c is not None and c[0] <= opens and c[1] <= size for c in values]
+                 for arm, values in costs.items()}
+        report[f"{opens}/{size}"] = {
+            arm: dict(complete=sum(values), paired={
+                ref: [sum(a and not b for a, b in zip(values, flags[ref], strict=True)),
+                      sum(b and not a for a, b in zip(values, flags[ref], strict=True))]
+                for ref in ("two_pass", "off", "foreign", "trained_off",
+                            "read_off_reserved", "read_foreign_reserved", "read_trained_off_reserved")
+                if ref in flags and ref != arm})
+            for arm, values in flags.items()}
+    return dict(questions=len(cases), caps=report)
+
+
 def _read(paths, row, budget=16384):
     ledger = OpenLedger(paths, 16, budget)
-    intervals = {}
+    intervals, trace = {}, []
     for p in row:
         if ledger.bytes_read + p.byte_end - p.byte_start > budget:
             break
         if ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256) is None:
             raise RuntimeError("unverified or over-budget read")
         intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
+        trace.append((p.source_id, p.byte_start, p.byte_end))
     if ledger.verified != len({p.unit_id for p in row[:ledger.verified]}):
         raise RuntimeError("duplicate read")
-    return intervals, ledger.bytes_read, ledger.verified
+    return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
 
 
 def _lexical(index, prompt):
@@ -349,7 +397,7 @@ def _reserved_follow_row(index, baseline, ranked):
 
 def _follow(paths, index, seed, question, rank, *, condition, capture=None):
     if seed is None:
-        return {}, 0, 0
+        return _ReadReceipt({}, 0, 0, ())
     ledger = OpenLedger(paths, 16, 16384)
 
     def navigate(**kwargs):
@@ -368,7 +416,8 @@ def _follow(paths, index, seed, question, rank, *, condition, capture=None):
     intervals = {}
     for p, _ in opened:
         intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
-    return intervals, ledger.bytes_read, ledger.verified
+    return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified,
+                        [(p.source_id, p.byte_start, p.byte_end) for p, _ in opened])
 
 
 def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order, *, repairable=None):
@@ -879,7 +928,8 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
-        trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False):
+        trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False,
+        prefix_diagnostics=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -932,6 +982,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     two copies of the last prompt embedding. This holds the donor positions
     and corpus table fixed but skips the learned transition projection.
     pause_comparison counts verified complete evidence on the same questions.
+    prefix_diagnostics=True (development only) scores complete annotated
+    evidence in strict prefixes of actual verified read traces, at five
+    paired open/byte caps. It does not rerank at a smaller budget or infer
+    that unlabeled passages were irrelevant. No extra reads or forwards.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -939,6 +993,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     and selecting control documents. Tensor sizes exclude allocator and
     temporary overhead. These timings do not cover end-to-end harness work.
     """
+    if type(prefix_diagnostics) is not bool or (prefix_diagnostics and (not development or oracle)):
+        raise ValueError("prefix diagnostics require blind source-disjoint development")
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     arms = ["off", "matched"] + (["foreign"] if foreign else [])
@@ -1140,6 +1196,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 metadata["proposal_drift"] = _proposal_drift(
                     index, data, cases, changed, seed_sources, options["seed_distractors"],
                     repairable, proposed, results)
+    if prefix_diagnostics:
+        metadata["prefix_completion"] = _prefix_completion(results, data, cases, changed)
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
     if reserved_counts:
@@ -1160,4 +1218,5 @@ if __name__ == "__main__":
     parser.add_argument("--oracle", action="store_true", help="Charge one annotated first-hop seed per question.")
     parser.add_argument("--follow", action="store_true", help="Condition ranking on one verified passage.")
     parser.add_argument("--reach", action="store_true", help="Measure verified coverage beyond two_pass candidates.")
+    parser.add_argument("--prefix-diagnostics", action="store_true", help="Score verified read prefixes (development only).")
     print(json.dumps(run(**vars(parser.parse_args()))))

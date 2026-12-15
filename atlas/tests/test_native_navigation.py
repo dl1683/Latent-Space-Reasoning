@@ -836,3 +836,42 @@ def test_verified_rescues_split_discovery_from_combining_control_hits():
     del arms["read_foreign_reserved"]
     assert "state_specific_follow" not in _grade(arms, data, cases, set(), seed_sources=["c"] * 3)
 
+
+
+
+def test_verified_prefix_completion_counts_read_order_and_byte_cost(tmp_path):
+    from collections import namedtuple
+    from atlas.benchmarks.native_musique_navigation import _completion_cost, _prefix_completion, _read
+
+    P = namedtuple("P", "source_id byte_start byte_end sha256 unit_id")
+    data = {"a": b"a"*400, "b": b"b"*400, "d": b"d"*3000}
+    paths = {n: tmp_path / n for n in data}
+    for n, path in paths.items():
+        path.write_bytes(data[n])
+
+    def ptr(n, s, e):
+        return P(n, s, e, hashlib.sha256(data[n][s:e]).hexdigest(), (n, s, e))
+
+    a0, a1, overlap, b, d = (ptr("a", 0, 200), ptr("a", 200, 400), ptr("a", 100, 300),
+                             ptr("b", 0, 400), ptr("d", 0, 3000))
+    quick = _read(paths, [a0, a1, b, d])
+    slow = _read(paths, [d, a0, a1, b])
+    gap = _read(paths, [a0, overlap, b])
+    empty = _read(paths, [])
+    support = {"a", "b"}
+    assert quick == ({"a": [(0, 200), (200, 400)], "b": [(0, 400)], "d": [(0, 3000)]}, 3800, 4)
+    assert _completion_cost(quick, support, data, set()) == (3, 800)
+    assert _completion_cost(slow, support, data, set()) == (4, 3800)
+    assert _completion_cost(gap, support, data, set()) is None
+    assert _completion_cost(empty, support, data, set()) is None
+    assert _completion_cost(quick, support, data, {"a"}) is None
+    assert _completion_cost(_read(paths, [d, a0, a1, b], budget=2048), support, data, set()) is None
+    results = {"matched": [quick, slow, gap], "two_pass": [slow, quick, empty], "off": [slow, slow, empty]}
+    report = _prefix_completion(results, data, [("q", support)]*3, set())
+    assert report["questions"] == 3
+    assert report["caps"]["4/2048"]["matched"] == {"complete": 1, "paired": {"two_pass": [1, 1], "off": [1, 0]}}
+    assert report["caps"]["16/16384"]["matched"]["complete"] == 2
+    assert report["caps"]["16/16384"]["matched"]["paired"]["two_pass"] == [0, 0]
+    paths["a"].write_bytes(b"z"*400)
+    with pytest.raises(RuntimeError, match="unverified"):
+        _read(paths, [a0])
