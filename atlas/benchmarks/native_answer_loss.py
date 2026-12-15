@@ -205,7 +205,7 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
                              version: str, matched: Tensor, swapped: Tensor,
                              transition: Callable[[Tensor], Tensor], max_new_tokens: int,
                              reset: Tensor | None = None, stale: Tensor | None = None,
-                             without_prefix: bool = False,
+                             without_prefix: bool = False, include_pause: bool = False,
                              value_readout: tuple[object, int] | None = None) -> dict:
     """Run late questions against one frozen prefix with off, matched and foreign G.
 
@@ -230,9 +230,17 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
     Returned pointers and scores are candidates, not verified evidence. Empty
     rankings stay empty; charge actual verified opens separately and compare
     under identical byte/open budgets. Off still uses the corpus index.
+
+    include_pause=True repeats each arm with the same prepared memory and
+    two copies of the last prompt token embedding instead of feedback.
+    Compare matched vs matched_pause and off vs off_pause to distinguish
+    a general feedback benefit from a change in the contribution of G.
+    Equal trunk positions do not imply equal runtime or decoding length.
     """
     if torch.is_inference_mode_enabled() or gated.training or reader.model.training:
         raise ValueError("use eval mode outside inference_mode for prepared memory")
+    if type(include_pause) is not bool:
+        raise ValueError("include_pause must be boolean")
     if (bank is None) != without_prefix:
         raise ValueError("omitting the corpus bank requires explicit without_prefix=True and bank=None")
     _prefix_length(reader, gated, bank)
@@ -268,15 +276,18 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
     memories = {"off": None}
     for name, slots in variants.items():
         memories[name] = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-    rows = {arm: [] for arm in memories}
+    arms = {name: (memory, {"transition": transition}) for name, memory in memories.items()}
+    if include_pause:
+        arms.update({name + "_pause": (memory, {"update": "pause", "transition": None})
+                     for name, memory in memories.items()})
+    rows = {arm: [] for arm in arms}
     readout_kw = {} if value_readout is None else {"_value_readout": value_readout}
     for case, prompt in prompts.items():
         if without_prefix:
             prompt = CHAT_SINK_PREFIX + prompt
-        for arm, memory in memories.items():
+        for arm, (memory, update_kw) in arms.items():
             result = generate_from_bank(reader, bank, prompt, gated=gated, memory=memory,
-                                        transition=transition, latent_steps=2, max_new_tokens=max_new_tokens,
-                                        **readout_kw)
+                                        latent_steps=2, max_new_tokens=max_new_tokens, **update_kw, **readout_kw)
             rows[arm].append(dict(result, case=case, version=version, status="generated",
                                   prefix_attached=not without_prefix))
     result = {"identical_slots": torch.equal(matched, swapped), **rows}

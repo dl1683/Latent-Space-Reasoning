@@ -1299,7 +1299,9 @@ class NativeWriterTests(unittest.TestCase):
             def forward(*, past_key_values, memory, cache_position, **kwargs):
                 # Analytic production-width values only. The query prompt and
                 # feedback steps point in opposite directions.
-                feedback = "inputs_embeds" in kwargs
+                # Pauses use a negative embedding so copying the matched
+                # feedback ranking into the pause result fails this check.
+                feedback = "inputs_embeds" in kwargs and kwargs["inputs_embeds"][0, 0, 0] > 0
                 sign = 1 if feedback and memory is prepared else -1
                 length = cache_position.numel()
                 rows = torch.full((1, 8, length, 128), sign, dtype=torch.bfloat16)
@@ -1326,11 +1328,36 @@ class NativeWriterTests(unittest.TestCase):
             params.transition.training = False
             self.gated.prepare_memory.side_effect = [prepared, object()]
             slots = torch.ones(1, 32, 512)
+            pause = torch.full((1, 1, 4096), -2., dtype=torch.bfloat16)
+            embedding = Mock(return_value=pause)
+            reader.model.get_input_embeddings.return_value = embedding
+            self.gated.trunk_forward.reset_mock()
+            params.transition.reset_mock()
             controls = native.generate_memory_controls(
                 reader, self.gated, bank, {"q": native._question_suffix("Which season?")},
                 version=version, matched=slots, swapped=-slots, transition=params.transition,
-                max_new_tokens=32, value_readout=(index, 2))
-            for arm, enabled in (("off", False), ("matched", True), ("swapped", False)):
+                max_new_tokens=32, value_readout=(index, 2), include_pause=True)
+            calls = self.gated.trunk_forward.call_args_list
+            self.assertEqual(len(calls), 18)
+            self.assertEqual(params.transition.call_count, 6)
+            self.assertEqual(embedding.call_count, 3)
+            for i, (arm, enabled) in enumerate((("off", False), ("matched", True), ("swapped", False))):
+                steps = calls[3*i:3*i+3]
+                paused = calls[9+3*i:12+3*i]
+                self.assertTrue(torch.equal(embedding.call_args_list[i].args[0],
+                                            steps[0].kwargs["input_ids"][:, -1:]))
+                self.assertIsNot(steps[1].kwargs["past_key_values"], paused[1].kwargs["past_key_values"])
+                for a, b in zip(steps, paused):
+                    self.assertIs(a.kwargs["memory"], b.kwargs["memory"])
+                    for key in ("cache_position", "position_ids"):
+                        self.assertTrue(torch.equal(a.kwargs[key], b.kwargs[key]))
+                for step in paused[1:]:
+                    self.assertTrue(torch.equal(step.kwargs["inputs_embeds"], pause))
+                control = controls[arm + "_pause"][0]
+                self.assertEqual(control["transition_mode"], "pause")
+                self.assertEqual(control["pointers"][0].source_id, "b")
+                self.assertEqual(control["pointers"] != controls[arm][0]["pointers"], enabled)
+                self.assertEqual(control["forward_passes"], controls[arm][0]["forward_passes"])
                 expected = harness.rank("Which season?", version=version, k=2, use_slots=enabled)
                 self.assertEqual(controls[arm][0]["pointers"], expected)
                 self.assertEqual(controls[arm][0]["indexed_spans"], 2)
@@ -1726,6 +1753,8 @@ class NativeWriterTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "comparable"):
             run(swapped[:, :-1])
+        with self.assertRaisesRegex(ValueError, "include_pause"):
+            run(swapped, include_pause=1)
         generate.assert_not_called()
         rows = run(swapped)
         self.assertFalse(rows["identical_slots"])

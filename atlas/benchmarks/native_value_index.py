@@ -176,7 +176,7 @@ class ValueIndex:
                     readout_ms=(perf_counter() - start) * 1000)
 
     def score(self, cache, layers, length, k):
-        """Read the two feedback rows before any text token enters the cache."""
+        """Read the two private update rows before any generated token enters the cache."""
         scores = self._scores(cache, layers, length)
         if scores.max() == scores.min():
             return (), ()

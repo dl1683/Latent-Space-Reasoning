@@ -115,7 +115,7 @@ def generate_from_bank(
     For private parity checks only, return_decision_ids includes the consumed
     token IDs through the first stop, excluding any speculative excess work.
     A resident session can supply its pinned value index and candidate count
-    to read pointers from the two feedback positions before decoding.
+    to read pointers from the two feedback or pause positions before decoding.
     In offline G-off controls memory=None is allowed; the value index is still
     the same corpus-derived object. This is not a corpus-free baseline.
     """
@@ -125,9 +125,11 @@ def generate_from_bank(
         raise ValueError("prompt must be nonempty")
     if _value_readout is not None:
         index, count = _value_readout
-        if (gated is None or latent_steps != 2 or update != "feedback"
-                or transition is None or type(count) is not int or count < 1):
-            raise ValueError("pointer readout requires gated reader and two learned feedback steps")
+        valid_update = ((update == "feedback" and transition is not None)
+                        or (update == "pause" and transition is None))
+        if (gated is None or latent_steps != 2 or not valid_update
+                or type(count) is not int or count < 1):
+            raise ValueError("pointer readout requires gated reader and two learned feedback or pause steps")
     if not isinstance(max_new_tokens, int) or not 1 <= max_new_tokens <= 512:
         raise ValueError("max_new_tokens must be in [1, 512]")
     if not isinstance(latent_steps, int) or not 0 <= latent_steps <= 16:
