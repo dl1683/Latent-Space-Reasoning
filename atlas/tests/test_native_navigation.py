@@ -872,6 +872,27 @@ def test_verified_prefix_completion_counts_read_order_and_byte_cost(tmp_path):
     assert report["caps"]["4/2048"]["matched"] == {"complete": 1, "paired": {"two_pass": [1, 1], "off": [1, 0]}}
     assert report["caps"]["16/16384"]["matched"]["complete"] == 2
     assert report["caps"]["16/16384"]["matched"]["paired"]["two_pass"] == [0, 0]
+    exact = report["first_complete"]["matched"]["two_pass"]
+    assert exact == dict(left_only=0, right_only=0, neither=1, both=2,
+                         cheaper=1, costlier=1, equal=0, tradeoff=0)
+    rows = {"read_matched": [quick], "read_off": [slow], "read_foreign": [empty],
+            "read_trained_off": [quick], "read_matched_pause": [slow], "off": [quick]}
+    follow = _prefix_completion(rows, data, [("q", support)], set())
+    paired = follow["caps"]["4/2048"]["read_matched"]["paired"]
+    assert paired["read_off"] == [1, 0] and paired["off"] == [0, 0]
+    same = follow["first_complete"]["read_matched"]
+    assert "off" not in same and same["read_off"]["cheaper"] == 1
+    assert same["read_foreign"]["left_only"] == same["read_trained_off"]["equal"] == 1
+    assert same["read_matched_pause"]["cheaper"] == 1
     paths["a"].write_bytes(b"z"*400)
     with pytest.raises(RuntimeError, match="unverified"):
         _read(paths, [a0])
+
+
+def test_paired_completion_does_not_trade_bytes_for_opens_or_drop_misses():
+    from atlas.benchmarks.native_musique_navigation import _paired_costs
+
+    costs = _paired_costs([(2, 900), (4, 800), (3, 800), (4, 900), None],
+                          [(3, 800), (3, 900), (4, 800), (4, 800), (1, 50)])
+    assert costs == dict(left_only=0, right_only=1, neither=0, both=4,
+                         cheaper=1, costlier=1, equal=0, tradeoff=2)

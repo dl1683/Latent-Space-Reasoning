@@ -344,12 +344,41 @@ def _completion_cost(row, support, data, changed):
     return None
 
 
+def _paired_costs(left, right):
+    """Compare first complete prefixes on the same questions, keeping misses separate."""
+    counts = Counter(left_only=0, right_only=0, neither=0, both=0,
+                     cheaper=0, costlier=0, equal=0, tradeoff=0)
+    for a, b in zip(left, right, strict=True):
+        if a is None or b is None:
+            counts["neither" if a is b else "left_only" if b is None else "right_only"] += 1
+            continue
+        counts["both"] += 1
+        if a == b:
+            counts["equal"] += 1
+        elif a[0] <= b[0] and a[1] <= b[1]:
+            counts["cheaper"] += 1
+        elif a[0] >= b[0] and a[1] >= b[1]:
+            counts["costlier"] += 1
+        else:
+            counts["tradeoff"] += 1
+    return dict(counts)
+
+
 def _prefix_completion(results, data, cases, changed):
     """Offline prefix frontiers, not a smaller-budget rerun or a stopping policy."""
     caps = ((1, 512), (4, 2048), (8, 8192), (12, 16384), (16, 16384))
     costs = {arm: [_completion_cost(row, support, data, changed)
                    for row, (_, support) in zip(rows, cases, strict=True)]
              for arm, rows in results.items()}
+    # Compare identical read policies across states. In particular, a direct
+    # off ranking does not control for a verified follow-up or paired expansion.
+    refs = {}
+    for arm in costs:
+        controls = ["two_pass"]
+        if "matched" in arm:
+            controls.extend(arm.replace("matched", state)
+                            for state in ("off", "foreign", "trained_off", "matched_pause"))
+        refs[arm] = [ref for ref in controls if ref in costs and ref != arm]
     report = {}
     for opens, size in caps:
         flags = {arm: [c is not None and c[0] <= opens and c[1] <= size for c in values]
@@ -358,11 +387,15 @@ def _prefix_completion(results, data, cases, changed):
             arm: dict(complete=sum(values), paired={
                 ref: [sum(a and not b for a, b in zip(values, flags[ref], strict=True)),
                       sum(b and not a for a, b in zip(values, flags[ref], strict=True))]
-                for ref in ("two_pass", "off", "foreign", "trained_off",
-                            "read_off_reserved", "read_foreign_reserved", "read_trained_off_reserved")
+                # Retain the original cross-policy comparisons for callers.
+                for ref in dict.fromkeys((*refs[arm], "off", "foreign", "trained_off",
+                                          "read_off_reserved", "read_foreign_reserved",
+                                          "read_trained_off_reserved"))
                 if ref in flags and ref != arm})
             for arm, values in flags.items()}
-    return dict(questions=len(cases), caps=report)
+    return dict(questions=len(cases), caps=report,
+                first_complete={arm: {ref: _paired_costs(values, costs[ref]) for ref in refs[arm]}
+                                for arm, values in costs.items() if refs[arm]})
 
 
 def _read(paths, row, budget=16384):
@@ -984,7 +1017,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     pause_comparison counts verified complete evidence on the same questions.
     prefix_diagnostics=True (development only) scores complete annotated
     evidence in strict prefixes of actual verified read traces, at five
-    paired open/byte caps. It does not rerank at a smaller budget or infer
+    paired open/byte caps. first_complete compares exact costs when both
+    finish. Cheaper means fewer opens or bytes with neither increased.
+    Left is the named arm and right its reference. Misses stay separate.
+    It does not rerank at a smaller budget or infer
     that unlabeled passages were irrelevant. No extra reads or forwards.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
