@@ -589,6 +589,57 @@ and linked on the primary endpoint. A tie on saturated cases is
 inconclusive. These are small development panels, with two correlated
 questions per corpus. This protocol does not authorize a model launch.
 
+### Can one promotion change the result?
+
+Use [opportunity](native_facet_opportunity.py) only after freezing reads.
+It checks that the baseline was fully executed with skip-to-fit semantics.
+For one promotion, keep the first two verified spans, try every affordable
+active span in third place, resume the initial ranking and also allow
+no change. For a free suffix, keep the same prefix but let an oracle
+choose every remaining span. On the disjoint Atlas partition all spans
+intersecting annotated bytes are required. At risk counts baseline successes
+that at least one promotion could lose. These are hindsight possibilities,
+not measured improvements or estimated loss rates.
+
+```python
+from atlas.benchmarks.native_facet_opportunity import opportunity
+from atlas.benchmarks.native_session import _embedding_pointers
+
+active = [(p.source_id, p.byte_start, p.byte_end) for p in _embedding_pointers(binding)]
+counts = opportunity(label, active, trace, prefix=2)
+```
+
+For the new panel use `adaptive_discovery.record` with LocalSearch,
+the question, binding validator and a fresh OpenLedger. Score sentence
+ranges from `annotations`. This is a search-only diagnostic. The fresh
+8B reader may choose different anchors. On the older 560-question panel
+use `linked_order(bank, request, vector).record(ledger)` and count the
+four changed-support cases as misses for every column.
+
+| Baseline and question set | Calls / bytes | Complete | One promotion ceiling | Free suffix ceiling | At risk |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Search, fresh four-source /16 | 4 / 2048 | 0 | 0 | 7 | 0 |
+| Search, fresh two-source /16 | 4 / 2048 | 13 | 16 | 16 | 1 |
+| Search, fresh two-source /16 | 3 / 1536 | 13 | 13 | 13 | 3 |
+| Linked 8B, prior prose /560 | 3 / 1536 | 303 | 372 | 372 | 60 |
+| Linked 8B, prior prose /560 | 4 / 2048 | 381 | 460 | 482 | 89 |
+| Linked 8B, prior no direct /380 | 4 / 2048 | 286 | 347 | 351 | 53 |
+
+Of the 79 recoverable prior four-call misses with one promotion, 64
+could use a span already proposed and 19 could insert an outside span.
+Four admit either solution. Releasing the fourth choice adds another
+22 feasible cases, 18 in the direct-link subset.
+
+Keep the original one-promotion comparison as specified. As a separate
+exploratory arm pass `include_suffix=True` to `evaluate`. The additional
+`suffix_*` traces share all score tables and the first three verified
+reads with their corresponding arms. At four calls choose again among
+all affordable unseen spans after updating coverage with the third read.
+The once control still conditions only on the lead. With no positive
+gain resume the original linked ranking. Each arm has its own ledger.
+No additional model calls. Do not infer a reader failure from a tie
+where the realized prefix and action space leave zero opportunity.
+
 ### Compare readers after the same two verified reads
 
 Pass the same deterministic second-read callback to every facet reader.

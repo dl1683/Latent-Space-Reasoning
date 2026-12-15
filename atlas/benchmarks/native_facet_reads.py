@@ -5,10 +5,47 @@ from atlas.benchmarks.embedding_two_leads import linked_order
 from atlas.benchmarks.native_facet_capture import paired_facets
 from atlas.benchmarks.native_facet_navigation import facets
 from atlas.benchmarks.native_session import _embedding_pointers
-from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
 
 
-def compare(bank, request, vector, paths, pointers, query_rows, views, independent):
+def _suffix(plan, ledger, pointers, scores, once):
+    """Hold the first two affordable reads fixed, then rescore after every open."""
+    validate = plan.preview._validator(ledger)
+    positions = {p: i for i, p in enumerate(pointers)}
+    initial = tuple(row[0] for row in plan.preview._details)
+    opened = ()
+
+    def observe(pairs):
+        nonlocal opened
+        opened = tuple(positions[p] for p, _ in pairs)
+        return False
+
+    def rank(_):
+        while ledger.calls < ledger.max_calls and ledger.bytes_read < ledger.max_bytes:
+            remaining = ledger.max_bytes - ledger.bytes_read
+            choice = None
+            if len(opened) >= 2:
+                covered = scores[list(opened[:1] if once else opened)].max(axis=0)
+                gain = np.maximum(scores - covered, 0).sum(axis=1)
+                for i in np.argsort(-gain, kind="stable"):
+                    if gain[i] <= 0:
+                        break
+                    p = pointers[i]
+                    if i not in opened and p.byte_end - p.byte_start <= remaining:
+                        choice = p
+                        break
+            if choice is None:
+                choice = next((p for p in initial if positions[p] not in opened
+                               and p.byte_end - p.byte_start <= remaining), None)
+            if choice is None:
+                return
+            yield choice
+
+    return read_ranked(ledger, plan.question, rank, validate=validate, stop=observe)
+
+
+def compare(bank, request, vector, paths, pointers, query_rows, views, independent, *,
+            include_suffix=False):
     """Hold two verified reads fixed, then allow one new active span.
 
     All arrays must follow the supplied snapshot's canonical pointer order.
@@ -54,10 +91,17 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
         if scores is not None and trace.opened[:2] != results["linked"][:2]:
             raise RuntimeError("changed verified prefix")
         results[name] = trace.opened
+        if include_suffix and scores is not None:
+            ledger = OpenLedger(paths, plan.preview.max_calls, plan.preview.max_bytes)
+            pairs = _suffix(plan, ledger, pointers, scores, name == "once")
+            order = tuple((p.source_id, p.byte_start, p.byte_end) for p, _ in pairs)
+            if order[:3] != trace.opened[:3] or ledger.verified != len(order):
+                raise RuntimeError("suffix changed first promotion or verification")
+            results["suffix_" + name] = order
     return results
 
 
-def evaluate(data, questions, tokenizer, independent, capture):
+def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False):
     """Use caller-admitted callbacks only. No labels enter this routine.
 
     independent(texts, is_query) returns (pooled numpy rows, content numpy
@@ -114,5 +158,6 @@ def evaluate(data, questions, tokenizer, independent, capture):
             session = MapSession(bank, lambda _: vector, search=search)
             for cap in results:
                 request = session.plan(question, max_calls=cap, max_bytes=512 * cap)
-                results[cap].append(compare(bank, request, vector, paths, pointers, rows, views, cached))
+                results[cap].append(compare(bank, request, vector, paths, pointers, rows, views,
+                                            cached, include_suffix=include_suffix))
         return results, errors
