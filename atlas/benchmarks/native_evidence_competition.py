@@ -51,20 +51,39 @@ def completion_curve(ranked, positives, negatives, k=16):
     return mass.sum(axis=1)
 
 
+def _paired_follow(question, follow, passage, blend, positives, negatives):
+    """Compare unread proposals. All four orders already exclude the opened seed."""
+    before, after, alone, mixed = (set(row[:16]) for row in (question, follow, passage, blend))
+    pos, neg = set(positives), set(negatives)
+    judged = [p for p in follow if p in pos or p in neg][:16]
+    crowded = pos.issubset(judged) and not pos <= after
+    gained = (after - before) & pos
+    unjudged = after - before - pos - neg
+    return Counter(questions=1, before=int(pos <= before), after=int(pos <= after),
+                   blended=int(pos <= mixed), blend_gains=int(pos <= mixed and not pos <= after),
+                   blend_losses=int(pos <= after and not pos <= mixed),
+                   new_required=len(gained), required_in_passage_rank=len(gained & alone),
+                   new_unjudged=len(unjudged), unjudged_in_passage_rank=len(unjudged & alone),
+                   crowded=int(crowded), crowded_new_unjudged=len(unjudged) if crowded else 0,
+                   crowded_in_passage_rank=len(unjudged & alone) if crowded else 0)
+
+
 def run(path):
     totals = defaultdict(Counter)
+    paired = defaultdict(Counter)
     for panel in range(2):
         docs, _, plan = training_panel(path, panel, temperature=.1, weight=1., separate=True, follow=True)
         data = {n: doc.encode() for n, doc in zip(plan.names, docs, strict=True)}
         index = NavigationIndex(FollowIndex(plan.pointers, data))
 
-        def order(prompt):
-            scores = index._scores(prompt, "bm25")
-            return [index.pointers[j] for j in np.argsort(-scores, kind="stable") if scores[j] > 0]
+        def order(scores, exclude=None):
+            return [index.pointers[j] for j in np.argsort(-scores, kind="stable")
+                    if scores[j] > 0 and index.pointers[j] != exclude]
 
         prompts = iter(plan.labels)
         for question in prompts:
-            base = order(question)
+            initial = index._scores(question, "bm25")
+            base = order(initial)
             pos, neg = plan.labels[question]
             seed = base[0] if base else None
             group = "support" if seed in pos else "distractor" if seed in neg else "other"
@@ -74,14 +93,23 @@ def run(path):
                 prompt = follow_prompt(question, raw)
                 if next(prompts, None) != prompt:
                     raise ValueError("unexpected training prompt order")
-                rows.append(("follow", [p for p in order(prompt) if p != seed], *plan.labels[prompt]))
+                updated = index._scores(prompt, "bm25")
+                follow = order(updated, seed)
+                rows.append(("follow", follow, *plan.labels[prompt]))
+                # Fixed equal contribution in score space. No label-dependent
+                # choice of interpolation or change to the serving policy.
+                blend = initial / np.linalg.norm(initial) + updated / np.linalg.norm(updated)
+                passage = order(index._scores(raw.decode(), "bm25"), seed)
+                counts = _paired_follow(base[1:], follow, passage, order(blend, seed), *plan.labels[prompt])
+                for key in (group, "all", f"panel_{panel}"):
+                    paired[key].update(counts)
             for mode, ranked, required, rivals in rows:
                 curve = completion_curve(ranked, required, rivals)
                 for name in (group, "all"):
                     c = totals[mode + "_" + name]
                     c.update(questions=1, missing_score=int(not set(required).issubset(ranked)))
                     c.update({str(i * 25): float(v) for i, v in enumerate(curve)})
-    return dict(expected_complete_at_16=dict(totals))
+    return dict(expected_complete_at_16=dict(totals), paired_unread_at_16=dict(paired))
 
 
 if __name__ == "__main__":

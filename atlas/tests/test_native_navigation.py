@@ -8,6 +8,19 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_paired_follow_counts_passage_overlap_for_helpful_and_unjudged_hits():
+    from atlas.benchmarks.native_evidence_competition import _paired_follow
+
+    # The passage adds one required span and also displaces the other.
+    counts = _paired_follow([0], [1, *range(2, 17), 0], [1, 2, 3, 4], [0, 1], [0, 1], [2])
+    assert counts["new_required"] == counts["required_in_passage_rank"] == 1
+    assert counts["new_unjudged"] == counts["crowded_new_unjudged"] == 14
+    assert counts["unjudged_in_passage_rank"] == counts["crowded_in_passage_rank"] == 2
+    assert counts["crowded"] == counts["blend_gains"] == 1
+    assert not counts["before"] and not counts["after"]
+    assert _paired_follow([0], [0, 1], [1], [0], [0, 1], [2])["blend_losses"] == 1
+
+
 def test_candidate_competition_matches_all_source_subsets():
     from collections import namedtuple
     from itertools import product
