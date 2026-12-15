@@ -110,3 +110,34 @@ def test_reject_changed_bytes(replay):
     options["paths"]["left"].write_bytes(b"xxxx")
     with pytest.raises(RuntimeError, match="unverified"):
         compare(session, ("alpha", "beta"), **options)
+
+
+def test_shared_lead_is_verified_before_ranking_and_charged_once(replay):
+    session, options, calls, _ = replay
+    lead, other = session._worlds.head().payload.binding.value_index.pointers
+    options.update(max_calls=2, max_bytes=9, lead=lead)
+    prompts = []
+    tokenize = session._reader.tokenizer
+
+    def capture(text, **kwargs):
+        prompts.append(text)
+        return tokenize(text, **kwargs)
+
+    session._reader.tokenizer = capture
+    output = compare(session, ("alpha", "beta"), **options)
+    assert len(calls) == 48
+    assert all("Already read passage:\nleft" in prompt for prompt in prompts)
+    for pair in output.values():
+        for row in pair:
+            for arm in ("original", "swapped", "clamped"):
+                reads = row[arm]["opened"]
+                assert reads[0] == (lead, b"left")
+                assert row[arm]["calls"] == len(reads)
+                assert row[arm]["bytes"] == sum(len(b) for _, b in reads)
+                if len(reads) > 1:
+                    assert reads[1] == (other, b"right")
+    assert output["matched"][1]["original"]["calls"] == 2
+    options["paths"]["left"].write_bytes(b"xxxx")
+    with pytest.raises(RuntimeError, match="unverified"):
+        compare(session, ("alpha", "beta"), **options)
+    assert len(calls) == 48

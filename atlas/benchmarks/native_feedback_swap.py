@@ -8,7 +8,7 @@ No labels, answer generation, persistent mutation or tensor export.
 import torch
 
 from atlas.benchmarks.native_answer_loss import _question_suffix
-from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, read_ranked
 
 
 class _Replay:
@@ -54,7 +54,7 @@ def _pair(rank):
 
 
 @torch.no_grad()
-def compare(session, questions, *, version, paths, max_calls, max_bytes, before, k=16):
+def compare(session, questions, *, version, paths, max_calls, max_bytes, before, k=16, lead=None):
     """Return private verified reads by slots condition, question and arm.
 
     before() is the caller's admission check before each three-forward
@@ -62,6 +62,8 @@ def compare(session, questions, *, version, paths, max_calls, max_bytes, before,
     'swapped' minus 'clamped' compares different second inputs given the
     same swapped first input and recipient prefix. Check this contrast
     with slots off too. A ranking change alone does not imply utility.
+    Optional lead is one shared indexed pointer. Each arm verifies and
+    pays for it before ranking, then skips it in the remaining budget.
     """
     if isinstance(questions, str) or len(questions) != 2 or min(max_calls, max_bytes) <= 0:
         raise ValueError("expected two questions and a positive evidence budget")
@@ -79,6 +81,23 @@ def compare(session, questions, *, version, paths, max_calls, max_bytes, before,
             raise RuntimeError("retired feedback comparison")
 
     current()
+    pending = {}
+    arms = ("original", "swapped", "clamped")
+    if lead is not None:
+        if (lead not in world.binding.value_index.pointers or max_calls < 2
+                or lead.byte_end - lead.byte_start >= max_bytes):
+            raise ValueError("expected an indexed lead and remaining read budget")
+        for condition in ("matched", "off"):
+            for i, question in enumerate(questions):
+                for arm in arms:
+                    ledger = OpenLedger(paths, max_calls, max_bytes)
+                    tail = []
+                    stream = read_ranked(ledger, question, lambda _: (lead,), validate=current,
+                                         follow=lambda _, order=tail: order, stream=True)
+                    opened = next(stream)
+                    pending[condition, i, arm] = ledger, opened, tail, stream
+        questions = tuple(follow_prompt(q, pending["matched", i, "original"][1][1])
+                          for i, q in enumerate(questions))
     reader = session._reader
     ids = [reader.tokenizer(reader.sink_prefix + _question_suffix(q), add_special_tokens=True,
                             return_tensors="pt")["input_ids"] for q in questions]
@@ -98,14 +117,19 @@ def compare(session, questions, *, version, paths, max_calls, max_bytes, before,
 
         output[condition] = _pair(rank)
 
-    for pair in output.values():
-        for question, result in zip(questions, pair, strict=True):
-            for arm in ("original", "swapped", "clamped"):
+    for condition, pair in output.items():
+        for i, (question, result) in enumerate(zip(questions, pair, strict=True)):
+            for arm in arms:
                 current()
-                ledger = OpenLedger(paths, max_calls, max_bytes)
                 row = result[arm]
                 pointers = row["feedback_step_rankings"][1]["pointers"]
-                row["opened"] = read_ranked(ledger, question, lambda _: pointers, validate=current)
+                if lead is None:
+                    ledger = OpenLedger(paths, max_calls, max_bytes)
+                    row["opened"] = read_ranked(ledger, question, lambda _: pointers, validate=current)
+                else:
+                    ledger, opened, tail, stream = pending[condition, i, arm]
+                    tail.extend(pointers)
+                    row["opened"] = (opened, *stream)
                 row["calls"], row["bytes"] = ledger.calls, ledger.bytes_read
     current()
     return output
