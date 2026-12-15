@@ -138,7 +138,7 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
 
 
 def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False,
-                   development=False):
+                   development=False, reserved_targets=None):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -163,9 +163,19 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     after one blind BM25 read when available. The second loss targets the
     same answer and only unread evidence. Each query has equal weight. No
     follow-up text is written into the corpus or shared between queries.
+
+    For a paired pointer fit with follow=True, compare reserved_targets
+    "all_unread" and "outside_prefix". Both retain all initial questions
+    and the same follow-ups with a replaceable tail and required evidence
+    beyond the protected twelve. Only the second removes protected positive
+    pointers from the follow-up loss. Neither changes the negatives, excludes
+    the original tail targets or sends extra passage text to the reader.
+    Leave unset for the full follow-up population.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
+    if reserved_targets is not None and (not follow or reserved_targets not in ("all_unread", "outside_prefix")):
+        raise ValueError("reserved targets require follow=True and all_unread or outside_prefix")
     data, cases, changed, supervision = _panel(path, panel, title_last, training=True, separate=separate,
                                                development=development)
     atlas = Atlas()
@@ -204,6 +214,17 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
                 raise ValueError("ambiguous duplicate follow-up")
             remaining = tuple(p for p in positives if p != seed)
             rivals = tuple(p for p in negatives if p != seed)
+            if reserved_targets is not None:
+                baseline = index.shortlist(question, 16384, "two_pass", False, max_opens=16)
+                if len(baseline) <= 12:
+                    continue
+                if baseline[0] != seed:
+                    raise ValueError("follow-up seed differs from reserved navigation")
+                outside = tuple(p for p in remaining if p not in baseline[:12])
+                if not outside:
+                    continue
+                if reserved_targets == "outside_prefix":
+                    remaining = outside
             if not remaining or not rivals:
                 raise ValueError("expected unread positive and negative evidence")
             labels[prompt] = remaining, rivals

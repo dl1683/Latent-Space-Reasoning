@@ -352,6 +352,34 @@ def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
     assert {p.source_id for p in negatives} == {"b"}
 
 
+def test_reserved_fit_changes_only_protected_follow_positives(monkeypatch):
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {str(i): f"harbor terminal {i:02d}".encode() for i in range(20)}
+    atlas = replay.Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    index = replay.NavigationIndex(replay.FollowIndex(tuple(atlas.snapshot.pointers), data))
+    row = index.shortlist("harbor", 16384, "two_pass", False, max_opens=16)
+    first, protected, tail, rival = (row[i].source_id for i in (0, 1, 12, 14))
+    missing = next(iter(set(data) - {p.source_id for p in row}))
+    cases = [("harbor", {first, protected, tail, missing}), ("harbor harbor", {first, protected})]
+    supervision = [("answer", {rival})] * 2
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, set(), supervision))
+    options = dict(temperature=.1, weight=1., follow=True)
+    docs, pairs, base = replay.training_panel(None, 0, reserved_targets="all_unread", **options)
+    other, same, fit = replay.training_panel(None, 0, reserved_targets="outside_prefix", **options)
+    assert (docs, pairs, base.pointers) == (other, same, fit.pointers)
+    assert len(pairs) == 3 and pairs[-1][0] == "harbor harbor"
+    prompt = pairs[1][0]
+    assert prompt == replay.follow_prompt("harbor", data[first])
+    assert base.labels["harbor"] == fit.labels["harbor"]
+    assert base.labels[prompt][1] == fit.labels[prompt][1]
+    assert {p.source_id for p in base.labels[prompt][0]} == {protected, tail, missing}
+    assert {p.source_id for p in fit.labels[prompt][0]} == {tail, missing}
+    with pytest.raises(ValueError, match="follow=True"):
+        replay.training_panel(None, 0, temperature=.1, weight=1., reserved_targets="outside_prefix")
+
+
 def test_training_follow_pairs_match_serving_and_exclude_only_the_open_pointer(monkeypatch, tmp_path):
     from atlas.benchmarks import native_musique_navigation as replay
     from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
