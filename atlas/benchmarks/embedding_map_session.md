@@ -2202,3 +2202,52 @@ An offline plumbing check replayed Linked and Follow through the two
 trace slots, reopened after bank five, and verified all 48 graded rows
 against the prior controls over 576 opens. This used temporary fixture
 metadata and measured no model quality.
+
+#### Using a map from another harness
+
+[portable_joint_map.py](portable_joint_map.py) is a single-file JSON
+lines client. A producer can export a terminal map from `build_maps`
+once and share it privately with a harness. Record the exact encoder
+revision, quantization, framing and query instruction in the runtime
+identifier. The producer supplies the view label and runtime identity.
+
+```python
+from pathlib import Path
+from atlas.benchmarks.portable_joint_map import export
+
+blob, digest = export(maps["joint"], runtime=runtime_id, view="hidden/joint")
+Path("bank.map").write_bytes(blob)
+```
+
+Keep the expected digest independently pinned to the active corpus
+generation and view. Rebuild after edits. The file contains opaque IDs,
+source sizes and digests, image flags, title hashes and normalized
+embeddings. Treat it as private. It omits raw text, titles and pixels.
+The format is one UTF-8 JSON header line followed by one 4,096-element
+little-endian float32 vector per record in header order.
+
+```sh
+python -I -S atlas/benchmarks/portable_joint_map.py bank.map --digest "$DIGEST" --runtime "$RUNTIME"
+```
+
+Send one JSON object per line. For example, after search finds an
+interesting text source, ask for nearby images without any encoder.
+
+```json
+{"anchor":"source-17","kind":"image","limit":3,"max_bytes":200000}
+```
+
+For a new question send `vector` instead of `anchor`, containing the
+4,096 numeric coordinates of its matching query terminal. The client
+returns candidates with IDs, scores, byte counts and SHA-256 digests.
+It excludes the anchor and skips oversized results in score order.
+Pass selected candidates to the harness's verified reader. Scores
+are affinities and do not establish a factual connection. Search
+remains available. The standalone reader scans every row per request.
+
+CPU parity check on the public 2Wiki TRAIN NF4 8B cache, sorted by
+cache filename, with the first 960 vectors as rows and the remaining
+50 as numeric probes. All 50 ordered top eights agreed with the PyTorch
+ranker. Maximum returned score difference was 3.11e-7 or less.
+The isolated Python process took 10.62 seconds including startup and
+JSON transport. This checks storage and ranking arithmetic only.
