@@ -64,3 +64,75 @@ class LinkHints:
 
         return read_ranked(ledger, question, initial, validate=rank._binding.validate,
                            replan=lambda opened: self.neighbors(opened[0][0]), stop=stop)
+
+    def read_choice(self, question, ledger, encode_query, *, policy="gate", stop=None):
+        """Consider one link from the verified lead for the final read.
+
+        Keep the ordinary joint plan until the last slot. Compare the first
+        three cross-source hints against the plan using the centered query
+        component orthogonal to the lead. 'gate' keeps the ordinary choice
+        on ties or if the best link scores below zero. 'query' always takes
+        the highest scoring eligible link. 'first' uses graph order alone.
+        'plan' is the original query-only control. Use a fresh OpenLedger.
+        'plain' keeps the gate but drops lead subtraction. 'global' uses
+        the residual against the full affordable centered table instead
+        of just the hints. These are offline controls.
+        """
+        import torch
+        from atlas.benchmarks.verified_opens import read_ranked
+
+        rank = self._rank
+        rank._binding.validate()
+        if policy not in ("plan", "first", "query", "gate", "global", "plain"):
+            raise ValueError("unknown link policy")
+        if rank._follow is None:
+            raise ValueError("expected a joint_then_centered ranker")
+        plan = ()
+        vector = None
+
+        def initial(text):
+            nonlocal plan, vector
+            vector = encode_query(text)
+            plan = rank.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
+                             candidate_limit=128)
+            return plan
+
+        def choose(opened):
+            if ledger.calls != ledger.max_calls - 1:
+                return None
+            lead = opened[0][0]
+            seen = {p for p, _ in opened}
+            room = ledger.max_bytes - ledger.bytes_read
+            hints = [] if policy == "global" else [
+                p for p in self.neighbors(lead) if p not in seen and p.byte_end - p.byte_start <= room
+            ]
+            if not hints and policy != "global":
+                return None
+            if policy == "first":
+                return hints[:1]
+            rows = rank._follow._rows.documents
+            pos = rank._pointers.index
+            q = rank._query(vector)
+            direction = torch.nn.functional.normalize(rows.codes[pos(lead)].float(), dim=0)
+            residual = q if policy == "plain" else q - torch.dot(q, direction) * direction
+
+            def score(p):
+                i = pos(p)
+                return float(torch.dot(rows.codes[i].float(), residual) * rows.scales[i])
+
+            if policy == "global":
+                scores = rows.project(residual)
+                order = rank._select(scores, len(rank._pointers))
+                for p in order:
+                    if p not in seen and p.byte_end - p.byte_start <= room:
+                        return (p,)
+                return ()
+            candidate = max(hints, key=score)
+            if policy in ("plain", "gate"):
+                fallback = next((p for p in plan if p not in seen), None)
+                if score(candidate) <= max(0., score(fallback) if fallback else 0.):
+                    return None
+            return (candidate,)
+
+        return read_ranked(ledger, question, initial, validate=rank._binding.validate,
+                           replan=None if policy == "plan" else choose, stop=stop)
