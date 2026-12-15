@@ -258,7 +258,29 @@ def _follow(paths, index, seed, question, rank, *, condition):
     return intervals, ledger.bytes_read, ledger.verified
 
 
-def _grade(results, data, cases, changed, first_hops=None, seed_sources=None):
+def _reach(paths, index, cases):
+    """Offline selection ceilings. Hold the original 16-open expansion fixed.
+
+    Promote only annotated spans from each candidate pool, never opening
+    the entire tail. Require that even the full gold union fits the budget.
+    """
+    pools = {"first64": [], "entire_order": [], "all_indexed": []}
+    grouped = {}
+    for p in index.pointers:
+        grouped.setdefault(p.source_id, []).append(p)
+    for question, support in cases:
+        gold = [p for n in sorted(support) for p in grouped[n]]
+        if len(gold) > 16 or sum(p.byte_end - p.byte_start for p in gold) > 16384:
+            raise ValueError("selection ceiling requires all annotated spans to fit")
+        order = dict.fromkeys(index._pair_order(question, 16, two_pass=True))
+        eligible = {index.pointers[j]: rank for rank, j in enumerate(order)}
+        pools["first64"].append(_read(paths, [p for p in gold if eligible.get(p, 64) < 64]))
+        pools["entire_order"].append(_read(paths, [p for p in gold if p in eligible]))
+        pools["all_indexed"].append(_read(paths, gold))
+    return pools
+
+
+def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
 
@@ -275,13 +297,28 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None):
                   "support_seed" if source in support - changed else "other_seed"
                   for source, (_, support) in zip(seed_sources, cases, strict=True)]
         strata.update(groups)
+    def verified(intervals, support):
+        return {n for n in support.intersection(intervals) - changed if _complete(intervals[n], len(data[n]))}
+
+    ceilings, reachable = {}, {}
+    for name, rows in (pools or {}).items():
+        hits = [verified(row[0], s) for row, (_, s) in zip(rows, cases, strict=True)]
+        reachable[name] = hits
+        ceilings[name] = dict(all_complete=sum(h == s for h, (_, s) in zip(hits, cases)),
+                              complete=sum(map(len, hits)),
+                              disjoint_complete=sum(len(h & z) for h, z in zip(hits, disjoint)))
     stats, successes = {}, {}
     for arm, rows in results.items():
         counts, full = Counter(), []
         for i, ((intervals, size, calls), (_, support), zero) in enumerate(zip(rows, cases, disjoint, strict=True)):
             touched = support.intersection(intervals)
-            complete = {n for n in touched - changed if _complete(intervals[n], len(data[n]))}
+            complete = verified(intervals, support)
             full.append(complete == support)
+            if pools is not None:
+                outside = complete - reachable["entire_order"][i]
+                counts.update(beyond_order=len(outside), disjoint_beyond_order=len(outside & zero),
+                              sets_beyond_order=int(full[-1] and bool(outside)),
+                              sets_beyond_64=int(full[-1] and bool(complete - reachable["first64"][i])))
             if seed_sources is not None:
                 counts[groups[i] + "_all_complete"] += int(full[-1])
             if first_hops is not None:
@@ -311,6 +348,8 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None):
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
     if seed_sources is not None:
         extra["seed_counts"] = dict(strata)
+    if pools is not None:
+        extra["selection_ceilings"] = ceilings
     return dict(questions=len(cases), supports=sum(len(s) for _, s in cases), **extra,
                 changed_supports=sum(len(s & changed) for _, s in cases),
                 disjoint=sum(map(len, disjoint)), arms=stats)
@@ -333,7 +372,7 @@ def _first_hop_rows(index, question, first, blind):
     return fixed, expanded
 
 
-def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False):
+def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -346,7 +385,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     session runs the donor. follow=True adds one conditioned query per arm
     after the same verified BM25 open (annotated first hop with oracle=True),
     compared with the original ranking after charging the same seed. No
-    initial hit means all follow arms abstain. The CLI remains donor-free.
+    initial hit means all follow arms abstain. reach=True grades verified
+    discoveries beyond two_pass after all searches. Its label-assisted
+    ceilings are diagnostics only. The CLI remains donor-free.
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
@@ -446,11 +487,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             budget = results["bm25"][-1][1]
             results.setdefault("paired_capped", []).append(_read(paths, paired, budget))
             results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
+        pools = _reach(paths, index, cases) if reach else None
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
     return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
                 source_bytes=sum(map(len, data.values())), **metadata,
-                **_grade(results, data, cases, changed, first_hops, seed_sources))
+                **_grade(results, data, cases, changed, first_hops, seed_sources, pools))
 
 
 if __name__ == "__main__":
@@ -461,4 +503,5 @@ if __name__ == "__main__":
     parser.add_argument("--title-last", action="store_true", help="Move paragraph titles to the end.")
     parser.add_argument("--oracle", action="store_true", help="Charge one annotated first-hop seed per question.")
     parser.add_argument("--follow", action="store_true", help="Condition ranking on one verified passage.")
+    parser.add_argument("--reach", action="store_true", help="Measure verified coverage beyond two_pass candidates.")
     print(json.dumps(run(**vars(parser.parse_args()))))

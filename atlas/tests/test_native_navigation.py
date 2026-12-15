@@ -110,6 +110,31 @@ def test_whole_paragraph_coverage():
     assert not _complete([(0, 10)], 11)
 
 
+def test_reach_counts_unique_candidates_and_separates_new_evidence_from_reranking(tmp_path):
+    from types import SimpleNamespace
+    from atlas.benchmarks.native_musique_navigation import _grade, _read, _reach
+
+    data = {str(i): f"paragraph {i}".encode() for i in range(66)}
+    paths = {n: tmp_path / n for n in data}
+    for n, f in paths.items():
+        f.write_bytes(data[n])
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    ptrs = sorted(atlas.snapshot.pointers, key=lambda p: int(p.source_id))
+    index = SimpleNamespace(pointers=ptrs, _pair_order=lambda *a, **kw: [0, 0, *range(1, 65)])
+    cases = [("ferry", {str(i)}) for i in (63, 64, 65)]
+    pools = _reach(paths, index, cases)
+    results = {"reader": [_read(paths, [ptrs[i]]) for i in (63, 64, 65)]}
+    report = _grade(results, data, cases, set(), pools=pools)
+    assert [v["all_complete"] for v in report["selection_ceilings"].values()] == [1, 2, 3]
+    assert report["arms"]["reader"]["sets_beyond_64"] == 2
+    assert report["arms"]["reader"]["sets_beyond_order"] == 1
+    assert report["arms"]["reader"]["disjoint_beyond_order"] == 1
+    assert _grade(results, data, cases, {"65"}, pools=pools)["arms"]["reader"]["beyond_order"] == 0
+    with pytest.raises(ValueError, match="fit"):
+        _reach(paths, index, [("ferry", set(data))])
+
+
 def test_first_hop_oracle_charges_seed_and_grades_other_evidence_separately(tmp_path):
     from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
     from atlas.benchmarks.native_musique_navigation import _first_hop_rows, _grade, _read
