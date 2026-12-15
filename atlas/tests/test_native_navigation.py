@@ -76,6 +76,31 @@ def test_whole_paragraph_coverage():
     assert not _complete([(0, 10)], 11)
 
 
+def test_first_hop_oracle_charges_seed_and_grades_other_evidence_separately(tmp_path):
+    from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+    from atlas.benchmarks.native_musique_navigation import _first_hop_rows, _grade, _read
+
+    data = {"start": b"lighthouse harbor", "next": b"harbor pier",
+            **{f"other{i}": b"ferry schedule" for i in range(16)}}
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
+    blind = index.shortlist("ferry", 16384, "two_pass", False, max_opens=16)
+    fixed, expanded = _first_hop_rows(index, "ferry", "start", blind)
+    assert len(fixed) == len(expanded) == 16
+    assert fixed[0] == expanded[0] and fixed[0].source_id == "start"
+    results = {name: [_read(paths, row)] for name, row in
+               (("two_pass", blind), ("oracle_fixed", fixed), ("oracle_expanded", expanded))}
+    report = _grade(results, data, [("ferry", {"start", "next"})], set(), ["start"])
+    assert report["remaining_disjoint"] == 1
+    assert report["arms"]["oracle_fixed"]["remaining_complete"] == 0
+    assert report["arms"]["oracle_expanded"]["remaining_disjoint_complete"] == 1
+    assert report["arms"]["oracle_expanded"]["oracle_fixed_wins_losses"] == [1, 0]
+
+
 def test_second_pass_can_reach_a_span_without_question_words(tmp_path):
     data = {"seed": b"ferry departure pier lighthouse",
             "direct": b"ferry timetable terminal",

@@ -46,7 +46,7 @@ def _separate_records(records, reserved):
             yield r
 
 
-def _panel(path, panel, title_last=False, *, training=False, separate=False):
+def _panel(path, panel, title_last=False, *, training=False, separate=False, first_hops=None):
     if panel not in range(4):
         raise ValueError("expected train panel 0 through 3")
     digest = sha256()
@@ -73,6 +73,7 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False):
     supervision = []
     for record in records:
         support, distractors = set(), set()
+        by_index = {}
         for p in record["paragraphs"]:
             raw = (p["title"] + "\n" + p["paragraph_text"]).encode()
             key = sha256(raw).hexdigest() + ".txt"
@@ -84,11 +85,14 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False):
             data[key] = safe
             if p["is_supporting"]:
                 support.add(key)
+                by_index[p["idx"]] = key
             else:
                 distractors.add(key)
         if not support:
             raise ValueError("missing paragraph labels")
         cases.append((record["question"], support))
+        if first_hops is not None:
+            first_hops.append(by_index[record["question_decomposition"][0]["paragraph_support_idx"]])
         if training:
             supervision.append((record["answer"], distractors - support))
     if training:
@@ -210,7 +214,7 @@ def _read(paths, row, budget=16384):
     return intervals, ledger.bytes_read, ledger.verified
 
 
-def _grade(results, data, cases, changed):
+def _grade(results, data, cases, changed, first_hops=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
 
@@ -222,10 +226,18 @@ def _grade(results, data, cases, changed):
     stats, successes = {}, {}
     for arm, rows in results.items():
         counts, full = Counter(), []
-        for (intervals, size, calls), (_, support), zero in zip(rows, cases, disjoint, strict=True):
+        for i, ((intervals, size, calls), (_, support), zero) in enumerate(zip(rows, cases, disjoint, strict=True)):
             touched = support.intersection(intervals)
             complete = {n for n in touched - changed if _complete(intervals[n], len(data[n]))}
             full.append(complete == support)
+            if first_hops is not None:
+                first = first_hops[i]
+                remaining = support - {first}
+                if first not in support or not remaining:
+                    raise ValueError("expected an annotated first hop and another support")
+                counts.update(first_complete=int(first in complete),
+                              remaining_complete=int(remaining <= complete),
+                              remaining_disjoint_complete=len(complete & zero & remaining))
             counts.update(opens=calls, bytes=size, abstentions=int(not calls),
                           all_touched=int(touched == support), all_complete=int(complete == support),
                           any_complete=int(bool(complete)), complete=len(complete),
@@ -234,17 +246,36 @@ def _grade(results, data, cases, changed):
         successes[arm] = np.array(full)
     for arm, full in successes.items():
         for ref in ("bm25", "local", "local_linked", "paired", "two_pass", "atlas",
-                    "off", "off_two_pass", "matched", "foreign", "foreign_two_pass"):
+                    "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed"):
             if ref not in successes:
                 continue
             base = successes[ref]
             stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
-    return dict(questions=len(cases), supports=sum(len(s) for _, s in cases),
+    extra = {} if first_hops is None else dict(remaining_disjoint=sum(
+        len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
+    return dict(questions=len(cases), supports=sum(len(s) for _, s in cases), **extra,
                 changed_supports=sum(len(s & changed) for _, s in cases),
                 disjoint=sum(map(len, disjoint)), arms=stats)
 
 
-def run(path, panel=0, title_last=False, *, session=None, foreign=False):
+def _first_hop_rows(index, question, first, blind):
+    """Offline oracle. Spend one open on the best BM25 span of the first support.
+
+    Compare replacing one read in the blind list with rerunning the same
+    expansion from the promoted seed. Never expose later support labels.
+    """
+    scores = index._scores(question, "bm25")
+    choices = np.flatnonzero(index.sources == first)
+    if not len(choices):
+        raise ValueError("missing first support in index")
+    seed = index.pointers[choices[scores[choices].argmax()]]
+    direct = [index.pointers[i] for i in np.argsort(-scores, kind="stable") if scores[i] > 0]
+    fixed = index.shortlist(None, 16384, None, False, ranked=(seed, *blind), max_opens=16)
+    expanded = index.shortlist(question, 16384, "two_pass", False, ranked=(seed, *direct), max_opens=16)
+    return fixed, expanded
+
+
+def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -258,7 +289,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False):
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
-    data, cases, changed = _panel(path, panel, title_last)
+    first_hops = [] if oracle else None
+    options = dict(first_hops=first_hops) if oracle else {}
+    data, cases, changed = _panel(path, panel, title_last, **options)
     metadata = {}
     atlas = Atlas()
     with TemporaryDirectory() as folder, ExitStack() as cleanup:
@@ -291,11 +324,15 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False):
             version = session.load_atlas(atlas, directory, data, enable_ranking=True)
         results = {}
         comparisons = {}
-        for q, _ in cases:
+        for case, (q, _) in enumerate(cases):
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
             results.setdefault("paired", []).append(_read(paths, paired))
             two_pass = index.shortlist(q, 16384, "two_pass", False, max_opens=16)
             results.setdefault("two_pass", []).append(_read(paths, two_pass))
+            if oracle:
+                fixed, expanded = _first_hop_rows(index, q, first_hops[case], two_pass)
+                results.setdefault("oracle_fixed", []).append(_read(paths, fixed))
+                results.setdefault("oracle_expanded", []).append(_read(paths, expanded))
             for name in ("novel", "residual", "permuted"):
                 order = index._pair_order(q, 16, control=name)
                 row = index.shortlist(None, 16384, None, False, max_opens=16,
@@ -337,7 +374,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False):
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
     return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
-                source_bytes=sum(map(len, data.values())), **metadata, **_grade(results, data, cases, changed))
+                source_bytes=sum(map(len, data.values())), **metadata,
+                **_grade(results, data, cases, changed, first_hops))
 
 
 if __name__ == "__main__":
@@ -346,4 +384,5 @@ if __name__ == "__main__":
     parser.add_argument("--panel", type=int, choices=range(4), default=0,
                         help="128 IDs per panel by hash. Paragraphs may overlap.")
     parser.add_argument("--title-last", action="store_true", help="Move paragraph titles to the end.")
+    parser.add_argument("--oracle", action="store_true", help="Charge one annotated first-hop seed per question.")
     print(json.dumps(run(**vars(parser.parse_args()))))
