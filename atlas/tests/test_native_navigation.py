@@ -273,5 +273,32 @@ def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
     assert arms["read_matched"]["opens"] == 2
     assert arms["read_matched"]["abstentions"] == 1
     assert arms["seed_matched"]["opens"] == 1
+    assert report["reserved_baseline"] == "two_pass"
+    assert report["reserved_rank_counts"]["read_matched_reserved"]["proposed"] == 1
+    assert report["reserved_rank_counts"]["read_matched_reserved"]["eligible"] == 0
+    assert arms["read_matched_reserved"]["two_pass_wins_losses"] == [0, 0]
     assert [c.args[0] for c in session.rank.call_args_list] == [
         "ferry", "ferry\nAlready read passage:\nferry lighthouse"] * 2 + ["unknownzzz"] * 2
+
+
+
+def test_reserved_follow_spends_only_actual_blind_budget():
+    from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+    from atlas.benchmarks.native_musique_navigation import _reserved_follow_row
+
+    data = {f"base{i:02}": b"ferry route" for i in range(16)}
+    data.update(extra=b"new harbor!", large=b"longer harbor passage " * 3)
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    pointers = {p.source_id: p for p in atlas.snapshot.pointers}
+    index = NavigationIndex(FollowIndex(tuple(pointers.values()), data))
+    base = tuple(pointers[f"base{i:02}"] for i in range(16))
+    extra, large = pointers["extra"], pointers["large"]
+    assert _reserved_follow_row(index, base, ()) == base
+    assert _reserved_follow_row(index, base, (base[0], extra, extra)) == (
+        *base[:12], extra, *base[12:15])
+    assert _reserved_follow_row(index, base, (large,)) == base
+    assert _reserved_follow_row(index, base[:10], (extra,)) == base[:10]
+    assert _reserved_follow_row(index, (), (extra,)) == ()
+    with pytest.raises(ValueError, match="generation"):
+        _reserved_follow_row(index, base, (replace(extra, sha256="0" * 64),))

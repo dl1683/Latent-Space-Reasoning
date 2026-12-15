@@ -243,7 +243,23 @@ def _lexical(index, prompt):
     return [index.pointers[i] for i in np.argsort(-scores, kind="stable")[:16] if scores[i] > 0]
 
 
-def _follow(paths, index, seed, question, rank, *, condition):
+def _reserved_follow_row(index, baseline, ranked):
+    """Keep the first twelve blind reads; let one rank replace the tail.
+
+    Cap at the blind row's actual opens and bytes, not the larger nominal
+    budget. Fill unused tail capacity from the original row explicitly.
+    No proposed pointers means exact baseline replay.
+    """
+    baseline = tuple(baseline)
+    ranked = tuple(ranked)
+    if not baseline:
+        return ()
+    budget = sum(p.byte_end - p.byte_start for p in baseline)
+    return index.shortlist(None, budget, None, False, max_opens=len(baseline),
+                           ranked=(*baseline[:12], *ranked, *baseline[12:]))
+
+
+def _follow(paths, index, seed, question, rank, *, condition, capture=None):
     if seed is None:
         return {}, 0, 0
     ledger = OpenLedger(paths, 16, 16384)
@@ -251,7 +267,16 @@ def _follow(paths, index, seed, question, rank, *, condition):
     def navigate(**kwargs):
         return index.shortlist(None, method=None, **kwargs)
 
-    opened = follow_verified(ledger, seed, question, rank, navigate, condition=condition)
+    def recorded_rank(prompt):
+        ranked = rank(prompt)
+        if ranked is None:
+            return None
+        ranked = tuple(ranked)
+        if capture is not None:
+            capture.extend(ranked)
+        return ranked
+
+    opened = follow_verified(ledger, seed, question, recorded_rank, navigate, condition=condition)
     intervals = {}
     for p, _ in opened:
         intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
@@ -302,7 +327,9 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None):
         for ref in ("bm25", "local", "local_linked", "paired", "two_pass", "atlas",
                     "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
                     "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
-                    "read_bm25", "read_off", "read_foreign"):
+                    "read_bm25", "read_off", "read_foreign",
+                    "seed_bm25_reserved", "seed_off_reserved", "seed_foreign_reserved",
+                    "read_bm25_reserved", "read_off_reserved", "read_foreign_reserved"):
             if ref not in successes:
                 continue
             base = successes[ref]
@@ -346,7 +373,11 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     session runs the donor. follow=True adds one conditioned query per arm
     after the same verified BM25 open (annotated first hop with oracle=True),
     compared with the original ranking after charging the same seed. No
-    initial hit means all follow arms abstain. The CLI remains donor-free.
+    initial hit means all pure follow arms abstain. Reserved-tail diagnostics
+    reuse those same ranks (no extra reader calls), protect the first twelve
+    baseline opens and cap at the baseline's actual open and byte spend.
+    They explicitly retain baseline candidates on abstention. The CLI remains
+    donor-free.
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
@@ -385,6 +416,17 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             version = session.load_atlas(atlas, directory, data, enable_ranking=True)
         results = {}
         comparisons = {}
+        reserved_counts = {}
+
+        def record_reserved(label, baseline, ranked):
+            row = _reserved_follow_row(index, baseline, ranked)
+            old, new = set(baseline), set(row)
+            counts = reserved_counts.setdefault(label, Counter())
+            counts.update(questions=1, eligible=int(len(baseline) > 12),
+                          proposed=int(bool(ranked)), changed=int(tuple(baseline) != row),
+                          added_pointers=len(new - old), dropped_pointers=len(old - new))
+            results.setdefault(label, []).append(_read(paths, row))
+
         seed_sources = [] if follow else None
         for case, (q, _) in enumerate(cases):
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
@@ -398,9 +440,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             if follow:
                 seed = fixed[0] if oracle else next(iter(_lexical(index, q)), None)
                 seed_sources.append(seed.source_id if seed is not None else None)
+                reserve_base = expanded if oracle else two_pass
                 for label, condition in (("seed_bm25", False), ("read_bm25", True)):
+                    captured = []
                     results.setdefault(label, []).append(
-                        _follow(paths, index, seed, q, lambda t: _lexical(index, t), condition=condition))
+                        _follow(paths, index, seed, q, lambda t: _lexical(index, t),
+                                condition=condition, capture=captured))
+                    record_reserved(label + "_reserved", reserve_base, captured)
             for name in ("novel", "residual", "permuted"):
                 order = index._pair_order(q, 16, control=name)
                 row = index.shortlist(None, 16384, None, False, max_opens=16,
@@ -424,8 +470,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                     if follow:
                         results.setdefault("seed_" + arm, []).append(
                             _follow(paths, index, seed, q, lambda _: external[arm], condition=False))
+                        captured = []
                         results.setdefault("read_" + arm, []).append(
-                            _follow(paths, index, seed, q, rank, condition=True))
+                            _follow(paths, index, seed, q, rank, condition=True, capture=captured))
+                        record_reserved("seed_" + arm + "_reserved", reserve_base,
+                                        external[arm] if seed is not None else ())
+                        record_reserved("read_" + arm + "_reserved", reserve_base, captured)
                 for baseline in (("off", "foreign") if foreign else ("off",)):
                     left, right = external["matched"], external[baseline]
                     counts = comparisons.setdefault("matched_vs_" + baseline, Counter())
@@ -448,6 +498,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
+    if reserved_counts:
+        metadata["reserved_rank_counts"] = reserved_counts
+        metadata["reserved_baseline"] = "oracle_expanded" if oracle else "two_pass"
     return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
                 source_bytes=sum(map(len, data.values())), **metadata,
                 **_grade(results, data, cases, changed, first_hops, seed_sources))
