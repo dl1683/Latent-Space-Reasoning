@@ -59,12 +59,19 @@ def _ranges(reader, ids, documents, names, pointers):
 class ValueBuilder:
     """Accumulate whole-token span means before each writer bank is dropped."""
 
-    def __init__(self, reader, ids, documents, names, pointers):
+    def __init__(self, reader, ids, documents, names, pointers, *, coverage=None):
         self.spans = sorted(_ranges(reader, ids, documents, names, pointers), key=lambda span: span[1])
+        self.header = self.cursor = reader.sink_len
+        self.total = ids.shape[1]
+        if coverage is not None:
+            # Offline crossover: the caller feeds only identical middle
+            # windows. Exclude every pointer touching either intervention.
+            self.cursor, self.total = coverage
+            if not self.header <= self.cursor < self.total <= ids.shape[1]:
+                raise ValueError("invalid token coverage")
+            self.spans = [(p, a, b) for p, a, b in self.spans if self.cursor <= a and b <= self.total]
         if len(self.spans) < 2:
             raise ValueError("need two spans with complete token coverage")
-        self.total = ids.shape[1]
-        self.header = self.cursor = reader.sink_len
         self.first = 0
         self.sums = None
 

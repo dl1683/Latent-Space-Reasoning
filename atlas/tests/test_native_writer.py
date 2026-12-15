@@ -198,6 +198,60 @@ class NativeWriterTests(unittest.TestCase):
         self.assertTrue(report["all_four"][rows[0]["question"]]["full"])
         self.assertFalse(report["all_four"][rows[1]["question"]]["full"])
 
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_pointer_crossover_changes_only_slots_and_rejects_constant_rankings(self):
+        from atlas.benchmarks import native_world_check as check
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        reader, _ = self._recording_reader()
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        self.gated.prepare_memory.side_effect = lambda memory: memory.global_slots
+        prefills, priors, observed = [], [], []
+
+        def prefill(ids):
+            prefills.append(ids.shape[1])
+            values = ids[0].float()[None, None, :, None].expand(1, 8, -1, 128)
+            return None, values, ids.shape[1]
+
+        def write(r, g, bank, seeds, project, *, prior):
+            priors.append(None if prior is None else int(prior[0, 0, 0]))
+            return torch.full((1, 32, 512), float(len(priors)))
+
+        def scripted(index, r, g, bank, memory, tokens, transition, k):
+            # Script the two opposite assignments solely to exercise grading.
+            # Call IDs 8, 9, 11, 12 are the four completed writer branches.
+            self.assertIsNone(bank)
+            self.assertEqual(k, 1)
+            observed.append((index, tokens, memory))
+            if memory is None:
+                return ()
+            bit = int(memory[0, 0, 0]) in (9, 11)
+            other = "Kestrel" in reader.tokenizer.decode(tokens[0])
+            name = "LESSONS.md" if bit != other else "README.md"
+            return (next(p for p in index.pointers if p.source_id == name),)
+
+        reader._prefill_cpu_ids = prefill
+        with patch.object(check, "write_world", new=write), patch.object(ValueIndex, "rank", new=scripted):
+            report = check.check_pointer_crossover(reader, self.gated, params)
+        self.assertEqual(prefills, [8160] * 4 + [3875] * 2)
+        self.assertEqual(priors, [None, None, 1, 2, 3, 4, None, 5, 6, None, 5, 6])
+        self.assertEqual(len(prefills), report["prefills"])
+        self.assertEqual(len(priors), report["writer_calls"])
+        self.assertEqual(len(observed), report["query_forks"])
+        self.assertEqual(len({id(index) for index, _, _ in observed}), 1)
+        self.assertEqual(len({id(tokens) for _, tokens, _ in observed}), 2)
+        self.assertEqual(report["indexed_spans"]["README.md"], 8)
+        self.assertEqual(report["indexed_spans"]["LESSONS.md"], 31)
+        self.assertEqual(len(report["rows"]), 8)
+        for row in report["rows"]:
+            self.assertIsNone(row["picks"]["off"])
+            self.assertTrue(row["correct"]["matched"])
+            self.assertFalse(row["correct"]["swap_first"] or row["correct"]["swap_last"])
+        for arms in report["all_four"].values():
+            self.assertEqual({name for name, passed in arms.items() if passed}, {"matched"})
+        for arm in ("first", "last"):
+            self.assertEqual(sum(r["correct"][arm] for r in report["rows"]), 4)
+
     def _exact_session(self, limit=512):
         from atlas.benchmarks.native_session import NativeSession
 

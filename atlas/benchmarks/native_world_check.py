@@ -78,6 +78,106 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
 
 
 @torch.no_grad()
+def check_pointer_crossover(reader, gated, params, *, max_total_tokens=8192, max_corpus_tokens=50000):
+    """Offline public intervention for an already admitted frozen recurrent reader.
+
+    Change only G at read time. Build one value index from the invariant inner
+    windows. Both target files must fit entirely there. Grade the top pointer's
+    file among all covered files. This probes assignment binding, not general QA.
+    Do not train or select a checkpoint on these development questions.
+    """
+    from atlas.benchmarks.native_answer_loss import _question_suffix, _writer_windows
+    from atlas.benchmarks.native_session import NativeSession
+    from atlas.benchmarks.native_value_index import ValueBuilder
+    from atlas.chunk import redact_source_bytes_v3
+    from atlas.engine import Atlas
+    from atlas.gated_reader import LatentMemoryInput
+
+    session = NativeSession(reader, gated, params, max_total_tokens=max_total_tokens,
+                            slot_only_max_corpus_tokens=max_corpus_tokens)
+    session._check()
+    if gated.gates_all_zero():
+        raise ValueError("expected active memory gates")
+    docs = public_routing_middle()
+    names = ("DESIGN.md", "GOAL.md", "README.md", "LESSONS.md", "ARCHITECTURE.md")
+    middle = tuple(name + "\n" + redact_source_bytes_v3(docs[i].encode())[0].decode()
+                   for name, i in zip(names, (3, 0, 1, 2, 4), strict=True))
+    if any(redact_source_bytes_v3(text.encode())[1] for text in middle):
+        raise ValueError("unverified public fixture")
+    seeds = params.seeds.shape[1]
+    worlds, questions, files, endpoints = routing_crossover(
+        reader, middle, max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens, seed_count=seeds)
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=[(name, text.encode()) for name, text in zip(names, middle, strict=True)])
+    pointers = atlas.snapshot.pointers
+    builder = None
+    for case in worlds.values():
+        ids = reader._framed_cpu_ids(case, max_total_tokens=max_corpus_tokens)
+        windows = list(_writer_windows(ids, reader.sink_len, max_total_tokens - seeds))
+        coverage = (windows[0].shape[1], ids.shape[1] - windows[-1].shape[1] + reader.sink_len)
+        candidate = ValueBuilder(reader, ids, case, ("first", *names, "last"), pointers, coverage=coverage)
+        if builder is not None and candidate.spans != builder.spans:
+            raise ValueError("pointer alignment changed across interventions")
+        builder = candidate
+    counts = {name: sum(p.source_id == name for p, _, _ in builder.spans) for name in names}
+    if not all(counts.values()) or any(counts[f] != sum(p.source_id == f for p in pointers) for f in files):
+        raise ValueError("need all target spans and five candidate files inside common windows")
+    prompts = []
+    for question in questions:
+        prompt = reader.sink_prefix + _question_suffix(question)
+        tokens = reader.tokenizer(prompt, add_special_tokens=True, return_tensors="pt")["input_ids"]
+        reader._check_seq_limit(tokens.shape[1] + 2, max_total_tokens)
+        prompts.append(tokens.to(reader.device))
+
+    # The bank itself never reads prior slots. Share the expensive donor
+    # prefill, fork only the writer cache, and drop each bank before the next.
+    def write(bank, prior=None):
+        return write_world(reader, gated, bank, params.seeds, params.project, prior=prior)
+
+    early = [write(reader._prefill_cpu_ids(endpoints["first", i])) for i in range(2)]
+    states = early
+    for window in windows[1:-1]:
+        bank = reader._prefill_cpu_ids(window)
+        builder.append(bank)
+        states = [write(bank, prior) for prior in states]
+        del bank
+    index = builder.finish()
+    late, full = [], {}
+    for j in range(2):
+        bank = reader._prefill_cpu_ids(endpoints["last", j])
+        late.append(write(bank))
+        for i in range(2):
+            full[i, j] = write(bank, states[i])
+        del bank
+
+    def predict(slots):
+        memory = None if slots is None else gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+        guesses = []
+        for tokens in prompts:
+            top = index.rank(reader, gated, None, memory, tokens, params.transition, 1)
+            guesses.append(top[0].source_id if top else None)
+        return guesses
+
+    off = predict(None)
+    first, last = [predict(s) for s in early], [predict(s) for s in late]
+    predictions = {key: predict(s) for key, s in full.items()}
+    rows = []
+    for (i, j), answers in predictions.items():
+        arms = dict(matched=answers, swap_first=predictions[1-i, j], swap_last=predictions[i, 1-j],
+                    first=first[i], last=last[j], off=off)
+        for q, question in enumerate(questions):
+            target = files[i ^ j ^ q]
+            picks = {name: guesses[q] for name, guesses in arms.items()}
+            rows.append(dict(early=i, late=j, question=question, target=target, picks=picks,
+                             correct={name: guess == target for name, guess in picks.items()}))
+    return dict(rows=rows, indexed_spans=counts, corpus_tokens=ids.shape[1],
+                shared_windows=len(windows) - 2, prefills=len(windows) + 2,
+                writer_calls=2 * len(windows) + 4, query_forks=9 * len(prompts),
+                all_four={q: {name: all(r["correct"][name] for r in rows if r["question"] == q)
+                              for name in arms} for q in questions})
+
+
+@torch.no_grad()
 def check_routing_crossover(reader, gated, params, middle, *, max_total_tokens=8192,
                             max_corpus_tokens=500000, max_new_tokens=16, compare_maintenance=False):
     """Run a frozen reader on the four worlds. No fitting or model loading.
