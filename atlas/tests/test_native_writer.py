@@ -141,7 +141,9 @@ class NativeWriterTests(unittest.TestCase):
         self.gated.prepare_memory.side_effect = [other, matched]
         seen = []
 
-        def panel(path, number, title_last):
+        def panel(path, number, title_last, *, seed_distractors=None):
+            if seed_distractors is not None:
+                seed_distractors.append({"b"})
             return (foreign if number else target), [("ocean", {"a"})], set()
 
         def rank(table, r, g, bank, memory, ids, transition, k):
@@ -152,7 +154,10 @@ class NativeWriterTests(unittest.TestCase):
 
         with patch.object(replay, "_panel", panel), patch.object(ValueIndex, "rank", rank), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
-            report = replay.run(None, session=harness, foreign=True, follow=True)
+            report = replay.run(None, session=harness, foreign=True, follow=True, reach=True)
+        drift = report["proposal_drift"]["support"]["arms"]
+        for arm in ("matched", "off", "foreign"):
+            self.assertEqual((drift[arm]["before"], drift[arm]["after"]), (int(arm == "matched"),) * 2)
         self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, other, other])
         loads = report["reader_cost"]["loads"]
         schedule = loads["target"]["packed_window_tokens"]

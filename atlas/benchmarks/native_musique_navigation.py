@@ -47,7 +47,8 @@ def _separate_records(records, reserved):
             yield r
 
 
-def _panel(path, panel, title_last=False, *, training=False, separate=False, first_hops=None):
+def _panel(path, panel, title_last=False, *, training=False, separate=False, first_hops=None,
+           seed_distractors=None):
     if panel not in range(4):
         raise ValueError("expected train panel 0 through 3")
     digest = sha256()
@@ -92,6 +93,8 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
         if not support:
             raise ValueError("missing paragraph labels")
         cases.append((record["question"], support))
+        if seed_distractors is not None:
+            seed_distractors.append(distractors - support)
         if first_hops is not None:
             first_hops.append(by_index[record["question_decomposition"][0]["paragraph_support_idx"]])
         if training:
@@ -313,7 +316,7 @@ def _follow(paths, index, seed, question, rank, *, condition, capture=None):
     return intervals, ledger.bytes_read, ledger.verified
 
 
-def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order):
+def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order, *, repairable=None):
     """Offline only. Which blind misses could a perfect reserved tail repair?
 
     Require a partition of each support so that all missing pointers are
@@ -326,7 +329,7 @@ def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order):
     for p in index.pointers:
         grouped.setdefault(p.source_id, []).append(p)
     counts = Counter()
-    for (_, support), row, (eligible, _, _) in zip(cases, baselines, entire_order, strict=True):
+    for i, ((_, support), row, (eligible, _, _)) in enumerate(zip(cases, baselines, entire_order, strict=True)):
         if support & changed:
             counts["changed"] += 1
             continue
@@ -354,6 +357,8 @@ def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order):
             outcome = "both_caps" if over_opens and over_bytes else "open_cap" if over_opens else "byte_cap"
         else:
             outcome = "repairable"
+            if repairable is not None:
+                repairable[i] = set(gold) - set(row)
             counts["needs_" + str(len(missing))] += 1
             if any(not _complete(eligible.get(n, []), len(data[n])) for n in support):
                 counts["repairable_beyond_order"] += 1
@@ -365,6 +370,54 @@ def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order):
             raise RuntimeError("verified tail replay disagrees with capacity")
         counts[outcome] += 1
     return dict(counts)
+
+
+def _proposal_drift(index, data, cases, changed, seeds, distractors, repairable, proposed, results):
+    """Grade existing proposals before tail selection, with no new reads.
+
+    Count whole supports by pointer identity. For repairable blind misses
+    distinguish a necessary pointer absent from the proposal plus baseline
+    from a complete proposal that did not survive actual tail selection.
+    """
+    grouped = {}
+    for p in index.pointers:
+        grouped.setdefault(p.source_id, set()).add(p)
+    report = {}
+    for i, ((_, support), seed, negatives) in enumerate(zip(cases, seeds, distractors, strict=True)):
+        group = ("no_seed" if seed is None else "changed_seed" if seed in changed else
+                 "support" if seed in support else "distractor" if seed in negatives else "unjudged")
+        bucket = report.setdefault(group, {"questions": 0, "repairable": 0, "arms": {}})
+        bucket["questions"] += 1
+        bucket["repairable"] += int(i in repairable)
+        coverage = {}
+        for arm in ("bm25", "off", "matched", "foreign"):
+            label = "read_" + arm + "_reserved"
+            if label not in proposed:
+                continue
+            before = proposed["seed_" + arm + "_reserved"][i]
+            after = proposed[label][i]
+            left, right = ({n for n in support - changed if grouped[n] <= row} for row in (before, after))
+            coverage[arm] = left, right
+            counts = bucket["arms"].setdefault(arm, Counter(
+                before_possible=0, missing_from_pool=0, lost_in_selection=0, verified_rescue=0))
+            counts.update(before=len(left), after=len(right), gained=len(right - left), lost=len(left - right))
+            if i in repairable:
+                required = repairable[i]
+                intervals = results[label][i][0]
+                complete = all(_complete(intervals.get(n, []), len(data[n])) for n in support)
+                if complete and not required <= after:
+                    raise RuntimeError("verified rescue missing from candidate pool")
+                counts.update(before_possible=int(required <= before),
+                              missing_from_pool=int(not required <= after),
+                              lost_in_selection=int(required <= after and not complete),
+                              verified_rescue=int(complete))
+        if {"off", "matched", "foreign"} <= coverage.keys():
+            (m0, m), (o0, o), (f0, f) = (coverage[a] for a in ("matched", "off", "foreign"))
+            shared = m0 & o0 & f0
+            bucket.setdefault("shared_before", Counter()).update(
+                supports=len(shared), kept_only_matched=len((shared & m) - (o | f)),
+                lost_only_matched=len((shared & o & f) - m), lost_all=len(shared - (m | o | f)))
+    return report
 
 
 def _reach(paths, index, cases):
@@ -605,7 +658,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     partition blind successes. needs_N subdivides repairable misses by the
     required number of tail pointers including any to retain. The subset
     repairable_beyond_order requires introducing evidence absent from the
-    entire blind candidate order. The CLI remains donor-free.
+    entire blind candidate order. With follow and reach together, blind
+    replay also reports proposal_drift by first source. These are candidate
+    counts before selection except verified_rescue, which requires actual
+    complete reads. No extra ranking or opening. The CLI remains donor-free.
 
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
@@ -618,6 +674,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     first_hops = [] if oracle else None
     options = dict(first_hops=first_hops) if oracle else {}
+    proposed = {}
+    if follow and reach and not oracle:
+        options["seed_distractors"] = []
     data, cases, changed = _panel(path, panel, title_last, **options)
     metadata = {}
     atlas = Atlas()
@@ -668,6 +727,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
 
         def record_reserved(label, baseline, ranked):
             row = _reserved_follow_row(index, baseline, ranked)
+            if "seed_distractors" in options:
+                proposed.setdefault(label, []).append(set(ranked))
             old, new = set(baseline), set(row)
             counts = reserved_counts.setdefault(label, Counter())
             counts.update(questions=1, eligible=int(len(baseline) > 12),
@@ -758,8 +819,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
         pools = _reach(paths, index, cases) if reach else None
         if reach:
+            repairable = {}
             metadata["two_pass_tail_headroom"] = _tail_headroom(
-                paths, index, data, cases, changed, blind_rows, pools["entire_order"])
+                paths, index, data, cases, changed, blind_rows, pools["entire_order"], repairable=repairable)
+            if proposed:
+                metadata["proposal_drift"] = _proposal_drift(
+                    index, data, cases, changed, seed_sources, options["seed_distractors"],
+                    repairable, proposed, results)
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
     if reserved_counts:

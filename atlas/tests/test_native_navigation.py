@@ -327,6 +327,34 @@ def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     assert session.invalidate.call_count == 2
 
 
+def test_proposal_drift_distinguishes_partial_support_selection_and_verified_rescue():
+    from collections import namedtuple
+    from types import SimpleNamespace
+    from atlas.benchmarks.native_musique_navigation import _proposal_drift
+
+    Pointer = namedtuple("Pointer", "source_id part")
+    a, b = Pointer("a", 0), Pointer("a", 1)
+    index = SimpleNamespace(pointers=(a, b))
+    cases = [("question", {"a"})] * 4
+    proposed, results = {}, {}
+    for arm in ("matched", "off", "foreign"):
+        label = "read_" + arm + "_reserved"
+        proposed["seed_" + arm + "_reserved"] = [{a, b}] * 3 + [{a}]
+        proposed[label] = ([{a}, {a, b}, {a}, {b}] if arm == "matched"
+                           else [{a, b}, {a}, {a}, {a}])
+        results[label] = [({"a": [(0, 1)]}, 1, 1)] * 4
+    results["read_matched_reserved"][3] = ({"a": [(0, 1), (1, 2)]}, 2, 2)
+    args = (index, {"a": b"ab"}, cases, set(), ["d"] * 4, [{"d"}] * 4,
+            {i: {b} for i in range(4)}, proposed, results)
+    group = _proposal_drift(*args)["distractor"]
+    assert group["shared_before"] == dict(supports=3, lost_only_matched=1, kept_only_matched=1, lost_all=1)
+    assert group["arms"]["matched"] == dict(before=3, after=1, lost=2, gained=0, before_possible=3,
+                                             missing_from_pool=2, lost_in_selection=1, verified_rescue=1)
+    proposed["read_matched_reserved"][3] = {a}
+    with pytest.raises(RuntimeError, match="missing from candidate pool"):
+        _proposal_drift(*args)
+
+
 def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
     from unittest.mock import Mock
     from atlas.benchmarks import native_musique_navigation as replay
@@ -343,6 +371,7 @@ def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
 
     session.load_atlas.side_effect = load
     report = replay.run(None, session=session, follow=True)
+    assert "proposal_drift" not in report
     assert report["seed_counts"] == {"support_seed": 1, "no_seed": 1}
     paired = report["reserved_by_seed"]["read_matched_reserved"]["two_pass"]
     assert paired["no_seed"]["neither"] == 1
