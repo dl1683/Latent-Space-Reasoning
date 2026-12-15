@@ -71,7 +71,50 @@ class NativeWriterTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "batch"):
                         gated.trunk_forward(x, memory=with_refractory_bias(memory, torch.ones(3, 32)))
                 self.assertEqual(failed, [])
+                self._check_rank_feedback_scope(gated, memory, x[:1])
                 gated.remove_hooks()
+
+    def _check_rank_feedback_scope(self, gated, memory, x):
+        from atlas.benchmarks.native_session import NativeSession
+        from atlas.custody import Pin
+        from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
+
+        reader = self.reader
+        reader.model = gated.base_model
+        reader.sink_prefix, reader.device = CHAT_SINK_PREFIX, "cpu"
+        reader.tokenizer = Mock(return_value={"input_ids": torch.tensor([[42]])})
+        harness = NativeSession(reader, gated, SimpleNamespace(training=False, transition=None),
+                                max_total_tokens=128)
+        resident = gated.prepare_memory(memory)
+        seen = []
+
+        def record(r, g, bank, prepared, ids, transition, k):
+            seen.append(prepared)
+            g.trunk_forward(x, memory=prepared)
+            return ()
+
+        binding = Mock()
+        binding.value_index.rank.side_effect = record
+        world = SimpleNamespace(binding=binding, bank=None, version="original", memory=resident)
+        self.assertTrue(harness._worlds.publish(harness._worlds.head(), Pin(0, 1, world)))
+        with capture_memory_attention_mass(gated) as reference:
+            gated.trunk_forward(x, memory=resident)
+        _, again = harness.rank_with_followup("First?", version="original", gamma=2.)
+        again("Next?")
+        torch.testing.assert_close(seen[-1].slot_bias, compute_refractory_bias(reference, 2.))
+        self.assertIsNone(resident.slot_bias)
+
+        # A completed layer call can still be rejected by the final Atlas check.
+        binding.validate.side_effect = [None, RuntimeError("retired Atlas")]
+        with capture_memory_attention_mass(gated) as outer, self.assertRaisesRegex(RuntimeError, "retired"):
+            harness.rank_with_followup("Rejected?", version="original", gamma=2.)
+        self.assertEqual(outer, [])
+        self.assertEqual(len(seen), 3)
+        newer = SimpleNamespace(version="replacement")
+        self.assertTrue(harness._worlds.publish(harness._worlds.head(), Pin(0, 2, newer)))
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            again("Next?")
+        self.assertEqual(len(seen), 3)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_foreign_replay_swaps_only_memory_on_one_target_table(self):
@@ -1298,18 +1341,25 @@ class NativeWriterTests(unittest.TestCase):
             reader.model.lm_head.assert_not_called()
             self._check_joint_mcp(harness, atlas, directory, version, "b")
             self.assertEqual(cursor, ids.shape[1])
-            bias = torch.linspace(0., -2., 32)
-            with patch.object(world.binding.value_index, "rank", return_value=()) as ranked:
-                harness.rank("Which?", version=version, refractory_bias=bias)
+            from contextlib import nullcontext
+            masses = [torch.linspace(0., 1., 32)]
+            with patch("atlas.gated_reader.capture_memory_attention_mass", return_value=nullcontext(masses)), \
+                    patch.object(world.binding.value_index, "rank", return_value=()) as ranked:
+                _, again = harness.rank_with_followup("Which?", version=version, gamma=2., k=4)
+                again("Where?")
                 private = ranked.call_args.args[3]
                 self.assertIsNot(private, world.memory)
-                torch.testing.assert_close(private.slot_bias, bias)
+                self.assertEqual(ranked.call_args.args[-1], 4)
+                torch.testing.assert_close(private.slot_bias, -2 * masses[0])
                 self.assertIsNone(world.memory.slot_bias)
-                harness.rank("Which?", version=version, refractory_bias=torch.zeros_like(bias))
+                _, zero = harness.rank_with_followup("Which?", version=version, gamma=0.)
+                zero("Where?")
                 self.assertIs(ranked.call_args.args[3], world.memory)
-                with self.assertRaisesRegex(ValueError, "resident slots"):
-                    harness.rank("Which?", version=version, use_slots=False, refractory_bias=bias)
                 self.assertEqual(cursor, ids.shape[1])
+                harness.invalidate()
+                with self.assertRaisesRegex(RuntimeError, "retired"):
+                    again("Where?")
+                self.assertEqual(ranked.call_count, 4)
             reuse = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
             with self.assertRaisesRegex(ValueError, "prefix reuse"):
                 reuse.load_atlas(atlas, directory, data, enable_ranking=True)

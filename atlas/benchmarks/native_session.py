@@ -345,8 +345,7 @@ class NativeSession:
         return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None)
 
     @torch.no_grad()
-    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True,
-             refractory_bias: torch.Tensor | None = None):
+    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True):
         """Experimental value ranking without decoding or opening sources.
 
         Run the same private prompt and two feedback steps as ask(). Compare
@@ -359,12 +358,37 @@ class NativeSession:
         with no such token are omitted. Pointer byte limits never change.
         A flat score vector abstains. Retired generations raise.
 
-        For a private follow-up, capture_memory_attention_mass(gated) around
-        a first rank, then pass compute_refractory_bias(masses, gamma) on
-        the same version. This biases only the new query's slot attention.
-        The first query's cache and the resident memory are never edited.
+        Use rank_with_followup to carry attention feedback across reads.
         """
-        return self._rank(question, version=version, k=k, use_slots=use_slots, refractory_bias=refractory_bias)
+        return self._rank(question, version=version, k=k, use_slots=use_slots)
+
+    @torch.no_grad()
+    def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16):
+        """Return pointers and a private rank(text) callback for this exact version.
+
+        For a verified second read with the same source and read budgets::
+
+            hits, again = session.rank_with_followup(q, version=v, gamma=gamma)
+            if hits:
+                opened = follow_verified(ledger, hits[0], q, again, navigate)
+
+        Each callback invocation starts a fresh question using the same first
+        read's bias. It never changes the resident memory. A load, accepted
+        refinement or invalidation retires the callback. gamma=0 preserves
+        the ordinary ranking path. Release the callback after the task.
+        """
+        from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
+
+        # Stage locally until the complete ranking passes both publication
+        # checks. A failed rank must not leak partial per-layer measurements.
+        with capture_memory_attention_mass(self._gated) as masses:
+            pointers = self.rank(question, version=version, k=k)
+        bias = compute_refractory_bias(masses, gamma)
+
+        def again(text):
+            return self._rank(text, version=version, k=k, use_slots=True, refractory_bias=bias)
+
+        return pointers, again
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None):
