@@ -459,6 +459,73 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
         self.gated.prepare_memory.assert_called_once()
 
+    def test_same_source_refinement_requires_independent_acceptance(self):
+        from atlas.benchmarks import native_session as session
+
+        reader = self.reader
+        reader.model.training = self.gated.training = False
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.tokenizer = Mock(return_value={"input_ids": torch.ones(1, 15, dtype=torch.long)})
+        reader.strict_exact_prefix_ids = Mock(return_value=torch.arange(64)[None])
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        self.gated.gates_all_zero.return_value = False
+        self.gated.prepare_memory.side_effect = lambda m: SimpleNamespace(
+            global_slots=m.global_slots.detach().clone())
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=128)
+        calls = []
+
+        def write(*args, prior=None):
+            calls.append("write")
+            if prior is None:
+                return torch.zeros(1, 32, 512)
+            # Deliberate mutation of the private prior must not touch the parent.
+            return prior.add_(1)
+
+        def generate(*args, memory, **kwargs):
+            calls.append("ask")
+            self.assertIs(args[1], self.bank)
+            return {"text": str(int(memory.global_slots[0, 0, 0])), "stop_reason": "stop_id"}
+
+        def reject(before, after):
+            self.assertEqual([a["text"] for a in before], ["0", "0"])
+            self.assertEqual([a["text"] for a in after], ["1", "1"])
+            return False
+
+        with patch.object(session, "write_world", side_effect=write), \
+                patch.object(session, "generate_from_bank", side_effect=generate):
+            version = harness.load(["first", "second"])
+            calls.clear()
+            self.assertEqual(harness.refine(version=version, questions=["Q1?", "Q2?"], validate=reject),
+                             {"status": "rejected", "version": version})
+            self.assertEqual(calls, ["write", "ask", "ask", "ask", "ask"])
+            self.assertEqual(harness.ask("Late?", version=version)["text"], "0")
+            with self.assertRaises(TypeError):
+                harness.refine(version=version, questions=["Q?"], validate=lambda a, b: 1)
+            self.assertEqual(harness.ask("Late?", version=version)["text"], "0")
+            with patch.object(session, "write_world", side_effect=lambda *a, prior: prior):
+                validator = Mock(side_effect=AssertionError("unchanged proposal"))
+                self.assertEqual(harness.refine(version=version, questions=["Q?"], validate=validator),
+                                 {"status": "unchanged", "version": version})
+                validator.assert_not_called()
+            result = harness.refine(version=version, questions=["Q?"], validate=lambda a, b: True)
+            self.assertEqual(result["status"], "published")
+            newer = result["version"]
+            self.assertNotEqual(newer, version)
+            self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
+            answer = harness.ask("Late?", version=newer)
+            self.assertEqual(answer["text"], "1")
+            self.assertEqual(answer["compilation"]["prefill_tokens"], 0)
+            reader._prefill_cpu_ids.assert_called_once()
+
+            def retire(a, b):
+                harness.invalidate()
+                return True
+
+            with self.assertRaisesRegex(RuntimeError, "retired during refinement"):
+                harness.refine(version=newer, questions=["Q?"], validate=retire)
+            self.assertEqual(harness.ask("Old?", version=newer)["status"], "abstained")
+
     def test_resident_session_late_questions_and_retirement(self):
         from atlas.benchmarks import native_session as session
 

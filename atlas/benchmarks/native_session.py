@@ -335,33 +335,96 @@ class NativeSession:
         if version is not None and not isinstance(version, str):
             raise ValueError("expected a session version or None")
 
-        def generate(world):
-            if world is not None and world.writer_stamp != self._writer_stamp():
-                raise RuntimeError("writer changed since load")
-            bank, memory = (None, None) if world is None else (world.bank, world.memory)
-            prompt = self._reader.sink_prefix + suffix if bank is None else suffix
-            ids = self._reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")
-            length = (0 if bank is None else bank[2]) + ids["input_ids"].shape[1]
-            self._reader._check_seq_limit(length + 2 + max_new_tokens, self._limit)
-            result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
-                                        transition=self._params.transition, latent_steps=2,
-                                        max_new_tokens=max_new_tokens)
-            return dict(result, version=version, status="generated",
-                        corpus_tokens=0 if world is None else world.corpus_tokens,
-                        writer_passes=0 if world is None else world.writes,
-                        reused_windows=0 if world is None else world.reused,
-                        compilation=None if world is None else world.cost._asdict(),
-                        global_slots=0 if world is None else self._params.seeds.shape[1])
-
         with self._device:
             self._check()
             if version is None:
-                return generate(None)
-            read = self._worlds.read(lambda pin: generate(pin.payload)
+                return self._generate(None, suffix, version, max_new_tokens)
+            read = self._worlds.read(lambda pin: self._generate(pin.payload, suffix, version, max_new_tokens)
                                       if pin.payload is not None and pin.payload.version == version else None)
             if read.value is None:
                 return {"status": "abstained", "version": version}
             return read.value
+
+
+    def _generate(self, world, suffix, version, max_new_tokens):
+        if world is not None and world.writer_stamp != self._writer_stamp():
+            raise RuntimeError("writer changed since load")
+        bank, memory = (None, None) if world is None else (world.bank, world.memory)
+        prompt = self._reader.sink_prefix + suffix if bank is None else suffix
+        ids = self._reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")
+        length = (0 if bank is None else bank[2]) + ids["input_ids"].shape[1]
+        self._reader._check_seq_limit(length + 2 + max_new_tokens, self._limit)
+        result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
+                                    transition=self._params.transition, latent_steps=2,
+                                    max_new_tokens=max_new_tokens)
+        return dict(result, version=version, status="generated",
+                    corpus_tokens=0 if world is None else world.corpus_tokens,
+                    writer_passes=0 if world is None else world.writes,
+                    reused_windows=0 if world is None else world.reused,
+                    compilation=None if world is None else world.cost._asdict(),
+                    global_slots=0 if world is None else self._params.seeds.shape[1])
+
+
+    @torch.no_grad()
+    def refine(self, *, version: str, questions: Sequence[str], validate, max_new_tokens: int = 32) -> dict:
+        """Propose a same-source write, privately probe both worlds, then CAS on acceptance.
+
+        Exact-bank mode only, with the same authorized sources and frozen reader.
+        The trusted caller supplies independent fixed development questions and a
+        validator returning a bool from (parent answers, proposal answers). The
+        writer receives neither questions nor answers. The validator runs under
+        the device lock and must not reenter this session or release probe output.
+        Rejection or a validator exception leaves the parent unchanged unless
+        independently retired. This is not a source-revision or withdrawal API.
+        Direct session callers only: existing Atlas bindings become stale on
+        acceptance, and the current binding API recompiles rather than adopts.
+        """
+        if not isinstance(version, str) or not version or not callable(validate):
+            raise ValueError("expected a version and independent validator")
+        if isinstance(questions, str) or not questions:
+            raise ValueError("expected nonempty independent questions")
+        if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 512:
+            raise ValueError("invalid generation budget")
+        suffixes = tuple(_question_suffix(q) for q in questions)
+        with self._device:
+            self._check()
+            pin = self._worlds.head()
+            parent = pin.payload
+            if parent is None or parent.version != version:
+                raise RuntimeError("corpus retired before refinement")
+            if parent.bank is None or self._slot_only_limit is not None:
+                raise ValueError("refinement requires an exact corpus bank")
+
+            def current():
+                if self._worlds.head() is not pin:
+                    raise RuntimeError("corpus retired during refinement")
+
+            p = self._params
+            prior = parent.memory.global_slots
+            slots = write_world(self._reader, self._gated, parent.bank, p.seeds, p.project,
+                                prior=prior.detach().clone())
+            current()
+            if torch.equal(slots, prior):
+                return {"status": "unchanged", "version": version}
+            memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+            proposal = parent._replace(version=uuid4().hex, memory=memory, writes=1,
+                                       cost=_CompileCost(0, 0, p.seeds.shape[1], 0, 0., 0))
+            before, after = [], []
+            for suffix in suffixes:
+                current()
+                before.append(self._generate(parent, suffix, version, max_new_tokens))
+                current()
+                after.append(self._generate(proposal, suffix, proposal.version, max_new_tokens))
+            current()
+            accepted = validate(tuple(before), tuple(after))
+            if type(accepted) is not bool:
+                raise TypeError("validator must return bool")
+            current()
+            if not accepted:
+                return {"status": "rejected", "version": version}
+            if not self._worlds.publish(pin, Pin(pin.epoch, pin.version + 1, proposal)):
+                raise RuntimeError("corpus retired during refinement")
+            return {"status": "published", "version": proposal.version}
 
 
 class _ResidentBackend:
