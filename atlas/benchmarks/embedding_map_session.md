@@ -574,6 +574,49 @@ operator checks only. The developer must validate the admitted backend
 and evaluate evidence quality separately. Passing sampled rows cannot
 establish correctness at every token or head.
 
+### Ask several questions against one joint corpus state
+
+[JointSession](native_facet_session.py) keeps both orders of the joint
+content rows in memory beside the pooled map and local search. Fit once
+per live Atlas generation. The fit also computes the two isolated orders
+for the boundary audit, then releases those controls and the independent
+token rows. Source changes require rebuilding. No disk restore or training.
+
+For an already admitted 8B text donor, pass its guarded callbacks and
+predeclared boundary limit. Use the exact revision and settings below.
+The caller supplies a maintained Atlas, its directory, complete source
+bytes and separately trusted paths. Keep reports and traces private.
+
+```python
+from functools import partial
+from atlas.benchmarks.native_facet_sdpa import checked_capture, checked_independent
+from atlas.benchmarks.native_facet_session import JointSession
+from atlas.benchmarks.verified_opens import OpenLedger
+
+independent = partial(checked_independent, language, before=before)
+capture = partial(checked_capture, language, before=before, max_tokens=2900, tolerance=0.05)
+reader = JointSession(atlas, directory, data, tokenizer, independent, capture,
+                      boundary_limit=boundary_limit)
+for question in questions:
+    request = reader.plan(question)
+    guide = request.describe()   # includes joint candidates outside the linked plan
+    pairs, trace = request.record(OpenLedger(paths, 4, 2048))
+    # Use only verified pairs to ground the answer.
+```
+
+Each plan encodes the question once and scores every retained span.
+The guide reports mean affinity before any reads. A high affinity can
+reflect context borrowed from a different source. After two verified
+reads the reader can promote one affordable span based on residual
+token coverage and resume the original order. For the linked control,
+use `request.linked.record` with a separate fresh ledger. The two paths
+share the evaluation's scoring rule, first two reads and caps.
+`reader.row_bytes` counts only the two retained float32 token tables.
+The donor, pooled map, search, pointer metadata and temporaries cost extra.
+Tests with the pinned tokenizer and explicit arrays check reuse, replay
+parity, stale-state rejection and controlled choice changes. Quality
+requires the independent joint versus isolated development comparison.
+
 ### Fresh development comparison for independent review
 
 [Panel construction](native_facet_panel.py) uses the pinned public TRAIN

@@ -74,7 +74,7 @@ def test_fourth_read_accounts_for_verified_third_even_outside_initial_plan(tmp_p
         assert ledger.calls == ledger.verified == ledger.bytes_read == 4
 
 
-def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
+def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment(tmp_path):
     path = (Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-VL-Embedding-8B"
             / "snapshots/2c4565515e0f265c6511776e7193b22c0968ddc7")
     if not (path / "tokenizer.json").exists():
@@ -146,3 +146,63 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
     with pytest.raises(RuntimeError, match="boundary drift"):
         evaluate(data, ["one"], tok, independent, drifted, boundary_limit=0.)
     assert calls == ["docs", "capture"]
+
+    import json
+    from atlas.benchmarks.native_facet_session import JointSession
+    from atlas.benchmarks.verified_opens import OpenLedger
+    from atlas.engine import Atlas
+
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    paths = {key: tmp_path / key for key in data}
+    for key, file in paths.items():
+        file.write_bytes(data[key])
+    calls.clear()
+    rng = np.random.default_rng(48)
+    batches = iter([[raw.decode() for raw in data.values()], *([q] for q in questions)])
+    session = JointSession(atlas, directory, data, tok, exact, capture, boundary_limit=0.)
+    assert session.row_bytes == 2 * 4096 * 4 * sum(len(frame(tok, x.decode())[1]) for x in data.values())
+    for q, expected in zip(questions, results[4], strict=True):
+        request = session.plan(q)
+        assert len(json.loads(json.dumps(request.describe(limit=3)))["joint"]) == 3
+        ledger = OpenLedger(paths, 4, 2048)
+        pairs, trace = request.record(ledger)
+        assert ledger.verified == len(pairs) == 4
+        assert trace.opened == expected["joint"]
+        assert request.linked.record(OpenLedger(paths, 4, 2048))[1].opened == expected["linked"]
+    atlas.maintain(withdraw_sources=["1"], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        session.plan("third question")
+    with pytest.raises(RuntimeError, match="generation"):
+        request.describe()
+    assert calls == ["docs", "capture", "query", "query"]
+
+
+def test_joint_signal_changes_only_post_prefix_choice(tmp_path):
+    from atlas.benchmarks.embedding_map_session import MapSession
+    from atlas.benchmarks.embedding_source_map import SourceMap, prepare
+    from atlas.benchmarks.native_facet_session import JointRequest
+    from atlas.benchmarks.verified_opens import OpenLedger
+    from atlas.engine import Atlas
+
+    data = {s: s.encode() for s in "abcdef"}
+    paths = {s: tmp_path / s for s in data}
+    for s, file in paths.items():
+        file.write_bytes(data[s])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(49).normal(size=(6, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda _: rows))
+    session = MapSession(bank, lambda _: rows[0], search=lambda _: bank.pointers[:4])
+    plan = session.plan("question", search_only=True, max_calls=4, max_bytes=4)
+    for target, expected in ((4, "abec"), (5, "abfc")):
+        scores = np.zeros((6, 2))
+        scores[0, 0] = scores[target, 1] = 1
+        request = JointRequest(plan, bank.pointers, scores)
+        assert request.describe()["joint"][1]["outside_plan"]
+        pairs, _ = request.record(OpenLedger(paths, 4, 4))
+        assert "".join(p.source_id for p, _ in pairs) == expected
+        pairs, _ = request.record(OpenLedger(paths, 4, 4), stop=lambda opened: len(opened) == 2)
+        assert "".join(p.source_id for p, _ in pairs) == "ab"

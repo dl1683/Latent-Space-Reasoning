@@ -73,6 +73,27 @@ def _suffix(plan, ledger, pointers, scores, once, *, static=False):
     return read_ranked(ledger, plan.question, rank, validate=validate, stop=observe)
 
 
+def promotion(plan, pointers, scores, mode="repeat"):
+    """One verified-prefix promotion shared by the resident reader and replay."""
+    positions = {p: i for i, p in enumerate(pointers)}
+
+    def choose(opened, initial):
+        if len(opened) < 2:
+            return None
+        seen = [positions[p] for p, _ in opened]
+        remaining = plan.preview.max_bytes - sum(len(raw) for _, raw in opened)
+        gain = _facet_gain(scores, seen, mode)
+        for i in np.argsort(-gain, kind="stable"):
+            p = pointers[i]
+            if gain[i] <= 0:
+                break
+            if i not in seen and p.byte_end - p.byte_start <= remaining:
+                return (p, *initial)
+        return initial
+
+    return choose
+
+
 def compare(bank, request, vector, paths, pointers, query_rows, views, independent, *,
             include_suffix=False, include_factorial=False, audit=None):
     """Hold two verified reads fixed, then allow one new active span.
@@ -91,7 +112,6 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
     shape = tables["joint"].shape
     if shape[0] != len(pointers) or any(x.shape != shape for x in tables.values()):
         raise ValueError("unmatched span score tables")
-    positions = {p: i for i, p in enumerate(pointers)}
     plan = linked_order(bank, request, vector)
     policies = {"base": None, "linked": None, **tables,
                 "once": tables["joint"], "wrong": np.roll(tables["joint"], len(pointers)//2, axis=0)}
@@ -105,23 +125,11 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
     for name, scores in policies.items():
         mode = ("static" if name.startswith("static_") else
                 "once" if name == "once" or name.startswith("once_") else "repeat")
-        def choose(opened, initial):
-            if len(opened) < 2:
-                return None
-            seen = [positions[p] for p, _ in opened]
-            remaining = plan.preview.max_bytes - sum(len(raw) for _, raw in opened)
-            gain = _facet_gain(scores, seen, mode)
-            for i in np.argsort(-gain, kind="stable"):
-                p = pointers[i]
-                if gain[i] <= 0:
-                    break
-                if i not in seen and p.byte_end - p.byte_start <= remaining:
-                    return (p, *initial)
-            return initial
+        choose = None if scores is None else promotion(plan, pointers, scores, mode)
 
         ledger = OpenLedger(paths, plan.preview.max_calls, plan.preview.max_bytes)
         active = request if name == "base" else plan
-        _, trace = active.record(ledger, replan=None if scores is None else choose)
+        _, trace = active.record(ledger, replan=choose)
         if ledger.calls != ledger.verified or len(trace.opened) != ledger.calls:
             raise RuntimeError("unverified facet read")
         if scores is not None and trace.opened[:2] != results["linked"][:2]:
@@ -150,6 +158,49 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
     return results
 
 
+def acquire(atlas, directory, data, tokenizer, independent, capture, *, framed, boundary_limit):
+    """Build the shared span map and matched views against one live generation."""
+    from atlas.benchmarks.embedding_map_session import LocalSearch
+    from atlas.benchmarks.embedding_source_map import SourceMap, prepare
+    from atlas.benchmarks.native_facet_framing import frame
+
+    if boundary_limit is not None and (type(boundary_limit) not in (int, float)
+                                       or not np.isfinite(boundary_limit) or boundary_limit < 0):
+        raise ValueError("expected nonnegative finite boundary limit")
+    drift = None
+    frames = []
+    cached = []
+
+    def document_rows(texts):
+        batch = tuple(frame(tokenizer, text) for text in texts)
+        frames.extend(batch)
+        if sum(len(ids) for ids, _ in frames) > 2900:
+            raise ValueError("panel exceeds corpus cap")
+        pooled, content = independent(batch if framed else texts, False)
+        cached.extend(content)
+        return pooled
+
+    bank = SourceMap(prepare(atlas, directory, data, document_rows))
+    pointers = _embedding_pointers(bank._binding)
+    records, positions = zip(*frames)
+    views, errors = capture(records, positions)
+    if boundary_limit is not None:
+        if len(errors) != 4 or any(not np.isfinite(e) or not 0 <= e <= .05 for e in errors):
+            raise RuntimeError("invalid SDPA audit")
+        if len(views) != 4 or any(len(arm) != len(pointers) for arm in views):
+            raise ValueError("inconsistent document content alignment")
+        drift = boundary_drift(views)
+        if max(drift) > boundary_limit:
+            raise RuntimeError(f"boundary drift {drift} exceeds {boundary_limit}")
+    for arm in (*views, cached):
+        if len(arm) != len(pointers) or any(
+                row.shape != (len(pos), 4096) for row, pos in zip(arm, positions, strict=True)):
+            raise ValueError("inconsistent document content alignment")
+    search = LocalSearch(bank, data)
+    bank._binding.validate()
+    return bank, search, pointers, views, cached, errors, drift
+
+
 def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False,
              include_factorial=False, framed=False, boundary_limit=None):
     """Use caller-admitted callbacks only. No labels enter this routine.
@@ -165,15 +216,11 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
-    from atlas.benchmarks.embedding_map_session import LocalSearch, MapSession
-    from atlas.benchmarks.embedding_source_map import SourceMap, prepare
+    from atlas.benchmarks.embedding_map_session import MapSession
     from atlas.benchmarks.native_facet_framing import frame
     from atlas.benchmarks.native_facet_panel import QUERY
     from atlas.engine import Atlas
 
-    if boundary_limit is not None and (type(boundary_limit) not in (int, float)
-                                       or not np.isfinite(boundary_limit) or boundary_limit < 0):
-        raise ValueError("expected nonnegative finite boundary limit")
     with TemporaryDirectory() as directory:
         root = Path(directory)
         paths = {}
@@ -182,31 +229,9 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
             paths[key].write_bytes(raw)
         atlas = Atlas()
         atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=root / "index")
-        frames = []
-        cached = []
-
-        def document_rows(texts):
-            batch = tuple(frame(tokenizer, text) for text in texts)
-            frames.extend(batch)
-            if sum(len(ids) for ids, _ in frames) > 2900:
-                raise ValueError("panel exceeds corpus cap")
-            pooled, content = independent(batch if framed else texts, False)
-            cached.extend(content)
-            return pooled
-
-        bank = SourceMap(prepare(atlas, root / "index", data, document_rows))
-        pointers = _embedding_pointers(bank._binding)
-        records, positions = zip(*frames)
-        views, errors = capture(records, positions)
-        if boundary_limit is not None:
-            drift = boundary_drift(views)
-            if max(drift) > boundary_limit:
-                raise RuntimeError(f"boundary drift {drift} exceeds {boundary_limit}")
-        for arm in (*views, cached):
-            if len(arm) != len(pointers) or any(
-                    row.shape != (len(pos), 4096) for row, pos in zip(arm, positions, strict=True)):
-                raise ValueError("inconsistent document content alignment")
-        search = LocalSearch(bank, data)
+        bank, search, pointers, views, cached, errors, drift = acquire(
+            atlas, root / "index", data, tokenizer, independent, capture,
+            framed=framed, boundary_limit=boundary_limit)
         results = {3: [], 4: []}
         traces = {cap: [] if boundary_limit is not None else None for cap in results}
         for question in questions:
