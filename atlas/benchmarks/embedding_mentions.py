@@ -123,6 +123,16 @@ class MentionIndex:
         self.links = compile_mentions(bank.pointers, data)
         bank.rank._binding.validate()
 
+    @classmethod
+    def from_compiled(cls, bank, links):
+        """Bind precomputed links in the exact pointer order supplied by the caller."""
+        bank.rank._binding.validate()
+        if links.shape != (len(bank.pointers), len(bank.pointers)):
+            raise ValueError("inconsistent link shape")
+        obj = cls.__new__(cls)
+        obj.bank, obj.links = bank, links
+        return obj
+
     @property
     def nbytes(self):
         return sum(a.nbytes for a in (self.links.data, self.links.indices, self.links.indptr))

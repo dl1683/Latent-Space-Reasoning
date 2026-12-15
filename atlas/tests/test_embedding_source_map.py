@@ -1,0 +1,52 @@
+import numpy as np
+import pytest
+
+from atlas.benchmarks.embedding_source_map import BinaryRows, SourceMap, prepare, rotate
+from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.engine import Atlas
+
+
+def test_packed_lookup_matches_unpacked_sign_dot_product():
+    rng = np.random.default_rng(4)
+    rows = rng.normal(size=(301, 4096)).astype(np.float32)
+    q = rows[-1].copy()
+    bank = BinaryRows(rows)
+    rotated = rotate(rows, bank.signs)
+    np.testing.assert_allclose(np.linalg.norm(rotated, axis=1), np.linalg.norm(rows, axis=1), rtol=1e-5)
+    expected = np.where(rotated >= 0, 1., -1.) @ rotate(q, bank.signs)
+    np.testing.assert_allclose(bank.scores(q), expected, rtol=1e-5, atol=1e-4)
+    assert bank.tensor_bytes == 301 * 512 + 4096 * 4
+
+
+def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
+    data = {str(i): f"Frost Lake {i}\nA story about Frost Lake 5.".encode() for i in range(6)}
+    paths = {s: tmp_path / s for s in data}
+    for s, raw in data.items():
+        paths[s].write_bytes(raw)
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(1).normal(size=(6, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda texts: rows))
+    ledger = OpenLedger(paths, 1, 512)
+    assert bank.read(ledger, "q", rows[0])[0][1] == data["0"]
+    assert ledger.verified == 1
+    runtime = "c" * 64
+    blob, receipt = bank.export(runtime_sha256=runtime)
+    loaded = Atlas.load(directory, atlas.encoder)
+    restored = SourceMap.restore(loaded, directory, blob, receipt=receipt, runtime_sha256=runtime)
+    assert restored.nbytes == bank.nbytes
+    assert restored.rank(rows[0]) == bank.rank(rows[0])
+    assert restored.expand(restored.rank(rows[0])) == bank.expand(bank.rank(rows[0]))
+    assert restored.read(OpenLedger(paths, 1, 512), "q", rows[0])[0][1] == data["0"]
+    with pytest.raises(ValueError, match="receipt"):
+        SourceMap.restore(loaded, directory, blob + b"!", receipt=receipt, runtime_sha256=runtime)
+    with pytest.raises(ValueError, match="receipt"):
+        SourceMap.restore(loaded, directory, blob, receipt=receipt, runtime_sha256="a" * 64)
+    with pytest.raises(ValueError):
+        bank.rank(np.full(4096, np.nan))
+    atlas.maintain(add_or_edit_sources=[("0", b"changed")], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        bank.rank(rows[0])
+    with pytest.raises(RuntimeError, match="generation"):
+        restored.rank(rows[0])
