@@ -295,6 +295,26 @@ class MapSession:
         """With search_only, preserve the search order and bypass all dense scoring."""
         return self._plan(question, max_calls, max_bytes, search_only)[0]
 
+    def plan_with_overview(self, question, view, *, limit=8, max_calls=8, max_bytes=3072):
+        """Return the unchanged request and a private regional guide using one encoding."""
+        if view._regions._bank is not self._bank:
+            raise ValueError("expected region terms from this map")
+        request, vector = self._plan(question, max_calls, max_bytes, False)
+        guide = view.describe(question, vector, limit=limit)
+        planned = {row["read"]: self._bank._source_pos[row["pointer"]["source_id"]]
+                   for row in request.describe()["candidates"] if row["read"] is not None}
+        outside = set(planned)
+        for row in guide["regions"]:
+            i = row["region"]
+            group = view._regions._groups[i]
+            row["planned_reads"] = [k for k, pos in planned.items() if pos in group]
+            outside.difference_update(row["planned_reads"])
+            row["example"] = self._bank.pointers[group[0]].to_dict()
+            row["terms"] = [term for term, _ in view._regions._cues[i]]
+        guide["outside_reads"] = sorted(outside)
+        self._bank._binding.validate()
+        return request, guide
+
     def record_after_two(self, question, ledger, *, stop=None, linked_second=False):
         """Experimental protected third-source promotion with one query encoding."""
         from atlas.benchmarks.embedding_two_leads import after_two, linked_order

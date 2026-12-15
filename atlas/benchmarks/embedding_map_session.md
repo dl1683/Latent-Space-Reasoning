@@ -1017,8 +1017,56 @@ Union gained 39 and lost 5 vs dense on region membership. Filtering
 still gained one and lost 13 vs the unrestricted top 16 (403/560).
 CosQA membership was 158/160 for dense, union and wrong_presence.
 The controls influenced the choice of default. This measures source
-availability, leaving the usefulness of shared cues and any effect on
-verified reads untested. The 8B vectors were encoded independently.
+availability. The 8B vectors were encoded independently.
+
+### Inspect gaps without narrowing search
+
+```python
+request, guide = session.plan_with_overview(question, view, limit=8,
+                                            max_calls=4, max_bytes=2048)
+plan = request.describe()
+unrepresented = [r for r in guide["regions"] if not r["planned_reads"]]
+outside = [r for r in plan["candidates"] if r["read"] in guide["outside_reads"]]
+```
+
+Reuse a fitted RegionTerms view from the same bank across questions.
+The guide and normal request share a single query encoding. Read numbers
+refer to scheduled calls before early stopping or replanning. Each example
+is a pointer near its region center, possibly unrelated to the question.
+Opening it consumes budget. Neither list implies that evidence is missing.
+
+### Should shared terms override the fourth read?
+
+The [offline replay](embedding_region_reads.py) compares the unpaired
+heading rule above with two alternatives on the same 560 TRAIN questions.
+All use fresh four-call, 2048-byte ledgers with identical first three reads.
+Take the top two regions and up to six shared non-query terms. Sum IDF
+once per matching term in each candidate span using the resident index.
+Consider the heading choice first, then affordable openings from unseen
+sources in the dense top 16. Keep the heading choice on ties or no signal.
+Shifted moves the second region 16 places modulo 32, skipping the first
+region on collision. This control changes how often the rule fires.
+
+```python
+from atlas.benchmarks.embedding_region_reads import RegionReplay
+from atlas.benchmarks.embedding_hybrid_controls import assess
+
+replay = RegionReplay(view, associations)
+rows = [replay.compare(session.plan(q, max_calls=4, max_bytes=2048), v, paths)
+        for q, v in zip(questions[:560], vectors[:560], strict=True)]
+totals, scores = assess(labels[:560], rows, changed, prefix=4)
+```
+
+| Fourth choice | Changes | Complete | Wins/losses vs heading | No direct /380 | Bytes | Bytes outside labeled sources |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Heading | 0 | 405 | 0/0 | 302 | 820047 | 336828 |
+| Shared | 392 | 359 | 2/48 | 288 | 863987 | 405355 |
+| Shifted | 254 | 376 | 2/31 | 290 | 855176 | 387191 |
+
+Reject this override. It lost 46 complete sets net and spent 68527
+additional bytes on unrelated sources. Shared also lost 23 and gained
+six against shifted. The overview remains advisory. This result concerns
+one lexical promotion rule and leaves joint token-state effects open.
 
 ## Survey the whole collection before choosing a search
 
