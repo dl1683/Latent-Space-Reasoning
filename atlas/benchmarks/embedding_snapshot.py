@@ -119,12 +119,17 @@ class EmbeddingWriter:
 
 
 class EmbeddingRanker:
-    def __init__(self, binding, pointers, center, rows):
+    def __init__(self, binding, pointers, center, rows, *, follow=None):
         self._binding = binding
         self._pointers = pointers
         self._center = center
         self._rows = rows
         self.tensor_bytes = center.nbytes + (rows.tensor_bytes if isinstance(rows, PackedEmbeddings) else rows.nbytes)
+        self._follow = None
+        if follow is not None:
+            shared = PackedEmbeddings.from_packed(follow, rows.basis)
+            self._follow = EmbeddingRanker(binding, pointers, center, shared)
+            self.tensor_bytes += follow.codes.nbytes + follow.scales.nbytes
         binding.validate()
 
     def _select(self, scores, k, exclude=None):
@@ -243,10 +248,11 @@ class EmbeddingRanker:
                 validate()
                 vector = encode_query(text)
                 validate()
-                return self.plan(vector, max_opens=ledger.max_calls - ledger.calls,
-                                 max_bytes=ledger.max_bytes - ledger.bytes_read,
-                                 discount=discount, candidate_limit=candidate_limit,
-                                 exclude=tuple(p for p, _ in opened))
+                planner = self._follow if opened and self._follow is not None else self
+                return planner.plan(vector, max_opens=ledger.max_calls - ledger.calls,
+                                    max_bytes=ledger.max_bytes - ledger.bytes_read,
+                                    discount=discount, candidate_limit=candidate_limit,
+                                    exclude=tuple(p for p, _ in opened))
 
             def initial(text):
                 order = propose(text)
@@ -356,6 +362,9 @@ class EmbeddingRanker:
             tensors.update(codes=self._rows.documents.codes, scales=self._rows.documents.scales)
             if self._rows.basis is not None:
                 tensors.update(basis=self._rows.basis.codes, basis_scales=self._rows.basis.scales)
+            if self._follow is not None:
+                follow = self._follow._rows.documents
+                tensors.update(follow_codes=follow.codes, follow_scales=follow.scales)
         else:
             tensors["rows"] = self._rows
         blob = save({name: t.contiguous() for name, t in tensors.items()})
@@ -481,7 +490,8 @@ def decode(binding, pointers, blob, receipt, runtime):
     tensors = load(blob)
     layout = set(tensors) - {"ids", "center"}
     if not {"ids", "center"} <= tensors.keys() or layout not in (
-            {"rows"}, {"codes", "scales"}, {"codes", "scales", "basis", "basis_scales"}):
+            {"rows"}, {"codes", "scales"}, {"codes", "scales", "basis", "basis_scales"},
+            {"codes", "scales", "basis", "basis_scales", "follow_codes", "follow_scales"}):
         raise ValueError("invalid embedding layout")
     ids, center = tensors["ids"], tensors["center"]
     n, width = len(pointers), center.numel()
@@ -496,6 +506,7 @@ def decode(binding, pointers, blob, receipt, runtime):
             raise ValueError("invalid packed embedding factors")
         return _PackedRows(codes, scales)
 
+    follow = None
     if "rows" in tensors:
         rows = tensors["rows"]
         if rows.dtype != torch.float32 or rows.shape != (n, width) or not torch.isfinite(rows).all():
@@ -508,5 +519,7 @@ def decode(binding, pointers, blob, receipt, runtime):
             if not 1 <= rank <= min(n, width):
                 raise ValueError("invalid packed projection rank")
             basis = unpack("basis", "basis_scales", rank, width)
+            if "follow_codes" in tensors:
+                follow = unpack("follow_codes", "follow_scales", n, rank)
         rows = PackedEmbeddings.from_packed(unpack("codes", "scales", n, rank), basis)
-    return EmbeddingRanker(binding, pointers, center, rows)
+    return EmbeddingRanker(binding, pointers, center, rows, follow=follow)

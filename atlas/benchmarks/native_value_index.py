@@ -222,14 +222,25 @@ class PackedEmbeddings:
     normalization. The ranker needs no training examples or query history.
     """
 
+    @staticmethod
+    def _fit_basis(rows, rank):
+        if type(rank) is not int or not 1 <= rank <= min(rows.shape):
+            raise ValueError("projection rank must fit the document matrix")
+        return torch.linalg.svd(rows, full_matrices=False)[2][:rank]
+
+    @classmethod
+    @torch.no_grad()
+    def shared(cls, joint, centered, rank):
+        """Fit once on centered rows and project both views before rounding."""
+        basis = cls._fit_basis(centered, rank)
+        primary = cls.from_packed(_PackedRows.pack(joint @ basis.T), _PackedRows.pack(basis))
+        return primary, _PackedRows.pack(centered @ basis.T)
+
     @torch.no_grad()
     def __init__(self, rows, projection_rank=None):
         self.basis = None
         if projection_rank is not None:
-            if type(projection_rank) is not int or not 1 <= projection_rank <= min(rows.shape):
-                raise ValueError("projection rank must fit the document matrix")
-            _, _, right = torch.linalg.svd(rows, full_matrices=False)
-            basis = right[:projection_rank]
+            basis = self._fit_basis(rows, projection_rank)
             rows = rows @ basis.T
             self.basis = _PackedRows.pack(basis)
         self.documents = _PackedRows.pack(rows)

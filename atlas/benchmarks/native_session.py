@@ -245,8 +245,25 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     Bind navigate to the same snapshot with bind_navigation. Verify returned
     candidates before using them. Rebind both after edits. Modes are unit
     cosine ("raw"), mean subtraction after unit normalization ("centered")
-    and added incoming phrase context ("joint"). Only the chosen table is
-    retained. Query inputs are single vectors. No encoder runs at lookup.
+    and added incoming phrase context ("joint"). Query inputs are single
+    vectors. No encoder runs at lookup.
+
+    Experimental mode="joint_then_centered" requires int8=True and a
+    projection_rank. It fits one basis on centered spans. Discovery uses
+    joint rows. Only an explicit evidence_reader refinement uses the extra
+    centered rows (projection_rank + 4 bytes per span). Include the mode
+    and both prompt conventions in the trusted runtime digest. For example::
+
+        from atlas.benchmarks.verified_opens import follow_prompt
+
+        rank = bind_embeddings(atlas, directory, sources, encode_documents,
+                               mode="joint_then_centered", int8=True, projection_rank=512)
+        read = rank.evidence_reader(encode_query, candidate_limit=128)
+        def refine(question, opened):
+            return follow_prompt(question, opened[0][1])
+
+        pairs = read(question, ledger, refine=refine, interleave=True)
+
     To reuse unchanged span embeddings across edits, use EmbeddingWriter
     from atlas.benchmarks.embedding_snapshot with the same frozen encoder.
 
@@ -278,11 +295,14 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     from atlas.benchmarks.embedding_snapshot import EmbeddingRanker, unit
     from atlas.benchmarks.native_value_index import PackedEmbeddings, ValueIndex
 
-    if mode not in ("raw", "centered", "joint"):
+    if mode not in ("raw", "centered", "joint", "joint_then_centered"):
         raise ValueError("unknown embedding mode")
+    paired = mode == "joint_then_centered"
+    if paired and (int8 is not True or projection_rank is None):
+        raise ValueError("joint_then_centered requires int8 and projection_rank")
     if type(int8) is not bool or (projection_rank is not None and not int8):
         raise ValueError("projection requires int8=True")
-    binding, checked, graph = _ranking_sources(atlas, index_dir, sources, False, mode == "joint")
+    binding, checked, graph = _ranking_sources(atlas, index_dir, sources, False, paired or mode == "joint")
     pointers = _embedding_pointers(binding)
 
     spans = tuple(checked[p.source_id][p.byte_start:p.byte_end].decode() for p in pointers)
@@ -298,6 +318,9 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
         table = ValueIndex.from_centered(pointers, rows, torch.zeros(width, dtype=torch.float32))
     else:
         table = ValueIndex(pointers, rows)
+        if paired:
+            primary, follow = PackedEmbeddings.shared(table.joint(graph).rows, table.rows, projection_rank)
+            return EmbeddingRanker(binding, pointers, table.center, primary, follow=follow)
         if graph is not None:
             table = table.joint(graph)
     retained = PackedEmbeddings(table.rows, projection_rank) if int8 else table.rows

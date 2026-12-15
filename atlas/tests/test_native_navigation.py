@@ -362,6 +362,50 @@ def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, 
         session.restore_embeddings(atlas, tmp_path, blob, receipt=receipt, runtime_sha256=runtime)
 
 
+def test_shared_projection_changes_only_verified_refinements(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import torch
+    from safetensors.torch import load, save
+    from atlas.benchmarks.embedding_snapshot import _receipt
+    from atlas.benchmarks.native_session import bind_embeddings, restore_embeddings
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    data = {"a": b"bay harbor", "b": b"bay harbor west", "c": b"town", "d": b"field"}
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    encode = Mock(return_value=torch.eye(4))
+    options = dict(mode="joint_then_centered", int8=True)
+    with pytest.raises(ValueError, match="projection_rank"):
+        bind_embeddings(atlas, directory, data, encode, **options)
+    fit = Mock(wraps=torch.linalg.svd)
+    monkeypatch.setattr(torch.linalg, "svd", fit)
+    rank = bind_embeddings(atlas, directory, data, encode, projection_rank=4, **options)
+    encode.assert_called_once()
+    runtime = "b" * 64
+    blob, receipt = rank.export(runtime_sha256=runtime)
+    restored = restore_embeddings(atlas, directory, blob, receipt=receipt, runtime_sha256=runtime)
+    fit.assert_called_once()
+    assert rank.tensor_bytes == restored.tensor_bytes == 4 * 4 + 3 * 4 * (4 + 4)
+    query = [1., 0., .2, 0.]
+    for arm in (rank, restored):
+        read = arm.evidence_reader(lambda _: query)
+        fixed = read("q", OpenLedger(paths, 2, 50))
+        refined = read("q", OpenLedger(paths, 2, 50), refine=lambda q, opened: q, interleave=True)
+        assert [p.source_id for p, _ in fixed] == ["a", "b"]
+        assert [p.source_id for p, _ in refined] == ["a", "c"]
+
+    tensors = load(blob)
+    tensors["follow_scales"][0] = 0
+    malformed = save(tensors)
+    with pytest.raises(ValueError, match="packed embedding"):
+        restore_embeddings(atlas, directory, malformed, runtime_sha256=runtime,
+                           receipt=_receipt(malformed, rank._binding.digest, runtime))
+
+
 def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_path):
     import torch
     from atlas.benchmarks.native_session import bind_embeddings
