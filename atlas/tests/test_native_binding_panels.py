@@ -1,6 +1,10 @@
-from collections import Counter
+from collections import Counter, defaultdict
 
-from atlas.benchmarks.native_binding_panels import _articles, _assignments
+import pytest
+
+from atlas.benchmarks.native_binding_panels import (
+    _articles, _assignments, crossed_binding_orders, score_binding_orders,
+)
 from atlas.engine import Atlas
 
 
@@ -48,3 +52,48 @@ def test_binding_changes_line_order_without_changing_any_target_or_candidate():
             assert sorted(Counter(answers[row * 6:row * 6 + 6]).values()) == [2, 2, 2]
         for column in range(6):
             assert len(set(answers[column::6])) == 3
+
+
+def test_crossed_orders_remove_the_shared_rotation_cue():
+    articles = {str(i): f"Title {i}\nBody {i}".encode() for i in range(40)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(articles.items()))
+    pointers = tuple(atlas.snapshot.pointers)
+    desks = ("Delta", "Elm", "Flint")
+    original = list(_assignments(articles, pointers, desks, "XYZ", reorder=False, temperature=.1, weight=1.))
+    worlds = crossed_binding_orders(original)
+    assert len(worlds) == 162
+    positions = {articles[p.source_id].decode().splitlines()[0]: i for i, p in enumerate(pointers)}
+    questions = [dict(targets=[], picks=dict(linked=[], named=[], abstain=[])) for _ in desks]
+    masked = [defaultdict(Counter) for _ in range(3)]
+    for docs, plan in worlds:
+        first, last = docs[0].splitlines(), docs[-1].splitlines()
+        rotation = desks.index(first[0].split()[0])
+        codes = tuple(s[-2] for s in first)
+        titles = tuple(s.split("«")[1].split("»")[0] for s in last)
+        for record, desk, ((p,), _) in zip(questions, desks, plan.labels.values(), strict=True):
+            key = next(s for s in first if s.startswith(desk))[-2]
+            target = pointers.index(p)
+            record["targets"].append(target)
+            named = next(i for i, s in enumerate(last) if s.startswith(f"Code {key} "))
+            record["picks"]["named"].append(positions[titles[named]])
+            record["picks"]["linked"].append(positions[titles[("XYZ".index(key) + rotation) % 3]])
+            record["picks"]["abstain"].append(None)
+            masked[0][desk, docs[0], titles][target] += 1
+            masked[1][desk, codes, docs[-1]][target] += 1
+            masked[2][docs[0], docs[-1]][target] += 1
+    # Best possible lookup from each partial observation, even with all labels.
+    for groups in masked:
+        assert sum(max(counts.values()) for counts in groups.values()) == 162
+    report = dict(grid=(9, 18), questions=questions)
+    arms = score_binding_orders(report)["arms"]
+    assert arms["named"]["all_orders_correct"] == 54
+    assert arms["abstain"]["all_orders_correct"] == 0
+    assert arms["linked"]["canonical_correct"] == arms["linked"]["lost_on_reorder"] == 54
+    for q in questions:
+        for i, target in enumerate(q["targets"]):
+            if (i // 18 % 3, i % 3) in ((0, 0), (1, 2)):
+                assert q["picks"]["linked"][i] == target
+    questions[0]["targets"][1] = -1
+    with pytest.raises(ValueError, match="changed the target"):
+        score_binding_orders(report)

@@ -92,3 +92,63 @@ def binding_panels(reader, path, *, temperature, weight, capacity=8160, max_corp
         if offset:
             result.append(list(make(pool, reorder=True)))
     return tuple(result)
+
+
+def crossed_binding_orders(transfer):
+    """Expand the canonical 3×6 transfer grid into one 9×18 evaluation grid.
+
+    Independently rotate desk and directory lines. The first list can no
+    longer reveal the order of the second. Pass the returned worlds to
+    check_binding_transfer with grid=(9, 18). Use only for evaluation.
+    """
+    if len(transfer) != 18:
+        raise ValueError("expected the complete 3 by 6 transfer grid")
+
+    def rotate(text, shift):
+        lines = text.split("\n")
+        if len(lines) != 3 or len(set(lines)) != 3:
+            raise ValueError("expected three distinct assignment lines")
+        return "\n".join(lines[shift:] + lines[:shift])
+
+    worlds = []
+    for row in range(3):
+        for first in range(3):
+            for docs, plan in transfer[6 * row:6 * (row + 1)]:
+                for last in range(3):
+                    worlds.append(([rotate(docs[0], first), *docs[1:-1], rotate(docs[-1], last)], plan))
+    return worlds
+
+
+def score_binding_orders(report):
+    """Count robust answers by semantic case, never as 486 independent samples.
+
+    Input must be the check_binding_transfer report on crossed_binding_orders.
+    Each of the 54 question/assignment pairs contributes one observation per
+    arm. An abstention on any order prevents all_orders_correct.
+    """
+    if tuple(report["grid"]) != (9, 18) or len(report["questions"]) != 3:
+        raise ValueError("expected three questions over crossed binding orders")
+    arms = report["questions"][0]["picks"].keys()
+    counts = {arm: dict(canonical_correct=0, all_orders_correct=0, changed_pick=0,
+                        lost_on_reorder=0, recovered_on_reorder=0) for arm in arms}
+    for q in report["questions"]:
+        if (q["picks"].keys() != arms or len(q["targets"]) != 162
+                or any(len(row) != 162 for row in q["picks"].values())):
+            raise ValueError("incomplete crossed predictions")
+        for row in range(3):
+            for col in range(6):
+                ids = [(3 * row + first) * 18 + 3 * col + last for first in range(3) for last in range(3)]
+                target = q["targets"][ids[0]]
+                if target is None or any(q["targets"][i] != target for i in ids):
+                    raise ValueError("reordering changed the target")
+                for arm, picks in q["picks"].items():
+                    values = [picks[i] for i in ids]
+                    canonical = values[0] == target
+                    correct = values.count(target)
+                    summary = counts[arm]
+                    summary["canonical_correct"] += int(canonical)
+                    summary["all_orders_correct"] += int(correct == 9)
+                    summary["changed_pick"] += int(len(set(values)) > 1)
+                    summary["lost_on_reorder"] += int(canonical and correct < 9)
+                    summary["recovered_on_reorder"] += int(not canonical and correct > 0)
+    return dict(cases=54, orders_per_case=9, arms=counts)
