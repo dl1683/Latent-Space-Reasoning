@@ -1129,6 +1129,58 @@ additional bytes on unrelated sources. Shared also lost 23 and gained
 six against shifted. The overview remains advisory. This result concerns
 one lexical promotion rule and leaves joint token-state effects open.
 
+### Should a harness continue past four reads?
+
+One [allocation diagnostic](embedding_region_budget.py) on the same 560
+prose TRAIN questions. Keep each hybrid plan intact. Within each group
+of equal planned call count above four, extend a quarter or half of the
+questions (round down). All others stop after four. The table averages
+uniform tie breaks analytically, so complete sets can be fractional.
+This requires a batch of questions. It is not an online stopping rule.
+
+```python
+from atlas.benchmarks.embedding_region_budget import assess_extensions, span_signal
+
+plans, traces, flags = [], [], []
+for q in questions[:560]:
+    req, guide = session.plan_with_overview(q, view, max_calls=8, max_bytes=3072)
+    plans.append((req.describe(), guide))
+    flags.append(span_signal(req, associations))
+    _, trace = req.record(OpenLedger(paths, 8, 3072))
+    traces.append(trace.opened)
+for fraction in (.25, .5):
+    print(assess_extensions(plans, traces, labels[:560], changed,
+                            fraction=fraction, span_flags=flags))
+```
+
+Links counts later reads with heading expansion or link votes. Region
+gap sums inverse region frequencies of distinct query terms seen in
+top-eight regions first scheduled after four and absent from the
+top-eight regions scheduled earlier. Span gap flags a new query term
+in the actual indexed later spans. The two tie breaks were added after
+seeing the first comparison. They rank by links first.
+
+| Continue by | Complete at 2725 calls | Bytes | Complete at 3216 calls | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Random | 417.93 | 1034608 | 433.99 | 1178173 |
+| Map and search agreement | 419.47 | 1028852 | 442.74 | 1171505 |
+| Fifth / first score | 426.00 | 1037712 | 442.00 | 1177976 |
+| Highest new region score | 425.00 | 1038980 | 442.14 | 1184191 |
+| Region gap | 429.22 | 1034917 | 441.51 | 1178380 |
+| Span gap | 428.65 | 1051703 | 450.98 | 1203302 |
+| Links | 433.71 | 1051665 | 444.84 | 1189822 |
+| Links then region gap | 440.62 | 1053745 | 453.69 | 1192041 |
+| Links then span gap | 434.80 | 1055483 | 456.37 | 1209854 |
+
+Four reads alone completed 402 sets in 2238 calls. Full plans completed
+466 in 4197 calls. At the smaller allocation, breaking link ties with
+the region gap gained 6.91 expected sets over links alone. On questions
+without direct links between supports, the corresponding incremental
+completions over four reads were 12.05 vs 5.10 under the global quota.
+At the larger allocation the simpler span tie break won. This exploratory
+comparison uses independently encoded 8B vectors. Server defaults stay
+unchanged. It does not establish any joint encoding benefit.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each
