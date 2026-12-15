@@ -54,13 +54,18 @@ def evaluate(rows, links, questions, gold, *, limits=(2, 8), permutations=0):
     return results, totals
 
 
-def replay(wiki, musique, docs, queries, *, permutations=100):
+def pooled(wiki, musique, docs, queries):
     """Use the six consecutive 80-question groups with the original span cache."""
     panels = _training_panels(wiki, musique, tuple(range(0, 480, 80)), candidate_count=4096)
     data = {key: raw for group, _, _ in panels for key, raw in group.items()}
     cases = [case for _, group, _ in panels for case in group]
     if len(data) != 4800 or len(cases) != 480:
         raise ValueError("unexpected panel size")
+    return prepare_corpus(data, cases, docs, queries)
+
+
+def prepare_corpus(data, cases, docs, queries):
+    """Pool each source's normalized span vectors and align whole-source evidence."""
     with TemporaryDirectory() as tmp:
         atlas = Atlas()
         atlas.maintain(add_or_edit_sources=sorted(data.items()), persist_dir=Path(tmp))
@@ -69,4 +74,9 @@ def replay(wiki, musique, docs, queries, *, permutations=100):
         targets = [{positions[key] for key in target} for _, target in cases]
         vectors = np.stack([queries(q) for q, _ in cases])
         binding.validate()
-        return evaluate(rows, links, vectors, targets, permutations=permutations)
+        return [data[p.source_id] for p in heads], rows, links, vectors, targets
+
+
+def replay(wiki, musique, docs, queries, *, permutations=100):
+    _, rows, links, vectors, targets = pooled(wiki, musique, docs, queries)
+    return evaluate(rows, links, vectors, targets, permutations=permutations)

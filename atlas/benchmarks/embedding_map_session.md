@@ -2340,3 +2340,53 @@ a comparison at eight slots. Nearest neighbors alone are a poor default
 here. These counts concern shortlist coverage on reused training data.
 They measure neither verified opens nor an advantage from joint encoding.
 The frozen multimodal comparison uses separate data and policies.
+
+#### Can compact pair embeddings improve verified retrieval?
+
+[PairRows](embedding_pair_rows.py) builds a virtual row for each linked
+pair of unit passage embeddings u and v. Its score is
+`(q·u + q·v) / ||u+v||`. Store only the endpoint indices and reciprocal
+norm. The 1,011 pairs in the pooled 2Wiki corpus add 12,132 array bytes
+on top of the original dense map. The 101 MuSiQue pairs add 1,212.
+No query or label enters that build.
+
+Use the preceding public TRAIN inputs with `replay(wiki, musique, docs,
+queries, matched=True)` and `transfer(musique, docs, queries)`. MuSiQue
+uses the previously studied 80-question development slice of TRAIN
+with 1,294 passages. Read whole redacted sources on disk and verify each
+SHA-256. Question ranks by cosine with limits of 2 calls and 1,024 bytes
+or 8 calls and 4,096 bytes. For every other policy additionally cap bytes
+at what Question actually spent on that question. Skip oversized records.
+Charge the same first affordable question lead to each arm.
+
+Mentions prefers links incident to that lead. Pairs raises each
+passage score to the maximum of its own and all incident pair scores.
+Endpoint uses the higher individual question score on each edge instead.
+Both consider the entire graph and break ties by question order.
+Shuffled permutes the second endpoint of the upper triangle once
+(seed 27) before computing pair scores. This preserves endpoint counts
+but can produce self links or duplicate edges.
+
+| Corpus | Arm | Complete at 2 | Complete at 8 | Wins/losses vs Question at 8 | Verified opens at 8 | Bytes at 8 | Irrelevant at 8 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2Wiki (480) | Question | 151 | 308 | — | 3,789 | 1,350,891 | 2,892 |
+| | Mentions | 146 | 351 | 49/6 | 3,747 | 1,324,539 | 2,754 |
+| | Pairs | 148 | 378 | 84/14 | 3,678 | 1,300,918 | 2,647 |
+| | Endpoint | 146 | 388 | 90/10 | 3,701 | 1,305,607 | 2,663 |
+| | Shuffled | 145 | 285 | 3/26 | 3,663 | 1,289,524 | 2,804 |
+| MuSiQue (80) | Question | 22 | 57 | — | 619 | 268,007 | 477 |
+| | Mentions | 24 | 60 | 3/0 | 618 | 267,167 | 473 |
+| | Pairs | 24 | 55 | 4/6 | 603 | 260,736 | 463 |
+| | Endpoint | 24 | 56 | 3/4 | 613 | 262,408 | 472 |
+| | Shuffled | 22 | 52 | 0/5 | 599 | 261,107 | 467 |
+
+These comparisons are exploratory. After seeing 393 complete sets for
+Pairs vs 308 for Question on 2Wiki at the common eight-call cap, we
+added Endpoint and imposed the tighter per-question byte control.
+Pairs had spent 1,456,877 bytes in that initial run. At matched budgets
+Pairs wins 8 and loses 18 against Endpoint on 2Wiki at eight. The gain
+over Question fails to transfer to MuSiQue. At two calls the full
+support sets fit the original caps for just 235/480 and 50/80 cases.
+Keep the explicit link baselines in future comparisons. These results
+do not justify replacing ordinary search or establish an advantage
+from contextualizing the encoder.
