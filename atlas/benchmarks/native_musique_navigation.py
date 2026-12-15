@@ -696,12 +696,21 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                               complete=sum(map(len, hits)),
                               disjoint_complete=sum(len(h & z) for h, z in zip(hits, disjoint)))
     stats, successes, disjoint_hits, verified_hits = {}, {}, {}, {}
+    # A successful keyword seed elsewhere does not imply that every
+    # required source shares words with the question. Exclude altered
+    # supports from this diagnostic only, never from the main scores.
+    gap = np.array([bool(zero) and not (support & changed)
+                    for zero, (_, support) in zip(disjoint, cases, strict=True)], dtype=bool)
+    gap_results = {}
     for arm, rows in results.items():
         counts, full = Counter(), []
+        missing_only = 0
         for i, ((intervals, size, calls), (_, support), zero) in enumerate(zip(rows, cases, disjoint, strict=True)):
             touched = support.intersection(intervals)
             complete = verified(intervals, support)
             full.append(complete == support)
+            if gap[i] and support != complete and support - complete <= zero:
+                missing_only += 1
             if pools is not None:
                 outside = complete - reachable["entire_order"][i]
                 counts.update(beyond_order=len(outside), disjoint_beyond_order=len(outside & zero),
@@ -727,6 +736,8 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                           disjoint_complete=len(complete & zero))
         stats[arm] = dict(counts)
         successes[arm] = np.array(full)
+        gap_results[arm] = dict(complete=int((successes[arm] & gap).sum()),
+                                missing_only_disjoint=missing_only)
     for arm, full in successes.items():
         for ref in (*_follow_refs(arm), "bm25", "local", "local_linked", "paired", "two_pass", "atlas",
                     "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
@@ -742,6 +753,16 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
             stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
     extra = {} if first_hops is None else dict(remaining_disjoint=sum(
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
+    if "two_pass" in successes and first_hops is None:
+        blind = successes["two_pass"]
+        for arm, full in successes.items():
+            gap_results[arm].update(wins=int((gap & full & ~blind).sum()),
+                                    losses=int((gap & blind & ~full).sum()))
+        extra["disjoint_questions"] = dict(
+            questions=int(gap.sum()), changed_excluded=sum(bool(s & changed) for _, s in cases),
+            with_bm25_read=(sum(bool(in_gap and row[2]) for in_gap, row in zip(gap, results["bm25"], strict=True))
+                            if "bm25" in results else None),
+            arms=gap_results)
     if "matched_pause" in successes:
         # Intersect outcomes on each question. A feedback gain in both
         # slot-on and slot-off may simply be better generic query encoding.

@@ -266,6 +266,27 @@ def test_latent_evidence_without_lexical_overlap_or_a_follow_index(tmp_path):
     assert unused.rejected == 1
 
 
+def test_disjoint_question_rescues_require_all_sources_and_keep_the_main_denominator():
+    from atlas.benchmarks.native_musique_navigation import _grade
+
+    data = {"a": b"harbor", "b": b"tram", "c": b"closed", "d": b"harbor terminal"}
+    cases = [("harbor", {"a", "b"})] * 3 + [("harbor", {"a", "c"}), ("harbor", {"a", "d"})]
+
+    def read(names):
+        return {n: [(0, len(data[n]))] for n in names}, sum(len(data[n]) for n in names), len(names)
+
+    results = dict(two_pass=list(map(read, ("a", "ab", "", "a", "a"))),
+                   bm25=[read("a")] * 5,
+                   matched=list(map(read, ("ab", "b", "a", "ac", "ad"))))
+    report = _grade(results, data, cases, {"c"})
+    gap = report["disjoint_questions"]
+    assert report["questions"] == 5 and report["arms"]["matched"]["all_complete"] == 2
+    assert gap["questions"] == gap["with_bm25_read"] == 3
+    assert gap["changed_excluded"] == 1
+    assert gap["arms"]["two_pass"]["missing_only_disjoint"] == 1
+    assert gap["arms"]["matched"] == dict(complete=1, missing_only_disjoint=1, wins=1, losses=1)
+
+
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
             "two": b"Historic waterfront path leads to the harbor terminal.",
