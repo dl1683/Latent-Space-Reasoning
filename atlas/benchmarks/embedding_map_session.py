@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix
 from atlas.benchmarks.embedding_map_preview import Preview
 from atlas.benchmarks.embedding_mentions import MentionIndex
 from atlas.benchmarks.embedding_snapshot import _receipt
-from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex, span_stats
 from atlas.benchmarks.native_session import _embedding_pointers
 
 
@@ -20,14 +20,27 @@ _SEARCH_HEADER = b"atlas-local-search-v1\0"
 class LocalSearch:
     """Build the two-pass and heading companion once, using only active spans."""
 
-    def __init__(self, bank, sources):
+    def __init__(self, bank, sources, *, retain_stats=False):
+        if type(retain_stats) is not bool:
+            raise TypeError("expected boolean retain_stats")
         binding = bank._binding
         binding.validate()
         if set(sources) != set(binding.pin.payload.source_obs):
             raise ValueError("expected complete active source census")
         snapshot = binding.pin.payload
         active = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
-        index = NavigationIndex(FollowIndex(active, sources))
+        self._stats = None
+        if retain_stats:
+            from atlas.benchmarks.embedding_source_update import _layout
+            from atlas.benchmarks.embedding_heading_postings import verify
+
+            pointers = _embedding_pointers(binding)
+            layout = _layout(pointers)
+            verify(sources, layout, layout, snapshot.source_obs)
+            self._stats = {p: span_stats(sources[p.source_id][p.byte_start:p.byte_end]) for p in pointers}
+            index = NavigationIndex(FollowIndex.from_stats(active, self._stats.__getitem__))
+        else:
+            index = NavigationIndex(FollowIndex(active, sources))
         self._mentions = MentionIndex(SimpleNamespace(
             pointers=index.pointers, pos={p: i for i, p in enumerate(index.pointers)},
             rank=SimpleNamespace(_binding=binding)), sources)
@@ -35,8 +48,46 @@ class LocalSearch:
         self._index = index
         binding.validate()
 
-    def export(self, *, runtime_sha256):
+    def refresh_delta(self, bank, changes):
+        """Produce a new companion for a refreshed map using changed source bytes only."""
+        from atlas.benchmarks.embedding_heading_postings import verify
+        from atlas.benchmarks.embedding_source_update import _layout
+
+        if self._stats is None:
+            raise ValueError("initialize with retain_stats=True before maintenance")
+        binding = bank._binding
+        binding.validate()
+        if self._binding.publication is not binding.publication:
+            raise ValueError("different Atlas publication")
+        pointers = _embedding_pointers(binding)
+        layout = _layout(pointers)
+        old = _layout(self._index.pointers)
+        fresh = {s for s in layout if layout[s] != old.get(s)}
+        snapshot = binding.pin.payload
+        prior = self._binding.pin.payload.source_obs
+        if set(layout) != set(snapshot.source_obs) or any(
+                snapshot.source_obs[s]["content_sha256"] != prior[s]["content_sha256"]
+                for s in layout if s not in fresh):
+            raise ValueError("inconsistent active census")
+        changes = dict(changes)
+        verify(changes, fresh, layout, snapshot.source_obs)
+        previous = {(p.source_id, p.byte_start): row for p, row in self._stats.items()}
+        stats = {p: (span_stats(changes[p.source_id][p.byte_start:p.byte_end])
+                     if p.source_id in fresh else previous[p.source_id, p.byte_start]) for p in pointers}
+        active = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
+        index = NavigationIndex(FollowIndex.from_stats(active, stats.__getitem__))
+        # Whole-body mentions apply to every span of the referring source.
+        # Each destination is the opening span of the named source.
+        owners = [bank._source_pos[p.source_id] for p in pointers]
+        starts = np.asarray([i for i, p in enumerate(pointers) if p.byte_start == 0])
+        edges = bank.mentions.links[owners].tocoo()
+        links = csr_matrix((edges.data, (edges.row, starts[edges.col])), shape=(len(pointers),) * 2)
+        return self._compiled(binding, index, links, stats)
+
+    def export(self, *, runtime_sha256, include_stats=False):
         """Private term vocabulary and postings. Trust the receipt independently."""
+        if type(include_stats) is not bool:
+            raise TypeError("expected boolean include_stats")
         self._binding.validate()
         index = self._index
         if index.pointers != _embedding_pointers(self._binding):
@@ -46,11 +97,18 @@ class LocalSearch:
         if (not np.array_equal(bm.indptr, early.indptr)
                 or not np.array_equal(bm.indices, early.indices)):
             raise ValueError("inconsistent search posting order")
+        extra = {}
+        if include_stats:
+            if self._stats is None:
+                raise ValueError("no writer statistics available")
+            raw = json.dumps([self._stats[p] for p in index.pointers],
+                             ensure_ascii=False, separators=(",", ":")).encode()
+            extra["stats"] = np.frombuffer(raw, dtype=np.uint8)
         stream = BytesIO()
         np.savez_compressed(stream, vocab=np.frombuffer(vocab, dtype=np.uint8),
                             rows=bm.indptr, columns=bm.indices, weights=bm.data,
                             early=early.data, dest=index.dest, link_rows=links.indptr,
-                            targets=links.indices, links=links.data)
+                            targets=links.indices, links=links.data, **extra)
         blob = _SEARCH_HEADER + stream.getvalue()
         receipt = _receipt(blob, self._binding.digest, runtime_sha256)
         self._binding.validate()
@@ -87,9 +145,20 @@ class LocalSearch:
             lexical = matrix("weights", "columns", "rows", len(words))
             early = matrix("early", "columns", "rows", len(words))
             links = matrix("links", "targets", "link_rows", n)
+            stats = None
+            if "stats" in arrays:
+                rows = json.loads(arrays["stats"].tobytes().decode())
+                stats = dict(zip(pointers, rows, strict=True))
+        index = NavigationIndex.from_compiled(pointers, vocab, lexical, early, dest)
+        return cls._compiled(binding, index, links, stats)
+
+    @classmethod
+    def _compiled(cls, binding, index, links, stats):
+        pointers = index.pointers
         obj = cls.__new__(cls)
         obj._binding = binding
-        obj._index = NavigationIndex.from_compiled(pointers, vocab, lexical, early, dest)
+        obj._index = index
+        obj._stats = stats
         obj._mentions = MentionIndex.from_compiled(SimpleNamespace(
             pointers=pointers, pos={p: i for i, p in enumerate(pointers)},
             rank=SimpleNamespace(_binding=binding)), links)

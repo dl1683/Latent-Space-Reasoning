@@ -643,9 +643,76 @@ receipt separately from the artifact. Discard stale requests and refresh
 both artifacts after edits or withdrawals. An old file on disk is not
 erased by invalidation.
 
-For the centered map, a separate [private writer cache](embedding_source_update.md#recenter-from-retained-source-vectors)
-can refit the mean and signs without re-encoding unchanged documents.
-The search companion still requires its own rebuild after a change.
+### Refresh hybrid plans from changed files
+
+For frequent updates, retain a [centered writer cache](embedding_source_update.md#recenter-from-retained-source-vectors)
+and opt into search statistics at ingestion. These two private writer
+artifacts let a harness rebuild its hybrid session after a change without
+supplying unchanged documents to either updater.
+
+```python
+from atlas.benchmarks.embedding_source_update import SourceMapUpdater
+
+prepared = prepare(atlas, index_dir, data, encode_documents)
+bank, writer = SourceMapUpdater.centered(prepared, encode_documents, index_sources=data)
+search = LocalSearch(bank, data, retain_stats=True)
+cache, proof = writer.export_cache(runtime_sha256=runtime)
+archive, token = search.export(runtime_sha256=runtime, include_stats=True)
+```
+
+On restart restore both against the same saved generation **before**
+applying any maintenance. In an uninterrupted process start at
+`atlas.maintain`. Supply complete bytes for added or edited sources,
+and the IDs of withdrawn sources separately.
+
+```python
+atlas = Atlas.load(index_dir, atlas_encoder)
+bank, writer = SourceMapUpdater.restore_cache(
+    atlas, index_dir, encode_documents, cache, receipt=proof, runtime_sha256=runtime)
+search = LocalSearch.restore(bank, archive, receipt=token, runtime_sha256=runtime)
+
+atlas.maintain(add_or_edit_sources=list(changes.items()),
+               withdraw_sources=withdrawals, persist_dir=index_dir)
+bank, work = writer.refresh_delta(atlas, changes)
+search = search.refresh_delta(bank, changes)
+session = MapSession(bank, encode_query, search=search)
+associations = Associations(bank, search)
+```
+
+The search updater recomputes term frequencies, span weights and navigation
+from per-span counts, first positions and adjacent-term counts. It takes
+heading links from the refreshed map. A withdrawal alone takes an empty
+`changes` dictionary. The calculation still scales with corpus size.
+The stats can reveal word order and source content. Keep them in the
+private writer environment. The default search export omits them even
+if the in-memory search can refresh.
+
+Hold publication until both refreshes succeed. Keep the prior search object
+to retry a failed search refresh against the new bank. Atlas maintenance
+is separate and does not roll back automatically. Publish new receipts and
+checkpoints together and retire obsolete copies. After a crash, mismatched
+generations require recovery from a consistent checkpoint or a fresh build.
+
+### Hybrid update replay
+
+Repeat the [three centered updates](embedding_source_update.md#refit-replay-after-restart)
+with cached 8B vectors. Restore both writers before each change. Compare
+the refreshed map and search exports, including receipts, with a full
+rebuild on the same active generation. Compare the serving search archive
+again using FollowIndex and NavigationIndex from commit `24aa2f3a`.
+All three operations matched byte for byte, including the optional
+statistics when comparing against the current full build.
+
+| Operation | Span rows requested | Map refresh seconds | Search refresh seconds | Full search build seconds |
+|---|---:|---:|---:|---:|
+| Withdraw 512 | 0 | 1.24 | 1.90 | 12.94 |
+| Replace one | 2 | 1.19 | 1.85 | 12.54 |
+| Add 32 | 32 | 1.28 | 2.05 | 13.34 |
+
+The original 6606-source search archive grew from 3287670 to 4616125
+bytes with writer statistics. The separate centered writer used 112521305
+bytes. Times are local observations. They exclude Atlas maintenance,
+checkpoint operations, rebuilding Associations and live model inference.
 
 ## Replay check
 

@@ -21,7 +21,14 @@ def _destinations(streams, cross, idf, *, controls=False):
     sqrt(frequency + 1) so an isolated bigram has little support. Store the
     strongest occurrence per term per span. No labels, queries or syntax rules.
     """
-    pairs = Counter((a, b) for seq in streams for a, b in zip(seq, seq[1:]))
+    counts = [Counter(zip(seq, seq[1:])) for seq in streams]
+    return _pair_destinations(counts, cross, idf, controls=controls)
+
+
+def _pair_destinations(counts, cross, idf, *, controls=False):
+    pairs = Counter()
+    for row in counts:
+        pairs.update(row)
     totals, distinct = Counter(), Counter()
     for (a, b), count in pairs.items():
         totals[a] += count
@@ -29,12 +36,12 @@ def _destinations(streams, cross, idf, *, controls=False):
             distinct[a] += idf[b] ** 2
     strength = np.array([distinct[i] / np.sqrt(totals[i] + 1) for i in range(len(idf))])
     top = int(strength.argmax())
-    dest = sparse.lil_matrix((len(streams), len(idf)))
+    dest = sparse.lil_matrix((len(counts), len(idf)))
     if controls:
         without = sparse.lil_matrix(dest.shape)
         only = sparse.lil_matrix(dest.shape)
-    for i, seq in enumerate(streams):
-        for a, b in zip(seq, seq[1:]):
+    for i, row in enumerate(counts):
+        for a, b in row:
             if cross[b]:
                 value = strength[a] ** 2 * idf[b] / pairs[a, b]
                 dest[i, b] = max(dest[i, b], value)
@@ -49,28 +56,57 @@ def _destinations(streams, cross, idf, *, controls=False):
     return {"roles": dest.tocsr(), "drop_top": without.tocsr(), "top_only": only.tocsr()}, top
 
 
+def span_stats(span):
+    """Term counts, first positions and pair counts in span-local coordinates."""
+    words = tokenize_generic(span.decode())
+    first = {}
+    for position, word in enumerate(words, 1):
+        first.setdefault(word, position)
+    ids = {word: i for i, word in enumerate(first)}
+    seq = [ids[word] for word in words]
+    terms = [(word, count, first[word]) for word, count in Counter(words).items()]
+    pairs = [(a, b, count) for (a, b), count in Counter(zip(seq, seq[1:])).items()]
+    return terms, pairs
+
+
 class FollowIndex:
     """Private, read-only companion to NativeSession. Call via session.follow."""
 
     def __init__(self, pointers, sources):
-        self.pointers = tuple(pointers)
-        self.positions = {p.unit_id: i for i, p in enumerate(self.pointers)}
-        self.vocab = {}
-        streams, rows, cols, values = [], [], [], []
-        owner, shared = {}, set()
-        for i, p in enumerate(self.pointers):
+        def read(p):
             span = sources[p.source_id][p.byte_start:p.byte_end]
             if sha256(span).hexdigest() != p.sha256:
                 raise ValueError("span does not match the active pointer")
-            seq = [self.vocab.setdefault(t, len(self.vocab)) for t in tokenize_generic(span.decode())]
-            streams.append(seq)
-            for term, count in Counter(seq).items():
+            return span_stats(span)
+
+        self._compile(tuple(pointers), read)
+
+    @classmethod
+    def from_stats(cls, pointers, lookup):
+        obj = cls.__new__(cls)
+        obj._compile(tuple(pointers), lookup)
+        return obj
+
+    def _compile(self, pointers, lookup):
+        self.pointers = pointers
+        self.positions = {p.unit_id: i for i, p in enumerate(self.pointers)}
+        self.vocab = {}
+        firsts, counts, rows, cols, values = [], [], [], [], []
+        owner, shared = {}, set()
+        for i, p in enumerate(self.pointers):
+            terms, pairs = lookup(p)
+            ids = [self.vocab.setdefault(word, len(self.vocab)) for word, _, _ in terms]
+            counts.append({(ids[a], ids[b]): count for a, b, count in pairs})
+            first = {}
+            for term, (_, count, position) in zip(ids, terms, strict=True):
+                first[term] = position
                 if owner.setdefault(term, p.source_id) != p.source_id:
                     shared.add(term)
                 rows.append(i)
                 cols.append(term)
                 values.append(float(count))
-        n, width = len(streams), len(self.vocab)
+            firsts.append(first)
+        n, width = len(pointers), len(self.vocab)
         if not n or not width:
             raise ValueError("expected active spans containing indexable terms")
         cross = np.zeros(width, dtype=bool)
@@ -82,13 +118,10 @@ class FollowIndex:
         bm.data = idf[bm.indices] * 2.2 * bm.data / (bm.data + 1.2 * norm)
         self.lexical = bm
         self.early = bm.copy()
-        for i, seq in enumerate(streams):
-            first = {}
-            for position, term in enumerate(seq):
-                first.setdefault(term, position + 1)
+        for i, first in enumerate(firsts):
             start, end = bm.indptr[i:i + 2]
             self.early.data[start:end] /= np.sqrt([first[t] for t in bm.indices[start:end]])
-        self.directional = _destinations(streams, cross, idf)
+        self.directional = _pair_destinations(counts, cross, idf)
 
     def rank(self, pointer: Pointer, focus: str | None, method: str, k: int):
         if type(k) is not int or k < 1 or method not in ("lexical", "directional"):

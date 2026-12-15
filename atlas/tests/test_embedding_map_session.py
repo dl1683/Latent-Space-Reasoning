@@ -239,3 +239,72 @@ def test_hybrid_restart_without_source_files_or_document_encoder(tmp_path, monke
     updated = SourceMap(prepare(loaded, directory, data, lambda t: rng.normal(size=(len(t), 4096))))
     with pytest.raises(ValueError, match="receipt"):
         LocalSearch.restore(updated, companion, receipt=proof, runtime_sha256=runtime)
+
+
+def test_persistent_hybrid_delta_matches_rebuild_after_heading_changes(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from atlas.benchmarks import embedding_map_session as sessions
+    from atlas.benchmarks.embedding_associations import Associations
+    from atlas.benchmarks.embedding_source_update import SourceMapUpdater
+
+    def docs(texts):
+        return np.stack([np.random.default_rng(int(sha256(t.encode()).hexdigest(), 16))
+                         .normal(size=4096) for t in texts])
+
+    data = {"a": b"Lake View\n" + b"Red Valley copper and amber. " * 56,
+            "b": b"Red Valley\nObsolete mineral landscape.",
+            "c": b"River Town\nLake View has a stream.",
+            "d": b"Silver Point\nNear Red Valley."}
+    runtime = "b" * 64
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    bank, writer = SourceMapUpdater.centered(prepare(atlas, tmp_path, data, docs),
+                                             docs, index_sources=data)
+    search = LocalSearch(bank, data, retain_stats=True)
+    with pytest.raises(TypeError, match="boolean"):
+        LocalSearch(bank, data, retain_stats="false")
+    with pytest.raises(TypeError, match="boolean"):
+        search.export(runtime_sha256=runtime, include_stats="false")
+    ordinary, proof = search.export(runtime_sha256=runtime)
+    serving = LocalSearch.restore(bank, ordinary, receipt=proof, runtime_sha256=runtime)
+    with pytest.raises(ValueError, match="retain_stats"):
+        serving.refresh_delta(bank, {})
+    with pytest.raises(ValueError, match="statistics"):
+        serving.export(runtime_sha256=runtime, include_stats=True)
+
+    for delta, removed in [({"0": b"Red Valley\nDuplicate title."}, []),
+                           ({}, ["b"]), ({"0": b"Amber Hills\nLake View."}, [])]:
+        blob, receipt = search.export(runtime_sha256=runtime, include_stats=True)
+        cache, token = writer.export_cache(runtime_sha256=runtime)
+        atlas = Atlas.load(tmp_path, atlas.encoder)
+        bank, writer = SourceMapUpdater.restore_cache(
+            atlas, tmp_path, docs, cache, receipt=token, runtime_sha256=runtime)
+        search = LocalSearch.restore(bank, blob, receipt=receipt, runtime_sha256=runtime)
+        atlas.maintain(add_or_edit_sources=list(delta.items()), withdraw_sources=removed,
+                       persist_dir=tmp_path)
+        with pytest.raises(RuntimeError, match="generation"):
+            search("Red Valley")
+        for key in removed:
+            del data[key]
+        data.update(delta)
+        bank, _ = writer.refresh_delta(atlas, delta)
+        with pytest.raises(ValueError, match="changed sources"):
+            search.refresh_delta(bank, data)
+        if delta:
+            with pytest.raises(ValueError, match="unverified"):
+                search.refresh_delta(bank, {"0": b"wrong"})
+        observed = []
+        original = sessions.span_stats
+        with monkeypatch.context() as m:
+            m.setattr(sessions, "span_stats", lambda raw: observed.append(raw) or original(raw))
+            search = search.refresh_delta(bank, delta)
+        assert observed == list(delta.values())
+        clean = LocalSearch(bank, data, retain_stats=True)
+        assert search.export(runtime_sha256=runtime, include_stats=True) == clean.export(
+            runtime_sha256=runtime, include_stats=True)
+        if "b" not in data:
+            assert "obsolete" not in search._index.vocab
+        q = "What is near Red Valley?"
+        plans = [MapSession(bank, lambda _: docs([q])[0], search=s).plan(q) for s in (search, clean)]
+        assert plans[0].describe() == plans[1].describe()
+        assert Associations(bank, search).suggest(plans[0]) == Associations(bank, clean).suggest(plans[1])

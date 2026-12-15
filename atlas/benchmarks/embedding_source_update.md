@@ -71,8 +71,9 @@ with all current bytes for a full re-encode.
 The private cache holds 16384 vector bytes per source plus heading and
 body token fingerprints and framing. Retire earlier copies after changes.
 It stores neither original file bytes nor a lexical search companion.
-The [hybrid search checkpoint](embedding_map_session.md#restart-and-refresh)
-is specific to a generation and still needs a separate refresh.
+For [hybrid updates](embedding_map_session.md#refresh-hybrid-plans-from-changed-files)
+retain the separate search statistics checkpoint and call its refresh
+method with the new map and the same changed files.
 Atlas maintenance, checkpoint publication and retirement are separate
 operations. If refresh fails, retry against the active generation with
 the same in-memory writer. An earlier cache cannot restore against a newer
