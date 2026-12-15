@@ -13,6 +13,9 @@ For an authorized Atlas snapshot of title-newline-body sources:
 
 Optionally pass search_order=ranked_search_pointers to read, or use
 bank.hybrid_plan(vector, ranked_search_pointers) before any reads.
+Use bank.preview(vector, max_calls=8, max_bytes=3072, search_order=...)
+to inspect rank contributions and predicted reads, then preview.read
+to execute that exact plan without reranking.
 See embedding_map_fusion.md for the tested lexical plan and limitations.
 
 Use atlas.benchmarks.verified_opens.OpenLedger with a fresh ledger and
@@ -260,13 +263,16 @@ class SourceMap:
         self._binding.validate()
         return tuple(self.pointers[i] for i in ids)
 
-    def expand(self, order):
+    def _expand(self, order):
         if len(order) < 4:
-            return tuple(order)
+            return tuple(order), ()
         extra = self.mentions.propose(order[:4])
-        return tuple(dict.fromkeys((*order[:4], *extra, *order[4:])))
+        return tuple(dict.fromkeys((*order[:4], *extra, *order[4:]))), extra
 
-    def _rerank_links(self, order, scores):
+    def expand(self, order):
+        return self._expand(order)[0]
+
+    def _rerank_links(self, order, scores, *, votes=None):
         """One hop from the first eight proposals. No new candidates or reads."""
         bonus = {}
         seen = set()
@@ -278,11 +284,17 @@ class SourceMap:
             for j, weight in zip(row.indices, row.data, strict=True):
                 target = self.pointers[j]
                 if target in scores:
-                    bonus[target] = bonus.get(target, 0.) + scores[p] * float(weight)
+                    value = scores[p] * float(weight)
+                    bonus[target] = bonus.get(target, 0.) + value
+                    if votes is not None:
+                        votes.setdefault(target, []).append((p, value))
         return tuple(sorted(order, key=lambda p: scores[p] + bonus.get(p, 0.), reverse=True))
 
     def hybrid_plan(self, vector, search_order, *, expand=True, rerank_links=False):
         """Fuse up to 16 distinct pointers per arm. Stable ties favor map order."""
+        return self._hybrid(vector, search_order, expand, rerank_links)[0]
+
+    def _hybrid(self, vector, search_order, expand, rerank_links, votes=None):
         from atlas.benchmarks.embedding_search_seeds import fusion_scores
         from atlas.snapshot import Pointer
 
@@ -295,15 +307,21 @@ class SourceMap:
                 raise ValueError("search pointer does not match this generation")
             if len(unique) < 16:
                 unique[p] = None
-        order = self.rank(vector)
-        if expand:
-            order = self.expand(order)
+        raw = self.rank(vector)
+        order, extra = self._expand(raw) if expand else (raw, ())
         scores = fusion_scores(order[:16], tuple(unique))
         result = tuple(sorted(scores, key=scores.get, reverse=True))
         if rerank_links:
-            result = self._rerank_links(result, scores)
+            result = self._rerank_links(result, scores, votes=votes)
         self._binding.validate()
-        return result
+        return result, raw, order[:16], extra, tuple(unique), scores
+
+    def preview(self, vector, *, max_calls, max_bytes, search_order=None, expand=True,
+                rerank_links=False):
+        """Inspect and optionally execute a budgeted plan without opening source files."""
+        from atlas.benchmarks.embedding_map_preview import preview
+
+        return preview(self, vector, max_calls, max_bytes, search_order, expand, rerank_links)
 
     def read(self, ledger, question, vector, *, expand=True, search_order=None,
              rerank_links=False, stream=False, stop=None):

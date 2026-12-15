@@ -26,6 +26,52 @@ additional model, or preliminary reads are needed. With search_order omitted,
 read keeps the original map behavior. With expand=False only the map's heading
 expansion is disabled.
 
+## Inspect a plan before opening sources
+
+```python
+plan = bank.preview(vector, max_calls=8, max_bytes=3072,
+                    search_order=search_order, rerank_links=True)
+report = plan.describe()
+next_reads = [row for row in report["candidates"] if row["read"] is not None]
+# When ready, execute the original plan once without ranking again.
+pairs = plan.read(OpenLedger(paths, 8, 3072), question)
+```
+
+The JSON-ready report contains private pointer metadata and a snapshot
+digest. Keep it inside the authorized harness. It contains no passage text.
+The plan object remains local. Editing the report cannot change execution.
+Use the same question, snapshot, and limits with a fresh ledger.
+For the map alone omit both search_order and rerank_links.
+
+* Ranks are one-based. A missing rank means absent from that shortlist.
+  raw_rank precedes heading expansion. map_rank and search_rank are the
+  ranks supplied to fusion. expanded_from names the strongest source
+  unit IDs responsible for a heading proposal, including ties.
+* fusion_score is the sum of reciprocal rank contributions. link_votes
+  lists contributing unit IDs and individual bonuses. final_score adds
+  those bonuses. Map-only plans omit scoring by returning null scores.
+  Scores are ranking weights, with no probability interpretation.
+* read gives the predicted open number. skip explains a byte or call
+  limit. planned_calls and planned_bytes assume all selected spans verify
+  and the caller consumes the plan. Execution supports stream and stop.
+
+All 480 linked hybrid previews predicted the exact ordered spans, calls
+and bytes of the verified replay. On 172 questions a later span fit after
+a byte-limit skip. Both shortlists below include heading expansion.
+
+| Read present in | 2Wiki opens | MuSiQue opens | 2Wiki sets needing it | MuSiQue sets needing it |
+|---|---:|---:|---:|---:|
+| Both lists | 2203 | 361 | 350 | 51 |
+| Map only | 421 | 103 | 8 | 8 |
+| Search only | 403 | 107 | 14 | 0 |
+
+For each column of complete sets, remove all verified intervals in the
+given category without refilling, then count lost completions. Categories
+can overlap at question level. This measures dependence on actual reads.
+It does not show what a differently ranked plan could recover. Among the
+1,034 single-list reads, 987 were outside annotated sources. Dropping
+all of them would also lose evidence that mattered for some questions.
+
 ## Development replay
 
 Use the combined 5,294-source TRAIN snapshot and cached 8B vectors described
