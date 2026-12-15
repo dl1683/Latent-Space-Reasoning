@@ -124,7 +124,11 @@ class NativeWriterTests(unittest.TestCase):
     def test_packed_foreign_replay_holds_window_lengths_fixed(self):
         self._check_foreign_replay(True)
 
-    def _check_foreign_replay(self, packed):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_foreign_replay_adds_independent_prefix_free_reader(self):
+        self._check_foreign_replay(False, trained_off=SimpleNamespace(training=False))
+
+    def _check_foreign_replay(self, packed, trained_off=None):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex
 
@@ -148,17 +152,25 @@ class NativeWriterTests(unittest.TestCase):
 
         def rank(table, r, g, bank, memory, ids, transition, k):
             self.assertIsNone(bank)
+            self.assertIs(transition, params.transition if len(seen) < 6 else trained_off)
             self.assertEqual({p.source_id for p in table.pointers}, set(target))
             seen.append((table, memory, ids))
             return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
 
         with patch.object(replay, "_panel", panel), patch.object(ValueIndex, "rank", rank), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
-            report = replay.run(None, session=harness, foreign=True, follow=True, reach=True)
+            report = replay.run(None, session=harness, foreign=True, follow=True, reach=True,
+                                trained_off=trained_off)
         drift = report["proposal_drift"]["support"]["arms"]
         for arm in ("matched", "off", "foreign"):
             self.assertEqual((drift[arm]["before"], drift[arm]["after"]), (int(arm == "matched"),) * 2)
-        self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, other, other])
+        expected = [None, None, matched, matched, other, other]
+        if trained_off is not None:
+            expected.extend([None, None])
+            self.assertEqual(report["arms"]["matched"]["trained_off_wins_losses"], [1, 0])
+            self.assertIn("read_trained_off_reserved", report["reserved_by_seed"]["read_matched_reserved"])
+            self.assertEqual(drift["trained_off"]["before"], 0)
+        self.assertEqual([m for _, m, _ in seen], expected)
         loads = report["reader_cost"]["loads"]
         schedule = loads["target"]["packed_window_tokens"]
         self.assertEqual(schedule, loads["foreign"]["packed_window_tokens"])
@@ -175,7 +187,7 @@ class NativeWriterTests(unittest.TestCase):
         for i, (table, memory, ids) in enumerate(seen):
             self.assertIs(table, seen[0][0])
             self.assertTrue(torch.equal(ids, seen[i % 2][2]))
-            key = ("read_" if i % 2 else "") + ("off", "matched", "foreign")[i // 2]
+            key = ("read_" if i % 2 else "") + ("off", "matched", "foreign", "trained_off")[i // 2]
             self.assertEqual(ranks[key]["prompt_tokens"], ids.numel())
             self.assertEqual(ranks[key]["feedback_positions"], 2)
             self.assertEqual(ranks[key]["prefix_fork_bytes"], 0)
@@ -272,6 +284,63 @@ class NativeWriterTests(unittest.TestCase):
             with patch.object(ValueIndex, "_scores", perturb), self.assertRaisesRegex(AssertionError, error):
                 compare(cached, (1, tol, 0.))
         reader._prefill_cpu_ids.assert_called_once()
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_recurrent_fit_shares_frozen_evidence_and_only_joint_receives_state(self):
+        from atlas.benchmarks.native_world_check import public_inputs
+        from atlas.benchmarks.native_value_index import EvidencePlan
+        from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
+        from atlas.engine import Atlas
+
+        reader, tok = self._recording_reader()
+        reader.model.parameters.return_value = ()
+        docs, _, _ = public_inputs(tok)
+        names = ["goal.txt", "readme.txt"]
+        atlas = Atlas()
+        atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
+        pointers = tuple(atlas.snapshot.pointers)
+        goal, readme = [[p for p in pointers if p.source_id == n] for n in names]
+        plan = EvidencePlan(names, pointers, {"Which call?": (readme, goal)}, .1, 1.)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(73)
+            params = native.NativeWorldParameters(self.seeds, 512).eval()
+            self.gated.adapters = DonorCrossAttentionAdapter(512, 4096, 32).eval()
+        with torch.no_grad():
+            self.gated.adapters.gate.fill_(.2)
+        fit = native.MatchedWorldFit(reader, self.gated, params,
+                                     lambda tensors: Mock(param_groups=[{"params": list(tensors)}]))
+        windows, seen = [], []
+
+        def prefill(ids):
+            windows.append(ids)
+            values = torch.sin(ids.float().view(1, 1, -1, 1) * torch.linspace(.001, .01, 128))
+            values = values.expand(36, 8, -1, -1)
+            return values, values, ids.shape[1]
+
+        def write(r, g, bank, seeds, project, prior=None):
+            return project(seeds) + (0 if prior is None else prior * .5)
+
+        def score(r, g, bank, slots, query, targets, transition, *, evidence):
+            self.assertIsNone(bank)
+            seen.append((slots is None, transition, query, targets, evidence))
+            x = torch.ones(1, 4096)
+            if slots is not None:
+                x = x + g.adapters._bridged(slots, ROLE_GLOBAL).mean(1) * g.adapters.gate.repeat_interleave(128)
+            values = transition(x)[:, :2048].reshape(1, 8, 2, 128)
+            return SimpleNamespace(loss=evidence({35: (None, values)}, 36, 2))
+
+        reader._prefill_cpu_ids = prefill
+        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
+            report = fit.recurrent_step(docs, [("Which call?", "orient")], eos_id=tok.eos_token_id,
+                                        max_total_tokens=128, max_corpus_tokens=512, evidence=plan)
+        self.assertEqual([s[:2] for s in seen], [(True, fit.control), (False, params.transition)])
+        for a, b in zip(seen[0][2:], seen[1][2:], strict=True):
+            self.assertIs(a, b)
+        self.assertGreater(report["writes"], 2)
+        self.assertEqual(len(windows), 2 * report["writes"])
+        for arm in ("joint", "control"):
+            self.assertGreater(report[arm + "_grad_norm"], 0)
+            getattr(fit, arm + "_optimizer").step.assert_called_once()
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_evidence_reuses_forward_windows_only(self):

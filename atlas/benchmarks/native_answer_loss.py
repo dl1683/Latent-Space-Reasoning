@@ -479,6 +479,15 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     directly on the first pass. Never attach targets to the writer itself.
     Match NativeSession's pack_documents option at training and serving time.
     """
+    batch, state, _ = _recurrent_world(
+        reader, gated, params, documents, examples, eos_id=eos_id, max_total_tokens=max_total_tokens,
+        max_corpus_tokens=max_corpus_tokens, pack_documents=pack_documents, evidence=evidence)
+    return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
+
+
+def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
+                     max_corpus_tokens, pack_documents, evidence):
+    """Build one query-blind state and one shared set of prefix-free training cases."""
     from torch.utils.checkpoint import checkpoint
 
     if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
@@ -512,15 +521,17 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     capacity = max_total_tokens - seeds.shape[1]
     windows = (_packed_windows(reader, ids, documents, capacity) if pack_documents
                else _writer_windows(ids, reader.sink_len, capacity))
+    writes = 0
     for window in windows:
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
         state = checkpoint(write, window, state, seeds, use_reentrant=False)
+        writes += 1
     if builder is not None:
         evidence = _finish_evidence(builder, labels, evidence)
         # Backward replays write() in reverse. Never append replayed windows.
         builder = None
     batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases], evidence)
-    return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
+    return batch, state, writes
 
 
 def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
@@ -552,10 +563,11 @@ def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
 
 
 class MatchedWorldFit:
-    """Fit a private exact-prefix writer and an independent reader-only control.
+    """Fit a private writer and an independent reader-only control.
 
     Construct once on a frozen eval donor with active additive adapters.
     Supply a factory returning a fresh optimizer for each parameter list.
+    Use separate fits for exact-prefix and recurrent experiments.
     The control starts at a copy of the same transition. After raw/cache
     parity is qualified, fit it once and pass fit.control to both modes of
     generate_reader_baselines. Use the original params and gated for serving.
@@ -594,12 +606,44 @@ class MatchedWorldFit:
         Validate both gradients before either update. Return pre-update losses
         and pre-clipping norms. Optional pointer supervision contributes to both.
         """
-        self._check()
         revisions = tuple(revision)
         trajectory = (world, *revisions)
         if not trajectory[-1].cases or any(b.bank is None for b in trajectory):
             raise ValueError("expected cached worlds ending in a labeled state")
-        labeled = [b for b in trajectory if b.cases]
+        def prepare():
+            p = self.params
+            joint = partial(world_gradients, self.reader, self.gated, world, p.seeds, p.project,
+                            p.transition, revision=revisions)
+            return [b for b in trajectory if b.cases], joint, len(trajectory)
+
+        return self._paired_step(prepare, max_grad_norm)
+
+    def recurrent_step(self, documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
+                       eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
+                       pack_documents: bool = False, evidence: EvidencePlan | None = None,
+                       max_grad_norm: float | None = None) -> dict:
+        """Fit slot-only memory against a separately trained prefix-free transition.
+
+        Both see identical question/answer tensors and, with an EvidencePlan,
+        score the same frozen corpus table. Only the joint arm sees the final
+        recurrent state. Count forward windows once, excluding backward replay.
+        This control complements the same-transition memory-off ablation.
+        """
+        if evidence is not None and not isinstance(evidence, EvidencePlan):
+            raise ValueError("expected a shared EvidencePlan")
+
+        def prepare():
+            batch, state, writes = _recurrent_world(
+                self.reader, self.gated, self.params, documents, examples, eos_id=eos_id,
+                max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens,
+                pack_documents=pack_documents, evidence=evidence)
+            joint = partial(_backward_answers, self.reader, self.gated, [batch], [state], self.params.transition)
+            return [batch], joint, writes
+
+        return self._paired_step(prepare, max_grad_norm)
+
+    def _paired_step(self, prepare, max_grad_norm):
+        self._check()
         if max_grad_norm is not None and (type(max_grad_norm) not in (float, int)
                                          or not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
             raise ValueError("expected a finite positive clipping threshold")
@@ -610,12 +654,11 @@ class MatchedWorldFit:
             if any(p.grad is not None for p in expected):
                 raise ValueError("refusing to overwrite outstanding gradients")
         try:
+            labeled, backward_joint, writes = prepare()
             control = reader_gradients(self.reader, self.gated, labeled, self.control)
             if any(p.grad is not None for p in self._arms[0][1]):
                 raise RuntimeError("reader-only control touched writer gradients")
-            p = self.params
-            joint = world_gradients(self.reader, self.gated, world, p.seeds, p.project,
-                                    p.transition, revision=revisions)
+            joint = backward_joint()
             norms = []
             for _, tensors in self._arms:
                 if any(t.grad is None for t in tensors):
@@ -625,7 +668,7 @@ class MatchedWorldFit:
                 norms.append(float(norm))
             for optimizer, _ in self._arms:
                 optimizer.step()
-            return dict(questions=sum(len(b.cases) for b in labeled), writes=len(trajectory),
+            return dict(questions=sum(len(b.cases) for b in labeled), writes=writes,
                         joint_losses=joint, control_losses=control,
                         joint_grad_norm=norms[0], control_grad_norm=norms[1])
         finally:

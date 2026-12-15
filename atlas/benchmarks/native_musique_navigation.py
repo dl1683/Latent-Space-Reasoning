@@ -390,7 +390,7 @@ def _proposal_drift(index, data, cases, changed, seeds, distractors, repairable,
         bucket["questions"] += 1
         bucket["repairable"] += int(i in repairable)
         coverage = {}
-        for arm in ("bm25", "off", "matched", "foreign"):
+        for arm in ("bm25", "off", "matched", "foreign", "trained_off"):
             label = "read_" + arm + "_reserved"
             if label not in proposed:
                 continue
@@ -451,7 +451,8 @@ def _seed_comparisons(groups, successes, disjoint_hits, disjoint):
             continue
         refs = [baseline, arm.replace("read_", "seed_")]
         if arm == "read_matched_reserved":
-            refs.extend(("read_bm25_reserved", "read_off_reserved", "read_foreign_reserved"))
+            refs.extend(("read_bm25_reserved", "read_off_reserved", "read_foreign_reserved",
+                         "read_trained_off_reserved"))
         for ref in refs:
             if ref not in successes:
                 continue
@@ -570,7 +571,9 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                     "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
                     "read_bm25", "read_off", "read_foreign",
                     "seed_bm25_reserved", "seed_off_reserved", "seed_foreign_reserved", "seed_matched_reserved",
-                    "read_bm25_reserved", "read_off_reserved", "read_foreign_reserved"):
+                    "read_bm25_reserved", "read_off_reserved", "read_foreign_reserved",
+                    "trained_off", "trained_off_two_pass", "seed_trained_off", "read_trained_off",
+                    "seed_trained_off_reserved", "read_trained_off_reserved"):
             if ref not in successes:
                 continue
             base = successes[ref]
@@ -631,7 +634,8 @@ def _measure_load(session, load):
                          value_index_bytes=index.rows.nbytes + index.center.nbytes if index else 0)
 
 
-def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False):
+def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
+        trained_off=None):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -663,6 +667,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     counts before selection except verified_rescue, which requires actual
     complete reads. No extra ranking or opening. The CLI remains donor-free.
 
+    For a separate trained reader baseline pass trained_off=fit.control
+    from MatchedWorldFit.recurrent_step on the same donor. This adds one
+    ranking per prompt on the identical target table without memory slots.
+    The existing off arm and three-way state_specific_follow stay unchanged.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -672,6 +680,14 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     """
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
+    arms = ["off", "matched"] + (["foreign"] if foreign else [])
+    if trained_off is not None:
+        from atlas.benchmarks.native_session import NativeSession
+
+        if (not isinstance(session, NativeSession) or session._slot_only_limit is None
+                or trained_off is session._params.transition or trained_off.training):
+            raise ValueError("expected a recurrent session and an independent eval transition")
+        arms.append("trained_off")
     first_hops = [] if oracle else None
     options = dict(first_hops=first_hops) if oracle else {}
     proposed = {}
@@ -767,15 +783,16 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             seeds = atlas.orient(q, k=16).pointers
             external = {"atlas": seeds}
             if session is not None:
-                for arm in (("off", "matched", "foreign") if foreign else ("off", "matched")):
+                for arm in arms:
                     def rank(prompt, *, after_read=False, arm=arm):
                         if not measured:
                             return session.rank(prompt, version=version, k=16, use_slots=arm == "matched")
                         label = ("read_" if after_read else "") + arm
                         meter = costs["ranks"].setdefault(label, Counter())
                         start = perf_counter()
-                        pointers = session._rank(prompt, version=version, k=16, use_slots=arm != "off",
-                                                 control=control if arm == "foreign" else None, cost=meter)
+                        pointers = session._rank(prompt, version=version, k=16, use_slots=arm in ("matched", "foreign"),
+                                                 control=control if arm == "foreign" else None, cost=meter,
+                                                 trained_off=trained_off if arm == "trained_off" else None)
                         meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000,
                                      abstentions=int(not pointers),
                                      prefix_fork_bytes=costs["loads"]["target"]["resident_prefix_bytes"])
@@ -797,7 +814,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                         record_reserved("seed_" + arm + "_reserved", reserve_base,
                                         external[arm] if seed is not None else ())
                         record_reserved("read_" + arm + "_reserved", reserve_base, captured)
-                for baseline in (("off", "foreign") if foreign else ("off",)):
+                for baseline in arms:
+                    if baseline == "matched":
+                        continue
                     left, right = external["matched"], external[baseline]
                     counts = comparisons.setdefault("matched_vs_" + baseline, Counter())
                     counts.update(questions=1, both_empty=int(not left and not right),

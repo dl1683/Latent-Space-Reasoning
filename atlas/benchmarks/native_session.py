@@ -418,7 +418,7 @@ class NativeSession:
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
-              details=False):
+              details=False, trained_off=None):
         """Only offline paired replays may substitute a private control session."""
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
@@ -439,6 +439,9 @@ class NativeSession:
             ids = reader.tokenizer(prompt, add_special_tokens=world.bank is None, return_tensors="pt")["input_ids"]
             reader._check_seq_limit((0 if world.bank is None else world.bank[2]) + ids.shape[1] + 2, self._limit)
             memory = world.memory if use_slots else None
+            if trained_off is not None and (use_slots or world.bank is not None or trained_off.training
+                                            or trained_off is self._params.transition):
+                raise ValueError("expected an independent eval transition without slots or prefix")
             if control is not None:
                 other = control._worlds.head()
                 foreign = other.payload
@@ -467,7 +470,7 @@ class NativeSession:
                     memory = self._gated.prepare_memory(biased)
             lookup = binding.value_index.readout if details else binding.value_index.rank
             result = lookup(reader, self._gated, world.bank, memory, ids.to(reader.device),
-                            self._params.transition, k)
+                            self._params.transition if trained_off is None else trained_off, k)
             if details:
                 result.update(version=version, corpus_tokens=world.corpus_tokens, writer_passes=world.writes,
                               reused_windows=world.reused, compilation=world.cost._asdict(),
