@@ -109,9 +109,13 @@ class Incoming:
         return tuple(self.pointers[i] for i in np.argsort(-result, kind="stable")[:2] if result[i] > 0)
 
 
-def diagnose(index, rank, paths, data, cases, encode_query, receipts):
+def diagnose(index, rank, paths, data, cases, encode_query, receipts, *, mentions=False):
     graph = PhraseGraph(index, data)
     bank = Incoming(rank, graph)
+    if mentions:
+        from atlas.benchmarks.embedding_mentions import MentionIndex, proposals as mention_proposals
+
+        mention_index = MentionIndex(bank, data)
     control = ConditionalRoutes(rank, graph)
     counts = {}
     for q, _ in cases:
@@ -123,10 +127,14 @@ def diagnose(index, rank, paths, data, cases, encode_query, receipts):
         base = index.shortlist(q, 8192, "two_pass", False, max_opens=8, ranked=pool)
         seeds = base[:4]
         proposals = {"base": (), "plain": control.propose(v, seeds, mode="plain")}
+        views = {}
         for label in ("center", "joint"):
             scores = bank.scores(v, joint=label == "joint")
-            for mode in ("local", "all", "shuffle", "direct"):
+            views[label] = scores
+            for mode in (("local",) if mentions else ("local", "all", "shuffle", "direct")):
                 proposals[label + "_" + mode] = bank.propose(scores, seeds, mode=mode)
+        if mentions:
+            proposals.update(mention_proposals(mention_index, seeds, views))
         row = {}
         for name, extra in proposals.items():
             order = tuple(dict.fromkeys((*seeds, *extra, *base[4:], *pool)))
@@ -134,7 +142,19 @@ def diagnose(index, rank, paths, data, cases, encode_query, receipts):
             intervals, used, opens = _read(paths, plan, size)
             row[name] = intervals
             counts.setdefault(name, Counter()).update(used=used, opens=opens)
+        if mentions:
+            for label, candidates in (("lex", lexical), ("fusion", fuse(lexical, rank(v, k=16)))):
+                alt = index.shortlist(q, 8192, "two_pass", False, max_opens=8, ranked=candidates)
+                for suffix, extra in (("_base", ()), ("_mention", mention_index.propose(alt[:4]))):
+                    name = label + suffix
+                    order = tuple(dict.fromkeys((*alt[:4], *extra, *alt[4:], *candidates)))
+                    plan = index.shortlist(None, size, None, False, max_opens=calls, ranked=order)
+                    intervals, used, opens = _read(paths, plan, size)
+                    row[name] = intervals
+                    counts.setdefault(name, Counter()).update(used=used, opens=opens)
         receipts.append((row, {p.source_id for p in pool}))
+    if mentions:
+        counts["index"] = {"bytes": mention_index.nbytes, "links": mention_index.links.nnz}
     return counts
 
 
