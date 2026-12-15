@@ -1,4 +1,5 @@
 """Private corpus writes and answer training for the exact-prefix reader in issue #6."""
+from copy import deepcopy
 from functools import partial
 import math
 from typing import Callable, NamedTuple, Sequence
@@ -548,6 +549,89 @@ def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
     if not all(torch.isfinite(mean) for mean in means):
         raise FloatingPointError("nonfinite reader baseline loss")
     return tuple(float(mean) for mean in means)
+
+
+class MatchedWorldFit:
+    """Fit a private exact-prefix writer and an independent reader-only control.
+
+    Construct once on a frozen eval donor with active additive adapters.
+    Supply a factory returning a fresh optimizer for each parameter list.
+    The control starts at a copy of the same transition. After raw/cache
+    parity is qualified, fit it once and pass fit.control to both modes of
+    generate_reader_baselines. Use the original params and gated for serving.
+
+    Caller owns authorization, parity checks, budgets, checkpoints and any
+    scheduling. Never share the training reader with a live session. If an
+    optimizer raises after updates begin, discard both arms or restore both
+    checkpoints. Optimizer steps are not transactional.
+    """
+
+    def __init__(self, reader, gated, params, optimizer_factory):
+        self.reader, self.gated, self.params = reader, gated, params
+        self.control = deepcopy(params.transition)
+        self._check()
+        joint = tuple(p for module in (params, gated.adapters) for p in module.parameters() if p.requires_grad)
+        baseline = tuple(p for p in self.control.parameters() if p.requires_grad)
+        if not joint or not baseline or len(set(joint + baseline)) != len(joint) + len(baseline):
+            raise ValueError("expected disjoint writer and control parameters")
+        self.joint_optimizer = optimizer_factory(joint)
+        self.control_optimizer = optimizer_factory(baseline)
+        self._arms = ((self.joint_optimizer, joint), (self.control_optimizer, baseline))
+
+    def _check(self):
+        _prefix_length(self.reader, self.gated, None)
+        if (not torch.is_grad_enabled() or torch.is_inference_mode_enabled()
+                or self.reader.model.training or self.gated.training or self.params.training
+                or self.control.training or self.gated.gates_all_zero()
+                or any(p.requires_grad for p in self.reader.model.parameters())):
+            raise ValueError("expected frozen eval donor and active eval writer")
+
+    def step(self, world: WorldBatch, *, revision: Sequence[WorldBatch] = (),
+             max_grad_norm: float | None = None) -> dict:
+        """Consume one bounded chronological trajectory. Unlabeled writes reach only G.
+
+        Both losses weight labeled states equally, then questions within state.
+        Validate both gradients before either update. Return pre-update losses
+        and pre-clipping norms. Optional pointer supervision contributes to both.
+        """
+        self._check()
+        revisions = tuple(revision)
+        trajectory = (world, *revisions)
+        if not trajectory[-1].cases or any(b.bank is None for b in trajectory):
+            raise ValueError("expected cached worlds ending in a labeled state")
+        labeled = [b for b in trajectory if b.cases]
+        if max_grad_norm is not None and (type(max_grad_norm) not in (float, int)
+                                         or not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
+            raise ValueError("expected a finite positive clipping threshold")
+        for optimizer, expected in self._arms:
+            actual = [p for group in optimizer.param_groups for p in group["params"]]
+            if len(actual) != len(expected) or set(actual) != set(expected) or not all(p.requires_grad for p in expected):
+                raise ValueError("optimizer must own exactly one arm")
+            if any(p.grad is not None for p in expected):
+                raise ValueError("refusing to overwrite outstanding gradients")
+        try:
+            control = reader_gradients(self.reader, self.gated, labeled, self.control)
+            if any(p.grad is not None for p in self._arms[0][1]):
+                raise RuntimeError("reader-only control touched writer gradients")
+            p = self.params
+            joint = world_gradients(self.reader, self.gated, world, p.seeds, p.project,
+                                    p.transition, revision=revisions)
+            norms = []
+            for _, tensors in self._arms:
+                if any(t.grad is None for t in tensors):
+                    raise RuntimeError("missing trainable gradient")
+                norm = torch.nn.utils.clip_grad_norm_(
+                    tensors, math.inf if max_grad_norm is None else max_grad_norm, error_if_nonfinite=True)
+                norms.append(float(norm))
+            for optimizer, _ in self._arms:
+                optimizer.step()
+            return dict(questions=sum(len(b.cases) for b in labeled), writes=len(trajectory),
+                        joint_losses=joint, control_losses=control,
+                        joint_grad_norm=norms[0], control_grad_norm=norms[1])
+        finally:
+            for _, tensors in self._arms:
+                for tensor in tensors:
+                    tensor.grad = None
 
 
 def check_reader_parity(reader: NativeKvReader, gated: GatedLatentReader,

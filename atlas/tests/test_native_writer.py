@@ -1916,6 +1916,73 @@ class NativeWriterTests(unittest.TestCase):
             self.bank = (torch.zeros(36, 8, 64, 128, dtype=torch.bfloat16),
                          torch.ones(36, 8, 64, 128, dtype=torch.bfloat16), 64)
 
+    def test_matched_fit_pairs_questions_and_checks_both_gradients_before_updates(self):
+        from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
+
+        reader, gated = self.reader, self.gated
+        reader.model.training = gated.training = False
+        reader.model.parameters.return_value = ()
+        gated.gates_all_zero.return_value = False
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(45)
+            params = native.NativeWorldParameters(self.seeds, 512).eval()
+            gated.adapters = DonorCrossAttentionAdapter(512, 4096, 32).eval()
+        with torch.no_grad():
+            gated.adapters.gate.fill_(.2)
+        # Record steps without changing weights. Use actual production-width
+        # trainables and both backward paths, without running a donor.
+        factory = lambda tensors: Mock(param_groups=[{"params": list(tensors)}])
+        fit = native.MatchedWorldFit(reader, gated, params, factory)
+        self.assertIsNot(fit.control, params.transition)
+        self.assertTrue(torch.equal(fit.control.weight, params.transition.weight))
+        self.assertNotEqual(fit.control.weight.data_ptr(), params.transition.weight.data_ptr())
+        pairs = [(torch.tensor([[i]]), torch.tensor([[i]])) for i in range(1, 4)]
+        first = WorldBatch(self.bank, pairs[:2], (Mock(), Mock()))
+        middle = WorldBatch(self.bank, [])
+        last = WorldBatch(self.bank, pairs[2:], (Mock(),))
+        reads, writes = [], []
+
+        def write(r, g, bank, seeds, project, prior=None):
+            writes.append(prior is None)
+            return project(seeds) + (0 if prior is None else prior * .5)
+
+        def answer(r, g, bank, slots, query, target, transition, *, evidence):
+            reads.append((query.item(), evidence, transition))
+            x = torch.ones(1, 4096)
+            if slots is not None:
+                x = x + g.adapters._bridged(slots, ROLE_GLOBAL).mean(1) * g.adapters.gate.repeat_interleave(128)
+            return SimpleNamespace(loss=(transition(x) + target).square().mean())
+
+        def run():
+            with patch.object(native, "write_world", write), patch.object(native, "answer_loss", answer):
+                return fit.step(first, revision=[middle, last], max_grad_norm=.5)
+
+        all_params = [*params.parameters(), *gated.adapters.parameters(), *fit.control.parameters()]
+        hook = fit.control.bias.register_hook(lambda grad: grad * float("nan"))
+        with self.assertRaisesRegex(RuntimeError, "non-finite"):
+            run()
+        hook.remove()
+        self.assertTrue(all(t.grad is None for t in all_params))
+        fit.control_optimizer.step.assert_not_called()
+        fit.joint_optimizer.step.assert_not_called()
+        reads.clear()
+        writes.clear()
+        report = run()
+        self.assertEqual(report["questions"], 3)
+        self.assertEqual(report["writes"], 3)
+        self.assertEqual(writes, [True, False, False])
+        self.assertEqual(report["control_losses"], (6.5, 16.))
+        self.assertGreater(report["control_grad_norm"], .5)
+        self.assertGreater(report["joint_grad_norm"], .5)
+        self.assertEqual(reads, [(i, obj, transition) for transition in (fit.control, params.transition)
+                                 for i, obj in enumerate(first.evidence + last.evidence, 1)])
+        self.assertTrue(all(t.grad is None for t in all_params))
+        fit.control_optimizer.step.assert_called_once()
+        fit.joint_optimizer.step.assert_called_once()
+        fit.control_optimizer.param_groups[0]["params"].append(params.seeds)
+        with self.assertRaisesRegex(ValueError, "exactly one arm"):
+            run()
+
     def test_prepare_unlabeled_intermediate_world(self):
         reader = self.reader
         reader.stop_ids = (0,)
