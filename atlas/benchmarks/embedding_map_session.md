@@ -482,6 +482,48 @@ separately. To reach sources outside the original set use request.record
 with replan instead. The example selector is a lexical control tested
 on UTF-8 text. It makes no model calls.
 
+### Check cross-record visibility during the four facet captures
+
+For a separately admitted, exclusively owned eager Qwen3-VL-Embedding-8B
+text donor, use the following with a public development corpus that fits
+the existing resource cap. Keep each record bound to its exact snapshot
+pointer in canonical order. Include an extra boolean matrix of L² bytes
+and temporary float32 head vectors in the memory budget. The audit
+synchronizes device operations. Measure serving time separately.
+
+```python
+from atlas.benchmarks.native_facet_framing import frame
+from atlas.benchmarks.native_facet_sdpa import checked_capture
+from atlas.benchmarks.native_facet_capture import paired_facets
+
+records, positions = zip(*(frame(tokenizer, text) for text in documents))
+views, errors = checked_capture(language, records, positions, before=guard,
+                                max_tokens=cap, tolerance=declared_tolerance)
+scores = paired_facets(query_rows, views)
+```
+
+Use the same content-only query rows for all four arms. The error tuple
+follows joint forward, isolated forward, joint reverse, isolated reverse.
+The wrapper supplies identical absolute positions and disables caching.
+It checks the complete boolean visibility mask at each observed PyTorch
+attention call against a copy taken before the donor ran. It requires 36
+calls per pass. In head zero it recomputes the first framing token and
+first content token of the second record from the actual query, key and
+value tensors. Each error is the maximum relative L2 difference against
+the masked float32 reference, flooring the denominator at 1e-6.
+Any mismatch above the caller's predeclared tolerance aborts capture.
+An unobserved or fused path bypassing the expected call count also fails.
+
+The CPU operator test used Transformers 5.12.1 and PyTorch 2.12.0+cu130,
+32 query heads, 8 KV heads and width 128. With nonuniform synthetic
+inputs at four lengths and four query scales, the largest sampled
+error across joint and isolated masks was 1.83e-6 or less for float32
+and 0.00261 or less for bfloat16. A separate known-value test checked
+both record orders through the installed SDPA integration. These are
+operator checks only. The developer must validate the admitted backend
+and evaluate evidence quality separately. Passing sampled rows cannot
+establish correctness at every token or head.
+
 ### Compare readers after the same two verified reads
 
 Pass the same deterministic second-read callback to every facet reader.
