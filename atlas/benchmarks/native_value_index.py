@@ -6,6 +6,7 @@ same space. This is a similarity hypothesis, not attention attribution.
 """
 from bisect import bisect_left, bisect_right
 from functools import partial
+import math
 
 import torch
 from torch.nn.functional import normalize
@@ -126,14 +127,52 @@ class ValueIndex:
 
     def score(self, cache, layers, length, k):
         """Read the two feedback rows before any text token enters the cache."""
+        scores = self._scores(cache, layers, length)
+        if scores.max() == scores.min():
+            return (), ()
+        order = torch.argsort(scores, descending=True, stable=True)[:k]
+        return tuple(self.pointers[i] for i in order.tolist()), tuple(scores[order].tolist())
+
+    def _scores(self, cache, layers, length):
         values = _extract_cache_layer_kv(cache, layers - 1)[1]
-        if values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
+        if length < 2 or values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
             raise RuntimeError("unexpected private query cache layout")
         query = values[0, :, -2:].float().mean(1).flatten() - self.center
         scores = self.rows @ normalize(query, dim=0)
         if not torch.isfinite(scores).all():
             raise ValueError("nonfinite query values")
-        if scores.max() == scores.min():
-            return (), ()
-        order = torch.argsort(scores, descending=True, stable=True)[:k]
-        return tuple(self.pointers[i] for i in order.tolist()), tuple(scores[order].tolist())
+        return scores
+
+    def supervise(self, positives, *, temperature, weight):
+        """Bind one question's complete set of required pointers for offline training.
+
+        The caller supplies an immutable, query-blind index for this exact
+        corpus, frozen donor and tokenization. Every unmarked span counts as
+        a negative. Use only with exhaustive labels for the training task.
+        """
+        if self.rows.requires_grad or self.center.requires_grad or self.rows.is_inference():
+            raise ValueError("expected frozen value rows created outside inference mode")
+        if (any(type(v) not in (float, int) or not math.isfinite(v) for v in (temperature, weight))
+                or temperature <= 0 or weight < 0):
+            raise ValueError("expected positive temperature and nonnegative weight, both finite")
+        required = set(positives)
+        indices = [i for i, p in enumerate(self.pointers) if p in required]
+        if (not required or len(indices) != len(required) or len(indices) == len(self.pointers)
+                or {self.pointers[i] for i in indices} != required):
+            raise ValueError("expected known positive pointers and at least one negative")
+
+        def loss(cache, layers, length):
+            scores = self._scores(cache, layers, length)
+            if not scores.requires_grad:
+                raise RuntimeError("feedback values detached from the training graph")
+            logits = scores.float() / temperature
+            # Rank every positive against the same negatives. Required
+            # passages never compete with one another for probability mass.
+            negatives = logits.clone()
+            negatives[indices] = -torch.inf
+            cost = torch.nn.functional.softplus(negatives.logsumexp(0) - logits[indices]).mean()
+            if not torch.isfinite(cost * weight):
+                raise FloatingPointError("nonfinite pointer loss")
+            return cost * weight
+
+        return loss

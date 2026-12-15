@@ -1237,6 +1237,95 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(first["memory_budget"]["indexed_spans"], len(index.pointers))
         self.assertFalse(abstained["native_memory_success"])
 
+    def test_pointer_objective_matches_independent_softmax_gradients(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        rng = torch.Generator().manual_seed(137)
+        rows = torch.randn(2496, 1024, generator=rng)
+        index = ValueIndex(tuple(range(len(rows))), rows)
+        values = torch.randn(1, 8, 12, 128, generator=rng, requires_grad=True)
+        cache = {35: (None, values)}
+        targets = [11, 79, 123, 2290]
+        objective = index.supervise(targets, temperature=0.08, weight=0.5)
+        actual = objective(cache, 36, 12)
+        # Independently compute a categorical loss for each required span.
+        query = values[0, :, -2:].mean(1).flatten() - rows.mean(0)
+        scores = torch.nn.functional.cosine_similarity(rows - rows.mean(0), query[None], dim=1)
+        negatives = [i for i in range(len(rows)) if i not in targets]
+        expected = torch.stack([-torch.log_softmax(scores[[i, *negatives]] / 0.08, dim=0)[0]
+                                for i in targets]).mean() * 0.5
+        torch.testing.assert_close(actual, expected)
+        grad = torch.autograd.grad(actual, values)[0]
+        torch.testing.assert_close(grad, torch.autograd.grad(expected, values)[0])
+        self.assertFalse(grad[:, :, :-2].any())
+        self.assertTrue(grad[:, :, -2:].any())
+        for bad in ([], [-1], list(range(len(rows)))):
+            with self.assertRaises(ValueError):
+                index.supervise(bad, temperature=1., weight=1.)
+        with self.assertRaisesRegex(RuntimeError, "detached"):
+            objective({35: (None, values.detach())}, 36, 12)
+
+    def test_evidence_precedes_teacher_tokens_and_reaches_shared_writer(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+        from transformers.cache_utils import DynamicCache
+
+        reader = self.reader
+        reader.stop_ids = (151645,)
+        embed = Mock(num_embeddings=151936, embedding_dim=4096,
+                     weight=torch.empty(0, dtype=torch.bfloat16))
+        embed.side_effect = lambda ids: ids.float()[:, :, None].expand(-1, -1, 4096)
+        reader.model.get_input_embeddings.return_value = embed
+        # Constant answer logits isolate the gradient from evidence alone.
+        reader.model.lm_head.side_effect = lambda h: torch.zeros(1, h.shape[1], 151936)
+        self.gated.prepare_memory.side_effect = lambda m: m.global_slots
+        self.gated.training = reader.model.training = False
+        transition = torch.linspace(-1., 1., 4096, requires_grad=True)
+        seeds = torch.linspace(-1., 1., 32 * 4096).reshape(1, 32, 4096).bfloat16().requires_grad_()
+        slots = seeds.detach()[:, :, :512].float().requires_grad_()
+
+        def record(*, inputs_embeds, memory, past_key_values, **kwargs):
+            cache = DynamicCache() if past_key_values is None else past_key_values
+            h = inputs_embeds.float()
+            if memory is not None:
+                h = h + memory[:, :8].reshape(1, 1, 4096)
+            v = h[:, :, :1024].reshape(1, -1, 8, 128).transpose(1, 2)
+            cache.update(v, v, 0)  # DynamicCache reports the first layer length by default.
+            cache.update(v, v, 35)
+            return SimpleNamespace(past_key_values=cache, last_hidden_state=h)
+
+        self.gated.trunk_forward.side_effect = record
+        index = ValueIndex(tuple(range(20)), torch.randn(20, 1024, generator=torch.Generator().manual_seed(17)))
+        query = torch.tensor([[12, 17, 42]])
+        feedback = lambda h: h * transition
+        evidence = index.supervise([3, 5], temperature=0.1, weight=1.)
+        control = index.supervise([3, 5], temperature=0.1, weight=0.)
+        recorded = []
+
+        def checked(cache, layers, length):
+            self.assertEqual(cache.get_seq_length(35), length)
+            self.assertEqual(length, 64 + query.shape[1] + 2)
+            recorded.append(index.score(cache, layers, length, 4))
+            return evidence(cache, layers, length)
+
+        targets = torch.tensor([[15, 18, 151645]])
+        def score(y, objective, serial=False):
+            return native.answer_loss(reader, self.gated, self.bank, slots, query, y, feedback,
+                                      evidence=objective, serial=serial).loss
+
+        expected = score(targets, checked)
+        grads = torch.autograd.grad(expected, (slots, transition))
+        self.assertTrue(all(g.abs().max() > 0 for g in grads))
+        for y in (torch.tensor([[109, 20, 31, 151645]]), torch.tensor([[151645]])):
+            other = score(y, checked, serial=True)
+            torch.testing.assert_close(other, expected)
+            self.assertEqual(recorded[-1], recorded[0])
+            torch.testing.assert_close(torch.autograd.grad(other, (slots, transition)), grads)
+        self.assertTrue(all(not g.any() for g in torch.autograd.grad(score(targets, control), (slots, transition))))
+        batch = WorldBatch(self.bank, [(query, targets)], [checked])
+        world_gradients(reader, self.gated, batch, seeds, lambda h: h[:, :, :512], feedback)
+        torch.testing.assert_close(seeds.grad[:, :, :512], grads[0].bfloat16())
+        torch.testing.assert_close(transition.grad, grads[1])
+
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
         self.reader.n_layers = 36

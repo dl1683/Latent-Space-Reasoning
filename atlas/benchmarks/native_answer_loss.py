@@ -121,7 +121,7 @@ def write_world(reader: NativeKvReader, gated: GatedLatentReader,
 def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
                 bank: tuple[Tensor, Tensor, int] | None, slots: Tensor | None,
                 query: Tensor, targets: Tensor, transition: Callable[[Tensor], Tensor] | None,
-                *, pause: bool = False, serial: bool = False) -> AnswerPass:
+                *, pause: bool = False, serial: bool = False, evidence=None) -> AnswerPass:
     """Score one unpadded answer, including its single final stop token.
 
     Supply boundary-aligned [1, length] IDs and an exact contiguous frozen donor
@@ -129,6 +129,9 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
     and selection of the training EOS. Pass private differentiable G slots, or
     None for G-off. For the matched pause control pass pause=True, transition=None.
     Each call forks its own prefix. No optimizer step or shared write occurs.
+    Optionally pass ValueIndex.supervise(...) for this case. Its weighted
+    pointer loss uses the two feedback positions before feeding any answer.
+    Use weight=0 in the matched answer-only control to keep the same split.
     """
     if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
         raise RuntimeError("answer training requires gradients")
@@ -180,10 +183,19 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
     first = update(step(suffix)[:, -1:])
     second = update(step(first))
     # The second update predicts target zero. Never feed the terminal EOS back in.
-    rows = torch.cat((second, embed(targets[:, :-1])), dim=1)
-    hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
+    if evidence is None:
+        rows = torch.cat((second, embed(targets[:, :-1])), dim=1)
+        hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
+    else:
+        hidden = step(second)
+        pointer_loss = evidence(past, reader.n_layers, length)
+        if targets.shape[1] > 1:
+            rows = embed(targets[:, :-1])
+            tail = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
+            hidden = torch.cat((hidden, tail), dim=1)
     logits = reader.model.lm_head(hidden).float()
-    return AnswerPass(F.cross_entropy(logits[0], targets[0]), logits, (first, second))
+    loss = F.cross_entropy(logits[0], targets[0])
+    return AnswerPass(loss if evidence is None else loss + pointer_loss, logits, (first, second))
 
 
 @torch.no_grad()
@@ -273,9 +285,24 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
 
 
 class WorldBatch(NamedTuple):
-    """One revision. A raw baseline has no bank and carries full prompts in cases."""
+    """One revision. A raw baseline has no bank and carries full prompts in cases.
+
+    Optionally attach one ValueIndex.supervise(...) per case via
+    batch._replace(evidence=objectives). Use the same frozen index and
+    aligned objectives for paired reader controls. Report combined losses
+    separately from answer-only loss. The default has no pointer objective.
+    """
     bank: tuple[Tensor, Tensor, int] | None
     cases: Sequence[tuple[Tensor, Tensor]]
+    evidence: Sequence[Callable] | None = None
+
+
+def _evidence_kwargs(batch, i):
+    if batch.evidence is None:
+        return {}
+    if len(batch.evidence) != len(batch.cases) or not callable(batch.evidence[i]):
+        raise ValueError("expected one evidence objective per question")
+    return {"evidence": batch.evidence[i]}
 
 
 def _question_suffix(question):
@@ -342,7 +369,8 @@ def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw
 
 def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params: NativeWorldParameters,
                         documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
-                        eos_id: int, max_total_tokens: int, max_corpus_tokens: int) -> float:
+                        eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
+                        evidence: Sequence[Callable] | None = None) -> float:
     """Accumulate mean answer gradients for NativeSession's slot-only path.
 
     Supply authorized sanitized documents and plain (question, answer) pairs.
@@ -351,6 +379,8 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     token windows and slot boundaries, without retaining every donor bank.
     No truncation of gradients across windows. Never change weights or inputs
     during replay. Caller clears gradients before use and on any failure.
+    Optional evidence is one ValueIndex.supervise(...) per example from the
+    same frozen window prefills. Never attach targets to the writer itself.
     """
     from torch.utils.checkpoint import checkpoint
 
@@ -377,7 +407,7 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     for window in _writer_windows(ids, reader.sink_len, max_total_tokens - seeds.shape[1]):
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
         state = checkpoint(write, window, state, seeds, use_reentrant=False)
-    batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
+    batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases], evidence)
     return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
 
 
@@ -397,8 +427,9 @@ def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
     means = []
     for batch in worlds:
         total = batch.cases[0][0].new_zeros((), dtype=torch.float32)
-        for query, targets in batch.cases:
-            loss = answer_loss(reader, gated, batch.bank, None, query, targets, transition).loss
+        for i, (query, targets) in enumerate(batch.cases):
+            loss = answer_loss(reader, gated, batch.bank, None, query, targets, transition,
+                               **_evidence_kwargs(batch, i)).loss
             total.add_(loss.detach())
             (loss / (len(worlds) * len(batch.cases))).backward()
             del loss
@@ -463,8 +494,9 @@ def check_answer_parity(reader: NativeKvReader, gated: GatedLatentReader,
 
 def _compare_answer_passes(reader, gated, reference, candidate, transition, params,
                            logits_tol, grad_tol, *, slots):
-    def run(bank, case, serial):
-        result = answer_loss(reader, gated, bank, slots, *case, transition, serial=serial)
+    def run(batch, case, serial, i):
+        result = answer_loss(reader, gated, batch.bank, slots, *case, transition, serial=serial,
+                             **_evidence_kwargs(batch, i))
         grads = torch.autograd.grad(result.loss, tuple(params.values()))
         return (result.logits.detach().cpu(), *(g.detach().cpu() for g in grads))
 
@@ -474,8 +506,8 @@ def _compare_answer_passes(reader, gated, reference, candidate, transition, para
         signals["slots"] = [False, False]
     names = ["logits", *("gradient." + name for name in params)]
     for i, (left, right) in enumerate(zip(reference.cases, candidate.cases, strict=True)):
-        expected = run(reference.bank, left, slots is not None)
-        actual = run(candidate.bank, right, False)
+        expected = run(reference, left, slots is not None, i)
+        actual = run(candidate, right, False, i)
         for name, x, ref in zip(names, actual, expected, strict=True):
             if not torch.isfinite(x).all() or not torch.isfinite(ref).all():
                 raise FloatingPointError(f"case {i}: nonfinite {name}")
@@ -544,8 +576,9 @@ def _backward_answers(reader, gated, batches, roots, transition):
         slots = root.detach().requires_grad_(True)
         total = root.new_zeros((), dtype=torch.float32)
         grad = torch.zeros_like(root, dtype=torch.promote_types(root.dtype, torch.float32))
-        for query, targets in batch.cases:
-            loss = answer_loss(reader, gated, batch.bank, slots, query, targets, transition).loss
+        for i, (query, targets) in enumerate(batch.cases):
+            loss = answer_loss(reader, gated, batch.bank, slots, query, targets, transition,
+                               **_evidence_kwargs(batch, i)).loss
             total.add_(loss.detach())
             (loss / (len(batches) * len(batch.cases))).backward()
             if slots.grad is None:
