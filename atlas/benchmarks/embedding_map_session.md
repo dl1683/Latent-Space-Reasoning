@@ -1909,3 +1909,53 @@ orders, maximum sampled SDPA relative error 0.003999 or less
 (limit 0.05). GPU released. Only traces and metrics retained.
 Keep search enabled and suggestions advisory. Prioritize a matched
 native multimodal comparison before further text readout work.
+
+### Multimodal input preflight
+
+[prepare](native_multimodal.py) ran on CPU in both orders on 12
+[MultiModalQA TRAIN](https://github.com/allenai/multimodalqa/tree/4dd14328c6d02a4daa357cc6032915a0b14602e3/dataset)
+banks. No model weights loaded, no inference and no admission for a
+larger GPU run. Use the 8B revision above with Transformers 5.12.1,
+tokenizers 0.22.2, torch 2.12.0+cu130, torchvision 0.27.0+cu130 and
+Pillow 12.3.0. The processor appends an attended terminal ID 151643
+to each record. Counting it reduces the preliminary 33 eligible
+question pairs to 31 and changes one selected inventory.
+
+* Group 23,817 questions by table ID and sorted sets of image and
+  text IDs. None of 23,815 exact inventories contain two questions
+  with disjoint required image/text pairs. Instead enumerate unions
+  of two distinct inventories sharing a table, with at least two
+  images and texts each in the union. Do not crop around evidence.
+* Frame each complete text as title, newline and body. For tables use
+  title, table name, header and every row on consecutive lines with
+  tabs between cells. Use displayed text only. Each image is EXIF
+  oriented, RGB and aspect-preserving padded to 256 square with
+  white. Append the title immediately after the vision block. Image
+  offsets index the 64 visual slots only. All arms see the same title.
+* Of 41,418 unions, 24,576 fit 4,096 tokens by length accounting.
+  After this filter require one supporting image and text per question
+  with all four IDs distinct. Retain the smallest SHA-256 per table
+  over compact JSON of [table ID, sorted image IDs, sorted text IDs].
+  Only the 12 selected banks were checked against actual image bytes.
+  Each has exactly one qualifying question pair.
+* Sort records by SHA-256 of UTF-8 body, zero byte and raw image
+  bytes if present, breaking ties by ID. Reverse whole records.
+  Verify per-record ID equality and reversal of pixel blocks, then
+  recompute native positions on each complete unmasked order.
+  Both passes reproduced the same input checksums on a second run.
+
+In digest order the bank prefixes and expanded lengths were
+03073b 3835, 034d00 3764, 0bc745 3966, 139edb 4029, 187d2d 4019,
+608f27 4051, 7223c9 3949, 7298b9 3438, 838e2e 3874, 8cc16e 3949,
+8e320b 3153 and 95e3e2 3456. Total 45,483 tokens in one order,
+142 image placements across 121 image IDs. Only 41 distinct evidence
+digests occur in 48 support slots, hashing image bytes or framed text
+body without chat markers. Excluding 03073b and 95e3e2 gives the unique
+largest subset with no repeated support digests. Report that subset
+beside all 12. Distractors and topics can still overlap.
+
+This checks inputs only. Before interpreting joint vs isolated
+results, verify identical merged vision features, DeepStack inputs
+and three-axis positions across both masks. Scope the SDPA audit
+to the language decoder. Measure source recovery separately from
+answer correctness and compare with a title-only image control.
