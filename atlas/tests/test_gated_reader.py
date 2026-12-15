@@ -575,11 +575,16 @@ class GatedReaderTest(unittest.TestCase):
             cache = r.prepare_memory(LatentMemoryInput(global_slots=g, witness_slots=w))
             o1 = r(input_ids=self.ids, memory=cache).logits
             o2 = r(input_ids=self.ids, memory=cache).logits
-            g.mul_(2)  # no version counter: the reader must rebuild, not reuse stale K/V
+            self.assertIsNotNone(r._fingerprint(cache))  # versioned private snapshot: K/V memoized
+            with mock.patch.object(r, "_project", wraps=r._project) as proj:
+                r(input_ids=self.ids, memory=LatentMemoryInput(global_slots=g, witness_slots=w))
+            self.assertEqual(proj.call_count, 1)  # raw request: projected once, not again in memory_scope
+            g.mul_(2)  # snapshot-at-prepare: the caller edit never reaches the prepared cache
             o3 = r(input_ids=self.ids, memory=cache).logits
+            o5 = r(input_ids=self.ids, memory=r.prepare_memory(LatentMemoryInput(global_slots=g, witness_slots=w))).logits
         with torch.no_grad():
             o4 = r(input_ids=self.ids, memory=cache).logits
-        for got, ref in ((o1, want), (o2, want), (o3, want2), (o4, want2)):
+        for got, ref in ((o1, want), (o2, want), (o3, want), (o4, want), (o5, want2)):
             self.assertEqual(_maxdiff(got, ref), 0.0)
 
     # ------------------------------------------------------------- positional args, cache types, ABA
@@ -665,6 +670,39 @@ class GatedReaderTest(unittest.TestCase):
         self.assertGreater(_maxdiff(after, before), 1e-4)
         self.assertLess(_maxdiff(after, fresh), 1e-6)
         self.assertTrue(any(not torch.equal(cache.kv[l][0], kv0[l][0]) for l in kv0))  # projection refreshed
+
+    def test_run_scans_adapter_state_once_per_call(self):
+        """#1069: a warm no-grad request scans the adapter state once (raw memory, prepared memory, and a callee
+        cache produced despite use_cache=False), while `.data` edits between calls are still rejected."""
+        r = self._reader(gate=2.0)  # non-zero gates: the zero-gate shortcut would skip the K/V path
+        nxt = self.ids[:, -1:]
+        with torch.no_grad():
+            prepared = r.prepare_memory(self.M_A)
+            cache = DynamicCache()
+            r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)  # warm
+            fake = SimpleNamespace(past_key_values=DynamicCache())
+            run = lambda fn: r._run(fn, r.base_model.forward, (), {"input_ids": self.ids, "use_cache": False},
+                                    prepared, False)
+            calls = {  # name -> (call, expected scans): one per request, a nested request takes its own
+                "raw": (lambda: r(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A), 1),
+                "prepared": (lambda: r(input_ids=self.ids, use_cache=True, memory=prepared), 1),
+                "unexpected_new_past": (lambda: run(lambda **kw: fake), 1),
+                "nested": (lambda: run(lambda **kw: r(input_ids=self.ids, use_cache=False, memory=prepared)), 2),
+            }
+            for name, (fn, n) in calls.items():
+                with self.subTest(call=name), \
+                        mock.patch.object(r, "_adapter_state_digest", wraps=r._adapter_state_digest) as dig:
+                    fn()
+                    self.assertEqual(dig.call_count, n)
+            self.assertEqual(r._kv_bindings[fake.past_key_values][2], r._adapter_state_digest())  # fallback bound
+            before = r(input_ids=self.ids, use_cache=False, memory=prepared).logits
+            r.adapters[str(r.attach_layers[-1])].bridge.weight.data.add_(0.05)  # no autograd version bump
+            with self.assertRaisesRegex(ValueError, "adapter/gate parameter values"):
+                r(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A)
+            after = r(input_ids=self.ids, use_cache=False, memory=prepared).logits
+            fresh = r(input_ids=self.ids, use_cache=False, memory=r.prepare_memory(self.M_A)).logits
+        self.assertGreater(_maxdiff(before, after), 1e-4)
+        self.assertLess(_maxdiff(after, fresh), 1e-6)
 
     def test_positional_streamer_buffered_and_dropped_on_withdrawal(self):
         r = self._reader(gate=2.0)
@@ -985,15 +1023,34 @@ class GatedReaderTest(unittest.TestCase):
                     same = {l: (k.clone(), v.clone()) for l, (k, v) in kvA.items()}
                     step(cache, LatentMemoryInput(global_slots=G, native_kv=same))  # identical content continues
                     self.assertEqual(cache.get_seq_length(), PROMPT + 1)
-            # In-place edit of a native K invalidates the prepared no-grad K/V.
-            own = {l: (k.clone(), v.clone()) for l, (k, v) in kvA.items()}
-            prepared = r.prepare_memory(LatentMemoryInput(native_kv=own))
-            before = r(input_ids=self.ids, memory=prepared).logits
+            # #1064 snapshot-at-prepare: caller edits after an unpinned no-grad prepare_memory, in place or via
+            # `.data` (no version bump), never reach its K/V or memory digest; re-preparing picks them up.
+            own, G = {l: (k.clone(), v.clone()) for l, (k, v) in kvA.items()}, self.M_A.global_slots.clone()
+            prepared = r.prepare_memory(LatentMemoryInput(global_slots=G, native_kv=own))
+            before, digest = r(input_ids=self.ids, memory=prepared).logits, prepared._memory_digest()
             own[4][1].mul_(3.0)
+            own[2][0].data.mul_(2.0)
+            G.data.copy_(-G)
             after = r(input_ids=self.ids, memory=prepared).logits
-            fresh = r(input_ids=self.ids, memory=LatentMemoryInput(native_kv=own)).logits
-        self.assertGreater(_maxdiff(before, after), 1e-3)
-        self.assertEqual(_maxdiff(after, fresh), 0.0)
+            fresh = r(input_ids=self.ids, memory=LatentMemoryInput(global_slots=G, native_kv=own)).logits
+            again = r(input_ids=self.ids, memory=r.prepare_memory(LatentMemoryInput(global_slots=G, native_kv=own)))
+        self.assertEqual((_maxdiff(before, after), prepared._memory_digest()), (0.0, digest))
+        self.assertGreater(_maxdiff(before, fresh), 1e-3)
+        self.assertEqual(_maxdiff(again.logits, fresh), 0.0)
+        # A cache prepared under grad keeps the live leaves and is never K/V-memoized when served under no-grad.
+        G2 = self.M_A.global_slots.clone()
+        live = r.prepare_memory(LatentMemoryInput(global_slots=G2, native_kv=kvA))
+        with torch.no_grad():
+            self.assertTrue(live._prepared_under_grad and r._fingerprint(live) is None)
+            kvc = DynamicCache()
+            r(input_ids=self.ids, past_key_values=kvc, use_cache=True, memory=live)  # binds the pre-edit digest
+            G2.data.copy_(-G2)  # no version bump: a memoized projection or memory digest would be stale
+            with self.assertRaisesRegex(ValueError, "different latent memory"):
+                step(kvc, live)  # the live-leaf digest is re-hashed: continuation fails closed
+            self.assertEqual(kvc.get_seq_length(), PROMPT)
+            got = r(input_ids=self.ids, memory=live).logits
+            want = r(input_ids=self.ids, memory=LatentMemoryInput(global_slots=G2, native_kv=kvA)).logits
+        self.assertEqual(_maxdiff(got, want), 0.0)
 
     def test_native_kv_under_live_custody(self):
         r = self._reader(gate=2.0)
@@ -1296,20 +1353,37 @@ class GatedReaderTest(unittest.TestCase):
             self.assertEqual((fin.call_count, stack.call_count), (2 * L, 1))  # one batched reduction, one sync
             fin.reset_mock()
             stack.reset_mock()
-            cache = r.prepare_memory(mem)  # same validated capture: no re-check
+            cache = r.prepare_memory(mem)  # one batched proof on the private snapshot itself
+            self.assertEqual((fin.call_count, stack.call_count), (2 * L, 1))
+            fin.reset_mock()
+            stack.reset_mock()
             LatentMemoryInput(native_kv=kv, slot_positions=sel[0], prefix_len=M)  # reused capture: no re-check
-            r(input_ids=self.ids[:1], memory=mem)
+            r(input_ids=self.ids[:1], memory=cache)
+            r(input_ids=self.ids[:1], memory=cache)  # same private snapshot: no re-check
             self.assertEqual((fin.call_count, stack.call_count), (0, 0))
         self.assertTrue(cache.kv)
-        # An in-place NaN after validation bumps _version: both a reused PreparedMemoryCache reprojection
-        # and a fresh prepare_memory / LatentMemoryInput re-check and fail closed.
-        kv[3][1][0, 0, 0, 0] = float("nan")
+        # A `.data` NaN write keeps the caller's version (its old proof is stale): the snapshot is re-proven, not trusted.
+        kv[3][1].data[0, 0, 0, 1] = float("nan")
         with self.assertRaisesRegex(ValueError, r"native_kv\[3\] must be finite"), torch.no_grad():
-            r(input_ids=self.ids[:1], memory=cache)
+            r.prepare_memory(mem)
+        # An in-place NaN after validation bumps _version: the no-grad prepared cache is an immutable snapshot
+        # (still finite, still served), while a fresh prepare_memory / LatentMemoryInput re-check and fail closed.
+        kv[3][1][0, 0, 0, 0] = float("nan")
+        with torch.no_grad():
+            self.assertTrue(torch.isfinite(r(input_ids=self.ids[:1], memory=cache).logits).all())
         with self.assertRaisesRegex(ValueError, r"native_kv\[3\] must be finite"), torch.no_grad():
             r.prepare_memory(mem)
         with self.assertRaisesRegex(ValueError, r"native_kv\[3\] must be finite"):
             LatentMemoryInput(native_kv=kv)
+        # Grad mode keeps live leaves: a `.data` NaN keeps _version, so the cached proof is never trusted (fail closed).
+        mem2 = LatentMemoryInput(native_kv=self._prefix(r, seed=101, B=1)[1])  # proven + memoized at these versions
+        with torch.enable_grad():
+            live = r.prepare_memory(mem2)
+            r(input_ids=self.ids[:1], memory=live)
+            mem2.native_kv[3][1].data[0, 0, 0, 1] = float("nan")
+            for call in (lambda: r.prepare_memory(mem2), lambda: r._project(live)):
+                with self.assertRaisesRegex(ValueError, r"native_kv\[3\] must be finite"):
+                    call()
 
     def test_joint_stacked_readers_remove_in_any_order(self):
         torch.manual_seed(5)
@@ -2232,6 +2306,85 @@ class Gemma4JointTest(unittest.TestCase):
         off.offloading = True
         with self.assertRaises(TypeError), torch.no_grad():
             r(input_ids=self.suf, past_key_values=off, use_cache=True, memory=mem)
+
+    def test_refractory_handoff_core_primitive_qwen3_and_gemma4(self):
+        """batch_39 in core: capture -> compute_refractory_bias -> with_refractory_bias. Capture matches the exact SDPA
+        softmax and leaves logits untouched; gamma=0 is bit-exact (slot_bias stays None); gamma>0 lowers Hop-2 mass on
+        Hop-1's peak slot on both joint paths; rejected requests release nothing; pinned custody is re-pinned."""
+        torch.manual_seed(5)
+        qwen = GatedLatentReader(Qwen3ForCausalLM(_config()).eval(), D_ATLAS, attach_layers=(2, 4, 6),
+                                 attachment_mode="joint").eval()
+        g = torch.Generator().manual_seed(7)
+        qkv, qM, qsel = extract_attached_prerope_kv(qwen, torch.randint(3, V, (1, 9), generator=g), keep_slots=None,
+                                                    with_prefix_len=True)
+        hop1, hop2 = torch.randint(3, V, (1, 6), generator=g), torch.randint(3, V, (1, 4), generator=g)
+        gem = self._reader()
+        real_sdpa = F.scaled_dot_product_attention
+        for name, r, mem in (("qwen3", qwen, LatentMemoryInput(native_kv=qkv, slot_positions=qsel[0], prefix_len=qM)),
+                             ("gemma4", gem, self._mem(gem)[1])):
+            with self.subTest(donor=name), torch.no_grad():
+                M, ref = int(mem.slot_positions.shape[-1]), []
+
+                def sdpa(q, k, v, attn_mask=None, scale=None, **kw):  # independent last-row softmax from SDPA's args
+                    if k.shape[-2] == M + q.shape[-2]:  # memory-joined layers only (donor layers also call SDPA)
+                        lg = q.float() @ k.repeat_interleave(q.shape[1] // k.shape[1], 1).float().transpose(-2, -1)
+                        lg = lg * scale if attn_mask is None else lg * scale + attn_mask.float()
+                        ref.append(lg.softmax(-1)[0, :, -1, :M].mean(0))
+                    return real_sdpa(q, k, v, attn_mask=attn_mask, scale=scale, **kw)
+
+                with GR.capture_memory_attention_mass(r) as m1, mock.patch.object(GR.F, "scaled_dot_product_attention",
+                                                                                   sdpa):
+                    plain = r(input_ids=hop1, use_cache=False, memory=mem).logits
+                self.assertEqual((len(m1), len(ref)), (len(r.attach_layers),) * 2)
+                self.assertTrue(all(m.shape == (M,) for m in m1))
+                self.assertLess(max(_maxdiff(a, b) for a, b in zip(m1, ref)), 1e-5)
+                self.assertTrue(torch.equal(plain, r(input_ids=hop1, use_cache=False, memory=mem).logits))
+                zero = GR.with_refractory_bias(mem, GR.compute_refractory_bias(m1, 0.0))
+                self.assertIsNone(zero.slot_bias)
+                self.assertTrue(torch.equal(r(input_ids=hop2, use_cache=False, memory=zero).logits,
+                                            r(input_ids=hop2, use_cache=False, memory=mem).logits))
+                bias, peak = GR.compute_refractory_bias(m1, 2.0), int(torch.stack(m1).mean(0).argmax())
+                self.assertEqual(float(bias[peak]), -2.0)
+                pb = GR.compute_refractory_bias(m1, 2.0, protected_slots=[peak])  # e.g. a BOS / sink slot
+                self.assertEqual((float(pb[peak]), math.copysign(1.0, float(pb[peak]))), (0.0, 1.0))  # exact +0.0
+                self.assertEqual(float(pb.min()), -2.0)  # re-peaked over the unprotected slots
+                hop2_mass = []
+                for m in (mem, GR.with_refractory_bias(mem, bias)):
+                    with GR.capture_memory_attention_mass(r) as m2:
+                        r(input_ids=hop2, use_cache=False, memory=m)
+                    hop2_mass.append(float(torch.stack(m2).mean(0)[peak]))
+                self.assertLess(hop2_mass[1], hop2_mass[0])
+        # Custody: a request rejected at final custody releases no masses; pinned memory is verified and re-pinned.
+        own = lambda: {l: (k.clone(), v.clone()) for l, (k, v) in qkv.items()}
+        snap, art, bank = _custody()
+        live = LatentMemoryInput.from_world_state(art, bank, snapshot=snap, native_kv=own())
+        with GR.capture_memory_attention_mass(qwen) as got, torch.no_grad():
+            with _during_forward(qwen.base_model, 4, lambda: art.withdraw_units([1])), \
+                    self.assertRaises(StaleWorldStateError):
+                qwen(input_ids=hop1, use_cache=False, memory=live)
+        self.assertEqual(got, [])
+        snap, art, bank = _custody(seed=1)
+        live = LatentMemoryInput.from_world_state(art, bank, snapshot=snap, native_kv=own())
+        with GR.capture_memory_attention_mass(qwen) as got, torch.no_grad():
+            qwen(input_ids=hop1, use_cache=False, memory=live)
+        self.assertEqual([tuple(m.shape) for m in got], [(4 + qM,)] * 3)  # 4 bridged G slots + native slots
+        zero = GR.with_refractory_bias(live, GR.compute_refractory_bias(got, 0.0))
+        self.assertEqual((zero.slot_bias, zero._slots_sha256), (None, live._slots_sha256))
+        biased = GR.with_refractory_bias(live, GR.compute_refractory_bias(got, 2.0))
+        biased.custody_validator()()
+        self.assertEqual(biased._custody_key, live._custody_key)
+        self.assertNotEqual(biased._slots_sha256, live._slots_sha256)
+        with torch.no_grad():
+            qwen.prepare_memory(biased)
+            self.assertTrue(torch.isfinite(qwen(input_ids=hop2, use_cache=False, memory=biased).logits).all())
+            kvc = DynamicCache()  # a Hop-1 cache prefilled under the original memory never continues under the bias
+            qwen(input_ids=hop1, past_key_values=kvc, use_cache=True, memory=live)
+            with self.assertRaisesRegex(ValueError, "different latent memory"):
+                qwen(input_ids=hop2[:, :1], past_key_values=kvc, use_cache=True, memory=biased)
+            self.assertEqual(kvc.get_seq_length(), hop1.shape[1])
+        live.native_kv[2][0].view(-1)[0] += 1.0  # tamper after pinning
+        with self.assertRaises(StaleWorldStateError):
+            GR.with_refractory_bias(live, GR.compute_refractory_bias(got, 2.0))
 
     def test_gradient_checkpointing_guard_rejects_only_active_training_checkpointing(self):
         """GradientCheckpointingLayer checkpoints only when `gradient_checkpointing and training`: a grad-enabled

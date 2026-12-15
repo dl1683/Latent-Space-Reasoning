@@ -2,6 +2,7 @@
 import copy
 import unittest
 from types import MethodType, SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -107,6 +108,38 @@ class TestNativeGenerate(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate_from_bank(r, None, " ")
 
+    def test_learned_transition_feedback_and_fail_closed(self):
+        """#1067: T runs once per feedback latent step and is validated fail closed; None stays the identity feedback
+        with no added finiteness sync."""
+        seen, r = [], FakeReader()
+        out = generate_from_bank(r, (3, 0, 8), "q", latent_steps=2, transition=lambda h: seen.append(h) or h * 2.0)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual([float(c["inputs_embeds"]) for c in r.calls[1:]], [6.0, 14.0])  # T(3), T(7)
+        self.assertEqual((out["text"], out["transition_mode"]), ("15", "learned"))
+        with mock.patch.object(torch, "isfinite", wraps=torch.isfinite) as fin:
+            base = generate_from_bank(FakeReader(), (3, 0, 8), "q", latent_steps=2)
+        self.assertEqual(fin.call_count, 0)
+        self.assertEqual((base["text"], base["transition_mode"]), ("5", "identity"))
+        self.assertEqual(generate_from_bank(FakeReader(), (3, 0, 8), "q", latent_steps=2, transition=None), base)
+        modes = [generate_from_bank(FakeReader(), (3, 0, 8), "q", **kw)["transition_mode"]
+                 for kw in ({"transition": lambda h: 1 / 0}, {"latent_steps": 1, "update": "pause"})]
+        self.assertEqual(modes, ["none", "pause"])  # latent_steps=0 never calls T
+        bad = {TypeError: ("not callable", lambda h: 1.0),
+               ValueError: (lambda h: h.expand(1, 1, 2), lambda h: h.double(), lambda h: h * float("nan"),
+                            lambda h: h.to("meta"), lambda h: h.squeeze_(0))}  # device; in-place reshape of h
+        for exc, transitions in bad.items():
+            for T in transitions:
+                with self.subTest(exc=exc.__name__), self.assertRaises(exc):
+                    generate_from_bank(FakeReader(), (3, 0, 8), "q", latent_steps=2, transition=T)
+        with self.assertRaisesRegex(ValueError, "feedback"):
+            generate_from_bank(FakeReader(), (3, 0, 8), "q", latent_steps=2, update="pause", transition=lambda h: h)
+        r, lens = FakeReader(), []  # explicit position_offset: T steps advance positions, cache slots stay compact
+        real = r._greedy_decode
+        r._greedy_decode = lambda *a, cache_len=None, **kw: lens.append(cache_len) or real(*a, **kw)
+        generate_from_bank(r, (3, 0, 8), "q", latent_steps=2, position_offset=20, transition=lambda h: h + 0.0)
+        self.assertEqual([c["position_ids"].tolist() for c in r.calls], [[[20, 21]], [[22]], [[23]]])
+        self.assertEqual([c["cache_position"].tolist() for c in r.calls], [[8, 9], [10], [11]])
+        self.assertEqual((r.decode_args[1], lens), (24, [12]))
 
     def test_stats_newline_default_and_memory_guard(self):
         r = FakeReader()  # no newline_token_ids attribute: newline mode would raise AttributeError
@@ -203,6 +236,24 @@ class GatedGenerateTests(unittest.TestCase):
         # Feedback latent steps also run under the gates (positions and pass count accounted).
         lat = generate_from_bank(r, None, prompt, max_new_tokens=NEW, latent_steps=2, gated=gated, memory=self.mem)
         self.assertEqual(lat["forward_passes"], 1 + 2 + (NEW - 1))
+
+    def test_generate_from_bank_prepares_memory_under_no_grad(self):
+        """#1064: a raw LatentMemoryInput is prepared once, inside no_grad (an immutable, K/V-memoized snapshot)."""
+        r, gated = self._pair(gate=2.0)
+        real, seen = gated.prepare_memory, []
+
+        def spy(memory, *a, **kw):
+            seen.append(torch.is_grad_enabled())
+            seen.append(real(memory, *a, **kw))
+            return seen[-1]
+
+        self.assertTrue(torch.is_grad_enabled())
+        with mock.patch.object(gated, "prepare_memory", spy):
+            generate_from_bank(r, None, "latent atlas", max_new_tokens=NEW, latent_steps=1, gated=gated, memory=self.mem)
+        self.assertEqual(len(seen), 2)  # prepared exactly once for prefill, latent step and decode
+        self.assertFalse(seen[0])
+        self.assertFalse(seen[1]._prepared_under_grad)
+        self.assertTrue(seen[1].kv)
 
     def test_zero_gates_match_plain_and_foreign_reader_is_rejected(self):
         r, gated = self._pair(gate=0.0)

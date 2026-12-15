@@ -11,6 +11,7 @@ gates, custody validation and K/V-binding checks are never bypassed.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 
@@ -28,6 +29,7 @@ def generate_from_bank(
     position_offset: int | None = None,
     gated: Any | None = None,
     memory: Any | None = None,
+    transition: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -43,6 +45,10 @@ def generate_from_bank(
     `gated` / `memory`: generate through a `GatedLatentReader` (which must wrap `reader.model`)
     under `memory` (a `LatentMemoryInput`, prepared once, a `PreparedMemoryCache`, or None);
     `memory` without `gated` is rejected.
+    `transition`: optional learned latent transition T (feedback only): each latent step feeds T(h) instead
+    of h, validated fail closed (tensor of h's exact shape, device and dtype, all finite; one host sync per
+    step). None keeps the identity feedback with no added sync. `transition_mode` reports
+    none / pause / identity / learned.
 
     Returned stats: `stop_id` (the token that ended decoding: an EOS/stop id, never emitted,
     or the newline-bearing token in `stop_at_newline` mode; None at the token limit),
@@ -61,6 +67,11 @@ def generate_from_bank(
         raise ValueError("latent_steps must be in [0, 16]")
     if update not in ("feedback", "pause"):
         raise ValueError("update must be feedback or pause")
+    if transition is not None:
+        if not callable(transition):
+            raise TypeError("transition must be callable")
+        if update != "feedback":
+            raise ValueError("transition applies to update='feedback' only")
     if not isinstance(decode_chunk, int) or decode_chunk < 1:
         raise ValueError("decode_chunk must be positive")
     mem_len = 0 if bank is None else int(bank[2])
@@ -86,9 +97,6 @@ def generate_from_bank(
             raise TypeError("gated must be a GatedLatentReader")
         if gated.base_model is not reader.model:
             raise ValueError("gated reader must wrap reader.model (the same donor weights)")
-        if isinstance(memory, LatentMemoryInput):
-            memory = gated.prepare_memory(memory)  # validated and projected once for every step
-        forward = functools.partial(gated.trunk_forward, memory=memory)
         # no_grad, not inference_mode: the gated reader memoizes memory K/V across calls, and those
         # must not be inference tensors.
         grad_ctx = torch.no_grad()
@@ -100,6 +108,11 @@ def generate_from_bank(
         reader._check_seq_limit(pos_base + q_len + latent_steps + max_new_tokens)
 
     with grad_ctx:
+        if gated is not None:
+            if isinstance(memory, LatentMemoryInput):
+                # Prepared under no_grad: an immutable snapshot, validated and projected once for every step.
+                memory = gated.prepare_memory(memory)
+            forward = functools.partial(gated.trunk_forward, memory=memory)
         cache = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
         cache_len, pos_end = mem_len + q_len, pos_base + q_len
         out = forward(
@@ -118,7 +131,21 @@ def generate_from_bank(
             pause = reader.model.get_input_embeddings()(ids[:, -1:])
         for _ in range(latent_steps):
             h = out.last_hidden_state[:, -1:, :]
-            emb = h if update == "feedback" else pause
+            if update != "feedback":
+                emb = pause
+            elif transition is None:
+                emb = h  # identity feedback: no added host sync
+            else:
+                # Expected metadata taken BEFORE T runs: an in-place reshape of h cannot defeat the check.
+                exp_shape, exp_dtype, exp_device = tuple(h.shape), h.dtype, h.device
+                emb = transition(h)
+                if not isinstance(emb, torch.Tensor):
+                    raise TypeError(f"transition must return a torch.Tensor, got {type(emb).__name__}")
+                if tuple(emb.shape) != exp_shape or emb.device != exp_device or emb.dtype != exp_dtype:
+                    raise ValueError(f"transition output {tuple(emb.shape)} {emb.dtype} on {emb.device} must match "
+                                     f"h {exp_shape} {exp_dtype} on {exp_device}")
+                if not bool(torch.isfinite(emb).all().item()):
+                    raise ValueError("transition output must be finite")
             out = forward(
                 inputs_embeds=emb,
                 attention_mask=None,  # unpadded 1-token cached step: no all-ones mask (no host sync)
@@ -156,6 +183,8 @@ def generate_from_bank(
         "prompt_tokens": q_len,
         "latent_steps": latent_steps,
         "update": update if latent_steps else "none",
+        "transition_mode": ("none" if not latent_steps else
+                            "pause" if update == "pause" else "learned" if transition is not None else "identity"),
         "stop_id": trace.get("stop_id"),
         "stop_pos": trace.get("stop_pos"),
         "visible_tokens": len(emitted) - (1 if stop_kind == "stop_after" else 0),
