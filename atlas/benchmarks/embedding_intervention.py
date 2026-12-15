@@ -65,10 +65,10 @@ def records(i, subject, value):
     return [head.format(s=subjects[subject], v=values[value]), *direct, *indirect]
 
 
-def freeze_intervention(tok):
+def freeze_intervention(tok, *, make_records=records):
     grids = []
     for i in range(len(WORLDS)):
-        grid = [[tokens(tok, t) for t in records(i, s, v)] for s, v in product(range(2), repeat=2)]
+        grid = [[tokens(tok, t) for t in make_records(i, s, v)] for s, v in product(range(2), repeat=2)]
         for row in grid:
             if row[1:] != grid[0][1:] or len(row[0]) != len(grid[0][0]) or sum(map(len, row)) > 900:
                 raise ValueError(f"unaligned intervention {i}")
@@ -87,6 +87,10 @@ def capture_intervention(tok, forward):
     grids, digest = freeze_intervention(tok)
     if digest != DIGEST:
         raise ValueError("unexpected intervention token IDs")
+    return _capture(grids, forward)
+
+
+def _capture(grids, forward):
 
     def run(row):
         ids = [t for record in row for t in record]
