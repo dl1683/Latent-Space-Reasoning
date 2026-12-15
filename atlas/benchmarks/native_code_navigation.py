@@ -14,6 +14,12 @@ corpus only. Compare rank256_first_other to tfidf_first_other to isolate
 projection under identical adaptive search. Storage counts cover the numeric
 arrays for the first ranking only, excluding shared IDF, vocabulary, metadata,
 second-stage BM25 and the separately evaluated graph.
+entry_at_4 counts callers before follow-up. files_at_4 measures source coverage,
+not opens. profile pools split words by file, span takes four distinct files
+by best trigram match. scoped and size restrict only initial trigram search to
+profile and largest files respectively. joint adds the score of the strongest
+directional destination to each span before search. placebo shuffles these
+destinations. All _multi arms then use identical unrestricted follow-up.
 Oracle rows spend one open on the labeled caller span and are diagnostics
 only. They cannot be used as blind retrieval results.
 --prose tests only this second step on Markdown citations after stripping
@@ -146,6 +152,42 @@ def _paraphrase(cases):
     return [(q, call, definition) for q, (_, call, definition) in zip(queries, cases, strict=True)]
 
 
+def _features(x, vocab, *, grams):
+    """Build a sparse entry representation from the scrubbed vocabulary."""
+    def parts(word):
+        for part in word.casefold().split("_"):
+            if not part:
+                continue
+            if grams:
+                padded = "^" + part + "$"
+                yield from (padded[i:i + 3] for i in range(len(part)))
+            else:
+                yield part
+
+    features, rows, cols = {}, [], []
+    for word, j in vocab.items():
+        for item in parts(word):
+            rows.append(j)
+            cols.append(features.setdefault(item, len(features)))
+    transform = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)),
+                                  shape=(len(vocab), len(features)))
+    counts = x @ transform
+    weights = np.log((x.shape[0] + 1) / (counts.getnnz(axis=0) + .5))
+    counts.data = (1 + np.log(counts.data)) * weights[counts.indices]
+    lengths = np.sqrt(counts.multiply(counts).sum(1).A1)
+    matrix = sparse.diags(1 / np.maximum(lengths, 1e-9)) @ counts
+
+    def score(query):
+        q = np.zeros(len(features))
+        for word in tokenize_generic(query):
+            for item in parts(word):
+                if item in features:
+                    q[features[item]] = 1
+        return matrix @ (q * weights)
+
+    return score
+
+
 def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
     data = _public_files(prose=prose)
     if prose:
@@ -220,6 +262,25 @@ def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
     routes, top = _destinations(streams, cross, idf, controls=True)
     rng = np.random.default_rng(42)
     routes["permuted"] = _destinations([rng.permutation(s) for s in streams], cross, idf)
+
+    if not prose:
+        file_names, file_ids = np.unique(sources, return_inverse=True)
+        profile = _features(files @ x, vocab, grams=False)
+        grams = _features(x, vocab, grams=True)
+        entries = Counter()
+        large = np.argsort([-len(data[f]) for f in file_names], kind="stable")[:4]
+        groups = {"profile": [], "largest": [], "span": []}
+
+        # Predict one destination per span without consulting any question.
+        edges = (incidence @ routes["roles"].T).tocsr()
+        edges.sort_indices()
+        dest = np.full(n, n)
+        for i in range(n):
+            row = edges.getrow(i)
+            valid = sources[row.indices] != sources[i]
+            if valid.any():
+                dest[i] = row.indices[valid][np.argmax(row.data[valid])]
+        random_dest = np.random.default_rng(42).permutation(dest)
 
     def vector(text):
         v = np.zeros(len(vocab))
@@ -302,13 +363,26 @@ def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
         full = rank(tf @ weighted)
         latent = rank(basis @ (terms.T @ weighted))
         direct = {"bm25": first, "atlas": seeded, "rank256": latent, "tfidf": full}
+        selected = rank(profile(q))[:4]
+        score = grams(q)
+        local = rank(score)
+        groups["profile"].append(file_names[selected])
+        groups["largest"].append(file_names[large])
+        groups["span"].append(list(dict.fromkeys(sources[local]))[:4])
+        padded = np.append(score, 0)
+        direct.update(grams=local, scoped=local[np.isin(file_ids[local], selected)],
+                      size=local[np.isin(file_ids[local], large)],
+                      joint=rank(score + padded[dest]), placebo=rank(score + padded[random_dest]))
+        for name, order in direct.items():
+            entries[name] += int(any(contains(i, call) for i in order[:4]))
         row = {}
         for arm in ("bm25", "atlas", "rank256", "iter", "iter_other", "atlas_other",
                     "atlas_first_other", "links", "first_link", "shuffled", "rank256_link", "bm25_link",
                     "rank256_other", "rank256_first_other", "rank256_shuffled", "bm25_first_other",
                     "tfidf", "tfidf_first_other", "tfidf_link", "rank256_roles", "atlas_roles",
                     "bm25_roles", "tfidf_roles", "rank256_permuted", "rank256_drop_top", "rank256_top_only",
-                    "rank256_multi", "atlas_multi", "bm25_multi", "tfidf_multi"):
+                    "rank256_multi", "atlas_multi", "bm25_multi", "tfidf_multi",
+                    "scoped_multi", "grams_multi", "size_multi", "joint_multi", "placebo_multi"):
             ledger = OpenLedger(paths, 8, 8 * 65536)
             opened = {}
 
@@ -362,13 +436,34 @@ def run(directory, *, mask_docstrings=False, paraphrase=False, prose=False):
             raise ValueError("unreachable additional helper")
         follow(caller, definition, vector(""), transfer)
 
+    def coverage(shortlists):
+        # Every off-diagonal assignment uses another question's shortlist.
+        if any(len(set(group)) != 4 for group in shortlists):
+            raise ValueError("expected four distinct files")
+        hits = np.array([[(c[0] in group, d[0] in group) for _, c, d in cases]
+                         for group in shortlists])
+        both = hits.all(axis=2)
+        callers = hits[:, :, 0]
+        size = sum(map(len, data.values()))
+
+        def mismatched(matrix):
+            return float(matrix.sum() - matrix.trace()) / (len(cases) - 1)
+
+        return dict(caller=int(callers.trace()), both=int(both.trace()),
+                    mismatched_caller=mismatched(callers), mismatched_both=mismatched(both),
+                    mean_byte_fraction=float(np.mean([sum(len(data[f]) for f in group) / size
+                                                      for group in shortlists])))
+
     def paired(left, right):
         diffs = Counter(r[left][2] - r[right][2] for r in results)
         return {"wins": diffs[1], "losses": diffs[-1], "ties": diffs[0]}
 
     return dict(revision=REV, spans=n, cases=len(results), definitions=len({d for _, _, d in cases}),
                 mask_docstrings=mask_docstrings, paraphrase=paraphrase, verbatim_queries=verbatim,
-                unreachable=unreachable,
+                unreachable=unreachable, entry_at_4=dict(entries),
+                files_at_4={name: coverage(rows) for name, rows in groups.items()},
+                joint_vs={arm: paired("joint_multi", arm) for arm in
+                          ("grams_multi", "placebo_multi", "atlas_multi")},
                 oracle_call_then_definition=dict(oracle),
                 top_context=list(vocab)[top], extra_definitions=len(extra), extra_oracle=dict(transfer),
                 caller_files=len({c[0] for _, c, _ in cases}),
