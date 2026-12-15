@@ -92,6 +92,7 @@ The server handles subsequent atlas_orient requests independently. No source
 is opened by either call. Always verify candidate bytes before citing them.
 """
 from dataclasses import replace
+from functools import partial
 import hashlib
 from pathlib import Path
 from threading import Lock
@@ -701,8 +702,12 @@ class NativeSession:
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
-              details=False, trained_off=None, step_diagnostics=False, pause=False, joint=False):
+              details=False, trained_off=None, step_diagnostics=False, pause=False, joint=False,
+              _feedback=None):
         """Only offline paired replays may substitute a private control session."""
+        if _feedback is not None and (not step_diagnostics or pause or trained_off is not None
+                                      or control is not None or refractory_bias is not None or joint):
+            raise ValueError("feedback replay requires unmodified step diagnostics")
         if type(joint) is not bool:
             raise ValueError("expected boolean joint")
         if type(step_diagnostics) is not bool or (step_diagnostics and not details):
@@ -768,6 +773,8 @@ class NativeSession:
                     table = binding.joint_index
             lookup = table.readout if details or pause else table.rank
             transition = self._params.transition if trained_off is None else trained_off
+            if _feedback is not None:
+                transition = partial(_feedback, transition)
             if pause:
                 transition = None
                 diagnostic["pause"] = True
