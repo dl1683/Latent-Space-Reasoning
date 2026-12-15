@@ -284,6 +284,60 @@ def _follow(paths, index, seed, question, rank, *, condition, capture=None):
     return intervals, ledger.bytes_read, ledger.verified
 
 
+def _tail_headroom(paths, index, data, cases, changed, baselines, entire_order):
+    """Offline only. Which blind misses could a perfect reserved tail repair?
+
+    Require a partition of each support so that all missing pointers are
+    necessary. Count complete sets only, since order matters for partial hits.
+    """
+    def size(ps):
+        return sum(p.byte_end - p.byte_start for p in ps)
+
+    grouped = {}
+    for p in index.pointers:
+        grouped.setdefault(p.source_id, []).append(p)
+    counts = Counter()
+    for (_, support), row, (eligible, _, _) in zip(cases, baselines, entire_order, strict=True):
+        if support & changed:
+            counts["changed"] += 1
+            continue
+        gold = []
+        for name in sorted(support):
+            end = 0
+            for p in sorted(grouped[name], key=lambda p: p.byte_start):
+                if p.byte_start != end or p.byte_end <= end:
+                    raise ValueError("expected a partition of each support")
+                end = p.byte_end
+                gold.append(p)
+            if end != len(data[name]):
+                raise ValueError("expected a partition of each support")
+        if len(gold) > 16:
+            raise ValueError("too many pointers for a perfect top 16")
+        missing = set(gold) - set(row[:12])
+        tail = row[12:]
+        over_opens = len(missing) > len(tail)
+        over_bytes = size(missing) > size(tail)
+        if not missing:
+            outcome = "protected"
+        elif missing.issubset(tail):
+            outcome = "at_risk"
+        elif over_opens or over_bytes:
+            outcome = "both_caps" if over_opens and over_bytes else "open_cap" if over_opens else "byte_cap"
+        else:
+            outcome = "repairable"
+            counts["needs_" + str(len(missing))] += 1
+            if any(not _complete(eligible.get(n, []), len(data[n])) for n in support):
+                counts["repairable_beyond_order"] += 1
+        ideal = _reserved_follow_row(index, row, gold)
+        intervals, spent, opens = _read(paths, ideal)
+        complete = all(_complete(intervals.get(n, []), len(data[n])) for n in support)
+        if (complete != (outcome in {"protected", "at_risk", "repairable"})
+                or spent > size(row) or opens > len(row)):
+            raise RuntimeError("verified tail replay disagrees with capacity")
+        counts[outcome] += 1
+    return dict(counts)
+
+
 def _reach(paths, index, cases):
     """Offline selection ceilings. Hold the original 16-open expansion fixed.
 
@@ -442,7 +496,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     baseline opens and cap at the baseline's actual open and byte spend.
     They explicitly retain baseline candidates on abstention. reach=True
     grades verified discoveries beyond two_pass after all searches. Its
-    label-assisted ceilings are diagnostics only. The CLI remains donor-free.
+    label-assisted ceilings are diagnostics only. two_pass_tail_headroom
+    always uses the blind row, even with oracle=True. Protected and at_risk
+    partition blind successes. needs_N subdivides repairable misses by the
+    required number of tail pointers including any to retain. The subset
+    repairable_beyond_order requires introducing evidence absent from the
+    entire blind candidate order. The CLI remains donor-free.
 
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
@@ -510,11 +569,14 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                           added_pointers=len(new - old), dropped_pointers=len(old - new))
             results.setdefault(label, []).append(_read(paths, row))
 
+        blind_rows = []
         seed_sources = [] if follow else None
         for case, (q, _) in enumerate(cases):
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
             results.setdefault("paired", []).append(_read(paths, paired))
             two_pass = index.shortlist(q, 16384, "two_pass", False, max_opens=16)
+            if reach:
+                blind_rows.append(two_pass)
             results.setdefault("two_pass", []).append(_read(paths, two_pass))
             if oracle:
                 fixed, expanded = _first_hop_rows(index, q, first_hops[case], two_pass)
@@ -589,6 +651,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             results.setdefault("paired_capped", []).append(_read(paths, paired, budget))
             results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
         pools = _reach(paths, index, cases) if reach else None
+        if reach:
+            metadata["two_pass_tail_headroom"] = _tail_headroom(
+                paths, index, data, cases, changed, blind_rows, pools["entire_order"])
     if comparisons:
         metadata["raw_ranking_counts"] = comparisons
     if reserved_counts:

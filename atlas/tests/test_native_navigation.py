@@ -110,6 +110,30 @@ def test_whole_paragraph_coverage():
     assert not _complete([(0, 10)], 11)
 
 
+def test_blind_tail_headroom_charges_actual_spend_and_retained_supports(tmp_path):
+    from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
+    from atlas.benchmarks.native_musique_navigation import _tail_headroom
+
+    data = {str(i): f"paragraph {i:02}".encode() for i in range(17)}
+    data["large"] = b"longer than two tail paragraphs together"
+    paths = {n: tmp_path / n for n in data}
+    for n, f in paths.items():
+        f.write_bytes(data[n])
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
+    pointers = {p.source_id: p for p in index.pointers}
+    base = tuple(pointers[str(i)] for i in range(14))
+    cases = [("q", s) for s in ({"1"}, {"2", "13"}, {"12", "14"}, {"large"},
+                                {"14", "15", "16"}, {"14", "15"}, {"3"})]
+    rows = [base] * 5 + [base[:12] + (pointers["large"],), base]
+    eligible = [({"12": [(0, len(data["12"]))]}, 12, 1)] * len(rows)
+    assert _tail_headroom(paths, index, data, cases, {"3"}, rows, eligible) == {
+        "repairable_beyond_order": 1,
+        "protected": 1, "at_risk": 1, "repairable": 1, "needs_2": 1,
+        "byte_cap": 1, "both_caps": 1, "open_cap": 1, "changed": 1}
+
+
 def test_reach_counts_unique_candidates_and_separates_new_evidence_from_reranking(tmp_path):
     from types import SimpleNamespace
     from atlas.benchmarks.native_musique_navigation import _grade, _read, _reach
