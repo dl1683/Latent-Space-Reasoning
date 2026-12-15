@@ -107,6 +107,53 @@ def training_panel(path, panel, *, temperature, weight, title_last=False):
             EvidencePlan(tuple(data), pointers, labels, temperature, weight))
 
 
+def _match_lengths(lengths, count, total):
+    """Deterministic swaps among whole documents, fail closed on a residual."""
+    if len(lengths) < count:
+        raise ValueError("insufficient foreign documents")
+    selected = set(sorted(lengths)[:count])
+    delta = total - sum(lengths[n] for n in selected)
+    while delta:
+        inside, outside = {}, {}
+        for name, length in sorted(lengths.items()):
+            (inside if name in selected else outside).setdefault(length, name)
+        direction = 1 if delta > 0 else -1
+        for step in range(min(abs(delta), max(lengths.values())), 0, -1):
+            change = step * direction
+            donor = next((n for n in inside if n + change in outside), None)
+            if donor is not None:
+                selected.remove(inside[donor])
+                selected.add(outside[donor + change])
+                delta -= change
+                break
+        else:
+            raise ValueError("could not match whole-document token budget")
+    return sorted(selected)
+
+
+def _foreign_documents(reader, data, pool, limit, title_last):
+    """Match writer length without consulting questions, answers or supports."""
+    from atlas.kv_reader import serialize_exact_prefix_units
+
+    def body(raw):
+        return raw.rsplit(b"\n", 1)[0] if title_last else raw.split(b"\n", 1)[-1]
+
+    blocked = {body(raw) for raw in data.values()}
+    candidates = {name: raw.decode() for name, raw in pool.items()
+                  if name not in data and body(raw) not in blocked}
+    target = reader._framed_cpu_ids([raw.decode() for raw in data.values()],
+                                    max_total_tokens=limit).shape[1]
+    lengths = {name: len(reader.tokenizer(serialize_exact_prefix_units([doc]),
+                                          add_special_tokens=False)["input_ids"])
+               for name, doc in candidates.items()}
+    names = _match_lengths(lengths, len(data), target - reader.sink_len)
+    documents = [candidates[name] for name in names]
+    if reader._framed_cpu_ids(documents, max_total_tokens=limit).shape[1] != target:
+        raise ValueError("foreign corpus tokenization mismatch")
+    return documents, dict(tokens=target, sources=len(names),
+                           source_ids_sha256=sha256("\n".join(names).encode()).hexdigest())
+
+
 def _complete(intervals, size):
     end = 0
     for left, right in sorted(intervals):
@@ -154,7 +201,7 @@ def _grade(results, data, cases, changed):
         successes[arm] = np.array(full)
     for arm, full in successes.items():
         for ref in ("bm25", "local", "local_linked", "paired", "two_pass", "atlas",
-                    "off", "off_two_pass", "matched"):
+                    "off", "off_two_pass", "matched", "foreign", "foreign_two_pass"):
             if ref not in successes:
                 continue
             base = successes[ref]
@@ -164,16 +211,22 @@ def _grade(results, data, cases, changed):
                 disjoint=sum(map(len, disjoint)), arms=stats)
 
 
-def run(path, panel=0, title_last=False, *, session=None):
+def run(path, panel=0, title_last=False, *, session=None, foreign=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
     two private rankings, holding the value index and any exact prefix fixed.
     Score each ranking directly and after two-pass expansion. No decoding,
-    no foreign slots, and no hidden fallback on empty rankings. Supplying a
+    no hidden fallback on empty rankings. With foreign=True, a third ranking
+    substitutes recurrent slots from equal-length training text. Only the
+    target index can return pointers. The control excludes exact paragraph
+    duplicates, though entities and near-duplicates may overlap. Supplying a
     session runs the donor. The command-line replay remains donor-free.
     """
+    if foreign and (session is None or session._slot_only_limit is None or session._reuse):
+        raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     data, cases, changed = _panel(path, panel, title_last)
+    metadata = {}
     atlas = Atlas()
     with TemporaryDirectory() as folder, ExitStack() as cleanup:
         paths = {name: Path(folder) / name for name in data}
@@ -186,8 +239,25 @@ def run(path, panel=0, title_last=False, *, session=None):
         shuffled = np.random.default_rng(42).permutation(index.dest)
         if session is not None:
             cleanup.callback(session.invalidate)
+            if foreign:
+                from atlas.benchmarks.native_session import NativeSession
+
+                pool = {}
+                for other in range(4):
+                    if other != panel:
+                        pool.update(_panel(path, other, title_last)[0])
+                documents, metadata["foreign_control"] = _foreign_documents(
+                    session._reader, data, pool, session._slot_only_limit, title_last)
+                control = NativeSession(session._reader, session._gated, session._params,
+                                        max_total_tokens=session._limit,
+                                        slot_only_max_corpus_tokens=session._slot_only_limit)
+                control._device = session._device
+                cleanup.callback(control.invalidate)
+                control.load(documents)
+                del pool, documents
             version = session.load_atlas(atlas, directory, data, enable_ranking=True)
         results = {}
+        comparisons = {}
         for q, _ in cases:
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
             results.setdefault("paired", []).append(_read(paths, paired))
@@ -201,13 +271,24 @@ def run(path, panel=0, title_last=False, *, session=None):
             seeds = atlas.orient(q, k=16).pointers
             external = {"atlas": seeds}
             if session is not None:
-                for arm, use_slots in (("off", False), ("matched", True)):
-                    ranked = session.rank(q, version=version, k=16, use_slots=use_slots)
+                for arm in (("off", "matched", "foreign") if foreign else ("off", "matched")):
+                    if arm == "foreign":
+                        ranked = session._rank(q, version=version, k=16, use_slots=True, control=control)
+                    else:
+                        ranked = session.rank(q, version=version, k=16, use_slots=arm == "matched")
                     if ranked is None:
                         raise RuntimeError("expected a pointer sequence, including for abstentions")
                     external[arm] = tuple(ranked)
                     row = index.shortlist(None, 16384, None, False, ranked=external[arm], max_opens=16)
                     results.setdefault(arm, []).append(_read(paths, row))
+                for baseline in (("off", "foreign") if foreign else ("off",)):
+                    left, right = external["matched"], external[baseline]
+                    counts = comparisons.setdefault("matched_vs_" + baseline, Counter())
+                    counts.update(questions=1, both_empty=int(not left and not right),
+                                  changed_order_or_set=int(left != right),
+                                  changed_set=int(set(left) != set(right)),
+                                  changed_first=int(left[:1] != right[:1]),
+                                  shared_pointers=len(set(left) & set(right)))
             for arm, ranked in external.items():
                 row = index.shortlist(q, 16384, "two_pass", False, ranked=ranked, max_opens=16)
                 results.setdefault(arm + "_two_pass", []).append(_read(paths, row))
@@ -220,8 +301,10 @@ def run(path, panel=0, title_last=False, *, session=None):
             budget = results["bm25"][-1][1]
             results.setdefault("paired_capped", []).append(_read(paths, paired, budget))
             results.setdefault("two_pass_capped", []).append(_read(paths, two_pass, budget))
+    if comparisons:
+        metadata["raw_ranking_counts"] = comparisons
     return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
-                source_bytes=sum(map(len, data.values())), **_grade(results, data, cases, changed))
+                source_bytes=sum(map(len, data.values())), **metadata, **_grade(results, data, cases, changed))
 
 
 if __name__ == "__main__":

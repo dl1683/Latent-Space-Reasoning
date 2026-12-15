@@ -358,6 +358,11 @@ class NativeSession:
         with no such token are omitted. Pointer byte limits never change.
         A flat score vector abstains. Retired generations raise.
         """
+        return self._rank(question, version=version, k=k, use_slots=use_slots)
+
+    @torch.no_grad()
+    def _rank(self, question, *, version, k, use_slots, control=None):
+        """Only offline paired replays may substitute a private control session."""
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
         suffix = _question_suffix(question)
@@ -374,9 +379,22 @@ class NativeSession:
             prompt = reader.sink_prefix + suffix if world.bank is None else suffix
             ids = reader.tokenizer(prompt, add_special_tokens=world.bank is None, return_tensors="pt")["input_ids"]
             reader._check_seq_limit((0 if world.bank is None else world.bank[2]) + ids.shape[1] + 2, self._limit)
-            result = binding.value_index.rank(reader, self._gated, world.bank,
-                                              world.memory if use_slots else None,
+            memory = world.memory if use_slots else None
+            if control is not None:
+                other = control._worlds.head()
+                foreign = other.payload
+                if (not use_slots or control is self or control._device is not self._device
+                        or control._reader is not reader or control._params is not self._params
+                        or control._gated is not self._gated or foreign is None or foreign.binding is not None
+                        or world.bank is not None or foreign.bank is not None
+                        or foreign.corpus_tokens != world.corpus_tokens or foreign.writes != world.writes
+                        or foreign.memory is None or foreign.memory is world.memory):
+                    raise ValueError("expected a matched-length recurrent control from the same frozen writer")
+                memory = foreign.memory
+            result = binding.value_index.rank(reader, self._gated, world.bank, memory,
                                               ids.to(reader.device), self._params.transition, k)
+            if control is not None and control._worlds.head() is not other:
+                raise RuntimeError("control corpus retired during ranking")
             binding.validate()
             return result
 

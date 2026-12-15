@@ -18,6 +18,47 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 class NativeWriterTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_foreign_replay_swaps_only_memory_on_one_target_table(self):
+        from atlas.benchmarks import native_session as session, native_musique_navigation as replay
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        reader, _ = self._recording_reader()
+        target = {"a": b"title\n" + b" ocean" * 130, "b": b"title\n" + b" forest" * 130}
+        foreign = {"c": b"title\n" + b" city" * 130, "d": b"title\n" + b" river" * 130,
+                   "0": b"other\n" + b" ocean" * 130}
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=lambda h: h)
+        harness = session.NativeSession(reader, self.gated, params, max_total_tokens=128,
+                                        slot_only_max_corpus_tokens=1024)
+        reader._prefill_cpu_ids = lambda w: (None, w.float()[None, :, :, None].expand(1, 8, -1, 128),
+                                              w.shape[1])
+        other, matched = object(), object()
+        self.gated.prepare_memory.side_effect = [other, matched]
+        seen = []
+
+        def panel(path, number, title_last):
+            return (foreign if number else target), [("Which?", {"a"})], set()
+
+        def rank(table, r, g, bank, memory, ids, transition, k):
+            self.assertIsNone(bank)
+            self.assertEqual({p.source_id for p in table.pointers}, set(target))
+            seen.append((table, memory, ids))
+            return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
+
+        with patch.object(replay, "_panel", panel), patch.object(ValueIndex, "rank", rank), \
+                patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
+            report = replay.run(None, session=harness, foreign=True)
+        self.assertEqual([m for _, m, _ in seen], [None, matched, other])
+        self.assertTrue(all(t is seen[0][0] and torch.equal(ids, seen[0][2]) for t, _, ids in seen))
+        self.assertIsNone(harness._worlds.head().payload)
+        self.assertEqual(report["arms"]["matched"]["foreign_wins_losses"], [1, 0])
+        self.assertEqual(report["arms"]["matched_two_pass"]["foreign_two_pass_wins_losses"], [1, 0])
+        self.assertEqual(report["arms"]["foreign_two_pass"]["abstentions"], 1)
+        self.assertEqual(report["raw_ranking_counts"]["matched_vs_foreign"]["changed_set"], 1)
+        self.assertEqual(report["raw_ranking_counts"]["matched_vs_off"]["shared_pointers"], 0)
+        from hashlib import sha256
+        self.assertEqual(report["foreign_control"]["source_ids_sha256"], sha256(b"c\nd").hexdigest())
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_evidence_reuses_forward_windows_only(self):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
