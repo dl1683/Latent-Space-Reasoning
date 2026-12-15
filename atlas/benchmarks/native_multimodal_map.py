@@ -71,6 +71,11 @@ def build_maps(model, processor, ids, records, pin, *, hidden, **guards):
     inputs = hide_titles(records) if hidden else records
     expected = tuple(pin[k] for k in ("source_digest", "forward", "reverse"))
     _, views, errors, drift = capture_orders(model, processor, inputs, expected, **guards)
+    return terminal_maps(sources, views), errors, drift
+
+
+def terminal_maps(sources, views):
+    """Bind already aligned terminal rows to this bank's verified source order."""
     maps = {}
     for name, forward, reverse in (
             ("joint", views.joint_forward, views.joint_reverse),
@@ -78,4 +83,4 @@ def build_maps(model, processor, ids, records, pin, *, hidden, **guards):
         maps[name] = SourceMap.build(sources, forward, reverse)
         maps[name + "_forward"] = SourceMap.build(sources, forward)
         maps[name + "_reverse"] = SourceMap.build(sources, reverse)
-    return maps, errors, drift
+    return maps

@@ -2140,3 +2140,35 @@ wins and losses against isolated on the same questions. Report the
 12-bank and 10-bank subsets separately, including order disagreement
 and the eight failed Follow leads. This is a proposed quality protocol.
 The technical check above produced no question scores.
+
+#### Running the matched comparison after GPU admission
+
+The [evaluation driver](native_multimodal_eval.py) takes one canonical
+bank from `panel` and its matching row from `_csv("hidden")`. Complete
+the offline replay first. The caller owns GPU admission, pacing, the
+per-forward guard and teardown. Supply only question strings to the run.
+
+```python
+questions = [q for q, _, _ in cases]
+result = run_bank(model, processor, pin, hidden, ids, records, questions, before=guard)
+# Grade saved results after collection with the original panel.
+rows = grade_bank(result, pin, ids, records, cases)
+```
+
+Before inference the driver checks both orders of both title conditions
+and verifies identical vision inputs. It encodes each image once per
+bank and reuses the merged and DeepStack rows across eight decoder
+passes, hidden first. Each question gets one independent forward after
+map construction, using the same attended terminal as the sources.
+The fixed instruction is “Given a question, retrieve relevant sources
+that help answer the question.” The processor replay covers 1,268
+query tokens total (43–67 each). Across 12 banks the planned budget
+is 142 image calls, 96 bank decoder calls and 24 question calls.
+
+Each question gets two verified opens per map across two conditions
+and six maps per condition (576 total opens). Keep source IDs private
+in the JSON traces. Publish graded rows with the question hashes.
+Positive delta means joint alone found both required sources, negative
+means isolated alone succeeded. Compare against visible title baselines
+as operational references since they have access to extra metadata.
+The offline replay and CPU tests supply no 8B retrieval outcomes.

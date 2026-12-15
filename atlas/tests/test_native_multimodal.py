@@ -96,7 +96,7 @@ def test_capture_uses_same_visual_rows_and_only_changes_cross_record_attention(m
                 expected &= owners[:, None] == owners[None, :]
             assert torch.equal(attention_mask[0, 0], expected)
             visual = inputs_embeds[visual_pos_masks]
-            assert visual[::64, 0].tolist() == ([1., 2.] if arm < 2 else [2., 1.])
+            assert visual[::64, 0].tolist() == ([1., 2.] if arm % 4 < 2 else [2., 1.])
             for i, layer in enumerate(deepstack_visual_embeds):
                 assert torch.equal(layer, visual+2*(i+1))
             decoded.append(arm)
@@ -124,6 +124,60 @@ def test_capture_uses_same_visual_rows_and_only_changes_cross_record_attention(m
     for order, last in zip(views, pooled):
         assert [float(order[k][0, 0]) for k in (0, 2)] == [1., 2.]
         assert last.shape == (4, 4096)
+
+    from atlas.benchmarks import native_multimodal_eval as ev
+    from atlas.benchmarks.native_multimodal import _capture
+
+    calls.clear()
+    guards.clear()
+    decoded.clear()
+    wrong = [records[2], records[1], records[0], records[3]]
+    wrong_pin = (source_digest(wrong), *(input_digest(prepare(processor, config, order, max_tokens=4096))
+                                        for order in (wrong, wrong[::-1])))
+    with pytest.raises(ValueError, match="visual inputs"):
+        _capture(model, processor, [(records, pins), (wrong, wrong_pin)], **opts)
+    assert not calls and not guards
+    hidden = ev.hide_titles(records)
+    batches[:0] = [prepare(processor, config, order, max_tokens=4096)
+                   for order in (hidden, hidden[::-1])]
+    pin = dict(bank="same", images="2", sources="4", source_digest=pins[0],
+               forward=pins[1], reverse=pins[2])
+    masked = dict(bank="same", source_digest=source_digest(hidden),
+                  forward=input_digest(batches[0]), reverse=input_digest(batches[1]))
+    query_ids = []
+
+    def encode(language, frames, is_query, *, before):
+        assert len(decoded) == 8 and is_query and len(frames) == 1
+        before()
+        ids, pos = frames[0]
+        assert ids[-1] == 151643 and pos[-1] < len(ids)-1
+        query_ids.append(ids)
+        return torch.ones(1, 4096).numpy(), []
+
+    monkeypatch.setattr(ev, "checked_language", lambda *args: model)
+    monkeypatch.setattr(ev, "checked_independent", encode)
+    result = ev.run_bank(model, processor, pin, masked, tuple("abcd"), records,
+                         ("What is red?", "What is blue?"), before=opts["before"])
+    assert len(calls) == len(set(calls)) == len(set(query_ids)) == 2
+    assert len(guards) == result["forwards"] == 12
+    assert len(result["traces"]) == 24
+    assert all(ids == ("b", "a") and size == len(records[0][1])+9
+               for ids, size in result["traces"].values())
+    import json
+    result = json.loads(json.dumps(result))
+    cases = [(q, dict(text=t, image=im),
+              dict(question_sha256=h, disjoint=1, follow=0, follow_first=0, linked=1))
+             for (q, t, im), h in zip([("What is red?", "b", "a"), ("What is blue?", "d", "c")],
+                                      result["questions"], strict=True)]
+    result["traces"]["hidden/isolated/0"] = [["d", "c"], len(records[2][1])+10]
+    result["traces"]["hidden/isolated/1"] = result["traces"]["hidden/isolated/0"]
+    rows = ev.grade_bank(result, pin, tuple("abcd"), records, cases)
+    assert [row["delta"] for row in rows] == [1, -1, 0, 0]
+    with pytest.raises(ValueError, match="misaligned"):
+        ev.grade_bank(result, pin, tuple("abcd"), records, cases[::-1])
+    result["audits"]["hidden"]["drift"][0] = float("nan")
+    with pytest.raises(ValueError, match="audit"):
+        ev.grade_bank(result, pin, tuple("abcd"), records, cases)
 
 
 def test_title_follow_uses_verified_text_and_full_image_payload(tmp_path):

@@ -177,8 +177,15 @@ def capture_orders(model, processor, records, expected, *, before, max_tokens, t
     rows and terminal rows in original record order, both with TokenViews
     fields. The caller owns pacing, telemetry, source binding and release.
     """
+    result, = _capture(model, processor, [(records, expected)], before=before,
+                       max_tokens=max_tokens, tolerance=tolerance, boundary_limit=boundary_limit)
+    return result
+
+
+@torch.inference_mode()
+def _capture(model, processor, variants, *, before, max_tokens, tolerance, boundary_limit):
+    """Validate all title variants before the first call and share vision within this bank."""
     import math
-    from atlas.benchmarks.native_facet_capture import TokenViews
     from atlas.benchmarks.native_facet_pilot import checked_language
 
     if (not 0 < max_tokens <= 4096 or not all(math.isfinite(x) and x >= 0
@@ -187,11 +194,23 @@ def capture_orders(model, processor, records, expected, *, before, max_tokens, t
     language = checked_language(model, processor.tokenizer, before, boundary_limit)
     if model.visual.training or list(model.config.vision_config.deepstack_visual_indexes) != [8, 16, 24]:
         raise ValueError("unexpected visual model")
+    prepared = [_orders(processor, model.config, records, expected, max_tokens)
+                for records, expected in variants]
+    forward = prepared[0][0]
+    for other, _ in prepared[1:]:
+        if any(not torch.equal(forward[key], other[key]) for key in ("pixel_values", "image_grid_thw")):
+            raise ValueError("title variant changed visual inputs")
+    features = _vision(model, forward, before, language.embed_tokens.weight.device)
+    return tuple(_decode_orders(model, language, pair, features, before, tolerance, boundary_limit)
+                 for pair in prepared)
+
+
+def _orders(processor, config, records, expected, max_tokens):
     records = tuple(records)
     sources, forward_pin, reverse_pin = expected
     if source_digest(records) != sources:
         raise ValueError("original records changed before capture")
-    batches = [prepare(processor, model.config, order, max_tokens=max_tokens)
+    batches = [prepare(processor, config, order, max_tokens=max_tokens)
                for order in (records, records[::-1])]
     if tuple(map(input_digest, batches)) != (forward_pin, reverse_pin):
         raise ValueError("multimodal bank changed before capture")
@@ -199,7 +218,13 @@ def capture_orders(model, processor, records, expected, *, before, max_tokens, t
     if not torch.equal(forward["pixel_values"].reshape(-1, 256, 1536).flip(0),
                        reverse["pixel_values"].reshape(-1, 256, 1536)):
         raise ValueError("record reversal changed patch order")
-    features = _vision(model, forward, before, language.embed_tokens.weight.device)
+    return batches
+
+
+def _decode_orders(model, language, batches, features, before, tolerance, boundary_limit):
+    import math
+    from atlas.benchmarks.native_facet_capture import TokenViews
+
     states, terminals, errors, drift = [], [], [], []
     for reverse_order, batch in enumerate(batches):
         for separate in (False, True):

@@ -228,6 +228,7 @@ def transfer(root):
 def main():
     import torch
     from transformers import AutoProcessor, Qwen3VLConfig
+    from atlas.benchmarks.native_multimodal_eval import question_frame
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transfer", action="store_true", help="also run the disjoint TRAIN metadata check")
@@ -239,8 +240,10 @@ def main():
     torch.set_num_threads(1)
     processor = AutoProcessor.from_pretrained(args.processor, local_files_only=True)
     config = Qwen3VLConfig.from_pretrained(args.processor, local_files_only=True)
+    lengths = []
     for hidden, (pin, ids, records, cases) in zip(
             _csv("hidden"), panel(args.dataset, args.images), strict=True):
+        lengths.extend(len(question_frame(processor, q)[0]) for q, _, _ in cases)
         masked = hide_titles(records)
         if hidden["bank"] != pin["bank"] or source_digest(masked) != hidden["source_digest"]:
             raise ValueError("hidden source mismatch")
@@ -256,7 +259,9 @@ def main():
         costs = dict(zip(ids, torch.bincount(batch["owners"]).tolist(), strict=True))
         verify_controls(ids, records, cases, costs)
         print(pin["bank"][:6], sum(costs.values()), "verified")
-    print("Verified 12 banks, 24 questions and 384 source opens including diagnostics.")
+    if (len(lengths), min(lengths), max(lengths), sum(lengths)) != (24, 43, 67, 1268):
+        raise ValueError("unexpected query framing")
+    print("Verified 12 banks, 24 questions (1268 tokens) and 384 source opens including diagnostics.")
     if args.transfer:
         transfer(args.dataset)
 
