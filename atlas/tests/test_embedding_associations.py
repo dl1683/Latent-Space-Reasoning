@@ -10,6 +10,53 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.engine import Atlas
 
 
+def test_protect_next_affordable_heading_target_after_two_verified_reads(tmp_path):
+    from atlas.benchmarks.embedding_two_leads import after_two, compare_reads
+
+    data = {"a": b"alpha", "b": b"see Copper Bridge today",
+            "c": b"Copper Bridge\nmaterial", "d": b"other", "e": b"long paragraph " * 10}
+    paths = {s: tmp_path / s for s in data}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    directory = tmp_path / "index"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rows = np.random.default_rng(238).normal(size=(5, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, directory, data, lambda _: rows))
+    a, b, c, d, e = bank.pointers
+    session = MapSession(bank, lambda _: rows[3], search=lambda _: [a, b, e, c, d])
+    request = session.plan("probe", search_only=True, max_calls=3, max_bytes=60)
+    policies = ("base", "discount", "protected", "protected_wrong")
+    reads = compare_reads(bank, request, rows[3], paths, policies=policies)
+    assert reads["protected"] == reads["protected_wrong"] == reads["base"]
+    assert reads["base"][2][0] == "c" and reads["discount"][2][0] == "d"
+    callback = after_two(bank, request, rows[3])
+    assert callback(((a, data["a"]),), (a, b, c)) is None
+    # Enough room for e before c. The later link cannot veto promotion.
+    roomy = session.plan("probe", search_only=True, max_calls=3, max_bytes=512)
+    reads = compare_reads(bank, roomy, rows[3], paths, policies=policies)
+    assert reads["protected"] == reads["discount"] != reads["base"]
+    calls = []
+    live = MapSession(bank, lambda q: calls.append(q) or rows[3], search=lambda _: bank.pointers)
+    ledger = OpenLedger(paths, 4, 512)
+    pairs, trace = live.record_after_two("probe", ledger)
+    assert calls == ["probe"] and len(pairs) == ledger.verified == 4
+    assert trace.prefix_count == 2
+    expected = compare_reads(bank, live.plan("probe", max_calls=4, max_bytes=512),
+                             rows[3], paths, policies=("protected",))
+    assert list(trace.opened) == expected["protected"]
+    pairs, trace = live.record_after_two("probe", OpenLedger(paths, 3, 512),
+                                         stop=lambda opened: len(opened) == 1)
+    assert len(pairs) == 1 and not trace.replacement
+    with pytest.raises(ValueError):
+        after_two(bank, request, rows)
+    with pytest.raises(ValueError):
+        after_two(bank, request, rows[3], policy="other")
+    atlas.maintain(withdraw_sources=["c"], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        callback(((a, data["a"]), (b, data["b"])), (a, b, c))
+
+
 def test_verified_third_read_preserves_prefix_and_resumes(tmp_path):
     from atlas.benchmarks.embedding_two_leads import compare_reads
 

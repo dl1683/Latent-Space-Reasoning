@@ -293,6 +293,17 @@ class MapSession:
 
     def plan(self, question, *, max_calls=8, max_bytes=3072, search_only=False):
         """With search_only, preserve the search order and bypass all dense scoring."""
+        return self._plan(question, max_calls, max_bytes, search_only)[0]
+
+    def record_after_two(self, question, ledger, *, stop=None):
+        """Experimental protected third-source promotion with one query encoding."""
+        from atlas.benchmarks.embedding_two_leads import after_two
+
+        request, vector = self._plan(question, ledger.max_calls, ledger.max_bytes, False)
+        callback = after_two(self._bank, request, vector)
+        return request.record(ledger, replan=callback, stop=stop)
+
+    def _plan(self, question, max_calls, max_bytes, search_only):
         if type(search_only) is not bool:
             raise TypeError("expected boolean search_only")
         if search_only and self._search is None:
@@ -307,8 +318,8 @@ class MapSession:
         if search_only:
             pointers = self._bank._search_pointers(order)
             details = tuple((p, None, None, i, (), None, ()) for i, p in enumerate(pointers, 1))
-            return Request(question, Preview(max_calls, max_bytes, self._bank._binding, details))
+            return Request(question, Preview(max_calls, max_bytes, self._bank._binding, details)), None
         vector = self._encode_query(question)
         plan = self._bank.preview(vector, max_calls=max_calls, max_bytes=max_bytes,
                                   search_order=order, rerank_links=order is not None)
-        return Request(question, plan)
+        return Request(question, plan), vector

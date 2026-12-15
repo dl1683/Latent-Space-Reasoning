@@ -181,6 +181,58 @@ data. These results test numerical updates to a query over compressed
 source codes. They do not measure jointly encoded token states, prove
 implicit reasoning or establish answer quality.
 
+### Try a protected update from the harness
+
+```python
+ledger = OpenLedger(paths, 4, 2048)
+pairs, trace = session.record_after_two(question, ledger, stop=enough)
+```
+
+This experimental binary-map path uses the same search and single query
+encoding as `plan`. The callback waits for verified reads from two
+distinct sources. It finds the first unopened span in the original plan
+that fits the remaining bytes. If either source mentions that destination's
+unique multi-token heading, keep the original plan. The edge reflects
+the full indexed source and need not occur in the opened span.
+
+Otherwise subtract the mean of the two source sign codes (each scaled
+to unit length) from the centered, rotated unit query. Promote the top
+opening from a different source and resume the original ranking. The
+ledger skips duplicates and spans that no longer fit. There is one
+opportunity to update. Early stopping takes precedence. Use a fresh
+ledger for each question and keep traces private.
+
+To repeat the comparison, use `compare_reads` as above with
+`policies=("base", "discount", "protected", "protected_wrong")` and
+a separate request budget for each cap. Protected wrong keeps the
+same heading check but discounts codes halfway around the table.
+Only the offline scorer sees support labels. This experiment reuses
+the TRAIN cases that motivated the protection rule.
+
+| Calls / bytes | Base | Discount | Protected | Protected wrong | Protected wins/losses vs base | vs discount | vs protected wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 / 1536 | 303 | 311 | 317 | 299 | 31/17 | 7/1 | 30/12 |
+| 4 / 2048 | 381 | 385 | 394 | 386 | 28/15 | 11/2 | 19/11 |
+| 8 / 3072 | 466 | 469 | 472 | 469 | 10/4 | 4/1 | 8/5 |
+
+Each count requires complete verified support out of 560. All 560
+full-budget base sequences matched the prior traces. At every cap
+the protected trace matched either base or discount for every question.
+
+| Calls | Protected first complete by read, starting at 2 | Protected total bytes | Protected irrelevant bytes | No direct, base → protected /380 | Direct, base → protected /180 |
+| --- | --- | ---: | ---: | --- | --- |
+| 3 | 224, 93 | 605621 | 193597 | 246 → 262 | 57 → 55 |
+| 4 | 237, 108, 49 | 818909 | 340389 | 286 → 303 | 95 → 91 |
+| 8 | 237, 117, 65, 24, 13, 12, 4 | 1468850 | 919749 | 328 → 336 | 138 → 136 |
+
+At four calls protection restored 11 linked cases relative to discount
+and lost two unlinked cases. The remaining linked deficit versus base
+is four. The strongest separation from protected wrong was at three
+calls. Total bytes rose vs base at three and eight calls. This supports
+trying the opt-in path under tight budgets. Keep the standard planner
+as the default pending replication on fresh questions. The update uses
+the identities of verified sources, without re-encoding their contents.
+
 ## Allocate the remaining budget with a local reader
 
 Use this opt-in step when the reader can assign a utility to each proposed

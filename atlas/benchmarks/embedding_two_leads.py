@@ -74,34 +74,63 @@ def assess(bank, associations, questions, vectors, traces, labels, changed, mode
     return stats
 
 
-def compare_reads(bank, request, vector, paths):
+def after_two(bank, request, vector, *, policy="protected"):
+    """Build a Request.record callback. Bind to the original query and budget.
+
+    Protect the next affordable source when an opened source mentions its
+    heading. Otherwise promote a new opening using a discounted query.
+    """
+    if bank._binding is not request.preview._binding or not isinstance(bank.table, BinaryRows):
+        raise ValueError("expected request from this binary map")
+    if policy not in ("question", "discount", "wrong", "protected", "protected_wrong"):
+        raise ValueError("unknown lead policy")
+    if np.shape(vector) != bank.center.shape:
+        raise ValueError("expected one query vector")
+    bank._binding.validate()
+    query = rotate(unit(unit(vector) - bank.center), bank.table.signs)
+
+    def replan(opened, initial):
+        leads = list(dict.fromkeys(p.source_id for p, _ in opened))
+        if len(leads) < 2:
+            return None
+        bank._binding.validate()
+        ids = np.array([bank._source_pos[s] for s in leads])
+        if policy in ("protected", "protected_wrong"):
+            seen = {p for p, _ in opened}
+            remaining = request.preview.max_bytes - sum(len(raw) for _, raw in opened)
+            following = next((p for p in initial if p not in seen
+                              and p.byte_end - p.byte_start <= remaining), None)
+            if following is not None:
+                target = bank._source_pos[following.source_id]
+                if any(bank.mentions.links[i, target] for i in ids):
+                    return initial
+        q = query.copy()
+        if policy != "question":
+            if policy in ("wrong", "protected_wrong"):
+                ids = (ids + len(bank.pointers) // 2) % len(bank.pointers)
+            codes = np.unpackbits(bank.table.codes[ids], axis=1).astype(np.float32)
+            q -= ((codes * 2 - 1) / np.float32(len(q) ** .5)).mean(axis=0)
+        scores = bank.table.scores_rotated(q)
+        for i in np.argsort(-scores, kind="stable"):
+            pointer = bank.pointers[i]
+            if pointer.source_id not in leads:
+                return (pointer, *initial)
+        return initial
+
+    return replan
+
+
+def compare_reads(bank, request, vector, paths, *, policies=("base", "question", "discount", "wrong")):
     """Promote one opening after two distinct sources. Keep the rest of the plan."""
     from atlas.benchmarks.verified_opens import OpenLedger
 
     if bank._binding is not request.preview._binding or not isinstance(bank.table, BinaryRows):
         raise ValueError("expected request from this binary map")
     result = {}
-    for policy in ("base", "question", "discount", "wrong"):
-        def replan(opened, initial):
-            leads = list(dict.fromkeys(p.source_id for p, _ in opened))
-            if len(leads) < 2:
-                return None
-            q = rotate(unit(unit(vector) - bank.center), bank.table.signs)
-            if policy != "question":
-                ids = np.array([bank._source_pos[s] for s in leads])
-                if policy == "wrong":
-                    ids = (ids + len(bank.pointers) // 2) % len(bank.pointers)
-                codes = np.unpackbits(bank.table.codes[ids], axis=1).astype(np.float32)
-                q -= ((codes * 2 - 1) / np.float32(len(q) ** .5)).mean(axis=0)
-            scores = bank.table.scores_rotated(q)
-            for i in np.argsort(-scores, kind="stable"):
-                pointer = bank.pointers[i]
-                if pointer.source_id not in leads:
-                    return (pointer, *initial)
-            return initial
-
+    for policy in policies:
+        replan = None if policy == "base" else after_two(bank, request, vector, policy=policy)
         ledger = OpenLedger(paths, request.preview.max_calls, request.preview.max_bytes)
-        pairs, _ = request.record(ledger, replan=None if policy == "base" else replan)
+        pairs, _ = request.record(ledger, replan=replan)
         if ledger.verified != len(pairs) or ledger.calls != len(pairs):
             raise RuntimeError("unverified read")
         result[policy] = [(p.source_id, p.byte_start, p.byte_end) for p, _ in pairs]
