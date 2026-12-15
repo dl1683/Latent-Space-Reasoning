@@ -198,6 +198,52 @@ class ValueBuilder:
         return ValueIndex(tuple(p for p, _, _ in self.spans), self.sums / lengths[:, None])
 
 
+class _PackedRows(NamedTuple):
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+    @classmethod
+    def pack(cls, rows):
+        scales = rows.abs().amax(dim=1, keepdim=True) / 127
+        scales.masked_fill_(scales == 0, 1.)
+        return cls((rows / scales).round().clamp_(-127, 127).to(torch.int8), scales.flatten())
+
+    def project(self, vector):
+        # Bound transient float storage even for a large corpus.
+        block = max(1, (1 << 20) // self.codes.shape[1])
+        return torch.cat([part.float() @ vector for part in self.codes.split(block)]) * self.scales
+
+
+class PackedEmbeddings:
+    """Inference-only int8 rows, optionally in a corpus-fitted singular basis.
+
+    Fit on final document vectors only. Keep projected row lengths so the
+    dot products approximate the original scores without a second cosine
+    normalization. The ranker needs no training examples or query history.
+    """
+
+    @torch.no_grad()
+    def __init__(self, rows, projection_rank=None):
+        self.basis = None
+        if projection_rank is not None:
+            if type(projection_rank) is not int or not 1 <= projection_rank <= min(rows.shape):
+                raise ValueError("projection rank must fit the document matrix")
+            _, _, right = torch.linalg.svd(rows, full_matrices=False)
+            basis = right[:projection_rank]
+            rows = rows @ basis.T
+            self.basis = _PackedRows.pack(basis)
+        self.documents = _PackedRows.pack(rows)
+
+    @property
+    def tensor_bytes(self):
+        return sum(t.nbytes for group in (self.documents, self.basis) if group is not None for t in group)
+
+    def scores(self, query):
+        if self.basis is not None:
+            query = self.basis.project(query)
+        return self.documents.project(query)
+
+
 class ValueIndex:
     """Retain one centered vector per covered pointer. No token IDs."""
 

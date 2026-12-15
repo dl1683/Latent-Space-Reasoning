@@ -33,6 +33,27 @@ def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
             arms["joint_two_pass"]["all_complete"] - arms["centered_two_pass"]["all_complete"])
 
 
+def test_packed_embedding_projection_matches_low_rank_dot_products():
+    import torch
+    from atlas.benchmarks.native_value_index import PackedEmbeddings
+
+    gen = torch.Generator().manual_seed(137)
+    rows = torch.randn(80, 96, generator=gen)
+    rows[0] = 0
+    query = torch.randn(96, generator=gen)
+    basis = torch.linalg.svd(rows, full_matrices=False).Vh[:24]
+    for rank in (None, 24):
+        packed = PackedEmbeddings(rows, rank)
+        expected = rows @ query if rank is None else (rows @ basis.T) @ (basis @ query)
+        actual = packed.scores(query)
+        assert actual[0] == 0
+        assert (actual - expected).norm() < .02 * expected.norm()
+        assert packed.tensor_bytes == (80 * 100 if rank is None else 80 * 28 + 24 * 100)
+    for rank in (True, 0, -1, 81):
+        with pytest.raises(ValueError, match="projection rank"):
+            PackedEmbeddings(rows, rank)
+
+
 def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_path):
     import torch
     from atlas.benchmarks.native_session import bind_embeddings
@@ -50,6 +71,11 @@ def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_pa
     assert rank([0., 1., 0.], k=1)[0].source_id == "b"
     assert rank([0., 0., 2.], k=1)[0].source_id == "z"
     assert received == [("west coast", "coast harbor", "north")]
+    packed = bind_embeddings(atlas, tmp_path, data, encode, int8=True, projection_rank=2)
+    assert packed.tensor_bytes == 3 * 4 + 3 * (2 + 4) + 2 * (3 + 4)
+    assert packed([0., 1., 0.], k=1)[0].source_id == "b"
+    with pytest.raises(ValueError, match="int8"):
+        bind_embeddings(atlas, tmp_path, data, encode, projection_rank=2)
     for invalid in ([0., 0., 0.], [1., float("nan"), 1.], [1., 0.], [0, 1, 0]):
         with pytest.raises(ValueError):
             rank(invalid)
@@ -63,6 +89,8 @@ def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_pa
     atlas.maintain(add_or_edit_sources=[("a", b"changed")])
     with pytest.raises(RuntimeError, match="generation changed"):
         rank([1., 0., 0.])
+    with pytest.raises(RuntimeError, match="generation changed"):
+        packed([1., 0., 0.])
 
 
 def test_joint_values_receive_incoming_context_in_pointer_order():

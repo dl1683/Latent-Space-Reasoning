@@ -22,7 +22,7 @@ from atlas.benchmarks.native_session import bind_embeddings
 from atlas.engine import Atlas
 
 
-def replay(path, encode_documents, encode_query, *, title_last=False):
+def replay(path, encode_documents, encode_query, *, title_last=False, int8=False, projection_rank=None):
     data, cases, changed = _panel(path, 0, title_last, development=True)
     atlas = Atlas()
     short, full = {}, {}
@@ -42,7 +42,8 @@ def replay(path, encode_documents, encode_query, *, title_last=False):
                 raise RuntimeError("embedding order changed")
             return matrix
 
-        ranks = {mode: bind_embeddings(atlas, root / "index", data, reuse, mode=mode)
+        ranks = {mode: bind_embeddings(atlas, root / "index", data, reuse, mode=mode,
+                                       int8=int8, projection_rank=projection_rank)
                  for mode in ("raw", "centered", "joint")}
 
         def capped(results, baseline, external):
@@ -93,5 +94,6 @@ def replay(path, encode_documents, encode_query, *, title_last=False):
                 losses = sum(b and not a for a, b in zip(left, right, strict=True))
                 comparisons[arm][ref] = dict(wins=wins, losses=losses,
                                              **_support_sensitivity(groups, left, right))
-        reports[budget] = dict(report, joint_comparisons=comparisons)
+        reports[budget] = dict(report, joint_comparisons=comparisons,
+                               tensor_bytes={name: rank.tensor_bytes for name, rank in ranks.items()})
     return reports

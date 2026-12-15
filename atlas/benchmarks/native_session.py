@@ -209,7 +209,7 @@ def _ranking_sources(atlas, index_dir, sources, enable_follow, enable_joint):
 
 
 def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], encode_documents,
-                    *, mode="joint"):
+                    *, mode="joint", int8=False, projection_rank=None):
     """Compile a verified snapshot with any trusted local text embedding function.
 
     encode_documents receives a tuple of UTF-8 span strings once and returns
@@ -225,11 +225,19 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     cosine ("raw"), mean subtraction after unit normalization ("centered")
     and added incoming phrase context ("joint"). Only the chosen table is
     retained. Query inputs are single vectors. No encoder runs at lookup.
+
+    int8=True packs each row with its own scale. With projection_rank=r
+    also fit an r-dimensional basis on the final corpus rows and pack
+    both factors. Compilation uses a full economy SVD. rank.tensor_bytes
+    counts retained vectors, scales, basis and center, excluding Atlas
+    metadata, the encoder, and temporary working memory.
     """
-    from atlas.benchmarks.native_value_index import ValueIndex
+    from atlas.benchmarks.native_value_index import PackedEmbeddings, ValueIndex
 
     if mode not in ("raw", "centered", "joint"):
         raise ValueError("unknown embedding mode")
+    if type(int8) is not bool or (projection_rank is not None and not int8):
+        raise ValueError("projection requires int8=True")
     binding, checked, graph = _ranking_sources(atlas, index_dir, sources, False, mode == "joint")
     pointers = tuple(sorted((binding.pin.payload.pointers[int(uid)] for uid in binding.pin.payload.active_ids),
                             key=lambda p: (p.source_id, p.byte_start)))
@@ -259,18 +267,28 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
         table = ValueIndex(pointers, rows)
         if graph is not None:
             table = table.joint(graph)
+    center = table.center
+    if int8:
+        packed = PackedEmbeddings(table.rows, projection_rank)
+        score = packed.scores
+        size = packed.tensor_bytes
+    else:
+        score = table.rows.mv
+        size = table.rows.nbytes
     binding.validate()
 
     def rank(query_vector, *, k=16):
         if type(k) is not int or k < 1:
             raise ValueError("expected a positive candidate count")
         binding.validate()
-        query = unit(query_vector, (width,)) - table.center
-        scores = table.rows @ torch.nn.functional.normalize(query, dim=0)
-        result, _ = table._rank_scores(scores, k)
+        query = unit(query_vector, (width,)) - center
+        scores = score(torch.nn.functional.normalize(query, dim=0))
+        order = () if scores.max() == scores.min() else torch.argsort(scores, descending=True, stable=True)[:k].tolist()
+        result = tuple(pointers[i] for i in order)
         binding.validate()
         return result
 
+    rank.tensor_bytes = size + center.nbytes
     return rank
 
 
