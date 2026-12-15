@@ -56,14 +56,20 @@ def replay_refinement(path, encode_documents, encode_query, encode_followup, *, 
     For the optional two-lead comparison pass
     policies=("immediate", *BridgeIndex.policies).
     """
+    first = []
+    data, cases, changed = _panel(path, 0, development=True, first_hops=first)
+    return _replay_panel(data, cases, changed, first, encode_documents, encode_query, encode_followup,
+                         projection_rank, policies, budgets)
+
+
+def _replay_panel(data, cases, changed, first, encode_documents, encode_query, encode_followup,
+                  projection_rank, policies, budgets):
     if not budgets or any(type(k) is not int or k not in (6, 8, 16) for k in budgets) or len(set(budgets)) != len(budgets):
         raise ValueError("expected distinct budgets from 6, 8, 16")
     if (not policies or not set(policies) <= {"immediate", "deferred", "second", "both", *BridgeIndex.policies}
             or len(set(policies)) != len(policies)):
         raise ValueError("expected distinct refinement policies")
     callbacks = {p: _feedback_policy(p) for p in policies if p not in BridgeIndex.policies}
-    first = []
-    data, cases, changed = _panel(path, 0, development=True, first_hops=first)
     atlas = Atlas()
     results = {k: {} for k in budgets}
     with TemporaryDirectory() as directory:

@@ -37,6 +37,35 @@ def test_external_replay_reuses_one_encoding_across_budgets(monkeypatch):
             arms["joint_two_pass"]["all_complete"] - arms["centered_two_pass"]["all_complete"])
 
 
+def test_transfer_panel_excludes_shared_questions_titles_and_distractors(tmp_path):
+    from atlas.benchmarks.embedding_2wiki import _select, panel
+    from atlas.benchmarks.native_musique_navigation import _support_components
+
+    def record(q, distractor, body):
+        return dict(question=q, context=dict(title=[q + " east", q + " west", distractor],
+                                            sentences=[[q, "east"], [q, "west"], [body]]),
+                    supporting_facts=dict(title=[q + " west", q + " east", q + " east"]))
+
+    previous = {"old": b"North\nBody text"}
+    questions = [("Earlier question", set())]
+    rows = [record(" earlier QUESTION ", "first", "alpha"),
+            record("a", "NORTH", "beta"), record("b", "third", "body   TEXT"),
+            record("c", "fourth", "delta"), record("d", " FOURTH ", "epsilon"),
+            record("e", "sixth", "DELTA"), record("f", "last", "final")]
+    data, cases, changed = _select(rows, previous, questions, 2)
+    assert [q for q, _ in cases] == ["c", "f"]
+    assert not changed and len(data) == 6 and len(_support_components(cases)) == 2
+    for question, support in cases:
+        assert {data[n].decode().splitlines()[0] for n in support} == {
+            question + " east", question + " west"}
+    with pytest.raises(ValueError, match="insufficient disjoint"):
+        _select(rows, previous, questions, 3)
+    wrong = tmp_path / "other.parquet"
+    wrong.write_bytes(b"wrong split")
+    with pytest.raises(ValueError, match="pinned"):
+        panel(wrong, None)
+
+
 def test_refinement_replay_charges_reads_and_reuses_only_identical_prompts(monkeypatch):
     from unittest.mock import Mock
     import torch
