@@ -4,7 +4,7 @@ import pytest
 
 from atlas.benchmarks.native_answer_loss import _assignment_targets, _check_binding_targets
 from atlas.benchmarks.native_binding_panels import (
-    _articles, _assignments, binding_fit_batches, crossed_binding_orders, score_binding_orders,
+    _articles, _assignments, binding_fit_batches, binding_order_pairs, crossed_binding_orders, score_binding_orders,
 )
 from atlas.engine import Atlas
 
@@ -105,26 +105,32 @@ def test_order_balanced_fit_requires_both_labels_and_the_question():
     original = list(_assignments(articles, tuple(atlas.snapshot.pointers), ("Amber", "Birch", "Cedar"),
                                  "ABC", reorder=False, temperature=.1, weight=1.))
     plain = binding_fit_batches(original)
-    balanced = binding_fit_batches(original, balance_order=True)
-    for base, grid in zip(plain, balanced, strict=True):
-        assert len(grid) == 54
+    for base, (control, grid) in zip(plain, binding_order_pairs(original), strict=True):
+        assert len(grid) == len(control) == 54
         groups = [defaultdict(Counter) for _ in range(4)]
+        without_codes = defaultdict(Counter)
         labels = []
         for i, (docs, plan) in enumerate(grid):
             old, expected = base[(i // 18) * 6 + i % 6]
             assert plan == expected and docs[1:-1] == old[1:-1]
+            other, paired_plan = control[i]
+            assert paired_plan == plan and other[:-1] == docs[:-1]
+            assert other[-1] == old[-1]
             for j in (0, -1):
                 assert sorted(docs[j].splitlines()) == sorted(old[j].splitlines())
             desks = tuple(s.split()[0] for s in docs[0].splitlines())
             keys = tuple(s[-2] for s in docs[0].splitlines())
             titles = tuple(s.split("«")[1] for s in docs[-1].splitlines())
+            control_titles = tuple(s.split("«")[1] for s in other[-1].splitlines())
             labels.append([(frozenset(pos), frozenset(neg)) for pos, neg in plan.labels.values()])
             for q, ((target,), _) in plan.labels.items():
+                without_codes[q, other[0], control_titles][target] += 1
                 observations = [(q, keys, docs[-1]), (q, desks, docs[-1]),
                                 (q, docs[0], titles), (docs[0], docs[-1])]
                 for counts, observation in zip(groups, observations, strict=True):
                     counts[observation][target] += 1
         _check_binding_targets(labels, 9, 6)
+        assert sum(max(c.values()) for c in without_codes.values()) == 162
         for counts in groups:
             assert sum(max(c.values()) for c in counts.values()) == 54
 

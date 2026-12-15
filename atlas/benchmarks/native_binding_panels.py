@@ -118,9 +118,8 @@ def binding_fit_batches(fit, *, balance_order=False):
     weights them equally even when their count is not divisible by three.
 
     With balance_order=True use grid=(9, 6) in binding_step. This triples
-    question exposures per step to remove line-order shortcuts. Compare
-    against three presentations of the same destinations, accounting for
-    optimizer updates separately. Keep the transfer evaluation unchanged.
+    question exposures per step. Use binding_order_pairs to isolate the
+    directory layout at equal exposure. Keep transfer evaluation unchanged.
     """
     if type(balance_order) is not bool:
         raise ValueError("balance_order must be boolean")
@@ -137,6 +136,27 @@ def binding_fit_batches(fit, *, balance_order=False):
         choices = [candidates[(3 * step + i) % size] for i in range(3)]
         yield list(_assignments(articles, plan.pointers, _FIT_DESKS, _FIT_CODES,
                                 choices=choices, balanced=balance_order, **options))
+
+
+def binding_order_pairs(fit):
+    """Yield (code order, title order) grids for two independent fits.
+
+    Use one binding_step per arm with grid=(9, 6) and the same initial
+    parameters, optimizer settings and step count. Both rotate the desk
+    list. Only the directory line order differs, including identical
+    assignment labels in corresponding cells. Compare the same transfer
+    grids. Verify token costs for the admitted tokenizer before fitting.
+    """
+    for by_title in binding_fit_batches(fit, balance_order=True):
+        by_code = []
+        for docs, plan in by_title:
+            # The rendered lines begin with distinct "Code A", "Code B",
+            # "Code C" prefixes. Preserve all other text byte for byte.
+            lines = docs[-1].split("\n")
+            if len(lines) != 3:
+                raise ValueError("expected three directory lines")
+            by_code.append(([*docs[:-1], "\n".join(sorted(lines))], plan))
+        yield by_code, by_title
 
 
 def crossed_binding_orders(transfer):
