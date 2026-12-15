@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from atlas.benchmarks.embedding_associations import Associations, assess_terms
+from atlas.benchmarks.embedding_associations import Associations, assess_terms, compare_search, grade_search
 from atlas.benchmarks.embedding_map_session import LocalSearch, MapSession
 from atlas.benchmarks.embedding_source_map import SourceMap, prepare
 from atlas.benchmarks.verified_opens import OpenLedger
@@ -25,6 +25,7 @@ def test_suggest_witnesses_and_read_outside_the_original_plan(tmp_path):
     request = session.plan("orchard", max_calls=2, max_bytes=256, search_only=True)
     assert terms.rank(request) == ()
     report = json.loads(json.dumps(terms.suggest(request, weighting="search")))
+    assert terms.hints(request, weighting="search") == ("amber",)
     item, = report["terms"]
     assert item["term"] == "amber" and item["witnesses"] == 2 and item["outside"] == 1
     assert item["examples"] == [a.to_dict(), b.to_dict()]
@@ -90,3 +91,57 @@ def test_repeated_spans_from_one_source_are_one_witness(tmp_path):
     request = MapSession(bank, lambda _: None, search=lambda _: leads).plan(
         "orchard", search_only=True)
     assert not Associations(bank, search).suggest(request, weighting="search")["terms"]
+
+
+def test_term_only_handoff_executes_one_search_per_arm(tmp_path, monkeypatch):
+    class ObservedSearch(LocalSearch):
+        def __call__(self, text):
+            prompts.append(text)
+            return super().__call__(text)
+
+    data = {str(i): f"orchard amber fruit crop {i}".encode() for i in range(24)}
+    data["0"] = b"outside"
+    index = tmp_path / "index"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=index)
+    rows = np.random.default_rng(9).normal(size=(24, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, index, data, lambda _: rows))
+    search = ObservedSearch(bank, data)
+    terms = Associations(bank, search)
+    paths = {s: tmp_path / s for s in data}
+    for s, path in paths.items():
+        path.write_bytes(data[s])
+    question = "orchard"
+    prompts = []
+    donor = MapSession(bank, lambda _: rows[1]).plan(question)
+    for mode in ("map", "uniform"):
+        expected = tuple(r["term"] for r in terms.suggest(donor, weighting=mode)["terms"])
+        assert terms.hints(donor, weighting=mode) == expected
+    monkeypatch.setattr(terms, "_project", lambda *_: pytest.fail("ranked outside spans"))
+    traces = compare_search(bank, search, terms, question, rows[1], paths)
+    assert len(prompts) == 3 and prompts[0] == question
+    assert all(set(q.split()) == {"orchard", "amber", "fruit", "crop"} for q in prompts[1:])
+    for trace in traces.values():
+        assert len(trace.opened) <= 8 and sum(b - a for _, a, b in trace.opened) <= 3072
+        assert trace.replacement is None
+    paths[traces["blind"].opened[0][0]].write_bytes(b"wrong")
+    with pytest.raises(RuntimeError, match="unverified"):
+        compare_search(bank, search, terms, question, rows[1], paths)
+
+
+def test_term_grading_separates_new_source_from_reordered_evidence():
+    from dataclasses import replace
+
+    from atlas.benchmarks.adaptive_discovery import Trace
+
+    a, b, c = [(key, 0, 3) for key in "abc"]
+    blind = Trace((a, b), None, 0, (a,), 1, 3)
+    row = dict(blind=blind, map=replace(blind, initial=(c,), opened=(c,)),
+               uniform=replace(blind, initial=(b,), opened=(b,)))
+    labels = [{key: {(0, 3)}} for key in "abc"]
+    stats = grade_search(iter(labels), iter([row] * 3), set())
+    assert stats["map"]["win_blind"] == stats["map"]["loss_blind"] == 1
+    assert stats["map"]["new_complete"] == stats["map"]["new_sources"] == 1
+    assert stats["uniform"]["win_blind"] == 1 and stats["uniform"]["new_sources"] == 0
+    with pytest.raises(ValueError, match="budgets"):
+        grade_search(labels[:1], [dict(row, map=replace(blind, calls=2))], set())

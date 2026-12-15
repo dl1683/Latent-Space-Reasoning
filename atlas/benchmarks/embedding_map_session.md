@@ -298,6 +298,71 @@ found any missing source on the first suggestion. These are proposal
 counts before verifying bytes or charging displacement. Keep this
 optional for orientation. No automatic search expansion.
 
+### Can the map help through vocabulary alone?
+
+A planner can call `associations.hints(request)` to get only the suggested
+terms as a tuple of strings. This skips outside span ranking and returns
+no pointers. Keep hints local and treat them as untrusted search input.
+To generate hints before any search, make the donor request with the
+map alone. The following example uses its first 16 raw dense results.
+
+```python
+from atlas.benchmarks.embedding_map_session import Request
+
+donor = Request(question, bank.preview(encode_query(question), max_calls=8,
+                                       max_bytes=3072, expand=False))
+hints = associations.hints(donor, terms=8)
+```
+
+For an offline control, append all returned terms unchanged. Compare
+against the original question and against hints drawn from the same 16
+sources with equal weights. All three issue one LocalSearch request,
+including its usual two-pass ranking and heading expansion. No dense
+candidate is passed to search. Each arm executes on its own eight-call,
+3072-byte ledger. Only the two hint arms need the original query vector.
+This matches search and read limits, not end-to-end compute.
+
+```python
+from atlas.benchmarks.embedding_associations import compare_search, grade_search
+
+traces = [compare_search(bank, search, associations, q, encode_query(q), paths)
+          for q in questions]
+prose = grade_search(labels[:560], traces[:560], changed)
+code = grade_search(labels[560:], traces[560:], changed)
+```
+
+Use the same training_inputs, trusted files and cached 8B vectors as the
+vocabulary test. New sources count question/source pairs with all required
+bytes verified despite absence from the entire original blind search
+ranking, including its skipped results. New completions require the whole
+question to be covered and at least one such source. Changed supports
+remain misses. These are scripted retrieval outcomes, with no answer model.
+
+| Task and terms | Complete | Wins / losses vs blind | New sources | New completions | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose /560 blind | 403 | — | 0 | 0 | 4210 | 1455353 |
+| Prose map | 341 | 40 / 102 | 18 | 14 | 4147 | 1473333 |
+| Prose uniform | 243 | 24 / 184 | 10 | 9 | 4126 | 1466649 |
+| Code /160 blind | 101 | — | 0 | 0 | 1273 | 365403 |
+| Code map | 131 | 41 / 11 | 26 | 26 | 1278 | 365810 |
+| Code uniform | 81 | 20 / 40 | 10 | 10 | 1277 | 364159 |
+
+The rank weights mattered. Map terms beat uniform 117/19 on prose and
+53/3 on code. Against blind search, however, 58 of the 62 net prose
+losses came from questions without direct heading links between required
+sources (291 → 233, 20 wins and 78 losses). The preceding vocabulary
+overlap metric used hybrid donors and failed to establish downstream
+utility. Here we used dense donors alone to keep one search per arm.
+Only 14 of the 40 prose wins required a source absent from the original
+search proposals. Additional vocabulary can also push useful evidence
+out of budget.
+
+Code has a single labeled target per question. A code hit does not
+establish program correctness. The earlier [linked hybrid replay](embedding_hybrid_controls.py)
+completed 466 prose and 151 code questions on these panels. Keep the
+original question available and treat hints as optional planner input.
+The experiment does not support automatic expansion or a domain switch.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each

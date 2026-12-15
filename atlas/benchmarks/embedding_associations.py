@@ -32,6 +32,11 @@ class Associations:
         """Outside pointers for a harness to consider in Request.record's replan."""
         return self._project(request, terms, limit, weighting)[1]
 
+    def hints(self, request, *, terms=8, weighting="map"):
+        """Return only the local planning vocabulary. Skip outside span ranking."""
+        selected, *_ = self._selection(request, terms, weighting)
+        return tuple(self._terms[j] for j in selected)
+
     def suggest(self, request, *, terms=8, limit=8, weighting="map"):
         """Return a JSON-ready local vocabulary and distinct outside span pointers.
 
@@ -41,13 +46,13 @@ class Associations:
         """
         return self._project(request, terms, limit, weighting)[0]
 
-    def _project(self, request, terms, limit, weighting):
+    def _selection(self, request, terms, weighting):
         self._binding.validate()
         if request.preview._binding is not self._binding:
             raise ValueError("expected a request from this map")
         if weighting not in ("map", "search", "uniform"):
             raise ValueError("unknown weighting")
-        if any(type(k) is not int or k < 1 for k in (terms, limit)):
+        if type(terms) is not int or terms < 1:
             raise ValueError("expected positive limits")
         weights = {}
         for p, raw, _, lexical, *_ in request.preview._details:
@@ -66,6 +71,13 @@ class Associations:
                 scores[self._vocab[token]] = 0.
         active = np.flatnonzero(scores > 0)
         selected = sorted(active, key=lambda j: (-scores[j], self._terms[j]))[:terms]
+        self._binding.validate()
+        return selected, weights, witnesses, outside, scores
+
+    def _project(self, request, terms, limit, weighting):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("expected positive limits")
+        selected, weights, witnesses, outside, scores = self._selection(request, terms, weighting)
         summary = [dict(term=self._terms[j], witnesses=int(witnesses[j]),
                         outside=int(outside[j]), weight=float(scores[j])) for j in selected]
         suggestions, order = [], []
@@ -81,7 +93,7 @@ class Associations:
                 best = sorted(evidence, key=lambda key: -weights[key])[:2]
                 entry["examples"] = [evidence[key].to_dict() for key in best]
             relevance = spans @ scores[selected]
-            seen = set(ids)
+            seen = set(weights)
             for i in np.argsort(-relevance, kind="stable"):
                 if relevance[i] <= 0 or len(suggestions) == limit:
                     break
@@ -132,3 +144,55 @@ def assess_terms(data, questions, labels, changed, reports):
                 if name != other:
                     scores[name]["win_" + other] += hit and not rival
     return totals, scores
+
+
+def compare_search(bank, search, associations, question, vector, paths):
+    """Offline term-only intervention with one LocalSearch per arm.
+
+    Use a cached 8B vector for the original question. No dense pointers,
+    heading expansion from the map or model calls enter the search callback.
+    The blind control ignores the vector. Return private traces for
+    paired attribution against the blind proposal list.
+    """
+    from atlas.benchmarks.embedding_map_session import MapSession, Request
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    if bank._binding is not search._binding or bank._binding is not associations._binding:
+        raise ValueError("expected one generation")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("expected nonempty question")
+    session = MapSession(bank, lambda _: vector, search=search)
+    blind = session.plan(question, search_only=True)
+    _, base = blind.record(OpenLedger(paths, 8, 3072))
+    traces = {"blind": base}
+    rows = bank.preview(vector, max_calls=8, max_bytes=3072, expand=False)
+    donor = Request(question, rows)
+    for name in ("map", "uniform"):
+        hints = associations.hints(donor, weighting=name)
+        prompt = " ".join([question, *hints])
+        request = session.plan(prompt, search_only=True)
+        _, traces[name] = request.record(OpenLedger(paths, 8, 3072))
+    return traces
+
+
+def grade_search(labels, traces, changed):
+    """Grade full coverage and newly verified support beyond blind search."""
+    from dataclasses import replace
+
+    from atlas.benchmarks.adaptive_discovery import diagnose
+    from atlas.benchmarks.embedding_hybrid_controls import assess
+
+    traces = list(traces)
+    labels = list(labels)
+    rows = [{name: t.opened for name, t in row.items()} for row in traces]
+    _, counts = assess(labels, rows, changed)
+    for label, row in zip(labels, traces, strict=True):
+        blind = row["blind"]
+        for name, t in row.items():
+            if (t.calls, t.budget) != (blind.calls, blind.budget):
+                raise ValueError("expected matching budgets")
+            result = diagnose(label, replace(t, initial=blind.initial), changed)
+            counts[name].update(new_sources=result["new_sources"], new_spans=result["new_spans"],
+                                calls=len(t.opened),
+                                new_complete=int(result["complete"] and result["new_sources"] > 0))
+    return counts
