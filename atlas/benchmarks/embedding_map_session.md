@@ -215,6 +215,89 @@ own first two reads. At four calls and 2048 bytes repeat gained 40 and
 lost 24 on prose (338 → 354). At four calls and 1536 bytes it gained
 and lost 25 (293 → 293). Report byte limits alongside read counts.
 
+## Discover vocabulary for a follow-up search
+
+Build the optional local association index once per snapshot from the
+existing map and LocalSearch. A harness can ask for terms that were absent
+from its question but recur across distinct proposed sources and also
+occur outside the plan. This is a way to choose follow-up vocabulary.
+It never opens files or adds an encoder call at query time.
+
+```python
+from atlas.benchmarks.embedding_associations import Associations
+
+associations = Associations(bank, search)
+request = session.plan(question)
+report = associations.suggest(request, terms=8, limit=8)
+for item in report["terms"]:
+    print(item["term"], item["witnesses"], item["outside"])
+```
+
+Each term includes two example span pointers from different supporting
+sources. These can be other spans of the proposed sources. The suggestions
+list contains distinct outside sources, each with its strongest matching
+span, score and matching terms. Use `associations.rank(request)` for
+Pointer objects compatible with Request.record's replan callback. Keep
+terms and pointers private. Verify original bytes before relying on them.
+An association can reflect a common word or an ambiguous name. The
+suggestions never automatically displace scheduled evidence.
+
+The index pools lexical postings into binary source-by-term incidence.
+Each proposed source votes once with its best reciprocal raw map rank
+(`weighting="map"`), reciprocal lexical rank (`"search"`) or unit
+weight (`"uniform"`). Missing ranks get zero. Require two positive
+sources and an occurrence beyond all proposals, including skipped ones.
+Exclude tokenized question terms. Multiply summed votes by
+`log((sources + 1) / (document_frequency + 1))`. Keep positive scores,
+breaking ties alphabetically. Apply these weights to the existing span
+BM25 columns to suggest further reads. All controls use the same hybrid
+proposal pool, so the search weighting here is not a blind-search run.
+
+### Vocabulary overlap and outside candidates
+
+Use the same 6606-source mixed TRAIN bank and LocalSearch as
+[the reach test](embedding_map_reach.py). All 720 initial proposal
+orders matched its saved traces. The extra source incidence, owner,
+frequency and IDF arrays occupied 3007488 bytes, excluding Python
+objects, working buffers and the existing search index.
+
+```python
+from atlas.benchmarks.embedding_associations import assess_terms
+
+reports = []
+for question in questions:
+    request = session.plan(question)
+    reports.append({mode: associations.suggest(request, weighting=mode, terms=8, limit=32)
+                    for mode in ("map", "search", "uniform")})
+totals, scores = assess_terms(data, questions[:560], labels[:560], changed, reports[:560])
+```
+
+Count a hit if a suggestion absent from the question occurs in annotated
+bytes from at least two distinct required sources. Use annotated sentences
+on 2Wiki and entire support sources on MuSiQue. Of 560 questions, 404
+have any such term. Keep all others and changed supports as misses.
+Split groups using [support_groups](embedding_support_groups.py).
+
+| Weighting | First term /560 | Any of eight /560 | Direct /180 | No direct /380 | Distinct question-term hits /1602 |
+|---|---:|---:|---:|---:|---:|
+| Map | 137 | 318 | 124 | 194 | 664 |
+| Search | 122 | 300 | 130 | 170 | 666 |
+| Uniform | 154 | 300 | 116 | 184 | 612 |
+
+At eight terms map won/lost 47/29 against search and 50/32 against
+uniform. Against search it won/lost 33/9 without direct heading links
+and 14/20 with them. Uniform led on the first term. The term metric
+was added after the outside candidate check. It can reward incidental
+overlap and does not establish a relationship or better answers.
+
+Separately, compare the outside suggestion source IDs with required IDs
+absent from the entire initial proposal list. Of 24 missing prose sources
+across questions, map/search/uniform surfaced 2/2/1 in eight suggestions
+and 4/5/3 in 32. None surfaced either missing CosQA source. No method
+found any missing source on the first suggestion. These are proposal
+counts before verifying bytes or charging displacement. Keep this
+optional for orientation. No automatic search expansion.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each
