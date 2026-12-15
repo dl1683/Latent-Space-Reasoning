@@ -214,6 +214,14 @@ def _embedding_pointers(binding):
                         key=lambda p: (p.source_id, p.byte_start, int(p.unit_id))))
 
 
+def _embedding_binding(atlas, index_dir):
+    publication = atlas._publication
+    pin = publication.head()
+    binding = _Binding(publication, pin, Path(index_dir).resolve(), pin.payload.loaded_manifest_sha256)
+    binding.validate()
+    return binding
+
+
 def restore_embeddings(atlas, index_dir, blob, *, receipt, runtime_sha256):
     """Restore a private ranker against an authorized, unchanged Atlas manifest.
 
@@ -223,10 +231,7 @@ def restore_embeddings(atlas, index_dir, blob, *, receipt, runtime_sha256):
     """
     from atlas.benchmarks.embedding_snapshot import decode
 
-    publication = atlas._publication
-    pin = publication.head()
-    binding = _Binding(publication, pin, Path(index_dir).resolve(), pin.payload.loaded_manifest_sha256)
-    binding.validate()
+    binding = _embedding_binding(atlas, index_dir)
     return decode(binding, _embedding_pointers(binding), blob, receipt, runtime_sha256)
 
 

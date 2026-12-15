@@ -19,10 +19,11 @@ from atlas.benchmarks.native_value_index import PackedEmbeddings, _PackedRows
 from atlas.snapshot import Pointer
 
 
-def _receipt(blob, manifest, runtime):
+def _receipt(blob, manifest, runtime, *, writer=False):
     if not isinstance(runtime, str) or not re.fullmatch(r"[0-9a-f]{64}", runtime):
         raise ValueError("expected the trusted runtime SHA256")
-    h = sha256(b"atlas-external-embedding-v1\0" + bytes.fromhex(manifest) + bytes.fromhex(runtime))
+    domain = b"atlas-embedding-writer-v1\0" if writer else b"atlas-external-embedding-v1\0"
+    h = sha256(domain + bytes.fromhex(manifest) + bytes.fromhex(runtime))
     h.update(blob)
     return h.hexdigest()
 
@@ -63,6 +64,18 @@ class EmbeddingWriter:
     The optional writer cache costs one float32 vector per distinct live
     span, separate from the serving snapshot. Clear it before authorization
     changes or when switching encoders. Retire old exports independently.
+
+    For a private restart, save the cache separately from the serving
+    snapshot. Keep its receipt independently trusted. Restore against the
+    unchanged persisted generation before applying the next edit::
+
+        blob, receipt = writer.export_cache(runtime_sha256=runtime)
+        writer = EmbeddingWriter.restore_cache(
+            loaded, directory, encode_documents, blob, receipt=receipt, runtime_sha256=runtime)
+
+    The caller attests to the same encoder, prompt and pooling settings.
+    The cache is sensitive full-width derived data. Exclude it from serving
+    bundles and retire saved copies when sources are withdrawn.
     """
 
     def __init__(self, atlas, index_dir, encode_documents):
@@ -70,11 +83,58 @@ class EmbeddingWriter:
         self._directory = Path(index_dir).resolve()
         self._encode = encode_documents
         self._cache = {}
+        self._manifest = None
+        self._runtime = None
         self._lock = Lock()
 
     def clear(self):
         with self._lock:
             self._cache.clear()
+            self._manifest = self._runtime = None
+
+    def export_cache(self, *, runtime_sha256):
+        """Serialize one float32 row per distinct active span, in digest order."""
+        from safetensors.torch import save
+        from atlas.benchmarks.native_session import _embedding_binding
+
+        with self._lock:
+            if not self._cache:
+                raise ValueError("bind the writer before exporting its cache")
+            binding = _embedding_binding(self._atlas, self._directory)
+            if binding.digest != self._manifest:
+                raise RuntimeError("writer generation changed, rebind before export")
+            if self._runtime is not None and runtime_sha256 != self._runtime:
+                raise ValueError("writer runtime changed")
+            blob = save({"vectors": torch.stack([self._cache[k] for k in sorted(self._cache)])})
+            receipt = _receipt(blob, binding.digest, runtime_sha256, writer=True)
+            binding.validate()
+            self._runtime = runtime_sha256
+            return blob, receipt
+
+    @classmethod
+    def restore_cache(cls, atlas, index_dir, encode_documents, blob, *, receipt, runtime_sha256):
+        """Recover the writer without reading source text or running the encoder."""
+        from safetensors.torch import load
+        from atlas.benchmarks.native_session import _embedding_binding, _embedding_pointers
+
+        binding = _embedding_binding(atlas, index_dir)
+        if type(blob) is not bytes or _receipt(blob, binding.digest, runtime_sha256, writer=True) != receipt:
+            raise ValueError("writer cache, manifest or runtime does not match trusted receipt")
+        keys = sorted({bytes.fromhex(p.sha256) for p in _embedding_pointers(binding)})
+        tensors = load(blob)
+        rows = tensors.get("vectors")
+        if (set(tensors) != {"vectors"} or rows.dtype != torch.float32 or rows.ndim != 2
+                or not keys or rows.shape[0] != len(keys) or not rows.shape[1]):
+            raise ValueError("invalid writer cache layout")
+        norms = rows.norm(dim=1)
+        if not torch.isfinite(norms).all() or (norms <= 0).any():
+            raise ValueError("invalid writer cache vectors")
+        writer = cls(atlas, binding.directory, encode_documents)
+        # Independent storage lets later withdrawals release individual rows.
+        writer._cache = {key: row.clone() for key, row in zip(keys, rows, strict=True)}
+        writer._manifest, writer._runtime = binding.digest, runtime_sha256
+        binding.validate()
+        return writer
 
     def bind(self, sources, *, mode="joint", int8=False, projection_rank=None):
         from atlas.benchmarks.native_session import bind_embeddings
@@ -113,8 +173,10 @@ class EmbeddingWriter:
             except BaseException:
                 # The previous generation may have been withdrawn. Fail closed.
                 self._cache.clear()
+                self._manifest = self._runtime = None
                 raise
             self._cache = staged
+            self._manifest = rank._binding.digest
             return rank, work
 
 

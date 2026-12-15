@@ -410,6 +410,71 @@ def test_restored_embedding_reader_can_refine_once_with_remaining_budget(tmp_pat
     encode.assert_called_once_with("initial")
 
 
+def test_writer_restart_reuses_only_current_vectors_and_rejects_stale_state(tmp_path):
+    from unittest.mock import Mock
+    import torch
+    from safetensors.torch import load, save
+    from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, _receipt
+    from atlas.benchmarks.native_session import bind_embeddings, restore_embeddings
+
+    atlas = Atlas()
+    data = {"a": b"north", "b": b"south", "c": b"north", "d": b"west"}
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+
+    def vectors(spans):
+        return torch.tensor([list(hashlib.sha256(s.encode()).digest()) for s in spans], dtype=torch.float32)
+
+    encode = Mock(side_effect=vectors)
+    options = dict(mode="joint_then_centered", int8=True, projection_rank=2)
+    runtime = "b" * 64
+    writer = EmbeddingWriter(atlas, tmp_path, encode)
+    original, _ = writer.bind(data, **options)
+    blob, receipt = writer.export_cache(runtime_sha256=runtime)
+    assert load(blob)["vectors"].shape == (3, 32)
+    writer.clear()
+    with pytest.raises(ValueError, match="bind"):
+        writer.export_cache(runtime_sha256=runtime)
+    loaded = Atlas.load(tmp_path, atlas.encoder)
+    encode.reset_mock()
+
+    def restore(payload=blob, proof=receipt, digest=runtime):
+        return EmbeddingWriter.restore_cache(loaded, tmp_path, encode, payload,
+                                             receipt=proof, runtime_sha256=digest)
+
+    with pytest.raises(ValueError, match="trusted receipt"):
+        restore(blob[:-1])
+    with pytest.raises(ValueError, match="trusted receipt"):
+        restore(digest="c" * 64)
+    with pytest.raises(ValueError, match="trusted receipt"):
+        restore_embeddings(loaded, tmp_path, blob, receipt=receipt, runtime_sha256=runtime)
+    invalid = save({"vectors": torch.ones(4, 32)})
+    with pytest.raises(ValueError, match="layout"):
+        restore(invalid, _receipt(invalid, original._binding.digest, runtime, writer=True))
+    invalid = save({"vectors": torch.zeros(3, 32)})
+    with pytest.raises(ValueError, match="vectors"):
+        restore(invalid, _receipt(invalid, original._binding.digest, runtime, writer=True))
+    resumed = restore()
+    with pytest.raises(ValueError, match="runtime"):
+        resumed.export_cache(runtime_sha256="c" * 64)
+    unchanged, work = resumed.bind(data, **options)
+    assert work.encoded == 0 and work.reused == 3 and work.duplicates == 1
+    assert unchanged.export(runtime_sha256=runtime) == original.export(runtime_sha256=runtime)
+    encode.assert_not_called()
+    loaded.maintain(add_or_edit_sources=[("a", b"east")], withdraw_sources=["d"], persist_dir=tmp_path)
+    with pytest.raises(ValueError, match="trusted receipt"):
+        restore()
+    with pytest.raises(RuntimeError, match="generation changed"):
+        resumed.export_cache(runtime_sha256=runtime)
+    data["a"] = b"east"
+    del data["d"]
+    current, _ = resumed.bind(data, **options)
+    encode.assert_called_once_with(("east",))
+    rebuilt = bind_embeddings(loaded, tmp_path, data, vectors, **options)
+    assert current.export(runtime_sha256=runtime) == rebuilt.export(runtime_sha256=runtime)
+    after = load(resumed.export_cache(runtime_sha256=runtime)[0])["vectors"]
+    assert not any(torch.equal(row, vectors(["west"])[0]) for row in after)
+
+
 def test_embedding_writer_reuses_content_and_recomputes_global_context(tmp_path):
     import torch
     from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, EmbeddingWork
