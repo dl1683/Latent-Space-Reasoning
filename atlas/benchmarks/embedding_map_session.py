@@ -72,8 +72,16 @@ class LocalSearch:
         changes = dict(changes)
         verify(changes, fresh, layout, snapshot.source_obs)
         previous = {(p.source_id, p.byte_start): row for p, row in self._stats.items()}
+        return self._refresh_stats(bank, pointers, changes, previous)
+
+    @classmethod
+    def _refresh_stats(cls, bank, pointers, changes, previous):
+        """Recompute global weights from verified changes and reusable statistics."""
+        binding = bank._binding
+        binding.validate()
+        snapshot = binding.pin.payload
         stats = {p: (span_stats(changes[p.source_id][p.byte_start:p.byte_end])
-                     if p.source_id in fresh else previous[p.source_id, p.byte_start]) for p in pointers}
+                     if p.source_id in changes else previous[p.source_id, p.byte_start]) for p in pointers}
         active = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
         index = NavigationIndex(FollowIndex.from_stats(active, stats.__getitem__))
         # Whole-body mentions apply to every span of the referring source.
@@ -82,7 +90,7 @@ class LocalSearch:
         starts = np.asarray([i for i, p in enumerate(pointers) if p.byte_start == 0])
         edges = bank.mentions.links[owners].tocoo()
         links = csr_matrix((edges.data, (edges.row, starts[edges.col])), shape=(len(pointers),) * 2)
-        return self._compiled(binding, index, links, stats)
+        return cls._compiled(binding, index, links, stats)
 
     def export(self, *, runtime_sha256, include_stats=False):
         """Private term vocabulary and postings. Trust the receipt independently."""

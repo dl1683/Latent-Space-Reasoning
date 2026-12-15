@@ -116,16 +116,36 @@ class SourceMapUpdater:
             raise ValueError("centered writer receipt mismatch")
         heads = tuple(p for p in _embedding_pointers(binding) if p.byte_start == 0)
         keys = tuple(p.source_id for p in heads)
-        rows = np.frombuffer(blob, dtype="<f4", offset=len(_CENTERED),
-                             count=len(keys) * 4096).reshape(len(keys), 4096).copy()
-        if not keys or not np.allclose(np.linalg.norm(rows, axis=1), 1., atol=1e-5):
-            raise ValueError("invalid centered source rows")
-        postings = HeadingPostings.unpack(keys, memoryview(blob)[len(_CENTERED) + rows.nbytes:])
+        rows, postings = cls._decode_cache(keys, blob)
         bank = SourceMap((binding, heads, rows, postings.links(keys)))
         writer = cls(bank, docs)
         writer._rows, writer._postings, writer._runtime = rows, postings, runtime_sha256
         binding.validate()
         return bank, writer
+
+    @staticmethod
+    def _decode_cache(keys, blob):
+        """Only for a verified cache with independently bound source order."""
+        rows = np.frombuffer(blob, dtype="<f4", offset=len(_CENTERED),
+                             count=len(keys) * 4096).reshape(len(keys), 4096).copy()
+        if not keys or not np.allclose(np.linalg.norm(rows, axis=1), 1., atol=1e-5):
+            raise ValueError("invalid centered source rows")
+        postings = HeadingPostings.unpack(keys, memoryview(blob)[len(_CENTERED) + rows.nbytes:])
+        return rows, postings
+
+    @classmethod
+    def _resume_delta(cls, atlas, binding, docs, runtime, layout, hashes, cache, changes):
+        """Stage verified writer inputs only. No stale serving bank is constructed."""
+        writer = cls.__new__(cls)
+        writer._lock = Lock()
+        writer._directory, writer._publication = binding.directory, binding.publication
+        writer._runtime, writer._docs = runtime, docs
+        writer._layout, writer._hashes = layout, hashes
+        writer._rows, writer._postings = cls._decode_cache(tuple(layout), cache)
+        binding.validate()
+        bank, work = writer.refresh_delta(atlas, changes)
+        binding.validate()
+        return bank, writer, work
 
     def _remember(self, bank, layout, refit):
         if tuple(layout) != tuple(p.source_id for p in bank.pointers):

@@ -693,6 +693,70 @@ is separate and does not roll back automatically. Publish new receipts and
 checkpoints together and retire obsolete copies. After a crash, mismatched
 generations require recovery from a consistent checkpoint or a fresh build.
 
+### Recover when Atlas committed before the hybrid writers
+
+While the current generation is healthy, capture both writers from the
+same binding. This replaces separate writer exports for recovery purposes.
+The search companion must have been built with `retain_stats=True`.
+
+```python
+from atlas.benchmarks.embedding_hybrid_recovery import HybridCheckpoint
+
+checkpoint, receipt = HybridCheckpoint.capture(writer, search, runtime_sha256=runtime)
+```
+
+Save the three byte fields `cache`, `search` and `layout` as one private
+generation. The first two are the existing centered and search writer
+archives. The third binds source IDs, whole-file hashes and ordered span
+hashes to the saved manifest. Protect the returned receipt independently.
+Finish saving and verifying the generation before starting maintenance.
+
+If Atlas commits and the process exits before the new writers are ready,
+load the current authorized Atlas and pin its intended manifest SHA-256.
+Recover from the last complete trusted checkpoint using the net changes
+since that checkpoint. Pass only current bytes of new or edited sources.
+Omit withdrawn files. The old serving map is never loaded.
+
+```python
+checkpoint = HybridCheckpoint(cache=cache_bytes, search=search_bytes, layout=layout_bytes)
+atlas = Atlas.load(index_dir, atlas_encoder)
+bank, writer, search, work = checkpoint.recover(
+    atlas, index_dir, encode_documents, changes, target_sha256=target_digest,
+    receipt=receipt, runtime_sha256=runtime)
+session = MapSession(bank, encode_query, search=search)
+```
+
+The target digest is the bare SHA-256 hex of the intended current
+`manifest.json` bytes. A mismatched target, mixed checkpoint parts or a
+different runtime fail before encoding. The updater checks unchanged
+layouts and source digests and verifies replacement bytes. Retry a failed
+recovery against a still-current target. After success capture the new
+generation and retire superseded private state. This API does not manage
+disk publication, encrypt archives or retain the change log. Use it only
+within the same authorized corpus and recipe. Rebuild if the trusted
+checkpoint or required changes are unavailable.
+
+The centered representation needs at least two distinct source vectors
+and every centered row must have nonzero norm. If a withdrawal leaves
+only one source, recovery rejects the degenerate map. Keep the old
+generation unavailable and rebuild in uncentered mode if appropriate.
+
+For the recovery replay, capture the 6606-source mixed TRAIN generation.
+Commit one Atlas maintenance operation withdrawing the 512 CosQA sources,
+replacing the first prose source in sorted ID order with the second's
+bytes and adding the first 32 sorted CosQA sources under IDs prefixed
+with `added-`. Discard the live writers and reload Atlas and the three
+saved byte fields from disk. This simulates interruption after commit.
+It does not simulate a power failure inside the filesystem.
+
+Recovery reused 6093 source rows and requested 34 span rows. A fresh build
+requested 6540. Both serving exports and the complete new writer checkpoint
+including its receipt matched byte for byte. The original layout occupied
+1465915 bytes beyond the two writer archives. Recovery took 4.72 seconds
+and a clean build of both writers took 34.34 seconds in one local replay.
+These times use cached 8B vectors and exclude Atlas maintenance, reading
+the checkpoint from disk and publishing the replacement generation.
+
 ### Hybrid update replay
 
 Repeat the [three centered updates](embedding_source_update.md#refit-replay-after-restart)
