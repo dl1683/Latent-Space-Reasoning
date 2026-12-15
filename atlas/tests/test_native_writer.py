@@ -496,6 +496,9 @@ class NativeWriterTests(unittest.TestCase):
                 patch.object(session, "generate_from_bank", side_effect=generate):
             version = harness.load(["first", "second"])
             calls.clear()
+            with self.assertRaisesRegex(ValueError, "nonempty independent questions"):
+                harness.refine(version=version, questions=iter(()), validate=lambda a, b: True)
+            self.assertFalse(calls)
             self.assertEqual(harness.refine(version=version, questions=["Q1?", "Q2?"], validate=reject),
                              {"status": "rejected", "version": version})
             self.assertEqual(calls, ["write", "ask", "ask", "ask", "ask"])

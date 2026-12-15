@@ -386,6 +386,8 @@ class NativeSession:
         if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 512:
             raise ValueError("invalid generation budget")
         suffixes = tuple(_question_suffix(q) for q in questions)
+        if not suffixes:
+            raise ValueError("expected nonempty independent questions")
         with self._device:
             self._check()
             pin = self._worlds.head()
