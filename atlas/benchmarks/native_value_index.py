@@ -216,17 +216,32 @@ class ValueIndex:
         cache, length = self._forward(reader, gated, None, memory, ids, transition)
         return tuple(table.score(cache, reader.n_layers, length, k)[0] for table in (self, other))
 
-    def readout(self, reader, gated, bank, memory, ids, transition, k):
+    def readout(self, reader, gated, bank, memory, ids, transition, k, *, step_diagnostics=False):
         cache, length = self._forward(reader, gated, bank, memory, ids, transition)
         start = perf_counter()
         pointers, scores = self.score(cache, reader.n_layers, length, k)
-        return dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers),
-                    readout_ms=(perf_counter() - start) * 1000)
+        result = dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers))
+        if step_diagnostics:
+            result["feedback_step_rankings"] = tuple(
+                dict(pointers=p, pointer_scores=s) for p, s in self.score_steps(cache, reader.n_layers, length, k))
+        result["readout_ms"] = (perf_counter() - start) * 1000
+        return result
 
     def score(self, cache, layers, length, k):
         """Read the two private update rows before any generated token enters the cache."""
         scores = self._scores(cache, layers, length)
         return self._rank_scores(scores, k)
+
+    def score_steps(self, cache, layers, length, k):
+        """Diagnostic only: rank each feedback row without a new forward or source read."""
+        values = _extract_cache_layer_kv(cache, layers - 1)[1]
+        if length < 2 or values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
+            raise RuntimeError("unexpected private query cache layout")
+        queries = values[0, :, -2:].float().transpose(0, 1).reshape(2, -1) - self.center
+        scores = normalize(queries, dim=1) @ self.rows.T
+        if not torch.isfinite(scores).all():
+            raise ValueError("nonfinite query values")
+        return tuple(self._rank_scores(row, k) for row in scores)
 
     def _rank_scores(self, scores, k):
         if scores.max() == scores.min():
