@@ -2272,3 +2272,24 @@ Use the last 50 vectors as numeric probes against the first 5,844
 Both clients returned identical plans on all 50 probes. All ordered
 top eights matched PyTorch. This measures a warm full scan of cached
 vectors on this machine. It excludes encoding, opening and answer quality.
+
+#### Describing where paired hits change
+
+After the entire run, pass the CSV from `collection.grade()` on standard
+input to `python atlas/benchmarks/multimodal_attribution.py`. It checks
+the 48 rows against the frozen questions and reports each title condition
+separately for all banks, unique supports and failed Follow leads.
+
+Following [independent review](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7750827951),
+let jt and ji be joint text and image hits, it and ii the isolated hits.
+Average the marginal change over the two possible replacement orders.
+The text contribution is `(jt-it)*(ii+ji)/2`, the image contribution
+is `(ji-ii)*(it+jt)/2`. Their sum is the change in full-hit rate after
+averaging over questions. Opposing changes count cases where one
+modality improves and the other worsens, leaving both arms incomplete.
+
+These are descriptive shares of the observed outcome. For example,
+substituting the existing Linked and Follow controls as a test fixture
+splits the five added pairs equally between text and image, even though
+only the first-read rule changed and neither policy scores pixels.
+The report cannot establish visual reasoning or causal mechanisms.
