@@ -377,6 +377,7 @@ def _prefix_completion(results, data, cases, changed):
         controls = ["two_pass"]
         if arm.startswith(("adaptive_", "shared_")):
             controls.append(arm.split("_", 1)[1])
+            controls.extend(_neighbor_refs(arm))
             if arm.startswith("adaptive_"):
                 controls.append(arm.replace("adaptive_", "shared_", 1))
         if "matched" in arm:
@@ -436,6 +437,28 @@ def _latent_read(paths, index, question, first, follow):
         intervals.setdefault(p.source_id, []).append((p.byte_start, p.byte_end))
         trace.append((p.source_id, p.byte_start, p.byte_end))
     return _ReadReceipt(intervals, ledger.bytes_read, ledger.verified, trace)
+
+
+def _seed_controls(paths, index, neighbors, session, version, question, first, prefix, results, costs, reuse):
+    """Same charged seed, three follow-ups without another donor invocation."""
+    for method in ("value", "lexical", "bm25"):
+        label = prefix + method
+
+        def expand(prompt):
+            start = perf_counter()
+            if method == "value":
+                hits = session.follow(first[0], version=version, method="value", k=16)
+            elif method == "lexical":
+                hits = neighbors.rank(first[0], None, method, 16)
+            else:
+                hits = _lexical(index, prompt)
+            if costs is not None:
+                meter = costs.setdefault("neighbors", {}).setdefault(label, Counter())
+                meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000, abstentions=int(not hits))
+            return hits
+
+        row = results["shared_" + method][-1] if reuse else _latent_read(paths, index, question, first, expand)
+        results.setdefault(label, []).append(row)
 
 
 def _lexical(index, prompt):
@@ -671,10 +694,18 @@ def _reach(paths, index, cases):
     return pools
 
 
+def _neighbor_refs(arm):
+    if arm.startswith("shared_"):
+        return ("shared_value", "shared_lexical", "shared_bm25")
+    if arm == "adaptive_matched":
+        return ("adaptive_value", "adaptive_lexical", "adaptive_bm25")
+    return ()
+
+
 def _follow_refs(arm):
     if arm.startswith(("adaptive_", "shared_")):
         policy, state = arm.split("_", 1)
-        return (state, "shared_" + state, *(policy + "_" + ref for ref in
+        return (state, "shared_" + state, *_neighbor_refs(arm), *(policy + "_" + ref for ref in
                 ("off", "foreign", "trained_off", "matched_pause")))
     suffix = "_reserved" if arm.endswith("_reserved") else ""
     return {
@@ -1051,6 +1082,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     seeds within an arm reuse the adaptive receipt and incur no shared
     rank call. Otherwise each nonempty seed costs a separate private rank
     if bytes remain. Both policies charge the seed within 16 opens/16 KiB.
+    shared_value and shared_lexical use that same off seed for cross-source
+    neighbors. adaptive_value and adaptive_lexical use the matched seed.
+    These controls ignore question text after seed selection, exclude all
+    spans from the seed source and need no further donor calls. The reader
+    can revisit another span of that source. shared_bm25 and adaptive_bm25
+    use the same full conditioned prompt and can revisit it too. Compare whole policies here,
+    use shared_off and shared_foreign for causal memory comparisons.
     prefix_diagnostics=True (development only) scores complete annotated
     evidence in strict prefixes of actual verified read traces, at five
     paired open/byte caps. first_complete compares exact costs when both
@@ -1110,7 +1148,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         directory = Path(folder) / "index" if session is not None else None
         atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
         pointers = atlas.snapshot.pointers
-        index = NavigationIndex(FollowIndex(pointers, data))
+        neighbors = FollowIndex(pointers, data)
+        index = NavigationIndex(neighbors)
+        if not latent_follow:
+            del neighbors
         shuffled = np.random.default_rng(42).permutation(index.dest)
         if session is not None:
             from atlas.benchmarks.native_session import NativeSession
@@ -1229,6 +1270,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                             common = row[:1]
                         if common is None:
                             raise RuntimeError("shared latent replay requires the off ranking first")
+                        if arm in ("off", "matched"):
+                            prefix = "shared_" if arm == "off" else "adaptive_"
+                            _seed_controls(paths, index, neighbors, session, version, q, row[:1], prefix, results,
+                                           costs if measured else None, arm == "matched" and common == row[:1])
                         adaptive = _latent_read(paths, index, q, row[:1],
                                                 lambda text: rank(text, policy="adaptive_"))
                         shared = adaptive if row[:1] == common else _latent_read(

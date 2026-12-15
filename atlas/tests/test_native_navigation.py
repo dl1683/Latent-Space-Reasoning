@@ -704,6 +704,7 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
         session.rank.side_effect = [(c,), (a,), (a,), (a, b), (b,),
                                     (a,), (c,), (a,), (b,),
                                     (), (a,), (b,)]
+        session.follow.side_effect = [(a,), (b,), (), (b,)]
         return "version"
 
     session.load_atlas.side_effect = load
@@ -716,6 +717,15 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
     assert arms["adaptive_matched"]["shared_matched_wins_losses"] == [2, 0]
     assert arms["shared_matched"]["shared_off_wins_losses"] == [1, 0]
     assert arms["shared_matched"]["abstentions"] == 1
+    assert [call.args[0].source_id for call in session.follow.call_args_list] == ["c", "a", "a", "a"]
+    assert all(call.kwargs == dict(version="version", method="value", k=16)
+               for call in session.follow.call_args_list)
+    assert arms["adaptive_value"]["all_complete"] == 2
+    assert arms["adaptive_matched"]["adaptive_value_wins_losses"] == [1, 0]
+    assert arms["shared_matched"]["shared_value_wins_losses"] == [1, 0]
+    assert arms["shared_value"]["abstentions"] == arms["shared_lexical"]["abstentions"] == 1
+    assert arms["adaptive_lexical"]["opens"] == 3
+    assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["adaptive_value"]["both"] == 2
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["matched"]["left_only"] == 3
     assert session.rank.call_count == 12
     prompts = [c.args[0] for c in session.rank.call_args_list]
