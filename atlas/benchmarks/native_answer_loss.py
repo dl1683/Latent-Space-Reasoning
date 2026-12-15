@@ -1,4 +1,4 @@
-"""Private corpus writes and answer training for the exact-prefix reader in issue #6."""
+"""Private corpus writes, answer training and retrieval-only fitting for issue #6."""
 from copy import deepcopy
 from functools import partial
 import math
@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
 from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, _CHAT_CONTROL_RE,
                              active_kv_mask_len, serialize_exact_prefix_units)
-from atlas.native_generate import generate_from_bank
+from atlas.native_generate import _query_forward, generate_from_bank
 from atlas.benchmarks.native_value_index import EvidencePlan
 
 
@@ -485,8 +485,27 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
 
 
+class _PointerBatch(NamedTuple):
+    """Separate from WorldBatch so a missing answer cannot silently change the task."""
+    cases: Sequence[tuple[Tensor, None]]
+    evidence: Sequence[Callable]
+    bank: None = None
+
+
+def _case_loss(reader, gated, batch, i, slots, transition):
+    query, targets = batch.cases[i]
+    if isinstance(batch, _PointerBatch):
+        memory = None if slots is None else gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+        out, length, _ = _query_forward(
+            reader, None, query, partial(gated.trunk_forward, memory=memory),
+            pos_base=0, latent_steps=2, update="feedback", transition=transition)
+        return batch.evidence[i](out.past_key_values, reader.n_layers, length)
+    return answer_loss(reader, gated, batch.bank, slots, query, targets, transition,
+                       **_evidence_kwargs(batch, i)).loss
+
+
 def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
-                     max_corpus_tokens, pack_documents, evidence):
+                     max_corpus_tokens, pack_documents, evidence, pointer_only=False):
     """Build one query-blind state and one shared set of prefix-free training cases."""
     from torch.utils.checkpoint import checkpoint
 
@@ -498,21 +517,34 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
     _prefix_length(reader, gated, None)
     if type(pack_documents) is not bool:
         raise ValueError("pack_documents must be boolean")
-    if (not documents or isinstance(documents, str) or not examples or eos_id not in reader.stop_ids
+    if not pointer_only and eos_id not in reader.stop_ids:
+        raise ValueError("expected a configured stop ID")
+    if (not documents or isinstance(documents, str) or not examples
             or type(max_total_tokens) is not int or max_total_tokens < 1):
-        raise ValueError("expected documents, questions, configured stop ID and positive context limit")
+        raise ValueError("expected documents, questions and positive context limit")
     if isinstance(evidence, EvidencePlan):
         ids, offsets = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens,
                                               with_offsets=True)
     else:
         ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens)
-    pairs = [(_question_suffix(q), a) for q, a in examples]
-    cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len],
-                           eos_id, max_total_tokens, raw=True)
+    if pointer_only:
+        questions = tuple(examples)
+        cases = []
+        for q in questions:
+            prompt = CHAT_SINK_PREFIX + _question_suffix(q)
+            query = reader.tokenizer(prompt, add_special_tokens=True, truncation=False,
+                                     return_tensors="pt")["input_ids"]
+            reader._check_seq_limit(query.shape[1] + 2, max_total_tokens)
+            cases.append((query.to(reader.device), None))
+    else:
+        questions = [q for q, _ in examples]
+        pairs = [(_question_suffix(q), a) for q, a in examples]
+        cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len],
+                               eos_id, max_total_tokens, raw=True)
     seeds = params.seeds
     builder = None
     if isinstance(evidence, EvidencePlan):
-        builder, labels = evidence.prepare(reader, ids, documents, [q for q, _ in examples], offsets=offsets)
+        builder, labels = evidence.prepare(reader, ids, documents, questions, offsets=offsets)
         del offsets
 
     def write(window, prior, seed_input):
@@ -535,12 +567,14 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
         evidence = _finish_evidence(builder, labels, evidence)
         # Backward replays write() in reverse. Never append replayed windows.
         builder = None
+    if pointer_only:
+        return _PointerBatch(cases, evidence), state, writes
     batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases], evidence)
     return batch, state, writes
 
 
 def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
-                     worlds: Sequence[WorldBatch], transition: Callable[[Tensor], Tensor]) -> tuple[float, ...]:
+                     worlds: Sequence[WorldBatch | _PointerBatch], transition: Callable[[Tensor], Tensor]) -> tuple[float, ...]:
     """Train a separate two-step transition with full prompts or exact C, without G.
 
     Supply the same labeled worlds as world_gradients, omitting unlabeled edits.
@@ -555,9 +589,8 @@ def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
     means = []
     for batch in worlds:
         total = batch.cases[0][0].new_zeros((), dtype=torch.float32)
-        for i, (query, targets) in enumerate(batch.cases):
-            loss = answer_loss(reader, gated, batch.bank, None, query, targets, transition,
-                               **_evidence_kwargs(batch, i)).loss
+        for i in range(len(batch.cases)):
+            loss = _case_loss(reader, gated, batch, i, None, transition)
             total.add_(loss.detach())
             (loss / (len(worlds) * len(batch.cases))).backward()
             del loss
@@ -636,16 +669,40 @@ class MatchedWorldFit:
         """
         if evidence is not None and not isinstance(evidence, EvidencePlan):
             raise ValueError("expected a shared EvidencePlan")
+        return self._fit_windows(documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
+                                 pack_documents, evidence, max_grad_norm, pointer_only=False)
 
+    def pointer_step(self, documents: Sequence[str], evidence: EvidencePlan, *,
+                     max_total_tokens: int, max_corpus_tokens: int, pack_documents: bool = False,
+                     max_grad_norm: float | None = None) -> dict:
+        """Fit a retrieval-only writer and independent control from labeled pointers.
+
+        Use a fresh fit. Every question in evidence.labels contributes once.
+        Run the same two private updates as NativeSession.rank, without answer
+        text, EOS targets or vocabulary projection. Evaluate with rank/lookup.
+        This experiment cannot qualify an answer generator.
+        """
+        if (not isinstance(evidence, EvidencePlan) or not evidence.labels
+                or type(evidence.weight) not in (float, int) or not math.isfinite(evidence.weight)
+                or evidence.weight <= 0):
+            raise ValueError("expected a nonempty EvidencePlan with positive weight")
+        return self._fit_windows(documents, tuple(evidence.labels), None, max_total_tokens, max_corpus_tokens,
+                                 pack_documents, evidence, max_grad_norm, pointer_only=True)
+
+    def _fit_windows(self, documents, examples, eos_id, max_total_tokens, max_corpus_tokens,
+                     pack_documents, evidence, max_grad_norm, *, pointer_only):
         def prepare():
             batch, state, writes = _recurrent_world(
                 self.reader, self.gated, self.params, documents, examples, eos_id=eos_id,
                 max_total_tokens=max_total_tokens, max_corpus_tokens=max_corpus_tokens,
-                pack_documents=pack_documents, evidence=evidence)
+                pack_documents=pack_documents, evidence=evidence, pointer_only=pointer_only)
             joint = partial(_backward_answers, self.reader, self.gated, [batch], [state], self.params.transition)
             return [batch], joint, writes
 
-        return self._paired_step(prepare, max_grad_norm)
+        result = self._paired_step(prepare, max_grad_norm)
+        if pointer_only:
+            result["objective"] = "pointer_only"
+        return result
 
     def _paired_step(self, prepare, max_grad_norm):
         self._check()
@@ -861,9 +918,8 @@ def _backward_answers(reader, gated, batches, roots, transition):
         slots = root.detach().requires_grad_(True)
         total = root.new_zeros((), dtype=torch.float32)
         grad = torch.zeros_like(root, dtype=torch.promote_types(root.dtype, torch.float32))
-        for i, (query, targets) in enumerate(batch.cases):
-            loss = answer_loss(reader, gated, batch.bank, slots, query, targets, transition,
-                               **_evidence_kwargs(batch, i)).loss
+        for i in range(len(batch.cases)):
+            loss = _case_loss(reader, gated, batch, i, slots, transition)
             total.add_(loss.detach())
             (loss / (len(batches) * len(batch.cases))).backward()
             if slots.grad is None:

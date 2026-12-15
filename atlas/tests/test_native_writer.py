@@ -291,6 +291,13 @@ class NativeWriterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_fit_shares_frozen_evidence_and_only_joint_receives_state(self):
+        self._check_recurrent_fit(pointer_only=False)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_pointer_fit_uses_lookup_feedback_without_answer_targets(self):
+        self._check_recurrent_fit(pointer_only=True)
+
+    def _check_recurrent_fit(self, pointer_only):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
         from atlas.gated_reader import DonorCrossAttentionAdapter, ROLE_GLOBAL
@@ -334,12 +341,50 @@ class NativeWriterTests(unittest.TestCase):
             return SimpleNamespace(loss=evidence({35: (None, values)}, 36, 2))
 
         reader._prefill_cpu_ids = prefill
-        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
-            report = fit.recurrent_step(docs, [("Which call?", "orient")], eos_id=tok.eos_token_id,
-                                        max_total_tokens=128, max_corpus_tokens=512, evidence=plan)
-        self.assertEqual([s[:2] for s in seen], [(True, fit.control), (False, params.transition)])
-        for a, b in zip(seen[0][2:], seen[1][2:], strict=True):
-            self.assertIs(a, b)
+        if pointer_only:
+            from transformers.cache_utils import DynamicCache
+
+            def check_writer_gradients():
+                for p in (params.seeds, params.project.weight, params.transition.weight, self.gated.adapters.gate):
+                    self.assertGreater(p.grad.abs().max().item(), 0.)
+
+            fit.joint_optimizer.step.side_effect = check_writer_gradients
+            self.gated.prepare_memory.side_effect = lambda m: m.global_slots
+            prompt = tok(CHAT_SINK_PREFIX + native._question_suffix("Which call?"), return_tensors="pt").input_ids
+
+            def record(*, memory, past_key_values, input_ids=None, inputs_embeds=None, **kwargs):
+                if input_ids is not None:
+                    self.assertTrue(torch.equal(input_ids, prompt))
+                    self.assertIsNone(past_key_values)
+                    past_key_values = DynamicCache()
+                    x = torch.ones(1, prompt.shape[1], 4096)
+                else:
+                    x = inputs_embeds
+                seen.append((memory is None, x.shape[1]))
+                if memory is not None:
+                    slots = self.gated.adapters._bridged(memory, ROLE_GLOBAL).mean(1)
+                    x = x + slots * self.gated.adapters.gate.repeat_interleave(128)
+                v = x[:, :, :1024].reshape(1, -1, 8, 128).transpose(1, 2)
+                past_key_values.update(v, v, 35)
+                return SimpleNamespace(past_key_values=past_key_values, last_hidden_state=x)
+
+            self.gated.trunk_forward.side_effect = record
+            with patch.object(native, "write_world", write), patch.object(native, "answer_loss") as answer:
+                with self.assertRaisesRegex(ValueError, "positive weight"):
+                    fit.pointer_step(docs, plan._replace(weight=0.), max_total_tokens=128, max_corpus_tokens=512)
+                self.assertFalse(windows)
+                report = fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512)
+                self.assertEqual(report["objective"], "pointer_only")
+                answer.assert_not_called()
+            reader.model.lm_head.assert_not_called()
+            self.assertEqual(seen, [(off, n) for off in (True, False) for n in (prompt.shape[1], 1, 1)])
+        else:
+            with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
+                report = fit.recurrent_step(docs, [("Which call?", "orient")], eos_id=tok.eos_token_id,
+                                            max_total_tokens=128, max_corpus_tokens=512, evidence=plan)
+            self.assertEqual([s[:2] for s in seen], [(True, fit.control), (False, params.transition)])
+            for a, b in zip(seen[0][2:], seen[1][2:], strict=True):
+                self.assertIs(a, b)
         self.assertGreater(report["writes"], 2)
         self.assertEqual(len(windows), 2 * report["writes"])
         for arm in ("joint", "control"):
