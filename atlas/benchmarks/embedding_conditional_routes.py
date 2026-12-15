@@ -54,6 +54,9 @@ spans consume calls and bytes, including siblings outside the original
 pool. This can change which of the first four leads actually get read.
 The whole-source grader directly rewards this behavior. It need not
 help generated answers or tasks requiring one fact from a long file.
+On the 400 2Wiki cases, embedding_sentence_audit found plain grouping
+reduced complete sentence evidence from 327 to 320 despite improving
+complete paragraphs from 273 to 320. Keep the grouped reader opt-in.
 
 Grouped results. W/L compares each row with its own ungrouped ranking.
 
@@ -179,7 +182,7 @@ def whole_plan(ranked, sources, *, calls, budget):
     return tuple(plan)
 
 
-def diagnose(index, rank, paths, data, cases, changed, encode_query):
+def diagnose(index, rank, paths, data, cases, changed, encode_query, *, sentence_receipts=None):
     graph = PhraseGraph(index, data)
     routes = ConditionalRoutes(rank, graph)
     weighted = RouteTable.__new__(RouteTable)
@@ -199,14 +202,23 @@ def diagnose(index, rank, paths, data, cases, changed, encode_query):
         proposals = {"base": (), "weighted": weighted.propose(vector, seeds)}
         for mode in ("plain", "center", "joint", "permuted"):
             proposals[mode] = routes.propose(vector, seeds, mode=mode)
-        proposals.update({name + "_whole": extra for name, extra in proposals.items()})
+        if sentence_receipts is not None:
+            proposals.update({name + "_first": extra for name, extra in proposals.items()})
+            receipts = {}
+        proposals.update({name + "_whole": extra for name, extra in proposals.items()
+                          if not name.endswith("_first")})
         outcomes = {}
         for name, extra in proposals.items():
             order = tuple(dict.fromkeys((*seeds, *extra, *base[4:], *pool)))
             if name.endswith("_whole"):
                 order = whole_plan(order, sources, calls=calls, budget=size)
+            elif name.endswith("_first"):
+                order = tuple(dict.fromkeys(min(sources[p.source_id], key=lambda s: s.byte_start)
+                                            for p in order))
             plan = index.shortlist(None, size, None, False, max_opens=calls, ranked=order)
             intervals, used, opens = _read(paths, plan, size)
+            if sentence_receipts is not None:
+                receipts[name] = intervals
             hits = {s for s in gold.intersection(intervals) - changed
                     if _complete(intervals[s], len(data[s]))}
             outcomes[name] = hits
@@ -227,6 +239,8 @@ def diagnose(index, rank, paths, data, cases, changed, encode_query):
                            for s in gold):
                         counts[label] += 1
                         counts[label + "_pool"] += set(complete).issubset(pool)
+        if sentence_receipts is not None:
+            sentence_receipts.append(receipts)
         for name, hits in outcomes.items():
             counts = results[name]
             for ref in outcomes:
