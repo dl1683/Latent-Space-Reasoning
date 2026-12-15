@@ -34,15 +34,9 @@ def preflight(data, questions, tokenizer, pin):
                 forwards=len(frames)+6, joint_bytes=2*content*4096*4)
 
 
-def run_bank(data, questions, tokenizer, pin, model, *, before, boundary_limit):
-    """One independently admitted NF4 bank. Caller owns lease and teardown.
-
-    Return private traces for paired_report after the entire run. Wall
-    time includes the guard and verified reads, excluding model load.
-    """
+def checked_language(model, tokenizer, before, boundary_limit):
+    """Validate the admitted pinned text donor before any pilot forwards."""
     import torch
-    from atlas.benchmarks.native_facet_reads import evaluate
-    from atlas.benchmarks.native_facet_sdpa import checked_capture, checked_independent
 
     language = model.language_model
     config = language.config
@@ -64,6 +58,20 @@ def run_bank(data, questions, tokenizer, pin, model, *, before, boundary_limit):
             if (projection.training or getattr(state, "quant_type", None) != "nf4"
                     or not state.nested or projection.compute_dtype != torch.bfloat16):
                 raise ValueError("expected double-quantized NF4 with BF16 compute")
+    return language
+
+
+def run_bank(data, questions, tokenizer, pin, model, *, before, boundary_limit):
+    """One independently admitted NF4 bank. Caller owns lease and teardown.
+
+    Return private traces for paired_report after the entire run. Wall
+    time includes the guard and verified reads, excluding model load.
+    """
+    import torch
+    from atlas.benchmarks.native_facet_reads import evaluate
+    from atlas.benchmarks.native_facet_sdpa import checked_capture, checked_independent
+
+    language = checked_language(model, tokenizer, before, boundary_limit)
     stats = preflight(data, questions, tokenizer, pin)
     start = perf_counter()
     calls = 0

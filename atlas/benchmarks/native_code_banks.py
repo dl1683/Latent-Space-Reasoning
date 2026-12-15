@@ -94,15 +94,18 @@ def question(name):
     return TASKS[name][1] + " Find a call in that test and its implementation in another file."
 
 
+def source_pair(name):
+    """Load only the two exact public Git blobs for a known task."""
+    if name not in TASKS:
+        raise ValueError("unknown code task")
+    root = Path(__file__).resolve().parents[2]
+    return {p: subprocess.check_output(["git", "show", REV + ":" + p], cwd=root)
+            for p in ("atlas/benchmarks/" + name + ".py", "atlas/tests/test_" + name + ".py")}
+
+
 def banks(tokenizer):
     """Read only immutable public Git blobs. No parsing during selection."""
-    root = Path(__file__).resolve().parents[2]
-    files = {}
-    for name in TASKS:
-        files[name] = {
-            p: subprocess.check_output(["git", "show", REV + ":" + p], cwd=root)
-            for p in ("atlas/benchmarks/" + name + ".py", "atlas/tests/test_" + name + ".py")
-        }
+    files = {name: source_pair(name) for name in TASKS}
     for left, right in combinations(TASKS, 2):
         expected = TASKS[left][0] + TASKS[right][0]
         if expected > 2900:
