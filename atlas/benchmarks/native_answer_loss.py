@@ -6,7 +6,8 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
-from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len, serialize_exact_prefix_units
+from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, _CHAT_CONTROL_RE,
+                             active_kv_mask_len, serialize_exact_prefix_units)
 from atlas.native_generate import generate_from_bank
 
 
@@ -263,6 +264,21 @@ class WorldBatch(NamedTuple):
     cases: Sequence[tuple[Tensor, Tensor]]
 
 
+def _question_suffix(question):
+    if not isinstance(question, str) or not question.strip() or _CHAT_CONTROL_RE.search(question):
+        raise ValueError("expected a nonempty question without chat controls")
+    return f"Question: {question.strip()}\n{CHAT_QUERY_TAIL}"
+
+
+def _writer_windows(ids, sink_len, capacity):
+    """Partition a canonical token stream, repeating only the chat header."""
+    if capacity <= sink_len or ids.shape[1] <= sink_len:
+        raise ValueError("writer needs room for corpus tokens after the header")
+    header = ids[:, :sink_len]
+    for start in range(sink_len, ids.shape[1], capacity - sink_len):
+        yield torch.cat((header, ids[:, start:start + capacity - sink_len]), dim=1)
+
+
 def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
                         examples: Sequence[tuple[str, str]], *, eos_id: int,
                         max_total_tokens: int, raw: bool = False) -> WorldBatch:
@@ -281,6 +297,12 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
         raise ValueError("expected documents and a configured stop ID")
     prefix = reader.strict_exact_prefix_ids(documents, max_total_tokens=max_total_tokens)
     base = reader.sink_prefix + serialize_exact_prefix_units(documents)
+    cases = _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw)
+    bank = None if raw else reader._prefill_cpu_ids(prefix)
+    return WorldBatch(bank, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
+
+
+def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw):
     cases = []
 
     def ids(text, special):
@@ -301,8 +323,48 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
         target = torch.cat((target, target.new_tensor([[eos_id]])), dim=1)
         reader._check_seq_limit(prompt.shape[1] + 2 + target.shape[1], max_total_tokens)
         cases.append((prompt if raw else query, target))
-    bank = None if raw else reader._prefill_cpu_ids(prefix)
-    return WorldBatch(bank, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
+    return cases
+
+
+def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params: NativeWorldParameters,
+                        documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
+                        eos_id: int, max_total_tokens: int, max_corpus_tokens: int) -> float:
+    """Accumulate mean answer gradients for NativeSession's slot-only path.
+
+    Supply authorized sanitized documents and plain (question, answer) pairs.
+    Frozen donor, active additive gates, all modules in deterministic eval mode.
+    Each checkpoint replays its own prefill and write during backward. Keep CPU
+    token windows and slot boundaries, without retaining every donor bank.
+    No truncation of gradients across windows. Never change weights or inputs
+    during replay. Caller clears gradients before use and on any failure.
+    """
+    from torch.utils.checkpoint import checkpoint
+
+    if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+        raise RuntimeError("recurrent training requires gradients")
+    if (reader.model.training or gated.training or params.training or gated.gates_all_zero()
+            or reader.sink_prefix != CHAT_SINK_PREFIX):
+        raise ValueError("expected eval mode, active gates and chat header")
+    _prefix_length(reader, gated, None)
+    if (not documents or isinstance(documents, str) or not examples or eos_id not in reader.stop_ids
+            or type(max_total_tokens) is not int or max_total_tokens < 1):
+        raise ValueError("expected documents, questions, configured stop ID and positive context limit")
+    ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens)
+    pairs = [(_question_suffix(q), a) for q, a in examples]
+    cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len],
+                           eos_id, max_total_tokens, raw=True)
+    seeds = params.seeds
+
+    def write(window, prior, seed_input):
+        bank = reader._prefill_cpu_ids(window)
+        return write_world(reader, gated, bank, seed_input, params.project, prior=prior)
+
+    state = None
+    for window in _writer_windows(ids, reader.sink_len, max_total_tokens - seeds.shape[1]):
+        reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
+        state = checkpoint(write, window, state, seeds, use_reentrant=False)
+    batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases])
+    return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
 
 
 def reader_gradients(reader: NativeKvReader, gated: GatedLatentReader,
@@ -456,6 +518,10 @@ def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
             prior = write_world(reader, gated, batch.bank, seeds, project, prior=prior)
             if batch.cases:
                 roots.append(prior)
+    return _backward_answers(reader, gated, batches, roots, transition)
+
+
+def _backward_answers(reader, gated, batches, roots, transition):
     if not all(root.requires_grad for root in roots):
         raise ValueError("writer outputs must be differentiable")
 

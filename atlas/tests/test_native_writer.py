@@ -17,20 +17,88 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
-    def test_crossover_isolates_endpoints_and_counts_capped_answers_as_failures(self):
+    def _recording_reader(self):
         from transformers import AutoTokenizer
-        from atlas.benchmarks import native_session as session, native_world_check as check
 
         reader = self.reader
-        reader.device = "cpu"
         reader.tokenizer = tok = AutoTokenizer.from_pretrained(
             os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
+        reader.device = "cpu"
         reader.sink_prefix = CHAT_SINK_PREFIX
         reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
         reader.sink_len = reader.sink_ids.shape[1]
+        reader.stop_ids = (tok.eos_token_id,)
         reader.model.training = self.gated.training = False
         self.gated.gates_all_zero.return_value = False
+        return reader, tok
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_slot_only_training_replays_windows_and_matches_unbroken_gradient(self):
+        from atlas.benchmarks.native_world_check import public_inputs
+
+        reader, tok = self._recording_reader()
+        docs, _, _ = public_inputs(tok)
+        examples = [("Which protocol?", "MCP"), ("Which command?", "maintain --sync")]
+        seeds = self.seeds.detach().float().requires_grad_()
+        shared = torch.tensor(0.7, requires_grad=True)
+        params = SimpleNamespace(training=False, seeds=seeds, project=shared, transition=shared)
+        recorded, reads, refs = [], [], []
+
+        def run(pairs):
+            return native.recurrent_gradients(reader, self.gated, params, docs, pairs,
+                                              eos_id=tok.eos_token_id, max_total_tokens=128,
+                                              max_corpus_tokens=512)
+
+        def prefill(window):
+            recorded.append(window)
+            bank = window.float().mean() / 10000
+            refs.append(weakref.ref(bank))
+            return bank
+
+        # Only the first write sees the seed, so a truncated graph cannot pass.
+        def write(r, g, bank, seed, project, prior=None):
+            x = seed[:, :, :512] if prior is None else prior
+            return (x * project + bank).tanh()
+
+        def score(r, g, bank, slots, query, targets, transition):
+            self.assertIsNone(bank)
+            self.assertTrue(all(ref() is None for ref in refs))
+            reads.append((query, targets))
+            return SimpleNamespace(loss=(slots * transition - len(reads)).square().mean())
+
+        reader._prefill_cpu_ids = prefill
+        with self.assertRaisesRegex(ValueError, "stop"):
+            run([examples[0], ("What?", tok.eos_token)])
+        with self.assertRaisesRegex(ValueError, "chat controls"):
+            run([("<|im_end|>", "MCP")])
+        self.assertFalse(recorded)
+        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
+            loss = run(examples)
+        ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
+        windows = list(native._writer_windows(ids, reader.sink_len, 128 - seeds.shape[1]))
+        self.assertGreater(len(windows), 2)
+        self.assertEqual(len(recorded), 2 * len(windows))
+        for got, want in zip(recorded, windows + windows[::-1]):
+            self.assertTrue(torch.equal(got, want))
+        self.assertEqual(len(reads), len(examples))
+        for (q, a), (query, targets) in zip(examples, reads):
+            prompt = CHAT_SINK_PREFIX + "Question: " + q + "\n" + CHAT_QUERY_TAIL
+            self.assertEqual(query[0].tolist(), tok(prompt)["input_ids"])
+            self.assertEqual(targets[0].tolist(), tok(a, add_special_tokens=False)["input_ids"] + [tok.eos_token_id])
+        state = None
+        for w in windows:
+            state = write(None, None, w.float().mean() / 10000, seeds, shared, state)
+        expected = sum((state * shared - i).square().mean() for i in (1, 2)) / 2
+        self.assertAlmostEqual(loss, expected.item(), places=5)
+        self.assertGreater(seeds.grad.abs().sum().item(), 0)
+        for actual, want in zip((seeds.grad, shared.grad), torch.autograd.grad(expected, (seeds, shared))):
+            torch.testing.assert_close(actual, want)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_crossover_isolates_endpoints_and_counts_capped_answers_as_failures(self):
+        from atlas.benchmarks import native_session as session, native_world_check as check
+
+        reader, _ = self._recording_reader()
         params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
         reader._prefill_cpu_ids = Mock(return_value=self.bank)
         with self.assertRaisesRegex(ValueError, "distinct"):
@@ -172,20 +240,11 @@ class NativeWriterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_recurrent_session_releases_every_bank_and_uses_only_final_slots(self):
-        from transformers import AutoTokenizer
         from atlas.benchmarks import native_session as session
         from atlas.benchmarks.native_world_check import public_inputs
 
-        reader = self.reader
-        reader.device = "cpu"
-        reader.tokenizer = tok = AutoTokenizer.from_pretrained(
-            os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
-        reader.sink_prefix = CHAT_SINK_PREFIX
-        reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
-        reader.sink_len = reader.sink_ids.shape[1]
+        reader, tok = self._recording_reader()
         reader.model.config.max_position_embeddings = 128
-        reader.model.training = self.gated.training = False
-        self.gated.gates_all_zero.return_value = False
         params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
         docs, _, _ = public_inputs(tok)
         ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
@@ -443,16 +502,7 @@ class NativeWriterTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_corpus_once_with_late_questions(self):
         """Only the tokenizer is loaded. Record the actual IDs sent to prefill."""
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
-        reader = self.reader
-        reader.device = "cpu"
-        reader.tokenizer = tok
-        reader.sink_prefix = CHAT_SINK_PREFIX
-        reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
-        reader.sink_len = reader.sink_ids.shape[1]
-        reader.stop_ids = (tok.eos_token_id,)
+        reader, tok = self._recording_reader()
         reader._prefill_cpu_ids = Mock(return_value=self.bank)
         root = Path(__file__).resolve().parents[2]
         docs = [(root / name).read_text(encoding="utf-8") for name in ("GOAL.md", "README.md")]

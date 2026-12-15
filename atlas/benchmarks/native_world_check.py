@@ -35,7 +35,7 @@ def routing_crossover(reader, middle, *, max_total_tokens, max_corpus_tokens, se
     same word inventory across variants. Neither endpoint identifies the file
     alone. The caller supplies sanitized text unrelated to these assignments.
     """
-    from atlas.benchmarks.native_session import _writer_windows
+    from atlas.benchmarks.native_answer_loss import _writer_windows
     from atlas.kv_reader import _CHAT_CONTROL_RE
 
     if isinstance(middle, str):

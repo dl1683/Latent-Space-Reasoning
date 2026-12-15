@@ -24,10 +24,10 @@ from uuid import uuid4
 
 import torch
 
-from atlas.benchmarks.native_answer_loss import NativeWorldParameters, write_world
+from atlas.benchmarks.native_answer_loss import NativeWorldParameters, _question_suffix, _writer_windows, write_world
 from atlas.custody import Pin, Publication
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, PreparedMemoryCache
-from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, _CHAT_CONTROL_RE, active_kv_mask_len
+from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len
 from atlas.native_generate import generate_from_bank
 
 
@@ -37,15 +37,6 @@ class _Corpus(NamedTuple):
     memory: PreparedMemoryCache
     corpus_tokens: int
     writes: int
-
-
-def _writer_windows(ids, sink_len, capacity):
-    """Partition a canonical token stream, repeating only the chat header."""
-    if capacity <= sink_len or ids.shape[1] <= sink_len:
-        raise ValueError("writer needs room for corpus tokens after the header")
-    header = ids[:, :sink_len]
-    for start in range(sink_len, ids.shape[1], capacity - sink_len):
-        yield torch.cat((header, ids[:, start:start + capacity - sink_len]), dim=1)
 
 
 class NativeSession:
@@ -211,13 +202,11 @@ class NativeSession:
     @torch.no_grad()
     def ask(self, question: str, *, version: str | None, max_new_tokens: int = 32) -> dict:
         """Pass None for query only. Never silently answer against a different version."""
-        if not isinstance(question, str) or not question.strip() or _CHAT_CONTROL_RE.search(question):
-            raise ValueError("expected a nonempty question without chat controls")
+        suffix = _question_suffix(question)
         if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 512:
             raise ValueError("invalid generation budget")
         if version is not None and not isinstance(version, str):
             raise ValueError("expected a session version or None")
-        suffix = f"Question: {question.strip()}\n{CHAT_QUERY_TAIL}"
 
         def generate(world):
             bank, memory = (None, None) if world is None else (world.bank, world.memory)
