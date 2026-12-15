@@ -89,3 +89,40 @@ def test_second_pass_can_reach_a_span_without_question_words(tmp_path):
     hits = navigate("ferry departure timetable", **opts)
     assert [p.source_id for p in hits] == ["seed", "direct", "pair", "bridge"]
     assert not navigate("zzzzzz", **opts)
+    assert not navigate("ferry departure timetable", ranked=(), **opts)
+    # A disjoint external seed must stay first, even with no lexical route.
+    row = navigate("zzzzzz", ranked=[hits[3], hits[3], hits[1]], **opts)
+    assert row[:2] == (hits[3], hits[1])
+    assert len(set(row)) == len(row)
+    with pytest.raises(ValueError, match="generation"):
+        navigate("ferry", ranked=[*hits, replace(hits[0], byte_end=1)], **opts)
+
+
+def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
+    from unittest.mock import Mock
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"one": b"ferry crossing", "two": b"departure schedule", "three": b"crossing schedule"}
+    cases = [("ferry", {"one"}), ("departure", {"two"})]
+    monkeypatch.setattr(replay, "_panel", lambda *args: (data, cases, set()))
+    session = Mock()
+
+    def load(atlas, directory, sources, *, enable_ranking):
+        assert enable_ranking and sources == data
+        assert directory.is_dir()
+        pointers = {p.source_id: p for p in atlas.snapshot.pointers}
+        session.rank.side_effect = [(), (pointers["one"],), (), (pointers["two"],)]
+        return "version"
+
+    session.load_atlas.side_effect = load
+    arms = replay.run(None, session=session)["arms"]
+    assert arms["off"]["abstentions"] == arms["off_two_pass"]["abstentions"] == 2
+    assert arms["matched"]["off_wins_losses"] == [2, 0]
+    assert arms["matched_two_pass"]["off_two_pass_wins_losses"] == [2, 0]
+    session.load_atlas.assert_called_once()
+    assert [call.kwargs["use_slots"] for call in session.rank.call_args_list] == [False, True] * 2
+    session.invalidate.assert_called_once()
+    session.load_atlas.side_effect = RuntimeError("failed load")
+    with pytest.raises(RuntimeError, match="failed load"):
+        replay.run(None, session=session)
+    assert session.invalidate.call_count == 2

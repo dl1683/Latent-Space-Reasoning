@@ -15,7 +15,7 @@ from atlas.native_generate import _query_forward
 
 
 def _ranges(reader, ids, documents, names, pointers):
-    """Map UTF-8 spans to wholly contained tokens in the canonical stream."""
+    """Prefer whole tokens. For a fragment, use overlapping in-document tokens."""
     text = reader.sink_prefix + serialize_exact_prefix_units(documents)
     encoded = reader.tokenizer(text, add_special_tokens=True, truncation=False,
                                return_offsets_mapping=True, return_tensors="pt")
@@ -52,12 +52,18 @@ def _ranges(reader, ids, documents, names, pointers):
             raise ValueError("invalid source byte boundaries")
         start = bisect_left(starts, base + left)
         end = bisect_right(ends, base + right)
+        if start >= end:
+            # A short tail can cut through a single word and end just before
+            # punctuation fused with a frame newline. Permit context across
+            # the chunk boundary, never across a document or framing boundary.
+            start = max(bisect_right(ends, base + left), bisect_left(starts, base))
+            end = min(bisect_left(starts, base + right), bisect_right(ends, base + len(offsets) - 1))
         if start < end:
             yield p, reader.sink_len + start, reader.sink_len + end
 
 
 class ValueBuilder:
-    """Accumulate whole-token span means before each writer bank is dropped."""
+    """Accumulate span means before each writer bank is dropped."""
 
     def __init__(self, reader, ids, documents, names, pointers, *, coverage=None):
         self.spans = sorted(_ranges(reader, ids, documents, names, pointers), key=lambda span: span[1])

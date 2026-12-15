@@ -1135,6 +1135,20 @@ class NativeWriterTests(unittest.TestCase):
                 reuse.load_atlas(atlas, directory, data, enable_ranking=True)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_value_range_fallback_respects_document_boundary(self):
+        from atlas.benchmarks.native_value_index import _ranges
+
+        reader, tok = self._recording_reader()
+        docs = ["unrelated", "library", "following"]
+        ids = reader._framed_cpu_ids(docs, max_total_tokens=128)
+        # A strict substring of one token. No whole token fits the pointer.
+        p = SimpleNamespace(source_id="b", byte_start=2, byte_end=3)
+        ((returned, start, end),) = _ranges(reader, ids, docs, ("a", "b", "c"), [p])
+        self.assertIs(returned, p)
+        self.assertEqual(tok.decode(ids[0, start:end]), "library")
+        self.assertEqual((returned.byte_start, returned.byte_end), (2, 3))
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_public_value_spans_match_unwindowed_means(self):
         """Replay real offsets with analytic 1024-wide values, no donor."""
         from atlas.benchmarks.native_code_navigation import _public_files

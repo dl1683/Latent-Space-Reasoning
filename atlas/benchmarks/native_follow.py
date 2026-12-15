@@ -200,10 +200,22 @@ class NavigationIndex:
             raise ValueError("expected a positive byte budget and boolean linked")
         if max_opens is not None and (type(max_opens) is not int or max_opens < 1):
             raise ValueError("expected a positive open limit")
+        external = None
+        if ranked is not None:
+            # Check every candidate, including the tail beyond the read cap.
+            unique = {}
+            for p in ranked:
+                if not isinstance(p, Pointer):
+                    raise TypeError("expected Atlas pointers")
+                i = self.positions.get(p.unit_id)
+                if i is None or self.pointers[i] != p:
+                    raise ValueError("pointer does not match this generation")
+                unique[i] = None
+            external = np.fromiter(unique, dtype=np.intp)
         if method in ("paired", "two_pass"):
-            if ranked is not None or linked:
+            if linked:
                 raise ValueError("paired search takes a question without additional directional links")
-            order = self._pair_order(question, max_opens, two_pass=method == "two_pass")
+            order = self._pair_order(question, max_opens, two_pass=method == "two_pass", external=external)
         elif ranked is None:
             scores = self._scores(question, "local" if method is None else method)
             order = np.argsort(-scores, kind="stable")
@@ -211,15 +223,7 @@ class NavigationIndex:
         else:
             if question is not None or method is not None:
                 raise ValueError("use either a ranked pointer sequence or a question and method")
-            # Validate the complete input before returning even a short prefix.
-            order = []
-            for p in ranked:
-                if not isinstance(p, Pointer):
-                    raise TypeError("expected Atlas pointers")
-                i = self.positions.get(p.unit_id)
-                if i is None or self.pointers[i] != p:
-                    raise ValueError("pointer does not match this generation")
-                order.append(i)
+            order = external
         dest = self.dest if _control is None else _control
         chosen = {}
         for i in order:
@@ -231,16 +235,21 @@ class NavigationIndex:
                     max_bytes -= self.sizes[j]
         return tuple(chosen.values())
 
-    def _pair_order(self, question, max_opens, *, two_pass=False, control=None):
-        """Find a complementary passage for each of up to eight BM25 seeds.
+    def _pair_order(self, question, max_opens, *, two_pass=False, control=None, external=None):
+        """Find complementary passages for up to eight external or BM25 seeds.
 
         Reward rare seed terms outside the question and question terms
         missing from the seed. Keep an additive floor on the second factor
         so a bridge can reach a passage with no indexed query words.
         """
         direct = self._scores(question, "bm25")
-        order = np.argsort(-direct, kind="stable")
-        order = order[direct[order] > 0]
+        if external is None:
+            order = np.argsort(-direct, kind="stable")
+            order = order[direct[order] > 0]
+        else:
+            # Keep a latent seed even without a single shared query word.
+            # Empty input is an abstention. Never substitute lexical seeds.
+            order = external
         if not len(order) or max_opens == 1:
             return order
         seeds = order[:8 if max_opens is None else min(8, max_opens // 2)]

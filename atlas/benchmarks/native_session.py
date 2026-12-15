@@ -143,6 +143,14 @@ def bind_navigation(atlas, index_dir: str | Path, sources: Mapping[str, bytes]):
     This mode already adds follow-ups and omits the directional links.
     method="two_pass" splits follow-ups between this rule and a second
     match on non-query terms occurring early in the destination passage.
+    Both accept external seeds in place of BM25. For instance::
+
+        answer = session.ask(question, version=version, rank_k=16)
+        if answer["status"] == "generated":
+            candidates = navigate(question, ranked=answer["pointers"],
+                                  method="two_pass", max_bytes=16384, max_opens=16)
+
+    Empty rankings abstain. The question scores only the follow-ups.
 
     To keep an external ranking, pass navigate(ranked=result.pointers,
     max_bytes=16384, max_opens=8) instead. Inserts up to one cross-source
@@ -345,7 +353,9 @@ class NativeSession:
         the same span index and, in exact mode, the same prefix. In windowed
         mode each span pools local bank values without prior slots, while
         the query can use the final recurrent state. No old bank is kept.
-        Returns candidates only. Spans without a whole token are omitted.
+        Returns candidates only. Short fragments without a whole token
+        can borrow overlapping tokens from the same document. Fragments
+        with no such token are omitted. Pointer byte limits never change.
         A flat score vector abstains. Retired generations raise.
         """
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
