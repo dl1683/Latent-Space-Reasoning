@@ -1025,6 +1025,16 @@ def test_verified_rescues_split_discovery_from_combining_control_hits():
 
 
 
+def test_support_sensitivity_links_transitive_reuse_and_detects_reversal():
+    from atlas.benchmarks.native_musique_navigation import _support_components, _support_sensitivity
+
+    cases = [("q", s) for s in ({"a"}, {"b"}, {"a", "b"}, {"c"}, {"d"})]
+    groups = _support_components(cases)
+    assert sorted(sorted(g) for g in groups) == [[0, 1, 2], [3], [4]]
+    assert _support_sensitivity(groups, [1, 1, 1, 0, 1], [0, 0, 0, 1, 1]) == dict(
+        positive=1, negative=1, leave_one_out_net=[-1, 3])
+
+
 def test_verified_prefix_completion_counts_read_order_and_byte_cost(tmp_path):
     from collections import namedtuple
     from atlas.benchmarks.native_musique_navigation import _completion_cost, _prefix_completion, _read
@@ -1055,6 +1065,10 @@ def test_verified_prefix_completion_counts_read_order_and_byte_cost(tmp_path):
     results = {"matched": [quick, slow, gap], "two_pass": [slow, quick, empty], "off": [slow, slow, empty]}
     report = _prefix_completion(results, data, [("q", support)]*3, set())
     assert report["questions"] == 3
+    groups = report["support_components"]
+    assert groups["sizes"] == [3]
+    assert groups["caps"]["4/2048"]["matched"]["off"] == dict(
+        positive=1, negative=0, leave_one_out_net=None)
     assert report["caps"]["4/2048"]["matched"] == {"complete": 1, "paired": {"two_pass": [1, 1], "off": [1, 0]}}
     assert report["caps"]["16/16384"]["matched"]["complete"] == 2
     assert report["caps"]["16/16384"]["matched"]["paired"]["two_pass"] == [0, 0]

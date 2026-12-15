@@ -445,6 +445,34 @@ def _paired_costs(left, right):
     return dict(counts)
 
 
+def _support_components(cases):
+    """Group questions transitively by shared annotated source, offline only."""
+    members = {}
+    for i, (_, support) in enumerate(cases):
+        for source in support:
+            members.setdefault(source, []).append(i)
+    unseen = set(range(len(cases)))
+    components = []
+    while unseen:
+        group = [unseen.pop()]
+        for i in group:
+            for source in cases[i][1]:
+                for j in members.pop(source, ()):
+                    if j in unseen:
+                        unseen.remove(j)
+                        group.append(j)
+        components.append(group)
+    return components
+
+
+def _support_sensitivity(groups, left, right):
+    """Net completed questions after dropping each source group in turn."""
+    deltas = [sum(int(left[i]) - int(right[i]) for i in group) for group in groups]
+    net = sum(deltas)
+    return dict(positive=sum(d > 0 for d in deltas), negative=sum(d < 0 for d in deltas),
+                leave_one_out_net=[net - max(deltas), net - min(deltas)] if len(groups) > 1 else None)
+
+
 def _prefix_completion(results, data, cases, changed):
     """Offline prefix frontiers, not a smaller-budget rerun or a stopping policy."""
     caps = ((1, 512), (4, 2048), (8, 8192), (12, 16384), (16, 16384))
@@ -466,9 +494,14 @@ def _prefix_completion(results, data, cases, changed):
                             for state in ("off", "foreign", "trained_off", "matched_pause"))
         refs[arm] = [ref for ref in controls if ref in costs and ref != arm]
     report = {}
+    groups = _support_components(cases)
+    sensitivity = {}
     for opens, size in caps:
         flags = {arm: [c is not None and c[0] <= opens and c[1] <= size for c in values]
                  for arm, values in costs.items()}
+        sensitivity[f"{opens}/{size}"] = {
+            arm: {ref: _support_sensitivity(groups, values, flags[ref]) for ref in refs[arm]}
+            for arm, values in flags.items() if refs[arm]}
         report[f"{opens}/{size}"] = {
             arm: dict(complete=sum(values), paired={
                 ref: [sum(a and not b for a, b in zip(values, flags[ref], strict=True)),
@@ -480,6 +513,7 @@ def _prefix_completion(results, data, cases, changed):
                 if ref in flags and ref != arm})
             for arm, values in flags.items()}
     return dict(questions=len(cases), caps=report,
+                support_components=dict(sizes=sorted(map(len, groups), reverse=True), caps=sensitivity),
                 first_complete={arm: {ref: _paired_costs(values, costs[ref]) for ref in refs[arm]}
                                 for arm, values in costs.items() if refs[arm]})
 
@@ -1178,6 +1212,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     paired open/byte caps. first_complete compares exact costs when both
     finish. Cheaper means fewer opens or bytes with neither increased.
     Left is the named arm and right its reference. Misses stay separate.
+    support_components groups questions linked by shared support IDs.
+    Positive/negative count groups by net completions. leave_one_out_net
+    gives the range of net question wins after removing one group, or
+    null without a second group. This is sensitivity, not a confidence interval.
     It does not rerank at a smaller budget or infer
     that unlabeled passages were irrelevant. No extra reads or forwards.
     Native reader costs count actual ranking calls, including abstentions.
