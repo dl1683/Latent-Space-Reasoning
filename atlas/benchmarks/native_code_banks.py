@@ -46,7 +46,8 @@ got 23 pairs, covering both ends whenever it opened a labeled call.
 The useful intervention is finding the caller from the blind question.
 Do not give a model the target filename, test name, known call or label.
 Use extra(texts, queries) to compare caller rankings while holding the
-same verified symbol follow-up fixed. No live code model results yet.
+same verified symbol follow-up fixed. For live code results see
+embedding_map_session.md, "Live 8B cross-file code result".
 """
 import ast
 from collections import Counter, defaultdict

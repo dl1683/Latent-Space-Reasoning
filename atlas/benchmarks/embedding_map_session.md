@@ -1823,3 +1823,89 @@ swapped scores. This tests the contribution of those positions in
 the readout. It cannot establish how an independently reframed query
 would behave. No 8B inference here and no change to the proposed
 23-bank comparison.
+
+### Live 8B cross-file code result
+
+**Hold the hybrid. Pure latent ranking failed to join the evidence.**
+The two-order joint hybrid led both individual baselines on this
+development panel. Neither order by itself beat file isolation on paired
+success. No question or solved bank was unique to the full joint hybrid
+relative to the union of the two baselines. That union uses hindsight.
+It is not an available routing policy.
+
+[Per-question measurements](native_code_measurements.csv) and
+[per-bank runtime](native_code_runtime.csv) cover the
+[approved comparison](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7748711829).
+Use [banks](native_code_banks.py) in yield order, numbered from one,
+and [run](native_code_joint.py) at 02966d91 with `isolation="file"`.
+Manifest d0407b401202abd405f6fb59078c4c3245a106a103797edeff6d8feae02974d0.
+The text donor was Qwen3-VL-Embedding-8B at 2c4565515e0f265c6511776e7193b22c0968ddc7,
+double-quantized NF4, BF16 compute, SDPA, with float32 retained rows.
+Both arms shared tokens, positions and within-file context. Only
+visibility across files varied. Each question had two verified opens
+and 2,048 bytes. A hit requires the entire call and its corresponding
+definition in distinct files. No answer correctness was graded.
+
+| Readout | Both questions / 20 | Hits / 43 | Mean over 17 tasks | Mean excluding checkpoint | Hits in four dual banks without checkpoint / 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Test-name + symbols | 4 | 23 | 36.9% | 33.3% | 1 |
+| File-isolated hybrid | 6 | 25 | 39.2% | 35.4% | 1 |
+| Joint hybrid | 7 | 27 | 47.1% | 43.8% | 2 |
+| Swapped joint hybrid | 0 | 5 | 4.9% | 4.2% | 2 |
+| Swapped isolated hybrid | 0 | 6 | 3.6% | 2.1% | 1 |
+| Short joint hybrid | 8 | 24 | 50.0% | 47.9% | 1 |
+| Short isolated hybrid | 6 | 22 | 36.6% | 33.3% | 0 |
+| Pure latent, either arm | 0 | 0 | 0% | 0% | 0 |
+
+The three unsupported placements stay excluded. The other questions
+in those banks still count in the 43. `dual` marks 40 placements.
+`without_checkpoint` marks the eight in the four dual banks that never
+contain checkpoint. In contrast, removing just the checkpoint question
+leaves 25 placements. The 17 tasks have unequal exposure and the banks
+share files. Do not assign independent-trial confidence to these counts.
+
+* Versus isolation the full joint hybrid gained banks 15 and 21 and lost
+  bank 6. Versus lexical it gained 4, 5, 12 and 13 and lost 18.
+  Swapping model scores while retaining the true lexical tail lost all
+  seven paired successes. All four fixed file preferences scored zero
+  paired hits. Only 11/20 were reachable via the restricted lead, all
+  containing checkpoint. On the eight other placements even swapped
+  joint matched joint. There is little evidence of transfer there.
+* With no test filter, lexical ranking or symbol follow-up, each full
+  latent arm found a definition on 32/43 but a call on **0/43**.
+  All 43 were feasible given perfect choices. The separate four-open
+  unrestricted-lead hybrid (`all_*`) recovered 20 versus 19 placements,
+  two paired banks each.
+* The short diagnostic dropped the final 13 shared instruction columns
+  before averaging MaxSim, retaining the question mark. Same query
+  forwards, lexical order and bank. Joint gained bank 6 but lost four
+  individual hits while gaining one. Short pure latent remained at zero.
+  No variant was selected from these results.
+* Total bytes across 43 questions were 74,484 joint, 75,552 isolated and
+  72,518 lexical. Bytes outside the labeled file pair were 17,600,
+  20,248 and 20,701 respectively. Off-pair counts miss irrelevant reads
+  inside a target file.
+
+**Order matters.** Joint forward and reverse solved 5 and 3 paired
+banks (24 and 18 placements), versus 6 and 6 for isolation (25 each).
+Averaging scores before ranking differs from averaging hit rates.
+For each question, align both orders by whether the implementation
+precedes its caller. Visible joint solved 12/43 (22.2% task mean),
+hidden joint 30/43 (64.7%). Isolation solved 25/43 (39.2%) in each.
+The per-task visible and hidden columns record first-call and matched
+success. Checkpoint alone went from 8/18 visible to 18/18 hidden.
+Across 86 order-specific decisions joint chose the earlier test file
+65 times versus 43 for isolation. The correct test was earlier in
+35/43 hidden layouts but only 8/43 visible ones. This confounds
+visibility with order. These results cannot show that the model
+inferred a call edge from its implementation.
+
+Runtime was 138 forwards over 23 banks, 59,605 framed corpus tokens
+counted once. The 1,600.5 s sum includes pacing and verified replay
+inside banks, excluding load and inter-bank pauses. Three guarded
+two-forward phases per bank, 70 C cutoff, peak sampled 67 C and
+5,682 MiB device memory. Maximum same-context drift zero in both
+orders, maximum sampled SDPA relative error 0.003999 or less
+(limit 0.05). GPU released. Only traces and metrics retained.
+Keep search enabled and suggestions advisory. Prioritize a matched
+native multimodal comparison before further text readout work.
