@@ -80,13 +80,17 @@ def _verified_pair(ledger, p, validate):
     return p, raw
 
 
-def read_ranked(ledger, question, rank, *, validate=None, follow=None):
+def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None):
     """Read a version-bound ranking, skipping spans that cannot fit.
 
     Optional follow(text) replaces the remaining ranking once, after the
     first affordable verified read. An empty follow-up ends the read.
+    Optional stop(opened) sees an immutable tuple of verified pairs after
+    each successful read. Returning True ends both stages immediately.
     """
     _check_request(ledger, question)
+    if stop is not None and not callable(stop):
+        raise TypeError("expected a callable stopping rule")
     if not ledger.max_calls or not ledger.max_bytes:
         return ()
     opened = []
@@ -101,11 +105,21 @@ def read_ranked(ledger, question, rank, *, validate=None, follow=None):
             if p not in seen and p.byte_end - p.byte_start <= ledger.max_bytes - ledger.bytes_read:
                 opened.append(_verified_pair(ledger, p, validate))
                 seen.add(p)
+                if stop is not None:
+                    done = stop(tuple(opened))
+                    if validate is not None:
+                        validate()
+                    if type(done) is not bool:
+                        raise TypeError("stopping rule must return a boolean")
+                    if done:
+                        return True
                 if first_only:
                     break
+        return False
 
-    consume(rank(question), first_only=follow is not None)
-    if follow is not None and opened and ledger.calls < ledger.max_calls and ledger.bytes_read < ledger.max_bytes:
+    stopped = consume(rank(question), first_only=follow is not None)
+    if (not stopped and follow is not None and opened and ledger.calls < ledger.max_calls
+            and ledger.bytes_read < ledger.max_bytes):
         consume(follow(follow_prompt(question, opened[0][1])))
     return tuple(opened)
 

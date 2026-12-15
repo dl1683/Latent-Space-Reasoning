@@ -145,6 +145,59 @@ def test_query_free_overview_partitions_snapshot_and_bounds_routing(tmp_path, op
             action()
 
 
+def test_restored_embedding_reader_stops_on_verified_bytes_and_rejects_edits(tmp_path):
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings, restore_embeddings
+    from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
+
+    data = {"a": b"one", "b": b"two", "c": b"three"}
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    original = bind_embeddings(atlas, directory, data, lambda _: torch.eye(3), mode="raw", int8=True)
+    blob, receipt = original.export(runtime_sha256="a"*64)
+    rank = restore_embeddings(atlas, directory, blob, receipt=receipt, runtime_sha256="a"*64)
+    encode = Mock(return_value=[3., 2., 1.])
+    read = rank.evidence_reader(encode, candidate_limit=3)
+    assert read("q", OpenLedger(paths, 0, 99)) == ()
+    encode.assert_not_called()
+    ledger = OpenLedger(paths, 3, 99)
+    pairs = read("q", ledger, stop=lambda opened: opened[-1][1] == b"two")
+    assert tuple(raw for _, raw in pairs) == (b"one", b"two")
+    assert (ledger.calls, ledger.verified, ledger.bytes_read) == (2, 2, 6)
+    encode.assert_called_once_with("q")
+    with pytest.raises(ValueError, match="fresh"):
+        read("q", ledger)
+    with pytest.raises(TypeError, match="boolean"):
+        read("q", OpenLedger(paths, 3, 99), stop=lambda _: 1)
+    follow = Mock()
+    read_ranked(OpenLedger(paths, 3, 99), "q", lambda _: (pairs[0][0],), follow=follow, stop=lambda _: True)
+    follow.assert_not_called()
+    paths["b"].write_bytes(b"bad")
+    rejected = OpenLedger(paths, 3, 99)
+    seen = []
+
+    def observe(opened):
+        seen.append(opened)
+        return False
+
+    with pytest.raises(RuntimeError, match="unverified"):
+        read("q", rejected, stop=observe)
+    assert seen == [pairs[:1]]
+    assert (rejected.calls, rejected.rejected, rejected.bytes_read) == (2, 1, 6)
+
+    def edit(_):
+        atlas.maintain(add_or_edit_sources=[("c", b"edited")])
+        return True
+
+    with pytest.raises(RuntimeError, match="generation changed"):
+        read("q", OpenLedger(paths, 3, 99), stop=edit)
+
+
 def test_embedding_writer_reuses_content_and_recomputes_global_context(tmp_path):
     import torch
     from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, EmbeddingWork

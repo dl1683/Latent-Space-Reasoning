@@ -192,6 +192,42 @@ class EmbeddingRanker:
         """
         return RegionMap(self, regions)
 
+    def evidence_reader(self, encode_query, *, discount=.125, candidate_limit=None):
+        """Bind a local query encoder to the planner and verified disk reads.
+
+        Supply a fresh ledger over independently authorized paths for each
+        question. The encoder receives only the question. For example::
+
+            read = rank.evidence_reader(encode_query, candidate_limit=128)
+            ledger = OpenLedger(paths, max_calls=8, max_bytes=8192)
+            pairs = read(question, ledger)
+
+        Optional read(..., stop=callback) asks the harness whether to stop
+        after each verified (pointer, bytes) pair. It receives all pairs
+        so far. No ground truth or automatic stopping heuristic is assumed.
+        A rejected read raises and remains charged. Rebind after edits.
+        """
+        from atlas.benchmarks.verified_opens import read_ranked
+
+        if not callable(encode_query):
+            raise TypeError("expected a local query encoder")
+        validate = self._binding.validate
+        validate()
+
+        def read(question, ledger, *, stop=None):
+            validate()
+
+            def propose(text):
+                vector = encode_query(text)
+                return self.plan(vector, max_opens=ledger.max_calls, max_bytes=ledger.max_bytes,
+                                 discount=discount, candidate_limit=candidate_limit)
+
+            opened = read_ranked(ledger, question, propose, validate=validate, stop=stop)
+            validate()
+            return opened
+
+        return read
+
     def _query(self, query_vector):
         self._binding.validate()
         q = normalize(unit(query_vector, self._center.shape) - self._center, dim=0)
