@@ -223,6 +223,55 @@ prompts. In particular, the default centered mode assigned 2959 prose
 sources to programming in group A on a corpus with no CosQA. Do not use
 this as an inventory, absence detector or automatic search filter.
 
+### Check whether assignments change with the prompts
+
+Encode all prompts together in one survey. Supply alternate descriptions
+of the topic of interest and separate lists of competing topics. This
+crosses every description with every list. It reuses the scores with no
+more model calls, search or raw reads. Using the JSON object above as
+`groups`:
+
+```python
+view = session.survey([t for group in groups.values() for t in group])
+check = view.sensitivity([group[0] for group in groups.values()],
+                         [group[1:] for group in groups.values()], examples=2)
+```
+
+Each cell of `assigned` counts the sources where that row's prompt
+strictly beats every prompt in the column's list. Ties do not win.
+`always`, `sometimes` and `never` partition the corpus across cells.
+`phrasing_changes` counts sources that switch when only the focal
+description changes. `menu_changes` varies only the rivals. The two
+counts overlap by `both_changes`. Consistent examples have the largest
+worst-case winning margin. Disputed examples rank by the smaller of the
+strongest winning and losing margins. All are opening pointers. Verify
+source bytes before using any as evidence.
+
+On the same restored snapshots and 20 cached 8B query vectors, crossing
+the four programming prompts with the four rival lists gave 16 comparisons.
+We checked each count against direct source-wise comparisons. The raw
+control used independent unit vectors. Counts below use collection
+membership, not a manual judgment of content.
+
+| Map | Code always assigned to programming /512 | Prose always assigned /6094 | Prose sometimes assigned /6094 | Always assigned on prose-only rebuild /6094 |
+|---|---:|---:|---:|---:|
+| Independent float | 188 | 0 | 3995 | 0 |
+| Uncentered signs | 186 | 0 | 3821 | 0 |
+| Centered signs | 499 | 2 | 4364 | 3 |
+
+For the centered mixed map, 3649 prose assignments changed under a
+different focal description, 4362 under a different rival list and 3647
+under both. The same 6094 prose sources produced 5006 disputed cases
+after removing the code collection and refitting the center. A change
+in the surrounding corpus can alter the overview of unchanged documents.
+
+This diagnostic is exploratory. The prompts vary in scope as well as
+wording, including Python specifically versus programming generally.
+The single 12-way comparison in group C recovered more code sources for
+the uncentered map than requiring all 16 wins. Agreement here measures
+sensitivity to the supplied comparisons. It cannot establish a topic's
+presence or absence and should not exclude sources from search.
+
 ## Restart and refresh
 
 ```python

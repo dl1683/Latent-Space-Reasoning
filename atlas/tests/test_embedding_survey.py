@@ -57,3 +57,46 @@ def test_whole_corpus_survey_after_restore_without_search_or_files(tmp_path):
     for op in (view.describe, lambda: view.members("alpha"), lambda: view.between("alpha", "beta")):
         with pytest.raises(RuntimeError, match="generation"):
             op()
+
+
+def test_sensitivity_matches_separate_surveys_and_reuses_scores(tmp_path):
+    data = {str(i): f"Source {i}".encode() for i in range(16)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    rows = np.random.default_rng(22).normal(size=(16, 4096)).astype(np.float32)
+    bank = SourceMap(prepare(atlas, tmp_path, data, lambda _: rows))
+    calls = []
+
+    def query(t):
+        calls.append(t)
+        return rows[0 if t == "alias" else int(t)]
+
+    session = MapSession(bank, query)
+    focus = ["0", "1", "2"]
+    rivals = [["3", "4"], ["5"], ["alias"]]
+    topics = focus + sum(rivals, [])
+    survey = session.survey(topics)
+    result = json.loads(json.dumps(survey.sensitivity(focus, rivals, examples=3)))
+    assert calls == topics
+    assert survey.sensitivity(["0"], [["alias"]])["never"] == len(data)
+    assert survey.sensitivity(focus, rivals, examples=0)["disputed_examples"] == []
+    assert calls == topics
+    sets = [[set(session.survey([t, *r]).members(t)) for r in rivals] for t in focus]
+    assert result["assigned"] == [[len(s) for s in row] for row in sets]
+    all_sets = sum(sets, [])
+    always = set.intersection(*all_sets)
+    sometimes = set.union(*all_sets) - always
+    assert result["always"] == len(always)
+    assert result["sometimes"] == len(sometimes)
+    assert result["never"] == len(data) - len(always) - len(sometimes)
+    assert result["phrasing_changes"] + result["menu_changes"] - result["both_changes"] == len(sometimes)
+    for key, pool in [("consistent_examples", always), ("disputed_examples", sometimes)]:
+        assert len(result[key]) == min(len(pool), 3)
+        assert all(p in [item.to_dict() for item in pool] for p in result[key])
+    for f, m in [([], rivals), ("0", rivals), (focus, []), (focus, [["1"]]),
+                 (focus, [["3", "4"], ["4", "3"]]), (focus, ["3"]), (focus, [["x"]])]:
+        with pytest.raises(ValueError):
+            survey.sensitivity(f, m)
+    atlas.maintain(withdraw_sources=["0"], persist_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="generation"):
+        survey.sensitivity(focus, rivals)

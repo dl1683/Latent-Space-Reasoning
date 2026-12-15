@@ -62,6 +62,54 @@ class Survey:
         return read_ranked(ledger, topic, lambda _: order, validate=self._bank._binding.validate,
                            stream=stream, stop=stop)
 
+    def sensitivity(self, focus, menus, *, examples=2):
+        """Cross focal phrasings with rival lists. Only a strict win counts."""
+        if type(examples) is not int or examples < 0:
+            raise ValueError("expected a nonnegative example count")
+        binding = self._bank._binding
+        binding.validate()
+
+        def indices(names):
+            if isinstance(names, str):
+                raise ValueError("expected a sequence of topics")
+            ids = tuple(self._topics.index(t) for t in names)
+            if not ids or len(set(ids)) != len(ids):
+                raise ValueError("expected distinct nonempty topic choices")
+            return ids
+
+        selected = indices(focus)
+        rivals = tuple(indices(menu) for menu in menus)
+        if not rivals or any(set(selected).intersection(menu) for menu in rivals):
+            raise ValueError("expected rival menus disjoint from the focal prompts")
+        if len({frozenset(menu) for menu in rivals}) != len(rivals):
+            raise ValueError("duplicate rival menus")
+        focal = self._scores[list(selected)]
+        cuts = np.stack([self._scores[list(menu)].max(axis=0) for menu in rivals])
+        low, high = focal.min(axis=0), focal.max(axis=0)
+        easy, hard = cuts.min(axis=0), cuts.max(axis=0)
+        always = low > hard
+        ever = high > easy
+        split = ever & ~always
+        phrasing = ((low <= cuts) & (high > cuts)).any(axis=0)
+        menu = ((focal <= hard) & (focal > easy)).any(axis=0)
+        counts = [[int((row > cut).sum()) for cut in cuts] for row in focal]
+
+        def sample(mask, strength):
+            ids = np.flatnonzero(mask)
+            chosen = ids[np.argsort(-strength[ids], kind="stable")[:examples]]
+            return [self._bank.pointers[i].to_dict() for i in chosen]
+
+        result = dict(snapshot=binding.digest, relative_only=True, sources=len(always),
+                      focus=[self._topics[i] for i in selected],
+                      menus=[[self._topics[i] for i in group] for group in rivals],
+                      assigned=counts, always=int(always.sum()), sometimes=int(split.sum()),
+                      never=int((~ever).sum()), phrasing_changes=int(phrasing.sum()),
+                      menu_changes=int(menu.sum()), both_changes=int((phrasing & menu).sum()),
+                      consistent_examples=sample(always, low - hard),
+                      disputed_examples=sample(split, np.minimum(high - easy, hard - low)))
+        binding.validate()
+        return result
+
     def describe(self, *, examples=2):
         """Counts partition sources by relative preference. They cannot certify presence."""
         if type(examples) is not int or examples < 0:
