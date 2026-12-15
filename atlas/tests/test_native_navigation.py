@@ -402,6 +402,8 @@ def test_state_specific_follow():
     assert report["other_seed"] == dict(
         questions=4, matched_only=1, controls_only=1, matched_only_beyond_blind=1,
         conditioned_matched_only_rescue=1, conditioned_matched_regression=1,
+        rescue_beyond_control_union=1, rescue_within_control_union=0,
+        conditioned_regression_both_controls_complete=1,
         blind_regression=1, supports_only_matched=1, supports_both_controls_not_matched=1)
     assert report["no_seed"]["questions"] == 1
     assert not any(v for k, v in report["no_seed"].items() if k != "questions")
@@ -410,5 +412,30 @@ def test_state_specific_follow():
     # but their union does. Do not claim matched discovers a new source.
     hits[arms[3]][2] = {"a"}
     hits[arms[4]][2] = {"b"}
-    assert _state_specific_follow(["other_seed"] * 5, successes, hits)["other_seed"]["supports_only_matched"] == 0
+    updated = _state_specific_follow(["other_seed"] * 5, successes, hits)["other_seed"]
+    assert updated["supports_only_matched"] == updated["rescue_beyond_control_union"] == 0
+    assert updated["rescue_within_control_union"] == 1
+
+
+def test_verified_rescues_split_discovery_from_combining_control_hits():
+    from atlas.benchmarks.native_musique_navigation import _grade
+
+    def row(names):
+        return {n: [(0, 2)] for n in names}, 2 * len(names), len(names)
+
+    data = {"a": b"aa", "b": b"bb", "c": b"cc"}
+    cases = [("question", {"a", "b"})] * 3
+    arms = {"two_pass": [row("a")] * 3, "seed_matched_reserved": [row("a"), row("a"), row("ab")],
+            "read_matched_reserved": [row("ab"), row("ab"), row("a")],
+            "read_off_reserved": [row("a"), row("a"), row("ab")],
+            "read_foreign_reserved": [row("b"), row("a"), row("ab")]}
+    # Touching only part of b cannot count as a complete verified support.
+    arms["read_foreign_reserved"][1] = ({"a": [(0, 2)], "b": [(0, 1)]}, 3, 2)
+    report = _grade(arms, data, cases, set(), seed_sources=["c"] * 3)
+    counts = report["state_specific_follow"]["other_seed"]
+    assert counts["conditioned_matched_only_rescue"] == 2
+    assert counts["rescue_beyond_control_union"] == counts["rescue_within_control_union"] == 1
+    assert counts["conditioned_regression_both_controls_complete"] == 1
+    del arms["read_foreign_reserved"]
+    assert "state_specific_follow" not in _grade(arms, data, cases, set(), seed_sources=["c"] * 3)
 

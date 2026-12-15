@@ -421,6 +421,9 @@ def _state_specific_follow(groups, successes, verified_hits):
     A matched win over each control can occur on different questions. Count
     cases and individual support sources that beat both controls on the same
     question. Seed-to-read changes identify drift from a shared passage.
+    Partition unique conditioned rescues by whether any complete support
+    was absent from both controls on that very question. Their union is a
+    diagnostic over two runs, never an equal-budget serving baseline.
     """
     baseline = "oracle_expanded" if "oracle_expanded" in successes else "two_pass"
     arms = [baseline, "seed_matched_reserved", "read_matched_reserved",
@@ -432,14 +435,19 @@ def _state_specific_follow(groups, successes, verified_hits):
             groups, *(successes[arm] for arm in arms),
             *(verified_hits[arm] for arm in arms[2:]), strict=True):
         row = reports.setdefault(group, Counter())
+        rescue = m and not s and not o and not f and not b
+        unique = mh - (oh | fh)
         row.update(questions=1,
                    matched_only=int(m and not o and not f),
                    controls_only=int(not m and o and f),
                    matched_only_beyond_blind=int(m and not o and not f and not b),
-                   conditioned_matched_only_rescue=int(m and not s and not o and not f and not b),
+                   conditioned_matched_only_rescue=int(rescue),
+                   rescue_beyond_control_union=int(rescue and bool(unique)),
+                   rescue_within_control_union=int(rescue and not unique),
                    conditioned_matched_regression=int(s and not m),
+                   conditioned_regression_both_controls_complete=int(s and not m and o and f),
                    blind_regression=int(b and not m),
-                   supports_only_matched=len(mh - (oh | fh)),
+                   supports_only_matched=len(unique),
                    supports_both_controls_not_matched=len((oh & fh) - mh))
     return reports
 
