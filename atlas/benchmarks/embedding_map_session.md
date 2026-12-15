@@ -2606,3 +2606,42 @@ Joint and Endpoint. The post-hoc Question fused control ties Fused on
 MuSiQue with five changes each way. This small pooled gain on reused
 TRAIN panels does not justify a default change. Treating the single
 altered evaluation support as a miss lowers all 2Wiki counts by one.
+
+#### Sensitivity to the 2Wiki group held out of training
+
+Run [the six-fold replay](embedding_remaining_folds.py) with
+`replay(wiki, musique, docs, queries)`, using the pinned TRAIN files
+and cached 8B 2Wiki encoders above. Each fold fits on 400 questions and
+4,000 passages and serves a separate 800-passage map for 80 questions.
+Rebuild heading links independently on each side. Reuse only per-source
+encodings. Keep the readout, rank fusion rule, seeds, eight-open limit
+and per-question byte caps unchanged. Fit sets overlap. All groups were
+studied earlier, so this tests sensitivity to the split, not independent
+generalization. The sixth fold reproduces the prior 80 per-question
+outcomes, costs and alteration flags exactly.
+
+For an additional control, the [existing BM25 index](joint_mteb_diffusion.py)
+ranks the original question over all passages, with its own first lead.
+Fill up to eight affordable sources using stable source order for ties.
+Each method verifies complete payloads against SHA-256. [Fold results](embedding_remaining_folds.csv)
+report Fused wins and losses against the named policy. Across 22,093
+verified opens no arm exceeded the actual Question byte spend on any task.
+
+| Policy | Complete / 480 | Opens | Bytes | Irrelevant opens | Fused wins / losses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 282 | 3,649 | 1,222,756 | 2,784 | 132 / 5 |
+| Question | 329 | 3,786 | 1,327,741 | 2,847 | 85 / 5 |
+| Endpoint | 404 | 3,698 | 1,299,398 | 2,638 | 17 / 12 |
+| Joint | 389 | 3,531 | 1,265,379 | 2,496 | 26 / 6 |
+| Fused | 409 | 3,655 | 1,277,226 | 2,588 | — |
+| Question fused | 352 | 3,774 | 1,315,378 | 2,801 | 62 / 5 |
+
+Fused minus Endpoint by group was −1, 0, +1, +1, +2, +2. Excluding the
+original sixth group leaves 340 vs 337 with 13 gains and 10 losses.
+Treating altered support as a miss subtracts one from every pooled
+score. Just two Fused successes fell outside the union of Endpoint and
+Joint. Only three questions had a support sharing zero case-folded word
+tokens with the question under the BM25 tokenizer. Fused, Endpoint,
+Question and Joint each completed two of those three. The small margin
+over explicit links and sparse zero-overlap coverage leave the default
+unchanged. This checks source navigation, not end-to-end answers.
