@@ -334,6 +334,49 @@ def _writer_windows(ids, sink_len, capacity):
         yield torch.cat((header, ids[:, start:start + capacity - sink_len]), dim=1)
 
 
+def _document_lengths(reader, documents, ids):
+    """Accept document cuts only if they reconstruct this exact canonical stream."""
+    frames = [serialize_exact_prefix_units([doc]) for doc in documents]
+    rows = reader.tokenizer(frames, add_special_tokens=False, truncation=False)["input_ids"]
+    cursor = reader.sink_len
+    if len(rows) != len(frames):
+        raise ValueError("missing document token rows")
+    for row in rows:
+        if not row or ids[0, cursor:cursor + len(row)].tolist() != row:
+            raise ValueError("document boundary token mismatch")
+        cursor += len(row)
+    if cursor != ids.shape[1]:
+        raise ValueError("incomplete document token coverage")
+    return tuple(map(len, rows))
+
+
+def _document_groups(lengths, room):
+    """Yield (document count, token count) for consecutive greedy groups."""
+    if room < 1:
+        raise ValueError("writer needs room for corpus tokens after the header")
+    count = used = 0
+    for size in lengths:
+        if count and used + size > room:
+            yield count, used
+            count = used = 0
+        count += 1
+        used += size
+    if count:
+        yield count, used
+
+
+def _packed_windows(reader, ids, documents, capacity):
+    """Keep framed documents whole where possible. Split oversized ones in isolation."""
+    lengths = _document_lengths(reader, documents, ids)
+    header = reader.sink_len
+    cursor = header
+    for _, size in _document_groups(lengths, capacity - header):
+        for start in range(cursor, cursor + size, capacity - header):
+            end = min(start + capacity - header, cursor + size)
+            yield torch.cat((ids[:, :header], ids[:, start:end]), dim=1)
+        cursor += size
+
+
 def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
                         examples: Sequence[tuple[str, str]], *, eos_id: int,
                         max_total_tokens: int, raw: bool = False) -> WorldBatch:
@@ -420,6 +463,7 @@ def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw
 def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params: NativeWorldParameters,
                         documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
                         eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
+                        pack_documents: bool = False,
                         evidence: Sequence[Callable] | EvidencePlan | None = None) -> float:
     """Accumulate mean answer gradients for NativeSession's slot-only path.
 
@@ -432,6 +476,7 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     Optional evidence is one ValueIndex.supervise(...) per example from the
     same frozen window prefills, or an EvidencePlan to pool those windows
     directly on the first pass. Never attach targets to the writer itself.
+    Match NativeSession's pack_documents option at training and serving time.
     """
     from torch.utils.checkpoint import checkpoint
 
@@ -441,6 +486,8 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
             or reader.sink_prefix != CHAT_SINK_PREFIX):
         raise ValueError("expected eval mode, active gates and chat header")
     _prefix_length(reader, gated, None)
+    if type(pack_documents) is not bool:
+        raise ValueError("pack_documents must be boolean")
     if (not documents or isinstance(documents, str) or not examples or eos_id not in reader.stop_ids
             or type(max_total_tokens) is not int or max_total_tokens < 1):
         raise ValueError("expected documents, questions, configured stop ID and positive context limit")
@@ -461,7 +508,10 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
         return write_world(reader, gated, bank, seed_input, params.project, prior=prior)
 
     state = None
-    for window in _writer_windows(ids, reader.sink_len, max_total_tokens - seeds.shape[1]):
+    capacity = max_total_tokens - seeds.shape[1]
+    windows = (_packed_windows(reader, ids, documents, capacity) if pack_documents
+               else _writer_windows(ids, reader.sink_len, capacity))
+    for window in windows:
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
         state = checkpoint(write, window, state, seeds, use_reentrant=False)
     if builder is not None:

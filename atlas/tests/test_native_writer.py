@@ -118,6 +118,13 @@ class NativeWriterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_foreign_replay_swaps_only_memory_on_one_target_table(self):
+        self._check_foreign_replay(False)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_packed_foreign_replay_holds_window_lengths_fixed(self):
+        self._check_foreign_replay(True)
+
+    def _check_foreign_replay(self, packed):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex
 
@@ -127,7 +134,7 @@ class NativeWriterTests(unittest.TestCase):
                    "0": b"other\n" + b" ocean" * 130}
         params = SimpleNamespace(training=False, seeds=self.seeds, project=None, transition=lambda h: h)
         harness = session.NativeSession(reader, self.gated, params, max_total_tokens=256,
-                                        slot_only_max_corpus_tokens=1024)
+                                        slot_only_max_corpus_tokens=1024, pack_documents=packed)
         reader._prefill_cpu_ids = lambda w: (None, w.float()[None, :, :, None].expand(1, 8, -1, 128),
                                               w.shape[1])
         other, matched = object(), object()
@@ -148,6 +155,11 @@ class NativeWriterTests(unittest.TestCase):
             report = replay.run(None, session=harness, foreign=True, follow=True)
         self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, other, other])
         loads = report["reader_cost"]["loads"]
+        schedule = loads["target"]["packed_window_tokens"]
+        self.assertEqual(schedule, loads["foreign"]["packed_window_tokens"])
+        self.assertEqual(bool(schedule), packed)
+        if packed:
+            self.assertEqual(sum(schedule), loads["target"]["prefill_tokens"])
         self.assertEqual(loads["target"]["writer_passes"], loads["foreign"]["writer_passes"])
         self.assertGreater(loads["target"]["writer_passes"], 1)
         self.assertEqual(loads["foreign"]["value_index_bytes"], 0)
@@ -290,10 +302,10 @@ class NativeWriterTests(unittest.TestCase):
             values = slots[:, :4].reshape(1, 8, 2, 128)
             return SimpleNamespace(loss=evidence({35: (None, values)}, 36, 2))
 
-        def run(evidence):
+        def run(evidence, packed=False):
             return native.recurrent_gradients(reader, self.gated, params, docs, [("Which call?", "orient")],
                                               eos_id=tok.eos_token_id, max_total_tokens=128,
-                                              max_corpus_tokens=512, evidence=evidence)
+                                              max_corpus_tokens=512, evidence=evidence, pack_documents=packed)
 
         reader._prefill_cpu_ids = prefill
         with self.assertRaisesRegex(ValueError, "pointer does not match"):
@@ -309,6 +321,31 @@ class NativeWriterTests(unittest.TestCase):
         for got, want in zip(windows, expected + expected[::-1], strict=True):
             self.assertTrue(torch.equal(got, want))
         self.assertGreater(seeds.grad.abs().sum().item(), 0)
+        windows.clear()
+        seeds.grad = None
+        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
+            self.assertGreater(run(plan, True), 0)
+        packed = list(native._packed_windows(reader, ids, docs, 128 - seeds.shape[1]))
+        self.assertNotEqual([w.shape[1] for w in expected], [w.shape[1] for w in packed])
+        for got, want in zip(windows, packed + packed[::-1], strict=True):
+            self.assertTrue(torch.equal(got, want))
+        self.assertGreater(seeds.grad.abs().sum().item(), 0)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_greedy_document_windows_keep_frames_and_isolate_oversize(self):
+        reader, _ = self._recording_reader()
+        docs = ["café", "harbor", " tide" * 200, "ferry", "pier"]
+        ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
+        frames = [reader._framed_cpu_ids([doc], max_total_tokens=512)[:, reader.sink_len:] for doc in docs]
+        capacity = reader.sink_len + 64
+        windows = list(native._packed_windows(reader, ids, docs, capacity))
+        expected = [torch.cat(frames[:2], 1), *frames[2].split(64, dim=1), torch.cat(frames[3:], 1)]
+        for got, body in zip(windows, expected, strict=True):
+            self.assertTrue(torch.equal(got, torch.cat((reader.sink_ids, body), 1)))
+        wrong = ids.clone()
+        wrong[0, -1] += 1
+        with self.assertRaisesRegex(ValueError, "boundary token mismatch"):
+            next(native._packed_windows(reader, wrong, docs, capacity))
 
     def _recording_reader(self):
         from transformers import AutoTokenizer
@@ -1474,6 +1511,10 @@ class NativeWriterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_ranked_edit_reuses_fragment_sums_and_rebinds_current_pointers(self):
+        self._check_ranked_edit(False)
+        self._check_ranked_edit(True)
+
+    def _check_ranked_edit(self, packed):
         from atlas.benchmarks import native_session as session
         from atlas.engine import Atlas
 
@@ -1483,7 +1524,7 @@ class NativeWriterTests(unittest.TestCase):
         seeds = self.seeds.detach().float()
         params = SimpleNamespace(training=False, seeds=seeds, project=None, transition=None,
                                  parameters=lambda: (seeds,))
-        opts = dict(max_total_tokens=128, slot_only_max_corpus_tokens=2048)
+        opts = dict(max_total_tokens=128, slot_only_max_corpus_tokens=2048, pack_documents=packed)
         live = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
         atlas = Atlas()
         data = {"a": b" ocean" * 200, "b": b" forest" * 170, "c": b" harbor" * 100}
@@ -1512,6 +1553,7 @@ class NativeWriterTests(unittest.TestCase):
             fresh = session.NativeSession(reader, self.gated, params, **opts)
             fresh.load_atlas(atlas, directory, data, enable_ranking=True)
             ref = fresh._worlds.head().payload
+            self.assertEqual(got.cost.packed_window_tokens, tuple(calls) if packed else ())
             self.assertEqual(got.cost.skipped_prefill_tokens, sum(calls[:got.reused]))
             self.assertEqual(got.reused + got.writes, ref.writes)
             self.assertTrue(torch.equal(got.memory.global_slots, ref.memory.global_slots))

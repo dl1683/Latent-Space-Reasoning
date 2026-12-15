@@ -193,7 +193,7 @@ def _match_lengths(lengths, count, total):
     return sorted(selected)
 
 
-def _foreign_documents(reader, data, pool, limit, title_last):
+def _foreign_documents(reader, data, pool, limit, title_last, *, capacity=None):
     """Match writer length without consulting questions, answers or supports."""
     from atlas.kv_reader import serialize_exact_prefix_units
 
@@ -203,15 +203,44 @@ def _foreign_documents(reader, data, pool, limit, title_last):
     blocked = {body(raw) for raw in data.values()}
     candidates = {name: raw.decode() for name, raw in pool.items()
                   if name not in data and body(raw) not in blocked}
-    target = reader._framed_cpu_ids([raw.decode() for raw in data.values()],
-                                    max_total_tokens=limit).shape[1]
+    target_docs = [raw.decode() for raw in data.values()]
+    ids = reader._framed_cpu_ids(target_docs, max_total_tokens=limit)
+    target = ids.shape[1]
     lengths = {name: len(reader.tokenizer(serialize_exact_prefix_units([doc]),
                                           add_special_tokens=False)["input_ids"])
                for name, doc in candidates.items()}
-    names = _match_lengths(lengths, len(data), target - reader.sink_len)
+    if capacity is None:
+        names = _match_lengths(lengths, len(data), target - reader.sink_len)
+    else:
+        from atlas.benchmarks.native_answer_loss import _document_groups, _document_lengths
+
+        room = capacity - reader.sink_len
+        groups = list(_document_groups(_document_lengths(reader, target_docs, ids), room))
+        # Assign the most constrained (usually final) groups first, then
+        # restore the original group order. No source can be spent twice.
+        assigned = {}
+        for i in sorted(range(len(groups)), key=lambda j: groups[j][0]):
+            count, total = groups[i]
+            slack = room - groups[i - 1][1] if i else 0
+            group = _match_lengths(lengths, count, total)
+            # The first frame must overflow the preceding group. Otherwise
+            # greedy packing would move it into the previous window.
+            first = next((n for n in group if lengths[n] > slack), None)
+            if first is None:
+                raise ValueError("cannot match packed window boundary")
+            group.remove(first)
+            assigned[i] = [first, *group]
+            for name in assigned[i]:
+                del lengths[name]
+        names = [name for i in range(len(groups)) for name in assigned[i]]
     documents = [candidates[name] for name in names]
-    if reader._framed_cpu_ids(documents, max_total_tokens=limit).shape[1] != target:
+    foreign_ids = reader._framed_cpu_ids(documents, max_total_tokens=limit)
+    if foreign_ids.shape[1] != target:
         raise ValueError("foreign corpus tokenization mismatch")
+    if capacity is not None:
+        actual = _document_lengths(reader, documents, foreign_ids)
+        if list(_document_groups(actual, room)) != groups:
+            raise ValueError("foreign corpus packing mismatch")
     return documents, dict(tokens=target, sources=len(names),
                            source_ids_sha256=sha256("\n".join(names).encode()).hexdigest())
 
@@ -573,11 +602,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 for other in range(4):
                     if other != panel:
                         pool.update(_panel(path, other, title_last)[0])
+                capacity = session._limit - session._params.seeds.shape[1] if session._pack_documents else None
                 documents, metadata["foreign_control"] = _foreign_documents(
-                    session._reader, data, pool, session._slot_only_limit, title_last)
+                    session._reader, data, pool, session._slot_only_limit, title_last, capacity=capacity)
                 control = NativeSession(session._reader, session._gated, session._params,
                                         max_total_tokens=session._limit,
-                                        slot_only_max_corpus_tokens=session._slot_only_limit)
+                                        slot_only_max_corpus_tokens=session._slot_only_limit,
+                                        pack_documents=session._pack_documents)
                 control._device = session._device
                 cleanup.callback(control.invalidate)
                 _, costs["loads"]["foreign"] = _measure_load(control, lambda: control.load(documents))

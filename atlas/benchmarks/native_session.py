@@ -44,7 +44,8 @@ from uuid import uuid4
 
 import torch
 
-from atlas.benchmarks.native_answer_loss import NativeWorldParameters, _question_suffix, _writer_windows, write_world
+from atlas.benchmarks.native_answer_loss import (NativeWorldParameters, _packed_windows, _question_suffix,
+                                                  _writer_windows, write_world)
 from atlas.benchmarks.native_value_index import ValueBuilder, ValueWindow
 from atlas.custody import Pin, Publication
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, PreparedMemoryCache
@@ -60,6 +61,7 @@ class _CompileCost(NamedTuple):
     checkpoint_tensor_bytes: int
     serialization_ms: float
     skipped_document_tokens: int
+    packed_window_tokens: tuple[int, ...] = ()
 
 
 class _Binding(NamedTuple):
@@ -255,6 +257,9 @@ class NativeSession:
     Only the final slots condition text generation. Optional pointer ranking
     additionally keeps a vector per covered span. Order and boundaries
     can affect answers. This is not equivalent to exact full attention.
+    Optional pack_documents=True greedily packs whole framed documents in
+    order, splitting oversized documents in isolation. It rechecks the full
+    token stream on every load. Use the same setting in recurrent_gradients.
 
     For edits to the same authorized corpus, reuse_writer_prefix=True retains
     one private CPU slot snapshot and token digest per window. With the pinned
@@ -268,11 +273,15 @@ class NativeSession:
 
     def __init__(self, reader: NativeKvReader, gated: GatedLatentReader,
                  params: NativeWorldParameters, *, max_total_tokens: int,
-                 slot_only_max_corpus_tokens: int | None = None, reuse_writer_prefix: bool = False):
+                 slot_only_max_corpus_tokens: int | None = None, reuse_writer_prefix: bool = False,
+                 pack_documents: bool = False):
         if type(max_total_tokens) is not int or max_total_tokens < 1:
             raise ValueError("expected a positive context budget")
         if reuse_writer_prefix and slot_only_max_corpus_tokens is None:
             raise ValueError("prefix reuse requires the recurrent slot-only writer")
+        if type(pack_documents) is not bool or (pack_documents and slot_only_max_corpus_tokens is None):
+            raise ValueError("pack_documents requires a boolean and a recurrent writer when enabled")
+        self._pack_documents = pack_documents
         self._reuse = reuse_writer_prefix
         self._reader, self._gated, self._params = reader, gated, params
         self._limit = max_total_tokens
@@ -437,6 +446,7 @@ class NativeSession:
                         or control._reader is not reader or control._params is not self._params
                         or control._gated is not self._gated or foreign is None or foreign.binding is not None
                         or world.bank is not None or foreign.bank is not None
+                        or foreign.cost.packed_window_tokens != world.cost.packed_window_tokens
                         or foreign.corpus_tokens != world.corpus_tokens or foreign.writes != world.writes
                         or foreign.memory is None or foreign.memory is world.memory):
                     raise ValueError("expected a matched-length recurrent control from the same frozen writer")
@@ -574,13 +584,15 @@ class NativeSession:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
             else:
-                if self._reuse and ranking_names is None:
+                if self._reuse and ranking_names is None and not self._pack_documents:
                     ids, metadata, cut, skipped_docs = _document_suffix(
                         reader, tuple(documents), previous_docs,
                         self._limit - p.seeds.shape[1] - reader.sink_len, self._slot_only_limit)
                 else:
                     ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
-                windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
+                capacity = self._limit - p.seeds.shape[1]
+                windows = (_packed_windows(reader, ids, documents, capacity) if self._pack_documents
+                           else _writer_windows(ids, reader.sink_len, capacity))
             serialization_ms = (perf_counter() - start) * 1000
             builder = None
             value_windows = []
@@ -593,7 +605,10 @@ class NativeSession:
             reused = cut // (self._limit - p.seeds.shape[1] - reader.sink_len) if cut else 0
             skipped = reused * (self._limit - p.seeds.shape[1])
             checkpoints = list(previous[:reused])
+            packed_lengths = []
             for window in windows:
+                if self._pack_documents:
+                    packed_lengths.append(window.shape[1])
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
                 reader._check_seq_limit(window.shape[1] + p.seeds.shape[1], self._limit)
@@ -642,7 +657,8 @@ class NativeSession:
             if builder is not None:
                 binding = binding._replace(value_index=builder.finish())
             retained = sum(t.nbytes for _, t in checkpoints) + sum(w.sums.nbytes for w in value_windows)
-            cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1], retained, serialization_ms, skipped_docs)
+            cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1], retained, serialization_ms,
+                                skipped_docs, tuple(packed_lengths))
             world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),
                             stamp, reused, cost, metadata, binding, tuple(value_windows))
             if binding is not None:
