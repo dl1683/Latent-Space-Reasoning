@@ -200,6 +200,18 @@ class ValueIndex:
         if not torch.isfinite(self.rows).all():
             raise ValueError("nonfinite corpus values")
 
+    @classmethod
+    def from_centered(cls, pointers, rows, center):
+        """Restore already normalized rows without a second centering pass."""
+        if (len(pointers) < 2 or len(set(pointers)) != len(pointers)
+                or center.ndim != 1 or not center.numel() or rows.shape != (len(pointers), center.numel())
+                or rows.device != center.device or rows.dtype != torch.float32 or center.dtype != torch.float32
+                or not torch.isfinite(rows).all() or not torch.isfinite(center).all()):
+            raise ValueError("invalid centered value table")
+        result = cls.__new__(cls)
+        result.pointers, result.rows, result.center = tuple(pointers), rows, center
+        return result
+
     def rank(self, reader, gated, bank, memory, ids, transition, k):
         return self.readout(reader, gated, bank, memory, ids, transition, k)["pointers"]
 

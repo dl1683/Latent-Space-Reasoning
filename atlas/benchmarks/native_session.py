@@ -45,6 +45,13 @@ separately in trusted storage. See native_checkpoint for the trust contract::
     version = fresh.restore_checkpoint(atlas, index_dir, sources, blob,
                                        receipt=receipt, runtime_sha256=runtime)
 
+For a serving-only restart on an independently authorized, immutable Atlas
+snapshot, omit source text and all intermediate checkpoints::
+
+    blob, receipt = session.export_checkpoint(version=version, runtime_sha256=runtime, serving=True)
+    version = fresh.restore_serving(atlas, index_dir, blob, receipt=receipt, runtime_sha256=runtime)
+    read = fresh.evidence_reader(version=version, strategy="latent_follow")
+
 For one combined text and pointer read from that same loaded version::
 
     answer = session.ask(question, version=version, rank_k=16)
@@ -700,10 +707,12 @@ class NativeSession:
         return self._load(documents, None)
 
     @torch.no_grad()
-    def export_checkpoint(self, *, version: str, runtime_sha256: str):
+    def export_checkpoint(self, *, version: str, runtime_sha256: str, serving: bool = False):
         """Return private bytes and a receipt bound to a caller-attested frozen runtime."""
-        from atlas.benchmarks.native_checkpoint import encode
+        from atlas.benchmarks.native_checkpoint import encode, encode_serving
 
+        if type(serving) is not bool:
+            raise ValueError("serving must be boolean")
         with self._device:
             self._check()
             pin = self._worlds.head()
@@ -715,11 +724,51 @@ class NativeSession:
             world.binding.validate()
             if world.writer_stamp != self._writer_stamp():
                 raise RuntimeError("writer changed since load")
-            result = encode(world, runtime_sha256)
+            result = (encode_serving if serving else encode)(world, runtime_sha256)
             world.binding.validate()
             if self._worlds.head() is not pin or self._worlds.is_fenced or world.writer_stamp != self._writer_stamp():
                 raise RuntimeError("corpus or writer changed during export")
             return result
+
+    @torch.no_grad()
+    def restore_serving(self, atlas, index_dir, blob, *, receipt, runtime_sha256):
+        """Bind final slots and value rows to a trusted, unchanged Atlas manifest.
+
+        The caller independently confirms current authorization, runtime identity
+        and snapshot freshness. This checks the persisted manifest, never live
+        source files. Verify actual evidence via the ledger before citation.
+        No lexical index or intermediate edit history. Reload sources for edits.
+        """
+        from atlas.benchmarks.native_checkpoint import decode_serving
+
+        old = self._worlds.head()
+        if not self._reuse or old.payload is not None:
+            raise ValueError("expected an empty session with reuse_writer_prefix=True")
+        publication = atlas._publication
+        pin = publication.head()
+        binding = _Binding(publication, pin, Path(index_dir).resolve(), pin.payload.loaded_manifest_sha256)
+        with self._device:
+            self._check()
+            binding.validate()
+            if self._gated.gates_all_zero():
+                raise ValueError("session requires active memory gates")
+            stamp = self._writer_stamp()
+            reader = self._reader
+            start = perf_counter()
+            slots, index, counts = decode_serving(
+                blob, receipt, binding, runtime_sha256, (1, self._params.seeds.shape[1], self._gated.d_atlas),
+                reader.n_kv_heads * reader.head_dim, reader.device)
+            tokens, windows, prefill, *packed = counts
+            if tokens > self._slot_only_limit or bool(packed) != self._pack_documents:
+                raise ValueError("incompatible serving corpus limit or packing mode")
+            memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
+            cost = _CompileCost(0, prefill, 0, 0, (perf_counter() - start) * 1000, tokens, tuple(packed))
+            world = _Corpus(uuid4().hex, None, memory, tokens, 0, (), stamp, windows, cost, (),
+                            binding._replace(value_index=index))
+            binding.validate()
+            if self._writer_stamp() != stamp or not self._worlds.publish(old, Pin(old.epoch, old.version + 1, world)):
+                raise RuntimeError("writer or corpus changed during serving restore")
+            return world.version
 
     def restore_checkpoint(self, atlas, index_dir, sources, blob, *, receipt, runtime_sha256, enable_follow=False):
         """Restore into an empty session. Recheck sources, token IDs and span boundaries.

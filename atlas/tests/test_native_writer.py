@@ -2205,6 +2205,48 @@ class NativeWriterTests(unittest.TestCase):
             independent = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
             independent.restore_checkpoint(reloaded, directory, data, blob, receipt=receipt, runtime_sha256=runtime)
             self.assertEqual(independent._worlds.head().payload.reused, first.writes)
+            compact, trusted = live.export_checkpoint(version=first.version, runtime_sha256=runtime, serving=True)
+            self.assertLess(len(compact), len(blob))
+            serving = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
+
+            def serve(target, payload=compact, identity=trusted):
+                return target.restore_serving(reloaded, directory, payload, receipt=identity, runtime_sha256=runtime)
+
+            with self.assertRaisesRegex(ValueError, "trusted receipt"):
+                serve(serving, blob, receipt)
+            with self.assertRaisesRegex(ValueError, "trusted receipt"):
+                serve(serving, compact[:-1])
+            with patch.object(session, "_verified_sources", side_effect=AssertionError("source replay")), \
+                    patch.object(reader, "_framed_cpu_ids", side_effect=AssertionError("retokenized")):
+                served_version = serve(serving)
+            ready = serving._worlds.head().payload
+            self.assertEqual((ready.writes, ready.reused, ready.checkpoints), (0, first.writes, ()))
+            self.assertTrue(torch.equal(ready.memory.global_slots, first.memory.global_slots))
+            query = torch.linspace(-1., 1., 2048).view(1, 8, 2, 128)
+            self.assertEqual(ready.binding.value_index.score({35: (None, query)}, 36, 2, 3),
+                             first.binding.value_index.score({35: (None, query)}, 36, 2, 3))
+            read = serving.evidence_reader(version=served_version, strategy="latent_follow")
+            from atlas.benchmarks.verified_opens import OpenLedger
+
+            with tempfile.TemporaryDirectory() as corpus:
+                paths = {name: Path(corpus) / name for name in data}
+                for name, path in paths.items():
+                    path.write_bytes(data[name])
+                table = ready.binding.value_index
+                # Leave room for the verified passage inside this fixture's 128-token reader.
+                a, b = (min((p for p in table.pointers if p.source_id == name),
+                            key=lambda p: p.byte_end - p.byte_start) for name in ("a", "b"))
+                with patch.object(table, "rank", side_effect=[(a,), (a, b)]):
+                    ledger = OpenLedger(paths, 2, 4096)
+                    self.assertEqual([p for p, _ in read("harbor", ledger)], [a, b])
+                    self.assertEqual(ledger.verified, 2)
+                paths["a"].write_bytes(b"x" * len(data["a"]))
+                with patch.object(table, "rank", return_value=(a,)) as rank:
+                    with self.assertRaisesRegex(RuntimeError, "unverified"):
+                        read("harbor", OpenLedger(paths, 2, 4096))
+                    rank.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "enable_follow"):
+                serving.evidence_reader(version=served_version)
             version = resume()
             self.assertNotEqual(first.version, version)
             self.assertEqual(calls, [])
@@ -2232,6 +2274,8 @@ class NativeWriterTests(unittest.TestCase):
             atlas.maintain(add_or_edit_sources=[("c", data["c"])], persist_dir=directory)
             with self.assertRaisesRegex(ValueError, "trusted receipt"):
                 resume(target=different)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                read("harbor", None)
             with self.assertRaisesRegex(RuntimeError, "generation changed"):
                 independent.export_checkpoint(version=independent._worlds.head().payload.version,
                                               runtime_sha256=runtime)

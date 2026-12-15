@@ -14,10 +14,11 @@ import torch
 from atlas.benchmarks.native_value_index import ValueWindow
 
 
-def _receipt(blob, manifest, runtime):
+def _receipt(blob, manifest, runtime, *, serving=False):
     if not isinstance(runtime, str) or not re.fullmatch(r"[0-9a-f]{64}", runtime):
         raise ValueError("expected the trusted runtime SHA256")
-    h = hashlib.sha256(b"atlas-ranked-windows-v1\0" + bytes.fromhex(manifest) + bytes.fromhex(runtime))
+    domain = b"atlas-ranked-serving-v1\0" if serving else b"atlas-ranked-windows-v1\0"
+    h = hashlib.sha256(domain + bytes.fromhex(manifest) + bytes.fromhex(runtime))
     h.update(blob)
     return h.hexdigest()
 
@@ -55,3 +56,39 @@ def decode(blob, receipt, manifest, runtime, slot_shape, width):
         windows.append((bytes(digest.tolist()), slots))
         values.append(ValueWindow(tuple(map(tuple, parts.tolist())), sums))
     return tuple(windows), tuple(values)
+
+
+def encode_serving(world, runtime):
+    """Keep only final query-independent state, omitting all edit checkpoints."""
+    from safetensors.torch import save
+
+    index = world.binding.value_index
+    tensors = dict(slots=world.memory.global_slots.detach().cpu().contiguous(),
+                   rows=index.rows.cpu().contiguous(), center=index.center.cpu().contiguous(),
+                   ids=torch.tensor([int(p.unit_id) for p in index.pointers], dtype=torch.int64),
+                   counts=torch.tensor([world.corpus_tokens, world.writes + world.reused,
+                                        world.cost.prefill_tokens + world.cost.skipped_prefill_tokens,
+                                        *world.cost.packed_window_tokens], dtype=torch.int64))
+    blob = save(tensors)
+    return blob, _receipt(blob, world.binding.digest, runtime, serving=True)
+
+
+def decode_serving(blob, receipt, binding, runtime, slot_shape, width, device):
+    from safetensors.torch import load
+    from atlas.benchmarks.native_value_index import ValueIndex
+
+    if type(blob) is not bytes or _receipt(blob, binding.digest, runtime, serving=True) != receipt:
+        raise ValueError("serving state, Atlas manifest or runtime does not match trusted receipt")
+    tensors = load(blob)
+    slots, rows, center, ids, counts = (tensors[k] for k in ("slots", "rows", "center", "ids", "counts"))
+    if (slots.shape != slot_shape or not slots.is_floating_point() or not torch.isfinite(slots).all()
+            or center.shape != (width,) or ids.ndim != 1 or ids.dtype != torch.int64
+            or counts.ndim != 1 or counts.dtype != torch.int64 or len(counts) < 3 or (counts <= 0).any()):
+        raise ValueError("invalid serving state tensors")
+    snapshot = binding.pin.payload
+    ids = ids.tolist()
+    if not set(ids).issubset(snapshot.active_ids):
+        raise ValueError("inactive serving pointer")
+    pointers = tuple(snapshot.pointers[i] for i in ids)
+    index = ValueIndex.from_centered(pointers, rows.to(device), center.to(device))
+    return slots.to(device), index, counts.tolist()
