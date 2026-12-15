@@ -57,6 +57,16 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
         bank.read(ledger, "q", rows[0], rerank_links=True)
     pairs = restored.read(ledger, "q", rows[0], search_order=order, rerank_links=True)
     assert pairs[0][0] == promoted[0] and ledger.verified == 1
+    ledger = OpenLedger(paths, 3, 512)
+    pending = restored.read(ledger, "q", rows[0], search_order=order, rerank_links=True, stream=True)
+    assert ledger.calls == 0
+    assert next(pending)[0] == promoted[0]
+    assert ledger.calls == ledger.verified == 1
+    assert tuple(p for p, _ in pending) == promoted[1:3]
+    assert ledger.calls == ledger.verified == 3
+    ledger = OpenLedger(paths, 3, 512)
+    pending = bank.read(ledger, "q", rows[0], stream=True)
+    next(pending)
     # Two spans from one source give only the first vote. A destination
     # outside the plan must never be inserted by the reranker.
     a, b, target = (next(p for p in order if p.source_id == s) for s in ("0", "1", "5"))
@@ -74,6 +84,9 @@ def test_bound_map_uses_one_query_and_rejects_edits(tmp_path):
     with pytest.raises(ValueError):
         bank.rank(np.full(4096, np.nan))
     atlas.maintain(add_or_edit_sources=[("0", b"changed")], persist_dir=directory)
+    with pytest.raises(RuntimeError, match="generation"):
+        next(pending)
+    assert ledger.calls == 1
     with pytest.raises(RuntimeError, match="generation"):
         bank.rank(rows[0])
     with pytest.raises(RuntimeError, match="generation"):

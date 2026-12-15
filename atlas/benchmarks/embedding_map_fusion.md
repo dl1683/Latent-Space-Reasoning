@@ -149,3 +149,40 @@ fusion leaves 4 and 0. This recovers some selection misses through explicit
 links. The strongest-vote result leaves little evidence that combining
 multiple votes is essential. This is exploratory reuse of the same questions.
 The MuSiQue result gives no reason to expect a universal improvement.
+
+## Pause and resume a plan
+
+The harness can decide when it has enough evidence. Ranking runs once
+at the start. Each request for another pair opens at most one more span.
+Keep the ledger exclusive to this iterator, including while paused.
+
+```python
+from itertools import islice
+
+ledger = OpenLedger(paths, 8, 3072)
+pending = bank.read(ledger, question, vector, search_order=search_order,
+                    rerank_links=True, stream=True)
+first = tuple(islice(pending, 6))
+if needs_more_evidence(first):
+    first += tuple(pending)
+pending.close()
+```
+
+The caller supplies the stopping decision. Six is an example checkpoint.
+Resuming checks the snapshot and ledger again. Start a new plan after edits.
+Without `stream=True` the call returns the original eager tuple.
+
+| Panel | Call cap | Complete | Actual opens | Bytes | Outside annotated sources |
+|---|---:|---:|---:|---:|---:|
+| 2Wiki | 6 | 339/400 | 2369 | 863346 | 461224 |
+| 2Wiki | 8 | 350/400 | 3027 | 1029162 | 618695 |
+| MuSiQue | 6 | 50/80 | 469 | 196399 | 137582 |
+| MuSiQue | 8 | 51/80 | 571 | 227783 | 168783 |
+
+Same plans and byte caps as the sum of votes above. The six-call prefix
+saved 760 opens and 197,200 bytes. Of those bytes 188,672 came from sources
+outside the annotations. Continuing completed 12 more evidence sets,
+including seven four-source 2Wiki cases and one three-source MuSiQue case.
+This shows the cost of a fixed cutoff. We have no validated adaptive
+stopping rule. See [the query bridge test](embedding_query_bridges.py)
+for the impact of spending the fifth and sixth reads on indirect links.
