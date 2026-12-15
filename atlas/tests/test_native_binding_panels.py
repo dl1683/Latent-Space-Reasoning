@@ -98,6 +98,37 @@ def test_binding_changes_line_order_without_changing_any_target_or_candidate():
             assert len(set(answers[column::6])) == 3
 
 
+def test_order_balanced_fit_requires_both_labels_and_the_question():
+    articles = {str(i): f"Title {i}\nBody {i}".encode() for i in range(12)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(articles.items()))
+    original = list(_assignments(articles, tuple(atlas.snapshot.pointers), ("Amber", "Birch", "Cedar"),
+                                 "ABC", reorder=False, temperature=.1, weight=1.))
+    plain = binding_fit_batches(original)
+    balanced = binding_fit_batches(original, balance_order=True)
+    for base, grid in zip(plain, balanced, strict=True):
+        assert len(grid) == 54
+        groups = [defaultdict(Counter) for _ in range(4)]
+        labels = []
+        for i, (docs, plan) in enumerate(grid):
+            old, expected = base[(i // 18) * 6 + i % 6]
+            assert plan == expected and docs[1:-1] == old[1:-1]
+            for j in (0, -1):
+                assert sorted(docs[j].splitlines()) == sorted(old[j].splitlines())
+            desks = tuple(s.split()[0] for s in docs[0].splitlines())
+            keys = tuple(s[-2] for s in docs[0].splitlines())
+            titles = tuple(s.split("«")[1] for s in docs[-1].splitlines())
+            labels.append([(frozenset(pos), frozenset(neg)) for pos, neg in plan.labels.values()])
+            for q, ((target,), _) in plan.labels.items():
+                observations = [(q, keys, docs[-1]), (q, desks, docs[-1]),
+                                (q, docs[0], titles), (docs[0], docs[-1])]
+                for counts, observation in zip(groups, observations, strict=True):
+                    counts[observation][target] += 1
+        _check_binding_targets(labels, 9, 6)
+        for counts in groups:
+            assert sum(max(c.values()) for c in counts.values()) == 54
+
+
 def test_crossed_orders_remove_the_shared_rotation_cue():
     articles = {str(i): f"Title {i}\nBody {i}".encode() for i in range(40)}
     atlas = Atlas()

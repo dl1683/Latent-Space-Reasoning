@@ -38,7 +38,7 @@ def _destinations(articles, pointers):
     return sorted(candidates, key=lambda p: sha256(("route:" + p.source_id).encode()).digest())
 
 
-def _assignments(articles, pointers, desks, codes, *, reorder, temperature, weight, choices=None):
+def _assignments(articles, pointers, desks, codes, *, reorder, temperature, weight, choices=None, balanced=False):
     """Three questions per world. Neither endpoint nor the world alone fixes the target."""
     if choices is None:
         choices = _destinations(articles, pointers)[:3]
@@ -50,15 +50,20 @@ def _assignments(articles, pointers, desks, codes, *, reorder, temperature, weig
     code_order = (2, 0, 1) if reorder else (0, 1, 2)
     for shift in range(3):
         keys = [(i + shift) % 3 for i in range(3)]
-        start = "\n".join(f"{desks[i]} desk uses code {codes[keys[i]]}." for i in desk_order)
-        for order in permutations(range(3)):
-            end = "\n".join(f"Code {codes[i]} selects the article «{titles[order[i]]}»." for i in code_order)
-            labels = {}
-            for question, key in zip(questions, keys, strict=True):
-                answer = choices[order[key]]
-                labels[question] = (answer,), tuple(p for p in pointers if p != answer)
-            plan = EvidencePlan(names, pointers, labels, temperature, weight)
-            yield [start, *docs, end], plan
+        for offset in range(3 if balanced else 1):
+            lines = desk_order[offset:] + desk_order[:offset]
+            start = "\n".join(f"{desks[i]} desk uses code {codes[keys[i]]}." for i in lines)
+            for order in permutations(range(3)):
+                # Fixed title order makes the six mappings indistinguishable
+                # without their code labels. Keep every mapping equally often.
+                directory = sorted(code_order, key=lambda i: titles[order[i]]) if balanced else code_order
+                end = "\n".join(f"Code {codes[i]} selects the article «{titles[order[i]]}»." for i in directory)
+                labels = {}
+                for question, key in zip(questions, keys, strict=True):
+                    answer = choices[order[key]]
+                    labels[question] = (answer,), tuple(p for p in pointers if p != answer)
+                plan = EvidencePlan(names, pointers, labels, temperature, weight)
+                yield [start, *docs, end], plan
 
 
 def binding_panels(reader, path, *, temperature, weight, capacity=8160, max_corpus_tokens=50000):
@@ -102,30 +107,36 @@ def binding_panels(reader, path, *, temperature, weight, capacity=8160, max_corp
     return tuple(result)
 
 
-def binding_fit_batches(fit):
-    """Yield one balanced cycle of 3×6 grids from binding_panels' fit only.
+def binding_fit_batches(fit, *, balance_order=False):
+    """Yield one balanced cycle of grids from binding_panels' fit only.
 
-    Each yielded grid replaces one ordinary binding_step at the same
+    Default 3×6 grids replace one ordinary binding_step at the same
     question count. Keep the full pointer objective for the comparison.
     Compare equal numbers of steps with repeatedly fitting the original
     grid. Record all grids actually used for the transfer overlap check.
     Only whole interior articles can be destinations. A complete cycle
     weights them equally even when their count is not divisible by three.
+
+    With balance_order=True use grid=(9, 6) in binding_step. This triples
+    question exposures per step to remove line-order shortcuts. Compare
+    against three presentations of the same destinations, accounting for
+    optimizer updates separately. Keep the transfer evaluation unchanged.
     """
+    if type(balance_order) is not bool:
+        raise ValueError("balance_order must be boolean")
     if len(fit) != 18:
         raise ValueError("expected the original fit grid")
     docs, plan = fit[0]
     articles = dict(zip(plan.names[1:-1], (d.encode() for d in docs[1:-1]), strict=True))
     candidates = _destinations(articles, plan.pointers)
     size = len(candidates)
+    options = dict(temperature=plan.temperature, weight=plan.weight, reorder=False)
+    if list(_assignments(articles, plan.pointers, _FIT_DESKS, _FIT_CODES, **options)) != list(fit):
+        raise ValueError("expected the original fit grid, never a transfer grid")
     for step in range(size // gcd(size, 3)):
         choices = [candidates[(3 * step + i) % size] for i in range(3)]
-        grid = list(_assignments(articles, plan.pointers, _FIT_DESKS, _FIT_CODES,
-                                 temperature=plan.temperature, weight=plan.weight,
-                                 reorder=False, choices=choices))
-        if step == 0 and grid != list(fit):
-            raise ValueError("expected the original fit grid, never a transfer grid")
-        yield grid
+        yield list(_assignments(articles, plan.pointers, _FIT_DESKS, _FIT_CODES,
+                                choices=choices, balanced=balance_order, **options))
 
 
 def crossed_binding_orders(transfer):
