@@ -50,6 +50,8 @@ def test_contextual_ranking_changes_only_first_choice_and_swaps_only_scores():
     first, second = alternatives(texts, queries, [dict(joint=a), dict(joint=b)])
     assert first["joint"] == (2, 0, 1)
     assert first["all_joint"] == (1, 0, 2)
+    assert first["latent_joint"] == second["swapped_latent_joint"] == (1, 2, 0)
+    assert second["latent_joint"] == first["swapped_latent_joint"] == (0, 1, 2)
     assert first["swapped_joint"] == (0, 2, 1)
     assert second["swapped_all_joint"] == (1, 2, 0)
     with pytest.raises(ValueError, match="score table"):
@@ -96,6 +98,10 @@ def test_code_driver_reuses_one_bank_and_fails_on_drift(monkeypatch):
     calls.clear()
     grouped, stats = joint.run(*args, before=lambda: calls.append(1), isolation="file")
     assert counts[0] > counts[1] == 4 and grouped == traces
+    for arm in ("joint", "separate"):
+        for cap in (2, 4):
+            assert (grouped[names[0]]["latent_"+arm, cap, False]
+                    == grouped[names[1]]["swapped_latent_"+arm, cap, False])
     assert stats["isolation"] == "file" and len(calls) == 6
     calls.clear()
     drift = True
@@ -188,3 +194,33 @@ def test_pinned_whole_files_and_identifier_control():
         paired_report(selected, runs[:-1], "test")
     with pytest.raises(ValueError, match="both questions"):
         paired_report(selected, [{}], "test")
+
+    mixed = paired_report(selected, runs, "bm25", ("test", True), identifiers=False)
+    assert mixed["matched"] == mixed["solved"] == 0 and mixed["losses"] == 4
+
+
+def test_static_rank_reads_only_affordable_verified_pointers(tmp_path):
+    from hashlib import sha256
+    from typing import NamedTuple
+    from atlas.benchmarks.native_code_banks import follow
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    class Pointer(NamedTuple):
+        source_id: str
+        byte_start: int
+        byte_end: int
+        sha256: str
+
+    raw = b"abcde"
+    path = tmp_path / "file"
+    path.write_bytes(raw)
+    pointers = [Pointer("src", i, j, sha256(raw[i:j]).hexdigest())
+                for i, j in ((0, 3), (3, 4), (4, 5))]
+    ledger = OpenLedger({"src": path}, 2, 2)
+    trace = follow(pointers, [None]*3, (2, 0, 1), ledger, "q", identifiers=False)
+    assert trace == (("src", 4, 5), ("src", 3, 4))
+    assert ledger.verified == ledger.calls == ledger.bytes_read == 2
+    path.write_bytes(b"xxxxx")
+    with pytest.raises(RuntimeError, match="unverified"):
+        follow(pointers, [None]*3, (2, 0, 1), OpenLedger({"src": path}, 2, 2),
+               "q", identifiers=False)

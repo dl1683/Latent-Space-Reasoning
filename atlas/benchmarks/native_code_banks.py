@@ -231,6 +231,11 @@ def follow(pointers, texts, order, ledger, query, *, identifiers):
     """
     if sorted(order) != list(range(len(pointers))) or len(texts) != len(pointers):
         raise ValueError("expected a complete ranking")
+    if not identifiers:
+        # Static rankings need only pointer metadata until an actual verified open.
+        pairs = read_ranked(ledger, query, lambda _: (pointers[i] for i in order))
+        return tuple((p.source_id, p.byte_start, p.byte_end) for p, _ in pairs)
+
     definitions = [set(re.findall(rb"\bdef\s+(\w+)\s*\(", x)) for x in texts]
     seen = set()
     calls = set()
@@ -238,9 +243,8 @@ def follow(pointers, texts, order, ledger, query, *, identifiers):
     def observe(opened):
         p, raw = opened[-1]
         seen.add(p)
-        if identifiers:
-            calls.update(re.findall(rb"\b(\w+)\s*\(", raw))
-            calls.difference_update(re.findall(rb"\bdef\s+(\w+)\s*\(", raw))
+        calls.update(re.findall(rb"\b(\w+)\s*\(", raw))
+        calls.difference_update(re.findall(rb"\bdef\s+(\w+)\s*\(", raw))
         return False
 
     def rank(_):
@@ -322,8 +326,8 @@ def replay(data, names, *, extra=None):
         return traces
 
 
-def paired_report(selected, runs, arm, reference="test"):
-    """Grade two opens per question with symbols, counting ties in the denominator."""
+def paired_report(selected, runs, arm, reference="test", *, identifiers=True):
+    """Grade two opens per question. A (method, symbols) pair overrides the shared flag."""
     by_task = defaultdict(list)
     pairs = []
     for (data, names, _), run in zip(selected, runs, strict=True):
@@ -336,7 +340,8 @@ def paired_report(selected, runs, arm, reference="test"):
                 continue
             row = []
             for method in (arm, reference):
-                trace = run[name][method, 2, True]
+                key, symbols = method if isinstance(method, tuple) else (method, identifiers)
+                trace = run[name][key, 2, symbols]
                 if (len(trace) > 2 or sum(b-a for _, a, b in trace) > 2048
                         or any(not 0 <= a < b <= len(data[src]) for src, a, b in trace)):
                     raise ValueError("invalid two-open trace")

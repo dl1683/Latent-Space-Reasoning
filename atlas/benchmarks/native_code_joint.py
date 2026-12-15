@@ -54,6 +54,18 @@ using the trace dictionaries alone. Require gains on both questions
 solved per bank versus file isolation, test-name and swapped joint.
 A task mean alone rewards blind file preferences. Keep all 20 eligible
 banks, including nine where the restricted lead cannot solve both.
+
+Secondary question. Can the harness locate BOTH ends using the latent
+rows alone? Reuse the same forwards. At two verified reads compare
+
+    paired_report(selected, runs, "latent_joint", "latent_separate", identifiers=False)
+
+Also compare to "swapped_latent_joint", "bm25" and ("test", True).
+Unlike all_joint, every rank comes from the same query's score table.
+No declaration filter, identifier index or true-query lexical tail.
+Ties use canonical order. The swapped ranking must reproduce the other
+question's exact trace. Keep this diagnostic separate from the primary
+hybrid. A win over isolation alone does not justify replacing search.
 """
 from hashlib import sha256
 from time import perf_counter
@@ -71,8 +83,15 @@ from atlas.benchmarks.native_facet_reads import boundary_drift
 from atlas.benchmarks.native_facet_sdpa import checked_capture, checked_independent
 
 
+def latent_order(table):
+    """MaxSim over the whole bank, with no inputs beyond query/span affinities."""
+    if table.ndim != 2 or not all(table.shape) or not np.isfinite(table).all():
+        raise ValueError("inconsistent code score table")
+    return tuple(np.argsort(-table.mean(axis=1), kind="stable").tolist())
+
+
 def alternatives(texts, queries, tables):
-    """Intervene only on the first proposed span. No access to source names."""
+    """Keep the first-choice intervention separate from full latent rankings."""
     eligible = candidates(texts)
     if len(queries) != 2 or len(tables) != 2 or not eligible:
         raise ValueError("expected two queries and at least one test declaration")
@@ -82,12 +101,13 @@ def alternatives(texts, queries, tables):
         rankings = {}
         for prefix, scores in (("", current), ("swapped_", swapped)):
             for arm, table in scores.items():
-                if (table.ndim != 2 or table.shape[0] != len(texts) or not table.shape[1]
-                        or not np.isfinite(table).all()):
+                ranked = latent_order(table)
+                if len(ranked) != len(texts):
                     raise ValueError("inconsistent code score table")
-                mean = table.mean(axis=1)
+                if arm in ("joint", "separate"):
+                    rankings[prefix + "latent_" + arm] = ranked
                 for scope, ids in (("", eligible), ("all_", range(len(texts)))):
-                    first = max(ids, key=lambda i: mean[i])
+                    first = next(i for i in ranked if i in ids)
                     rankings[prefix + scope + arm] = lead(order, first)
         results.append(rankings)
     return results
@@ -202,6 +222,12 @@ def run(data, names, expected_tokens, tokenizer, model, *, before, isolation="sp
         return alternatives(texts, queries, tables)
 
     traces = replay(data, names, extra=rank)
+    for arm in ("joint", "separate"):
+        for cap in (2, 4):
+            for name, other in ((left, right), (right, left)):
+                if (traces[name]["latent_"+arm, cap, False]
+                        != traces[other]["swapped_latent_"+arm, cap, False]):
+                    raise RuntimeError("latent ranking changed with the lexical query")
     if calls != 6:
         raise RuntimeError("unexpected forward count")
     stats.update(forwards=calls, seconds=perf_counter()-start)
