@@ -1699,3 +1699,61 @@ file I/O for the checkpoint itself, association construction, encoder
 loading and map restore. They are observations on one machine.
 
 With cached 8B vectors on 6,606 mixed training sources, the restored hybrid session reproduced the baseline ordered source IDs and byte intervals from the [second-read experiment](embedding_hybrid_second.py) on all 480 2Wiki, 80 MuSiQue and 160 CosQA questions. Each plan used one query callback and spent no ledger calls before iteration. Predicted calls and bytes matched verified reads. The 3,451,593-byte map export excludes the Atlas snapshot, search companion, encoder and source files. This checks integration on existing data. Live answer quality and the incremental benefit over independent embeddings remain open.
+
+### Global competition across whole code files
+
+Can we group related sources before joint encoding without handing the
+reader the right group? This public CPU preflight used the pinned 8B
+tokenizer only. It does not measure an embedding gain. It leaves the
+23 four-file pilot banks unchanged.
+
+Use the [code bank](native_code_banks.py) source selection at 502db813.
+Keep **all 35** individually fitting module/test pairs, including the 16
+that cannot share a bank with a second pair. This selects a deliberately
+pair-rich corpus by filename. The grouping algorithm sees only content
+and costs. Rebuild Atlas once over all 70 files. Check that 343 spans
+contain all 262,438 bytes and frame to 73,494 tokens. Sort pointers by
+file content SHA-256 and then byte offset.
+
+For each file take the set of `atlas.chunk.tokenize_generic` terms.
+Give each term squared weight `log(71 / (1 + document_frequency)) ** 2`.
+Score each file pair by the sum of these weights on the intersection
+divided by the geometric mean of the two total weights. Use sorted
+terms for summation. In descending positive score order, break ties by
+digest order and take both files if unused and together at most 2,900
+framed tokens. Keep unused files individually. No AST, task or filename
+features enter this step. Original imports remain visible.
+
+The result was 34 doubletons and two singletons, at most 2,891 tokens
+each. **25/35** true file pairs shared a group, including **11/17**
+eligible questions. Compare that structural result with actual reads.
+
+Use the same 17 supported TASKS once each in insertion order. Each
+question competes over all 343 spans. Keep `follow` with identifiers,
+two verified opens and 2,048 bytes. Grade both intervals of one edge.
+Off-pair bytes come from files outside the two labeled sources. This
+underestimates waste if a read is irrelevant within a target file.
+
+| Initial ranking | Caller | Definition | Both | Bytes | Off-pair bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 1 | 3 | 1 | 27,567 | 22,190 |
+| Test-name trigrams | 2 | 2 | 2 | 27,085 | 22,960 |
+| Group BM25 then test-name | 2 | 3 | 2 | 27,254 | 20,903 |
+| Test-name with group tiebreak | 2 | 3 | 2 | 27,214 | 22,068 |
+| BM25 with group tiebreak | 3 | 3 | 2 | 28,757 | 23,136 |
+| Rotated question, test-name with group tiebreak | 0 | 0 | 0 | 27,214 | 27,214 |
+
+Group BM25 uses `_rank` on space-joined files in greedy group order,
+then stable-sorts `test_names` by group rank. It gained sentence_audit
+and lost edit_probe. The tiebreak leaves the first choice fixed and
+stably moves the lead file's partner ahead in the tail. Verified symbol
+overlap still takes precedence. Rotation uses the previous eligible
+question, wrapping around. BM25 with the tiebreak gained checkpoint
+but spent another 1,190 bytes overall.
+
+Do not force the reader into a group. For a future joint comparison,
+encode the same grouping with and without cross-file visibility, retain
+the singletons in both arms and rank the entire union for every question.
+Report the six separated cases too. Break out the group BM25 control
+to distinguish co-location from a benefit of contextual token states.
+This preflight tests neither an unseen corpus nor answer quality.
