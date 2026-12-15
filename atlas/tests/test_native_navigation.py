@@ -189,6 +189,35 @@ def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
     assert {p.source_id for p in negatives} == {"b"}
 
 
+def test_training_follow_pairs_match_serving_and_exclude_only_the_open_pointer(monkeypatch, tmp_path):
+    from atlas.benchmarks import native_musique_navigation as replay
+    from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
+
+    data = {"a": b"harbor terminal", "b": b"cargo manifest", "c": b"rail junction",
+            "d": b"signal tower", "e": b"timber merchant"}
+    cases = [(q, {"a", "b"}) for q in ("harbor", "signal", "timber", "absentzzz")]
+    supervision = [("answer", {"c", "d"}) for _ in cases]
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, set(), supervision))
+    docs, pairs, plan = replay.training_panel(None, 0, temperature=.1, weight=1., follow=True)
+    assert docs == [v.decode() for v in data.values()]
+    assert len(pairs) == 7
+    assert pairs[-1] == ("absentzzz", "answer")
+    paths = {n: tmp_path / n for n in data}
+    for n, path in paths.items():
+        path.write_bytes(data[n])
+    index = replay.NavigationIndex(replay.FollowIndex(plan.pointers, data))
+    for i, name in enumerate(("a", "d", "e")):
+        question = cases[i][0]
+        seed = next(p for p in plan.pointers if p.source_id == name)
+        observed = []
+        follow_verified(OpenLedger(paths, 16, 16384), seed, question,
+                        lambda text: observed.append(text) or (),
+                        lambda **kw: index.shortlist(None, method=None, **kw))
+        assert pairs[2*i:2*i+2] == [(question, "answer"), (observed[0], "answer")]
+        before = plan.labels[question]
+        assert plan.labels[observed[0]] == tuple(tuple(p for p in row if p != seed) for row in before)
+
+
 def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     from unittest.mock import Mock
     from atlas.benchmarks import native_musique_navigation as replay
@@ -234,7 +263,11 @@ def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
         return "version"
 
     session.load_atlas.side_effect = load
-    arms = replay.run(None, session=session, follow=True)["arms"]
+    report = replay.run(None, session=session, follow=True)
+    assert report["seed_counts"] == {"support_seed": 1, "no_seed": 1}
+    arms = report["arms"]
+    assert arms["read_matched"]["support_seed_all_complete"] == 1
+    assert arms["read_matched"]["no_seed_all_complete"] == 0
     assert arms["read_matched"]["seed_matched_wins_losses"] == [1, 0]
     assert arms["read_matched"]["read_off_wins_losses"] == [1, 0]
     assert arms["read_matched"]["opens"] == 2

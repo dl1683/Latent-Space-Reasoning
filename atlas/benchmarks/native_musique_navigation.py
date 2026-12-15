@@ -22,7 +22,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
-from atlas.benchmarks.verified_opens import OpenLedger, follow_verified
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, follow_verified
 from atlas.chunk import redact_source_bytes_v3, tokenize_generic
 from atlas.engine import Atlas
 
@@ -100,7 +100,7 @@ def _panel(path, panel, title_last=False, *, training=False, separate=False, fir
     return dict(sorted(data.items())), cases, changed
 
 
-def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False):
+def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -115,6 +115,11 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     other in sources. Filtering selects less common topics and does not
     guarantee semantic independence. All data remains exploratory train.
     The default intentionally reuses replay inputs for in-sample diagnostics.
+
+    follow=True retains the original cases and adds a private second query
+    after one blind BM25 read when available. The second loss targets the
+    same answer and only unread evidence. Each query has equal weight. No
+    follow-up text is written into the corpus or shared between queries.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
@@ -122,6 +127,8 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
+    if follow:
+        index = NavigationIndex(FollowIndex(pointers, data))
     grouped = {name: [] for name in data}
     for p in pointers:
         grouped[p.source_id].append(p)
@@ -138,8 +145,25 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
         for name in support:
             if not _complete([(p.byte_start, p.byte_end) for p in grouped[name]], len(data[name])):
                 raise ValueError("incomplete support coverage")
-        labels[question] = spans(support), spans(distractors - changed)
+        positives, negatives = spans(support), spans(distractors - changed)
+        labels[question] = positives, negatives
         examples.append((question, answer))
+        if follow:
+            seed = next(iter(_lexical(index, question)), None)
+            if seed is None:
+                continue
+            # FollowIndex verified these immutable bytes at construction.
+            # Keep other spans from the same source eligible for completion.
+            raw = data[seed.source_id][seed.byte_start:seed.byte_end]
+            prompt = follow_prompt(question, raw)
+            if prompt in labels:
+                raise ValueError("ambiguous duplicate follow-up")
+            remaining = tuple(p for p in positives if p != seed)
+            rivals = tuple(p for p in negatives if p != seed)
+            if not remaining or not rivals:
+                raise ValueError("expected unread positive and negative evidence")
+            labels[prompt] = remaining, rivals
+            examples.append((prompt, answer))
     return ([doc.decode() for doc in data.values()], examples,
             EvidencePlan(tuple(data), pointers, labels, temperature, weight))
 
@@ -234,7 +258,7 @@ def _follow(paths, index, seed, question, rank, *, condition):
     return intervals, ledger.bytes_read, ledger.verified
 
 
-def _grade(results, data, cases, changed, first_hops=None):
+def _grade(results, data, cases, changed, first_hops=None, seed_sources=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
 
@@ -243,6 +267,14 @@ def _grade(results, data, cases, changed, first_hops=None):
     for question, support in cases:
         words = terms(question)
         disjoint.append({name for name in support if vocab[name].isdisjoint(words)})
+    # Stratify only after all rankings and opens. Unlabeled sources are
+    # not necessarily irrelevant. Missing seeds remain in the overall rate.
+    strata = Counter()
+    if seed_sources is not None:
+        groups = ["no_seed" if source is None else
+                  "support_seed" if source in support - changed else "other_seed"
+                  for source, (_, support) in zip(seed_sources, cases, strict=True)]
+        strata.update(groups)
     stats, successes = {}, {}
     for arm, rows in results.items():
         counts, full = Counter(), []
@@ -250,6 +282,8 @@ def _grade(results, data, cases, changed, first_hops=None):
             touched = support.intersection(intervals)
             complete = {n for n in touched - changed if _complete(intervals[n], len(data[n]))}
             full.append(complete == support)
+            if seed_sources is not None:
+                counts[groups[i] + "_all_complete"] += int(full[-1])
             if first_hops is not None:
                 first = first_hops[i]
                 remaining = support - {first}
@@ -275,6 +309,8 @@ def _grade(results, data, cases, changed, first_hops=None):
             stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
     extra = {} if first_hops is None else dict(remaining_disjoint=sum(
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
+    if seed_sources is not None:
+        extra["seed_counts"] = dict(strata)
     return dict(questions=len(cases), supports=sum(len(s) for _, s in cases), **extra,
                 changed_supports=sum(len(s & changed) for _, s in cases),
                 disjoint=sum(map(len, disjoint)), arms=stats)
@@ -349,6 +385,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
             version = session.load_atlas(atlas, directory, data, enable_ranking=True)
         results = {}
         comparisons = {}
+        seed_sources = [] if follow else None
         for case, (q, _) in enumerate(cases):
             paired = index.shortlist(q, 16384, "paired", False, max_opens=16)
             results.setdefault("paired", []).append(_read(paths, paired))
@@ -360,6 +397,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 results.setdefault("oracle_expanded", []).append(_read(paths, expanded))
             if follow:
                 seed = fixed[0] if oracle else next(iter(_lexical(index, q)), None)
+                seed_sources.append(seed.source_id if seed is not None else None)
                 for label, condition in (("seed_bm25", False), ("read_bm25", True)):
                     results.setdefault(label, []).append(
                         _follow(paths, index, seed, q, lambda t: _lexical(index, t), condition=condition))
@@ -412,7 +450,7 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         metadata["raw_ranking_counts"] = comparisons
     return dict(train_sha256=TRAIN, panel=panel, title_last=title_last, sources=len(data), spans=len(pointers),
                 source_bytes=sum(map(len, data.values())), **metadata,
-                **_grade(results, data, cases, changed, first_hops))
+                **_grade(results, data, cases, changed, first_hops, seed_sources))
 
 
 if __name__ == "__main__":

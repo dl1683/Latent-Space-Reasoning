@@ -59,6 +59,11 @@ class OpenLedger:
         return data
 
 
+def follow_prompt(question, passage):
+    """Shared text for a private query after verifying a UTF-8 passage."""
+    return question + "\nAlready read passage:\n" + passage.decode("utf-8")
+
+
 def follow_verified(ledger, seed, question, rank, navigate, *, condition=True):
     """Read one candidate, then request more evidence within the same budget.
 
@@ -86,9 +91,7 @@ def follow_verified(ledger, seed, question, rank, navigate, *, condition=True):
     budget = ledger.max_bytes - ledger.bytes_read
     if not calls or not budget:
         return tuple(opened)
-    prompt = question
-    if condition:
-        prompt += "\nAlready read passage:\n" + opened[0][1].decode("utf-8")
+    prompt = follow_prompt(question, opened[0][1]) if condition else question
     ranked = rank(prompt)
     if ranked is None:
         raise ValueError("expected ranked pointers or an empty sequence")
