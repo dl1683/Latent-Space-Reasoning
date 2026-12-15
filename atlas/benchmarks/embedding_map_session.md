@@ -2431,3 +2431,56 @@ These are candidate pools, often much larger than the remaining read
 budget. All seven neighbor-only cases were feasible, but identifying
 the right passages without labels remains open. Keep the question
 ranking as a control for any learned expansion policy.
+
+#### Learning question directions from linked sources
+
+[Projection](embedding_question_projection.py) tests whether a reusable
+source vector can learn to anticipate the questions its passage supports.
+Call `replay(wiki, musique, wiki_docs, wiki_query, mu_docs, mu_query)`
+with the same pinned public TRAIN paths and cached 8B span and question
+encoders as the pair comparison. This fits a projection over frozen
+embeddings. No encoder parameters change.
+
+Fit on the first five 2Wiki groups (400 questions, 4,000 passages and
+958 support assignments). Subtract the training passage mean from unit
+source and question vectors and normalize again. Each support x supplies
+one training target q−x. Plain uses x as its key. Joint concatenates x
+and the normalized sum of its neighbors under the bidirectional heading
+graph, using zeros for isolated sources. For training key matrix K and
+target matrix Y solve `W = (K Kᵀ + I)⁻¹ Y`. At ingestion a new key k
+and source x produce `unit(x + (k Kᵀ) W)`. Only a 4,096-wide row per
+source is needed at query time. Permuted applies the same joint fit
+after consistently relabeling test graph nodes with seed 27.
+
+Freeze both fits and independently build two maps, the sixth 2Wiki group
+(800 passages) and MuSiQue TRAIN development (1,294 passages). Exact
+passage payloads and questions are disjoint across the three corpora.
+Both evaluation groups have been examined in earlier experiments.
+These results are exploratory. This smaller 2Wiki retrieval corpus
+differs from the preceding 4,800-passage pooled experiment.
+
+Keep the first affordable original question result. Each policy has
+eight verified whole-passage opens and at most the original question
+ranking's actual byte spend, capped at 4,096. Report complete sets out
+of 80 on each corpus. Centered uses the training mean without fitting a
+projection. Endpoint uses the original uncentered question scores.
+
+| Arm | 2Wiki complete | Opens | Bytes | MuSiQue complete | Opens | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Question | 55 | 626 | 233,853 | 57 | 619 | 268,007 |
+| Endpoint | 67 | 605 | 226,261 | 56 | 613 | 262,408 |
+| Centered | 54 | 625 | 219,272 | 57 | 597 | 264,678 |
+| Plain | 53 | 607 | 227,614 | 58 | 590 | 260,867 |
+| Joint | 56 | 610 | 228,342 | 55 | 595 | 260,626 |
+| Permuted | 55 | 618 | 221,811 | 57 | 596 | 261,080 |
+
+Three fit questions and one sixth-group question had altered support
+text after redaction. Counting the altered evaluation support as a miss
+lowers every 2Wiki score by one. MuSiQue has no altered support.
+Against Plain, Joint gains three and loses zero on 2Wiki, then gains
+zero and loses three on MuSiQue. Against Permuted the corresponding
+counts are 1/0 and 0/2. This fit provides no reliable case for adding
+neighbor context. The objective rewards predicting a question from each
+individual passage. It never penalizes selecting several passages that
+cover the same part of a question. A future training comparison should
+directly measure the value of an additional passage given prior reads.
