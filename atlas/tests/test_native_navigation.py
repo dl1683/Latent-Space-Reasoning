@@ -54,6 +54,50 @@ def test_packed_embedding_projection_matches_low_rank_dot_products():
             PackedEmbeddings(rows, rank)
 
 
+@pytest.mark.parametrize("options", [{}, {"int8": True}, {"int8": True, "projection_rank": 2}])
+def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, monkeypatch, options):
+    import torch
+    from atlas.benchmarks import native_session as session
+
+    data = {"a": b"coast", "b": b"west coast", "c": b"town"}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    vectors = torch.tensor([[1., 0., 0.], [1., .2, 0.], [0., 0., 1.]])
+    original = session.bind_embeddings(atlas, tmp_path, data, lambda _: vectors, **options)
+    first = original(vectors[0])[0]
+    neighbors = original.neighbors(first)
+    assert neighbors and all(p.source_id != first.source_id for p in neighbors)
+    runtime = "a" * 64
+    blob, receipt = original.export(runtime_sha256=runtime)
+    loaded = Atlas.load(tmp_path, atlas.encoder)
+
+    def restore(payload=blob, digest=runtime):
+        return session.restore_embeddings(loaded, tmp_path, payload, receipt=receipt, runtime_sha256=digest)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(session, "_verified_sources", lambda *a: pytest.fail("replayed source text"))
+        guard.setattr(torch.linalg, "svd", lambda *a, **kw: pytest.fail("refitted projection"))
+        restored = restore()
+        assert restored.tensor_bytes == original.tensor_bytes
+        assert restored.neighbors(first) == neighbors
+        with pytest.raises(TypeError, match="pointer"):
+            restored.neighbors(first.unit_id)
+        with pytest.raises(ValueError):
+            restored.neighbors(replace(first, sha256="0" * 64))
+        assert all(restored(q) == original(q) for q in vectors)
+        with pytest.raises(ValueError, match="trusted receipt"):
+            restore(blob[:-1])
+        with pytest.raises(ValueError, match="trusted receipt"):
+            restore(digest="b" * 64)
+    atlas.maintain(add_or_edit_sources=[("b", b"edit")], persist_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        restored.neighbors(first)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        restored.export(runtime_sha256=runtime)
+    with pytest.raises(ValueError, match="trusted receipt"):
+        session.restore_embeddings(atlas, tmp_path, blob, receipt=receipt, runtime_sha256=runtime)
+
+
 def test_external_embedding_harness_verifies_snapshot_and_vector_contract(tmp_path):
     import torch
     from atlas.benchmarks.native_session import bind_embeddings

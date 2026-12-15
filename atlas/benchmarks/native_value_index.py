@@ -234,6 +234,13 @@ class PackedEmbeddings:
             self.basis = _PackedRows.pack(basis)
         self.documents = _PackedRows.pack(rows)
 
+    @classmethod
+    def from_packed(cls, documents, basis):
+        """Restore validated factors without dequantizing or refitting."""
+        obj = cls.__new__(cls)
+        obj.documents, obj.basis = documents, basis
+        return obj
+
     @property
     def tensor_bytes(self):
         return sum(t.nbytes for group in (self.documents, self.basis) if group is not None for t in group)
