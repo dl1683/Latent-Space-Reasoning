@@ -2543,3 +2543,66 @@ remain unique when the other learned masks are included. This overlap
 analysis is label-assisted. It does not supply a policy for choosing the
 winner. Keep these exploratory TRAIN results separate from the native
 joint encoder experiment and retain the explicit link control.
+
+#### Portable conditional reader
+
+[portable_remaining.py](portable_remaining.py) serves the trained text
+readout with NumPy. Build once in the producer environment. Use the
+matrix and graph from `embedding_anchor_navigation.prepare_corpus`
+with canonical IDs aligned to the returned whole passage bodies.
+
+```python
+from pathlib import Path
+from atlas.benchmarks.embedding_remaining import fit
+from atlas.benchmarks.portable_remaining import export
+
+weights = fit(train_bank)[-1]
+blob, digest = export(ids, bodies, rows, links, weights, runtime=runtime_id)
+Path("bank.npz").write_bytes(blob)
+```
+
+Pin the digest independently and bind the runtime ID to the query
+encoder revision, configuration and framing. Keep the map private.
+It includes opaque IDs, receipts, vectors, adjacency and learned
+weights. Rebuild after corpus edits. A new question still requires a
+matching 4,096-dimensional query vector.
+
+```sh
+python -I atlas/benchmarks/portable_remaining.py bank.npz --digest "$DIGEST" --runtime "$RUNTIME"
+```
+
+Send a JSON object per line with `vector`, `max_bytes`, `limit` and
+`policy`. The reply's `candidates` list contains the first affordable
+source or is empty. Open it from the harness manifest and verify its
+length and SHA-256. Repeat the same request with `verified` set to an
+object containing the source's `id`, `bytes` and `sha256`. The next
+reply excludes that source and charges it against both limits.
+The client checks receipt equality. It cannot verify an external read
+or prevent repeated requests. The harness owns the ledger.
+
+The default `endpoint` uses explicit links. Other options are `question`,
+`joint`, `fused` and `question_fused`. Fused sums reciprocal ranks
+`1/(8 + one_based_rank)` from Endpoint and Joint, breaking ties by
+question order. Question fused substitutes the original question
+ranking for Joint. Compute both complete rankings before excluding
+the verified lead. No query-specific policy selection.
+
+[Replay](embedding_remaining_replay.py) accepts the same six arguments
+as the preceding experiment. The restored maps (26,505,994 and
+42,833,562 bytes with numeric string IDs) reproduced every prior
+Question, Endpoint and Joint completion, open count, byte count and
+irrelevant count. The five policies used 6,067 verified opens in total.
+
+| Arm | 2Wiki complete / 80 | Opens | Bytes | MuSiQue complete / 80 | Opens | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Endpoint | 67 | 605 | 226,261 | 56 | 613 | 262,408 |
+| Joint | 68 | 594 | 223,219 | 55 | 568 | 260,305 |
+| Fused | 69 | 606 | 224,475 | 59 | 592 | 260,565 |
+| Question fused | 59 | 626 | 231,647 | 59 | 618 | 267,131 |
+
+Fused gains 10 and loses 5 against Endpoint, gains 11 and loses 6
+against Joint. Just one success falls outside the union of Question,
+Joint and Endpoint. The post-hoc Question fused control ties Fused on
+MuSiQue with five changes each way. This small pooled gain on reused
+TRAIN panels does not justify a default change. Treating the single
+altered evaluation support as a miss lowers all 2Wiki counts by one.
