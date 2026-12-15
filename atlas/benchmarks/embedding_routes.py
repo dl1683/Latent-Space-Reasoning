@@ -6,6 +6,22 @@ pointers in priority order. Keep those seeds, try the proposed pointers,
 then resume search, verifying all reads under the same ledger. Rebuild
 on edits. No raw source or construction graph is retained by the table.
 
+For a private restart with the same authorized Atlas generation::
+
+    vectors, links, proof = table.export(runtime_sha256=runtime)
+    # Store proof independently from the two private payloads.
+    table = RouteTable.restore(loaded_atlas, directory, vectors, links,
+                               receipt=proof, runtime_sha256=runtime)
+    seeds = table.ranker(query_vector, k=4)
+    if len(seeds) == 4:
+        suggestions = table.propose(query_vector, seeds)
+
+The routes blob adds a one-byte voting flag to the table arrays. On
+the TRAIN replay the 103411 and 40261 byte blobs restored the same
+top four joint pointers and suggestions on all 400 question vectors.
+This restart check uses direct joint seeds. The comparisons below
+use centered fusion seeds to hold the search policy constant.
+
 The first two seeds vote for destinations. For normalized centered seed d,
 multiply positive query affinity q.d by sqrt(link weight) and the positive
 change in destination affinity (J-C).d. Only q.d depends on the query.
@@ -31,8 +47,16 @@ do not establish that the joint term improves on weighted links. Table
 arrays add 103410 and 40260 bytes respectively per mode, excluding
 the existing ranker and transient graph. Pointer lookup scans the
 snapshot. No latency or answer quality claim.
+
+After the offline eligibility audit, using voters=4 without labels
+reached 269/400 for both weighted and delta. Against two voters this
+was six wins and four losses for weighted, four wins and three losses
+for delta. Keep two voters by default. The combined export below is
+for joint_then_centered snapshots only. ContextRanker views have
+separate runtime identities and must be exported independently.
 """
 from collections import Counter
+from hashlib import sha256
 
 import numpy as np
 import torch
@@ -40,6 +64,12 @@ import torch
 from atlas.benchmarks.embedding_search_seeds import fuse
 from atlas.benchmarks.native_musique_navigation import _complete, _read
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex, PhraseGraph
+
+
+def _route_receipt(embedding_receipt, routes):
+    h = sha256(b"atlas-routes-v1\0" + bytes.fromhex(embedding_receipt))
+    h.update(routes)
+    return h.hexdigest()
 
 
 class RouteTable:
@@ -58,7 +88,9 @@ class RouteTable:
         scores = np.zeros((n, 5), dtype=np.float32)
         positions = {p: i for i, p in enumerate(rank._pointers)}
         order = np.array([positions[p] for p in graph.index.pointers])
-        c, j = rank._follow._rows.documents, rank._rows.documents
+        if mode == "delta":
+            c = rank._follow._rows.documents
+            j = getattr(rank, "joint", rank)._rows.documents
         for row, i in enumerate(order):
             left, right = graph.links.indptr[row:row + 2]
             targets = order[graph.links.indices[left:right]]
@@ -84,14 +116,66 @@ class RouteTable:
     def table_bytes(self):
         return self._ids.nbytes + self._scores.nbytes
 
-    def propose(self, vector, seeds):
+    def export(self, *, runtime_sha256):
+        """Return private embedding and route blobs plus one independently trusted receipt.
+
+        Use the same frozen runtime identity as the underlying embedding snapshot.
+        Keep both blobs private and retire them together after edits or access changes.
+        """
+        if not hasattr(self._rank, "export"):
+            raise ValueError("combined export requires a joint_then_centered snapshot")
+        embeddings, proof = self._rank.export(runtime_sha256=runtime_sha256)
+        ids = self._ids.astype(self._ids.dtype.newbyteorder("<"), copy=False)
+        routes = bytes([self._weighted]) + ids.tobytes() + self._scores.astype("<f4", copy=False).tobytes()
+        self._rank._binding.validate()
+        return embeddings, routes, _route_receipt(proof, routes)
+
+    @classmethod
+    def restore(cls, atlas, directory, embeddings, routes, *, receipt, runtime_sha256):
+        """Restore both tables against an authorized unchanged generation without sources."""
+        from atlas.benchmarks.embedding_snapshot import _receipt
+        from atlas.benchmarks.native_session import _embedding_binding, restore_embeddings
+
+        if type(embeddings) is not bytes or type(routes) is not bytes:
+            raise ValueError("expected immutable snapshot bytes")
+        binding = _embedding_binding(atlas, directory)
+        proof = _receipt(embeddings, binding.digest, runtime_sha256)
+        if _route_receipt(proof, routes) != receipt:
+            raise ValueError("route snapshot does not match trusted receipt")
+        rank = restore_embeddings(atlas, directory, embeddings, receipt=proof, runtime_sha256=runtime_sha256)
+        n = len(rank._pointers)
+        dtype = np.dtype("<u2" if n <= 65535 else "<u4")
+        offset = 1 + 5 * n * dtype.itemsize
+        if rank._follow is None or len(routes) != offset + 20 * n or routes[0] > 1:
+            raise ValueError("invalid route snapshot layout")
+        ids = np.frombuffer(routes, dtype, 5 * n, 1).reshape(n, 5)
+        scores = np.frombuffer(routes, "<f4", 5 * n, offset).reshape(n, 5)
+        if (np.any(ids > n) or not np.isfinite(scores).all() or np.any(scores < 0)
+                or np.any((ids == n) != (scores == 0)) or np.any(ids == np.arange(n)[:, None])):
+            raise ValueError("invalid route entries")
+        table = cls.__new__(cls)
+        table._rank, table._weighted = rank, bool(routes[0])
+        table._ids, table._scores = ids, scores
+        rank._binding.validate()
+        return table
+
+    @property
+    def ranker(self):
+        """Expose the bound embedding ranker for first-stage retrieval."""
+        self._rank._binding.validate()
+        return self._rank
+
+    def propose(self, vector, seeds, *, voters=2):
+        """Return at most two new pointers from two or four initial voters."""
+        if type(voters) is not int or voters not in (2, 4):
+            raise ValueError("expected two or four voters")
         rank = self._rank
         q = rank._query(vector)
         if len(seeds) != 4 or len(set(seeds)) != 4:
             raise ValueError("expected four distinct pointers")
         indices = [rank._pointers.index(p) for p in seeds]
         votes = {}
-        for i in indices[:2]:
+        for i in indices[:voters]:
             weight = 1.
             if self._weighted:
                 d = rank._follow._rows.documents.codes[i].float()
@@ -127,6 +211,8 @@ def compare(index, rank, paths, data, cases, changed, encode_query):
         plans = {"plain": order}
         for mode, table in routes.items():
             plans[mode] = (*seeds, *table.propose(vector, seeds), *order[4:])
+            if mode != "links":
+                plans[mode + "_four"] = (*seeds, *table.propose(vector, seeds, voters=4), *order[4:])
         successes = {}
         for name, plan in plans.items():
             ranked = tuple(dict.fromkeys((*plan, *pool)))
@@ -147,4 +233,8 @@ def compare(index, rank, paths, data, cases, changed, encode_query):
                 for other in ("links", "weighted"):
                     counts["w_" + other] += successes[name] and not successes[other]
                     counts["l_" + other] += successes[other] and not successes[name]
+            if name.endswith("_four"):
+                other = name.removesuffix("_four")
+                counts["wins_two"] += successes[name] and not successes[other]
+                counts["losses_two"] += successes[other] and not successes[name]
     return result
