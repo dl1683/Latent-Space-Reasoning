@@ -1,4 +1,4 @@
-"""Teacher forcing for the exact-prefix, two-update additive reader in issue #6."""
+"""Private corpus writes and answer training for the exact-prefix reader in issue #6."""
 from typing import Callable, NamedTuple
 
 import torch
@@ -15,6 +15,65 @@ class AnswerPass(NamedTuple):
     updates: tuple[Tensor, Tensor]
 
 
+def _prefix_length(reader, gated, bank):
+    if gated.base_model is not reader.model or gated.attachment_mode != "additive":
+        raise ValueError("expected the same donor with additive memory")
+    if active_kv_mask_len() is not None:
+        raise ValueError("masked banks are not exact contiguous prefixes")
+    if bank is None:
+        return 0
+    k, v, length = bank
+    if (k.shape != v.shape or k.ndim != 4 or k.shape[0] != reader.n_layers
+            or k.shape[-2] != length or length <= 0 or k.requires_grad or v.requires_grad):
+        raise ValueError("expected a frozen exact prefix matching its declared length")
+    return length
+
+
+def write_world(reader: NativeKvReader, gated: GatedLatentReader,
+                bank: tuple[Tensor, Tensor, int], seeds: Tensor, project: Callable[[Tensor], Tensor],
+                *, prior: Tensor | None = None, stored_dtype: torch.dtype | None = None) -> Tensor:
+    """Propose shared G from the whole exact prefix and fixed, question-independent seeds.
+
+    Use [1, slots, donor width] learned seeds and the same projector for initial
+    construction and revision. Pass a private previous G for revision. The result
+    is differentiable and can feed answer_loss for multiple question forks.
+    No cache escapes. The caller owns prefix and parameter provenance, validation
+    against the parent, and publication. Never use a private answer cache as C.
+    """
+    n = _prefix_length(reader, gated, bank)
+    if not n:
+        raise ValueError("writing requires a nonempty corpus prefix")
+    embed = reader.model.get_input_embeddings()
+    if (seeds.ndim != 3 or seeds.shape[0] != 1 or not seeds.shape[1]
+            or seeds.shape[2] != embed.embedding_dim or seeds.dtype != embed.weight.dtype
+            or seeds.device != embed.weight.device):
+        raise ValueError("expected one nonempty seed sequence matching the donor embeddings")
+    shape = (1, seeds.shape[1], gated.d_atlas)
+    if prior is not None and prior.shape != shape:
+        raise ValueError("prior must match the fixed world shape")
+    if stored_dtype is not None and not stored_dtype.is_floating_point:
+        raise ValueError("stored slots must be floating point")
+    end = n + seeds.shape[1]
+    reader._check_seq_limit(end)
+    positions = torch.arange(n, end, device=seeds.device)
+    out = gated.trunk_forward(
+        inputs_embeds=seeds, memory=None if prior is None else LatentMemoryInput(global_slots=prior),
+        past_key_values=reader._build_dynamic_cache(bank[0], bank[1]),
+        position_ids=positions[None], cache_position=positions, use_cache=True,
+    )
+    if out.past_key_values.get_seq_length() != end:
+        raise RuntimeError("unexpected writer cache length")
+    slots = project(out.last_hidden_state)
+    if (not isinstance(slots, Tensor) or slots.shape != shape or not slots.is_floating_point()
+            or slots.device != seeds.device):
+        raise ValueError("projection must preserve slot count and produce the reader's memory width")
+    if stored_dtype is not None:
+        slots = slots.to(stored_dtype)
+    if not torch.isfinite(slots).all():
+        raise ValueError("nonfinite world proposal")
+    return slots
+
+
 def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
                 bank: tuple[Tensor, Tensor, int] | None, slots: Tensor | None,
                 query: Tensor, targets: Tensor, transition: Callable[[Tensor], Tensor] | None,
@@ -29,31 +88,24 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
     """
     if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
         raise RuntimeError("answer training requires gradients")
-    if gated.base_model is not reader.model or gated.attachment_mode != "additive":
-        raise ValueError("expected the same donor with additive memory")
-    if active_kv_mask_len() is not None:
-        raise ValueError("masked banks are not exact contiguous prefixes")
+    length = _prefix_length(reader, gated, bank)
     if (pause and transition is not None) or (not pause and not callable(transition)):
         raise ValueError("supply a transition for feedback only")
     for ids in (query, targets):
         if ids.dtype != torch.long or ids.ndim != 2 or ids.shape[0] != 1 or not ids.numel():
             raise ValueError("expected nonempty long IDs with batch size one")
+    # Cross-entropy saves labels for backward, including IDs prepared under inference_mode.
+    if targets.is_inference():
+        targets = targets.clone()
     labels = targets[0].tolist()
     if min(labels) < 0 or max(labels) >= reader.model.get_input_embeddings().num_embeddings:
         raise ValueError("targets contain an invalid token ID")
     if labels[-1] not in reader.stop_ids or any(t in reader.stop_ids for t in labels[:-1]):
         raise ValueError("targets require exactly one stop ID at the end")
-    if bank is not None:
-        k, v, length = bank
-        if (k.shape != v.shape or k.ndim != 4 or k.shape[0] != reader.n_layers
-                or k.shape[-2] != length or length <= 0 or k.requires_grad or v.requires_grad):
-            raise ValueError("expected a frozen exact prefix matching its declared length")
-    else:
-        length = 0
     if hasattr(reader, "_check_seq_limit"):
         reader._check_seq_limit(length + query.shape[1] + 2 + targets.shape[1])
     memory = None if slots is None else gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-    past = None if bank is None else reader._build_dynamic_cache(k, v)
+    past = None if bank is None else reader._build_dynamic_cache(bank[0], bank[1])
     embed = reader.model.get_input_embeddings()
 
     def step(rows):
