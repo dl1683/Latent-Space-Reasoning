@@ -1190,6 +1190,17 @@ class NativeKvReader:
         bounds are checked before IDs are moved to the model device. The total-token
         bound includes the sink; callers must reserve room for the later query.
         """
+        ids = self._framed_cpu_ids(texts, max_total_tokens=max_total_tokens)
+        n_tokens = int(ids.shape[1])
+        model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
+        if model_limit is not None and n_tokens > int(model_limit):
+            raise ValueError(
+                f"Exact prefix overflow: {n_tokens} tokens exceed model max_position_embeddings={int(model_limit)}"
+            )
+        return ids
+
+    def _framed_cpu_ids(self, texts: Sequence[str], *, max_total_tokens: int) -> Any:
+        """Lossless CPU serialization only. Check device context separately for each prefill."""
         import torch
 
         if isinstance(max_total_tokens, bool) or not isinstance(max_total_tokens, int) or max_total_tokens < 1:
@@ -1230,11 +1241,6 @@ class NativeKvReader:
             decoded = decode(ids[0, self.sink_len :].tolist(), **_lossless_decode_kwargs(decode))
             if decoded != body:
                 raise ValueError("Tokenizer is not lossless over exact-prefix framing (fail-closed)")
-        model_limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
-        if model_limit is not None and n_tokens > int(model_limit):
-            raise ValueError(
-                f"Exact prefix overflow: {n_tokens} tokens exceed model max_position_embeddings={int(model_limit)}"
-            )
         return ids.contiguous()
 
     def strict_exact_prefix_bank(

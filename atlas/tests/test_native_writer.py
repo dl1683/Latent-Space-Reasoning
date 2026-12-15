@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -24,7 +25,8 @@ class NativeWriterTests(unittest.TestCase):
         atlas = Atlas()
         harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=2048)
         answer = dict(status="generated", text="resident orientation", version="private-version",
-                      memory_tokens=800, global_slots=32, prompt_tokens=18, generated_tokens=2,
+                      memory_tokens=800, corpus_tokens=800, writer_passes=1,
+                      global_slots=32, prompt_tokens=18, generated_tokens=2,
                       forward_passes=6, latent_steps=2, stop_reason="stop_id")
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
                        params=dict(name="atlas_orient", arguments=dict(query="What is the end goal?", k=1)))
@@ -51,8 +53,12 @@ class NativeWriterTests(unittest.TestCase):
             capped = server.handle(request)["result"]["structuredContent"]
             self.assertTrue(capped["partial"])
             self.assertIn("token limit", " ".join(capped["warnings"]))
-            self.assertEqual(ask.call_count, 3)
-            first, second, third = [json.loads(line) for line in log.read_text().splitlines()]
+            ask.return_value = dict(answer, memory_tokens=0, writer_passes=4)
+            server.handle(request)
+            first, second, third, slots = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(slots["memory_budget"]["writer_passes"], 4)
+            self.assertNotIn(":prefix", json.dumps(slots))
+            self.assertIn(":slots", json.dumps(slots))
             self.assertFalse(third["native_memory_success"])
             self.assertTrue(first["native_memory_success"])
             self.assertFalse(second["native_memory_success"])
@@ -113,6 +119,82 @@ class NativeWriterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different manifests"):
                 atlas.orient(query, k=2)
             self.assertEqual(ask.call_count, 2)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_recurrent_session_releases_every_bank_and_uses_only_final_slots(self):
+        from transformers import AutoTokenizer
+        from atlas.benchmarks import native_session as session
+        from atlas.benchmarks.native_world_check import public_inputs
+
+        reader = self.reader
+        reader.device = "cpu"
+        reader.tokenizer = tok = AutoTokenizer.from_pretrained(
+            os.environ["ATLAS_QWEN3_8B_TOKENIZER"], local_files_only=True)
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.sink_ids = tok(CHAT_SINK_PREFIX, return_tensors="pt")["input_ids"]
+        reader.sink_len = reader.sink_ids.shape[1]
+        reader.model.config.max_position_embeddings = 128
+        reader.model.training = self.gated.training = False
+        self.gated.gates_all_zero.return_value = False
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        docs, _, _ = public_inputs(tok)
+        ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
+        banks, parts, states = [], [], []
+
+        def prefill(window):
+            self.assertTrue(all(ref() is None for ref in banks))
+            self.assertLessEqual(window.shape[1] + self.seeds.shape[1], 128)
+            self.assertTrue(torch.equal(window[:, :reader.sink_len], reader.sink_ids))
+            parts.append(window[:, reader.sink_len:])
+            cache = torch.empty(0)
+            banks.append(weakref.ref(cache))
+            return cache, cache, window.shape[1]
+
+        def write(r, g, bank, seeds, project, prior=None):
+            self.assertIs(prior, states[-1] if states else None)
+            states.append(torch.full((1, 32, 512), float(len(states))))
+            return states[-1]
+
+        reader._prefill_cpu_ids = prefill
+
+        def build(limit=128, cap=512):
+            return session.NativeSession(reader, self.gated, params, max_total_tokens=limit,
+                                         slot_only_max_corpus_tokens=cap)
+
+        with self.assertRaisesRegex(ValueError, "max_position_embeddings"):
+            build(512, None).load(docs)
+        with self.assertRaises(ValueError):
+            build(cap=ids.shape[1] - 1).load(docs)
+        with self.assertRaisesRegex(ValueError, "room"):
+            build(reader.sink_len + self.seeds.shape[1]).load(docs)
+        self.assertFalse(banks)
+        harness = build()
+        with patch.object(session, "write_world", write), patch.object(
+                session, "generate_from_bank", return_value={"memory_tokens": 0}) as generate:
+            version = harness.load(docs)
+            self.assertIsNone(banks[-1]())
+            self.assertTrue(torch.equal(torch.cat([reader.sink_ids, *parts], dim=1), ids))
+            self.assertGreater(len(states), 1)
+            self.assertIs(self.gated.prepare_memory.call_args.args[0].global_slots, states[-1])
+            result = harness.ask("What changed?", version=version)
+            self.assertEqual(result["corpus_tokens"], ids.shape[1])
+            self.assertEqual(result["writer_passes"], len(parts))
+            self.assertIsNone(generate.call_args.args[1])
+            self.assertTrue(generate.call_args.args[2].startswith(CHAT_SINK_PREFIX))
+            self.assertIs(generate.call_args.kwargs["memory"], self.gated.prepare_memory.return_value)
+            harness.ask("What changed?", version=None)
+            self.assertIsNone(generate.call_args.kwargs["memory"])
+
+        before = len(parts)
+        def retire(*args, **kwargs):
+            harness.invalidate()
+            return states[-1]
+
+        with patch.object(session, "write_world", retire), self.assertRaisesRegex(RuntimeError, "retired"):
+            harness.load(docs)
+        self.assertEqual(len(parts), before + 1)
+        self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
+        self.gated.prepare_memory.assert_called_once()
 
     def test_resident_session_late_questions_and_retirement(self):
         from atlas.benchmarks import native_session as session

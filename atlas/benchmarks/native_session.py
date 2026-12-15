@@ -33,8 +33,19 @@ from atlas.native_generate import generate_from_bank
 
 class _Corpus(NamedTuple):
     version: str
-    bank: tuple[torch.Tensor, torch.Tensor, int]
+    bank: tuple[torch.Tensor, torch.Tensor, int] | None
     memory: PreparedMemoryCache
+    corpus_tokens: int
+    writes: int
+
+
+def _writer_windows(ids, sink_len, capacity):
+    """Partition a canonical token stream, repeating only the chat header."""
+    if capacity <= sink_len or ids.shape[1] <= sink_len:
+        raise ValueError("writer needs room for corpus tokens after the header")
+    header = ids[:, :sink_len]
+    for start in range(sink_len, ids.shape[1], capacity - sink_len):
+        yield torch.cat((header, ids[:, start:start + capacity - sink_len]), dim=1)
 
 
 class NativeSession:
@@ -46,12 +57,23 @@ class NativeSession:
     A failed replacement leaves the session empty unless a newer load succeeded.
     Invalidate before any external withdrawal. This is local versioning only,
     without durable storage, multi-process revocation or source verification.
+
+    By default retain the full exact bank and refuse overflow. Explicitly
+    setting slot_only_max_corpus_tokens selects an experimental recurrent
+    writer instead. CPU tokenization spans the whole corpus. Each device
+    window resets positions and reads the previous slots, then drops its KV.
+    Only the final slots are available to questions. Order and boundaries
+    can affect answers. This is not equivalent to exact full attention.
     """
 
     def __init__(self, reader: NativeKvReader, gated: GatedLatentReader,
-                 params: NativeWorldParameters, *, max_total_tokens: int):
+                 params: NativeWorldParameters, *, max_total_tokens: int,
+                 slot_only_max_corpus_tokens: int | None = None):
+        if type(max_total_tokens) is not int or max_total_tokens < 1:
+            raise ValueError("expected a positive context budget")
         self._reader, self._gated, self._params = reader, gated, params
         self._limit = max_total_tokens
+        self._slot_only_limit = slot_only_max_corpus_tokens
         self._worlds: Publication[_Corpus | None] = Publication(Pin(0, 0, None))
         self._device = Lock()
 
@@ -157,14 +179,30 @@ class NativeSession:
             if not documents or isinstance(documents, str):
                 raise ValueError("expected a nonempty document sequence")
             reader, p = self._reader, self._params
-            ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
-            reader._check_seq_limit(ids.shape[1] + p.seeds.shape[1], self._limit)
-            bank = reader._prefill_cpu_ids(ids)
-            if self._worlds.head() is not empty:
-                raise RuntimeError("corpus retired during compilation")
-            slots = write_world(reader, self._gated, bank, p.seeds, p.project)
+            if self._slot_only_limit is None:
+                ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
+                windows = (ids,)
+            else:
+                ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
+                windows = _writer_windows(ids, reader.sink_len, self._limit - p.seeds.shape[1])
+            slots = bank = None
+            writes = 0
+            for window in windows:
+                if self._worlds.head() is not empty:
+                    raise RuntimeError("corpus retired during compilation")
+                reader._check_seq_limit(window.shape[1] + p.seeds.shape[1], self._limit)
+                bank = reader._prefill_cpu_ids(window)
+                if self._worlds.head() is not empty:
+                    raise RuntimeError("corpus retired during compilation")
+                if slots is None:
+                    slots = write_world(reader, self._gated, bank, p.seeds, p.project)
+                else:
+                    slots = write_world(reader, self._gated, bank, p.seeds, p.project, prior=slots)
+                writes += 1
+                if self._slot_only_limit is not None:
+                    bank = None
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-            world = _Corpus(uuid4().hex, bank, memory)
+            world = _Corpus(uuid4().hex, bank, memory, ids.shape[1], writes)
             new = Pin(empty.epoch, empty.version + 1, world)
             if not self._worlds.publish(empty, new):
                 raise RuntimeError("corpus retired during compilation")
@@ -183,14 +221,16 @@ class NativeSession:
 
         def generate(world):
             bank, memory = (None, None) if world is None else (world.bank, world.memory)
-            prompt = self._reader.sink_prefix + suffix if world is None else suffix
-            ids = self._reader.tokenizer(prompt, add_special_tokens=world is None, return_tensors="pt")
+            prompt = self._reader.sink_prefix + suffix if bank is None else suffix
+            ids = self._reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")
             length = (0 if bank is None else bank[2]) + ids["input_ids"].shape[1]
             self._reader._check_seq_limit(length + 2 + max_new_tokens, self._limit)
             result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
                                         transition=self._params.transition, latent_steps=2,
                                         max_new_tokens=max_new_tokens)
             return dict(result, version=version, status="generated",
+                        corpus_tokens=0 if world is None else world.corpus_tokens,
+                        writer_passes=0 if world is None else world.writes,
                         global_slots=0 if world is None else self._params.seeds.shape[1])
 
         with self._device:
@@ -222,7 +262,9 @@ class _ResidentBackend:
         version = answer["version"]
         # Account for actual memory inputs. Candidate spans were never opened
         # or fed back to the reader and cannot be counted as evidence used.
-        items = [f"{version}:prefix", f"{version}:slots"]
+        items = [f"{version}:slots"]
+        if answer["memory_tokens"]:
+            items.append(f"{version}:prefix")
         text = answer["text"]
         capped = answer["stop_reason"] == "token_limit"
         partial = result.partial or not text.strip() or not result.pointers or capped
@@ -235,6 +277,7 @@ class _ResidentBackend:
             "reader_invocations": 1, "latent_steps": answer["latent_steps"],
             "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
             "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens,
-                              **{key: answer[key] for key in ("memory_tokens", "global_slots", "prompt_tokens",
+                              **{key: answer[key] for key in ("corpus_tokens", "writer_passes",
+                                                             "memory_tokens", "global_slots", "prompt_tokens",
                                                              "generated_tokens", "forward_passes", "stop_reason")}},
         }
