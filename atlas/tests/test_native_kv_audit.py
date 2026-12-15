@@ -46,6 +46,33 @@ class MemoryComparisonTest(unittest.TestCase):
         self.assertEqual(result["on_status"], dict(fallback=1, abstained=1, aborted=1, missing=1))
         self.assertEqual(result["answers"]["regressions"], 4)
         self.assertEqual(result["pairs"]["regressions"], 2)
+        self.assertEqual(result["both_generated"]["answers"]["regressions"], 0)
+        self.assertEqual(result["both_generated"]["pairs"]["assigned"], 0)
+
+    def test_missing_control_does_not_count_as_a_generated_answer_repair(self):
+        off = [dict(self.good[0], gen="wrong"), self.good[1], self.good[2]]
+        result = compare_memory_answers(self.manifest, memory_off=off, memory_on=self.good)
+        self.assertEqual(result["answers"]["repairs"], 2)
+        self.assertEqual(result["pairs"]["repairs"], 2)
+        matched = result["both_generated"]
+        self.assertEqual(matched["answers"]["assigned"], 3)
+        self.assertEqual(matched["answers"]["repairs"], 1)
+        self.assertEqual(matched["pairs"]["assigned"], 1)
+        self.assertEqual(matched["pairs"]["repairs"], 1)
+
+    def test_native_stop_counts_and_legacy_rows(self):
+        on = [dict(case=row["case"], version=row["version"], status="generated",
+                   text=row["target"], stop_reason=reason)
+              for row, reason in zip(self.manifest, ("token_limit", "stop_id", "stop_id", "newline"))]
+        on[2]["status"] = "fallback"
+        result = compare_memory_answers(self.manifest, memory_off=self.good, memory_on=on)
+        self.assertEqual(result["off_stops"], {"unrecorded": 4})
+        self.assertEqual(result["on_stops"], {"token_limit": 1, "stop_id": 1, "newline": 1})
+        self.assertEqual(result["answers"]["on_correct"], 3)
+        self.assertEqual(result["pairs"]["on_correct"], 1)
+        for invalid in (dict(on[0], gen="other"), dict(on[0], stop_reason="other")):
+            with self.assertRaises(ValueError):
+                compare_memory_answers(self.manifest, memory_off=[], memory_on=[invalid])
 
     def test_ambiguous_targets_and_invalid_rows(self):
         for manifest in ([], self.manifest[:-1], self.manifest * 2,

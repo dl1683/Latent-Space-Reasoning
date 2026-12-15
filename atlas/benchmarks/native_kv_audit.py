@@ -20,13 +20,18 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
 
     Each manifest row has nonempty string case, version and target fields. Each
     output row uses the same IDs plus status (generated, fallback, abstained,
-    aborted or missing) and, for generated answers, the full text in gen.
+    aborted or missing). For generated answers, supply the full text in gen
+    or merge the generate_from_bank result directly into the ID/status row.
     Pass capped generations as generated. Never truncate to the target length.
+    The stop counts cover generated answers only. Legacy rows without a stop
+    reason are reported as unrecorded, so missing telemetry cannot imply zero caps.
     Use separate calls for fixed-pointer and routed runs.
 
     The caller controls the intervention and verifies provenance. Counts alone
     cannot establish attribution. Only aggregates leave this function.
     pair_transitions[i][j] counts pairs with i correct versions off and j on.
+    The primary totals count all assigned failures. both_generated separates
+    answer changes from availability differences without replacing those totals.
     """
     def key(row):
         ids = row.get("case"), row.get("version")
@@ -52,6 +57,8 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
     def score(rows):
         outcomes = {}
         statuses = Counter()
+        stops = Counter()
+        generated = set()
         for row in rows:
             k = key(row)
             if k not in targets or k in outcomes:
@@ -59,28 +66,46 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
             status = row.get("status")
             if status not in ("generated", "fallback", "abstained", "aborted", "missing"):
                 raise ValueError("unknown output status")
-            if status == "generated" and not isinstance(row.get("gen"), str):
-                raise ValueError("generated output requires full answer text")
             statuses[status] += 1
-            outcomes[k] = status == "generated" and normalize(row["gen"]) == targets[k]
+            if status != "generated":
+                outcomes[k] = False
+                continue
+            answer = row.get("text", row.get("gen"))
+            if not isinstance(answer, str):
+                raise ValueError("generated output requires full answer text")
+            if "gen" in row and row["gen"] != answer:
+                raise ValueError("conflicting generated answer fields")
+            reason = row.get("stop_reason", "unrecorded")
+            if reason not in ("stop_id", "token_limit", "newline", "unrecorded"):
+                raise ValueError("unknown stop reason")
+            stops[reason] += 1
+            generated.add(k)
+            outcomes[k] = normalize(answer) == targets[k]
         statuses["missing"] += len(targets) - len(outcomes)
         correct = {k for k, ok in outcomes.items() if ok}
         complete = {case for case, keys in pairs.items() if correct.issuperset(keys)}
-        return correct, complete, dict(statuses)
+        return correct, complete, dict(statuses), dict(stops), generated
 
     def compare(off, on, total):
         return {"assigned": total, "off_correct": len(off), "on_correct": len(on),
                 "repairs": len(on - off), "regressions": len(off - on)}
 
-    off, off_pairs, off_status = score(memory_off)
-    on, on_pairs, on_status = score(memory_on)
+    off, off_pairs, off_status, off_stops, off_generated = score(memory_off)
+    on, on_pairs, on_status, on_stops, on_generated = score(memory_on)
+    shared = off_generated & on_generated
+    shared_pairs = {case for case, keys in pairs.items() if shared.issuperset(keys)}
     transitions = [[0] * 3 for _ in range(3)]
     for keys in pairs.values():
         transitions[len(off.intersection(keys))][len(on.intersection(keys))] += 1
     return {"answers": compare(off, on, len(targets)),
             "pairs": compare(off_pairs, on_pairs, len(pairs)),
+            "both_generated": {
+                "answers": compare(off & shared, on & shared, len(shared)),
+                "pairs": compare(off_pairs & shared_pairs, on_pairs & shared_pairs, len(shared_pairs)),
+            },
             "pair_transitions": transitions,
-            "off_status": off_status, "on_status": on_status}
+            "off_status": off_status, "on_status": on_status,
+            "off_stops": off_stops, "on_stops": on_stops}
 
 
 def audit_arm(rows: dict, answers: list[tuple[str, str]]) -> dict:
