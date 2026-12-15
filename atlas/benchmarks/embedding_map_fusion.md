@@ -69,3 +69,37 @@ the control union leaves just 6 and 0. Most benefit is selecting a better
 combination of existing proposals. Explicit heading relationships matter.
 This does not establish implicit reasoning, answer accuracy or generalization
 to new corpora. Keep fusion optional.
+
+## What could a better reader recover?
+
+On a second replay, every fused plan reproduced its saved verified intervals.
+Keep ordered triples `(p.source_id, p.byte_start, p.byte_end)` from
+`hybrid_plan` privately. After reads, pass aligned lists of labels, plans,
+verified interval dictionaries and the changed source set to
+[`diagnose`](embedding_plan_audit.py). Use one invocation per panel.
+It checks greedy skip-to-fit receipt agreement. The caller must verify
+source identity and revision at read time. Use only fixed rankings.
+
+| Outcome, mutually exclusive | 2Wiki | MuSiQue |
+|---|---:|---:|
+| Complete as read | 336 | 51 |
+| Different selection could fit all evidence | 45 | 12 |
+| At least one required source absent | 10 | 12 |
+| All sources proposed, required bytes absent | 6 | 5 |
+| All bytes proposed, no subset fits | 0 | 0 |
+| Changed support | 3 | 0 |
+
+For a fixed pool, a label-aware reader could reach at most 381 and 63.
+The calculation charges each whole proposed span, including any overlap.
+It minimizes bytes by trying every span covering the first missing byte,
+recursing with one fewer call. The reader never gets these labels.
+
+For the 16 and 17 missing-source or missing-span cases, repeat the feasibility
+test with extra proposals at unchanged read caps. Adding every sibling span
+from already proposed documents makes 6 and 5 additional cases feasible.
+Separately, adding the first 128 unexpanded binary map hits makes 4 and 7
+feasible. Adding 128 BM25 hits instead makes 4 and 6 feasible. Adding both
+makes 8 and 10 feasible, versus 2 and 5 when adding only 32 from each.
+These are overlapping hindsight ceilings. No such expansion was used in
+the reported reads. Selection has the most headroom on 2Wiki. On MuSiQue
+the pool itself excludes the answer evidence more often than selection fails.
