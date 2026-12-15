@@ -438,10 +438,12 @@ class NativeSession:
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
-              details=False, trained_off=None, step_diagnostics=False):
+              details=False, trained_off=None, step_diagnostics=False, pause=False):
         """Only offline paired replays may substitute a private control session."""
         if type(step_diagnostics) is not bool or (step_diagnostics and not details):
             raise ValueError("step diagnostics require detailed lookup")
+        if type(pause) is not bool or (pause and (trained_off is not None or refractory_bias is not None)):
+            raise ValueError("pause cannot use a fitted transition or follow-up bias")
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
         suffix = _question_suffix(question)
@@ -490,10 +492,16 @@ class NativeSession:
                 biased = with_refractory_bias(private, refractory_bias)
                 if biased.slot_bias is not None:
                     memory = self._gated.prepare_memory(biased)
-            lookup = binding.value_index.readout if details else binding.value_index.rank
+            lookup = binding.value_index.readout if details or pause else binding.value_index.rank
             diagnostic = {"step_diagnostics": True} if step_diagnostics else {}
+            transition = self._params.transition if trained_off is None else trained_off
+            if pause:
+                transition = None
+                diagnostic["pause"] = True
             result = lookup(reader, self._gated, world.bank, memory, ids.to(reader.device),
-                            self._params.transition if trained_off is None else trained_off, k, **diagnostic)
+                            transition, k, **diagnostic)
+            if pause and not details:
+                result = result["pointers"]
             if details:
                 result.update(version=version, corpus_tokens=world.corpus_tokens, writer_passes=world.writes,
                               reused_windows=world.reused, compilation=world.cost._asdict(),
@@ -512,7 +520,9 @@ class NativeSession:
                 raise RuntimeError("resident corpus retired during ranking")
             pointers, prompt_tokens = result.value
             if cost is not None:
-                cost.update(prompt_tokens=prompt_tokens, feedback_positions=2)
+                cost.update(prompt_tokens=prompt_tokens, feedback_positions=0 if pause else 2)
+                if pause:
+                    cost.update(pause_positions=2)
             return pointers
 
     def follow(self, pointer, *, version: str, focus: str | None = None,

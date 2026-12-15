@@ -203,10 +203,13 @@ class ValueIndex:
     def rank(self, reader, gated, bank, memory, ids, transition, k):
         return self.readout(reader, gated, bank, memory, ids, transition, k)["pointers"]
 
-    def _forward(self, reader, gated, bank, memory, ids, transition):
+    def _forward(self, reader, gated, bank, memory, ids, transition, *, pause=False):
+        if type(pause) is not bool or (pause and transition is not None):
+            raise ValueError("pause requires no transition")
         out, length, _ = _query_forward(
             reader, bank, ids, partial(gated.trunk_forward, memory=memory),
-            pos_base=0 if bank is None else bank[2], latent_steps=2, update="feedback", transition=transition)
+            pos_base=0 if bank is None else bank[2], latent_steps=2,
+            update="pause" if pause else "feedback", transition=transition)
         return out.past_key_values, length
 
     def rank_pair(self, other, reader, gated, memory, ids, transition, k):
@@ -216,8 +219,9 @@ class ValueIndex:
         cache, length = self._forward(reader, gated, None, memory, ids, transition)
         return tuple(table.score(cache, reader.n_layers, length, k)[0] for table in (self, other))
 
-    def readout(self, reader, gated, bank, memory, ids, transition, k, *, step_diagnostics=False):
-        cache, length = self._forward(reader, gated, bank, memory, ids, transition)
+    def readout(self, reader, gated, bank, memory, ids, transition, k, *, step_diagnostics=False, pause=False):
+        """For the pause control repeat the last prompt embedding at both private positions."""
+        cache, length = self._forward(reader, gated, bank, memory, ids, transition, pause=pause)
         start = perf_counter()
         pointers, scores = self.score(cache, reader.n_layers, length, k)
         result = dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers))

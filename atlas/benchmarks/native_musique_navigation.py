@@ -742,6 +742,30 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
             stats[arm][ref + "_wins_losses"] = [int((full & ~base).sum()), int((base & ~full).sum())]
     extra = {} if first_hops is None else dict(remaining_disjoint=sum(
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
+    if "matched_pause" in successes:
+        # Intersect outcomes on each question. A feedback gain in both
+        # slot-on and slot-off may simply be better generic query encoding.
+        pairs = {}
+        for before, after in (("", ""), ("", "_two_pass"), ("read_", ""), ("read_", "_reserved")):
+            key = before + "matched" + after
+            if key not in successes:
+                continue
+            counts = {}
+            for arm in ("matched", "off", "foreign"):
+                pause = before + arm + "_pause" + after
+                if pause not in successes:
+                    continue
+                active, paused = successes[before + arm + after], successes[pause]
+                counts[arm] = dict(wins=int((active & ~paused).sum()), losses=int((paused & ~active).sum()))
+            matched = successes[key]
+            paused = successes[before + "matched_pause" + after]
+            controls = [successes[before + arm + suffix + after] for arm in ("off", "foreign", "trained_off")
+                        for suffix in ("", "_pause") if before + arm + suffix + after in successes]
+            neither = ~np.logical_or.reduce(controls)
+            pairs[key] = dict(feedback_vs_pause=counts,
+                              feedback_only=int((matched & ~paused & neither).sum()),
+                              pause_only=int((paused & ~matched & neither).sum()))
+        extra["pause_comparison"] = pairs
     if seed_sources is not None:
         extra["seed_counts"] = dict(strata)
         if first_hops is None:
@@ -834,7 +858,7 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
-        trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None):
+        trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -883,6 +907,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     Each repeats the first ranking and the verified seed at the same caps.
     Gamma zero requires exact follow-up parity. Step diagnostics still
     describe only the original arms.
+    include_pause=True repeats matched, off and any foreign ranking with
+    two copies of the last prompt embedding. This holds the donor positions
+    and corpus table fixed but skips the learned transition projection.
+    pause_comparison counts verified complete evidence on the same questions.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -893,9 +921,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     arms = ["off", "matched"] + (["foreign"] if foreign else [])
-    if step_diagnostics or trained_off is not None or refractory_gamma is not None:
+    if step_diagnostics or trained_off is not None or refractory_gamma is not None or include_pause:
         from atlas.benchmarks.native_session import NativeSession
 
+    if type(include_pause) is not bool or (include_pause and not isinstance(session, NativeSession)):
+        raise ValueError("pause comparison requires a native session")
+    if include_pause:
+        arms += [arm + "_pause" for arm in arms]
     if refractory_gamma is not None and (
             not follow or oracle or not isinstance(session, NativeSession) or
             type(refractory_gamma) not in (int, float) or not np.isfinite(refractory_gamma) or refractory_gamma < 0):
@@ -1016,8 +1048,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                         label = ("read_" if after_read else "") + arm
                         meter = costs["ranks"].setdefault(label, Counter())
                         start = perf_counter()
-                        ranked = session._rank(prompt, version=version, k=16, use_slots=arm in ("matched", "foreign"),
-                                               control=control if arm == "foreign" else None, cost=meter,
+                        state = arm.removesuffix("_pause")
+                        ranked = session._rank(prompt, version=version, k=16, use_slots=state in ("matched", "foreign"),
+                                               control=control if state == "foreign" else None, cost=meter,
+                                               pause=arm.endswith("_pause"),
                                                trained_off=trained_off if arm == "trained_off" else None,
                                                details=step_diagnostics, step_diagnostics=step_diagnostics)
                         if step_diagnostics:

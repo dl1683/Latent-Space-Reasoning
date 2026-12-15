@@ -211,7 +211,11 @@ class NativeWriterTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, "zero bias"):
                 replay.run(None, session=harness, follow=True, refractory_gamma=0.)
 
-    def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_pointer_pause_reuses_foreign_and_target_slots_without_transition(self):
+        self._check_foreign_replay(False, pause=True)
+
+    def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False, pause=False):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex
 
@@ -240,7 +244,11 @@ class NativeWriterTests(unittest.TestCase):
             seen.append((table, memory, ids))
             return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
 
-        def readout(*args, step_diagnostics):
+        def readout(*args, step_diagnostics=False, pause=False):
+            if pause:
+                self.assertIsNone(args[-2])
+                result = rank(*args)
+                return dict(pointers=() if args[4] is matched else result)
             self.assertTrue(step_diagnostics)
             pooled = rank(*args)
             alternate = tuple(p for p in args[0].pointers if p.source_id == "b")
@@ -251,7 +259,7 @@ class NativeWriterTests(unittest.TestCase):
                 patch.object(ValueIndex, "readout", readout), \
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
             report = replay.run(None, session=harness, foreign=True, follow=True, reach=True,
-                                trained_off=trained_off, step_diagnostics=diagnostics)
+                                trained_off=trained_off, step_diagnostics=diagnostics, include_pause=pause)
         if diagnostics:
             self.assertEqual(report["feedback_coverage"].keys(), report["reader_cost"]["ranks"].keys())
             self.assertEqual(sum(c["calls"] for c in report["feedback_coverage"].values()), 8)
@@ -261,6 +269,14 @@ class NativeWriterTests(unittest.TestCase):
         for arm in ("matched", "off", "foreign"):
             self.assertEqual((drift[arm]["before"], drift[arm]["after"]), (int(arm == "matched"),) * 2)
         expected = [None, None, matched, matched, other, other]
+        if pause:
+            expected *= 2
+            comparisons = report["pause_comparison"]
+            self.assertEqual(len(comparisons), 4)
+            self.assertEqual(comparisons["matched"]["feedback_only"], 1)
+            self.assertEqual(comparisons["read_matched"]["feedback_only"], 0)
+            self.assertEqual(comparisons["read_matched_reserved"]["feedback_only"], 0)
+            self.assertEqual(comparisons["matched"]["feedback_vs_pause"]["matched"], dict(wins=1, losses=0))
         if trained_off is not None:
             expected.extend([None, None])
             self.assertEqual(report["arms"]["matched"]["trained_off_wins_losses"], [1, 0])
@@ -285,6 +301,12 @@ class NativeWriterTests(unittest.TestCase):
         for i, (table, memory, ids) in enumerate(seen):
             self.assertIs(table, seen[0][0])
             self.assertTrue(torch.equal(ids, seen[i % 2][2]))
+            if pause and i >= 6:
+                key = ("read_" if i % 2 else "") + ("off_pause", "matched_pause", "foreign_pause")[i // 2 - 3]
+                self.assertEqual(ranks[key]["pause_positions"], 2)
+                self.assertEqual(ranks[key]["feedback_positions"], 0)
+                self.assertEqual(ranks[key]["abstentions"], 1)
+                continue
             key = ("read_" if i % 2 else "") + ("off", "matched", "foreign", "trained_off")[i // 2]
             self.assertEqual(ranks[key]["prompt_tokens"], ids.numel())
             self.assertEqual(ranks[key]["feedback_positions"], 2)
@@ -473,10 +495,10 @@ class NativeWriterTests(unittest.TestCase):
             # Script correct choices to test pair accounting, not model ability.
             return tuple(labels[reference.index(int(memory))][0][0])
 
-        def evaluate(history):
+        def evaluate(history, include_pause=False):
             return check_binding_transfer(reader, self.gated, params, worlds, grid=(3, 6),
                                           max_total_tokens=128, max_corpus_tokens=1024,
-                                          training_worlds=history, trained_off=control)
+                                          training_worlds=history, trained_off=control, include_pause=include_pause)
 
         other = Atlas()
         other.maintain(add_or_edit_sources=[("old", b"Unrelated training source")])
@@ -509,6 +531,31 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(shortcut["correct"]["matched"], shortcut["single_endpoint_ceiling"])
         self.assertGreater(shortcut["flips"]["first"]["both_correct"]["matched"], 0)
         self.assertEqual(shortcut["flips"]["last"]["both_correct"]["matched"], 0)
+
+        calls.clear()
+        seen.clear()
+        prepared = []
+        def matched(*args):
+            prepared.append(args[4])
+            return rank(*args)
+
+        def paused(*args, pause):
+            self.assertTrue(pause)
+            self.assertIsNone(args[-2])
+            self.assertIs(args[4], prepared[-1])
+            self.assertIs(args[0], seen[-1])
+            return dict(pointers=first_only(*args))
+
+        with patch.object(native, "write_world", write), patch.object(ValueIndex, "rank", matched), \
+                patch.object(ValueIndex, "readout", paused):
+            paired = evaluate(training, include_pause=True)
+        self.assertEqual(len(calls), report["prefills"])
+        self.assertEqual(paired["query_forks"], 39)
+        self.assertEqual(len(seen), 20)
+        case = paired["questions"][0]
+        self.assertEqual(case["correct"], dict(matched=18, matched_pause=6, off=6, off_pause=0, trained_off=0))
+        self.assertEqual(case["flips"]["last"]["both_correct"]["matched_pause"], 0)
+        self.assertEqual(case["flips"]["last"]["both_correct"]["matched"], 36)
 
     def _check_recurrent_fit(self, pointer_only, crossed=False):
         from atlas.benchmarks.native_world_check import public_inputs
@@ -2344,6 +2391,33 @@ class NativeWriterTests(unittest.TestCase):
         with patch.object(torch.Tensor, "item", side_effect=AssertionError("per-step sync")):
             actual = native._case_loss(reader, gated, batch, 0, None, lambda h: h)
         self.assertTrue(torch.equal(actual, loss(cache, 36, 3)))
+
+    def test_pointer_pause_repeats_last_prompt_embedding_at_contiguous_positions(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        recorded = []
+        slots = object()
+        def forward(**kwargs):
+            recorded.append(kwargs)
+            return SimpleNamespace(last_hidden_state=torch.full((1, 1, 4096), -7.),
+                                   past_key_values={35: (None, torch.ones(1, 8, len(recorded) + 2, 128))})
+
+        ids = torch.tensor([[11, 13, 17]])
+        reader = SimpleNamespace(device="cpu", n_layers=36, model=Mock())
+        embedding = reader.model.get_input_embeddings.return_value
+        embedding.return_value = torch.ones(1, 1, 4096)
+        gated = SimpleNamespace(trunk_forward=forward)
+        table = ValueIndex(tuple(range(4)), torch.randn(4, 1024))
+        table.readout(reader, gated, None, slots, ids, None, 1, pause=True)
+        self.assertEqual(len(recorded), 3)
+        self.assertEqual(embedding.call_args.args[0].tolist(), [[17]])
+        for position, call in enumerate(recorded[1:], 3):
+            self.assertIs(call["memory"], slots)
+            self.assertIs(call["inputs_embeds"], embedding.return_value)
+            self.assertEqual(call["position_ids"].tolist(), [[position]])
+            self.assertEqual(call["cache_position"].tolist(), [position])
+        with self.assertRaisesRegex(ValueError, "transition"):
+            table.readout(reader, gated, None, slots, ids, object(), 1, pause=True)
 
     def test_feedback_step_rankings_expose_pooling_cancellation_without_new_forwards(self):
         from atlas.benchmarks.native_value_index import ValueIndex

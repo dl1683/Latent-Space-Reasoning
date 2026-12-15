@@ -22,19 +22,23 @@ from atlas.native_generate import generate_from_bank
 
 @torch.no_grad()
 def check_binding_transfer(reader, gated, params, worlds, *, grid, max_total_tokens, max_corpus_tokens,
-                           training_worlds, trained_off=None):
+                           training_worlds, trained_off=None, include_pause=False):
     """Compare a frozen writer with slot-free controls on new assignments.
 
     Supply all training (documents, plan) pairs for the overlap check. Reject
     reused questions, endpoint texts and candidate bytes. This does not rule
     out paraphrases, template memorization or incomplete training history.
     Require one correct pointer per case. Every indexed span competes.
+    Set include_pause=True to repeat the same two donor positions with
+    the final prompt embedding, sharing each prepared memory and table.
     Return table indices only. No answer decoding, source opens or updates.
     """
     from atlas.benchmarks.native_answer_loss import _binding_graph
     from atlas.benchmarks.native_session import NativeSession
     from atlas.gated_reader import LatentMemoryInput
 
+    if type(include_pause) is not bool:
+        raise ValueError("include_pause must be boolean")
     session = NativeSession(reader, gated, params, max_total_tokens=max_total_tokens,
                             slot_only_max_corpus_tokens=max_corpus_tokens)
     session._check()
@@ -58,23 +62,34 @@ def check_binding_transfer(reader, gated, params, worlds, *, grid, max_total_tok
     rows, cols = grid
     positions = {p: i for i, p in enumerate(table.pointers)}
 
-    def predict(state, transition):
-        memory = None if state is None else gated.prepare_memory(LatentMemoryInput(global_slots=state))
+    def predict(memory, transition, *, pause=False):
         guesses = []
         for tokens, _ in cases:
-            top = table.rank(reader, gated, None, memory, tokens, transition, 1)
+            if pause:
+                top = table.readout(reader, gated, None, memory, tokens, None, 1, pause=True)["pointers"]
+            else:
+                top = table.rank(reader, gated, None, memory, tokens, transition, 1)
             guesses.append(positions[top[0]] if top else None)
         return guesses
 
     controls = {"off": predict(None, params.transition)}
     if trained_off is not None:
         controls["trained_off"] = predict(None, trained_off)
-    predictions = [predict(s, params.transition) for s in states]
+    predictions = {"matched": []}
+    if include_pause:
+        controls["off_pause"] = predict(None, None, pause=True)
+        predictions["matched_pause"] = []
+    for state in states:
+        memory = gated.prepare_memory(LatentMemoryInput(global_slots=state))
+        predictions["matched"].append(predict(memory, params.transition))
+        if include_pause:
+            predictions["matched_pause"].append(predict(memory, None, pause=True))
+        del memory
     results = []
     for q in range(len(cases)):
         targets = [positions[next(iter(version[q][0]))] for version in labels]
         picks = {name: [values[q]] * len(states) for name, values in controls.items()}
-        picks["matched"] = [values[q] for values in predictions]
+        picks.update({arm: [values[q] for values in guesses] for arm, guesses in predictions.items()})
         correct = {arm: [v == t for v, t in zip(row, targets, strict=True)] for arm, row in picks.items()}
         # Compare only pairs where changing one endpoint changes the required
         # pointer. A repeated target across permutations is not a failed flip.
@@ -89,7 +104,7 @@ def check_binding_transfer(reader, gated, params, worlds, *, grid, max_total_tok
                             single_endpoint_ceiling=len(states) // len(set(targets)), flips=flips))
     return dict(grid=grid, indexed_spans=len(positions), questions=results,
                 prefills=windows - 2 + rows + cols, writer_calls=rows * (windows - 1 + cols),
-                query_forks=(len(states) + len(controls)) * len(cases))
+                query_forks=(len(states) * len(predictions) + len(controls)) * len(cases))
 
 
 def public_routing_middle():
