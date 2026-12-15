@@ -2541,6 +2541,31 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "detached"):
             objective({35: (None, values.detach())}, 36, 12)
 
+    def test_pointer_objective_full_cutoff_detaches_unjudged_competition(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        table = ValueIndex(tuple(range(7)), torch.zeros(7, 1024))
+        # Seed 0 already paid. Required 1 and 2, judged negative 6. Spans
+        # 3/4/5 are unjudged. With three slots only one may outrank span 2.
+        scores = torch.tensor([.95, .8, .3, .7, .5, .1, -.2], requires_grad=True)
+        def compute(limit):
+            loss = table.supervise([2, 1], temperature=.2, weight=.5, negatives=[6], read_limit=limit)
+            with patch.object(table, "_scores", side_effect=lambda *a, selection=None, **kw:
+                              scores if selection is None else scores[selection]):
+                return loss(None, 36, 2)
+
+        base = compute(None)
+        extra = compute((3, 0)) - base
+        torch.testing.assert_close(extra, torch.tensor(.5))
+        torch.testing.assert_close(torch.autograd.grad(extra, scores)[0],
+                                   torch.tensor([0., 0., -2.5, 0., 0., 0., 0.]))
+        torch.testing.assert_close(compute((3, None)) - base, torch.tensor(1.))
+        for k in (4, 6, 16):
+            torch.testing.assert_close(compute((k, 0)), base)
+        for limit in ((1, None), (3, 1), (3, 6), (3, 9)):
+            with self.assertRaisesRegex(ValueError, "read limit"):
+                compute(limit)
+
     def test_pointer_objective_ordering_preserves_evidence_gradients(self):
         from atlas.benchmarks.native_value_index import ValueIndex
 

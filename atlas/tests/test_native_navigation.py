@@ -606,6 +606,13 @@ def test_first_read_preference_preserves_all_required_evidence(monkeypatch):
     options = dict(temperature=.1, weight=1., development=True, follow=True)
     docs, examples, base = replay.training_panel(None, 0, **options)
     assert base.preferred is None
+    _, _, bounded = replay.training_panel(None, 0, budget_loss=True, **options)
+    assert bounded.labels == base.labels and base.read_limits is None
+    assert bounded.read_limits["harbor"] == (16, None)
+    count, seed = bounded.read_limits[examples[1][0]]
+    assert count == 15 and seed.source_id == "a"
+    with pytest.raises(ValueError, match="unrestricted"):
+        replay.training_panel(None, 0, budget_loss=True, reserved_targets="outside_prefix", **options)
     for mode, source in (("complete", "b"), ("reverse", "a")):
         actual, pairs, plan = replay.training_panel(None, 0, lead_preference=mode, **options)
         assert (actual, pairs, plan.labels) == (docs, examples, base.labels)

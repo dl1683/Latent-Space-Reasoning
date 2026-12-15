@@ -434,7 +434,7 @@ def prepare_evidence_batches(reader: NativeKvReader, documents: Sequence[str],
 def _finish_evidence(builder, labels, plan, questions):
     index = builder.finish()
     return tuple(index.supervise(pos, negatives=neg, temperature=plan.temperature, weight=plan.weight,
-                                 preferred=(plan.preferred or {}).get(q))
+                                 preferred=(plan.preferred or {}).get(q), read_limit=(plan.read_limits or {}).get(q))
                  for q, (pos, neg) in zip(questions, labels, strict=True))
 
 
@@ -557,7 +557,7 @@ def _binding_graph(reader, gated, params, worlds, limit, corpus_limit, grid, *, 
 
     if (not isinstance(grid, tuple) or len(grid) != 2 or any(type(n) is not int or n < 2 for n in grid)
             or len(worlds) != math.prod(grid) or reader.sink_prefix != CHAT_SINK_PREFIX
-            or any(not isinstance(plan, EvidencePlan) or plan.preferred for _, plan in worlds)):
+            or any(not isinstance(plan, EvidencePlan) or plan.preferred or plan.read_limits for _, plan in worlds)):
         raise ValueError("expected a complete row-major grid of chat worlds")
     rows, cols = grid
     if type(limit) is not int or limit < 1:

@@ -180,7 +180,8 @@ def _initial_negatives(index, data, question, support, negatives, mode):
 
 
 def training_panel(path, panel, *, temperature, weight, title_last=False, separate=False, follow=False,
-                   development=False, reserved_targets=None, lead_preference=None, mask_leads=None):
+                   development=False, reserved_targets=None, lead_preference=None, mask_leads=None,
+                   budget_loss=False):
     """Return documents, examples and evidence for recurrent_gradients.
 
     Use only for exploratory training. Labels are paragraph-level proxies.
@@ -226,9 +227,16 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     BM25 misses. It never becomes a positive. "random" omits a deterministic
     count-matched sample instead. Keep all negatives if none would remain.
     Both options leave follow-up supervision and the corpus untouched.
+
+    budget_loss=True adds a hinge on the weakest required span against
+    the detached full-corpus top-k boundary. Allow 16 direct reads or 15
+    unread spans after the verified seed. This targets unrestricted ranking
+    only. Score actual verified reads separately, including ties and abstentions.
     """
     from atlas.benchmarks.native_value_index import EvidencePlan
 
+    if type(budget_loss) is not bool or (budget_loss and (not development or reserved_targets is not None)):
+        raise ValueError("budget loss requires unrestricted development ranking")
     if lead_preference is not None and (not development or lead_preference not in ("complete", "reverse")):
         raise ValueError("lead preference requires development and complete or reverse")
     if mask_leads is not None and (not development or mask_leads not in ("rescue", "random")):
@@ -240,6 +248,9 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
     atlas = Atlas()
     atlas.maintain(add_or_edit_sources=list(data.items()))
     pointers = tuple(atlas.snapshot.pointers)
+    limits = {}
+    if budget_loss and any(p.byte_end - p.byte_start > 1024 for p in pointers):
+        raise ValueError("budget loss requires 16 spans to fit 16 KiB")
     preferred = {}
     if follow or lead_preference is not None or mask_leads is not None:
         index = NavigationIndex(FollowIndex(pointers, data))
@@ -263,6 +274,8 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
         initial = negatives if mask_leads is None else _initial_negatives(
             index, data, question, support, negatives, mask_leads)
         labels[question] = positives, initial
+        if budget_loss:
+            limits[question] = (16, None)
         if lead_preference is not None:
             leads = _preferred_leads(index, data, question, support, positives, lead_preference == "reverse")
             if leads:
@@ -294,9 +307,11 @@ def training_panel(path, panel, *, temperature, weight, title_last=False, separa
             if not remaining or not rivals:
                 raise ValueError("expected unread positive and negative evidence")
             labels[prompt] = remaining, rivals
+            if budget_loss:
+                limits[prompt] = (15, seed)
             examples.append((prompt, answer))
     return ([doc.decode() for doc in data.values()], examples,
-            EvidencePlan(tuple(data), pointers, labels, temperature, weight, preferred or None))
+            EvidencePlan(tuple(data), pointers, labels, temperature, weight, preferred or None, limits or None))
 
 
 def _match_lengths(lengths, count, total):

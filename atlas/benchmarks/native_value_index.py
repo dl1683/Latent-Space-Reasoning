@@ -31,6 +31,7 @@ class EvidencePlan(NamedTuple):
     Supply the complete query-blind pointer table and (required, negative)
     pointer sets per question. Only explicitly judged negatives compete.
     Optional preferred subsets order required spans for first-read utility.
+    Optional read_limits map prompts to (remaining opens, already read pointer).
     """
     names: Sequence[str]
     pointers: Sequence[Pointer]
@@ -38,11 +39,14 @@ class EvidencePlan(NamedTuple):
     temperature: float
     weight: float
     preferred: Mapping[str, Sequence[Pointer]] | None = None
+    read_limits: Mapping[str, tuple[int, Pointer | None]] | None = None
 
     def prepare(self, reader, ids, documents, questions, *, offsets=None, coverage=None):
         _check_scale(self.temperature, self.weight)
         if self.preferred is not None and not self.preferred.keys() <= self.labels.keys():
             raise ValueError("unknown question in preferred evidence")
+        if self.read_limits is not None and self.read_limits.keys() != self.labels.keys():
+            raise ValueError("expected read limits for exactly the labeled questions")
         sources = {n: d.encode() for n, d in zip(self.names, documents, strict=True)}
         if len(sources) != len(documents) or len(set(self.pointers)) != len(self.pointers):
             raise ValueError("duplicate source names or pointers")
@@ -314,14 +318,15 @@ class ValueIndex:
                     break
         return tuple(result)
 
-    def supervise(self, positives, *, temperature, weight, negatives=None, preferred=None):
+    def supervise(self, positives, *, temperature, weight, negatives=None, preferred=None, read_limit=None):
         """Bind one question's complete set of required pointers for offline training.
 
         The caller supplies an immutable, query-blind index for this exact
         corpus, frozen donor and tokenization. For partial labels pass explicit
-        negative pointers. Unjudged spans remain in the corpus representation
-        but do not compete in the loss. Omit negatives only for exhaustive
-        labels, where every non-support is a negative.
+        negative pointers. Omit negatives only for exhaustive labels.
+        With read_limit=(k, seed), unjudged spans also affect a detached
+        full-table cutoff. Only the weakest positive receives its gradient.
+        This surrogate assumes every k-span selection fits the byte budget.
         """
         if self.rows.requires_grad or self.center.requires_grad or self.rows.is_inference():
             raise ValueError("expected frozen value rows created outside inference mode")
@@ -348,15 +353,35 @@ class ValueIndex:
             judged = sorted(positions[p] for p in pool)
             selection = torch.tensor(indices + judged, dtype=torch.long, device=self.rows.device)
 
+        cutoff_rank = None
+        if read_limit is not None:
+            k, seed = read_limit
+            if (type(k) is not int or k < len(indices) or selection is None
+                    or (seed is not None and (seed not in positions or seed in required or seed in pool))):
+                raise ValueError("expected feasible read limit, explicit negatives and an excluded seed")
+            if k < len(self.pointers) - int(seed is not None):
+                # At most k-m other spans may precede the last of m required spans.
+                cutoff_rank = k - len(indices) + 1
+                excluded = indices + ([] if seed is None else [positions[seed]])
+                excluded = torch.tensor(excluded, dtype=torch.long, device=self.rows.device)
+
         def loss(cache, layers, length, *, _capture=None, _feedback_ok=None):
-            scores = self._scores(cache, layers, length, selection=selection, _feedback_ok=_feedback_ok)
+            full = None
+            if cutoff_rank is not None:
+                full = self._scores(cache, layers, length, _feedback_ok=_feedback_ok)
+                scores = full.index_select(0, selection)
+            else:
+                scores = self._scores(cache, layers, length, selection=selection, _feedback_ok=_feedback_ok)
             if not scores.requires_grad:
                 raise RuntimeError("feedback values detached from the training graph")
             if _capture is not None:
                 # Parity checks always compare the full serving ranking, while
                 # exercising the same loss and backward path as ordinary fitting.
                 with torch.no_grad():
-                    _capture(self, scores.detach() if selection is None else self._scores(cache, layers, length))
+                    if full is not None:
+                        _capture(self, full.detach())
+                    else:
+                        _capture(self, scores.detach() if selection is None else self._scores(cache, layers, length))
             logits = scores.float() / temperature
             # Preserve the full evidence loss even when ordering the first read.
             if selection is None:
@@ -366,6 +391,10 @@ class ValueIndex:
             else:
                 positives, competitors = logits[:len(indices)], logits[len(indices):]
             cost = torch.nn.functional.softplus(competitors.logsumexp(0) - positives).mean()
+            if cutoff_rank is not None:
+                outside = full.detach().index_fill(0, excluded, -torch.inf)
+                boundary = outside.topk(cutoff_rank).values[-1]
+                cost = cost + (boundary / temperature - positives.min()).clamp_min(0)
             if preference is not None:
                 gaps = positives[others][:, None] - positives[preference][None, :]
                 cost = cost + torch.nn.functional.softplus(gaps).mean()
