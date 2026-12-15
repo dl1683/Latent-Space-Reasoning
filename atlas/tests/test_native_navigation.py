@@ -52,6 +52,11 @@ def test_embedding_plan_preserves_query_and_only_discounts_selected_spans(tmp_pa
         assert rank.plan(query, max_opens=2, max_bytes=14, discount=0) == (a, b)
         assert rank.plan(query, max_opens=2, max_bytes=14) == (a, c)
         assert rank.plan(query, max_opens=3, max_bytes=8) == (b, c)
+        assert rank.plan(query, max_opens=3, max_bytes=8, candidate_limit=2) == (b, c)
+        assert rank.plan(query, max_opens=2, max_bytes=14, candidate_limit=2) == (a, b)
+        assert rank.plan(query, max_opens=2, max_bytes=14, candidate_limit=3) == (a, c)
+        with pytest.raises(ValueError, match="candidate"):
+            rank.plan(query, max_opens=2, max_bytes=14, candidate_limit=True)
         assert rank.plan(query, max_opens=3, max_bytes=3) == ()
         assert rank.plan(query, max_opens=6, max_bytes=18) == (a, c, b)
         assert rank(query) == (a, b, c)
@@ -113,6 +118,17 @@ def test_query_free_overview_partitions_snapshot_and_bounds_routing(tmp_path, op
     shortlist = view.plan(q, visit=1, **caps)
     assert len(shortlist) == 2 and set(shortlist) <= set(view.members(region))
     assert view.plan(q, visit=2, **caps) == restored.plan(q, **caps)
+    if "projection_rank" in options:
+        routed = view.route(q, probe_dims=2)
+        assert restored(q, k=1)[0] in view.members(routed[0])
+        assert set(view.plan(q, visit=1, probe_dims=2, **caps)) <= set(view.members(routed[0]))
+        assert view.plan(q, visit=2, probe_dims=1, **caps) == restored.plan(q, **caps)
+    else:
+        with pytest.raises(ValueError, match="projection"):
+            view.route(q, probe_dims=1)
+    for bad in (0, 3, True):
+        with pytest.raises(ValueError, match="probe_dims"):
+            view.plan(q, visit=2, probe_dims=bad, **caps)
     assert not view.plan(q, visit=1, max_opens=2, max_bytes=3)
     for n in (0, 8, True):
         with pytest.raises(ValueError):
@@ -121,6 +137,7 @@ def test_query_free_overview_partitions_snapshot_and_bounds_routing(tmp_path, op
             view.plan(q, visit=n, **caps)
     flat = bind_embeddings(atlas, tmp_path, data, lambda _: torch.ones_like(vectors), mode="raw")
     assert not flat.overview(regions=2).plan(q, visit=1, **caps)
+    assert not flat.plan(q, candidate_limit=1, **caps)
     atlas.maintain(add_or_edit_sources=[("s0", b"updated")])
     for action in (lambda: view.regions, lambda: view.members(region), lambda: view.route(q),
                    lambda: view.plan(q, visit=1, **caps)):

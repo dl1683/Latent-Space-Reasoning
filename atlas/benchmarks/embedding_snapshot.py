@@ -153,15 +153,34 @@ class EmbeddingRanker:
         rows = self._rows
         return self._select(rows.scores(q) if isinstance(rows, PackedEmbeddings) else rows @ q, k)
 
-    def plan(self, query_vector, *, max_opens, max_bytes, discount=.125):
+    def plan(self, query_vector, *, max_opens, max_bytes, discount=.125, candidate_limit=None):
         """Plan complementary reads using only the snapshot and a single query.
 
         After each affordable choice, subtract a fraction of the remaining
         query's projection onto that span. This estimates coverage before
         any evidence is read. Zero discount gives direct ranking with the
-        same caps. Each step scans the table. No query state persists.
+        same caps. Set candidate_limit to screen affordable spans once by
+        initial similarity and plan within that many spans. The shortlist
+        can miss later matches. No query state persists.
         """
-        return self._plan(self._query(query_vector), max_opens, max_bytes, discount)
+        q = self._query(query_vector)
+        selection = None
+        if candidate_limit is not None:
+            if type(candidate_limit) is not int or candidate_limit < 1:
+                raise ValueError("expected a positive candidate limit")
+            if candidate_limit < len(self._pointers):
+                rows = self._rows
+                scores = rows.documents.project(q) if isinstance(rows, PackedEmbeddings) else rows @ q
+                if not torch.isfinite(scores).all():
+                    raise ValueError("nonfinite screening scores")
+                if type(max_bytes) is not int or max_bytes < 1:
+                    raise ValueError("expected a positive integer byte limit")
+                affordable = torch.tensor([p.byte_end - p.byte_start <= max_bytes for p in self._pointers])
+                order = torch.argsort(scores, descending=True, stable=True)
+                selection = order[affordable[order]][:candidate_limit].sort().values
+                if scores.max() == scores.min():
+                    selection = selection[:0]
+        return self._plan(q, max_opens, max_bytes, discount, selection)
 
     def overview(self, *, regions):
         """Partition the current snapshot without questions, labels or source text.
@@ -212,7 +231,9 @@ class EmbeddingRanker:
             scores = project(q)
             if not torch.isfinite(scores).all():
                 raise ValueError("nonfinite embedding scores")
-            if scores.max() == scores.min() and (len(pointers) > 1 or scores[0] <= 0):
+            # A flat full table abstains. A non-flat screen can still return
+            # several equally strong passages, in canonical pointer order.
+            if scores.max() == scores.min() and (selection is None or scores[0] <= 0):
                 break
             i = int(scores.masked_fill(~eligible, -torch.inf).argmax())
             chosen.append(pointers[i])
@@ -319,28 +340,49 @@ class RegionMap:
         group = self._groups[self.regions.index(region)]
         return tuple(self._ranker._pointers[i] for i in group.tolist())
 
-    def _order(self, q):
-        scores = self._centers @ q
+    def _check_probe(self, q, probe_dims):
+        rows = self._ranker._rows
+        if probe_dims is not None and (not isinstance(rows, PackedEmbeddings) or rows.basis is None
+                                       or type(probe_dims) is not int or not 1 <= probe_dims <= q.numel()):
+            raise ValueError("probe_dims must fit a corpus-fitted projection")
+
+    def _order(self, q, probe_dims):
+        if probe_dims is None:
+            scores = self._centers @ q
+        else:
+            rows = self._ranker._rows
+            # The singular basis is ordered by decreasing energy. Probe
+            # every span cheaply so a rare match can outweigh its centroid.
+            docs = rows.documents
+            preview = _PackedRows(docs.codes[:, :probe_dims], docs.scales).project(q[:probe_dims])
+            scores = torch.stack([preview[g].max() for g in self._groups])
         if not torch.isfinite(scores).all():
             raise ValueError("nonfinite region scores")
         if len(scores) > 1 and scores.min() == scores.max():
             return []
         return torch.argsort(scores, descending=True, stable=True).tolist()
 
-    def route(self, query_vector):
-        """Rank regions by centroid similarity. Tied flat scores abstain."""
-        order = self._order(self._ranker._query(query_vector))
+    def route(self, query_vector, *, probe_dims=None):
+        """Rank regions by centroid or strongest partial span score.
+
+        probe_dims requires a projected table and scans that many leading
+        coordinates of every span once. Flat region scores abstain.
+        """
+        q = self._ranker._query(query_vector)
+        self._check_probe(q, probe_dims)
+        order = self._order(q, probe_dims)
         regions = self.regions
         return tuple(regions[i] for i in order)
 
-    def plan(self, query_vector, *, visit, max_opens, max_bytes, discount=.125):
+    def plan(self, query_vector, *, visit, max_opens, max_bytes, discount=.125, probe_dims=None):
         """Run the planner inside the leading regions. Visiting all bypasses routing."""
         if type(visit) is not int or not 1 <= visit <= len(self._groups):
             raise ValueError("visit must be a positive number of available regions")
         q = self._ranker._query(query_vector)
+        self._check_probe(q, probe_dims)
         selection = None
         if visit < len(self._groups):
-            order = self._order(q)[:visit]
+            order = self._order(q, probe_dims)[:visit]
             # Keep canonical pointer order for stable document tie breaking.
             selection = (torch.cat([self._groups[i] for i in order]).sort().values
                          if order else torch.empty(0, dtype=torch.long))
