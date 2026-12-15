@@ -1,4 +1,4 @@
-"""Refresh a compact source map using only live one-bit rows and a fixed center.
+"""Refresh a compact source map with a fixed or zero center.
 
 Construct SourceMapUpdater(bank, docs) before Atlas maintenance, with the
 same deterministic 8B document encoder used to build or restore bank.
@@ -10,7 +10,9 @@ The existing bank is fenced by Atlas when maintenance changes generation.
 Publish the returned bank only after success. On failure retry with current
 sources. Treat all inputs as private. Retire old artifacts separately.
 
-Freeze the center while its original contributors are unchanged. Score
+In mode="live" no source contributes to a center, so any source can be
+changed without refitting. The default mode freezes the center while
+its original contributors are unchanged. Score
 new or edited additions against that center. An edit or withdrawal affecting
 a contributor forces a full refit to prevent retired content from affecting
 new rankings. On restart, restore the binary SourceMap first and conservatively
@@ -80,10 +82,11 @@ class SourceMapUpdater:
         hashes = {k: v["content_sha256"] for k, v in census.items()}
         bank._binding.validate()
         self._hashes = hashes
+        self._live = bank.live
         self._layout, self._codes = layout, codes
         self._center, self._signs = center, signs
         if refit:
-            self._contributors = layout
+            self._contributors = {} if bank.live else layout
 
     def refresh(self, atlas, data, *, refit=False):
         return self._refresh(atlas, data, refit=refit, delta=False)
@@ -108,7 +111,8 @@ class SourceMapUpdater:
             if refit or any(layout.get(k) != v for k, v in self._contributors.items()):
                 if delta:
                     raise ValueError("center contributors changed, use refresh with all current sources")
-                bank = SourceMap(prepare(atlas, self._directory, checked, self._docs))
+                mode = "live" if self._live else "bits"
+                bank = SourceMap(prepare(atlas, self._directory, checked, self._docs), mode)
                 postings = HeadingPostings().update(checked, layout) if self._postings else None
                 binding.validate()
                 self._remember(bank, layout, True)
@@ -136,7 +140,7 @@ class SourceMapUpdater:
                     raise ValueError("expected one 8B row per changed span")
                 starts = [i for i, p in enumerate(selected) if p.byte_start == 0]
                 rows = unit(np.add.reduceat(values, starts, axis=0))
-                transformed = rotate(unit(rows - self._center), self._signs)
+                transformed = rotate(rows if self._live else unit(rows - self._center), self._signs)
                 codes[[i for i, s in enumerate(layout) if s in fresh]] = np.packbits(transformed >= 0, axis=1)
             first = [i for i, p in enumerate(pointers) if p.byte_start == 0]
             postings = None
@@ -149,6 +153,7 @@ class SourceMapUpdater:
             bank._binding = binding
             bank.pointers = tuple(pointers[i] for i in first)
             bank.center = self._center.copy()
+            bank.live = self._live
             bank.table = BinaryRows.__new__(BinaryRows)
             bank.table.signs = self._signs.copy()
             bank.table.codes = codes

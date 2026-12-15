@@ -14,9 +14,13 @@ For an authorized Atlas snapshot of title-newline-body sources:
 Use atlas.benchmarks.verified_opens.OpenLedger with a fresh ledger and
 a trusted source manifest. Attest model, tokenizer, prompts, pooling,
 precision and compilation settings in runtime. Use the same encoder at
-query time. Rebuild after edits. No encoder call during restore. The
+query time. Refresh or rebuild after edits. No encoder call during restore. The
 query vector and question must correspond. Returned pointers are
 suggestions to verify, not evidence until the bytes have been checked.
+
+For edits to any original source, mode="live" skips centering, so no
+source determines another's binary code. The sparse links still depend
+on all sources. See embedding_source_update.md for the quality tradeoff.
 
 Normalize and sum 4096-wide 8B span rows within sources, normalize again,
 subtract the corpus-wide mean and normalize. In bits mode use a shared
@@ -117,6 +121,23 @@ class BinaryRows:
         return out
 
 
+def sign_sum(codes):
+    """Exact column sums of {-1, +1} codes in bounded working space."""
+    total = np.zeros(8 * codes.shape[1], dtype=np.int64)
+    for i in range(0, len(codes), 256):
+        total += np.unpackbits(codes[i:i+256], axis=1).sum(axis=0, dtype=np.int64)
+    return 2 * total - len(codes)
+
+
+def live_center(total, count, signs):
+    """Offline ablation only. Estimate a query offset from the active signs. The scale is a Gaussian approximation."""
+    if count < 1:
+        raise ValueError("empty live map")
+    mean = (total * (np.sqrt(np.pi / (2 * len(signs))) / count)).astype(np.float32)
+    # The forward transform is H D. Its inverse is D H, since H is symmetric.
+    return signs * rotate(mean, np.ones_like(signs))
+
+
 def prepare(atlas, directory, data, docs):
     binding, checked, _ = _ranking_sources(atlas, directory, data, False, False)
     pointers = _embedding_pointers(binding)
@@ -135,12 +156,15 @@ def prepare(atlas, directory, data, docs):
 class SourceMap:
     """Bind to a complete snapshot. Rebuild after edits. Output is opening spans only."""
 
+    live = False
+
     def __init__(self, prepared, mode="bits"):
         self._binding, self.pointers, rows, links = prepared
         self._binding.validate()
-        self.center = rows.mean(0)
-        x = unit(rows - self.center)
-        if mode == "bits":
+        self.live = mode == "live"
+        self.center = np.zeros(rows.shape[1], dtype=np.float32) if self.live else rows.mean(0)
+        x = rows if self.live else unit(rows - self.center)
+        if mode in ("bits", "live"):
             self.table = BinaryRows(x)
         elif mode == "float":
             self.table = x
@@ -165,7 +189,8 @@ class SourceMap:
         if not isinstance(self.table, BinaryRows):
             raise ValueError("only binary source maps support export")
         links = self.mentions.links
-        blob = b"atlas-source-bits-v1\0" + b"".join(
+        header = b"atlas-source-live-v1\0" if self.live else b"atlas-source-bits-v1\0"
+        blob = header + b"".join(
             a.astype(dtype, copy=False).tobytes() for a, dtype in (
                 (self.center, "<f4"), (self.table.signs, "<f4"), (self.table.codes, "u1"),
                 (links.indptr, "<i4"), (links.indices, "<i4"), (links.data, "<f4")))
@@ -179,15 +204,16 @@ class SourceMap:
         from scipy.sparse import csr_matrix
 
         binding = _embedding_binding(atlas, directory)
-        header = b"atlas-source-bits-v1\0"
-        if (type(blob) is not bytes or not blob.startswith(header)
+        headers = (b"atlas-source-bits-v1\0", b"atlas-source-live-v1\0")
+        if (type(blob) is not bytes or not blob.startswith(headers)
                 or _receipt(blob, binding.digest, runtime_sha256) != receipt):
             raise ValueError("source map receipt mismatch")
         obj = cls.__new__(cls)
+        obj.live = blob.startswith(headers[1])
         obj._binding = binding
         obj.pointers = tuple(p for p in _embedding_pointers(binding) if p.byte_start == 0)
         n = len(obj.pointers)
-        offset = len(header)
+        offset = len(headers[int(obj.live)])
 
         def take(dtype, count):
             nonlocal offset
@@ -196,6 +222,8 @@ class SourceMap:
             return arr
 
         obj.center = take("<f4", 4096)
+        if obj.live and obj.center.any():
+            raise ValueError("expected an uncentered live map")
         obj.table = BinaryRows.__new__(BinaryRows)
         obj.table.signs = take("<f4", 4096)
         obj.table.codes = take("u1", n * 512).reshape(n, 512)

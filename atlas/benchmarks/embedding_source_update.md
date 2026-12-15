@@ -67,6 +67,42 @@ All 861 and then 1,021 directed links and weights matched full scans. All
 480 final question read intervals matched the earlier fixed-center run.
 Timings are single-run observations with concurrent workstation activity.
 
+## Editing original sources
+
+Build with `SourceMap(prepare(atlas, directory, data, docs), mode="live")`
+when source replacement or withdrawal must work on any nonempty snapshot
+without a global refit. Use the same writer and delta calls above. Live
+mode quantizes each normalized source vector without subtracting a shared
+center. The sparse links are still corpus-wide. The new export header
+preserves this choice through restart. Existing centered artifacts retain
+their original behavior. Converting them requires a fresh live build.
+
+In the combined public TRAIN corpus, sort the source IDs, replace the
+first document with the third document's bytes, and withdraw the second.
+Then revert both changes. This deliberately introduces and resolves a
+duplicate title. Each step reused 5,292 rows. The two updates requested
+one and three cached 8B span vectors respectively. Both serialized maps
+matched independent live builds byte for byte. The revert recovered the
+original binary blob. No retrieval quality during the temporary edit was
+measured. The measurements below follow the revert and restart.
+
+| Mode | 2Wiki sentences /400 | MuSiQue paragraphs /80 | Float discoveries retained |
+|---|---:|---:|---:|
+| Default centered binary | 317 | 52 | 61/61 and 24/25 |
+| Live binary | 315 | 50 | 60/61 and 23/25 |
+| Live with estimated query offset | 314 | 47 | 60/61 and 22/25 |
+
+The experimental offset used the inverse rotation of the signed column
+means scaled by sqrt(pi / (2 * 4096)). This approximation did not justify
+its added state. The live reader gained nine complete questions and lost
+eleven against centered binary on 2Wiki, and gained one and lost three on
+MuSiQue. Against the fixed lexical baseline below it gained 75 and lost
+37 on 2Wiki, gained 17 and lost five on MuSiQue. The live map spent
+3,040 calls / 1,016,183 bytes and 565 calls / 225,399 bytes respectively.
+Its serving arrays use the same 2,772,644 bytes as centered binary.
+Use the default for read-mostly corpora. These comparisons use the same
+previously examined development questions, not a new evaluation set.
+
 ## Measured additions
 
 On the existing public TRAIN replay, start with the pooled 3,200 sources,
