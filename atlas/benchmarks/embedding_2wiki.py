@@ -106,6 +106,11 @@ def pair_transfer(path, musique_train):
     return _training_panels(path, musique_train, (160,))[0]
 
 
+def selective_panel(path, musique_train):
+    """Fourth consecutive group for the fixed-budget harness comparison."""
+    return _training_panels(path, musique_train, (240,))[0]
+
+
 def _training_panels(path, musique_train, offsets):
     with path.open("rb") as source:
         if file_digest(source, "sha256").hexdigest() != TRAIN:
