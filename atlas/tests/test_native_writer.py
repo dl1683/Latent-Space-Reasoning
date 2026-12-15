@@ -159,6 +159,58 @@ class NativeWriterTests(unittest.TestCase):
     def test_feedback_diagnostics_preserve_all_four_pooled_arms(self):
         self._check_foreign_replay(False, trained_off=SimpleNamespace(training=False), diagnostics=True)
 
+    def test_weighted_replay_pairs_verified_reads_and_charges_both_rankings(self):
+        from contextlib import nullcontext
+        from atlas.benchmarks import native_session as session, native_musique_navigation as replay
+
+        data = {str(i): f"harbor terminal {i:02d}".encode() for i in range(20)}
+        atlas = replay.Atlas()
+        atlas.maintain(add_or_edit_sources=list(data.items()))
+        index = replay.NavigationIndex(replay.FollowIndex(tuple(atlas.snapshot.pointers), data))
+        row = index.shortlist("harbor", 16384, "two_pass", False, max_opens=16)
+        seed = row[0]
+        missing = next(p for p in index.pointers if p not in row)
+        panel = data, [("harbor", {seed.source_id, missing.source_id})], set()
+        harness = object.__new__(session.NativeSession)
+        harness._gated = object()
+        harness.invalidate = Mock()
+        calls = []
+
+        def capture(gated, *, gate_weighted):
+            return nullcontext([torch.arange(32).float().roll(int(gate_weighted))])
+
+        def rank(prompt, *, cost, refractory_bias=None, **kwargs):
+            calls.append(prompt)
+            cost.update(prompt_tokens=len(prompt), feedback_positions=2)
+            if refractory_bias is not None and refractory_bias[0] < 0:
+                return (missing,)
+            return (seed,)
+
+        harness._rank = rank
+        with patch.object(replay, "_panel", return_value=panel), \
+                patch.object(replay, "_measure_load", return_value=("v", dict(resident_prefix_bytes=0))), \
+                patch("atlas.gated_reader.capture_memory_attention_mass", capture):
+            result = replay.run(None, session=harness, follow=True, refractory_gamma=2.)
+            self.assertEqual(calls, ["harbor", replay.follow_prompt("harbor", data[seed.source_id])] * 4)
+            meters = result["reader_cost"]["ranks"]
+            self.assertEqual(sum(m["calls"] for m in meters.values()), 8)
+            self.assertEqual(meters["read_weighted"]["prompt_tokens"], len(calls[1]))
+            for suffix in ("", "_reserved"):
+                arm = result["arms"]["read_weighted" + suffix]
+                for ref in ("read_uniform", "read_matched"):
+                    self.assertEqual(arm[ref + suffix + "_wins_losses"], [1, 0])
+            self.assertEqual(result["arms"]["read_weighted_reserved"]["opens"], 16)
+            self.assertEqual(result["reserved_by_seed"]["read_weighted_reserved"]
+                             ["read_uniform_reserved"]["support_seed"]["wins"], 1)
+            same = replay.run(None, session=harness, follow=True, refractory_gamma=0.)
+            self.assertEqual(same["arms"]["read_weighted"]["read_matched_wins_losses"], [0, 0])
+            with patch.object(harness, "_rank_with_followup", return_value=((missing,), None)), \
+                    self.assertRaisesRegex(RuntimeError, "initial ranking"):
+                replay.run(None, session=harness, follow=True, refractory_gamma=2.)
+            with patch.object(harness, "_rank_with_followup", return_value=((seed,), lambda _: (missing,))), \
+                    self.assertRaisesRegex(RuntimeError, "zero bias"):
+                replay.run(None, session=harness, follow=True, refractory_gamma=0.)
+
     def _check_foreign_replay(self, packed, trained_off=None, diagnostics=False):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
         from atlas.benchmarks.native_value_index import ValueIndex

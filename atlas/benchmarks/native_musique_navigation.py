@@ -564,14 +564,22 @@ def _reach(paths, index, cases):
     return pools
 
 
+def _follow_refs(arm):
+    suffix = "_reserved" if arm.endswith("_reserved") else ""
+    return {
+        "read_uniform": ("read_matched" + suffix,),
+        "read_weighted": ("read_matched" + suffix, "read_uniform" + suffix),
+    }.get(arm.removesuffix("_reserved"), ())
+
+
 def _seed_comparisons(groups, successes, disjoint_hits, disjoint):
     """Pair questions within the common seed strata, and passages by source within question."""
     reports = {}
     baseline = "oracle_expanded" if "oracle_expanded" in successes else "two_pass"
-    for arm in ("read_bm25_reserved", "read_matched_reserved"):
+    for arm in ("read_bm25_reserved", "read_matched_reserved", "read_uniform_reserved", "read_weighted_reserved"):
         if arm not in successes:
             continue
-        refs = [baseline, arm.replace("read_", "seed_")]
+        refs = [baseline, *(_follow_refs(arm) or (arm.replace("read_", "seed_"),))]
         if arm == "read_matched_reserved":
             refs.extend(("read_bm25_reserved", "read_off_reserved", "read_foreign_reserved",
                          "read_trained_off_reserved"))
@@ -720,7 +728,7 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         stats[arm] = dict(counts)
         successes[arm] = np.array(full)
     for arm, full in successes.items():
-        for ref in ("bm25", "local", "local_linked", "paired", "two_pass", "atlas",
+        for ref in (*_follow_refs(arm), "bm25", "local", "local_linked", "paired", "two_pass", "atlas",
                     "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
                     "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
                     "read_bm25", "read_off", "read_foreign",
@@ -792,8 +800,41 @@ def _measure_load(session, load):
                          value_index_bytes=index.rows.nbytes + index.center.nbytes if index else 0)
 
 
+def _refractory_pair(session, version, question, gamma, initial, ordinary, paths, index, seed,
+                     costs, results, record_reserved, baseline):
+    """Replay each strategy independently. Reject any first-pass drift."""
+    fork = costs["loads"]["target"]["resident_prefix_bytes"]
+
+    def charge(meter, start, row):
+        meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000, abstentions=int(not row),
+                     prefix_fork_bytes=fork)
+
+    for name in ("uniform", "weighted"):
+        label = "read_" + name
+        first = costs["ranks"].setdefault(name, Counter())
+        second = costs["ranks"].setdefault(label, Counter(calls=0))
+        start = perf_counter()
+        hits, again = session._rank_with_followup(question, version, gamma, 16, name == "weighted", first, second)
+        charge(first, start, hits)
+        if tuple(hits) != initial:
+            raise RuntimeError("refractory capture changed initial ranking")
+
+        def follow_rank(prompt):
+            start = perf_counter()
+            row = again(prompt)
+            charge(second, start, row)
+            return row
+
+        captured = []
+        results.setdefault(label, []).append(
+            _follow(paths, index, seed, question, follow_rank, condition=True, capture=captured))
+        if gamma == 0 and captured != ordinary:
+            raise RuntimeError("zero bias changed follow-up ranking")
+        record_reserved(label + "_reserved", baseline, captured)
+
+
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
-        trained_off=None, development=False, step_diagnostics=False):
+        trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -837,6 +878,11 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     candidates drive reads. paired_feedback compares those same questions
     against all available controls, separating split evidence from complete
     lists. Additional scoring time is charged to each rank.
+    With blind follow=True, refractory_gamma adds independent uniform and
+    gate-weighted attention replays against ordinary matched follow-up.
+    Each repeats the first ranking and the verified seed at the same caps.
+    Gamma zero requires exact follow-up parity. Step diagnostics still
+    describe only the original arms.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -847,9 +893,13 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
         raise ValueError("foreign control requires a dedicated recurrent session without reuse")
     arms = ["off", "matched"] + (["foreign"] if foreign else [])
-    if step_diagnostics or trained_off is not None:
+    if step_diagnostics or trained_off is not None or refractory_gamma is not None:
         from atlas.benchmarks.native_session import NativeSession
 
+    if refractory_gamma is not None and (
+            not follow or oracle or not isinstance(session, NativeSession) or
+            type(refractory_gamma) not in (int, float) or not np.isfinite(refractory_gamma) or refractory_gamma < 0):
+        raise ValueError("expected finite nonnegative refractory gamma and blind native follow-up")
     if type(step_diagnostics) is not bool or (step_diagnostics and (
             not reach or oracle or not isinstance(session, NativeSession))):
         raise ValueError("step diagnostics require blind reach with a native reader")
@@ -867,6 +917,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         options["seed_distractors"] = []
     data, cases, changed = _panel(path, panel, title_last, **options)
     metadata = {"split": "source_disjoint_development"} if development else {}
+    if refractory_gamma is not None:
+        metadata["refractory_gamma"] = refractory_gamma
     atlas = Atlas()
     with TemporaryDirectory() as folder, ExitStack() as cleanup:
         paths = {name: Path(folder) / name for name in data}
@@ -996,6 +1048,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                         record_reserved("seed_" + arm + "_reserved", reserve_base,
                                         external[arm] if seed is not None else ())
                         record_reserved("read_" + arm + "_reserved", reserve_base, captured)
+                        if arm == "matched" and refractory_gamma is not None:
+                            _refractory_pair(session, version, q, refractory_gamma, external[arm], captured,
+                                             paths, index, seed, costs, results, record_reserved, reserve_base)
                 for baseline in arms:
                     if baseline == "matched":
                         continue

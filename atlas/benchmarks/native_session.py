@@ -414,12 +414,17 @@ class NativeSession:
         first-pass attention and null-slot configuration unchanged.
         Release the callback after the task.
         """
+        return self._rank_with_followup(question, version, gamma, k, gate_weighted)
+
+    @torch.no_grad()
+    def _rank_with_followup(self, question, version, gamma, k, gate_weighted, first_cost=None, next_cost=None):
+        """Let offline replays meter both calls without exposing the private bias."""
         from atlas.gated_reader import capture_memory_attention_mass, compute_refractory_bias
 
         # Stage locally until the complete ranking passes both publication
         # checks. A failed rank must not leak partial per-layer measurements.
         with capture_memory_attention_mass(self._gated, gate_weighted=gate_weighted) as masses:
-            pointers = self.rank(question, version=version, k=k)
+            pointers = self._rank(question, version=version, k=k, use_slots=True, cost=first_cost)
         if not masses and self._gated.gates_all_zero():
             # The no-grad reader skips memory entirely when all gates are
             # closed. Preserve gamma validation and the mask-free path.
@@ -427,7 +432,7 @@ class NativeSession:
         bias = compute_refractory_bias(masses, gamma)
 
         def again(text):
-            return self._rank(text, version=version, k=k, use_slots=True, refractory_bias=bias)
+            return self._rank(text, version=version, k=k, use_slots=True, refractory_bias=bias, cost=next_cost)
 
         return pointers, again
 
