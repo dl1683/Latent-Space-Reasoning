@@ -902,6 +902,80 @@ completed 466 prose and 151 code questions on these panels. Keep the
 original question available and treat hints as optional planner input.
 The experiment does not support automatic expansion or a domain switch.
 
+## Inspect the corpus without supplying topics
+
+Build [Regions](embedding_regions.py) once after creating or restoring
+the binary source map and its LocalSearch companion. No question, labels,
+file categories or predefined topic prompts enter the fit.
+
+```python
+from atlas.benchmarks.embedding_associations import Associations
+from atlas.benchmarks.embedding_regions import Regions
+
+regions = Regions(bank, Associations(bank, search), depth=5)
+overview = regions.describe(examples=2)
+vector = encode_query(question)
+focus = regions.describe(vector, limit=4, examples=1)
+if focus["regions"]:
+    region = focus["regions"][0]["region"]
+    nearby = regions.members(region)
+    examples = regions.read(region, OpenLedger(paths, 2, 1536))
+shortlist = regions.rank(vector, visit=8, limit=16)
+```
+
+Each balanced split starts from the code least aligned with the mean
+and its least similar peer. Six iterations bisect at the median projection
+on the difference of group means. At depth five each source belongs to
+one of 32 leaves. Each leaf stores its normalized mean sign vector and
+source indices ordered by centrality. Its six cues rank shared terms by
+(observed sources − expected sources) / sqrt(1 + expected sources), with
+expectation from the global source frequency. Cues need two sources.
+They are descriptive and can mix unrelated subjects. The eight-leaf fit
+included music (album, single, band, song) and programming (def, return,
+refer, self). Balance can split one topic across multiple regions.
+
+The overview and query focus are private JSON-ready objects. Examples
+represent the region, even when a query selected it. Only the optional
+read verifies source bytes. Region IDs are local to this fit. Rebuild
+after edits. Query routing scores leaf centers only, using the same
+rotated unit query as the map. Full ties give an empty focus. The
+optional shortlist scans just the selected code rows, falling back to
+all rows on full ties. It uses stable source order for equal scores.
+It does not apply heading links or lexical fusion.
+
+### What a regional scan misses
+
+Use [evaluate](embedding_region_audit.py) on the mixed 6606-source TRAIN
+snapshot with cached Qwen3-VL-Embedding-8B vectors. Pass each question
+group separately with aligned vectors and labels, `visit=4` or `visit=8`
+and `limit=16`. Changed supports count as misses. Wrong rotates question
+orders halfway within each group. Any and all measure whether selected
+regions contain at least one or all required source IDs. The last two
+columns require all source IDs among the highest-scoring 16 openings.
+These are membership checks before any source reads.
+
+| Group | Regions /32 | Any | All | All, wrong | Routed top 16 | Full top 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prose /560 | 4 | 544 | 369 | 31 | 290 | 403 |
+| Prose /560 | 8 | 555 | 483 | 114 | 361 | 403 |
+| No direct links /380 | 8 | 379 | 334 | 65 | 315 | 354 |
+| MuSiQue /80 | 8 | 79 | 65 | 14 | 54 | 64 |
+| CosQA /160 | 4 | 158 | 158 | 158 | 156 | 156 |
+
+For prose, eight regions scored 1652 sources on average and retained
+8400 of 8960 full top-16 slots. First choice matched for 545 questions.
+Routed won one and lost 43 complete shortlists versus full. Four regions
+won two and lost 115. Even a wrong code question finds the programming
+regions, so membership alone gives no evidence of code-specific relevance.
+
+In one local CPU replay with cached vectors, median prose ranking time
+was 8.15 ms for eight regions vs 17.54 ms full. This excludes encoding
+and file reads. The 32-region fit took 1.40 seconds with the term index
+already built. Extra numeric storage was 550712 bytes, excluding Python
+objects, cues, existing indexes and transient unpacked rows. Prefer
+the overview for planning. Hard filtering can hide required sources,
+especially when the question spans multiple regions.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each
