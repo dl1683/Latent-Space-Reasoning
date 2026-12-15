@@ -250,7 +250,11 @@ class NativeWriterTests(unittest.TestCase):
             seen.append((table, memory, ids))
             return tuple(p for p in table.pointers if p.source_id == "a") if memory is matched else ()
 
-        def readout(*args, step_diagnostics=False, pause=False):
+        def readout(*args, step_diagnostics=False, pause=False, joint_index=None):
+            if joint_index is not None:
+                self.assertIs(joint_index.center, args[0].center)
+                pooled = rank(*args)
+                return dict(pointers=pooled, joint=dict(pointers=pooled, table_bytes=joint_index.rows.nbytes))
             if pause:
                 self.assertIsNone(args[-2])
                 result = rank(*args)
@@ -266,8 +270,13 @@ class NativeWriterTests(unittest.TestCase):
                 patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
             report = replay.run(None, session=harness, foreign=True, follow=True, reach=True,
                                 development=adaptive, latent_follow=adaptive, prefix_diagnostics=adaptive,
+                                phrase_graph=adaptive, joint_values=adaptive, short_budget_replay=adaptive,
                                 trained_off=trained_off, step_diagnostics=diagnostics, include_pause=pause)
         if adaptive:
+            short = report["short_budget_replay"]["arms"]
+            self.assertEqual(short["joint_matched"]["joint_off_wins_losses"], [1, 0])
+            self.assertEqual(short["joint_matched_two_pass"]["matched_two_pass_wins_losses"], [0, 0])
+            self.assertEqual(report["arms"]["joint_direct_off_reserved"]["phrase_reserved_wins_losses"], [0, 0])
             # Only matched supplied a first hit. All shared arms must abstain.
             ranks = report["reader_cost"]["ranks"]
             self.assertEqual(ranks["adaptive_matched"]["calls"], 1)
@@ -1984,7 +1993,7 @@ class NativeWriterTests(unittest.TestCase):
 
             self.gated.trunk_forward.side_effect = forward
             with patch.object(session, "write_world", return_value=torch.ones(1, 32, 512)):
-                version = harness.load_atlas(atlas, directory, data, enable_ranking=True)
+                version = harness.load_atlas(atlas, directory, data, enable_ranking=True, enable_joint=True)
             before = values.clone()
             for enabled, expected in ((True, "a"), (False, "b")):
                 ranked = harness.rank("Which season?", version=version, k=1, use_slots=enabled)
@@ -1994,6 +2003,11 @@ class NativeWriterTests(unittest.TestCase):
             reader.model.lm_head.assert_not_called()
             self.assertEqual(params.transition.call_count, 4)
             self.assertEqual(self.gated.trunk_forward.call_count, 6)
+            pair = harness.lookup("Which season?", version=version, k=1, joint=True)
+            self.assertEqual(pair["joint"]["pointers"], pair["pointers"])
+            self.assertEqual(pair["joint"]["table_bytes"], 2 * 1024 * 4)
+            self.assertEqual(self.gated.trunk_forward.call_count, 9)
+            reader._prefill_cpu_ids.assert_called_once()
             self._check_joint_mcp(harness, atlas, directory, version, "a")
             # Cross-check the offline controls against the live ranking path
             # using the actual index and the same recording trunk.

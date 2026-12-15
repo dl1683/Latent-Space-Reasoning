@@ -220,6 +220,32 @@ class ValueIndex:
         result.pointers, result.rows, result.center = tuple(pointers), rows, center
         return result
 
+    @torch.no_grad()
+    def joint(self, graph):
+        """Compile one-hop incoming context into a second table before queries.
+
+        Each destination receives a weighted mean of its cross-source
+        predecessors. Cap the incoming mass at one so a weak edge cannot
+        dominate an isolated span. Retain the original query center.
+        Uncovered spans have no vector and cannot transmit context.
+        """
+        import numpy as np
+
+        if len(self._positions) != len(self.pointers):
+            raise ValueError("duplicate pointers in evidence index")
+        positions = {p: i for i, p in enumerate(graph.index.pointers)}
+        if not self._positions.keys() <= positions.keys():
+            raise ValueError("phrase graph does not cover the indexed pointers")
+        order = [positions[p] for p in self.pointers]
+        incoming = graph.links[order][:, order].T.tocsr()
+        mass = np.maximum(1., incoming.sum(axis=1).A1)
+        incoming = incoming.multiply((.5 / mass)[:, None]).tocsr().astype(np.float32)
+        # Keep sparse work on CPU, bounded by the retained graph and one
+        # auxiliary table. No donor forward or corpus-wide dense adjacency.
+        context = torch.from_numpy(incoming @ self.rows.cpu().numpy()).to(self.rows.device)
+        rows = normalize(context.add_(self.rows), dim=1)
+        return ValueIndex.from_centered(self.pointers, rows, self.center)
+
     def rank(self, reader, gated, bank, memory, ids, transition, k):
         return self.readout(reader, gated, bank, memory, ids, transition, k)["pointers"]
 
@@ -239,12 +265,19 @@ class ValueIndex:
         cache, length = self._forward(reader, gated, None, memory, ids, transition)
         return tuple(table.score(cache, reader.n_layers, length, k)[0] for table in (self, other))
 
-    def readout(self, reader, gated, bank, memory, ids, transition, k, *, step_diagnostics=False, pause=False):
+    def readout(self, reader, gated, bank, memory, ids, transition, k, *, step_diagnostics=False, pause=False,
+                joint_index=None):
         """For the pause control repeat the last prompt embedding at both private positions."""
         cache, length = self._forward(reader, gated, bank, memory, ids, transition, pause=pause)
         start = perf_counter()
         pointers, scores = self.score(cache, reader.n_layers, length, k)
         result = dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers))
+        if joint_index is not None:
+            if joint_index.center is not self.center or joint_index.pointers != self.pointers:
+                raise ValueError("joint readout requires the same value table origin")
+            joint, similarities = joint_index.score(cache, reader.n_layers, length, k)
+            result["joint"] = dict(pointers=joint, pointer_scores=similarities,
+                                   table_bytes=joint_index.rows.nbytes)
         if step_diagnostics:
             result["feedback_step_rankings"] = tuple(
                 dict(pointers=p, pointer_scores=s) for p, s in self.score_steps(cache, reader.n_layers, length, k))

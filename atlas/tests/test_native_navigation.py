@@ -8,6 +8,25 @@ from atlas.benchmarks.native_session import bind_navigation
 from atlas.engine import Atlas
 
 
+def test_joint_values_receive_incoming_context_in_pointer_order():
+    from types import SimpleNamespace
+    import torch
+    from scipy.sparse import csr_matrix
+    from atlas.benchmarks.native_value_index import ValueIndex
+
+    index = SimpleNamespace(pointers=("a", "b", "c", "d"))
+    # b and d point at a, but d has no covered vector. c is isolated.
+    graph = SimpleNamespace(index=index, links=csr_matrix(([.8, .2], ([1, 3], [0, 0])), shape=(4, 4)))
+    rows = torch.eye(3)
+    table = ValueIndex.from_centered(("b", "c", "a"), rows, torch.zeros(3))
+    joint = table.joint(graph)
+    assert joint.center is table.center
+    assert torch.equal(rows, torch.eye(3)) and torch.equal(joint.rows[:2], rows[:2])
+    assert torch.allclose(joint.rows[2], torch.nn.functional.normalize(rows[2] + .4 * rows[0], dim=0))
+    with pytest.raises(ValueError, match="cover"):
+        ValueIndex.from_centered(("b", "c", "other"), rows, table.center).joint(graph)
+
+
 def test_phrase_graph_routes_from_fifth_seed_within_original_budget(tmp_path, monkeypatch):
     from atlas.benchmarks import native_musique_navigation as replay
 

@@ -109,6 +109,7 @@ class _Binding(NamedTuple):
     digest: str
     follow_index: object | None = None
     value_index: object | None = None
+    joint_index: object | None = None
 
     def validate(self):
         from atlas.snapshot import _disk_manifest_token
@@ -445,11 +446,25 @@ class NativeSession:
                             receipt_path=receipt_path, run_id=run_id, max_per_source=0 if rank_pointers else 1)
 
     def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
-                   enable_follow: bool = False, enable_ranking: bool = False) -> str:
-        """Compile verified sources once and return the version for refinement or binding."""
-        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow)
+                   enable_follow: bool = False, enable_ranking: bool = False, enable_joint: bool = False) -> str:
+        """Compile verified sources once and return the version for refinement or binding.
+
+        enable_joint adds a phrase-linked value table for paired lookup.
+        It is rebuilt at load and is not included in checkpoint exports.
+        """
+        if type(enable_joint) is not bool or (enable_joint and not enable_ranking):
+            raise ValueError("joint embeddings require enable_ranking=True")
+        binding, checked = _verified_sources(atlas, index_dir, sources, enable_follow or enable_joint)
+        graph = None
+        if enable_joint:
+            from atlas.benchmarks.native_follow import NavigationIndex, PhraseGraph
+
+            graph = PhraseGraph(NavigationIndex(binding.follow_index), checked)
+            if not enable_follow:
+                binding = binding._replace(follow_index=None)
         documents = [data.decode("utf-8") for data in checked.values()]
-        return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None)
+        return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None,
+                          joint_graph=graph)
 
     @torch.no_grad()
     def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True):
@@ -470,7 +485,7 @@ class NativeSession:
         return self._rank(question, version=version, k=k, use_slots=use_slots)
 
     def lookup(self, question: str, *, version: str, k: int = 16, use_slots: bool = True,
-               step_diagnostics: bool = False) -> dict:
+               step_diagnostics: bool = False, joint: bool = False) -> dict:
         """Return ranked pointers, cosine scores and costs without generating text.
 
         Requires load_atlas(..., enable_ranking=True). A flat score vector
@@ -480,10 +495,12 @@ class NativeSession:
         without altering the pooled ranking or invoking another model forward.
         These are descriptive views of the same query, not extra read budgets or
         evidence that either transition is necessary. use_slots=False keeps the
-        same corpus table and withholds global slots.
+        same corpus table and withholds global slots. With enable_joint=True
+        at load, joint=True returns an additional result under "joint" using
+        the same private query against cross-source contextualized rows.
         """
         return self._rank(question, version=version, k=k, use_slots=use_slots, details=True,
-                          step_diagnostics=step_diagnostics)
+                          step_diagnostics=step_diagnostics, joint=joint)
 
     @torch.no_grad()
     def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16,
@@ -528,8 +545,10 @@ class NativeSession:
 
     @torch.no_grad()
     def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
-              details=False, trained_off=None, step_diagnostics=False, pause=False):
+              details=False, trained_off=None, step_diagnostics=False, pause=False, joint=False):
         """Only offline paired replays may substitute a private control session."""
+        if type(joint) is not bool or (joint and not details):
+            raise ValueError("joint ranking requires detailed lookup")
         if type(step_diagnostics) is not bool or (step_diagnostics and not details):
             raise ValueError("step diagnostics require detailed lookup")
         if type(pause) is not bool or (pause and (trained_off is not None or refractory_bias is not None)):
@@ -584,6 +603,10 @@ class NativeSession:
                     memory = self._gated.prepare_memory(biased)
             lookup = binding.value_index.readout if details or pause else binding.value_index.rank
             diagnostic = {"step_diagnostics": True} if step_diagnostics else {}
+            if joint:
+                if binding.joint_index is None:
+                    raise ValueError("load_atlas with enable_joint=True is required")
+                diagnostic["joint_index"] = binding.joint_index
             transition = self._params.transition if trained_off is None else trained_off
             if pause:
                 transition = None
@@ -889,7 +912,7 @@ class NativeSession:
                           ranking_names=tuple(checked), restore=(blob, receipt, runtime_sha256))
 
     @torch.no_grad()
-    def _load(self, documents, binding, *, ranking_names=None, restore=None):
+    def _load(self, documents, binding, *, ranking_names=None, restore=None, joint_graph=None):
         old = self._worlds.head()
         if restore is not None and old.payload is not None:
             raise RuntimeError("concurrent corpus replacement")
@@ -1031,7 +1054,9 @@ class NativeSession:
                 raise RuntimeError("writer changed during compilation")
             memory = self._gated.prepare_memory(LatentMemoryInput(global_slots=slots))
             if builder is not None:
-                binding = binding._replace(value_index=builder.finish())
+                table = builder.finish()
+                binding = binding._replace(value_index=table,
+                                           joint_index=table.joint(joint_graph) if joint_graph is not None else None)
             retained = sum(t.nbytes for _, t in checkpoints) + sum(w.sums.nbytes for w in value_windows)
             cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1], retained, serialization_ms,
                                 skipped_docs, tuple(packed_lengths), tail.size, replayed)

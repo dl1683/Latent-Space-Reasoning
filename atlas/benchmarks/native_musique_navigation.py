@@ -484,6 +484,8 @@ def _prefix_completion(results, data, cases, changed):
     refs = {}
     for arm in costs:
         controls = ["two_pass"]
+        if arm.startswith("joint_"):
+            controls.extend((arm.removeprefix("joint_"), "phrase_reserved"))
         if arm.startswith(("adaptive_", "shared_")):
             controls.append(arm.split("_", 1)[1])
             controls.extend(_neighbor_refs(arm))
@@ -1009,7 +1011,9 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         gap_results[arm] = dict(complete=int((successes[arm] & gap).sum()),
                                 missing_only_disjoint=missing_only)
     for arm, full in successes.items():
-        for ref in (*_follow_refs(arm), "bm25", "local", "local_linked", "paired", "two_pass", "atlas",
+        joint_refs = (arm.removeprefix("joint_"), arm.replace("matched", "off"),
+                      arm.replace("matched", "foreign")) if arm.startswith("joint_") else ()
+        for ref in (*joint_refs, *_follow_refs(arm), "phrase_reserved", "bm25", "local", "local_linked", "paired", "two_pass", "atlas",
                     "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
                     "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
                     "read_bm25", "read_off", "read_foreign",
@@ -1151,7 +1155,8 @@ def _refractory_pair(session, version, question, gamma, initial, ordinary, paths
 
 def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=False, follow=False, reach=False,
         trained_off=None, development=False, step_diagnostics=False, refractory_gamma=None, include_pause=False,
-        prefix_diagnostics=False, latent_follow=False, phrase_graph=False, short_budget_replay=False):
+        prefix_diagnostics=False, latent_follow=False, phrase_graph=False, short_budget_replay=False,
+        joint_values=False):
     """Optionally pass a dedicated, admitted NativeSession without prefix reuse.
 
     Its corpus is replaced once and invalidated on exit. Each question gets
@@ -1237,6 +1242,9 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     not measure this intervention. Reuse the initial rank for all external
     arms, charge fresh verified opens, and report them separately. This does
     not rerun conditioned readers or the twelve-open phrase reservation.
+    joint_values=True with phrase_graph=True scores the same private queries
+    against both the original and phrase-linked span vectors. Reuse paired
+    rankings for direct, two-pass and reserved reads without another forward.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and
@@ -1250,6 +1258,12 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
         raise ValueError("prefix diagnostics require blind source-disjoint development")
     if type(short_budget_replay) is not bool or (short_budget_replay and (not development or oracle)):
         raise ValueError("short budget replay requires blind source-disjoint development")
+    if type(joint_values) is not bool:
+        raise ValueError("expected boolean joint_values")
+    if joint_values:
+        from atlas.benchmarks.native_session import NativeSession
+        if not (phrase_graph and isinstance(session, NativeSession)):
+            raise ValueError("joint values require a native session and the phrase graph")
     if type(phrase_graph) is not bool or (phrase_graph and (not development or oracle)):
         raise ValueError("phrase graph requires blind source-disjoint development")
     if foreign and (session is None or session._slot_only_limit is None or session._reuse):
@@ -1329,6 +1343,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                 _, costs["loads"]["foreign"] = _measure_load(control, lambda: control.load(documents))
                 del pool, documents
             def load_target():
+                if joint_values:
+                    return session.load_atlas(atlas, directory, data, enable_ranking=True, enable_joint=True)
                 return session.load_atlas(atlas, directory, data, enable_ranking=True)
 
             if measured:
@@ -1396,21 +1412,29 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
                         meter = costs["ranks"].setdefault(label, Counter())
                         start = perf_counter()
                         state = arm.removesuffix("_pause")
+                        paired_joint = joint_values and not after_read and not policy
                         ranked = session._rank(prompt, version=version, k=16, use_slots=state in ("matched", "foreign"),
                                                control=control if state == "foreign" else None, cost=meter,
                                                pause=arm.endswith("_pause"),
                                                trained_off=trained_off if arm == "trained_off" else None,
-                                               details=step_diagnostics, step_diagnostics=step_diagnostics)
+                                               details=step_diagnostics or paired_joint, step_diagnostics=step_diagnostics,
+                                               joint=paired_joint)
+                        pointers = ranked["pointers"] if step_diagnostics or paired_joint else ranked
                         if step_diagnostics:
-                            pointers = ranked["pointers"]
                             first, second = ranked["feedback_step_rankings"]
                             feedback.setdefault(label, {})[case] = (
                                 set(first["pointers"]), set(second["pointers"]), set(pointers))
-                        else:
-                            pointers = ranked
                         meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000,
                                      abstentions=int(not pointers),
                                      prefix_fork_bytes=costs["loads"]["target"]["resident_prefix_bytes"])
+                        if paired_joint:
+                            other = ranked["joint"]["pointers"]
+                            external["joint_" + arm] = other
+                            metadata["joint_table_bytes"] = ranked["joint"]["table_bytes"]
+                            direct = index.shortlist(None, 16384, None, False, ranked=other, max_opens=16)
+                            results.setdefault("joint_" + arm, []).append(_read(paths, direct))
+                            record_reserved("direct_" + arm + "_reserved", two_pass, pointers)
+                            record_reserved("joint_direct_" + arm + "_reserved", two_pass, other)
                         return pointers
 
                     ranked = rank(q)
