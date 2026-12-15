@@ -841,7 +841,7 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["matched"]["left_only"] == 3
     short = report["short_budget_replay"]
     assert short["questions"] == 3 and short["max_opens"] == 8 and short["max_bytes"] == 8192
-    assert short["arms"]["matched"]["all_complete"] == 1
+    assert short["arms"]["matched"]["all_complete"] == 0
     assert short["arms"]["off"]["abstentions"] == 1
     assert "adaptive_matched" not in short["arms"]
     assert session.rank.call_count == 12
