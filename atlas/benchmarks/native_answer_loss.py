@@ -515,13 +515,32 @@ def _pointer_cases(reader, questions, max_total_tokens):
     return cases
 
 
-def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit):
-    """Factor a two-by-two training intervention into a shared writer graph."""
+def _check_binding_targets(targets, rows, cols):
+    """Each endpoint alone must give the same uniform distribution over answers."""
+    from collections import Counter
+
+    for cells in zip(*targets, strict=True):
+        pool = cells[0][0] | cells[0][1]
+        choices = {pos for pos, _ in cells}
+        if (len(choices) < 2 or any(pos | neg != pool for pos, neg in cells)
+                or any(a < b for a in choices for b in choices)):
+            raise ValueError("expected crossed evidence targets with the same judged pool")
+        lines = [cells[i * cols:(i + 1) * cols] for i in range(rows)]
+        for line in (*lines, *zip(*lines, strict=True)):
+            counts = Counter(pos for pos, _ in line)
+            if counts.keys() != choices or len(set(counts.values())) != 1:
+                raise ValueError("crossed evidence targets must balance within each row and column")
+
+
+def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit, grid):
+    """Share immutable prefill work across independent endpoint permutations."""
     from torch.utils.checkpoint import checkpoint
 
-    if (len(worlds) != 4 or reader.sink_prefix != CHAT_SINK_PREFIX
+    if (not isinstance(grid, tuple) or len(grid) != 2 or any(type(n) is not int or n < 2 for n in grid)
+            or len(worlds) != math.prod(grid) or reader.sink_prefix != CHAT_SINK_PREFIX
             or any(not isinstance(plan, EvidencePlan) for _, plan in worlds)):
-        raise ValueError("expected four chat worlds in 00, 01, 10, 11 order")
+        raise ValueError("expected a complete row-major grid of chat worlds")
+    rows, cols = grid
     if type(limit) is not int or limit < 1:
         raise ValueError("expected a positive context limit")
     base = worlds[0][1]
@@ -553,15 +572,13 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit):
               or windows[-1].shape != reference[-1].shape
               or any(not torch.equal(a, b) for a, b in zip(reference[1:-1], windows[1:-1]))):
             raise ValueError("interior tokens, alignment or layout changed")
-        for key, window in (((0, n // 2), windows[0]), ((1, n % 2), windows[-1])):
+        for key, window in (((0, n // cols), windows[0]), ((1, n % cols), windows[-1])):
             if not torch.equal(endpoints.setdefault(key, window), window):
                 raise ValueError("endpoint depends on the opposite intervention")
-    if any(torch.equal(endpoints[i, 0], endpoints[i, 1]) for i in range(2)):
-        raise ValueError("both endpoint interventions must change tokens")
-    for a, b, c, d in zip(*targets, strict=True):
-        if (a != d or b != c or (a[0] | a[1]) != (b[0] | b[1])
-                or not a[0] - b[0] or not b[0] - a[0]):
-            raise ValueError("expected crossed evidence targets with the same judged pool")
+    for side, size in enumerate(grid):
+        if len({endpoints[side, i].numpy().tobytes() for i in range(size)}) != size:
+            raise ValueError("each endpoint intervention must change tokens")
+    _check_binding_targets(targets, rows, cols)
 
     def write(window, seeds, *priors):
         bank = reader._prefill_cpu_ids(window)
@@ -578,18 +595,18 @@ def _binding_worlds(reader, gated, params, worlds, limit, corpus_limit):
     def fork(window, *priors):
         return checkpoint(write, window, params.seeds, *priors, use_reentrant=False)
 
-    states = [fork(endpoints[0, i], None)[0] for i in range(2)]
+    states = [fork(endpoints[0, i], None)[0] for i in range(rows)]
     builder = interior
     for window in reference[1:-1]:
         states = fork(window, *states)
     builder = None
     table = interior.finish()
-    columns = [fork(endpoints[1, j], *states) for j in range(2)]
-    roots = [columns[n % 2][n // 2] for n in range(4)]
+    columns = [fork(endpoints[1, j], *states) for j in range(cols)]
+    roots = [columns[j][i] for i in range(rows) for j in range(cols)]
     batches = [_PointerBatch(cases, tuple(table.supervise(pos, negatives=neg, temperature=base.temperature,
                                                           weight=base.weight) for pos, neg in labels))
                for labels in targets]
-    return batches, roots, 2 * len(reference) + 2
+    return batches, roots, rows * (len(reference) - 1 + cols)
 
 
 def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_total_tokens,
@@ -772,18 +789,21 @@ class MatchedWorldFit:
                                  pack_documents, evidence, max_grad_norm, pointer_only=True)
 
     def binding_step(self, worlds: Sequence[tuple[Sequence[str], EvidencePlan]], *,
-                     max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None) -> dict:
-        """Train on four authorized counterfactual corpora, never on crossover probes.
+                     max_total_tokens: int, max_corpus_tokens: int, max_grad_norm=None,
+                     grid: tuple[int, int] = (2, 2)) -> dict:
+        """Train on authorized counterfactual corpora, never on crossover probes.
 
-        Supply 00, 01, 10, 11 in order. The first and last windows vary
-        independently. Plans cover identical interior candidates only.
-        Questions and judged pools stay fixed. Required spans switch when
-        either endpoint changes and switch back when both change. The
-        prefix-free control sees identical inputs across all four versions.
+        Supply worlds in row-major order. Rows change the first window and
+        columns change the last. Hold prompts, interior candidates and judged
+        pools fixed. For each question all alternative required sets must be
+        equally frequent in each row and each column. The default gives the
+        binary crossover. For grid=(3, 6), rows can select one of three keys
+        and columns permute three destinations in all six possible ways.
+        The prefix-free control sees identical inputs across versions.
         """
         def prepare():
             batches, roots, writes = _binding_worlds(
-                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens)
+                self.reader, self.gated, self.params, worlds, max_total_tokens, max_corpus_tokens, grid)
             joint = partial(_backward_answers, self.reader, self.gated, batches, roots, self.params.transition)
             return batches, joint, writes
 

@@ -301,6 +301,65 @@ class NativeWriterTests(unittest.TestCase):
     def test_crossed_fit_requires_both_endpoints_and_shares_the_candidate_table(self):
         self._check_recurrent_fit(pointer_only=True, crossed=True)
 
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_three_way_bindings_hold_prompts_and_destination_table_fixed(self):
+        from itertools import permutations
+        from atlas.benchmarks.native_value_index import EvidencePlan
+        from atlas.engine import Atlas
+
+        reader, _ = self._recording_reader()
+        docs = {"one": "The pier", "two": "The park", "three": "The school"}
+        atlas = Atlas()
+        atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in docs.items()])
+        pointers = tuple(atlas.snapshot.pointers)
+        self.assertEqual(len(pointers), 3)
+        names = ("start", "padding1", *docs, "padding2", "end")
+        params = SimpleNamespace(seeds=self.seeds, project=None)
+        worlds, labels = [], []
+        for i, key in enumerate("ABC"):
+            for order in permutations(range(3)):
+                last = " ".join(f"{k} goes to {pointers[j].source_id}." for k, j in zip("ABC", order))
+                texts = [f"Follow {key}.", " north" * 100, *docs.values(), " south" * 130, last]
+                pos = frozenset([pointers[order[i]]])
+                label = pos, frozenset(pointers) - pos
+                labels.append([label])
+                worlds.append((texts, EvidencePlan(names, pointers, {"Where?": label}, .1, 1.)))
+        # Each key has all three destinations equally often. Repeating
+        # one row preserves that property while leaking the answer via the last window.
+        with self.assertRaisesRegex(ValueError, "balance"):
+            native._check_binding_targets(labels[:6] * 3, 3, 6)
+        with self.assertRaisesRegex(ValueError, "balance"):
+            native._check_binding_targets(labels[:6] + labels[6:12][::-1] + labels[12:], 3, 6)
+
+        calls = []
+        def prefill(ids):
+            calls.append(ids)
+            return None, ids[0].float()[None, None, :, None].expand(1, 8, -1, 128), ids.shape[1]
+
+        def write(r, g, bank, seeds, project, prior=None):
+            # Track the full ordered sequence of first and last endpoint IDs.
+            value = bank[1][0, 0, :, 0]
+            delta = (value.long() * torch.arange(len(value))).sum()
+            return delta if prior is None else prior * 2 + delta
+
+        reader._prefill_cpu_ids = prefill
+        with patch.object(native, "write_world", write):
+            batches, states, writes = native._binding_worlds(reader, self.gated, params, worlds, 128, 1024, (3, 6))
+        self.assertEqual(len(batches), 18)
+        self.assertTrue(all(b.cases is batches[0].cases for b in batches))
+        reference = []
+        for docs, _ in worlds:
+            ids = reader._framed_cpu_ids(docs, max_total_tokens=1024)
+            windows = list(native._writer_windows(ids, reader.sink_len, 96))
+            total = 0
+            for w in windows:
+                total = 2 * total + int((w[0] * torch.arange(w.shape[1])).sum())
+            reference.append(total)
+        self.assertEqual([int(s) for s in states], reference)
+        self.assertEqual(len(set(reference)), 18)
+        self.assertEqual(writes, 3 * (len(windows) - 1) + 18)
+        self.assertEqual(len(calls), 3 + len(windows) - 2 + 6)
+
     def _check_recurrent_fit(self, pointer_only, crossed=False):
         from atlas.benchmarks.native_world_check import public_inputs
         from atlas.benchmarks.native_value_index import EvidencePlan
