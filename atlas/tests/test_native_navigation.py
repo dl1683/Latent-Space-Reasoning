@@ -446,6 +446,34 @@ def test_state_specific_follow():
     assert updated["rescue_within_control_union"] == 1
 
 
+def test_exclusive_reads_merges_partial_intervals_and_includes_trained_reader():
+    from atlas.benchmarks.native_musique_navigation import _grade
+
+    def row(*spans):
+        hits = {"a": [(0, 2)]}
+        if spans:
+            hits["b"] = list(spans)
+        return hits, 2 + sum(r - l for l, r in spans), 1 + len(spans)
+
+    missing, full = row(), row((0, 4))
+    left, right, gap = row((0, 2)), row((2, 4)), row((3, 4))
+    data = {"a": b"aa", "b": b"bbbb"}
+    cases = [("question", {"a", "b"})] * 5
+    arms = {"two_pass": [missing] * 4 + [full],
+            "read_matched_reserved": [full] * 4 + [missing],
+            "read_off_reserved": [missing, left, left, missing, full],
+            "read_foreign_reserved": [missing, gap, right, missing, full],
+            "read_trained_off_reserved": [missing, left, missing, full, full],
+            "read_matched": [full] * 5}
+    report = _grade(arms, data, cases, set(), seed_sources=["a"] * 5)
+    counts = report["exclusive_reads"]
+    assert "read_matched" not in counts
+    assert counts["read_matched_reserved"] == dict(
+        sole_complete=3, unseen_source=1, unseen_bytes_only=1, covered_by_union=1, sole_miss=1)
+    assert "exclusive_reads" not in _grade(arms, data, cases, set(), first_hops=["a"] * 5,
+                                           seed_sources=["a"] * 5)
+
+
 def test_verified_rescues_split_discovery_from_combining_control_hits():
     from atlas.benchmarks.native_musique_navigation import _grade
 

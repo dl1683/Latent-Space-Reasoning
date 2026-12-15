@@ -506,6 +506,38 @@ def _state_specific_follow(groups, successes, verified_hits):
     return reports
 
 
+def _exclusive_reads(results, successes, cases, data):
+    """Compare the blind row and every available reserved replacement on the same question.
+
+    A sole winner may combine pieces already seen by different alternatives.
+    Merge verified byte intervals per source before crediting unseen bytes.
+    The union is an offline diagnostic across multiple budgets.
+    """
+    arms = ["two_pass", *sorted(a for a in results if a.endswith("_reserved"))]
+    if len(arms) < 2 or "two_pass" not in results:
+        return {}
+    report = {arm: Counter(sole_complete=0, unseen_source=0, unseen_bytes_only=0,
+                           covered_by_union=0, sole_miss=0) for arm in arms}
+    for i, (_, support) in enumerate(cases):
+        winners = [a for a in arms if successes[a][i]]
+        if len(winners) == len(arms) - 1:
+            report[next(a for a in arms if a not in winners)]["sole_miss"] += 1
+        if len(winners) != 1:
+            continue
+        winner = winners[0]
+        row = report[winner]
+        row["sole_complete"] += 1
+        union = {n: [span for a in arms if a != winner for span in results[a][i][0].get(n, ())]
+                 for n in support}
+        if any(not spans for spans in union.values()):
+            row["unseen_source"] += 1
+        elif any(not _complete(spans, len(data[n])) for n, spans in union.items()):
+            row["unseen_bytes_only"] += 1
+        else:
+            row["covered_by_union"] += 1
+    return report
+
+
 def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
@@ -582,6 +614,10 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
     if seed_sources is not None:
         extra["seed_counts"] = dict(strata)
+        if first_hops is None:
+            exclusive = _exclusive_reads(results, successes, cases, data)
+            if exclusive:
+                extra["exclusive_reads"] = exclusive
         extra["reserved_by_seed"] = _seed_comparisons(groups, successes, disjoint_hits, disjoint)
         joint = _state_specific_follow(groups, successes, verified_hits)
         if joint:
@@ -671,6 +707,8 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     from MatchedWorldFit.recurrent_step on the same donor. This adds one
     ranking per prompt on the identical target table without memory slots.
     The existing off arm and three-way state_specific_follow stay unchanged.
+    Blind follow also reports exclusive_reads across two_pass and all
+    reserved arms present. Compare counts only for identical sets of arms.
     Native reader costs count actual ranking calls, including abstentions.
     The original rank feeds direct, two-pass and seed arms. One verified
     follow-up feeds both read arms. Rank wall time includes tokenization and

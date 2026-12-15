@@ -169,6 +169,8 @@ class NativeWriterTests(unittest.TestCase):
             expected.extend([None, None])
             self.assertEqual(report["arms"]["matched"]["trained_off_wins_losses"], [1, 0])
             self.assertIn("read_trained_off_reserved", report["reserved_by_seed"]["read_matched_reserved"])
+            self.assertIn("read_trained_off_reserved", report["exclusive_reads"])
+            self.assertIn("seed_trained_off_reserved", report["exclusive_reads"])
             self.assertEqual(drift["trained_off"]["before"], 0)
         self.assertEqual([m for _, m, _ in seen], expected)
         loads = report["reader_cost"]["loads"]
