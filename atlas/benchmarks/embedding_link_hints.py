@@ -65,7 +65,8 @@ class LinkHints:
         return read_ranked(ledger, question, initial, validate=rank._binding.validate,
                            replan=lambda opened: self.neighbors(opened[0][0]), stop=stop)
 
-    def read_choice(self, question, ledger, encode_query, *, policy="gate", stop=None):
+    def read_choice(self, question, ledger, encode_query, *, policy="gate", stop=None,
+                    encode_followup=None):
         """Consider one link from the verified lead for the final read.
 
         Keep the ordinary joint plan until the last slot. Compare the first
@@ -76,15 +77,26 @@ class LinkHints:
         'plan' is the original query-only control. Use a fresh OpenLedger.
         'plain' keeps the gate but drops lead subtraction. 'global' uses
         the residual against the full affordable centered table instead
-        of just the hints. These are offline controls.
+        of just the hints. 'conditional' scores the same hints and fallback
+        with an additional local encoding of the question and first verified
+        passage. 'conditional_residual' additionally subtracts the lead
+        direction from that encoding. 'conditional_global' compares all
+        affordable spans using that same direction correction, without
+        the link restriction. 'conditional_global_plain' omits that
+        correction on the same unrestricted pool. These are offline controls.
         """
         import torch
-        from atlas.benchmarks.verified_opens import read_ranked
+        from atlas.benchmarks.verified_opens import follow_prompt, read_ranked
 
         rank = self._rank
         rank._binding.validate()
-        if policy not in ("plan", "first", "query", "gate", "global", "plain"):
+        conditional = policy in ("conditional", "conditional_residual", "conditional_global",
+                                 "conditional_global_plain")
+        unrestricted = policy in ("global", "conditional_global", "conditional_global_plain")
+        if not conditional and policy not in ("plan", "first", "query", "gate", "global", "plain"):
             raise ValueError("unknown link policy")
+        if conditional and not callable(encode_followup):
+            raise ValueError("expected a local follow-up encoder")
         if rank._follow is None:
             raise ValueError("expected a joint_then_centered ranker")
         plan = ()
@@ -103,32 +115,34 @@ class LinkHints:
             lead = opened[0][0]
             seen = {p for p, _ in opened}
             room = ledger.max_bytes - ledger.bytes_read
-            hints = [] if policy == "global" else [
+            hints = [] if unrestricted else [
                 p for p in self.neighbors(lead) if p not in seen and p.byte_end - p.byte_start <= room
             ]
-            if not hints and policy != "global":
+            if not hints and not unrestricted:
                 return None
             if policy == "first":
                 return hints[:1]
             rows = rank._follow._rows.documents
             pos = rank._pointers.index
-            q = rank._query(vector)
-            direction = torch.nn.functional.normalize(rows.codes[pos(lead)].float(), dim=0)
-            residual = q if policy == "plain" else q - torch.dot(q, direction) * direction
+            q = rank._query(encode_followup(follow_prompt(question, opened[0][1])) if conditional else vector)
+            residual = q
+            if policy not in ("plain", "conditional", "conditional_global_plain"):
+                direction = torch.nn.functional.normalize(rows.codes[pos(lead)].float(), dim=0)
+                residual = q - torch.dot(q, direction) * direction
 
             def score(p):
                 i = pos(p)
                 return float(torch.dot(rows.codes[i].float(), residual) * rows.scales[i])
 
-            if policy == "global":
+            if unrestricted:
                 scores = rows.project(residual)
                 order = rank._select(scores, len(rank._pointers))
-                for p in order:
-                    if p not in seen and p.byte_end - p.byte_start <= room:
-                        return (p,)
-                return ()
-            candidate = max(hints, key=score)
-            if policy in ("plain", "gate"):
+                candidate = next((p for p in order if p not in seen and p.byte_end - p.byte_start <= room), None)
+                if candidate is None:
+                    return None if conditional else ()
+            else:
+                candidate = max(hints, key=score)
+            if conditional or policy in ("plain", "gate"):
                 fallback = next((p for p in plan if p not in seen), None)
                 if score(candidate) <= max(0., score(fallback) if fallback else 0.):
                     return None

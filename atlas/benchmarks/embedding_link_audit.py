@@ -43,8 +43,16 @@ class _WideHints(LinkHints):
         return self._graph.propose(lead, self._width, "graph")
 
 
-def replay(data, cases, changed, encode_documents, encode_query, *, groups=None, projection_rank=512):
-    """Measure the current gate and wider pools with the same first verified lead."""
+def replay(data, cases, changed, encode_documents, encode_query, *, groups=None, projection_rank=512,
+           encode_followup=None):
+    """Measure the current gate and wider pools with the same first verified lead.
+
+    Supply the local embedding_2wiki follow-up encoder to measure the cost
+    and benefit of one extra inference. Cache by full prompt across arms.
+    The conditional paired wins/losses compare with the same-width gate.
+    The unrestricted controls compare against the ordinary plan. Each
+    corrected link width also reports paired changes against unrestricted.
+    """
     atlas = Atlas()
     results = {}
     sizes = {name: len(raw) for name, raw in data.items()}
@@ -72,21 +80,53 @@ def replay(data, cases, changed, encode_documents, encode_query, *, groups=None,
             if hints.neighbors(lead) != links[:3]:
                 raise ValueError("compact link order differs")
             opened = {}
+            calls = Counter()
+            cache = {}
+            baselines = {}
             for name, reader in readers.items():
                 policy = "plan" if name == "plan" else "gate"
                 opened[name] = reader.read_choice(question, OpenLedger(paths, 2, 2048),
                                                    lambda _: vector, policy=policy)
+                if name == "plan" or encode_followup is None:
+                    continue
+                variants = ("conditional", "conditional_residual")
+                if name == "gate":
+                    variants += ("conditional_global", "conditional_global_plain")
+                for variant in variants:
+                    arm = name.replace("gate", variant)
+                    baselines[arm] = "plan" if variant.startswith("conditional_global") else name
+
+                    def follow(text):
+                        calls[arm + "_encodings"] += 1
+                        if text not in cache:
+                            cache[text] = encode_followup(text)
+                        return cache[text]
+
+                    opened[arm] = reader.read_choice(question, OpenLedger(paths, 2, 2048),
+                                                     lambda _: vector, policy=variant,
+                                                     encode_followup=follow)
             if group == "all":
                 raise ValueError("reserved group name")
             counts = _ceilings(whole, sizes, gold, changed, lead, plan[1:], links, 2048)
+            counts.update(calls)
             for policy, pairs in opened.items():
                 if pairs[0][0] != lead:
                     raise ValueError("different first lead")
                 verified = {p.source_id for p, raw in pairs if raw == data[p.source_id]}
                 success = not gold.intersection(changed) and gold <= verified
                 counts[policy] = int(success)
-                counts[policy + "_wins"] = int(success and not counts["plan"])
-                counts[policy + "_losses"] = int(not success and counts["plan"])
+                baseline = baselines.get(policy, "plan")
+                counts[policy + "_wins"] = int(success and not counts[baseline])
+                counts[policy + "_losses"] = int(not success and counts[baseline])
+            if encode_followup is not None:
+                corrected = counts["conditional_global"]
+                plain = counts["conditional_global_plain"]
+                counts["correction_wins"] = int(corrected and not plain)
+                counts["correction_losses"] = int(plain and not corrected)
+                for width in ("", "8", "32"):
+                    arm = "conditional_residual" + width
+                    counts[arm + "_vs_global_wins"] = int(counts[arm] and not counts["conditional_global"])
+                    counts[arm + "_vs_global_losses"] = int(not counts[arm] and counts["conditional_global"])
             for key in (("all", group) if group is not None else ("all",)):
                 results.setdefault(key, Counter()).update(counts)
     return results
