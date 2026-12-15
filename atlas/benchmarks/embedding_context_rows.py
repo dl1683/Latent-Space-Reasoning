@@ -144,7 +144,7 @@ def route_slots(centered, joint, source_ids, *, mode="delta"):
     are the graph-free matched control. No pair-specific causal attribution
     follows from this score. One score vector per lead, no dense NxN table.
     """
-    if (mode not in ("centered", "delta") or centered.ndim != 2
+    if (mode not in ("centered", "delta", "shuffled") or centered.ndim != 2
             or centered.shape != joint.shape or len(source_ids) != len(centered)
             or not centered.is_floating_point() or not joint.is_floating_point()
             or not torch.isfinite(centered).all() or not torch.isfinite(joint).all()):
@@ -153,6 +153,9 @@ def route_slots(centered, joint, source_ids, *, mode="delta"):
     ids = np.full((n, 5), n, dtype=np.uint16 if n <= 65535 else np.uint32)
     scores = np.zeros((n, 5), dtype=np.float32)
     rows = centered if mode == "centered" else joint - centered
+    if mode == "shuffled":
+        # Fixed destination reassignment before masking same-source links.
+        rows = rows[np.random.default_rng(42).permutation(n)]
     for i, lead in enumerate(centered):
         eligible = torch.tensor([source != source_ids[i] for source in source_ids], device=rows.device)
         affinity = rows @ torch.nn.functional.normalize(lead, dim=0)
