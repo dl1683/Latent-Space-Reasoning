@@ -89,6 +89,8 @@ class _CompileCost(NamedTuple):
     serialization_ms: float
     skipped_document_tokens: int
     packed_window_tokens: tuple[int, ...] = ()
+    retained_bank_bytes: int = 0
+    replayed_bank_tokens: int = 0
 
 
 class _Binding(NamedTuple):
@@ -222,6 +224,32 @@ class _Corpus(NamedTuple):
     documents: tuple[tuple[bytes, int], ...]
     binding: _Binding | None
     value_windows: tuple[ValueWindow, ...] = ()
+    banks: tuple = ()
+
+
+class _TailBanks:
+    """Bound frozen window storage per generation. Never cache incoming slots."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.entries = {}
+        self.size = 0
+
+    def retain(self, key, bank):
+        if not self.limit or bank is None:
+            return
+        k, v, _ = bank
+        if any(t.device.type != "cpu" or t.requires_grad for t in (k, v)):
+            raise ValueError("expected frozen CPU window banks")
+        size = sum(t.untyped_storage().nbytes() for t in (k, v))
+        if size > self.limit:
+            return
+        if key in self.entries:
+            self.size -= self.entries.pop(key)[0]
+        while self.size + size > self.limit:
+            self.size -= self.entries.pop(next(iter(self.entries)))[0]
+        self.entries[key] = (size, bank)
+        self.size += size
 
 
 def _document_suffix(reader, documents, previous, stride, limit):
@@ -294,20 +322,30 @@ class NativeSession:
     for slots alone. Ranking rechecks the entire token stream and offsets,
     retaining CPU fragment sums to rebuild the current index and its center.
     All source bytes are still read. Only an unbroken identical leading sequence
-    can skip donor work. Use fixed deterministic weights and execution settings.
+    can skip writer updates. Use fixed deterministic weights and execution settings.
     Invalidate before withdrawals or changes of authorization or reader.
+
+    edit_bank_bytes optionally retains frozen CPU prefills of recent ranked
+    Atlas windows. After an edit, identical token windows can skip prefill
+    but always rerun the writer with the new prior and repool current spans.
+    Budget per generation. During replacement allow for old and new banks
+    plus working memory. Never serialized into either checkpoint format.
     """
 
     def __init__(self, reader: NativeKvReader, gated: GatedLatentReader,
                  params: NativeWorldParameters, *, max_total_tokens: int,
                  slot_only_max_corpus_tokens: int | None = None, reuse_writer_prefix: bool = False,
-                 pack_documents: bool = False):
+                 pack_documents: bool = False, edit_bank_bytes: int = 0):
         if type(max_total_tokens) is not int or max_total_tokens < 1:
             raise ValueError("expected a positive context budget")
         if reuse_writer_prefix and slot_only_max_corpus_tokens is None:
             raise ValueError("prefix reuse requires the recurrent slot-only writer")
         if type(pack_documents) is not bool or (pack_documents and slot_only_max_corpus_tokens is None):
             raise ValueError("pack_documents requires a boolean and a recurrent writer when enabled")
+        if (type(edit_bank_bytes) is not int or edit_bank_bytes < 0 or
+                (edit_bank_bytes and (not reuse_writer_prefix or torch.device(reader.device).type != "cpu"))):
+            raise ValueError("edit bank retention requires a nonnegative byte cap and reusable CPU writer")
+        self._edit_bank_bytes = edit_bank_bytes
         self._pack_documents = pack_documents
         self._reuse = reuse_writer_prefix
         self._reader, self._gated, self._params = reader, gated, params
@@ -795,6 +833,7 @@ class NativeSession:
         previous_docs = old.payload.documents if old.payload is not None else ()
         previous_stamp = old.payload.writer_stamp if old.payload is not None else ()
         old_values = old.payload.value_windows if old.payload is not None else ()
+        prior_banks = dict(old.payload.banks) if old.payload is not None else {}
         prior_binding = old.payload.binding if old.payload is not None else None
         if previous and (binding is not None or prior_binding is not None):
             if (binding is None or prior_binding is None
@@ -819,6 +858,10 @@ class NativeSession:
             if previous_stamp != stamp:
                 previous = ()
                 previous_docs = ()
+            if not previous or ranking_names is None:
+                prior_banks.clear()
+            tail = _TailBanks(self._edit_bank_bytes if ranking_names is not None else 0)
+            replayed = 0
             if restore is not None:
                 from atlas.benchmarks.native_checkpoint import decode
 
@@ -877,6 +920,7 @@ class NativeSession:
                         if hit:
                             value_windows.append(old_values[reused])
                     if hit:
+                        tail.retain(digest, prior_banks.get(digest))
                         checkpoints.append(previous[reused])
                         reused += 1
                         skipped += window.shape[1]
@@ -887,13 +931,20 @@ class NativeSession:
                     previous = ()
                     if reused and slots is None:
                         slots = checkpoints[-1][1].to(p.seeds.device, copy=True)
-                bank = reader._prefill_cpu_ids(window)
+                bank = prior_banks.get(digest) if prior_banks else None
+                if bank is None:
+                    bank = reader._prefill_cpu_ids(window)
+                    prefill += window.shape[1]
+                else:
+                    replayed += window.shape[1]
+                    skipped += window.shape[1]
+                if tail.limit:
+                    tail.retain(digest, bank)
                 if builder is not None:
                     if self._reuse:
                         value_windows.append(builder.append(bank, checkpoint=True))
                     else:
                         builder.append(bank)
-                prefill += window.shape[1]
                 if self._worlds.head() is not empty:
                     raise RuntimeError("corpus retired during compilation")
                 if slots is None:
@@ -916,9 +967,10 @@ class NativeSession:
                 binding = binding._replace(value_index=builder.finish())
             retained = sum(t.nbytes for _, t in checkpoints) + sum(w.sums.nbytes for w in value_windows)
             cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1], retained, serialization_ms,
-                                skipped_docs, tuple(packed_lengths))
+                                skipped_docs, tuple(packed_lengths), tail.size, replayed)
             world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),
-                            stamp, reused, cost, metadata, binding, tuple(value_windows))
+                            stamp, reused, cost, metadata, binding, tuple(value_windows),
+                            tuple((key, bank) for key, (_, bank) in tail.entries.items()))
             if binding is not None:
                 binding.validate()
             new = Pin(empty.epoch, empty.version + 1, world)

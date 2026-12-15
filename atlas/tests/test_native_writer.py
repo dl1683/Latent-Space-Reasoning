@@ -2289,8 +2289,47 @@ class NativeWriterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "writer changed"):
                 live.lookup("Which?", version=edited.version)
             self.assertEqual(compare().reused, 0)
+            # The local prefill is independent of the incoming global slots.
+            # Change the first window without changing its token count.
+            def frozen(ids):
+                _, v, n = prefill(ids)
+                return torch.zeros_like(v), v.contiguous(), n
+
+            reader._prefill_cpu_ids = frozen
+            limit = 2 * 96 * 8 * 128 * 4 * 2
+            cached = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True,
+                                           edit_bank_bytes=limit, **opts)
+
+            def reload():
+                calls.clear()
+                cached.load_atlas(atlas, directory, data, enable_ranking=True)
+                result = cached._worlds.head().payload
+                self.assertEqual(result.cost.prefill_tokens, sum(calls))
+                self.assertLessEqual(result.cost.retained_bank_bytes, limit)
+                return result
+
+            before = reload()
+            self.assertGreater(before.cost.retained_bank_bytes, 0)
+            self.assertEqual(reload().writes, 0)
+            data["a"] = b" river" * 10 + b" ocean" * 190
+            atlas.maintain(add_or_edit_sources=[("a", data["a"])], persist_dir=directory)
+            after = reload()
+            self.assertEqual(after.reused, 0)
+            self.assertGreater(after.cost.replayed_bank_tokens, 0)
+            self.assertGreater(after.writes, len(calls))
+            self.assertFalse(torch.equal(before.memory.global_slots, after.memory.global_slots))
+            rebuilt = compare()
+            self.assertEqual(after.writes, rebuilt.writes)
+            self.assertEqual(after.cost.prefill_tokens + after.cost.replayed_bank_tokens, sum(calls))
+            self.assertTrue(torch.equal(after.memory.global_slots, rebuilt.memory.global_slots))
+            for key in ("rows", "center"):
+                self.assertTrue(torch.equal(getattr(after.binding.value_index, key),
+                                            getattr(rebuilt.binding.value_index, key)))
+            seeds.add_(1)
+            self.assertEqual(reload().cost.replayed_bank_tokens, 0)
             data.pop("c")
             atlas.maintain(withdraw_sources=["c"], persist_dir=directory)
+            self.assertEqual(reload().cost.replayed_bank_tokens, 0)
             self.assertEqual(compare().reused, 0)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
