@@ -8,7 +8,44 @@ import torch
 from atlas.benchmarks.native_facet_capture import TokenViews
 from atlas.benchmarks.native_facet_framing import frame
 from atlas.benchmarks.native_facet_panel import QUERY
-from atlas.benchmarks.native_facet_reads import evaluate
+from atlas.benchmarks.native_facet_reads import boundary_drift, evaluate
+
+
+def test_independent_boundary_rejects_equal_length_token_substitution():
+    from types import SimpleNamespace
+    from atlas.benchmarks.native_facet_sdpa import checked_independent
+
+    class Probe:
+        training = False
+        config = SimpleNamespace(hidden_size=4096, _attn_implementation="sdpa")
+        embed_tokens = torch.nn.Identity()
+        embed_tokens.weight = torch.empty(0)
+        swap = False
+
+        def __call__(self, *, input_ids, position_ids, use_cache, return_dict):
+            assert not use_cache and return_dict and position_ids.tolist() == [[0, 1, 2]]
+            ids = self.embed_tokens(input_ids.flip(1) if self.swap else input_ids)
+            return SimpleNamespace(last_hidden_state=ids[..., None].float().expand(-1, -1, 4096))
+
+    probe = Probe()
+    frames = [((5, 8, 7), (0, 1))]
+    calls = []
+    pooled, rows = checked_independent(probe, frames, False, before=lambda: calls.append(1))
+    assert calls == [1] and rows[0][:, 0].tolist() == [5., 8.]
+    assert pooled.shape == (1, 4096) and pooled[0, 0] == 1/64
+    probe.swap = True
+    with pytest.raises(RuntimeError, match="token mismatch"):
+        checked_independent(probe, frames, True, before=lambda: calls.append(1))
+    assert calls == [1, 1] and not probe.embed_tokens._forward_pre_hooks
+
+
+def test_boundary_drift_tracks_first_visible_record_in_each_order():
+    a = torch.ones(2, 4096, dtype=torch.bfloat16)
+    b = a.clone()
+    b[1] *= 2
+    views = TokenViews((a, a), (b, b), (a, a), (b, 4*a))
+    assert boundary_drift(views) == (.5, .75)
+    assert boundary_drift(TokenViews((a, b), (a, a), (b, a), (a, a))) == (0., 0.)
 
 
 def test_fourth_read_accounts_for_verified_third_even_outside_initial_plan(tmp_path):
@@ -61,8 +98,16 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
                         for p in positions)
         return TokenViews(*(content for _ in range(4))), (0.,) * 4
 
-    results, errors = evaluate(data, ["first question", "second question"], tok, independent,
-                               capture, include_suffix=True)
+    questions = ["first question", "second question"]
+    batches = iter([[raw.decode() for raw in data.values()], *([q] for q in questions)])
+
+    def exact(batch, query):
+        texts = next(batches)
+        assert batch == tuple(frame(tok, t, **({"system": QUERY} if query else {})) for t in texts)
+        return independent(texts, query)
+
+    results, errors = evaluate(data, questions, tok, exact, capture, include_suffix=True,
+                               include_factorial=True, framed=True)
     assert calls == ["docs", "capture", "query", "query"] and errors == (0.,) * 4
     for cap, rows in results.items():
         assert len(rows) == 2
@@ -70,6 +115,10 @@ def test_adaptive_facet_reader_reuses_state_and_checks_exact_alignment():
             assert row["joint"] == row["separate"] == row["joint_reverse"]
             assert row["suffix_joint"] == row["suffix_separate"]
             assert row["joint"][:3] == row["suffix_joint"][:3]
+            for prefix in ("", "suffix_"):
+                assert row[prefix+"static_joint"] == row[prefix+"static_separate"]
+                assert row[prefix+"once"] == row[prefix+"once_separate"]
+                assert {prefix+"static_independent", prefix+"once_independent"} <= row.keys()
             for mode, reads in row.items():
                 assert len(reads) == len(set(reads)) == cap
                 if mode != "base":

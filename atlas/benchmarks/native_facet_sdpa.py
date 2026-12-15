@@ -56,6 +56,55 @@ class _Audit(TorchFunctionMode):
         return output
 
 
+def checked_independent(language, frames, is_query, *, before):
+    """For evaluate(framed=True), using the same admitted donor and float32 retention.
+
+    Feed the canonical frames directly. Verify the embedding layer receives
+    those IDs exactly once and use the canonical offsets on the resulting rows.
+    Caller checks revision and reserves resources before entering this path.
+    """
+    if (language.training or language.config.hidden_size != 4096
+            or language.config._attn_implementation != "sdpa" or not callable(before)):
+        raise ValueError("expected guarded eval-mode 8B text donor")
+    frames = tuple(frames)
+    if not frames or sum(len(ids) for ids, _ in frames) > (128 if is_query else 2900):
+        raise ValueError("invalid independent frame budget")
+    pooled, content = [], []
+    embedding = language.embed_tokens
+    for ids, offsets in frames:
+        if (not offsets or tuple(sorted(set(offsets))) != offsets
+                or any(type(i) is not int or not 0 <= i < len(ids) for i in offsets)
+                or any(type(t) is not int or t < 0 for t in ids)):
+            raise ValueError("invalid frame")
+        seen = []
+
+        def verify(module, args):
+            if seen or len(args) != 1 or args[0].tolist() != [list(ids)]:
+                raise RuntimeError("independent token mismatch")
+            seen.append(True)
+
+        before()
+        with torch.inference_mode():
+            tokens = torch.tensor([ids], device=embedding.weight.device, dtype=torch.long)
+            positions = torch.arange(len(ids), device=tokens.device)[None]
+            with embedding.register_forward_pre_hook(verify):
+                result = language(input_ids=tokens, position_ids=positions,
+                                  use_cache=False, return_dict=True)
+            hidden = result.last_hidden_state
+            if (not seen or getattr(result, "past_key_values", None) is not None
+                    or hidden.shape != (1, len(ids), 4096) or not hidden.is_floating_point()):
+                raise RuntimeError("invalid independent forward")
+            rows = hidden[0, list(offsets)].float().cpu()
+            last = hidden[0, -1].float().cpu()
+            if any(not torch.isfinite(x).all() or (x.norm(dim=-1) == 0).any()
+                   for x in (last, rows)):
+                raise ValueError("invalid independent state")
+            pooled.append(last / last.norm())
+            content.append(rows.numpy())
+            del last, hidden, result
+    return torch.stack(pooled).numpy(), content
+
+
 def checked_capture(language, records, content_positions, *, before, max_tokens,
                     tolerance, storage_dtype=torch.float32):
     """Return TokenViews and per-forward error maxima. No cache or extra passes.

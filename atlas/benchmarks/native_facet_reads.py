@@ -138,12 +138,14 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
 
 
 def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False,
-             include_factorial=False):
+             include_factorial=False, framed=False):
     """Use caller-admitted callbacks only. No labels enter this routine.
 
     independent(texts, is_query) returns (pooled numpy rows, content numpy
     matrices) in input order. capture(records, positions) returns views and
-    four SDPA errors. Keep each panel separate and release it before the next.
+    four SDPA errors. With framed=True independent receives the exact
+    (ids, offsets) pairs used here instead of raw texts. Use that mode for
+    acquisition. Keep each panel separate and release it before the next.
     """
     from pathlib import Path
     from tempfile import TemporaryDirectory
@@ -166,10 +168,11 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
         cached = []
 
         def document_rows(texts):
-            frames.extend(frame(tokenizer, text) for text in texts)
+            batch = tuple(frame(tokenizer, text) for text in texts)
+            frames.extend(batch)
             if sum(len(ids) for ids, _ in frames) > 2900:
                 raise ValueError("panel exceeds corpus cap")
-            pooled, content = independent(texts, False)
+            pooled, content = independent(batch if framed else texts, False)
             cached.extend(content)
             return pooled
 
@@ -187,7 +190,7 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
             ids, pos = frame(tokenizer, question, system=QUERY)
             if len(ids) > 128:
                 raise ValueError("question exceeds query cap")
-            pooled, content = independent([question], True)
+            pooled, content = independent(((ids, pos),) if framed else [question], True)
             vector, = pooled
             rows, = content
             if rows.shape != (len(pos), 4096):
