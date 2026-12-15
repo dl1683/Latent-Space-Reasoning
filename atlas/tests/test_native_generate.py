@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from atlas.benchmarks.native_answer_loss import answer_loss
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
 from atlas.kv_reader import NativeKvReader
 from atlas.native_generate import generate_from_bank
@@ -287,30 +288,18 @@ class GatedGenerateTests(unittest.TestCase):
         r, gated = self._pair(gate=0.5)
         with torch.no_grad():
             prefix = r.model.model(**r.tokenizer("source"), use_cache=True).past_key_values
-            bank = NativeKvReader._stack_cache(r, prefix)
+            bank = (*NativeKvReader._stack_cache(r, prefix), prefix.get_seq_length())
         slots = self.mem.global_slots.clone().requires_grad_()
         embed = r.model.get_input_embeddings()
         transition = torch.nn.Linear(embed.embedding_dim, embed.embedding_dim)
         targets = torch.tensor([[17, 41, 23, r.model.config.eos_token_id]])
+        r.stop_ids = (r.model.config.eos_token_id,)
+        query = r.tokenizer("query")["input_ids"]
 
         def evaluate(serial):
-            memory = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
-            cache = r._build_dynamic_cache(*bank)
-
-            def step(rows):
-                return gated.trunk_forward(inputs_embeds=rows, memory=memory, use_cache=True,
-                                           past_key_values=cache).last_hidden_state
-
-            h = step(embed(r.tokenizer("query")["input_ids"]))[:, -1:]
-            first_update = transition(h)
-            second_update = transition(step(first_update))
-            # The second update predicts the first answer. The final answer predicts EOS.
-            rows = torch.cat((second_update, embed(targets[:, :-1])), dim=1)
-            hidden = torch.cat([step(row) for row in rows.split(1, dim=1)], dim=1) if serial else step(rows)
-            logits = r.model.lm_head(hidden)
-            loss = torch.nn.functional.cross_entropy(logits[0], targets[0])
-            grads = torch.autograd.grad(loss, (slots, transition.weight, first_update, second_update))
-            return logits.detach(), grads
+            result = answer_loss(r, gated, bank, slots, query, targets, transition, serial=serial)
+            grads = torch.autograd.grad(result.loss, (slots, transition.weight, *result.updates))
+            return result.logits.detach(), grads
 
         serial, serial_grads = evaluate(True)
         chunked, chunked_grads = evaluate(False)
@@ -321,6 +310,44 @@ class GatedGenerateTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(grad).all())
                     self.assertGreater(grad.norm().item(), 0)
                 torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-4)
+
+    def test_answer_loss_matches_generation_through_eos(self):
+        r, gated = self._pair(gate=0.5)
+        transition = torch.nn.Linear(64, 64).eval()
+        with torch.no_grad():
+            prefix = r.model.model(**r.tokenizer("source"), use_cache=True).past_key_values
+            bank = (*NativeKvReader._stack_cache(r, prefix), prefix.get_seq_length())
+        controls = {}
+        for pause, use_g, use_bank in ((False, True, True), (True, True, True),
+                                       (False, False, True), (False, False, False)):
+            slots = self.mem.global_slots if use_g else None
+            memory = LatentMemoryInput(global_slots=slots) if use_g else None
+            t = None if pause else transition
+            c = bank if use_bank else None
+            prompt = "query" if use_bank else "sourcequery"
+            query = r.tokenizer(prompt)["input_ids"]
+            observed = []
+            r.stop_ids = ()
+            handle = r.model.lm_head.register_forward_hook(
+                lambda module, args, out: observed.append(out.detach().reshape(-1, out.shape[-1])[-1]))
+            try:
+                result = generate_from_bank(r, c, prompt, gated=gated, memory=memory,
+                                            latent_steps=2, update="pause" if pause else "feedback",
+                                            transition=t, max_new_tokens=3, decode_chunk=1)
+            finally:
+                handle.remove()
+            r.stop_ids = (r.model.config.eos_token_id,)
+            targets = torch.tensor([self._tokens(result)[:2] + list(r.stop_ids)])
+            train = answer_loss(r, gated, c, slots, query, targets, t, pause=pause)
+            torch.testing.assert_close(train.logits[0], torch.stack(observed), atol=1e-5, rtol=1e-5)
+            expected = torch.nn.functional.cross_entropy(torch.stack(observed), targets[0])
+            torch.testing.assert_close(train.loss, expected)
+            if not use_g:
+                controls[use_bank] = train.logits.detach()
+        torch.testing.assert_close(controls[True], controls[False], atol=1e-5, rtol=1e-5)
+        for bad in ([[17]], [[2, 2]], [[2, 17]]):
+            with self.assertRaisesRegex(ValueError, "stop ID"):
+                answer_loss(r, gated, bank, None, query, torch.tensor(bad), transition)
 
     def test_generate_from_bank_prepares_memory_under_no_grad(self):
         """#1064: a raw LatentMemoryInput is prepared once, inside no_grad (an immutable, K/V-memoized snapshot)."""
