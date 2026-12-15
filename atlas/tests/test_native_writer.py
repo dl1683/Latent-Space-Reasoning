@@ -992,6 +992,7 @@ class NativeWriterTests(unittest.TestCase):
             reader.model.lm_head.assert_not_called()
             self.assertEqual(params.transition.call_count, 4)
             self.assertEqual(self.gated.trunk_forward.call_count, 6)
+            self._check_joint_mcp(harness, atlas, directory, version, "a")
             with self.assertRaisesRegex(ValueError, "overflow"):
                 harness.rank(" ocean" * 600, version=version)
             atlas.maintain(add_or_edit_sources=[("a", b"new")])
@@ -1057,6 +1058,8 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(harness.rank("Which?", version=version, k=1)[0].source_id, "b")
             self.assertEqual(cursor, ids.shape[1])
             reader.model.lm_head.assert_not_called()
+            self._check_joint_mcp(harness, atlas, directory, version, "b")
+            self.assertEqual(cursor, ids.shape[1])
             reuse = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
             with self.assertRaisesRegex(ValueError, "prefix reuse"):
                 reuse.load_atlas(atlas, directory, data, enable_ranking=True)
@@ -1100,6 +1103,55 @@ class NativeWriterTests(unittest.TestCase):
             lengths = torch.tensor([end - start for _, start, end in builder.spans])
             self.assertTrue(torch.equal(ref, builder.sums / lengths[:, None]))
             self.assertEqual(index.rows.shape, (len(pointers), 1024))
+
+    def _check_joint_mcp(self, harness, atlas, directory, version, expected):
+        from atlas.gated_reader import GatedLatentReader
+
+        reader = self.reader
+        self.gated.__class__ = GatedLatentReader
+        reader.model.lm_head.return_value = torch.zeros(1, 151936)
+        answer_id = reader.tokenizer("hello", add_special_tokens=False)["input_ids"][0]
+
+        def decode(*args, trace, **kwargs):
+            trace.update(stop_kind="stop_id", stop_id=reader.tokenizer.eos_token_id, decisions=2, decode_forwards=1)
+            return [answer_id]
+
+        reader._greedy_decode = decode
+        with self.assertRaisesRegex(ValueError, "resident version"):
+            harness.ask("Which?", version=None, rank_k=1)
+        baseline = harness.ask("Which?", version=version)
+        self.assertNotIn("pointers", baseline)
+        ranked = harness.ask("Which?", version=version, rank_k=1)
+        self.assertEqual(baseline["text"], ranked["text"])
+        self.assertEqual(baseline["forward_passes"], ranked["forward_passes"])
+        self.assertEqual(ranked["pointers"], harness.rank("Which?", version=version, k=1))
+        log = Path(directory) / "joint.jsonl"
+        server = harness.orient_server(atlas, directory, version=version, receipt_path=log,
+                                       run_id="paired", rank_pointers=True)
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="atlas_orient", arguments=dict(query="Which?", k=1)))
+        before = self.gated.trunk_forward.call_count
+        with patch.object(atlas, "orient", side_effect=AssertionError("unexpected second search")):
+            response = server.handle(request)["result"]
+            self.assertEqual(self.gated.trunk_forward.call_count - before, 3)
+            payload = response["structuredContent"]
+            self.assertNotIn(version, json.dumps(response))
+            self.assertEqual(payload["orientation_text"], baseline["text"])
+            self.assertEqual([p["source_id"] for p in payload["pointers"]], [expected])
+            self.assertEqual(payload["pointer_roles"], ["direct"])
+            self.assertAlmostEqual(payload["pointer_scores"][0], ranked["pointer_scores"][0], places=5)
+            self.assertFalse(payload["partial"])
+            index = harness._worlds.head().payload.binding.value_index
+            with patch.object(index, "rows", torch.zeros_like(index.rows)):
+                empty = server.handle(request)["result"]["structuredContent"]
+            self.assertEqual(empty["pointers"], [])
+            self.assertTrue(empty["partial"])
+        first, abstained = map(json.loads, log.read_text().splitlines())
+        self.assertEqual(first["reader_invocations"], 1)
+        self.assertEqual(first["raw_source_reads"], 0)
+        self.assertIn(version + ":values", first["used_items"])
+        self.assertEqual(first["memory_budget"]["indexed_spans"], len(index.pointers))
+        self.assertFalse(abstained["native_memory_success"])
 
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)

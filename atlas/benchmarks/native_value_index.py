@@ -109,7 +109,11 @@ class ValueIndex:
         out, length, _ = _query_forward(
             reader, bank, ids, partial(gated.trunk_forward, memory=memory),
             pos_base=0 if bank is None else bank[2], latent_steps=2, update="feedback", transition=transition)
-        values = _extract_cache_layer_kv(out.past_key_values, reader.n_layers - 1)[1]
+        return self.score(out.past_key_values, reader.n_layers, length, k)[0]
+
+    def score(self, cache, layers, length, k):
+        """Read the two feedback rows before any text token enters the cache."""
+        values = _extract_cache_layer_kv(cache, layers - 1)[1]
         if values.ndim != 4 or values.shape[0] != 1 or values.shape[2] != length:
             raise RuntimeError("unexpected private query cache layout")
         query = values[0, :, -2:].float().mean(1).flatten() - self.center
@@ -117,6 +121,6 @@ class ValueIndex:
         if not torch.isfinite(scores).all():
             raise ValueError("nonfinite query values")
         if scores.max() == scores.min():
-            return ()
-        order = torch.argsort(scores, descending=True, stable=True)[:k].tolist()
-        return tuple(self.pointers[i] for i in order)
+            return (), ()
+        order = torch.argsort(scores, descending=True, stable=True)[:k]
+        return tuple(self.pointers[i] for i in order.tolist()), tuple(scores[order].tolist())

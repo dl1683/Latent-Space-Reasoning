@@ -85,6 +85,7 @@ def generate_from_bank(
     memory: Any | None = None,
     transition: Callable[[Any], Any] | None = None,
     return_decision_ids: bool = False,
+    _value_readout: tuple[Any, int] | None = None,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -113,11 +114,18 @@ def generate_from_bank(
     including any computed past the stop inside the final decode chunk).
     For private parity checks only, return_decision_ids includes the consumed
     token IDs through the first stop, excluding any speculative excess work.
+    A resident session can supply its pinned value index and candidate count
+    to read pointers from the two feedback positions before decoding.
     """
     import torch
 
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be nonempty")
+    if _value_readout is not None:
+        index, count = _value_readout
+        if (gated is None or memory is None or latent_steps != 2 or update != "feedback"
+                or transition is None or type(count) is not int or count < 1):
+            raise ValueError("pointer readout requires resident memory and two learned feedback steps")
     if not isinstance(max_new_tokens, int) or not 1 <= max_new_tokens <= 512:
         raise ValueError("max_new_tokens must be in [1, 512]")
     if not isinstance(latent_steps, int) or not 0 <= latent_steps <= 16:
@@ -173,6 +181,12 @@ def generate_from_bank(
         out, cache_len, pos_end = _query_forward(
             reader, bank, ids, forward, pos_base=pos_base, latent_steps=latent_steps,
             update=update, transition=transition, checkpoint_fn=checkpoint_fn)
+        if _value_readout is not None:
+            from time import perf_counter
+
+            start = perf_counter()
+            pointers, scores = index.score(out.past_key_values, reader.n_layers, cache_len, count)
+            readout_ms = (perf_counter() - start) * 1000
         first = reader.model.lm_head(out.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
         decode_args = (out.past_key_values, first, pos_end, max_new_tokens, decode_chunk,
                        checkpoint_fn, "native_free_decode")
@@ -206,6 +220,9 @@ def generate_from_bank(
         "total_decisions_incl_eos": trace.get("decisions"),
         "forward_passes": None if decode_forwards is None else 1 + latent_steps + int(decode_forwards),
     }
+    if _value_readout is not None:
+        result.update(pointers=pointers, pointer_scores=scores, readout_ms=readout_ms,
+                      indexed_spans=len(index.pointers))
     if return_decision_ids:
         decisions = tuple(emitted)
         if stop_kind == "stop_id":

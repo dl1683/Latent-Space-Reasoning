@@ -23,6 +23,14 @@ session.follow(pointer, version=version, focus="term") on a returned pointer.
 Without prefix reuse, load_atlas(..., enable_ranking=True) also supports
 session.rank(question, version=version, k=16) before any text generation.
 Pass the returned tuple as ranked= to a bound navigation function.
+For one combined text and pointer read from that same loaded version::
+
+    answer = session.ask(question, version=version, rank_k=16)
+    server = session.orient_server(atlas, index_dir, version=version, rank_pointers=True,
+                                    receipt_path=receipt_path, run_id=run_id)
+
+The server handles subsequent atlas_orient requests independently. No source
+is opened by either call. Always verify candidate bytes before citing them.
 """
 from dataclasses import replace
 import hashlib
@@ -223,7 +231,8 @@ class NativeSession:
     setting slot_only_max_corpus_tokens selects an experimental recurrent
     writer instead. CPU tokenization spans the whole corpus. Each device
     window resets positions and reads the previous slots, then drops its KV.
-    Only the final slots are available to questions. Order and boundaries
+    Only the final slots condition text generation. Optional pointer ranking
+    additionally keeps a vector per covered span. Order and boundaries
     can affect answers. This is not equivalent to exact full attention.
 
     For edits to the same authorized corpus, reuse_writer_prefix=True retains
@@ -288,20 +297,26 @@ class NativeSession:
         return lambda query, result: read(query, result)["text"]
 
     def orient_server(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes] | None = None, *,
-                      receipt_path: str | Path, run_id: str, version: str | None = None, max_new_tokens: int = 32):
+                      receipt_path: str | Path, run_id: str, version: str | None = None, max_new_tokens: int = 32,
+                      rank_pointers: bool = False):
         """Construct the in-process MCP handler. No network or subprocess is started.
 
         Use a dedicated Atlas with no reader_fn. Rebuild the handler on source
         changes. Use full output because compact modes may omit reader text.
+        rank_pointers=True takes the top k across all indexed spans directly
+        from the same feedback pass as the text, with no per-file cap. When
+        rebinding by version this requires enable_ranking=True at load.
         """
         from atlas.mcp_orient import OrientServer
 
+        if type(rank_pointers) is not bool:
+            raise ValueError("rank_pointers must be boolean")
         if atlas.reader_fn is not None or not run_id.strip():
             raise ValueError("expected an Atlas without a reader hook and a nonempty run ID")
-        read = self._bind_atlas(atlas, index_dir, sources, version, max_new_tokens)
-        backend = _ResidentBackend(atlas, read, self._limit, max_new_tokens)
+        read = self._bind_atlas(atlas, index_dir, sources, version, max_new_tokens, rank_pointers)
+        backend = _ResidentBackend(atlas, read, self._limit, max_new_tokens, rank_pointers)
         return OrientServer(atlas, backend=backend, index_dir=index_dir,
-                            receipt_path=receipt_path, run_id=run_id)
+                            receipt_path=receipt_path, run_id=run_id, max_per_source=0 if rank_pointers else 1)
 
     def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
                    enable_follow: bool = False, enable_ranking: bool = False) -> str:
@@ -375,11 +390,11 @@ class NativeSession:
             raise RuntimeError("resident corpus retired during follow-up")
         return read.value
 
-    def _bind_atlas(self, atlas, index_dir, sources, version, max_new_tokens):
+    def _bind_atlas(self, atlas, index_dir, sources, version, max_new_tokens, rank_pointers=False):
         if (sources is None) == (version is None):
             raise ValueError("supply either complete sources or a loaded Atlas version")
         if sources is not None:
-            version = self.load_atlas(atlas, index_dir, sources)
+            version = self.load_atlas(atlas, index_dir, sources, enable_ranking=rank_pointers)
         world = self._worlds.head().payload
         if (world is None or world.version != version or world.binding is None
                 or world.binding.publication is not atlas._publication
@@ -387,12 +402,14 @@ class NativeSession:
             raise RuntimeError("version is not bound to this Atlas")
         world.binding.validate()
         digest = world.binding.digest
+        if rank_pointers and world.binding.value_index is None:
+            raise ValueError("load_atlas with enable_ranking=True is required")
 
-        def orient(query, result):
+        def orient(query, result, rank_k=None):
             if result.loaded_manifest_sha256 != digest:
                 raise RuntimeError("orientation and resident corpus have different manifests")
             # The pinned generation checks the manifest on both sides of decoding.
-            answer = self.ask(query, version=version, max_new_tokens=max_new_tokens)
+            answer = self.ask(query, version=version, max_new_tokens=max_new_tokens, rank_k=rank_k)
             if answer["status"] != "generated":
                 raise RuntimeError("resident corpus retired during orientation")
             return answer
@@ -504,8 +521,13 @@ class NativeSession:
             return world.version
 
     @torch.no_grad()
-    def ask(self, question: str, *, version: str | None, max_new_tokens: int = 32) -> dict:
+    def ask(self, question: str, *, version: str | None, max_new_tokens: int = 32,
+            rank_k: int | None = None) -> dict:
         """Pass None for query only. Count compilation once per version across calls.
+
+        With enable_ranking=True at load, rank_k requests candidate pointers
+        and centered cosine scores from this same query before generation.
+        These are suggestions only. Verify bytes before relying on the text.
 
         Prefill counts include each repeated header. Serialization measures CPU
         input preparation, excluding window assembly, checkpoint hashing and donor
@@ -516,19 +538,26 @@ class NativeSession:
             raise ValueError("invalid generation budget")
         if version is not None and not isinstance(version, str):
             raise ValueError("expected a session version or None")
+        if rank_k is not None and (version is None or type(rank_k) is not int or rank_k < 1):
+            raise ValueError("ranking requires a resident version and positive rank_k")
 
         with self._device:
             self._check()
             if version is None:
                 return self._generate(None, suffix, version, max_new_tokens)
-            read = self._worlds.read(lambda pin: self._generate(pin.payload, suffix, version, max_new_tokens)
+            read = self._worlds.read(lambda pin: self._generate(pin.payload, suffix, version, max_new_tokens, rank_k)
                                       if pin.payload is not None and pin.payload.version == version else None)
             if read.value is None:
                 return {"status": "abstained", "version": version}
             return read.value
 
 
-    def _generate(self, world, suffix, version, max_new_tokens):
+    def _generate(self, world, suffix, version, max_new_tokens, rank_k=None):
+        options = {}
+        if rank_k is not None:
+            if world is None or world.binding is None or world.binding.value_index is None:
+                raise ValueError("load_atlas with enable_ranking=True is required")
+            options["_value_readout"] = (world.binding.value_index, rank_k)
         if world is not None and world.binding is not None:
             world.binding.validate()
         if world is not None and world.writer_stamp != self._writer_stamp():
@@ -540,7 +569,7 @@ class NativeSession:
         self._reader._check_seq_limit(length + 2 + max_new_tokens, self._limit)
         result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
                                     transition=self._params.transition, latent_steps=2,
-                                    max_new_tokens=max_new_tokens)
+                                    max_new_tokens=max_new_tokens, **options)
         if world is not None and world.binding is not None:
             world.binding.validate()
         return dict(result, version=version, status="generated",
@@ -619,24 +648,60 @@ class NativeSession:
 
 
 class _ResidentBackend:
-    """Serve an independently generated orientation alongside Atlas candidate pointers."""
+    """Supply Atlas or resident value candidates alongside the generated orientation."""
 
     kind = "tier1"
     name = "native_resident"
 
-    def __init__(self, atlas, read, limit, max_new_tokens):
+    def __init__(self, atlas, read, limit, max_new_tokens, rank_pointers=False):
         self.atlas, self.read = atlas, read
         self.limit, self.max_new_tokens = limit, max_new_tokens
+        self.rank_pointers = rank_pointers
+        if rank_pointers:
+            from atlas.mcp_orient import folder_counts
+
+            self.name = "native_resident_values"
+            state = atlas._publication.head().payload
+            sources = {state.pointers[int(i)].source_id for i in state.active_ids}
+            self.source_count = len(sources)
+            self.folders = tuple(folder_counts(sources).items())
+
+    def _resident_result(self, query, k):
+        from atlas.engine import FunnelTelemetry, OrientationResult
+
+        pin = self.atlas._publication.head()
+        state = pin.payload
+        answer = self.read(query, state, rank_k=k)
+        if self.atlas._publication.head() is not pin or self.atlas._publication.is_fenced:
+            raise RuntimeError("Atlas changed during value ranking")
+        pointers = answer["pointers"]
+        n, width = len(pointers), answer["indexed_spans"]
+        result = OrientationResult(
+            query=query, orientation_text="", pointers=pointers, pointer_scores=answer["pointer_scores"],
+            pointer_roles=("direct",) * n, sufficiency_score=0., partial=not pointers,
+            epoch_id=state.epoch_id, data_version=state.data_version,
+            funnel=FunnelTelemetry(len(state.active_ids), width, width, 0, 0., n, n, 0, answer["readout_ms"]),
+            active_source_count=self.source_count, active_folder_counts=self.folders,
+            loaded_manifest_sha256=state.loaded_manifest_sha256,
+            warnings=("Experimental latent ranking. Scores are centered cosine similarities.",))
+        return result, answer
 
     def orient(self, query, *, k, hop2_quota, max_per_source):
         if self.atlas.reader_fn is not None:
             raise RuntimeError("unexpected second reader on resident backend")
-        result = self.atlas.orient(query, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source)
-        answer = self.read(query, result)
+        if self.rank_pointers:
+            result, answer = self._resident_result(query, k)
+        else:
+            result = self.atlas.orient(query, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source)
+            answer = self.read(query, result)
         version = answer["version"]
         # Account for actual memory inputs. Candidate spans were never opened
         # or fed back to the reader and cannot be counted as evidence used.
         items = [f"{version}:slots"]
+        budget = {}
+        if self.rank_pointers:
+            items.append(f"{version}:values")
+            budget = {"indexed_spans": answer["indexed_spans"], "readout_ms": answer["readout_ms"]}
         if answer["memory_tokens"]:
             items.append(f"{version}:prefix")
         text = answer["text"]
@@ -650,7 +715,7 @@ class _ResidentBackend:
             "pin_identity": version, "admitted_items": items, "used_items": items,
             "reader_invocations": 1, "latent_steps": answer["latent_steps"],
             "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
-            "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens,
+            "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens, **budget,
                               **{key: answer[key] for key in ("corpus_tokens", "writer_passes", "reused_windows",
                                                              "compilation",
                                                              "memory_tokens", "global_slots", "prompt_tokens",
