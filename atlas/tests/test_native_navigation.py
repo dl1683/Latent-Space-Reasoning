@@ -98,6 +98,22 @@ def test_second_pass_can_reach_a_span_without_question_words(tmp_path):
         navigate("ferry", ranked=[*hits, replace(hits[0], byte_end=1)], **opts)
 
 
+def test_training_panel_keeps_unjudged_documents_out_of_negatives(monkeypatch):
+    from atlas.benchmarks import native_musique_navigation as replay
+
+    data = {"a": b"first document", "b": b"second document", "c": b"unjudged", "d": b"redacted"}
+    cases = [("first question", {"a"}), ("changed question", {"d"})]
+    supervision = [("answer", {"b", "d"}), ("other answer", {"c"})]
+    monkeypatch.setattr(replay, "_panel", lambda *args, **kw: (data, cases, {"d"}, supervision))
+    docs, pairs, plan = replay.training_panel(None, 0, temperature=.1, weight=1.)
+    assert docs == [v.decode() for v in data.values()]
+    assert pairs == [("first question", "answer")]
+    assert {p.source_id for p in plan.pointers} == set(data)
+    positives, negatives = plan.labels["first question"]
+    assert {p.source_id for p in positives} == {"a"}
+    assert {p.source_id for p in negatives} == {"b"}
+
+
 def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     from unittest.mock import Mock
     from atlas.benchmarks import native_musique_navigation as replay

@@ -29,7 +29,7 @@ from atlas.engine import Atlas
 TRAIN = "83a75b1e11e4e9bb8f8308e72ac40ca617ae4431b3a0d955b61cab259248490a"
 
 
-def _panel(path, panel, title_last=False):
+def _panel(path, panel, title_last=False, *, training=False):
     if panel not in range(4):
         raise ValueError("expected train panel 0 through 3")
     digest = sha256()
@@ -44,8 +44,9 @@ def _panel(path, panel, title_last=False):
     if len({r["id"] for r in records}) != 128:
         raise ValueError("duplicate case IDs")
     data, cases, changed = {}, [], set()
+    supervision = []
     for record in records:
-        support = set()
+        support, distractors = set(), set()
         for p in record["paragraphs"]:
             raw = (p["title"] + "\n" + p["paragraph_text"]).encode()
             key = sha256(raw).hexdigest() + ".txt"
@@ -57,10 +58,53 @@ def _panel(path, panel, title_last=False):
             data[key] = safe
             if p["is_supporting"]:
                 support.add(key)
+            else:
+                distractors.add(key)
         if not support:
             raise ValueError("missing paragraph labels")
         cases.append((record["question"], support))
+        if training:
+            supervision.append((record["answer"], distractors - support))
+    if training:
+        return dict(sorted(data.items())), cases, changed, supervision
     return dict(sorted(data.items())), cases, changed
+
+
+def training_panel(path, panel, *, temperature, weight, title_last=False):
+    """Return documents, examples and evidence for recurrent_gradients.
+
+    Use only for exploratory training. Labels are paragraph-level proxies.
+    Require every chunk of a support, use only that question's supplied
+    distractors as negatives, and never negative-sample from other questions.
+    Keep all sanitized documents in the writer. Skip changed supports and
+    changed distractors for supervision. No answer enters the source list.
+    """
+    from atlas.benchmarks.native_value_index import EvidencePlan
+
+    data, cases, changed, supervision = _panel(path, panel, title_last, training=True)
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()))
+    pointers = tuple(atlas.snapshot.pointers)
+    grouped = {name: [] for name in data}
+    for p in pointers:
+        grouped[p.source_id].append(p)
+
+    def spans(names):
+        return tuple(p for name in sorted(names) for p in grouped[name])
+
+    labels, examples = {}, []
+    for (question, support), (answer, distractors) in zip(cases, supervision, strict=True):
+        if support & changed:
+            continue
+        if question in labels:
+            raise ValueError("ambiguous duplicate question")
+        for name in support:
+            if not _complete([(p.byte_start, p.byte_end) for p in grouped[name]], len(data[name])):
+                raise ValueError("incomplete support coverage")
+        labels[question] = spans(support), spans(distractors - changed)
+        examples.append((question, answer))
+    return ([doc.decode() for doc in data.values()], examples,
+            EvidencePlan(tuple(data), pointers, labels, temperature, weight))
 
 
 def _complete(intervals, size):

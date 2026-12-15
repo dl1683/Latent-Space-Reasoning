@@ -6,13 +6,56 @@ same space. This is a similarity hypothesis, not attention attribution.
 """
 from bisect import bisect_left, bisect_right
 from functools import partial
+from hashlib import sha256
 import math
+from typing import Mapping, NamedTuple, Sequence
 
 import torch
 from torch.nn.functional import normalize
 
 from atlas.kv_reader import _extract_cache_layer_kv, serialize_exact_prefix_units
 from atlas.native_generate import _query_forward
+from atlas.snapshot import Pointer
+
+
+def _check_scale(temperature, weight):
+    if (any(type(v) not in (float, int) or not math.isfinite(v) for v in (temperature, weight))
+            or temperature <= 0 or weight < 0):
+        raise ValueError("expected positive temperature and nonnegative weight, both finite")
+
+
+class EvidencePlan(NamedTuple):
+    """Offline labels keyed by question. Document names follow writer order.
+
+    Supply the complete query-blind pointer table and (required, negative)
+    pointer sets per question. Only explicitly judged negatives compete.
+    """
+    names: Sequence[str]
+    pointers: Sequence[Pointer]
+    labels: Mapping[str, tuple[Sequence[Pointer], Sequence[Pointer]]]
+    temperature: float
+    weight: float
+
+    def prepare(self, reader, ids, documents, questions):
+        _check_scale(self.temperature, self.weight)
+        sources = {n: d.encode() for n, d in zip(self.names, documents, strict=True)}
+        if len(sources) != len(documents) or len(set(self.pointers)) != len(self.pointers):
+            raise ValueError("duplicate source names or pointers")
+        for p in self.pointers:
+            data = sources.get(p.source_id)
+            if (data is None or not 0 <= p.byte_start < p.byte_end <= len(data)
+                    or sha256(data[p.byte_start:p.byte_end]).hexdigest() != p.sha256):
+                raise ValueError("pointer does not match writer documents")
+        builder = ValueBuilder(reader, ids, documents, self.names, self.pointers)
+        covered = {p for p, _, _ in builder.spans}
+        aligned = []
+        for question in questions:
+            positive, negative = self.labels.get(question, ((), ()))
+            pos, neg = frozenset(positive), frozenset(negative)
+            if not pos or not neg or pos & neg or not (pos | neg) <= covered:
+                raise ValueError("expected disjoint covered evidence labels for every question")
+            aligned.append((pos, neg))
+        return builder, aligned
 
 
 def _ranges(reader, ids, documents, names, pointers):
@@ -154,9 +197,7 @@ class ValueIndex:
         """
         if self.rows.requires_grad or self.center.requires_grad or self.rows.is_inference():
             raise ValueError("expected frozen value rows created outside inference mode")
-        if (any(type(v) not in (float, int) or not math.isfinite(v) for v in (temperature, weight))
-                or temperature <= 0 or weight < 0):
-            raise ValueError("expected positive temperature and nonnegative weight, both finite")
+        _check_scale(temperature, weight)
         required = set(positives)
         indices = [i for i, p in enumerate(self.pointers) if p in required]
         if (not required or len(indices) != len(required) or len(indices) == len(self.pointers)

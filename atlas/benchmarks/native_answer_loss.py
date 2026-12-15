@@ -9,6 +9,7 @@ from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
 from atlas.kv_reader import (CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, _CHAT_CONTROL_RE,
                              active_kv_mask_len, serialize_exact_prefix_units)
 from atlas.native_generate import generate_from_bank
+from atlas.benchmarks.native_value_index import EvidencePlan
 
 
 class _WorldLinear(torch.nn.Linear):
@@ -370,7 +371,7 @@ def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw
 def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params: NativeWorldParameters,
                         documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
                         eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
-                        evidence: Sequence[Callable] | None = None) -> float:
+                        evidence: Sequence[Callable] | EvidencePlan | None = None) -> float:
     """Accumulate mean answer gradients for NativeSession's slot-only path.
 
     Supply authorized sanitized documents and plain (question, answer) pairs.
@@ -380,7 +381,8 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     No truncation of gradients across windows. Never change weights or inputs
     during replay. Caller clears gradients before use and on any failure.
     Optional evidence is one ValueIndex.supervise(...) per example from the
-    same frozen window prefills. Never attach targets to the writer itself.
+    same frozen window prefills, or an EvidencePlan to pool those windows
+    directly on the first pass. Never attach targets to the writer itself.
     """
     from torch.utils.checkpoint import checkpoint
 
@@ -398,15 +400,27 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len],
                            eos_id, max_total_tokens, raw=True)
     seeds = params.seeds
+    builder = None
+    if isinstance(evidence, EvidencePlan):
+        builder, labels = evidence.prepare(reader, ids, documents, [q for q, _ in examples])
 
     def write(window, prior, seed_input):
         bank = reader._prefill_cpu_ids(window)
+        if builder is not None:
+            with torch.no_grad():
+                builder.append(bank)
         return write_world(reader, gated, bank, seed_input, params.project, prior=prior)
 
     state = None
     for window in _writer_windows(ids, reader.sink_len, max_total_tokens - seeds.shape[1]):
         reader._check_seq_limit(window.shape[1] + seeds.shape[1], max_total_tokens)
         state = checkpoint(write, window, state, seeds, use_reentrant=False)
+    if builder is not None:
+        index = builder.finish()
+        # Backward replays write() in reverse. Never append replayed windows.
+        builder = None
+        evidence = [index.supervise(pos, negatives=neg, temperature=evidence.temperature,
+                                    weight=evidence.weight) for pos, neg in labels]
     batch = WorldBatch(None, [(q.to(reader.device), y.to(reader.device)) for q, y in cases], evidence)
     return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
 

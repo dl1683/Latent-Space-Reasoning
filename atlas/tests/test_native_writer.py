@@ -17,6 +17,60 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_recurrent_evidence_reuses_forward_windows_only(self):
+        from atlas.benchmarks.native_world_check import public_inputs
+        from atlas.benchmarks.native_value_index import EvidencePlan
+        from atlas.engine import Atlas
+
+        reader, tok = self._recording_reader()
+        docs, _, _ = public_inputs(tok)
+        atlas = Atlas()
+        names = ["goal.txt", "readme.txt"]
+        atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in zip(names, docs)])
+        pointers = tuple(atlas.snapshot.pointers)
+        pos, neg = [[p for p in pointers if p.source_id == n] for n in names]
+        plan = EvidencePlan(names, pointers, {"Which call?": (pos, neg)}, .1, 1.)
+        seeds = self.seeds.detach().float().requires_grad_()
+        params = SimpleNamespace(training=False, seeds=seeds, project=None, transition=None)
+        windows = []
+        refs = []
+
+        def prefill(ids):
+            windows.append(ids)
+            values = torch.sin(ids.float().view(1, 1, -1, 1) * torch.linspace(.001, .01, 128))
+            values = values.expand(36, 8, -1, -1)
+            refs.append(weakref.ref(values))
+            return values, values, ids.shape[1]
+
+        def write(r, g, bank, seed, project, prior=None):
+            return (seed[:, :, :512] if prior is None else prior).tanh()
+
+        def score(r, g, bank, slots, query, targets, transition, *, evidence):
+            self.assertTrue(all(ref() is None for ref in refs))
+            values = slots[:, :4].reshape(1, 8, 2, 128)
+            return SimpleNamespace(loss=evidence({35: (None, values)}, 36, 2))
+
+        def run(evidence):
+            return native.recurrent_gradients(reader, self.gated, params, docs, [("Which call?", "orient")],
+                                              eos_id=tok.eos_token_id, max_total_tokens=128,
+                                              max_corpus_tokens=512, evidence=evidence)
+
+        reader._prefill_cpu_ids = prefill
+        with self.assertRaisesRegex(ValueError, "pointer does not match"):
+            run(plan._replace(names=names[::-1]))
+        with self.assertRaisesRegex(ValueError, "evidence labels"):
+            run(plan._replace(labels={}))
+        self.assertFalse(windows)
+        with patch.object(native, "write_world", write), patch.object(native, "answer_loss", score):
+            self.assertGreater(run(plan), 0)
+        ids = reader._framed_cpu_ids(docs, max_total_tokens=512)
+        expected = list(native._writer_windows(ids, reader.sink_len, 128 - seeds.shape[1]))
+        self.assertGreater(len(expected), 2)
+        for got, want in zip(windows, expected + expected[::-1], strict=True):
+            self.assertTrue(torch.equal(got, want))
+        self.assertGreater(seeds.grad.abs().sum().item(), 0)
+
     def _recording_reader(self):
         from transformers import AutoTokenizer
 
