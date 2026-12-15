@@ -38,6 +38,7 @@ class NativeWriterTests(unittest.TestCase):
             self.assertNotIn(answer["version"], json.dumps(result))
             self.assertIn(answer["text"], result["content"][0]["text"])
             self.assertEqual(result["structuredContent"]["orientation_text"], answer["text"])
+            self.assertIn("unverified", " ".join(result["structuredContent"]["warnings"]))
             self.assertTrue(result["structuredContent"]["pointers"])
             routed = atlas.orient("What is the end goal?", k=1)
             empty = replace(routed, pointers=(), pointer_roles=(), pointer_scores=())
@@ -46,8 +47,13 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(partial["orientation_text"], answer["text"])
             self.assertEqual(partial["pointers"], [])
             self.assertTrue(partial["partial"])
-            self.assertEqual(ask.call_count, 2)
-            first, second = [json.loads(line) for line in log.read_text().splitlines()]
+            ask.return_value = dict(answer, stop_reason="token_limit")
+            capped = server.handle(request)["result"]["structuredContent"]
+            self.assertTrue(capped["partial"])
+            self.assertIn("token limit", " ".join(capped["warnings"]))
+            self.assertEqual(ask.call_count, 3)
+            first, second, third = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertFalse(third["native_memory_success"])
             self.assertTrue(first["native_memory_success"])
             self.assertFalse(second["native_memory_success"])
             self.assertEqual(second["memory_status"], "partial_memory")
@@ -397,6 +403,27 @@ class NativeWriterTests(unittest.TestCase):
                 self.assertIs(call.kwargs["transition"], transition)
                 self.assertEqual(call.kwargs["latent_steps"], 2)
                 self.assertEqual(call.kwargs["max_new_tokens"], 8)
+
+        self.gated.training = False
+        memories = [object(), object()]
+        self.gated.prepare_memory.side_effect = memories
+        controls = dict(matched=torch.ones(1, 32, 512), swapped=torch.zeros(1, 32, 512),
+                        transition=transition, version="current", max_new_tokens=8)
+        with patch.object(native, "generate_from_bank", return_value={"text": "recorded"}) as gen:
+            with self.assertRaisesRegex(ValueError, "without_prefix"):
+                native.generate_memory_controls(reader, self.gated, None, prompts, **controls)
+            with self.assertRaisesRegex(ValueError, "without_prefix"):
+                native.generate_memory_controls(reader, self.gated, self.bank, prompts, without_prefix=True,
+                                                **controls)
+            rows = native.generate_memory_controls(reader, self.gated, None, prompts, without_prefix=True,
+                                                    **controls)
+            self.assertEqual(gen.call_count, 6)
+            for i, call in enumerate(gen.call_args_list):
+                self.assertIsNone(call.args[1])
+                self.assertEqual(call.args[2], CHAT_SINK_PREFIX + prompts[str(i // 3)])
+                self.assertIs(call.kwargs["memory"], [None, *memories][i % 3])
+            for arm in ("off", "matched", "swapped"):
+                self.assertTrue(all(r["prefix_attached"] is False for r in rows[arm]))
 
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)

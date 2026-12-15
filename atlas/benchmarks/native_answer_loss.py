@@ -6,7 +6,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
-from atlas.kv_reader import NativeKvReader, active_kv_mask_len, serialize_exact_prefix_units
+from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, active_kv_mask_len, serialize_exact_prefix_units
 from atlas.native_generate import generate_from_bank
 
 
@@ -187,10 +187,11 @@ def answer_loss(reader: NativeKvReader, gated: GatedLatentReader,
 
 @torch.no_grad()
 def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
-                             bank: tuple[Tensor, Tensor, int], prompts: dict[str, str], *,
+                             bank: tuple[Tensor, Tensor, int] | None, prompts: dict[str, str], *,
                              version: str, matched: Tensor, swapped: Tensor,
                              transition: Callable[[Tensor], Tensor], max_new_tokens: int,
-                             reset: Tensor | None = None, stale: Tensor | None = None) -> dict:
+                             reset: Tensor | None = None, stale: Tensor | None = None,
+                             without_prefix: bool = False) -> dict:
     """Run late questions against one frozen prefix with off, matched and foreign G.
 
     Offline only. Caller verifies snapshot custody, independent source assignment,
@@ -202,15 +203,31 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
     For maintenance pass matched=the revised slots, reset=the same writer on
     the current corpus without its prior, stale=the unchanged earlier slots.
     Use only where both histories remain authorized. Never cross withdrawals.
+
+    For a separate diagnostic, pass bank=None and without_prefix=True. Supply
+    the same question suffixes. Only the chat header precedes each question,
+    so off has no corpus input and matched/swapped have only their G slots.
+    This changes positions and context. Compare within each condition first.
     """
     if torch.is_inference_mode_enabled() or gated.training or reader.model.training:
         raise ValueError("use eval mode outside inference_mode for prepared memory")
-    if not _prefix_length(reader, gated, bank) or not prompts or not callable(transition):
-        raise ValueError("expected a corpus prefix, questions and transition")
+    if (bank is None) != without_prefix:
+        raise ValueError("omitting the corpus bank requires explicit without_prefix=True and bank=None")
+    _prefix_length(reader, gated, bank)
+    if not prompts or not callable(transition):
+        raise ValueError("expected questions and transition")
     if getattr(transition, "training", False):
         raise ValueError("transition must be in eval mode")
     if not all(isinstance(s, str) and s.strip() for s in (version, *prompts, *prompts.values())):
         raise ValueError("expected nonempty version, case IDs and suffixes")
+    if without_prefix:
+        if reader.sink_prefix != CHAT_SINK_PREFIX:
+            raise ValueError("the prefix-free diagnostic requires the chat header")
+        for suffix in prompts.values():
+            query = reader.tokenizer(suffix, add_special_tokens=False)["input_ids"]
+            full = reader.tokenizer(CHAT_SINK_PREFIX + suffix, add_special_tokens=True)["input_ids"]
+            if not query or reader.sink_ids[0].tolist() + query != full:
+                raise ValueError("chat header/question boundary mismatch")
     variants = {"matched": matched, "swapped": swapped}
     if (reset is None) != (stale is None):
         raise ValueError("supply both reset and stale slots for maintenance")
@@ -227,10 +244,13 @@ def generate_memory_controls(reader: NativeKvReader, gated: GatedLatentReader,
         memories[name] = gated.prepare_memory(LatentMemoryInput(global_slots=slots))
     rows = {arm: [] for arm in memories}
     for case, prompt in prompts.items():
+        if without_prefix:
+            prompt = CHAT_SINK_PREFIX + prompt
         for arm, memory in memories.items():
             result = generate_from_bank(reader, bank, prompt, gated=gated, memory=memory,
                                         transition=transition, latent_steps=2, max_new_tokens=max_new_tokens)
-            rows[arm].append(dict(result, case=case, version=version, status="generated"))
+            rows[arm].append(dict(result, case=case, version=version, status="generated",
+                                  prefix_attached=not without_prefix))
     result = {"identical_slots": torch.equal(matched, swapped), **rows}
     if reset is not None:
         result.update(identical_reset=torch.equal(matched, reset), identical_stale=torch.equal(matched, stale))

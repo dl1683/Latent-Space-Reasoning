@@ -224,8 +224,12 @@ class _ResidentBackend:
         # or fed back to the reader and cannot be counted as evidence used.
         items = [f"{version}:prefix", f"{version}:slots"]
         text = answer["text"]
-        partial = result.partial or not text.strip() or not result.pointers
-        return replace(result, orientation_text=text, partial=partial), {
+        capped = answer["stop_reason"] == "token_limit"
+        partial = result.partial or not text.strip() or not result.pointers or capped
+        warnings = (*result.warnings, "Generated orientation is unverified. Open candidate spans before citing them.")
+        if capped:
+            warnings += ("Reader reached the token limit.",)
+        return replace(result, orientation_text=text, partial=partial, warnings=warnings), {
             "actual_backend": self.name, "source_manifest_id": "sha256:" + result.loaded_manifest_sha256,
             "pin_identity": version, "admitted_items": items, "used_items": items,
             "reader_invocations": 1, "latent_steps": answer["latent_steps"],

@@ -33,6 +33,17 @@ class MemoryComparisonTest(unittest.TestCase):
                                                 repairs=1, regressions=1))
         self.assertEqual(result["pair_transitions"], [[0, 0, 0], [0, 0, 1], [0, 1, 0]])
 
+    def test_do_not_credit_exact_cache_as_slot_only_success(self):
+        bare = [dict(row, prefix_attached=False) for row in self.good]
+        cached = [dict(row, prefix_attached=True) for row in self.good]
+        for other in (cached, self.good):
+            with self.assertRaisesRegex(ValueError, "prefix condition"):
+                compare_memory_answers(self.manifest, memory_off=bare, memory_on=bare, swapped=other)
+        report = compare_memory_answers(self.manifest, memory_off=bare, memory_on=bare, swapped=bare)
+        self.assertIs(report["prefix_attached"], False)
+        with self.assertRaisesRegex(ValueError, "cache length"):
+            compare_memory_answers(self.manifest, memory_off=bare, memory_on=[dict(bare[0], memory_tokens=325)])
+
     def test_content_gain_vs_swap_damage_and_missing_outputs(self):
         wrong = [dict(row, gen="wrong") for row in self.good]
         result = compare_memory_answers(self.manifest, memory_off=[wrong[0], *self.good[1:]],

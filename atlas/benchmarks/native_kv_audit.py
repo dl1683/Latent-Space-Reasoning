@@ -57,6 +57,8 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
                         for keys in pairs.values()):
         raise ValueError("each case needs two distinct normalized targets")
 
+    prefix_modes = set()
+
     def score(rows):
         outcomes = {}
         statuses = Counter()
@@ -73,6 +75,16 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
             if status != "generated":
                 outcomes[k] = False
                 continue
+            attached = row.get("prefix_attached")
+            if "prefix_attached" in row and type(attached) is not bool:
+                raise ValueError("expected boolean prefix_attached")
+            if attached is not None and "memory_tokens" in row:
+                n = row["memory_tokens"]
+                if type(n) is not int or n < 0 or (n > 0) != attached:
+                    raise ValueError("prefix flag disagrees with reported cache length")
+            prefix_modes.add(attached)
+            if len(prefix_modes) > 1:
+                raise ValueError("compare one corpus prefix condition at a time")
             answer = row.get("text", row.get("gen"))
             if not isinstance(answer, str):
                 raise ValueError("generated output requires full answer text")
@@ -128,6 +140,8 @@ def compare_memory_answers(manifest: Iterable[dict], *, memory_off: Iterable[dic
                 "pairs": patterns(common_pairs, off_pairs, on_pairs, foreign_pairs),
             },
         }
+    if prefix_modes and None not in prefix_modes:
+        result["prefix_attached"] = next(iter(prefix_modes))
     return result
 
 
