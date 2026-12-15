@@ -198,13 +198,26 @@ class NativeWriterTests(unittest.TestCase):
         self.assertTrue(report["all_four"][rows[0]["question"]]["full"])
         self.assertFalse(report["all_four"][rows[1]["question"]]["full"])
 
-    def test_resident_mcp_separates_reader_use_from_pointer_coverage(self):
+    def _exact_session(self, limit=512):
         from atlas.benchmarks.native_session import NativeSession
+
+        reader = self.reader
+        reader.model.training = self.gated.training = False
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.tokenizer = Mock(return_value={"input_ids": torch.ones(1, 15, dtype=torch.long)})
+        reader.strict_exact_prefix_ids = Mock(return_value=torch.arange(64)[None])
+        reader._prefill_cpu_ids = Mock(return_value=self.bank)
+        self.gated.gates_all_zero.return_value = False
+        self.gated.prepare_memory.side_effect = lambda m: SimpleNamespace(global_slots=m.global_slots.clone())
+        params = SimpleNamespace(training=False, seeds=self.seeds, project=object(), transition=object())
+        return NativeSession(reader, self.gated, params, max_total_tokens=limit)
+
+    def test_resident_mcp_separates_reader_use_from_pointer_coverage(self):
         from atlas.engine import Atlas
 
         sources = {"GOAL.md": (Path(__file__).resolve().parents[2] / "GOAL.md").read_bytes()}
         atlas = Atlas()
-        harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=2048)
+        harness = self._exact_session(2048)
         answer = dict(status="generated", text="resident orientation", version="private-version",
                       memory_tokens=800, corpus_tokens=800, writer_passes=1, reused_windows=0,
                       compilation={"prefill_tokens": 800},
@@ -212,11 +225,13 @@ class NativeWriterTests(unittest.TestCase):
                       forward_passes=6, latent_steps=2, stop_reason="stop_id")
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
                        params=dict(name="atlas_orient", arguments=dict(query="What is the end goal?", k=1)))
-        with tempfile.TemporaryDirectory() as temp, patch.object(harness, "load", return_value=answer["version"]), \
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("atlas.benchmarks.native_session.write_world", return_value=torch.ones(1, 32, 512)), \
                 patch.object(harness, "ask", return_value=answer) as ask:
             atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
             log = Path(temp) / "calls.jsonl"
             server = harness.orient_server(atlas, temp, sources, receipt_path=log, run_id="public")
+            answer["version"] = harness._worlds.head().payload.version
             sources.clear()
             result = server.handle(request)["result"]
             self.assertNotIn(answer["version"], json.dumps(result))
@@ -257,31 +272,34 @@ class NativeWriterTests(unittest.TestCase):
                 self.assertNotIn(answer["text"], json.dumps(row))
 
     def test_atlas_reader_matches_live_manifest_and_source_bytes(self):
-        from atlas.benchmarks.native_session import NativeSession
         from atlas.engine import Atlas
 
         root = Path(__file__).resolve().parents[2]
         sources = {"README.md": (root / "README.md").read_bytes().split(b"## Current evidence")[0],
                    "GOAL.md": (root / "GOAL.md").read_bytes().split(b"## Immediate Focus")[0]}
         atlas = Atlas()
-        harness = NativeSession(self.reader, self.gated, Mock(), max_total_tokens=512)
+        harness = self._exact_session()
         query = "How does the corpus change?"
-        with tempfile.TemporaryDirectory() as temp, patch.object(harness, "load", return_value="v") as load, \
-                patch.object(harness, "ask", return_value={"status": "generated", "text": "resident"}) as ask:
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("atlas.benchmarks.native_session.write_world", return_value=torch.ones(1, 32, 512)), \
+                patch("atlas.benchmarks.native_session.generate_from_bank", return_value={"text": "resident"}) as ask:
             atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
             with self.assertRaisesRegex(ValueError, "complete"):
                 harness.atlas_reader(atlas, temp, {"GOAL.md": sources["GOAL.md"]})
             with self.assertRaisesRegex(ValueError, "unverified"):
                 harness.atlas_reader(atlas, temp, {**sources, "GOAL.md": b"different"})
-            load.assert_not_called()
+            self.reader._prefill_cpu_ids.assert_not_called()
             atlas.reader_fn = harness.atlas_reader(atlas, temp, sources)
-            load.assert_called_once_with([sources[k].decode() for k in sorted(sources)])
+            self.reader.strict_exact_prefix_ids.assert_called_once_with(
+                tuple(sources[k].decode() for k in sorted(sources)), max_total_tokens=512)
             sources.clear()
             out = atlas.orient(query, k=2)
             self.assertTrue(out.pointers)
             self.assertTrue(out.orientation_text.startswith("resident"))
             self.assertIn("NOT exhaustive", out.orientation_text)
-            ask.assert_called_once_with(query, version="v", max_new_tokens=32)
+            ask.assert_called_once()
+            self.assertIn(query, ask.call_args.args[2])
+            self.assertEqual(ask.call_args.kwargs["max_new_tokens"], 32)
             manifest = Path(temp) / "manifest.json"
             original = manifest.read_bytes()
             stamp = manifest.stat().st_mtime_ns
@@ -458,6 +476,62 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(len(parts), before + 1)
         self.assertEqual(harness.ask("Old?", version=version)["status"], "abstained")
         self.gated.prepare_memory.assert_called_once()
+
+    def test_mcp_adopts_refinement_only_on_original_live_atlas(self):
+        from atlas.benchmarks import native_session as session
+        from atlas.engine import Atlas
+
+        harness = self._exact_session()
+        atlas = Atlas()
+        sources = {"goal.md": b"Persistent memory can guide a search.", "other.md": b"Verify source spans."}
+        query = "What guides search?"
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name="atlas_orient", arguments=dict(query=query, k=1)))
+
+        def write(*args, prior=None):
+            return torch.zeros(1, 32, 512) if prior is None else prior + 1
+
+        def generate(*args, memory, **kwargs):
+            return dict(text=f"answer {int(memory.global_slots[0, 0, 0])}", stop_reason="stop_id",
+                        memory_tokens=64, prompt_tokens=15, generated_tokens=2, forward_passes=6, latent_steps=2)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(session, "write_world", side_effect=write), \
+                patch.object(session, "generate_from_bank", side_effect=generate):
+            atlas.maintain(add_or_edit_sources=list(sources.items()), persist_dir=temp)
+            version = harness.load_atlas(atlas, temp, sources)
+            sources.clear()
+            old = harness.atlas_reader(atlas, temp, version=version)
+            result = atlas.orient(query, k=1)
+            self.assertEqual(old(query, result), "answer 0")
+            new = harness.refine(version=version, questions=["Check?"], validate=lambda a, b: True)["version"]
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                old(query, result)
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                harness.atlas_reader(Atlas(), temp, version=new)
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                harness.atlas_reader(atlas, temp, version=version)
+            with self.assertRaisesRegex(ValueError, "either"):
+                harness.atlas_reader(atlas, temp, {}, version=new)
+            log = Path(temp) / "calls.jsonl"
+            server = harness.orient_server(atlas, temp, version=new, receipt_path=log, run_id="adopt")
+            self.assertEqual(server.handle(request)["result"]["structuredContent"]["orientation_text"], "answer 1")
+            receipt = json.loads(log.read_text())
+            self.assertEqual(receipt["pin_identity"], new)
+            self.assertEqual(receipt["memory_budget"]["compilation"]["prefill_tokens"], 0)
+            self.reader._prefill_cpu_ids.assert_called_once()
+
+            def withdraw(a, b):
+                atlas.maintain(withdraw_sources=["other.md"])
+                return True
+
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                harness.refine(version=new, questions=["Check?"], validate=withdraw)
+            self.assertEqual(harness._worlds.head().payload.version, new)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                harness.ask(query, version=new)
+            direct = harness.load(["unbound"])
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                harness.atlas_reader(atlas, temp, version=direct)
 
     def test_same_source_refinement_requires_independent_acceptance(self):
         from atlas.benchmarks import native_session as session

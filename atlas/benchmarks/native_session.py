@@ -14,6 +14,10 @@ For a dedicated Atlas instance with a persisted source census, use
 Rebind after maintenance. The hook adds text only when Atlas returns pointers.
 Alternatively, on an Atlas without that hook, use session.orient_server(...)
 for the full MCP response and separate per-call receipts, even without pointers.
+
+To keep an accepted refinement, start with session.load_atlas(atlas, index_dir,
+sources). Pass the resulting version to refine, then pass version=result["version"]
+instead of sources to atlas_reader or orient_server on the same Atlas generation.
 """
 from dataclasses import replace
 import hashlib
@@ -42,6 +46,21 @@ class _CompileCost(NamedTuple):
     skipped_document_tokens: int
 
 
+class _Binding(NamedTuple):
+    publication: Publication
+    pin: Pin
+    directory: Path
+    digest: str
+
+    def validate(self):
+        from atlas.snapshot import _disk_manifest_token
+
+        if (not self.digest or _disk_manifest_token(self.directory) != "sha256:" + self.digest
+                or self.publication.is_fenced or self.publication.head() is not self.pin
+                or self.pin.payload.loaded_manifest_sha256 != self.digest):
+            raise RuntimeError("Atlas generation changed or unavailable")
+
+
 class _Corpus(NamedTuple):
     version: str
     bank: tuple[torch.Tensor, torch.Tensor, int] | None
@@ -53,6 +72,7 @@ class _Corpus(NamedTuple):
     reused: int
     cost: _CompileCost
     documents: tuple[tuple[bytes, int], ...]
+    binding: _Binding | None
 
 
 def _document_suffix(reader, documents, previous, stride, limit):
@@ -165,19 +185,19 @@ class NativeSession:
             if self._worlds.publish(old, Pin(old.epoch, old.version + 1, None)):
                 return
 
-    def atlas_reader(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
-                     max_new_tokens: int = 32):
+    def atlas_reader(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes] | None = None, *,
+                     version: str | None = None, max_new_tokens: int = 32):
         """Build an Atlas.reader_fn from one complete, public UTF-8 corpus.
 
         Validate caller-supplied bytes against the active census at load only.
         At read time check the in-memory pin and exact manifest, without opening
         source files. Raise on drift so no result combines different generations.
         """
-        read = self._bind_atlas(atlas, index_dir, sources, max_new_tokens)
+        read = self._bind_atlas(atlas, index_dir, sources, version, max_new_tokens)
         return lambda query, result: read(query, result)["text"]
 
-    def orient_server(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes], *,
-                      receipt_path: str | Path, run_id: str, max_new_tokens: int = 32):
+    def orient_server(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes] | None = None, *,
+                      receipt_path: str | Path, run_id: str, version: str | None = None, max_new_tokens: int = 32):
         """Construct the in-process MCP handler. No network or subprocess is started.
 
         Use a dedicated Atlas with no reader_fn. Rebuild the handler on source
@@ -187,27 +207,21 @@ class NativeSession:
 
         if atlas.reader_fn is not None or not run_id.strip():
             raise ValueError("expected an Atlas without a reader hook and a nonempty run ID")
-        read = self._bind_atlas(atlas, index_dir, sources, max_new_tokens)
+        read = self._bind_atlas(atlas, index_dir, sources, version, max_new_tokens)
         backend = _ResidentBackend(atlas, read, self._limit, max_new_tokens)
         return OrientServer(atlas, backend=backend, index_dir=index_dir,
                             receipt_path=receipt_path, run_id=run_id)
 
-    def _bind_atlas(self, atlas, index_dir, sources, max_new_tokens):
+    def load_atlas(self, atlas, index_dir: str | Path, sources: Mapping[str, bytes]) -> str:
+        """Compile verified sources once and return the version for refinement or binding."""
         from atlas.chunk import redact_source_bytes_v3
-        from atlas.snapshot import _disk_manifest_token, is_withheld_path
+        from atlas.snapshot import is_withheld_path
 
         directory = Path(index_dir).resolve()
         publication = atlas._publication
         pin = publication.head()
-        digest = pin.payload.loaded_manifest_sha256
-
-        def validate():
-            if (not digest or _disk_manifest_token(directory) != "sha256:" + digest
-                    or publication.is_fenced or publication.head() is not pin
-                    or pin.payload.loaded_manifest_sha256 != digest):
-                raise RuntimeError("Atlas generation changed or unavailable")
-
-        validate()
+        binding = _Binding(publication, pin, directory, pin.payload.loaded_manifest_sha256)
+        binding.validate()
         census = pin.payload.source_obs
         if not census or set(census) != set(sources):
             raise ValueError("expected the complete active Atlas source census")
@@ -219,25 +233,39 @@ class NativeSession:
                     or redact_source_bytes_v3(data)[1]):
                 raise ValueError("unverified or withheld Atlas source")
             documents.append(data.decode("utf-8"))
-        validate()
-        version = self.load(documents)
-        validate()
+        binding.validate()
+        return self._load(documents, binding)
+
+    def _bind_atlas(self, atlas, index_dir, sources, version, max_new_tokens):
+        if (sources is None) == (version is None):
+            raise ValueError("supply either complete sources or a loaded Atlas version")
+        if sources is not None:
+            version = self.load_atlas(atlas, index_dir, sources)
+        world = self._worlds.head().payload
+        if (world is None or world.version != version or world.binding is None
+                or world.binding.publication is not atlas._publication
+                or world.binding.directory != Path(index_dir).resolve()):
+            raise RuntimeError("version is not bound to this Atlas")
+        binding = world.binding
+        binding.validate()
 
         def orient(query, result):
-            if result.loaded_manifest_sha256 != digest:
+            if result.loaded_manifest_sha256 != binding.digest:
                 raise RuntimeError("orientation and resident corpus have different manifests")
-            validate()
+            # The pinned generation checks the manifest on both sides of decoding.
             answer = self.ask(query, version=version, max_new_tokens=max_new_tokens)
-            validate()
             if answer["status"] != "generated":
                 raise RuntimeError("resident corpus retired during orientation")
             return answer
 
         return orient
 
-    @torch.no_grad()
     def load(self, documents: Sequence[str]) -> str:
         """Compile once before any question. Caller supplies sanitized, ordered text."""
+        return self._load(documents, None)
+
+    @torch.no_grad()
+    def _load(self, documents, binding):
         old = self._worlds.head()
         empty = Pin(old.epoch, old.version + 1, None)
         if not self._worlds.publish(old, empty):
@@ -250,6 +278,8 @@ class NativeSession:
             self._check()
             if self._worlds.head() is not empty:
                 raise RuntimeError("corpus retired before compilation")
+            if binding is not None:
+                binding.validate()
             if self._gated.gates_all_zero():
                 raise ValueError("session requires active memory gates")
             if not documents or isinstance(documents, str):
@@ -315,7 +345,9 @@ class NativeSession:
             cost = _CompileCost(prefill, skipped, writes * p.seeds.shape[1],
                                 sum(t.numel() * t.element_size() for _, t in checkpoints), serialization_ms, skipped_docs)
             world = _Corpus(uuid4().hex, bank, memory, ids.shape[1] + cut, writes, tuple(checkpoints),
-                            stamp, reused, cost, metadata)
+                            stamp, reused, cost, metadata, binding)
+            if binding is not None:
+                binding.validate()
             new = Pin(empty.epoch, empty.version + 1, world)
             if not self._worlds.publish(empty, new):
                 raise RuntimeError("corpus retired during compilation")
@@ -347,6 +379,8 @@ class NativeSession:
 
 
     def _generate(self, world, suffix, version, max_new_tokens):
+        if world is not None and world.binding is not None:
+            world.binding.validate()
         if world is not None and world.writer_stamp != self._writer_stamp():
             raise RuntimeError("writer changed since load")
         bank, memory = (None, None) if world is None else (world.bank, world.memory)
@@ -357,6 +391,8 @@ class NativeSession:
         result = generate_from_bank(self._reader, bank, prompt, gated=self._gated, memory=memory,
                                     transition=self._params.transition, latent_steps=2,
                                     max_new_tokens=max_new_tokens)
+        if world is not None and world.binding is not None:
+            world.binding.validate()
         return dict(result, version=version, status="generated",
                     corpus_tokens=0 if world is None else world.corpus_tokens,
                     writer_passes=0 if world is None else world.writes,
@@ -376,8 +412,8 @@ class NativeSession:
         the device lock and must not reenter this session or release probe output.
         Rejection or a validator exception leaves the parent unchanged unless
         independently retired. This is not a source-revision or withdrawal API.
-        Direct session callers only: existing Atlas bindings become stale on
-        acceptance, and the current binding API recompiles rather than adopts.
+        Existing Atlas bindings become stale on acceptance. Rebind explicitly
+        with the returned version to retain the accepted state.
         """
         if not isinstance(version, str) or not version or not callable(validate):
             raise ValueError("expected a version and independent validator")
@@ -398,9 +434,12 @@ class NativeSession:
                 raise ValueError("refinement requires an exact corpus bank")
 
             def current():
+                if parent.binding is not None:
+                    parent.binding.validate()
                 if self._worlds.head() is not pin:
                     raise RuntimeError("corpus retired during refinement")
 
+            current()
             p = self._params
             prior = parent.memory.global_slots
             slots = write_world(self._reader, self._gated, parent.bank, p.seeds, p.project,
