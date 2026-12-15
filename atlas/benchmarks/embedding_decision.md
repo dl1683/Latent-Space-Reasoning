@@ -96,3 +96,66 @@ table payloads totaled 2560 bytes. Model scoring used 96560 unpadded
 tokens and 55.13 seconds summed over batches including tensor transfers,
 excluding loading, prompt creation, thermal checks and cooldown. Peak
 PyTorch allocation was 5989 MiB. No inference at read time.
+
+## Incoming links
+
+Set `incoming=True` at build time to rank sources that point *to*
+each record. First merge the two option orders, then apply log softmax
+within each origin. Keep up to four highest incoming scores per
+destination. Empty rows abstain. An origin with only one candidate
+does not cast a vote. The stored arrays and serving code are unchanged.
+Include direction in the attested runtime identity. A local preference
+over a weak shortlist may appear stronger than one over a strong list.
+
+This is an exploratory readout selected after examining the ordinal
+scores. We also checked the product, maximum and arithmetic mean of
+the forward and backward probabilities (23, 21 and 22 complete paths
+respectively). Using incoming links alone gave 38/64 correct first
+decisions and 26/64 complete paths. Both orientations were correct on
+13/32 first decisions and 5/32 paths. Against forward mean logits this
+gained 16 paths and lost seven. The first choice changed for 22/32
+assignment reversals, 8/32 subject changes and 3/32 value changes.
+The last effect is undesirable. Restoring the incoming tables reproduced
+the independent transpose calculation over 192 opens and 10597 bytes.
+Use `embedding_decision_replay.evaluate(..., incoming=True)` to repeat.
+
+## Sparse shipping networks
+
+The [shipping networks](embedding_shipping.md) have 24 records each.
+Using embedding_incoming.panel, fuse the top 16 by TF-IDF and by
+centered independent embedding cosine. Retain four candidates per
+record. The [prompt freeze](https://github.com/dl1683/Latent-Space-Reasoning/commit/35029ee2)
+uses the same decision model as above. Check DIGEST before scoring
+192 prompts in batches of four with a limit of 167 tokens each.
+The inputs use 30976 tokens and the active batch time was 17.35 s
+(5994 MiB peak allocated). Use the four shipping capture dicts keyed
+by seed and the [192, 4] option logits for evaluate and query_replay.
+
+Given the correct lead, forward routing completed 25/32 ordered chains,
+incoming 15/32 and walking the raw shortlist zero. Both required edges
+were in the outgoing candidate graph in 32 cases and in its transpose
+in 16, before pruning incoming lists to four. Thus the candidate graph
+alone ruled out half the incoming paths. These are the same networks
+used in development, not a held-out evaluation.
+
+In an exploratory end-to-end replay, take the first centered fusion
+result for each question. Follow up to two links from that result,
+then resume the original ranking, skipping duplicates. All methods
+verify the same number of opens. The phrase control uses PhraseGraph
+in descending edge order. The restricted control allows only edges
+also present in the exact four choices supplied to the decision model.
+
+| Method | Complete at 3 opens | Bytes | Complete at 8 opens | Bytes |
+|---|---:|---:|---:|---:|
+| Centered fusion | 1/64 | 9918 | 32/64 | 26126 |
+| Forward decisions | 57/64 | 9678 | 57/64 | 26057 |
+| Incoming decisions | 30/64 | 9817 | 47/64 | 26084 |
+| Phrase walk | 64/64 | 9712 | 64/64 | 26080 |
+| Restricted phrase walk | 64/64 | 9712 | 64/64 | 26080 |
+
+The phrase walk needs no additional model after the initial search.
+The synthetic data repeat unique ship and depot names across adjacent
+records. This favors lexical links. The result supports keeping a
+multi-step phrase walk as a control in future experiments. It gives
+no reason to deploy a decision model for these networks. The numbers
+measure verified evidence coverage only, not generated answers.

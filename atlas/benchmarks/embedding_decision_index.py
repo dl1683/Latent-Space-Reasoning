@@ -36,13 +36,18 @@ class DecisionIndex:
         binding.validate()
 
     @classmethod
-    def build(cls, atlas, directory, sources, tokenizer, score, *, max_tokens, candidates=None):
+    def build(cls, atlas, directory, sources, tokenizer, score, *, max_tokens, candidates=None,
+              incoming=False):
         """Score each local neighborhood twice. Empty neighborhoods abstain.
 
         score receives (two lists of unpadded IDs, tuple of option token IDs)
         and returns a [2, number of options] matrix. A single available
         destination is retained without a model call. Reject long prompts
         before passing them to the callback, with no silent truncation.
+        With incoming=True, retain up to four origins per destination
+        ranked by the origin's log probability for that destination.
+        These probabilities are local to each candidate list. A singleton
+        gives no preference evidence and is omitted in incoming mode.
         """
         if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError("expected positive token cap")
@@ -53,6 +58,7 @@ class DecisionIndex:
             raise ValueError("supply a candidate index for more than five spans")
         pos = {p: i for i, p in enumerate(pointers)}
         table = np.full((n, 4), n, dtype="<u2" if n <= 65535 else "<u4")
+        votes = [[] for _ in pointers] if incoming else None
         letters = [tokenizer(chr(65 + i), add_special_tokens=False)["input_ids"] for i in range(4)]
         if any(len(ids) != 1 for ids in letters) or len({ids[0] for ids in letters}) != 4:
             raise ValueError("expected four distinct single-token options")
@@ -64,7 +70,7 @@ class DecisionIndex:
                     or any(q not in pos or q.source_id == p.source_id for q in choices)):
                 raise ValueError("expected distinct cross-source candidates in this snapshot")
             if len(choices) < 2:
-                if choices:
+                if choices and not incoming:
                     table[i, 0] = pos[choices[0]]
                 continue
             keys = {f"{pos[q]:010d}": q for q in (p, *choices)}
@@ -79,7 +85,18 @@ class DecisionIndex:
             if logits.shape != (2, len(choices)) or not np.isfinite(logits).all():
                 raise ValueError("invalid option logits")
             fused = .5 * logits[0] + .5 * logits[1, ::-1]
-            table[i, :len(choices)] = [pos[keys[first[1][j]]] for j in np.argsort(-fused, kind="stable")]
+            destinations = [pos[keys[k]] for k in first[1]]
+            if incoming:
+                relative = fused.astype(np.float64) - float(fused.max())
+                relative -= np.log(np.exp(relative).sum())
+                for j, value in zip(destinations, relative, strict=True):
+                    votes[j].append((-float(value), i))
+            else:
+                table[i, :len(choices)] = [destinations[j] for j in np.argsort(-fused, kind="stable")]
+        if incoming:
+            for j, edges in enumerate(votes):
+                best = sorted(edges)[:4]
+                table[j, :len(best)] = [i for _, i in best]
         return cls(binding, pointers, table)
 
     def plan(self, origin, *, steps=2):

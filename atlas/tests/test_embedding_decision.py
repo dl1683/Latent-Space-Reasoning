@@ -107,3 +107,55 @@ def test_larger_index_requires_bounded_candidate_provider(tmp_path):
     index = DecisionIndex.build(*args, max_tokens=500,
                                 candidates=lambda p, k: [q for q in pointers if q != p][:k])
     assert len(index.plan(pointers[0])) == 3
+
+
+def test_incoming_uses_normalized_votes_and_caps_indegree(tmp_path):
+    atlas = Atlas()
+    data = {str(i): f"record {i}".encode() for i in range(7)}
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    pointers = sorted(atlas.snapshot.pointers, key=lambda p: p.source_id)
+
+    def candidates(p, k):
+        if p == pointers[0]:
+            return ()
+        return [pointers[0], pointers[1 if p != pointers[1] else 2]]
+
+    def scores(pair, ids):
+        i = int(bytes(pair[0]).decode().split("record ")[1].splitlines()[0])
+        bias = 1000 - 100 * i
+        return [[bias+i, bias], [bias, bias+i]]
+
+    index = DecisionIndex.build(atlas, tmp_path, data, Tokenizer(), scores, max_tokens=500,
+                                candidates=candidates, incoming=True)
+    assert index.plan(pointers[0], steps=1) == (pointers[0], pointers[6])
+    assert index.plan(pointers[6]) == (pointers[6],)
+    assert index._table[0].tolist() == [6, 5, 4, 3]
+
+
+def test_sparse_replay_and_verified_query_controls(monkeypatch):
+    from atlas.benchmarks import embedding_incoming as routing
+
+    tok = Tokenizer()
+    captures = {}
+    for seed, digest in routing.FROZEN.items():
+        docs = np.eye(24, 4096, dtype=np.float32)
+        captures[seed] = dict(docs=docs, merged=docs, digest=digest, q=docs[:16])
+    # Exercise plumbing only, without loading a donor or using real frozen scores.
+    def short_template(messages, **kwargs):
+        return messages[-1]["content"][:100]
+
+    monkeypatch.setattr(tok, "apply_chat_template", short_template)
+    letters, prompts, digest = routing.panel(tok, captures)
+    assert len(prompts) == 192 and len(letters) == 4
+    monkeypatch.setattr(routing, "DIGEST", digest)
+    scores = np.zeros((192, 4), dtype=np.float32)
+    report = routing.evaluate(tok, captures, scores)
+    assert report["forward"]["opens"] == 96
+    assert report["incoming"]["full"] <= report["incoming"]["eligible"]
+    query = routing.query_replay(tok, captures, scores)
+    assert len(query) == 10
+    for name, cap in query:
+        assert query[name, cap]["size"] <= 64 * cap * 1024
+        assert query[name, 3]["full"] <= query[name, 8]["full"]
+    with pytest.raises(ValueError, match="frozen"):
+        routing.evaluate(tok, captures, scores[:-1])
