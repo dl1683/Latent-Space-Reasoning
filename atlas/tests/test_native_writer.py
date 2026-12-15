@@ -17,6 +17,62 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_additive_writer_mass_and_private_bias_use_the_same_memory(self):
+        from torch import nn
+        from atlas.gated_reader import (GatedLatentReader, LatentMemoryInput, capture_memory_attention_mass,
+                                        compute_refractory_bias, with_refractory_bias)
+
+        # A recording attention hook with the 8B projection shapes. No donor forward.
+        class Recorder(nn.Module):
+            def forward(self, hidden_states, use_cache=False):
+                return self.layers[0].self_attn(hidden_states)
+
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
+            torch.manual_seed(37)
+            recorder = Recorder()
+            recorder.config = SimpleNamespace(num_hidden_layers=36, hidden_size=4096, num_attention_heads=32)
+            recorder.layers = nn.ModuleList(nn.Module() for _ in range(36))
+            attn = recorder.layers[0].self_attn = nn.Identity()
+            attn.head_dim, attn.num_key_value_groups, attn.scaling = 128, 4, 128 ** -.5
+            attn.q_norm, attn.k_norm, attn.q_proj = nn.Identity(), nn.Identity(), nn.Identity()
+            attn.k_proj = nn.Linear(4096, 1024, bias=False)
+            attn.v_proj = nn.Linear(4096, 1024, bias=False)
+            attn.o_proj = nn.Linear(4096, 4096, bias=False)
+            x = torch.randn(2, 3, 4096)
+            memory = LatentMemoryInput(global_slots=torch.randn(1, 32, 512))
+            for null in (False, True):
+                gated = GatedLatentReader(recorder, 512, attach_layers=(0,), use_null_slot=null).eval()
+                adapter = gated.adapters["0"]
+                adapter.gate.fill_(.4)
+                if null:
+                    adapter.null_logit.fill_(1.)
+                plain = gated.trunk_forward(x, memory=memory)
+                with capture_memory_attention_mass(gated) as masses:
+                    observed = gated.trunk_forward(x, memory=memory)
+                self.assertTrue(torch.equal(plain, observed))
+                self.assertEqual(len(masses), 1)
+                bias = compute_refractory_bias(masses, 3., protected_slots=[0])
+                changed = with_refractory_bias(memory, bias)
+                with capture_memory_attention_mass(gated) as second:
+                    result = gated.trunk_forward(x, memory=changed)
+                self.assertFalse(torch.equal(result, plain))
+                self.assertIsNone(memory.slot_bias)
+                k, v = adapter.project_memory_kv(attn, memory.global_slots, None)
+                logits = x.reshape(2, 3, 32, 128).transpose(1, 2) @ k.transpose(-1, -2) * attn.scaling
+                for offset, captured, output in ((0., masses, plain), (bias[:, None, None], second, result)):
+                    z = logits + offset
+                    if null:
+                        z = torch.cat((z, torch.ones_like(z[..., :1])), dim=-1)
+                    probs = z.softmax(-1)[..., :32]
+                    torch.testing.assert_close(captured[0], probs[:, :, -1].mean(1))
+                    delta = (probs @ v) * adapter.gate.tanh()[None, :, None, None]
+                    torch.testing.assert_close(output, x + attn.o_proj(delta.transpose(1, 2).reshape_as(x)))
+                with capture_memory_attention_mass(gated) as failed:
+                    with self.assertRaisesRegex(ValueError, "batch"):
+                        gated.trunk_forward(x, memory=with_refractory_bias(memory, torch.ones(3, 32)))
+                self.assertEqual(failed, [])
+                gated.remove_hooks()
+
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_foreign_replay_swaps_only_memory_on_one_target_table(self):
         from atlas.benchmarks import native_session as session, native_musique_navigation as replay
@@ -1213,6 +1269,8 @@ class NativeWriterTests(unittest.TestCase):
                 return None, v, n
 
             reader._prefill_cpu_ids = prefill
+            self.gated.prepare_memory.side_effect = lambda m: session.PreparedMemoryCache(
+                object(), m.global_slots.clone(), None, lambda: None, slot_bias=m.slot_bias)
             with patch.object(session, "write_world", new=lambda *args, **kwargs: torch.ones(1, 32, 512)):
                 version = harness.load_atlas(atlas, directory, data, enable_ranking=True)
             world = harness._worlds.head().payload
@@ -1240,6 +1298,18 @@ class NativeWriterTests(unittest.TestCase):
             reader.model.lm_head.assert_not_called()
             self._check_joint_mcp(harness, atlas, directory, version, "b")
             self.assertEqual(cursor, ids.shape[1])
+            bias = torch.linspace(0., -2., 32)
+            with patch.object(world.binding.value_index, "rank", return_value=()) as ranked:
+                harness.rank("Which?", version=version, refractory_bias=bias)
+                private = ranked.call_args.args[3]
+                self.assertIsNot(private, world.memory)
+                torch.testing.assert_close(private.slot_bias, bias)
+                self.assertIsNone(world.memory.slot_bias)
+                harness.rank("Which?", version=version, refractory_bias=torch.zeros_like(bias))
+                self.assertIs(ranked.call_args.args[3], world.memory)
+                with self.assertRaisesRegex(ValueError, "resident slots"):
+                    harness.rank("Which?", version=version, use_slots=False, refractory_bias=bias)
+                self.assertEqual(cursor, ids.shape[1])
             reuse = session.NativeSession(reader, self.gated, params, reuse_writer_prefix=True, **opts)
             with self.assertRaisesRegex(ValueError, "prefix reuse"):
                 reuse.load_atlas(atlas, directory, data, enable_ranking=True)

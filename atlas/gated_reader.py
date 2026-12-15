@@ -83,8 +83,9 @@ logits; "none" leaves K_mem unrotated (ablation). Joint mode has no gate shortcu
 slot_positions / prefix_len are bound into the custody digest, the no-grad K/V fingerprint and the
 DynamicCache binding (together with both modes); the cache never stores memory slots.
 
-slot_bias (joint only, optional): fixed non-differentiable per-slot memory-logit bias [M] | [B, M] (e.g. ln(chunk
-size) for mean-pooled slots), added onto g_bias in the memory mask columns. It disables the mask-free decode fast
+slot_bias (optional): fixed non-differentiable per-slot memory-logit bias [M] | [B, M]. In joint mode it adds
+onto g_bias in memory columns. In additive mode it biases bridged slots before the gate, leaving the optional
+null logit alone. Additive native K/V does not accept a slot bias. It disables the mask-free decode fast
 path, and is bound (dtype + shape + raw bytes) into the custody digest, the DynamicCache binding and the no-grad K/V
 fingerprint. Attention never reads a cached copy: every request derives its bias from `slot_bias` itself (artifact-backed
 requests a private clone verified against the custody digest, on the cache-hit path too), so an in-place edit is caught by
@@ -526,7 +527,7 @@ class LatentMemoryInput:
     slot_positions [M_kept] | [B, M_kept] (integer) + prefix_len (full original prefix length M): joint-mode
     memory coordinates, given together or not at all (default arange(M_kept), prefix_len = M_kept); stored
     as a private clone.
-    slot_bias [M] | [B, M] (floating, requires_grad False, finite): joint-mode fixed per-slot memory-logit bias,
+    slot_bias [M] | [B, M] (floating, requires_grad False, finite): fixed per-slot memory-logit bias,
     stored as a private clone (see _normalize_slot_bias).
     Optional live custody refs are re-validated by the reader; build them via from_world_state.
     With custody refs, `_slots_sha256` pins the slot bytes so any in-place edit fails closed.
@@ -779,7 +780,8 @@ class DonorCrossAttentionAdapter(nn.Module):
         n_rep = donor_attn.num_key_value_groups if repeat else 1
         return _repeat_kv(K_nat.to(device=dev), n_rep), _repeat_kv(V_nat.to(device=dev), n_rep)
 
-    def attend(self, donor_attn: nn.Module, normed_x: Tensor, K_mem: Tensor, V_mem: Tensor) -> Tensor:
+    def attend(self, donor_attn: nn.Module, normed_x: Tensor, K_mem: Tensor, V_mem: Tensor, *,
+               slot_bias: Tensor | None = None, capture: list[Tensor] | None = None) -> Tensor:
         """Residual delta [B, T, hidden] from the same normed_x feeding self_attn; 0.0 exactly at gate 0."""
         B, T, _ = normed_x.shape
         hd = donor_attn.head_dim
@@ -788,8 +790,17 @@ class DonorCrossAttentionAdapter(nn.Module):
             if K_mem.shape[0] != 1:
                 raise ValueError(f"memory batch {K_mem.shape[0]} != query batch {B}")
             K_mem, V_mem = K_mem.expand(B, -1, -1, -1), V_mem.expand(B, -1, -1, -1)
+        mask = None
+        if slot_bias is not None:
+            if (slot_bias.ndim not in (1, 2) or slot_bias.shape[-1] != K_mem.shape[2]
+                    or (slot_bias.ndim == 2 and slot_bias.shape[0] not in (1, B))):
+                raise ValueError("slot_bias must match the memory length and broadcast to the query batch")
+            mask = _cast_once(slot_bias, q.device, q.dtype).view(-1, 1, 1, K_mem.shape[2])
         if not self.use_null_slot:
-            o = F.scaled_dot_product_attention(q, K_mem.to(q.dtype), V_mem.to(q.dtype),
+            k = K_mem.to(q.dtype)
+            if capture is not None:
+                capture.append(_last_query_memory_mass(donor_attn, q, k, mask, k.shape[2]))
+            o = F.scaled_dot_product_attention(q, k, V_mem.to(q.dtype), attn_mask=mask,
                                                is_causal=False, scale=donor_attn.scaling)
         else:
             # SDPA-matched accumulation: FP32 logits/exp, exp weights rounded to the value dtype, FP32 PV
@@ -798,10 +809,15 @@ class DonorCrossAttentionAdapter(nn.Module):
             k, v = K_mem.to(q.dtype), V_mem.to(q.dtype)
             with torch.autocast(device_type=q.device.type, enabled=False):
                 logits = torch.matmul(q.float(), k.float().transpose(-2, -1)) * donor_attn.scaling
+                if mask is not None:
+                    logits = logits + mask.float()
                 null = self.null_logit.float().view(1, H, 1, 1).expand(B, H, T, 1)
                 m = torch.maximum(logits.amax(-1, keepdim=True), null).detach()  # softmax is shift-invariant
                 e = torch.exp(logits - m)
                 denom = e.sum(-1, keepdim=True) + torch.exp(null - m)
+                if capture is not None:
+                    mass = (e[:, :, -1].detach() / denom[:, :, -1].detach()).mean(1)
+                    capture.append(mass.squeeze(0) if B == 1 else mass)
                 o = (torch.matmul(e.to(v.dtype).float(), v.float()) / denom).to(q.dtype)
         o = o * torch.tanh(self.gate).to(o.dtype).view(1, -1, 1, 1)
         o = o.transpose(1, 2).reshape(B, T, -1)
@@ -1156,7 +1172,10 @@ class GatedLatentReader(nn.Module):
             if active is None or active[0] is not owner or layer_idx not in active[1]:
                 return None
             normed_x = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
-            delta = self.adapters[key].attend(module, normed_x, *active[1][layer_idx])
+            col = _MASS_COLLECTOR.get()
+            capture = col[1] if col is not None and col[0] is owner else None
+            delta = self.adapters[key].attend(module, normed_x, *active[1][layer_idx],
+                                              slot_bias=active[2], capture=capture)
             if isinstance(output, tuple):
                 return (output[0] + delta.to(output[0].dtype), *output[1:])
             return output + delta.to(output.dtype)
@@ -1268,8 +1287,8 @@ class GatedLatentReader(nn.Module):
             self._check_slot_counts(g, w, nkv, int(pos.shape[-1]), "slot_positions")
         sb = _normalize_slot_bias(b0, live=under_grad)
         if sb is not None:
-            if self.attachment_mode != "joint":
-                raise ValueError("slot_bias only applies to attachment_mode='joint'")
+            if self.attachment_mode != "joint" and nkv:
+                raise ValueError("slot_bias on native K/V requires attachment_mode='joint'")
             self._check_slot_counts(g, w, nkv, int(sb.shape[-1]), "slot_bias")
         if not under_grad and memory._slots_sha256 is None:  # immutable snapshot-at-prepare (unpinned, no-grad)
             # Cloned outside inference mode: versioned tensors even under torch.inference_mode(), so the K/V and
@@ -1632,15 +1651,16 @@ class GatedLatentReader(nn.Module):
 @contextlib.contextmanager
 def capture_memory_attention_mass(reader: GatedLatentReader) -> Iterator[list[Tensor]]:
     """Collect `reader`'s memory-slot attention mass in this context -> list, one FP32 detached [M] ([B, M] for B > 1)
-    per attached joint layer per forward pass (last query row, mean over query heads).
+    per active layer per forward pass (last query row, mean over query heads).
+    Joint mass competes with prompt keys. Additive mass describes the distribution
+    within memory before residual gates, with any null slot in the denominator.
+    It cannot establish that the memory changed the answer.
 
     Only requests through reader.forward / generate / trunk_forward are captured, each released only after its final
     custody check passes (a rejected request contributes nothing); a bare memory_scope + donor call is never captured.
     SDPA outputs are untouched."""
     if not isinstance(reader, GatedLatentReader):
         raise TypeError("capture_memory_attention_mass expects a GatedLatentReader")
-    if reader.attachment_mode != "joint":
-        raise ValueError("memory attention mass is defined for attachment_mode='joint' only")
     masses: list[Tensor] = []
     token = _MASS_COLLECTOR.set((reader, masses))
     try:
@@ -1700,7 +1720,7 @@ def _memory_slot_count(memory: LatentMemoryInput) -> int:
 
 
 def with_refractory_bias(memory: LatentMemoryInput, refractory_bias: Tensor) -> LatentMemoryInput:
-    """Fresh LatentMemoryInput whose slot_bias is memory.slot_bias + refractory_bias (joint mode, e.g. Hop 2).
+    """Fresh LatentMemoryInput whose slot_bias is memory.slot_bias + refractory_bias for a fresh read.
 
     refractory_bias: finite floating [M] | [B, M] matching the memory slot count. An all-zero bias with no slot_bias
     keeps slot_bias None (mask-free fast path and binding digest unchanged). Pinned memory (`_slots_sha256`): every slot

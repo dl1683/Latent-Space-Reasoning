@@ -345,7 +345,8 @@ class NativeSession:
         return self._load(documents, binding, ranking_names=tuple(checked) if enable_ranking else None)
 
     @torch.no_grad()
-    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True):
+    def rank(self, question: str, *, version: str, k: int = 16, use_slots: bool = True,
+             refractory_bias: torch.Tensor | None = None):
         """Experimental value ranking without decoding or opening sources.
 
         Run the same private prompt and two feedback steps as ask(). Compare
@@ -357,11 +358,16 @@ class NativeSession:
         can borrow overlapping tokens from the same document. Fragments
         with no such token are omitted. Pointer byte limits never change.
         A flat score vector abstains. Retired generations raise.
+
+        For a private follow-up, capture_memory_attention_mass(gated) around
+        a first rank, then pass compute_refractory_bias(masses, gamma) on
+        the same version. This biases only the new query's slot attention.
+        The first query's cache and the resident memory are never edited.
         """
-        return self._rank(question, version=version, k=k, use_slots=use_slots)
+        return self._rank(question, version=version, k=k, use_slots=use_slots, refractory_bias=refractory_bias)
 
     @torch.no_grad()
-    def _rank(self, question, *, version, k, use_slots, control=None, cost=None):
+    def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None):
         """Only offline paired replays may substitute a private control session."""
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
@@ -391,6 +397,20 @@ class NativeSession:
                         or foreign.memory is None or foreign.memory is world.memory):
                     raise ValueError("expected a matched-length recurrent control from the same frozen writer")
                 memory = foreign.memory
+            if refractory_bias is not None:
+                from atlas.gated_reader import with_refractory_bias
+
+                if memory is None or control is not None:
+                    raise ValueError("refractory bias requires the resident slots")
+                # NativeSession prepares only its own unpinned, global-only
+                # slots. Never rewrap an externally pinned cache here.
+                if (memory.live_custody or memory.slots_sha256 is not None or memory.native_kv
+                        or memory.witness_slots is not None or memory.slot_bias is not None):
+                    raise ValueError("expected private global slots without other memory")
+                private = LatentMemoryInput(global_slots=memory.global_slots)
+                biased = with_refractory_bias(private, refractory_bias)
+                if biased.slot_bias is not None:
+                    memory = self._gated.prepare_memory(biased)
             result = binding.value_index.rank(reader, self._gated, world.bank, memory,
                                               ids.to(reader.device), self._params.transition, k)
             if control is not None and control._worlds.head() is not other:
