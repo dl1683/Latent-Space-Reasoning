@@ -647,21 +647,39 @@ joint and isolated rows. Do not provide labels to either callback.
 
 ```python
 from atlas.benchmarks.native_facet_panel import panels
-from atlas.benchmarks.native_facet_reads import evaluate
+from atlas.benchmarks.native_facet_pilot import preflight, run_bank
+from atlas.benchmarks.native_facet_opportunity import paired_report
 from atlas.benchmarks.embedding_sentence_audit import annotations
-from atlas.benchmarks.embedding_hybrid_controls import assess
 
-for unlinked in (False, True):
-    cases, traces = [], {3: [], 4: []}
-    for data, batch, digest in panels(wiki, musique, tokenizer, unlinked=unlinked):
-        rows, errors = evaluate(data, [q for q, _ in batch], tokenizer, independent, capture)
-        cases.extend(batch)
-        for k in traces:
-            traces[k].extend(rows[k])
-    labels = annotations(wiki, cases)
-    for k, rows in traces.items():
-        print(assess(labels, rows, set(), prefix=k))
+# Tokenizer only. Preserve the pinned order.
+banks = [b for flag in (False, True) for b in panels(wiki, musique, tokenizer, unlinked=flag)]
+sizes = [preflight(data, [q for q, _ in batch], tokenizer, digest)
+         for data, batch, digest in banks]
+
+# Only in a separately admitted runtime with an active guard and lease.
+completed = []
+for data, batch, digest in banks:
+    completed.append(run_bank(data, [q for q, _ in batch], tokenizer, digest,
+                              model, before=before, boundary_limit=boundary_limit))
+
+# Grade after all verified reads. Keep pairs together within each stratum.
+labels = annotations(wiki, [case for _, batch, _ in banks for case in batch])
+reports = [paired_report(labels[2*i:2*i+2], rows, audit)
+           for i, (rows, audit, stats) in enumerate(completed)]
+linked_four_source, unlinked_two_source = reports[:8], reports[8:]
+stats_by_bank = [stats for _, _, stats in completed]
 ```
+
+Preflight with the pinned tokenizer counted 334 active spans in 16 banks
+and 33046 framed corpus tokens across banks. Each bank needs 20 to 22
+independent span forwards, two independent question forwards and four
+audited whole-bank forwards. That totals 430 guarded forwards. The longest
+question used 58 tokens. At float32 the two joint content tables together
+would occupy 35127296 to 72417280 bytes per bank. This excludes isolated
+controls, independent rows, model weights, temporary buffers and indexes.
+These are input-derived sizes. GPU peak and quality remain unmeasured.
+The driver checks the loaded model's declared snapshot path and quantization
+settings. The caller loads trusted files and enforces resource limits.
 
 The [adaptive replay](native_facet_reads.py) freezes the first two
 verified reads from linked residual. Each facet arm promotes at most
