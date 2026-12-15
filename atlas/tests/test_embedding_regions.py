@@ -7,9 +7,38 @@ from atlas.benchmarks.embedding_associations import Associations
 from atlas.benchmarks.embedding_map_session import LocalSearch
 from atlas.benchmarks.embedding_regions import Regions
 from atlas.benchmarks.embedding_region_audit import evaluate
+from atlas.benchmarks.embedding_region_terms import RegionTerms
 from atlas.benchmarks.embedding_source_map import SourceMap, prepare
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.engine import Atlas
+
+
+def test_region_term_votes_and_cross_region_counts(tmp_path):
+    data = {str(i): (b"apple shared" if i < 4 else b"copper") for i in range(8)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    axis = np.random.default_rng(110).normal(size=4096).astype(np.float32)
+    rows = np.stack([axis if i < 4 else -axis for i in range(8)])
+    bank = SourceMap(prepare(atlas, tmp_path, data, lambda _: rows))
+    terms = Associations(bank, LocalSearch(bank, data))
+    regions = Regions(bank, terms, depth=2)
+    view = RegionTerms(regions, terms)
+    report = json.loads(json.dumps(view.describe("apple apple", axis, limit=2)))
+    left, right = [r["region"] for r in report["regions"]]
+    assert report["regions"][0]["matches"] == [dict(term="apple", sources=2, regions=2)]
+    link = view.connections(left, right, question="apple")
+    assert link["shared"] == [dict(term="shared", left=2, right=2, total=4)]
+    assert not view.connections(left, right, question="apple shared")["shared"]
+    assert view.controls("unlisted", axis)["mixed"] == regions.route(axis)
+    with pytest.raises(ValueError):
+        view.connections(left, left)
+    with pytest.raises(ValueError):
+        view.describe("", axis)
+    atlas.maintain(withdraw_sources=["1"], persist_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="generation"):
+        view.describe("apple", axis)
+    with pytest.raises(RuntimeError, match="generation"):
+        view.connections(left, right)
 
 
 def test_whole_map_regions_are_balanced_and_bound(tmp_path):

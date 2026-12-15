@@ -976,6 +976,50 @@ objects, cues, existing indexes and transient unpacked rows. Prefer
 the overview for planning. Hard filtering can hide required sources,
 especially when the question spans multiple regions.
 
+### Where do query terms occur across the map?
+
+```python
+from atlas.benchmarks.embedding_region_terms import RegionTerms
+
+view = RegionTerms(regions, associations)  # same snapshot as Regions
+report = view.describe(question, vector, limit=8)
+rows = report["regions"]
+if len(rows) >= 2:
+    cues = view.connections(rows[0]["region"], rows[1]["region"], question=question)
+```
+
+Each region gets one vote per distinct indexed query term present. Add
+the standardized vote count to standardized center cosine. Constant
+signals cast no vote. The local report includes matching source counts
+and how many regions contain each term. Shared cues exclude query terms
+and must occur more often than expected from size in both regions.
+These are candidate search terms. They may refer to different entities.
+Verify claims by opening the original intervals. Keep terms and counts
+private. The sparse table and sizes add 843584 bytes on this snapshot,
+excluding shared vocabulary, IDF, region map and Python objects.
+
+Development comparison on the same reused TRAIN snapshot above. For
+each question take the first eight IDs of each order returned by
+`view.controls(question, vector)`. Count all labeled sources inside
+those regions, then filter the full dense ranking to those regions and
+check all labels in its first 16. Changed supports count as misses.
+
+| Order | Prose /560 | No direct links /380 | MuSiQue /80 | Prose filtered top 16 |
+| --- | ---: | ---: | ---: | ---: |
+| dense | 483 | 334 | 65 | 361 |
+| presence | 407 | 296 | 46 | 324 |
+| lexical (positive excess weighted by IDF) | 453 | 310 | 57 | 336 |
+| mixed (dense + lexical) | 494 | 342 | 62 | 370 |
+| union (dense + presence, selected for describe) | 517 | 364 | 69 | 391 |
+| wrong_presence (shift presence by 16 regions) | 320 | 244 | 56 | 264 |
+
+Union gained 39 and lost 5 vs dense on region membership. Filtering
+still gained one and lost 13 vs the unrestricted top 16 (403/560).
+CosQA membership was 158/160 for dense, union and wrong_presence.
+The controls influenced the choice of default. This measures source
+availability, leaving the usefulness of shared cues and any effect on
+verified reads untested. The 8B vectors were encoded independently.
+
 ## Survey the whole collection before choosing a search
 
 Give the session two or more free-form topic prompts. It embeds each
