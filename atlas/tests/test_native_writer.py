@@ -13,6 +13,50 @@ from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, NativeKvReader, s
 
 
 class NativeWriterTests(unittest.TestCase):
+    def test_public_check_requires_a_live_writer_path(self):
+        from atlas.benchmarks import native_world_check as check
+
+        reader, gated = self.reader, self.gated
+        reader.sink_prefix = CHAT_SINK_PREFIX
+        reader.model.training = gated.training = False
+        reader.tokenizer = Mock(eos_token_id=151645)
+        reader.strict_exact_prefix_ids = Mock(return_value=torch.arange(325)[None])
+        p = SimpleNamespace(training=False, seeds=self.seeds,
+                            project=SimpleNamespace(weight=torch.ones(512, requires_grad=True)),
+                            transition=object())
+        cached = WorldBatch(self.bank, [(object(), object())])
+        raw = WorldBatch(None, [(object(), object())])
+
+        def run():
+            return check.check_public_world(reader, gated, p, logits_tol=(0., 0.), grad_tol=(0., 0.))
+
+        gated.gates_all_zero.return_value = True
+        with self.assertRaisesRegex(ValueError, "active additive"):
+            run()
+        reader.strict_exact_prefix_ids.assert_not_called()
+        gated.gates_all_zero.return_value = False
+
+        def write(*args):
+            return p.seeds[:, :, :512].float() * p.project.weight
+
+        def score(reader, gated, bank, slots, *args):
+            return SimpleNamespace(loss=slots.sum() * scale)
+
+        with patch.object(check, "public_inputs", return_value=([], [], "digest")), \
+                patch.object(check, "prepare_world_batch", side_effect=[raw, cached] * 2), \
+                patch.object(check, "write_world", write), patch.object(check, "answer_loss", score), \
+                patch.object(check, "check_reader_parity"), patch.object(check, "check_answer_parity") as parity:
+            scale = 0.
+            with self.assertRaisesRegex(FloatingPointError, "writer signal"):
+                run()
+            parity.assert_not_called()
+            scale = 1.
+            receipt = run()
+            self.assertEqual((receipt["seed_grad_max"], receipt["projection_grad_max"]), (1., 32.))
+            self.assertFalse(parity.call_args.args[3].requires_grad)
+            self.assertIsNone(p.seeds.grad)
+            self.assertIsNone(p.project.weight.grad)
+
     def test_parity_checks_gradients_even_if_outputs_match(self):
         self.gated.training = self.reader.model.training = False
         transition = torch.nn.Module()
@@ -166,6 +210,16 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(middle.cases, [])
         reader._prefill_cpu_ids.assert_called_once()
         self.assertTrue(torch.equal(reader._prefill_cpu_ids.call_args.args[0], prefix))
+
+        from atlas.benchmarks.native_world_check import public_inputs
+        docs, pairs, _ = public_inputs(tok)
+        reader._prefill_cpu_ids.reset_mock()
+        check = prepare(pairs, 512)
+        reader._prefill_cpu_ids.assert_called_once()
+        self.assertEqual(reader._prefill_cpu_ids.call_args.args[0].shape, (1, 325))
+        self.assertEqual([(q.numel(), y.numel()) for q, y in check.cases], [(22, 3), (21, 5)])
+        with self.assertRaisesRegex(ValueError, "chat template"):
+            public_inputs(Mock())
 
     def setUp(self):
         self.reader = object.__new__(NativeKvReader)
