@@ -5,12 +5,17 @@ definition of its imported helper within eight verified opens. Static labels
 only (no runtime resolution). Queries overlap source text, cases share helpers,
 and this is exploratory development data, not an independent quality gate.
 Use --mask-docstrings to remove all function docstrings before building the
-index or opening evidence. AST is used for the fixture and grading only.
+index or opening evidence. Use --paraphrase to keep the original corpus and
+change only query wording. These questions were written from the docstrings
+after seeing aggregate results, not independently sampled user questions.
+AST is used for the fixture and grading only.
 No donor, trained reader or sealed data. Dense Gram matrix is for this fixed
 corpus only. Compare rank256_first_other to tfidf_first_other to isolate
 projection under identical adaptive search. Storage counts cover the numeric
 arrays for the first ranking only, excluding shared IDF, vocabulary, metadata,
 second-stage BM25 and the separately evaluated graph.
+Oracle rows spend one open on the labeled caller span and are diagnostics
+only. They cannot be used as blind retrieval results.
 """
 import argparse
 import ast
@@ -88,9 +93,21 @@ def _mask_docstrings(raw):
     return bytes(result)
 
 
-def run(directory, *, mask_docstrings=False):
+def _paraphrase(cases):
+    digest = hashlib.sha256(json.dumps(cases, ensure_ascii=False).encode()).hexdigest()
+    if digest != "9188851e2d3304e79aaf4e1485997a49e298f8777543be67c3a49178274d12fb":
+        raise ValueError("source cases or label order changed")
+    queries = Path(__file__).with_name("native_code_questions.txt").read_text(encoding="utf-8").splitlines()
+    if len(set(queries)) != len(cases) or any(not q.strip() for q in queries):
+        raise ValueError("expected one distinct question per original case")
+    return [(q, call, definition) for q, (_, call, definition) in zip(queries, cases, strict=True)]
+
+
+def run(directory, *, mask_docstrings=False, paraphrase=False):
     data = _public_files()
     cases = list(_cases(data))
+    if paraphrase:
+        cases = _paraphrase(cases)
     if mask_docstrings:
         masked = {path: _mask_docstrings(raw) for path, raw in data.items()}
         if any(len(raw) != len(masked[path]) for path, raw in data.items()):
@@ -155,11 +172,29 @@ def run(directory, *, mask_docstrings=False):
     def rank(scores):
         return np.argsort(-scores, kind="stable")
 
+    def take(ledger, opened, order, k):
+        for i in order:
+            if i in opened:
+                continue
+            p = pointers[i]
+            raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
+            if raw is None:
+                raise RuntimeError("unverified span")
+            opened[i] = raw.decode()
+            if len(opened) == k:
+                break
+
     results = []
     unreachable = 0
+    oracle = Counter()
     for q, call, definition in cases:
-        if any(not any(p.source_id == f and p.byte_start <= start and end <= p.byte_end for p in pointers)
-               for f, start, end in (call, definition)):
+        def contains(i, target):
+            f, start, end = target
+            p = pointers[i]
+            return p.source_id == f and p.byte_start <= start and end <= p.byte_end
+
+        caller = next((i for i in range(n) if contains(i, call)), None)
+        if caller is None or not any(contains(i, definition) for i in range(n)):
             unreachable += 1
         words = vector(q)
         first = rank(bm @ words)
@@ -176,23 +211,11 @@ def run(directory, *, mask_docstrings=False):
             ledger = OpenLedger(paths, 8, 8 * 65536)
             opened = {}
 
-            def take(order, k):
-                for i in order:
-                    if i in opened:
-                        continue
-                    p = pointers[i]
-                    raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
-                    if raw is None:
-                        raise RuntimeError("unverified span")
-                    opened[i] = raw.decode()
-                    if len(opened) == k:
-                        break
-
             if arm in direct:
-                take(direct[arm], 8)
+                take(ledger, opened, direct[arm], 8)
             else:
                 initial = direct.get(arm.split("_")[0], first if arm.startswith("iter") else seeded)
-                take(initial, 4)
+                take(ledger, opened, initial, 4)
                 single = arm.endswith(("_link", "_first_other")) or arm == "rank256_shuffled"
                 anchors = list(opened)[:1 if single else 4]
                 if arm == "links" or arm.endswith(("_link", "shuffled")):
@@ -201,25 +224,37 @@ def run(directory, *, mask_docstrings=False):
                     scores = bm @ (vector("\n".join(opened[i] for i in anchors)) * (1 - words))
                     if arm.endswith("other"):
                         scores[np.isin(sources, sources[anchors])] = -np.inf
-                take(rank(scores), 8)
+                take(ledger, opened, rank(scores), 8)
             if ledger.verified != 8:
                 raise RuntimeError("unequal verified open count")
 
-            def hit(target):
-                f, start, end = target
-                return any(p.source_id == f and p.byte_start <= start and end <= p.byte_end
-                           for p in (pointers[i] for i in opened))
-
-            a, b = hit(call), hit(definition)
+            a, b = (any(contains(i, target) for i in opened) for target in (call, definition))
             row[arm] = [int(a), int(b), int(a and b), ledger.bytes_read]
         results.append(row)
+        # Labels enter only after every blind arm finishes. No helper name
+        # or definition location is supplied to the follow-up scorer.
+        if caller is not None:
+            for mode in ("other", "links"):
+                ledger = OpenLedger(paths, 8, 8 * 65536)
+                opened = {}
+                take(ledger, opened, [caller], 1)
+                scores = (bm @ (vector(opened[caller]) * (1 - words))
+                          if mode == "other" else links[caller].copy())
+                scores[sources == sources[caller]] = -np.inf
+                take(ledger, opened, rank(scores), 8)
+                if ledger.verified != 8:
+                    raise RuntimeError("unequal oracle budget")
+                for k in (4, 7):
+                    oracle[f"{mode}_at_{k}"] += int(any(contains(i, definition) for i in list(opened)[1:k + 1]))
 
     def paired(left, right):
         diffs = Counter(r[left][2] - r[right][2] for r in results)
         return {"wins": diffs[1], "losses": diffs[-1], "ties": diffs[0]}
 
     return dict(revision=REV, spans=n, cases=len(results), definitions=len({d for _, _, d in cases}),
-                mask_docstrings=mask_docstrings, verbatim_queries=verbatim, unreachable=unreachable,
+                mask_docstrings=mask_docstrings, paraphrase=paraphrase, verbatim_queries=verbatim,
+                unreachable=unreachable,
+                oracle_call_then_definition=dict(oracle),
                 caller_files=len({c[0] for _, c, _ in cases}),
                 factor_bytes=basis.nbytes + terms.nbytes,
                 tfidf_bytes=tf.data.nbytes + tf.indices.nbytes + tf.indptr.nbytes,
@@ -237,6 +272,7 @@ def run(directory, *, mask_docstrings=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mask-docstrings", action="store_true")
+    parser.add_argument("--paraphrase", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        print(json.dumps(run(Path(temp), mask_docstrings=args.mask_docstrings), indent=2))
+        print(json.dumps(run(Path(temp), **vars(args)), indent=2))

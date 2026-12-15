@@ -1,0 +1,47 @@
+How can I locate a particular offline Qwen release without initializing the model?
+Where does startup reject an embedding backend incompatible with an existing index?
+How does the CPU version of BGE establish its identity for a brand new collection?
+How is the on-disk catalog checksum computed before loading an index?
+Which storage location wins if a user supplies a cache directory and the index already names one?
+How does the importer ensure the file it checked is the same one it consumes?
+Where is an entire batch of requested additions checked against reserved folders?
+How does a running operation notice that its attached memory store changed underneath it?
+After replacing an index at the same location, what happens to references that no longer exist?
+Can we identify the local language model from its assets without putting it in memory?
+How do we test whether answers change when the reader gets another collection's learned state?
+How does the training data loader check that splitting off reusable context leaves prompts unchanged?
+Where does the integration test get stable snippets even if I modified the checkout?
+How are long passages divided up for neural embedding while retaining a single retrieval representation?
+Which proposed second search hints are considered long enough and safe to return?
+How is the pool of uncommon words assembled for extending the result list?
+How does the second retrieval step exclude words that have already appeared in prior evidence?
+Can a filename from an older index be displayed under today's privacy policy?
+How does Atlas decide whether a candidate word is suitable for display across index generations?
+How are connections and new evidence attributed after search results have been reordered?
+How does the highlighter combine the main matching lines with additional useful regions?
+Where does vector similarity search handle both the complete collection and a restricted candidate list?
+How can I inspect one normalized embedding without modifying compressed storage?
+How are search words prepared for field-weighted lexical scoring on an older index?
+Can the index tell which words were completely missing and which results contained the others without reopening files?
+Where are filename and content matches filtered for disclosure even for very common words?
+Which directory indexing path lets me choose the word splitting rules for subsequent updates?
+How can I initialize a collection through the same incremental workflow used for later edits?
+Where can a caller intervene immediately before replacing a saved Atlas generation?
+How are duplicate passages and coverage across several aspects of a question handled together?
+How does the reader decide whether to accept a newly observed state and discard prior history?
+What serializes competing processes that update the memory store's journal and current revision?
+What shared representation of a complete file feeds both word matching and vector encoding?
+How does a writer establish exclusive ownership of a folder without overwriting an existing claim?
+How is ownership of a retired folder confirmed before cleanup?
+How does directory cleanup preserve one designated item without following filesystem aliases?
+When is a writer allowed to remove an old folder it moved aside?
+What happens to hidden regions when line fingerprints are generated for a sanitized document?
+Where is a single embedding converted to double precision for updating the running total?
+How is a mean-adjusted vector read across different numeric storage formats?
+Where is a new passage assigned its identifier and inserted into the parallel arrays?
+Which operation estimates the mean and optional covariance correction at the beginning of a generation?
+How can consumers retrieve all currently valid vectors as floats when the index uses quantization?
+Can I initialize the first index generation from embeddings I already computed?
+At what point does a multi-file array save become visible as a committed snapshot?
+How are invalid embedding arrays rejected when reading a fourth-generation storage layout?
+How can aggregate statistics be recreated consistently from persisted reference points?
