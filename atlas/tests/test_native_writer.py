@@ -141,6 +141,50 @@ class NativeWriterTests(unittest.TestCase):
 
 
 class GroupedGradientTests(unittest.TestCase):
+    def test_delayed_supervision_and_fixed_reference_use_distinct_writer_inputs(self):
+        # The first three states have no questions. Only the final answer can
+        # supply gradient to the initial write through both intervening edits.
+        states = [WorldBatch(i, ()) for i in range(1, 4)] + [WorldBatch(4, [(2., 3.)])]
+        for reference in (None, 9):
+            seed = torch.tensor(0.5, requires_grad=True)
+            writes, reads = [], []
+
+            def write(reader, gated, bank, seeds, project, prior=None):
+                writes.append(bank)
+                return seeds * bank if prior is None else prior * bank + 1
+
+            def answer(reader, gated, bank, slots, query, target, transition):
+                reads.append(bank)
+                return SimpleNamespace(loss=(slots + bank * query - target).square())
+
+            with patch.object(native, "write_world", write), patch.object(native, "answer_loss", answer):
+                losses = world_gradients(None, None, states[0], seed, None, None,
+                                         revision=states[1:], reference_bank=reference)
+            self.assertEqual(writes, [1, 2, 3, 4] if reference is None else [9])
+            self.assertEqual(reads, [4])
+            # G4 = ((2s+1)*3+1)*4+1 = 24s+17. Gref = 9s.
+            scale, offset = (24, 17) if reference is None else (9, 0)
+            residual = scale * 0.5 + offset + 5
+            self.assertEqual(losses, (residual ** 2,))
+            self.assertEqual(seed.grad.item(), 2 * scale * residual)
+
+    def test_reference_reuses_one_graph_and_accumulates_all_labeled_gradients(self):
+        seed = torch.tensor(2., requires_grad=True)
+        first, last = WorldBatch(1, [(1, 1)]), WorldBatch(3, [(1, 1), (1, 1)])
+
+        def answer(reader, gated, bank, slots, query, target, transition):
+            return SimpleNamespace(loss=bank * slots)
+
+        with patch.object(native, "write_world", return_value=seed * 5) as write, \
+                patch.object(native, "answer_loss", answer):
+            with self.assertRaisesRegex(ValueError, "final world"):
+                world_gradients(None, None, first, seed, None, None, revision=WorldBatch(2, ()))
+            write.assert_not_called()
+            losses = world_gradients(None, None, first, seed, None, None, revision=last, reference_bank=5)
+        write.assert_called_once_with(None, None, 5, seed, None)
+        self.assertEqual(losses, (10., 30.))
+        self.assertEqual(seed.grad.item(), 10.)
+
     def test_revised_and_direct_gradients_match_full_graph(self):
         # Analytic tensor functions isolate gradient accounting from donor behavior.
         seed = torch.linspace(-1, 1, 32 * 512).reshape(1, 32, 512).requires_grad_()

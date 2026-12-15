@@ -229,24 +229,39 @@ def prepare_world_batch(reader: NativeKvReader, documents: Sequence[str],
 def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
                     world: WorldBatch, seeds: Tensor, project: Callable[[Tensor], Tensor],
                     transition: Callable[[Tensor], Tensor], *,
-                    revision: WorldBatch | None = None) -> tuple[float, ...]:
+                    revision: WorldBatch | Sequence[WorldBatch] | None = None,
+                    reference_bank: tuple[Tensor, Tensor, int] | None = None) -> tuple[float, ...]:
     """Accumulate gradients of mean answer loss with one private question graph at a time.
 
-    Compile the shared slots once. If supplied, write a revision from its own
-    bank and the first slots before reading either set of questions. Give each
-    world equal weight and each answer equal weight within its world. Pass the
-    same batch twice only for same-source refinement. Do not carry a parent
-    across withdrawals. This is offline training on authorized examples only.
+    Write the initial state and each chronological revision before reading any
+    questions. WorldBatch(bank, ()) allows intervening writes without labels.
+    The last state must have questions. Weight labeled states equally and
+    answers equally within each. Keep the full writer graph through every edit,
+    so bound the sequence to available memory. Never cross a withdrawal.
 
-    Return per-world mean losses. Caller zeroes gradients before use, discards
+    For an independently trained corpus-blind writer control, supply the same
+    disjoint reference_bank on every call. Compile one differentiable constant
+    from it per graph, without maintenance. Readers still get their own exact
+    prefixes. Caller owns source separation and matching training budgets.
+
+    Return mean losses in labeled-state order. Caller zeroes gradients before use, discards
     partial gradients on error, checks parameter gradients and owns the optimizer.
     """
-    batches = (world,) if revision is None else (world, revision)
-    if any(not batch.cases for batch in batches):
-        raise ValueError("each world requires assigned questions")
-    roots = [write_world(reader, gated, world.bank, seeds, project)]
-    if revision is not None:
-        roots.append(write_world(reader, gated, revision.bank, seeds, project, prior=roots[0]))
+    revisions = () if revision is None else (revision,) if isinstance(revision, WorldBatch) else tuple(revision)
+    trajectory = (world, *revisions)
+    if not trajectory[-1].cases:
+        raise ValueError("the final world requires assigned questions")
+    batches = [batch for batch in trajectory if batch.cases]
+    if reference_bank is not None:
+        constant = write_world(reader, gated, reference_bank, seeds, project)
+        roots = [constant] * len(batches)
+    else:
+        roots = []
+        prior = None
+        for batch in trajectory:
+            prior = write_world(reader, gated, batch.bank, seeds, project, prior=prior)
+            if batch.cases:
+                roots.append(prior)
     if not all(root.requires_grad for root in roots):
         raise ValueError("writer outputs must be differentiable")
 
@@ -267,8 +282,8 @@ def world_gradients(reader: NativeKvReader, gated: GatedLatentReader,
         losses.append(total / len(batch.cases))
         gradients.append(grad.to(root.dtype))
 
-    # A revision can depend on the original slots. One backward traverses their
-    # shared writer graph once, adding to direct reader gradients accumulated above.
+    # Backpropagate jointly through all labeled roots, including any intervening
+    # writes. Repeated roots in the reference arm accumulate into the same writer.
     if not all(torch.isfinite(t).all() for t in (*losses, *gradients)):
         raise FloatingPointError("nonfinite answer loss or slot gradient")
     torch.autograd.backward(roots, gradients)
