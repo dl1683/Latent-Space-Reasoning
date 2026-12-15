@@ -326,3 +326,52 @@ Thus the 343/47 result shows an advantage on 2Wiki alone. Links or top
 four also reaches 343 with the same 2Wiki calls. The evidence does not
 isolate agreement as the cause. These policies were compared on previously
 examined questions.
+
+## Measure a change of plan after verified reads
+
+Use the [reviewer's recorder](adaptive_discovery.py) through Preview.record
+on one authorized revision. The callback gets verified pairs plus the full
+initial pointer order. Return None to defer, an empty iterable to finish,
+or a finite replacement order once. The wrapper checks every replacement
+pointer against the active snapshot. The same ledger charges both stages.
+Keep the trace private. Only the separate grader sees labels.
+
+```python
+from atlas.benchmarks.embedding_adaptive_control import continuation
+from atlas.benchmarks.adaptive_discovery import diagnose
+from atlas.benchmarks.native_session import _embedding_pointers
+
+# Once per bound map, using all active spans, including non-opening spans
+follow = continuation(_embedding_pointers(bank._binding), 2, mode="next")
+# Per question, using the original linked hybrid preview
+pairs, trace = plan.record(OpenLedger(paths, 8, 3072), question, replan=follow)
+# Offline only
+result = diagnose(gold, trace, changed)
+```
+
+The controls resume the initial ranking or prepend immediate continuations
+of verified spans in read order before resuming. The unfinished variant
+omits continuations after a period, exclamation mark or question mark.
+Same 480 TRAIN questions. No new encoder calls for the replacement.
+
+| Panel | After | Policy | Complete | W/L vs resume | Feasible | New spans | Calls | Bytes |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 2Wiki | 2 | resume | 350 | — | 379 | 0 | 3027 | 1029162 |
+| 2Wiki | 2 | next | 346 | 3/7 | 380 | 1 | 3019 | 1031575 |
+| 2Wiki | 6 | resume | 350 | — | 362 | 0 | 3027 | 1029162 |
+| 2Wiki | 6 | next | 351 | 2/1 | 362 | 0 | 3029 | 1032758 |
+| MuSiQue | 2 | resume | 51 | — | 62 | 0 | 571 | 227783 |
+| MuSiQue | 2 | next | 52 | 1/0 | 64 | 2 | 573 | 227643 |
+| MuSiQue | 6 | resume | 51 | — | 54 | 0 | 571 | 227783 |
+| MuSiQue | 6 | next | 51 | 0/0 | 54 | 1 | 573 | 227759 |
+
+Feasible is hindsight after charging the prefix, using actual completion
+when the callback never fired. Initially 381 and 63 were feasible. At
+two reads every question reached the callback. At six only 378 and 71
+did. Changed supports stay misses. New spans counts required source pairs
+completed despite incomplete coverage in the original proposals. No arm
+found a new source. Unfinished matched next on counts, using 11 and 15
+fewer bytes on 2Wiki at two and six. Both resume controls reproduced every
+original read. The early decision leaves more room to recover evidence.
+The continuation policy itself costs four net 2Wiki completions at two.
+Keep it as a control. This measures no native reader capability.

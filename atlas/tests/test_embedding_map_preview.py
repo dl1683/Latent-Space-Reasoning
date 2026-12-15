@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -42,6 +43,15 @@ def test_preview_budget_provenance_and_generation(tmp_path, monkeypatch):
     for s, raw in data.items():
         paths[s].write_bytes(raw)
     monkeypatch.setattr(bank, "rank", lambda *args, **kwargs: pytest.fail("reranked"))
+    recorded, trace = mixed.record(OpenLedger(paths, 3, 512), "question",
+                                   replan=lambda opened, initial: None if len(opened) < 2 else iter(initial))
+    assert trace.replacement == trace.initial and trace.prefix_count == 2
+    assert recorded == mixed.read(OpenLedger(paths, 3, 512), "question")
+    ledger = OpenLedger(paths, 3, 512)
+    with pytest.raises(ValueError, match="generation"):
+        mixed.record(ledger, "question",
+                     replan=lambda opened, initial: (*initial, replace(order[0], sha256="a" * 64)))
+    assert ledger.calls == 1
     assert plan.read(OpenLedger(paths, 1, 60), "question")[0][0].to_dict() == info["candidates"][1]["pointer"]
     with pytest.raises(ValueError, match="limits"):
         mixed.read(OpenLedger(paths, 4, 512), "question")
