@@ -302,6 +302,7 @@ def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
     assert report["reserved_rank_counts"]["read_matched_reserved"]["proposed"] == 1
     assert report["reserved_rank_counts"]["read_matched_reserved"]["eligible"] == 0
     assert arms["read_matched_reserved"]["two_pass_wins_losses"] == [0, 0]
+    assert arms["read_matched_reserved"]["seed_matched_reserved_wins_losses"] == [0, 0]
     assert [c.args[0] for c in session.rank.call_args_list] == [
         "ferry", "ferry\nAlready read passage:\nferry lighthouse"] * 2 + ["unknownzzz"] * 2
 

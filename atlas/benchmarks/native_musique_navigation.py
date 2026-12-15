@@ -365,7 +365,7 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                     "off", "off_two_pass", "matched", "foreign", "foreign_two_pass", "oracle_fixed",
                     "oracle_expanded", "seed_bm25", "seed_off", "seed_foreign", "seed_matched",
                     "read_bm25", "read_off", "read_foreign",
-                    "seed_bm25_reserved", "seed_off_reserved", "seed_foreign_reserved",
+                    "seed_bm25_reserved", "seed_off_reserved", "seed_foreign_reserved", "seed_matched_reserved",
                     "read_bm25_reserved", "read_off_reserved", "read_foreign_reserved"):
             if ref not in successes:
                 continue
