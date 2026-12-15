@@ -6,7 +6,10 @@ tokenizer, pooling, prompts and compilation settings. Vectors are sensitive
 derived data. A ranking or similarity link is a suggestion to verify.
 """
 from hashlib import sha256
+from pathlib import Path
 import re
+from threading import Lock
+from typing import NamedTuple
 
 import torch
 from torch.nn.functional import normalize
@@ -32,6 +35,86 @@ def unit(value, shape):
     if not torch.isfinite(norm).all() or (norm <= 0).any():
         raise ValueError("expected finite nonzero embeddings")
     return x / norm
+
+
+class EmbeddingWork(NamedTuple):
+    spans: int
+    reused: int
+    encoded: int
+    duplicates: int
+    cache_bytes: int
+
+
+class EmbeddingWriter:
+    """Reuse independent document vectors across edits to one local Atlas.
+
+    Use a deterministic text-only encoder whose output for each span is
+    independent of batch composition. Keep the same frozen weights, prompts
+    and authorization throughout the writer's lifetime. After maintenance::
+
+        writer = EmbeddingWriter(atlas, directory, encode_documents)
+        rank, work = writer.bind(sources, int8=True, projection_rank=512)
+        # Apply edits to the Atlas and provide the new complete source map.
+        rank, work = writer.bind(updated_sources, int8=True, projection_rank=512)
+
+    Each bind verifies the active census and rebuilds global context, the
+    center and any projection. Only new distinct span texts reach the encoder.
+    The optional writer cache costs one float32 vector per distinct live
+    span, separate from the serving snapshot. Clear it before authorization
+    changes or when switching encoders. Retire old exports independently.
+    """
+
+    def __init__(self, atlas, index_dir, encode_documents):
+        self._atlas = atlas
+        self._directory = Path(index_dir).resolve()
+        self._encode = encode_documents
+        self._cache = {}
+        self._lock = Lock()
+
+    def clear(self):
+        with self._lock:
+            self._cache.clear()
+
+    def bind(self, sources, *, mode="joint", int8=False, projection_rank=None):
+        from atlas.benchmarks.native_session import bind_embeddings
+
+        staged = {}
+        work = None
+
+        def encode(spans):
+            nonlocal work
+            keys = [sha256(text.encode()).digest() for text in spans]
+            missing = {}
+            for key, text in zip(keys, spans, strict=True):
+                if key in self._cache:
+                    staged[key] = self._cache[key]
+                else:
+                    missing.setdefault(key, text)
+            reused = len(staged)
+            if missing:
+                fresh = torch.as_tensor(self._encode(tuple(missing.values()))).detach()
+                if fresh.ndim != 2 or fresh.shape[0] != len(missing) or not fresh.is_floating_point():
+                    raise ValueError("expected one floating point vector per new span")
+                if self._cache and fresh.shape[1] != next(iter(self._cache.values())).numel():
+                    raise ValueError("embedding width changed during update")
+                fresh = fresh.to(device="cpu", dtype=torch.float32)
+                for key, row in zip(missing, fresh, strict=True):
+                    # Avoid retaining a retired sibling through a shared batch.
+                    staged[key] = row.clone()
+            work = EmbeddingWork(len(keys), reused, len(missing), len(keys) - len(staged),
+                                 sum(row.nbytes for row in staged.values()))
+            return torch.stack([staged[key] for key in keys])
+
+        with self._lock:
+            try:
+                rank = bind_embeddings(self._atlas, self._directory, sources, encode, mode=mode,
+                                       int8=int8, projection_rank=projection_rank)
+            except BaseException:
+                # The previous generation may have been withdrawn. Fail closed.
+                self._cache.clear()
+                raise
+            self._cache = staged
+            return rank, work
 
 
 class EmbeddingRanker:

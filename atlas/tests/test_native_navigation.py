@@ -84,6 +84,48 @@ def test_packed_embedding_projection_matches_low_rank_dot_products():
             PackedEmbeddings(rows, rank)
 
 
+def test_embedding_writer_reuses_content_and_recomputes_global_context(tmp_path):
+    import torch
+    from atlas.benchmarks.embedding_snapshot import EmbeddingWriter, EmbeddingWork
+    from atlas.benchmarks.native_session import bind_embeddings
+
+    atlas = Atlas()
+    data = {"a": b"north coast", "b": b"west", "c": b"west", "d": b"inland"}
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    seen = []
+
+    def encode(spans):
+        seen.append(spans)
+        return torch.tensor([list(hashlib.sha256(t.encode()).digest()) for t in spans], dtype=torch.float32)
+
+    opts = dict(int8=True, projection_rank=2)
+    writer = EmbeddingWriter(atlas, tmp_path, encode)
+    old, work = writer.bind(data, **opts)
+    assert seen == [("north coast", "west", "inland")]
+    assert work == EmbeddingWork(4, 0, 3, 1, 3 * 32 * 4)
+    data["c"] = b"west coast"
+    atlas.maintain(add_or_edit_sources=[("c", data["c"])], persist_dir=tmp_path)
+    updated, work = writer.bind(data, **opts)
+    assert seen[1:] == [("west coast",)]
+    assert work == EmbeddingWork(4, 3, 1, 0, 4 * 32 * 4)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        old(torch.ones(32))
+    rebuilt = bind_embeddings(atlas, tmp_path, data, encode, **opts)
+    assert updated.export(runtime_sha256="a"*64) == rebuilt.export(runtime_sha256="a"*64)
+    data.pop("a")
+    atlas.maintain(withdraw_sources=["a"], persist_dir=tmp_path)
+    seen.clear()
+    current, work = writer.bind(data, **opts)
+    assert not seen and work == EmbeddingWork(3, 3, 0, 0, 3 * 32 * 4)
+    assert {p.source_id for p in current(torch.ones(32))} == set(data)
+    with pytest.raises(ValueError, match="unverified"):
+        writer.bind(dict(data, c=b"wrong"), **opts)
+    assert not seen
+    assert writer.bind(data, **opts)[1].encoded == 3
+    writer.clear()
+    assert writer.bind(data, **opts)[1].encoded == 3
+
+
 @pytest.mark.parametrize("options", [{}, {"int8": True}, {"int8": True, "projection_rank": 2}])
 def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, monkeypatch, options):
     import torch

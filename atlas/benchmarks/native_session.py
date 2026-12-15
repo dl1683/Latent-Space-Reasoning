@@ -247,6 +247,8 @@ def bind_embeddings(atlas, index_dir: str | Path, sources: Mapping[str, bytes], 
     cosine ("raw"), mean subtraction after unit normalization ("centered")
     and added incoming phrase context ("joint"). Only the chosen table is
     retained. Query inputs are single vectors. No encoder runs at lookup.
+    To reuse unchanged span embeddings across edits, use EmbeddingWriter
+    from atlas.benchmarks.embedding_snapshot with the same frozen encoder.
 
     int8=True packs each row with its own scale. With projection_rank=r
     also fit an r-dimensional basis on the final corpus rows and pack
