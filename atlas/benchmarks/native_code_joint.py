@@ -2,8 +2,20 @@
 
 Use only inside an admitted runtime. Each bank uses four corpus forwards
 and one per question. Reuse those scores for the swapped-question control.
-Isolated masks block *all* other spans, even those from the same file.
-This contrast cannot by itself attribute a gain to cross-file attention.
+The original span control blocks all other spans, even those from the
+same file. The optional file control retains all earlier spans of the
+same file in both arms. Choose one control before admission. Never pool
+the two experiments since reversing files differs from reversing spans.
+
+Use isolation="file" to test cross-file visibility directly. The pinned
+23 banks contain 279 spans, 59605 framed tokens, and 54304 content rows.
+The same-visible-context checks cover 18123 content rows across both
+orders. For the 43 eligible placements, the implementation precedes
+the caller in 17 forward and 26 reverse layouts. All 18 checkpoint
+placements are reverse. Report both layouts and task means. Even when
+the correct caller cannot see its implementation, other candidates may
+change rank. A change in verified success cannot establish information
+flow along any specific edge.
 
 Protocol for review. After separate admission use banks(tokenizer) from
 native_code_banks. For each data, names, tokens triple collect
@@ -36,13 +48,14 @@ Reject promotion if joint falls below the test-name control or swapping
 questions preserves the score. A contextual benefit also needs gains
 against isolation and evidence beyond the repeated checkpoint task.
 """
+from hashlib import sha256
 import re
 from time import perf_counter
 
 import numpy as np
 
-from atlas.benchmarks.native_code_banks import TASKS, replay, source_pair, test_names
-from atlas.benchmarks.native_facet_capture import paired_facets
+from atlas.benchmarks.native_code_banks import TASKS, grade, replay, source_pair, test_names
+from atlas.benchmarks.native_facet_capture import TokenViews, paired_facets
 from atlas.benchmarks.native_facet_framing import frame
 from atlas.benchmarks.native_facet_panel import QUERY
 from atlas.benchmarks.native_facet_pilot import checked_language
@@ -81,14 +94,81 @@ def alternatives(texts, queries, tables):
     return results
 
 
-def run(data, names, expected_tokens, tokenizer, model, *, before):
+def file_records(files, texts, records, offsets):
+    """Group complete framed spans without changing a single token.
+
+    The existing four-pass capture reverses the record sequence but
+    preserves order inside each record. Return one record per file.
+    Boundary checks then cover every content row in the first visible
+    file. Restore exact span boundaries only after checking drift.
+    """
+    if not len(texts) == len(records) == len(offsets) or len(files) < 2:
+        raise ValueError("unaligned files and span frames")
+    ids, positions, splits = [], [], []
+    index = 0
+    for raw in sorted(files, key=lambda x: sha256(x).digest()):
+        tokens, local, lengths = [], [], []
+        cursor = 0
+        while cursor < len(raw):
+            if index >= len(texts) or not texts[index] or not raw.startswith(texts[index], cursor):
+                raise ValueError("spans do not reconstruct the pinned file")
+            record, pos = records[index], offsets[index]
+            if not pos or not 0 <= min(pos) <= max(pos) < len(record):
+                raise ValueError("invalid span content positions")
+            local.extend(len(tokens) + p for p in pos)
+            tokens.extend(record)
+            lengths.append(len(pos))
+            cursor += len(texts[index])
+            index += 1
+        if not lengths:
+            raise ValueError("empty file")
+        ids.append(tuple(tokens))
+        positions.append(tuple(local))
+        splits.append(tuple(lengths))
+    if index != len(texts):
+        raise ValueError("unused spans")
+    return tuple(ids), tuple(positions), tuple(splits)
+
+
+def span_views(views, splits):
+    """Split retained file content rows into canonical pointer order."""
+    return TokenViews(*(tuple(span for file, sizes in zip(arm, splits, strict=True)
+                              for span in file.split(sizes, dim=0)) for arm in views))
+
+
+def direction_results(data, edges, traces, stats):
+    """After replay only. Keep both orders paired within the same task."""
+    if stats["isolation"] != "file" or not edges:
+        raise ValueError("expected file isolation and at least one edge")
+    files = sorted(data, key=lambda k: sha256(data[k]).digest())
+    endpoints = {(a[0], b[0]) for a, b in edges}
+    if len(endpoints) != 1:
+        raise ValueError("expected one caller and implementation file")
+    caller, implementation = next(iter(endpoints))
+    if caller == implementation:
+        raise ValueError("expected cross-file labels")
+    forward = files.index(implementation) < files.index(caller)
+    results = {}
+    for order in ("forward", "reverse"):
+        visible = forward == (order == "forward")
+        row = {}
+        for arm in ("joint", "separate"):
+            trace = traces[arm+"_"+order, 2, True]
+            row[arm] = dict(first=grade(trace[:1], edges)[0], both=grade(trace, edges)[2])
+        results["visible" if visible else "hidden"] = row
+    return results
+
+
+def run(data, names, expected_tokens, tokenizer, model, *, before, isolation="span"):
     """Run replay on one pinned bank. The caller keeps the lease and watchdog."""
+    if isolation not in ("span", "file"):
+        raise ValueError("choose span or file isolation")
     left, right = names
     if (left == right or data != (source_pair(left) | source_pair(right))
             or expected_tokens != TASKS[left][0] + TASKS[right][0]):
         raise ValueError("expected pinned whole files")
     language = checked_language(model, tokenizer, before, .001)
-    stats = {}
+    stats = dict(isolation=isolation)
     start = perf_counter()
     calls = 0
 
@@ -106,6 +186,8 @@ def run(data, names, expected_tokens, tokenizer, model, *, before):
                 or sum(map(len, records)) != expected_tokens or expected_tokens > 2900
                 or not candidates(texts)):
             raise ValueError("unexpected code bank")
+        if isolation == "file":
+            records, offsets, splits = file_records(data.values(), texts, records, offsets)
         views, errors = checked_capture(language, records, offsets, before=guard,
                                         max_tokens=2900, tolerance=.05)
         drift = boundary_drift(views)
@@ -114,6 +196,8 @@ def run(data, names, expected_tokens, tokenizer, model, *, before):
             raise RuntimeError("code capture audit failed")
         stats.update(sdpa=errors, drift=drift, candidates=len(candidates(texts)),
                      tokens=expected_tokens, joint_bytes=2 * sum(map(len, offsets)) * 4096 * 4)
+        if isolation == "file":
+            views = span_views(views, splits)
         _, rows = checked_independent(language, questions, True, before=guard)
         tables = [paired_facets(row, views) for row in rows]
         return alternatives(texts, queries, tables)

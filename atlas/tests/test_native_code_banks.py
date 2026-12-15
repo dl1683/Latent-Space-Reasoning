@@ -5,7 +5,42 @@ import pytest
 
 from atlas.benchmarks.native_code_banks import banks, feasible, grade, replay, targets
 from atlas.benchmarks.native_facet_pilot import REVISION
-from atlas.benchmarks.native_code_joint import alternatives, candidates, lead
+from atlas.benchmarks.native_code_joint import alternatives, candidates, file_records, lead, span_views
+
+
+def test_file_control_preserves_all_tokens_and_orders_and_changes_only_cross_file_visibility():
+    from hashlib import sha256
+    import torch
+    from atlas.benchmarks.native_facet_capture import capture
+    from atlas.benchmarks.native_facet_reads import boundary_drift
+
+    files = [b"abcd", b"efgh"]
+    a, b = sorted(files, key=lambda x: sha256(x).digest())
+    texts = [a[:1], a[1:], b[:2], b[2:]]
+    records = [(1, 2), (3, 4, 5), (6, 7, 8), (9, 10)]
+    offsets = [(1,), (0, 2), (1,), (0,)]
+    ids, pos, splits = file_records(files, texts, records, offsets)
+    assert ids == ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10))
+    assert pos == ((1, 2, 4), (1, 3))
+    calls = []
+
+    def probe(input_ids, attention_mask):
+        calls.append((input_ids[0].tolist(), attention_mask[0, 0].clone()))
+        return input_ids.float().unsqueeze(-1)
+
+    views = capture(ids, pos, probe, before=lambda: None, max_tokens=10)
+    assert boundary_drift(views) == (0., 0.)
+    for i in (0, 2):
+        assert calls[i][0] == calls[i+1][0] == list(ids[i//2] + ids[1-i//2])
+        joint, separate = calls[i][1], calls[i+1][1]
+        expected = torch.ones(10, 10, dtype=torch.bool).tril()
+        assert torch.equal(joint, expected)
+        expected[5:, :5] = False
+        assert torch.equal(separate, expected)
+    for arm in span_views(views, splits):
+        assert [x[:, 0].tolist() for x in arm] == [[2], [3, 5], [7], [9]]
+    with pytest.raises(ValueError, match="reconstruct"):
+        file_records(files, texts[::-1], records, offsets)
 
 
 def test_contextual_ranking_changes_only_first_choice_and_swaps_only_scores():
@@ -34,8 +69,10 @@ def test_code_driver_reuses_one_bank_and_fails_on_drift(monkeypatch):
     data, names, tokens = next(banks(tok))
     calls = []
     drift = False
+    counts = []
 
     def capture(language, records, offsets, *, before, max_tokens, tolerance):
+        counts.append(len(records))
         assert sum(map(len, records)) == tokens <= max_tokens == 2900 and tolerance == .05
         for _ in range(4):
             before()
@@ -57,6 +94,10 @@ def test_code_driver_reuses_one_bank_and_fails_on_drift(monkeypatch):
     for name in names:
         assert traces[name]["joint", 2, True] == traces[name]["separate", 2, True]
     calls.clear()
+    grouped, stats = joint.run(*args, before=lambda: calls.append(1), isolation="file")
+    assert counts[0] > counts[1] == 4 and grouped == traces
+    assert stats["isolation"] == "file" and len(calls) == 6
+    calls.clear()
     drift = True
     with pytest.raises(RuntimeError, match="audit failed"):
         joint.run(*args, before=lambda: calls.append(1))
@@ -75,6 +116,22 @@ def test_match_requires_same_dependency_and_complete_utf8_intervals():
     assert grade([a, b], [(a, b), (c, d)]) == (True, True, True)
     assert feasible(data, [(a, b)], 2)
     assert not feasible(data, [(a, b)], 1)
+
+
+def test_direction_is_relative_to_digest_order_and_requires_file_control():
+    from hashlib import sha256
+    from atlas.benchmarks.native_code_joint import direction_results
+
+    data = {"x": b"foo", "y": b"bar"}
+    first, last = sorted(data, key=lambda k: sha256(data[k]).digest())
+    call, definition = (last, 0, 1), (first, 0, 1)
+    traces = {(name+"_"+order, 2, True): (call, definition) if order == "forward" else (definition,)
+              for name in ("joint", "separate") for order in ("forward", "reverse")}
+    metrics = direction_results(data, [(call, definition)], traces, {"isolation": "file"})
+    assert metrics["visible"]["joint"] == dict(first=True, both=True)
+    assert metrics["hidden"]["separate"] == dict(first=False, both=False)
+    with pytest.raises(ValueError, match="file isolation"):
+        direction_results(data, [(call, definition)], traces, {"isolation": "span"})
 
 
 def test_pinned_whole_files_and_identifier_control():
