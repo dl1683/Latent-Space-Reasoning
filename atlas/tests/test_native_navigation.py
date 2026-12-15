@@ -207,6 +207,65 @@ def test_resident_evidence_reader_binds_budget_and_rejects_retired_reads(tmp_pat
     assert interrupted.calls == interrupted.verified == 1
 
 
+def test_latent_evidence_without_lexical_overlap_or_a_follow_index(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from atlas.benchmarks.native_session import NativeSession, _verified_sources
+    from atlas.benchmarks.verified_opens import OpenLedger
+    from atlas.custody import Pin
+
+    data = {"a": b"passenger vessel departure", "b": b"wharf", "c": b"pier"}
+    paths = {n: tmp_path / n for n in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    binding, _ = _verified_sources(atlas, directory, data, True)
+    binding = binding._replace(value_index=object())
+    a, b, c = sorted(atlas.snapshot.pointers, key=lambda p: p.source_id)
+    session = NativeSession(None, None, None, max_total_tokens=8192)
+    question = "Where can I board a ferry?"
+    session.rank = Mock(return_value=(a, b, b, c))
+
+    def publish(version, source):
+        pin = session._worlds.head()
+        world = SimpleNamespace(version=version, binding=source)
+        assert session._worlds.publish(pin, Pin(pin.epoch, pin.version + 1, world))
+
+    publish("both", binding)
+    reserved = session.evidence_reader(version="both")
+    fallback = session.evidence_reader(version="both", strategy="reserved_or_latent")
+    assert reserved(question, OpenLedger(paths, 16, 16384)) == ()
+    assert fallback("wharf", OpenLedger(paths, 1, 5)) == ((b, data["b"]),)
+    session.rank.assert_not_called()
+    ledger = OpenLedger(paths, 2, 9)
+    assert fallback(question, ledger) == ((b, data["b"]), (c, data["c"]))
+    session.rank.assert_called_once_with(question, version="both", k=16)
+    assert ledger.calls == ledger.verified == 2 and ledger.bytes_read == 9
+    assert ledger.budget_denied == 0
+
+    publish("direct", binding._replace(follow_index=None))
+    with pytest.raises(ValueError, match="enable_follow"):
+        session.evidence_reader(version="direct")
+    direct = session.evidence_reader(version="direct", strategy="latent")
+    assert direct(question, OpenLedger(paths, 0, 9)) == ()
+    assert session.rank.call_count == 1
+    assert direct(question, OpenLedger(paths, 1, 5)) == ((b, data["b"]),)
+    session.rank.return_value = ()
+    assert direct("wharf", OpenLedger(paths, 1, 5)) == ()
+    session.rank.return_value = (b, replace(c, data_version=c.data_version + 1))
+    unused = OpenLedger(paths, 1, 5)
+    with pytest.raises(RuntimeError, match="generation"):
+        direct(question, unused)
+    assert unused.calls == 0
+    session.rank.return_value = (b,)
+    paths["b"].write_bytes(b"wrong")
+    with pytest.raises(RuntimeError, match="unverified"):
+        direct(question, unused)
+    assert unused.rejected == 1
+
+
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
             "two": b"Historic waterfront path leads to the harbor terminal.",

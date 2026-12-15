@@ -64,6 +64,39 @@ def follow_prompt(question, passage):
     return question + "\nAlready read passage:\n" + passage.decode("utf-8")
 
 
+def _check_request(ledger, question):
+    if ledger.calls or ledger.bytes_read or ledger.budget_denied:
+        raise ValueError("expected a fresh ledger")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("expected a nonempty question")
+
+
+def _verified_pair(ledger, p, validate):
+    raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
+    if raw is None:
+        raise RuntimeError("unverified or over-budget read")
+    if validate is not None:
+        validate()
+    return p, raw
+
+
+def read_ranked(ledger, question, rank, *, validate=None):
+    """Read a trusted version-bound ranking directly, skipping spans that cannot fit."""
+    _check_request(ledger, question)
+    if not ledger.max_calls or not ledger.max_bytes:
+        return ()
+    pointers = rank(question)
+    if pointers is None:
+        raise ValueError("expected ranked pointers or an empty sequence")
+    opened = []
+    for p in dict.fromkeys(pointers):
+        if ledger.calls >= ledger.max_calls or ledger.bytes_read >= ledger.max_bytes:
+            break
+        if p.byte_end - p.byte_start <= ledger.max_bytes - ledger.bytes_read:
+            opened.append(_verified_pair(ledger, p, validate))
+    return tuple(opened)
+
+
 def reserved_row(navigate, baseline, ranked):
     """Keep twelve blind candidates and spend only the original tail's opens and bytes."""
     baseline = tuple(baseline)
@@ -90,26 +123,12 @@ def follow_reserved(ledger, question, rank, navigate, *, condition=True, validat
     before using the result or spending another call. The ledger covers
     actual source I/O, not reader compute.
     """
-    if ledger.calls or ledger.bytes_read or ledger.budget_denied:
-        raise ValueError("expected a fresh ledger")
-    if not isinstance(question, str) or not question.strip():
-        raise ValueError("expected a nonempty question")
+    _check_request(ledger, question)
     if not ledger.max_calls or not ledger.max_bytes:
         return ()
     baseline = navigate(question, method="two_pass", linked=False,
                         max_opens=min(16, ledger.max_calls), max_bytes=ledger.max_bytes)
-    opened = []
-
-    def read(p):
-        raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
-        if raw is None:
-            raise RuntimeError("unverified or over-budget read")
-        if validate is not None:
-            validate()
-        opened.append((p, raw))
-
-    for p in baseline[:12]:
-        read(p)
+    opened = [_verified_pair(ledger, p, validate) for p in baseline[:12]]
     if len(baseline) > 12:
         ranked = rank(follow_prompt(question, opened[0][1]) if condition else question)
         if ranked is None:
@@ -117,8 +136,7 @@ def follow_reserved(ledger, question, rank, navigate, *, condition=True, validat
         row = reserved_row(navigate, baseline, ranked)
         if row[:12] != baseline[:12]:
             raise RuntimeError("reserved navigation changed the protected prefix")
-        for p in row[12:]:
-            read(p)
+        opened.extend(_verified_pair(ledger, p, validate) for p in row[12:])
     return tuple(opened)
 
 

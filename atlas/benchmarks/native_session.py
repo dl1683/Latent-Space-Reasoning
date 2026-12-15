@@ -33,6 +33,10 @@ For budgeted, verified source reads from a local Python harness::
     ledger = OpenLedger(paths, max_calls=16, max_bytes=16384)
     evidence = read(question, ledger)  # ordered (pointer, verified bytes) pairs
 
+For direct latent ranking at any positive open budget, load with
+enable_ranking=True alone and use session.evidence_reader(version=version,
+strategy="latent"). Each question needs its own ledger.
+
 For one combined text and pointer read from that same loaded version::
 
     answer = session.ask(question, version=version, rank_k=16)
@@ -555,21 +559,30 @@ class NativeSession:
             raise RuntimeError("resident corpus retired during follow-up")
         return read.value
 
-    def evidence_reader(self, *, version: str, gamma: float | None = None, gate_weighted: bool = False):
+    def evidence_reader(self, *, version: str, strategy: str = "reserved", gamma: float | None = None,
+                        gate_weighted: bool = False):
         """Bind a budgeted harness read to one verified UTF-8 Atlas generation.
 
-        Enable both follow and ranking at load. Supply a fresh OpenLedger
+        Enable ranking at load. Supply a fresh OpenLedger
         over the same authorized paths for each question. Rebuild on edits.
+        "latent" reads the top 16 ranked candidates directly, without a
+        lexical index, even with a one-open budget. An empty rank abstains.
+        "reserved" (default) and "reserved_or_latent" require enable_follow.
         The first twelve blind reads stay fixed. Only when a tail exists,
         rank using the first verified passage. An explicit gamma additionally
         runs an initial private ranking for attention-based follow-up.
+        "reserved_or_latent" tries direct ranking when no blind span fits.
+        This can spend more than the blind arm, within the caller's caps.
         The ledger charges real opens even on failure. Never retry I/O
         automatically or release buffered bytes after a version change.
         """
         import math
-        from atlas.benchmarks.native_follow import NavigationIndex
-        from atlas.benchmarks.verified_opens import follow_reserved
+        from atlas.benchmarks.verified_opens import follow_reserved, read_ranked
 
+        if strategy not in ("reserved", "latent", "reserved_or_latent"):
+            raise ValueError("unknown evidence strategy")
+        if strategy == "latent" and gamma is not None:
+            raise ValueError("direct ranking has no follow-up bias")
         if gamma is not None and (type(gamma) not in (int, float) or not math.isfinite(gamma) or gamma < 0):
             raise ValueError("expected finite nonnegative gamma")
         if type(gate_weighted) is not bool or (gate_weighted and gamma is None):
@@ -581,8 +594,10 @@ class NativeSession:
             if world is None or world.version != version:
                 raise RuntimeError("resident corpus retired during evidence read")
             binding = world.binding
-            if binding is None or binding.follow_index is None or binding.value_index is None:
-                raise ValueError("load_atlas with enable_follow=True and enable_ranking=True is required")
+            if binding is None or binding.value_index is None:
+                raise ValueError("load_atlas with enable_ranking=True is required")
+            if strategy != "latent" and binding.follow_index is None:
+                raise ValueError("reserved reads require enable_follow=True")
             binding.validate()
             if self._worlds.head() is not pin or self._worlds.is_fenced:
                 raise RuntimeError("resident corpus retired during evidence read")
@@ -590,7 +605,11 @@ class NativeSession:
 
         # Reuse the verified source index. Do not capture a retired world's
         # donor cache in a long-lived harness callback.
-        index = NavigationIndex(current().follow_index)
+        index = None
+        if strategy != "latent":
+            from atlas.benchmarks.native_follow import NavigationIndex
+
+            index = NavigationIndex(current().follow_index)
         current()
 
         def navigate(question=None, *, method=None, linked, **kwargs):
@@ -600,6 +619,13 @@ class NativeSession:
             return row
 
         def read(question, ledger):
+            def direct(prompt):
+                pointers = self.rank(prompt, version=version, k=16)
+                snapshot = current().pin.payload
+                if any(p.unit_id not in snapshot.active_ids or snapshot.pointers[p.unit_id] != p for p in pointers):
+                    raise RuntimeError("ranking does not match the active Atlas generation")
+                return pointers
+
             def rank(prompt):
                 if gamma is None:
                     return self.rank(prompt, version=version, k=16)
@@ -608,7 +634,11 @@ class NativeSession:
                 return again(prompt)
 
             current()
-            opened = follow_reserved(ledger, question, rank, navigate, validate=current)
+            opened = ()
+            if index is not None:
+                opened = follow_reserved(ledger, question, rank, navigate, validate=current)
+            if not opened and strategy != "reserved":
+                opened = read_ranked(ledger, question, direct, validate=current)
             current()
             return opened
 
