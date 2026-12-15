@@ -1531,6 +1531,40 @@ class NativeWriterTests(unittest.TestCase):
         self.assertEqual(first["memory_budget"]["indexed_spans"], len(index.pointers))
         self.assertFalse(abstained["native_memory_success"])
 
+        log = Path(directory) / "lookup.jsonl"
+        options = dict(version=version, receipt_path=log, run_id="lookup", max_new_tokens=0)
+        with self.assertRaisesRegex(ValueError, "rank_pointers"):
+            harness.orient_server(atlas, directory, **options)
+        server = harness.orient_server(atlas, directory, rank_pointers=True, **options)
+        with patch.object(reader.model, "lm_head", side_effect=AssertionError("unexpected logits")), \
+                patch.object(reader, "_greedy_decode", side_effect=AssertionError("unexpected decode")), \
+                patch.object(atlas, "orient", side_effect=AssertionError("unexpected search")):
+            direct = harness.lookup("Which?", version=version, k=1)
+            self.assertEqual(direct["pointers"], ranked["pointers"])
+            self.assertEqual(direct["pointer_scores"], ranked["pointer_scores"])
+            before = self.gated.trunk_forward.call_count
+            payload = server.handle(request)["result"]["structuredContent"]
+            self.assertEqual(self.gated.trunk_forward.call_count - before, 3)
+            self.assertEqual(payload["orientation_text"], "")
+            self.assertFalse(payload["partial"])
+            self.assertEqual([p["source_id"] for p in payload["pointers"]], [expected])
+            self.assertAlmostEqual(payload["pointer_scores"][0], direct["pointer_scores"][0], places=5)
+            with patch.object(index, "rows", torch.zeros_like(index.rows)):
+                empty = server.handle(request)["result"]["structuredContent"]
+            self.assertEqual(empty["pointers"], [])
+            self.assertTrue(empty["partial"])
+        first, abstained = map(json.loads, log.read_text().splitlines())
+        self.assertEqual(first["actual_backend"], "native_resident_lookup")
+        self.assertEqual(first["reader_invocations"], 1)
+        self.assertEqual(first["raw_source_reads"], 0)
+        self.assertTrue(first["native_memory_success"])
+        self.assertFalse(abstained["native_memory_success"])
+        budget = first["memory_budget"]
+        self.assertEqual(budget["stop_reason"], "rank_only")
+        self.assertEqual(budget["generated_tokens"], 0)
+        self.assertEqual(budget["forward_passes"], 3)
+        self.assertEqual(budget["memory_tokens"], ranked["memory_tokens"])
+
     def test_pointer_objective_matches_independent_softmax_gradients(self):
         from atlas.benchmarks.native_value_index import ValueIndex
 

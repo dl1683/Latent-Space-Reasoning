@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from functools import partial
 from hashlib import sha256
 import math
+from time import perf_counter
 from typing import Mapping, NamedTuple, Sequence
 
 import torch
@@ -163,10 +164,16 @@ class ValueIndex:
             raise ValueError("nonfinite corpus values")
 
     def rank(self, reader, gated, bank, memory, ids, transition, k):
+        return self.readout(reader, gated, bank, memory, ids, transition, k)["pointers"]
+
+    def readout(self, reader, gated, bank, memory, ids, transition, k):
         out, length, _ = _query_forward(
             reader, bank, ids, partial(gated.trunk_forward, memory=memory),
             pos_base=0 if bank is None else bank[2], latent_steps=2, update="feedback", transition=transition)
-        return self.score(out.past_key_values, reader.n_layers, length, k)[0]
+        start = perf_counter()
+        pointers, scores = self.score(out.past_key_values, reader.n_layers, length, k)
+        return dict(pointers=pointers, pointer_scores=scores, indexed_spans=len(self.pointers),
+                    readout_ms=(perf_counter() - start) * 1000)
 
     def score(self, cache, layers, length, k):
         """Read the two feedback rows before any text token enters the cache."""

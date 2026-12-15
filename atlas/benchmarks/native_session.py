@@ -23,6 +23,8 @@ session.follow(pointer, version=version, focus="term") on a returned pointer.
 Without prefix reuse, load_atlas(..., enable_ranking=True) also supports
 session.rank(question, version=version, k=16) before any text generation.
 Pass the returned tuple as ranked= to a bound navigation function.
+For scored candidates without decoding use session.lookup(question, version=version).
+For the same behavior over MCP set rank_pointers=True and max_new_tokens=0.
 For one combined text and pointer read from that same loaded version::
 
     answer = session.ask(question, version=version, rank_k=16)
@@ -323,11 +325,15 @@ class NativeSession:
         rank_pointers=True takes the top k across all indexed spans directly
         from the same feedback pass as the text, with no per-file cap. When
         rebinding by version this requires enable_ranking=True at load.
+        Set max_new_tokens=0 with rank_pointers=True to skip the language
+        head and decoder. An empty orientation_text is then intentional.
         """
         from atlas.mcp_orient import OrientServer
 
         if type(rank_pointers) is not bool:
             raise ValueError("rank_pointers must be boolean")
+        if type(max_new_tokens) is not int or not (0 if rank_pointers else 1) <= max_new_tokens <= 512:
+            raise ValueError("expected 1 to 512 tokens, or 0 with rank_pointers=True")
         if atlas.reader_fn is not None or not run_id.strip():
             raise ValueError("expected an Atlas without a reader hook and a nonempty run ID")
         read = self._bind_atlas(atlas, index_dir, sources, version, max_new_tokens, rank_pointers)
@@ -362,6 +368,15 @@ class NativeSession:
         """
         return self._rank(question, version=version, k=k, use_slots=use_slots)
 
+    def lookup(self, question: str, *, version: str, k: int = 16) -> dict:
+        """Return ranked pointers, cosine scores and costs without generating text.
+
+        Requires load_atlas(..., enable_ranking=True). A flat score vector
+        returns empty tuples. Scores are similarities, not probabilities.
+        Verify each pointer before using it as evidence.
+        """
+        return self._rank(question, version=version, k=k, use_slots=True, details=True)
+
     @torch.no_grad()
     def rank_with_followup(self, question: str, *, version: str, gamma: float, k: int = 16):
         """Return pointers and a private rank(text) callback for this exact version.
@@ -391,7 +406,8 @@ class NativeSession:
         return pointers, again
 
     @torch.no_grad()
-    def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None):
+    def _rank(self, question, *, version, k, use_slots, control=None, cost=None, refractory_bias=None,
+              details=False):
         """Only offline paired replays may substitute a private control session."""
         if type(k) is not int or k < 1 or type(use_slots) is not bool:
             raise ValueError("expected positive k and boolean use_slots")
@@ -435,8 +451,15 @@ class NativeSession:
                 biased = with_refractory_bias(private, refractory_bias)
                 if biased.slot_bias is not None:
                     memory = self._gated.prepare_memory(biased)
-            result = binding.value_index.rank(reader, self._gated, world.bank, memory,
-                                              ids.to(reader.device), self._params.transition, k)
+            lookup = binding.value_index.readout if details else binding.value_index.rank
+            result = lookup(reader, self._gated, world.bank, memory, ids.to(reader.device),
+                            self._params.transition, k)
+            if details:
+                result.update(version=version, corpus_tokens=world.corpus_tokens, writer_passes=world.writes,
+                              reused_windows=world.reused, compilation=world.cost._asdict(),
+                              memory_tokens=0 if world.bank is None else world.bank[2],
+                              global_slots=self._params.seeds.shape[1], prompt_tokens=ids.shape[1],
+                              latent_steps=2, forward_passes=3, generated_tokens=0, stop_reason="rank_only")
             if control is not None and control._worlds.head() is not other:
                 raise RuntimeError("control corpus retired during ranking")
             binding.validate()
@@ -492,6 +515,8 @@ class NativeSession:
         def orient(query, result, rank_k=None):
             if result.loaded_manifest_sha256 != digest:
                 raise RuntimeError("orientation and resident corpus have different manifests")
+            if rank_pointers and max_new_tokens == 0:
+                return self.lookup(query, version=version, k=rank_k)
             # The pinned generation checks the manifest on both sides of decoding.
             answer = self.ask(query, version=version, max_new_tokens=max_new_tokens, rank_k=rank_k)
             if answer["status"] != "generated":
@@ -744,7 +769,7 @@ class _ResidentBackend:
         if rank_pointers:
             from atlas.mcp_orient import folder_counts
 
-            self.name = "native_resident_values"
+            self.name = "native_resident_lookup" if max_new_tokens == 0 else "native_resident_values"
             state = atlas._publication.head().payload
             sources = {state.pointers[int(i)].source_id for i in state.active_ids}
             self.source_count = len(sources)
@@ -788,17 +813,20 @@ class _ResidentBackend:
             budget = {"indexed_spans": answer["indexed_spans"], "readout_ms": answer["readout_ms"]}
         if answer["memory_tokens"]:
             items.append(f"{version}:prefix")
-        text = answer["text"]
+        lookup = self.rank_pointers and self.max_new_tokens == 0
+        text = "" if lookup else answer["text"]
         capped = answer["stop_reason"] == "token_limit"
-        partial = result.partial or not text.strip() or not result.pointers or capped
-        warnings = (*result.warnings, "Generated orientation is unverified. Open candidate spans before citing them.")
+        available = bool(result.pointers) if lookup else bool(text.strip())
+        partial = result.partial or not available or not result.pointers or capped
+        note = "Pointer-only lookup." if lookup else "Generated orientation is unverified."
+        warnings = (*result.warnings, note + " Open candidate spans before citing them.")
         if capped:
             warnings += ("Reader reached the token limit.",)
         return replace(result, orientation_text=text, partial=partial, warnings=warnings), {
             "actual_backend": self.name, "source_manifest_id": "sha256:" + result.loaded_manifest_sha256,
             "pin_identity": version, "admitted_items": items, "used_items": items,
             "reader_invocations": 1, "latent_steps": answer["latent_steps"],
-            "status": "ok" if text.strip() else "unavailable", "fallback": False, "raw_source_reads": 0,
+            "status": "ok" if available else "unavailable", "fallback": False, "raw_source_reads": 0,
             "memory_budget": {"max_total_tokens": self.limit, "max_new_tokens": self.max_new_tokens, **budget,
                               **{key: answer[key] for key in ("corpus_tokens", "writer_passes", "reused_windows",
                                                              "compilation",
