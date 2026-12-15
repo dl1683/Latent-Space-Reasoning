@@ -237,6 +237,51 @@ class GatedGenerateTests(unittest.TestCase):
         lat = generate_from_bank(r, None, prompt, max_new_tokens=NEW, latent_steps=2, gated=gated, memory=self.mem)
         self.assertEqual(lat["forward_passes"], 1 + 2 + (NEW - 1))
 
+    @torch.no_grad()
+    def test_gated_transition_matches_replayed_suffix_with_resident_prefix(self):
+        """Compare serial feedback to recomputing the full private suffix on a fresh prefix."""
+        r, gated = self._pair(gate=0.5)
+        prefix = r.tokenizer("source")["input_ids"]
+        cache = r.model.model(input_ids=prefix, use_cache=True).past_key_values
+        k, v = NativeKvReader._stack_cache(r, cache)
+        original = k.clone(), v.clone()
+        bank = (k, v, prefix.shape[1])
+        prompt = "query"
+        embed = r.model.get_input_embeddings()
+        suffix = embed(r.tokenizer(prompt)["input_ids"])
+        transition = torch.nn.Linear(suffix.shape[-1], suffix.shape[-1]).eval()
+
+        # No suffix cache is reused here. The second transition predicts answer token one.
+        def last_row():
+            return gated.trunk_forward(
+                inputs_embeds=suffix, memory=self.mem, use_cache=True,
+                past_key_values=r._build_dynamic_cache(*original),
+            ).last_hidden_state[:, -1:]
+
+        for _ in range(2):
+            suffix = torch.cat((suffix, transition(last_row())), dim=1)
+        expected = []
+        for _ in range(3):
+            logits = r.model.lm_head(last_row())[0, 0]
+            expected.append(logits)
+            suffix = torch.cat((suffix, embed(logits.argmax().view(1, 1))), dim=1)
+
+        actual = []
+        def record_logits(module, args, output):
+            actual.append(output.reshape(-1, output.shape[-1])[-1].clone())
+
+        handle = r.model.lm_head.register_forward_hook(record_logits)
+        try:
+            out = generate_from_bank(r, bank, prompt, gated=gated, memory=self.mem, latent_steps=2,
+                                     transition=transition, max_new_tokens=3, decode_chunk=1)
+        finally:
+            handle.remove()
+        self.assertEqual(out["transition_mode"], "learned")
+        torch.testing.assert_close(torch.stack(actual), torch.stack(expected), atol=1e-5, rtol=1e-5)
+        self.assertEqual(self._tokens(out), [int(x.argmax()) for x in expected])
+        for stored, before in zip(bank[:2], original):
+            self.assertTrue(torch.equal(stored, before))
+
     def test_generate_from_bank_prepares_memory_under_no_grad(self):
         """#1064: a raw LatentMemoryInput is prepared once, inside no_grad (an immutable, K/V-memoized snapshot)."""
         r, gated = self._pair(gate=2.0)
