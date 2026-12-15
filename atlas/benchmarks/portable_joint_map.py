@@ -33,12 +33,13 @@ def export(index, *, runtime, view):
 class Reader:
     """Pin a snapshot by digest. Never open a source during navigation."""
 
-    def __init__(self, blob, *, digest, runtime):
+    def __init__(self, blob, *, digest, runtime, fast=False):
         if type(blob) is not bytes or sha256(blob).hexdigest() != digest:
             raise ValueError("unexpected map digest")
-        line, sep, data = blob.partition(b"\n")
-        header = json.loads(line)
-        if not sep or header["format"] != FORMAT or header["runtime"] != runtime:
+        end = blob.index(b"\n")
+        header = json.loads(blob[:end])
+        data = memoryview(blob)[end+1:]
+        if header["format"] != FORMAT or header["runtime"] != runtime:
             raise ValueError("wrong map format or runtime")
         self.view = header["view"]
         self.records = header["records"]
@@ -46,12 +47,41 @@ class Reader:
         if (not keys or any(not isinstance(k, str) or not k for k in keys)
                 or len(set(keys)) != len(keys) or len(data) != len(keys)*ROW.size):
             raise ValueError("invalid IDs or payload length")
-        for r, row in zip(self.records, ROW.iter_unpack(data), strict=True):
+        self.matrix = None
+        if fast:
+            import numpy as np
+            self.matrix = np.frombuffer(data, dtype="<f4").reshape(-1, 4096)
+            norms = np.sqrt(np.einsum("ij,ij->i", self.matrix, self.matrix, dtype=np.float64))
+        else:
+            norms = (math.hypot(*row) for row in ROW.iter_unpack(data))
+        for r, norm in zip(self.records, norms, strict=True):
             if (type(r["image"]) is not bool or type(r["size"]) is not int or r["size"] <= 0
-                    or not math.isclose(math.hypot(*row), 1., abs_tol=1e-5)):
+                    or not math.isclose(norm, 1., abs_tol=1e-5)):
                 raise ValueError("invalid metadata or non-unit row")
         self.positions = {key: i for i, key in enumerate(keys)}
         self.data = data
+
+    def _rank(self, query, indices):
+        def exact(i):
+            row = ROW.unpack_from(self.data, i*ROW.size)
+            return math.fsum(x*y for x, y in zip(query, row))
+
+        if self.matrix is None:
+            yield from sorted(((exact(i), i) for i in indices), key=lambda p: -p[0])
+            return
+        import numpy as np
+        # Accumulate in double precision. Recheck close neighbors and returned
+        # scores with the same summation as the dependency-free path.
+        scores = np.einsum("ij,j->i", self.matrix, query, dtype=np.float64)
+        order = sorted(indices, key=lambda i: -scores[i])
+        start = 0
+        while start < len(order):
+            stop = start + 1
+            while stop < len(order) and scores[order[stop-1]] - scores[order[stop]] <= 1e-10:
+                stop += 1
+            group = [(exact(i), i) for i in order[start:stop]]
+            yield from sorted(group, key=lambda p: (-p[0], p[1]))
+            start = stop
 
     def plan(self, *, vector=None, anchor=None, limit=8, kind="all", max_bytes=None):
         """Rank a vector or explore neighbors of an existing source, excluding itself."""
@@ -70,20 +100,20 @@ class Reader:
         if not math.isfinite(norm) or norm <= 1e-8:
             raise ValueError("invalid query norm")
         query = tuple(x/norm for x in vector)
-        scores = []
-        for r, row in zip(self.records, ROW.iter_unpack(self.data), strict=True):
-            if r["id"] == anchor or (kind != "all" and r["image"] != (kind == "image")):
-                continue
-            score = math.fsum(x*y for x, y in zip(query, row))
-            scores.append((score, r))
+        indices = [i for i, r in enumerate(self.records)
+                   if r["id"] != anchor and (kind == "all" or r["image"] == (kind == "image"))
+                   and (max_bytes is None or r["size"] <= max_bytes)]
         selected, used = [], 0
-        for score, r in sorted(scores, key=lambda pair: -pair[0]):
+        if not indices:
+            return dict(view=self.view, planned_bytes=0, candidates=[])
+        for score, i in self._rank(query, indices):
+            r = self.records[i]
             if max_bytes is not None and used + r["size"] > max_bytes:
                 continue
             selected.append(dict(id=r["id"], image=r["image"], bytes=r["size"],
                                  sha256=r["digest"], score=score))
             used += r["size"]
-            if len(selected) == limit:
+            if len(selected) == limit or used == max_bytes:
                 break
         return dict(view=self.view, planned_bytes=used, candidates=selected)
 
@@ -93,8 +123,9 @@ def main():
     parser.add_argument("map", type=Path)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--runtime", required=True)
+    parser.add_argument("--fast", action="store_true", help="use NumPy for the full scan")
     args = parser.parse_args()
-    reader = Reader(args.map.read_bytes(), digest=args.digest, runtime=args.runtime)
+    reader = Reader(args.map.read_bytes(), digest=args.digest, runtime=args.runtime, fast=args.fast)
     for line in sys.stdin:
         try:
             answer = reader.plan(**json.loads(line))

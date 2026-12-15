@@ -47,3 +47,23 @@ def test_private_map_roundtrip_and_budgeted_neighbors(tmp_path):
                            "--digest", digest, "--runtime", "pinned"],
                           input="\n".join(lines), capture_output=True, text=True, check=True)
     assert list(map(json.loads, proc.stdout.splitlines())) == [{"error": "invalid request"}, nearby, result]
+    proc = subprocess.run([sys.executable, "-I", portable.__file__, str(path),
+                           "--digest", digest, "--runtime", "pinned", "--fast"],
+                          input="\n".join(lines), capture_output=True, text=True, check=True)
+    assert list(map(json.loads, proc.stdout.splitlines())) == [{"error": "invalid request"}, nearby, result]
+
+
+def test_fast_reader_preserves_close_scores_ties_and_budget_order():
+    bank = Sources.bind(("a", "b", "c", "d", "e"),
+                        (("large", None), ("small", b"xy"), ("c", None),
+                         ("d", None), ("e", b"z")))
+    x, y, z = torch.eye(3, 4096)
+    index = SourceMap.build(bank, torch.stack([x, x, y, y, z]))
+    blob, digest = portable.export(index, runtime="test", view="test")
+    slow, fast = [portable.Reader(blob, digest=digest, runtime="test", fast=f) for f in (False, True)]
+    assert not fast.matrix.flags.writeable
+    v = [1., 1. + 1e-12, 0.] + [0.]*4093
+    for request in (dict(vector=v), dict(anchor="a"), dict(vector=y.tolist(), kind="image")):
+        for budget in (None, 0, 1, 3, 7):
+            assert slow.plan(**request, max_bytes=budget) == fast.plan(**request, max_bytes=budget)
+    assert [c["id"] for c in fast.plan(vector=v, max_bytes=4)["candidates"]] == ["c", "d", "b"]

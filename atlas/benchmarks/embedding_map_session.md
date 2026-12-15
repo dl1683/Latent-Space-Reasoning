@@ -2251,3 +2251,24 @@ cache filename, with the first 960 vectors as rows and the remaining
 ranker. Maximum returned score difference was 3.11e-7 or less.
 The isolated Python process took 10.62 seconds including startup and
 JSON transport. This checks storage and ranking arithmetic only.
+
+For repeated requests with NumPy installed, drop `-S` and add `--fast`
+or pass `fast=True` to `Reader`. This uses a read-only view of the same
+file bytes and double-precision dot products. The client recomputes
+scores for returned rows and groups separated by at most 1e-10 using
+the standard-library summation. Equal scores use original source order.
+
+On one CPU thread, concatenate the six public 2Wiki TRAIN NF4 caches,
+deduplicate by filename stem, sort by stem and normalize each vector.
+Use the last 50 vectors as numeric probes against the first 5,844
+(96,858,553 bytes including metadata). In one local run, time each
+`plan(vector=...)` call excluding import, map loading and JSON transport.
+
+| Scan | Median ms | 95th percentile ms | Load ms |
+| --- | ---: | ---: | ---: |
+| Standard library | 1,309.7 | 1,404.2 | 362.7 |
+| NumPy | 22.7 | 39.0 | 64.7 |
+
+Both clients returned identical plans on all 50 probes. All ordered
+top eights matched PyTorch. This measures a warm full scan of cached
+vectors on this machine. It excludes encoding, opening and answer quality.
