@@ -37,7 +37,7 @@ class EvidencePlan(NamedTuple):
     temperature: float
     weight: float
 
-    def prepare(self, reader, ids, documents, questions):
+    def prepare(self, reader, ids, documents, questions, *, offsets=None):
         _check_scale(self.temperature, self.weight)
         sources = {n: d.encode() for n, d in zip(self.names, documents, strict=True)}
         if len(sources) != len(documents) or len(set(self.pointers)) != len(self.pointers):
@@ -47,7 +47,7 @@ class EvidencePlan(NamedTuple):
             if (data is None or not 0 <= p.byte_start < p.byte_end <= len(data)
                     or sha256(data[p.byte_start:p.byte_end]).hexdigest() != p.sha256):
                 raise ValueError("pointer does not match writer documents")
-        builder = ValueBuilder(reader, ids, documents, self.names, self.pointers)
+        builder = ValueBuilder(reader, ids, documents, self.names, self.pointers, offsets=offsets)
         covered = {p for p, _, _ in builder.spans}
         aligned = []
         for question in questions:
@@ -59,14 +59,15 @@ class EvidencePlan(NamedTuple):
         return builder, aligned
 
 
-def _ranges(reader, ids, documents, names, pointers):
+def _ranges(reader, ids, documents, names, pointers, *, offsets=None):
     """Prefer whole tokens. For a fragment, use overlapping in-document tokens."""
     text = reader.sink_prefix + serialize_exact_prefix_units(documents)
-    encoded = reader.tokenizer(text, add_special_tokens=True, truncation=False,
-                               return_offsets_mapping=True, return_tensors="pt")
-    if not torch.equal(encoded["input_ids"], ids):
-        raise ValueError("offset tokenization differs from the exact prefix")
-    offsets = encoded["offset_mapping"][0].tolist()
+    if offsets is None:
+        encoded = reader.tokenizer(text, add_special_tokens=True, truncation=False,
+                                   return_offsets_mapping=True, return_tensors="pt")
+        if not torch.equal(encoded["input_ids"], ids):
+            raise ValueError("offset tokenization differs from the exact prefix")
+        offsets = encoded["offset_mapping"][0].tolist()
     if len(offsets) != ids.shape[1]:
         raise ValueError("incomplete token offsets")
     starts, ends = [], []
@@ -116,8 +117,9 @@ class ValueWindow(NamedTuple):
 class ValueBuilder:
     """Accumulate span means before each writer bank is dropped."""
 
-    def __init__(self, reader, ids, documents, names, pointers, *, coverage=None):
-        self.spans = sorted(_ranges(reader, ids, documents, names, pointers), key=lambda span: span[1])
+    def __init__(self, reader, ids, documents, names, pointers, *, coverage=None, offsets=None):
+        ranges = _ranges(reader, ids, documents, names, pointers, offsets=offsets)
+        self.spans = sorted(ranges, key=lambda span: span[1])
         self.header = self.cursor = reader.sink_len
         self.total = ids.shape[1]
         if coverage is not None:

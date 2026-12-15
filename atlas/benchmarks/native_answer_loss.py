@@ -501,14 +501,19 @@ def _recurrent_world(reader, gated, params, documents, examples, *, eos_id, max_
     if (not documents or isinstance(documents, str) or not examples or eos_id not in reader.stop_ids
             or type(max_total_tokens) is not int or max_total_tokens < 1):
         raise ValueError("expected documents, questions, configured stop ID and positive context limit")
-    ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens)
+    if isinstance(evidence, EvidencePlan):
+        ids, offsets = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens,
+                                              with_offsets=True)
+    else:
+        ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=max_corpus_tokens)
     pairs = [(_question_suffix(q), a) for q, a in examples]
     cases = _aligned_cases(reader, pairs, CHAT_SINK_PREFIX, ids[:, :reader.sink_len],
                            eos_id, max_total_tokens, raw=True)
     seeds = params.seeds
     builder = None
     if isinstance(evidence, EvidencePlan):
-        builder, labels = evidence.prepare(reader, ids, documents, [q for q, _ in examples])
+        builder, labels = evidence.prepare(reader, ids, documents, [q for q, _ in examples], offsets=offsets)
+        del offsets
 
     def write(window, prior, seed_input):
         bank = reader._prefill_cpu_ids(window)

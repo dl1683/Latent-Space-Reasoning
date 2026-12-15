@@ -1734,6 +1734,38 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(compare().reused, 0)
 
     @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
+    def test_ranked_frames_share_canonical_offsets_and_reject_misalignment(self):
+        from atlas.benchmarks.native_value_index import ValueBuilder
+        from atlas.engine import Atlas
+
+        reader, tok = self._recording_reader()
+        data = {"a": "café and tea", "b": "東京 🚢", "c": "last\nline"}
+        for edit in ("東京 🚢", "船の時刻表"):
+            data["b"] = edit
+            docs = list(data.values())
+            atlas = Atlas()
+            atlas.maintain(add_or_edit_sources=[(n, d.encode()) for n, d in data.items()])
+            args = docs, tuple(data), atlas.snapshot.pointers
+            expected = reader._framed_cpu_ids(docs, max_total_tokens=512)
+            reference = ValueBuilder(reader, expected, *args)
+            reader.tokenizer = Mock(wraps=tok)
+            ids, offsets = reader._framed_cpu_ids(docs, max_total_tokens=512, with_offsets=True)
+            self.assertTrue(torch.equal(ids, expected))
+            self.assertIsNotNone(offsets)
+            self.assertEqual(ValueBuilder(reader, ids, *args, offsets=offsets).spans, reference.spans)
+            reader.tokenizer.assert_called_once()
+            reader.tokenizer = tok
+        encoded = {"input_ids": ids}
+        reader.tokenizer = Mock(wraps=tok, return_value=encoded)
+        _, offsets = reader._framed_cpu_ids(docs, max_total_tokens=512, with_offsets=True)
+        self.assertIsNone(offsets)
+        class Mismatched(dict):
+            encodings = [SimpleNamespace(ids=[1])]
+        reader.tokenizer.return_value = Mismatched(encoded)
+        with self.assertRaisesRegex(ValueError, "offset tokenization"):
+            reader._framed_cpu_ids(docs, max_total_tokens=512, with_offsets=True)
+
+    @unittest.skipUnless(os.environ.get("ATLAS_QWEN3_8B_TOKENIZER"), "requires local Qwen3-8B tokenizer")
     def test_value_range_fallback_respects_document_boundary(self):
         from atlas.benchmarks.native_value_index import _ranges
 

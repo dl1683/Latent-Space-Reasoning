@@ -583,6 +583,7 @@ class NativeSession:
             start = perf_counter()
             metadata = ()
             cut = skipped_docs = 0
+            offsets = None
             if self._slot_only_limit is None:
                 ids = reader.strict_exact_prefix_ids(tuple(documents), max_total_tokens=self._limit)
                 windows = (ids,)
@@ -591,6 +592,9 @@ class NativeSession:
                     ids, metadata, cut, skipped_docs = _document_suffix(
                         reader, tuple(documents), previous_docs,
                         self._limit - p.seeds.shape[1] - reader.sink_len, self._slot_only_limit)
+                elif ranking_names is not None:
+                    ids, offsets = reader._framed_cpu_ids(
+                        tuple(documents), max_total_tokens=self._slot_only_limit, with_offsets=True)
                 else:
                     ids = reader._framed_cpu_ids(tuple(documents), max_total_tokens=self._slot_only_limit)
                 capacity = self._limit - p.seeds.shape[1]
@@ -602,7 +606,8 @@ class NativeSession:
             if ranking_names is not None:
                 snapshot = binding.pin.payload
                 pointers = (snapshot.pointers[int(uid)] for uid in snapshot.active_ids)
-                builder = ValueBuilder(reader, ids, documents, ranking_names, pointers)
+                builder = ValueBuilder(reader, ids, documents, ranking_names, pointers, offsets=offsets)
+                del offsets
             slots = bank = None
             writes = prefill = 0
             reused = cut // (self._limit - p.seeds.shape[1] - reader.sink_len) if cut else 0

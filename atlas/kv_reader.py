@@ -1199,8 +1199,8 @@ class NativeKvReader:
             )
         return ids
 
-    def _framed_cpu_ids(self, texts: Sequence[str], *, max_total_tokens: int) -> Any:
-        """Lossless CPU serialization only. Check device context separately for each prefill."""
+    def _framed_cpu_ids(self, texts: Sequence[str], *, max_total_tokens: int, with_offsets=False) -> Any:
+        """Lossless CPU serialization. Optionally return (IDs, fast offsets or None)."""
         import torch
 
         if isinstance(max_total_tokens, bool) or not isinstance(max_total_tokens, int) or max_total_tokens < 1:
@@ -1241,6 +1241,16 @@ class NativeKvReader:
             decoded = decode(ids[0, self.sink_len :].tolist(), **_lossless_decode_kwargs(decode))
             if decoded != body:
                 raise ValueError("Tokenizer is not lossless over exact-prefix framing (fail-closed)")
+        if with_offsets:
+            # Fast tokenizers retain offsets even without return_offsets_mapping.
+            # Keep the canonical tokenizer call unchanged. Other backends use
+            # the existing independent offset pass with an exact ID check.
+            encodings = getattr(encoded, "encodings", None)
+            if encodings is None:
+                return ids.contiguous(), None
+            if len(encodings) != 1 or encodings[0].ids != ids[0].tolist():
+                raise ValueError("offset tokenization differs from the exact prefix")
+            return ids.contiguous(), encodings[0].offsets
         return ids.contiguous()
 
     def strict_exact_prefix_bank(
