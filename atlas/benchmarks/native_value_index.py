@@ -143,12 +143,14 @@ class ValueIndex:
             raise ValueError("nonfinite query values")
         return scores
 
-    def supervise(self, positives, *, temperature, weight):
+    def supervise(self, positives, *, temperature, weight, negatives=None):
         """Bind one question's complete set of required pointers for offline training.
 
         The caller supplies an immutable, query-blind index for this exact
-        corpus, frozen donor and tokenization. Every unmarked span counts as
-        a negative. Use only with exhaustive labels for the training task.
+        corpus, frozen donor and tokenization. For partial labels pass explicit
+        negative pointers. Unjudged spans remain in the corpus representation
+        but do not compete in the loss. Omit negatives only for exhaustive
+        labels, where every non-support is a negative.
         """
         if self.rows.requires_grad or self.center.requires_grad or self.rows.is_inference():
             raise ValueError("expected frozen value rows created outside inference mode")
@@ -160,6 +162,13 @@ class ValueIndex:
         if (not required or len(indices) != len(required) or len(indices) == len(self.pointers)
                 or {self.pointers[i] for i in indices} != required):
             raise ValueError("expected known positive pointers and at least one negative")
+        judged = None
+        if negatives is not None:
+            pool = set(negatives)
+            judged = [i for i, p in enumerate(self.pointers) if p in pool]
+            if (not pool or pool & required or len(judged) != len(pool)
+                    or {self.pointers[i] for i in judged} != pool):
+                raise ValueError("expected known negative pointers disjoint from positives")
 
         def loss(cache, layers, length):
             scores = self._scores(cache, layers, length)
@@ -168,9 +177,12 @@ class ValueIndex:
             logits = scores.float() / temperature
             # Rank every positive against the same negatives. Required
             # passages never compete with one another for probability mass.
-            negatives = logits.clone()
-            negatives[indices] = -torch.inf
-            cost = torch.nn.functional.softplus(negatives.logsumexp(0) - logits[indices]).mean()
+            if judged is None:
+                competitors = logits.clone()
+                competitors[indices] = -torch.inf
+            else:
+                competitors = logits[judged]
+            cost = torch.nn.functional.softplus(competitors.logsumexp(0) - logits[indices]).mean()
             if not torch.isfinite(cost * weight):
                 raise FloatingPointError("nonfinite pointer loss")
             return cost * weight

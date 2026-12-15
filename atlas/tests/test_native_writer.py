@@ -1265,6 +1265,28 @@ class NativeWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "detached"):
             objective({35: (None, values.detach())}, 36, 12)
 
+    def test_unjudged_spans_stay_in_index_but_out_of_negative_pool(self):
+        from atlas.benchmarks.native_value_index import ValueIndex
+
+        rng = torch.Generator().manual_seed(138)
+        rows = torch.randn(2496, 1024, generator=rng)
+        index = ValueIndex(tuple(range(len(rows))), rows)
+        # Make the top result unjudged. It must remain visible to the harness.
+        v = rows[42].reshape(1, 8, 1, 128).repeat(1, 1, 2, 1).requires_grad_()
+        cache = {35: (None, v)}
+        self.assertEqual(index.score(cache, 36, 2, 1)[0], (42,))
+        objective = index.supervise([7, 99], negatives=[8, 20], temperature=.1, weight=1.)
+        actual = objective(cache, 36, 2)
+        query = v[0].mean(1).flatten() - rows.mean(0)
+        scores = torch.nn.functional.cosine_similarity(rows - rows.mean(0), query[None], dim=1)
+        expected = torch.stack([-torch.log_softmax(scores[[i, 8, 20]] / .1, dim=0)[0]
+                                for i in (7, 99)]).mean()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, v)[0], torch.autograd.grad(expected, v)[0])
+        for bad in ([], [7], [20, -1]):
+            with self.assertRaises(ValueError):
+                index.supervise([7, 99], negatives=bad, temperature=.1, weight=1.)
+
     def test_evidence_precedes_teacher_tokens_and_reaches_shared_writer(self):
         from atlas.benchmarks.native_value_index import ValueIndex
         from transformers.cache_utils import DynamicCache
