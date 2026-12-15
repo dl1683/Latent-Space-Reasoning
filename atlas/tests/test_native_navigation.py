@@ -267,6 +267,36 @@ def test_training_follow_pairs_match_serving_and_exclude_only_the_open_pointer(m
         assert plan.labels[observed[0]] == tuple(tuple(p for p in row if p != seed) for row in before)
 
 
+def test_common_seed_pairs_preserve_opposite_swaps_and_disjoint_passage_identity():
+    from atlas.benchmarks.native_musique_navigation import _grade
+
+    data = {"a": b"ferry", "b": b"port", "c": b"coast", "d": b"light"}
+    cases = [("ferry", {"a", "b", "c"})] * 5
+    def row(names):
+        return ({n: [(0, len(data[n]))] for n in names}, sum(len(data[n]) for n in names), len(names))
+
+    full, left, right, empty = map(row, ("abc", "ab", "ac", ""))
+    base = [full, left, left, right, empty]
+    arm = "read_matched_reserved"
+    refs = ("two_pass", "read_foreign_reserved", "read_off_reserved",
+            "read_bm25_reserved", "seed_matched_reserved")
+    results = {ref: base for ref in refs}
+    results[arm] = [right, full, right, full, empty]
+    seeds = ["a", "a", "a", "d", None]
+    report = _grade(results, data, cases, set(), seed_sources=seeds)
+    paired = report["reserved_by_seed"][arm]
+    assert set(paired) == set(refs)
+    for strata in paired.values():
+        assert strata["support_seed"] == dict(questions=3, wins=1, losses=1, both=0, neither=1,
+                                              disjoint=6, gained=2, lost=2, retained=2)
+        assert strata["other_seed"]["wins"] == 1
+        assert strata["no_seed"]["neither"] == 1
+    results["oracle_expanded"] = results[arm]
+    paired = _grade(results, data, cases, set(), seed_sources=seeds)["reserved_by_seed"][arm]
+    assert "two_pass" not in paired
+    assert paired["oracle_expanded"]["support_seed"]["both"] == 1
+
+
 def test_prose_replay_counts_abstentions_and_reuses_rankings(monkeypatch):
     from unittest.mock import Mock
     from atlas.benchmarks import native_musique_navigation as replay
@@ -314,6 +344,9 @@ def test_blind_follow_conditions_only_on_shared_verified_seed(monkeypatch):
     session.load_atlas.side_effect = load
     report = replay.run(None, session=session, follow=True)
     assert report["seed_counts"] == {"support_seed": 1, "no_seed": 1}
+    paired = report["reserved_by_seed"]["read_matched_reserved"]["two_pass"]
+    assert paired["no_seed"]["neither"] == 1
+    assert paired["support_seed"]["questions"] == 1
     arms = report["arms"]
     assert arms["read_matched"]["support_seed_all_complete"] == 1
     assert arms["read_matched"]["no_seed_all_complete"] == 0

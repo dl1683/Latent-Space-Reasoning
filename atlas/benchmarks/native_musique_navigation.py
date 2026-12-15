@@ -360,6 +360,32 @@ def _reach(paths, index, cases):
     return pools
 
 
+def _seed_comparisons(groups, successes, disjoint_hits, disjoint):
+    """Pair questions within the common seed strata, and passages by source within question."""
+    reports = {}
+    baseline = "oracle_expanded" if "oracle_expanded" in successes else "two_pass"
+    for arm in ("read_bm25_reserved", "read_matched_reserved"):
+        if arm not in successes:
+            continue
+        refs = [baseline, arm.replace("read_", "seed_")]
+        if arm == "read_matched_reserved":
+            refs.extend(("read_bm25_reserved", "read_off_reserved", "read_foreign_reserved"))
+        for ref in refs:
+            if ref not in successes:
+                continue
+            strata = {}
+            for i, group in enumerate(groups):
+                a, b = bool(successes[arm][i]), bool(successes[ref][i])
+                left, right = disjoint_hits[arm][i], disjoint_hits[ref][i]
+                strata.setdefault(group, Counter()).update(
+                    questions=1, wins=int(a and not b), losses=int(b and not a),
+                    both=int(a and b), neither=int(not a and not b),
+                    disjoint=len(disjoint[i]), gained=len(left - right),
+                    lost=len(right - left), retained=len(left & right))
+            reports.setdefault(arm, {})[ref] = strata
+    return reports
+
+
 def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, pools=None):
     def terms(text):
         return {part for word in tokenize_generic(text) for part in word.casefold().split("_") if part}
@@ -387,7 +413,7 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         ceilings[name] = dict(all_complete=sum(h == s for h, (_, s) in zip(hits, cases)),
                               complete=sum(map(len, hits)),
                               disjoint_complete=sum(len(h & z) for h, z in zip(hits, disjoint)))
-    stats, successes = {}, {}
+    stats, successes, disjoint_hits = {}, {}, {}
     for arm, rows in results.items():
         counts, full = Counter(), []
         for i, ((intervals, size, calls), (_, support), zero) in enumerate(zip(rows, cases, disjoint, strict=True)):
@@ -401,6 +427,8 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
                               sets_beyond_64=int(full[-1] and bool(complete - reachable["first64"][i])))
             if seed_sources is not None:
                 counts[groups[i] + "_all_complete"] += int(full[-1])
+                if arm.endswith("_reserved") or arm in ("two_pass", "oracle_expanded"):
+                    disjoint_hits.setdefault(arm, []).append(complete & zero)
             if first_hops is not None:
                 first = first_hops[i]
                 remaining = support - {first}
@@ -430,6 +458,7 @@ def _grade(results, data, cases, changed, first_hops=None, seed_sources=None, po
         len(zero - {first}) for zero, first in zip(disjoint, first_hops, strict=True)))
     if seed_sources is not None:
         extra["seed_counts"] = dict(strata)
+        extra["reserved_by_seed"] = _seed_comparisons(groups, successes, disjoint_hits, disjoint)
     if pools is not None:
         extra["selection_ceilings"] = ceilings
     return dict(questions=len(cases), supports=sum(len(s) for _, s in cases), **extra,
@@ -494,6 +523,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     initial hit means all pure follow arms abstain. Reserved-tail diagnostics
     reuse those same ranks (no extra reader calls), protect the first twelve
     baseline opens and cap at the baseline's actual open and byte spend.
+    In reserved_by_seed, wins and losses count whole questions against
+    each reference. Gained, lost and retained count individual verified
+    supports sharing no terms with the question. Seed groups use source
+    membership only after replay and are unavailable for online decisions.
     They explicitly retain baseline candidates on abstention. reach=True
     grades verified discoveries beyond two_pass after all searches. Its
     label-assisted ceilings are diagnostics only. two_pass_tail_headroom
