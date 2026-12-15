@@ -51,6 +51,9 @@ snapshot, omit source text and all intermediate checkpoints::
     blob, receipt = session.export_checkpoint(version=version, runtime_sha256=runtime, serving=True)
     version = fresh.restore_serving(atlas, index_dir, blob, receipt=receipt, runtime_sha256=runtime)
     read = fresh.evidence_reader(version=version, strategy="latent_follow")
+    hits = fresh.rank(question, version=version)
+    if hits:
+        related = fresh.follow(hits[0], version=version, method="value", k=4)
 
 For one combined text and pointer read from that same loaded version::
 
@@ -594,8 +597,11 @@ class NativeSession:
                method: str = "lexical", k: int = 4):
         """Return cross-source candidates from a verified, versioned index.
 
-        Use lexical for a focused term or directional for inferred contextual
-        links. Only indexed words present in the given span can be selected.
+        Use value with enable_ranking or restore_serving to explore positive
+        centered value similarities without a lexical index. This uses the
+        stored span table alone. Similarity does not establish a relationship.
+        Use lexical for a focused term or directional for contextual links.
+        Only indexed words present in the given span can be selected.
         No source opens or donor calls. Verify returned spans before citing.
         """
         def rank(pin):
@@ -603,11 +609,26 @@ class NativeSession:
             if world is None or world.version != version:
                 raise RuntimeError("resident corpus retired before follow-up")
             binding = world.binding
+            if method == "value":
+                if focus is not None:
+                    raise ValueError("value neighbors do not accept lexical focus")
+                if binding is None or binding.value_index is None:
+                    raise ValueError("value neighbors require enable_ranking=True")
+                if world.writer_stamp != self._writer_stamp():
+                    raise RuntimeError("writer changed since load")
+                binding.validate()
+                neighbors = binding.value_index.neighbors(pointer, k)
+                binding.validate()
+                return neighbors
             if binding is None:
                 raise ValueError("load_atlas with enable_follow=True is required")
             return binding.follow(pointer, focus, method, k)
 
-        read = self._worlds.read(rank)
+        if method == "value":
+            with self._device:
+                read = self._worlds.read(rank)
+        else:
+            read = self._worlds.read(rank)
         if read.value is None:
             raise RuntimeError("resident corpus retired during follow-up")
         return read.value

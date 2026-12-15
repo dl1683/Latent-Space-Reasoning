@@ -2226,6 +2226,13 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual(ready.binding.value_index.score({35: (None, query)}, 36, 2, 3),
                              first.binding.value_index.score({35: (None, query)}, 36, 2, 3))
             read = serving.evidence_reader(version=served_version, strategy="latent_follow")
+            with patch.object(reader, "_prefill_cpu_ids", side_effect=AssertionError("unexpected prefill")), \
+                    patch.object(reader, "tokenizer", side_effect=AssertionError("unexpected tokenizer")):
+                for pointer in ready.binding.value_index.pointers:
+                    self.assertEqual(serving.follow(pointer, version=served_version, method="value"),
+                                     live.follow(pointer, version=first.version, method="value"))
+                with self.assertRaisesRegex(ValueError, "focus"):
+                    serving.follow(pointer, version=served_version, method="value", focus="river")
             from atlas.benchmarks.verified_opens import OpenLedger
 
             with tempfile.TemporaryDirectory() as corpus:
@@ -2276,6 +2283,8 @@ class NativeWriterTests(unittest.TestCase):
                 resume(target=different)
             with self.assertRaisesRegex(RuntimeError, "generation changed"):
                 read("harbor", None)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                serving.follow(pointer, version=served_version, method="value")
             with self.assertRaisesRegex(RuntimeError, "generation changed"):
                 independent.export_checkpoint(version=independent._worlds.head().payload.version,
                                               runtime_sha256=runtime)

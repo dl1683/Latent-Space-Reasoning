@@ -281,11 +281,34 @@ class ValueIndex:
 
     @cached_property
     def _positions(self):
-        # Only supervision needs a reverse lookup. Keep serving sessions lean.
+        # Build only for supervision or pointer-to-pointer exploration.
         positions = {p: i for i, p in enumerate(self.pointers)}
         if len(positions) != len(self.pointers):
             raise ValueError("duplicate pointers in evidence index")
         return positions
+
+    @torch.no_grad()
+    def neighbors(self, pointer, k):
+        """Suggest spans in other sources by positive centered value similarity."""
+        if type(k) is not int or k < 1:
+            raise ValueError("expected a positive neighbor count")
+        if not isinstance(pointer, Pointer):
+            raise TypeError("expected an Atlas pointer")
+        pos = self._positions.get(pointer)
+        if pos is None:
+            raise ValueError("pointer is not indexed in this generation")
+        scores = self.rows @ self.rows[pos]
+        if not torch.isfinite(scores).all():
+            raise ValueError("nonfinite neighbor scores")
+        order = torch.argsort(scores, descending=True, stable=True)
+        result = []
+        for i in order[scores[order] > 0].tolist():
+            candidate = self.pointers[i]
+            if candidate.source_id != pointer.source_id:
+                result.append(candidate)
+                if len(result) == k:
+                    break
+        return tuple(result)
 
     def supervise(self, positives, *, temperature, weight, negatives=None):
         """Bind one question's complete set of required pointers for offline training.

@@ -308,6 +308,25 @@ def test_latent_evidence_without_lexical_overlap_or_a_follow_index(tmp_path):
     assert ledger.calls == 1
 
 
+def test_value_neighbors_exclude_entire_source_and_abstain_on_zero_signal():
+    import torch
+    from atlas.benchmarks.native_value_index import ValueIndex
+    from atlas.snapshot import Pointer
+
+    pointers = tuple(Pointer(i, source, "v", i, i + 1, "hash", 1, 1)
+                     for i, source in enumerate(("a", "a", "b", "c", "d", "e")))
+    rows = torch.zeros(6, 1024)
+    rows[:, :2] = torch.tensor([[1, 0], [1, 0], [1, 1], [1, -1], [-4, 0], [0, 0]])
+    index = ValueIndex(pointers, rows)
+    assert index.neighbors(pointers[0], 1) == pointers[2:3]
+    assert index.neighbors(pointers[0], 20) == pointers[2:4]
+    assert index.neighbors(pointers[-1], 3) == ()
+    with pytest.raises(ValueError, match="generation"):
+        index.neighbors(replace(pointers[0], data_version=2), 1)
+    with pytest.raises(ValueError, match="positive"):
+        index.neighbors(pointers[0], True)
+
+
 def test_disjoint_question_rescues_require_all_sources_and_keep_the_main_denominator():
     from atlas.benchmarks.native_musique_navigation import _grade
 
