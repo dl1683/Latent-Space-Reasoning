@@ -64,6 +64,60 @@ def follow_prompt(question, passage):
     return question + "\nAlready read passage:\n" + passage.decode("utf-8")
 
 
+def reserved_row(navigate, baseline, ranked):
+    """Keep twelve blind candidates and spend only the original tail's opens and bytes."""
+    baseline = tuple(baseline)
+    if not baseline:
+        return ()
+    budget = sum(p.byte_end - p.byte_start for p in baseline)
+    return navigate(max_bytes=budget, max_opens=len(baseline), linked=False,
+                    ranked=(*baseline[:12], *ranked, *baseline[12:]))
+
+
+def follow_reserved(ledger, question, rank, navigate, *, condition=True):
+    """Open the two-pass row with optional latent replacements after the first twelve.
+
+    For a fixed authorized UTF-8 snapshot, bind navigate once with bind_navigation.
+    Pass a fresh ledger for each question and a reader on the same version::
+
+        opened = follow_reserved(ledger, question,
+            lambda text: session.rank(text, version=version, k=16), navigate)
+
+    Only the first verified passage enters the private prompt. The protected
+    prefix is read exactly once. No rank call when there is no tail. An empty
+    ranking preserves the blind order. With condition=False rank the question
+    alone. The ledger covers actual source I/O, not reader compute.
+    """
+    if ledger.calls or ledger.bytes_read or ledger.budget_denied:
+        raise ValueError("expected a fresh ledger")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("expected a nonempty question")
+    if not ledger.max_calls or not ledger.max_bytes:
+        return ()
+    baseline = navigate(question, method="two_pass", linked=False,
+                        max_opens=min(16, ledger.max_calls), max_bytes=ledger.max_bytes)
+    opened = []
+
+    def read(p):
+        raw = ledger.open(p.source_id, p.byte_start, p.byte_end, p.sha256)
+        if raw is None:
+            raise RuntimeError("unverified or over-budget read")
+        opened.append((p, raw))
+
+    for p in baseline[:12]:
+        read(p)
+    if len(baseline) > 12:
+        ranked = rank(follow_prompt(question, opened[0][1]) if condition else question)
+        if ranked is None:
+            raise ValueError("expected ranked pointers or an empty sequence")
+        row = reserved_row(navigate, baseline, ranked)
+        if row[:12] != baseline[:12]:
+            raise RuntimeError("reserved navigation changed the protected prefix")
+        for p in row[12:]:
+            read(p)
+    return tuple(opened)
+
+
 def follow_verified(ledger, seed, question, rank, navigate, *, condition=True):
     """Read one candidate, then request more evidence within the same budget.
 

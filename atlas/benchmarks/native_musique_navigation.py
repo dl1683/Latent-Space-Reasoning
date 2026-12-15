@@ -23,7 +23,7 @@ from time import perf_counter
 import numpy as np
 
 from atlas.benchmarks.native_follow import FollowIndex, NavigationIndex
-from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, follow_verified
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, follow_verified, reserved_row
 from atlas.chunk import redact_source_bytes_v3, tokenize_generic
 from atlas.engine import Atlas
 
@@ -283,13 +283,7 @@ def _reserved_follow_row(index, baseline, ranked):
     budget. Fill unused tail capacity from the original row explicitly.
     No proposed pointers means exact baseline replay.
     """
-    baseline = tuple(baseline)
-    ranked = tuple(ranked)
-    if not baseline:
-        return ()
-    budget = sum(p.byte_end - p.byte_start for p in baseline)
-    return index.shortlist(None, budget, None, False, max_opens=len(baseline),
-                           ranked=(*baseline[:12], *ranked, *baseline[12:]))
+    return reserved_row(lambda **kwargs: index.shortlist(None, method=None, **kwargs), baseline, ranked)
 
 
 def _follow(paths, index, seed, question, rank, *, condition, capture=None):

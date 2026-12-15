@@ -42,6 +42,57 @@ def test_verified_follow_up_charges_first_span_and_rejects_tampering(tmp_path):
     assert len(seen) == 2
 
 
+def test_reserved_harness_charges_once_and_checks_the_bound_generation(tmp_path):
+    from atlas.benchmarks.verified_opens import OpenLedger, follow_reserved
+
+    data = {f"base{i:02}": b"ferry route" for i in range(16)}
+    data.update(extra=b"new harbor!", large=b"longer harbor passage " * 3)
+    paths = {n: tmp_path / n for n in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    atlas = Atlas()
+    directory = tmp_path / "index"
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    navigate = bind_navigation(atlas, directory, data)
+    baseline = navigate("ferry", method="two_pass", max_bytes=16384, max_opens=16)
+    assert len(baseline) == 16
+    pointers = {p.source_id: p for p in atlas.snapshot.pointers}
+    extra = pointers["extra"]
+    prompts = []
+
+    def rank(text):
+        prompts.append(text)
+        return (baseline[0], pointers["large"], extra, extra)
+
+    ledger = OpenLedger(paths, 16, 16384)
+    opened = follow_reserved(ledger, "ferry", rank, navigate)
+    assert prompts == ["ferry\nAlready read passage:\nferry route"]
+    assert tuple(p for p, _ in opened) == (*baseline[:12], extra, *baseline[12:15])
+    assert ledger.calls == ledger.verified == 16
+    assert ledger.bytes_read == 16 * len(b"ferry route")
+    with pytest.raises(ValueError, match="fresh"):
+        follow_reserved(ledger, "ferry", rank, navigate)
+    short = follow_reserved(OpenLedger(paths, 12, 16384), "ferry", rank, navigate)
+    assert len(short) == 12 and len(prompts) == 1
+    unchanged = follow_reserved(OpenLedger(paths, 16, 16384), "ferry", lambda _: (), navigate)
+    assert tuple(p for p, _ in unchanged) == baseline
+    paths[baseline[0].source_id].write_bytes(b"wrong route")
+    with pytest.raises(RuntimeError, match="unverified"):
+        follow_reserved(OpenLedger(paths, 16, 16384), "ferry", rank, navigate)
+    assert len(prompts) == 1
+    paths[baseline[0].source_id].write_bytes(b"ferry route")
+
+    def edit(text):
+        assert text == "ferry"
+        atlas.maintain(add_or_edit_sources=[("extra", b"changed")])
+        return (extra,)
+
+    ledger = OpenLedger(paths, 16, 16384)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        follow_reserved(ledger, "ferry", edit, navigate, condition=False)
+    assert ledger.calls == ledger.verified == 12
+
+
 def test_navigation(tmp_path):
     data = {"one": b"Where does the ferry depart? Follow the waterfront path.",
             "two": b"Historic waterfront path leads to the harbor terminal.",
