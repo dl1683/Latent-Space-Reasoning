@@ -8,7 +8,37 @@ from atlas.benchmarks.native_session import _embedding_pointers
 from atlas.benchmarks.verified_opens import OpenLedger, read_ranked
 
 
-def _suffix(plan, ledger, pointers, scores, once):
+def _facet_gain(scores, opened, mode):
+    """Static, lead-only and updated coverage on the identical read prefix."""
+    if mode not in ('static', 'once', 'repeat'):
+        raise ValueError('unknown facet mode')
+    if mode == 'static' or not opened:
+        return scores.sum(axis=1)
+    covered = scores[list(opened[:1] if mode == 'once' else opened)].max(axis=0)
+    return np.maximum(scores - covered, 0).sum(axis=1)
+
+
+def boundary_drift(views):
+    """Max tokenwise relative L2 drift on the same-visible-context records.
+
+    The first record in either causal order cannot see other records. This
+    checks a necessary invariant, not sufficiency of cross-record masking.
+    Caller must predeclare its tolerance for the retained dtype/backend.
+    """
+    result = []
+    for joint, separate, i in ((views[0], views[1], 0), (views[2], views[3], -1)):
+        a, b = (x[i].detach().float().cpu().numpy().astype(np.float64) for x in (joint, separate))
+        if (a.ndim != 2 or a.shape != b.shape or not all(a.shape)
+                or not np.isfinite(a).all() or not np.isfinite(b).all()):
+            raise ValueError('invalid boundary rows')
+        norm = np.maximum(np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1))
+        if (norm == 0).any():
+            raise ValueError('zero boundary row pair')
+        result.append(float((np.linalg.norm(a - b, axis=1) / norm).max()))
+    return tuple(result)
+
+
+def _suffix(plan, ledger, pointers, scores, once, *, static=False):
     """Hold the first two affordable reads fixed, then rescore after every open."""
     validate = plan.preview._validator(ledger)
     positions = {p: i for i, p in enumerate(pointers)}
@@ -25,8 +55,7 @@ def _suffix(plan, ledger, pointers, scores, once):
             remaining = ledger.max_bytes - ledger.bytes_read
             choice = None
             if len(opened) >= 2:
-                covered = scores[list(opened[:1] if once else opened)].max(axis=0)
-                gain = np.maximum(scores - covered, 0).sum(axis=1)
+                gain = _facet_gain(scores, opened, "static" if static else "once" if once else "repeat")
                 for i in np.argsort(-gain, kind="stable"):
                     if gain[i] <= 0:
                         break
@@ -45,7 +74,7 @@ def _suffix(plan, ledger, pointers, scores, once):
 
 
 def compare(bank, request, vector, paths, pointers, query_rows, views, independent, *,
-            include_suffix=False):
+            include_suffix=False, include_factorial=False):
     """Hold two verified reads fixed, then allow one new active span.
 
     All arrays must follow the supplied snapshot's canonical pointer order.
@@ -66,15 +95,22 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
     plan = linked_order(bank, request, vector)
     policies = {"base": None, "linked": None, **tables,
                 "once": tables["joint"], "wrong": np.roll(tables["joint"], len(pointers)//2, axis=0)}
+    # Optional controls reuse the exact captures; existing primary arms unchanged.
+    if include_factorial:
+        for arm in ("joint", "separate", "independent"):
+            policies["static_" + arm] = tables[arm]
+            if arm != "joint":
+                policies["once_" + arm] = tables[arm]
     results = {}
     for name, scores in policies.items():
+        mode = ("static" if name.startswith("static_") else
+                "once" if name == "once" or name.startswith("once_") else "repeat")
         def choose(opened, initial):
             if len(opened) < 2:
                 return None
             seen = [positions[p] for p, _ in opened]
             remaining = plan.preview.max_bytes - sum(len(raw) for _, raw in opened)
-            covered = scores[seen[:1] if name == "once" else seen].max(axis=0)
-            gain = np.maximum(scores - covered, 0).sum(axis=1)
+            gain = _facet_gain(scores, seen, mode)
             for i in np.argsort(-gain, kind="stable"):
                 p = pointers[i]
                 if gain[i] <= 0:
@@ -93,7 +129,7 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
         results[name] = trace.opened
         if include_suffix and scores is not None:
             ledger = OpenLedger(paths, plan.preview.max_calls, plan.preview.max_bytes)
-            pairs = _suffix(plan, ledger, pointers, scores, name == "once")
+            pairs = _suffix(plan, ledger, pointers, scores, mode == "once", static=mode == "static")
             order = tuple((p.source_id, p.byte_start, p.byte_end) for p, _ in pairs)
             if order[:3] != trace.opened[:3] or ledger.verified != len(order):
                 raise RuntimeError("suffix changed first promotion or verification")
@@ -101,7 +137,8 @@ def compare(bank, request, vector, paths, pointers, query_rows, views, independe
     return results
 
 
-def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False):
+def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix=False,
+             include_factorial=False):
     """Use caller-admitted callbacks only. No labels enter this routine.
 
     independent(texts, is_query) returns (pooled numpy rows, content numpy
@@ -159,5 +196,6 @@ def evaluate(data, questions, tokenizer, independent, capture, *, include_suffix
             for cap in results:
                 request = session.plan(question, max_calls=cap, max_bytes=512 * cap)
                 results[cap].append(compare(bank, request, vector, paths, pointers, rows, views,
-                                            cached, include_suffix=include_suffix))
+                                            cached, include_suffix=include_suffix,
+                                            include_factorial=include_factorial))
         return results, errors
