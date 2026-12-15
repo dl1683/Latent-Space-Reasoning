@@ -1,4 +1,4 @@
-"""Refresh a compact source map with a fixed or zero center.
+"""Refresh a compact source map with a fixed, zero or recomputed center.
 
 Construct SourceMapUpdater(bank, docs) before Atlas maintenance, with the
 same deterministic 8B document encoder used to build or restore bank.
@@ -21,7 +21,9 @@ across authorization, encoder or preprocessing changes. By default link
 compilation scans all verified text. For changed-source-only updates, pass
 index_sources=initial_sources at construction, then call refresh_delta with
 only changed and added sources. A contributor change requires refresh with
-the full corpus. The optional posting index is sensitive writer state.
+the full corpus for the compact writer. Use SourceMapUpdater.centered
+to retain source rows and recompute the center on every changed-source
+refresh. See embedding_source_update.md for the storage tradeoff.
 """
 from threading import Lock
 from typing import NamedTuple
@@ -33,6 +35,10 @@ from atlas.benchmarks.embedding_mentions import compile_mentions
 from atlas.benchmarks.embedding_source_map import BinaryRows, SourceMap, prepare, rotate
 from atlas.benchmarks.native_session import _embedding_binding, _embedding_pointers, _ranking_sources
 from atlas.benchmarks.embedding_heading_postings import HeadingPostings, verify
+from atlas.benchmarks.embedding_snapshot import _receipt
+
+
+_CENTERED = b"atlas-centered-writer-v1\0"
 
 
 class UpdateWork(NamedTuple):
@@ -50,6 +56,17 @@ def _layout(pointers):
 
 
 class SourceMapUpdater:
+    @classmethod
+    def centered(cls, prepared, docs, *, index_sources):
+        """Retain one private float32 source row for exact recentering on each delta."""
+        bank = SourceMap(prepared)
+        writer = cls(bank, docs, index_sources=index_sources)
+        if writer._postings is None:
+            raise ValueError("expected initial sources for heading postings")
+        writer._rows = np.array(prepared[2], dtype=np.float32, copy=True)
+        bank._binding.validate()
+        return bank, writer
+
     def __init__(self, bank, docs, *, index_sources=None):
         bank._binding.validate()
         if not isinstance(bank.table, BinaryRows):
@@ -58,6 +75,8 @@ class SourceMapUpdater:
         self._directory = bank._binding.directory
         self._publication = bank._binding.publication
         self._docs = docs
+        self._runtime = None
+        self._rows = None
         self._remember(bank, _layout(_embedding_pointers(bank._binding)), True)
         self._postings = None
         if index_sources is not None:
@@ -68,6 +87,45 @@ class SourceMapUpdater:
     @property
     def posting_bytes(self):
         return self._postings.nbytes if self._postings is not None else 0
+
+    @property
+    def row_bytes(self):
+        return self._rows.nbytes if self._rows is not None else 0
+
+    def export_cache(self, *, runtime_sha256):
+        """Persist the opt-in centered writer separately from the serving map."""
+        with self._lock:
+            if self._rows is None:
+                raise ValueError("expected a centered writer")
+            self._binding.validate()
+            if self._runtime is not None and self._runtime != runtime_sha256:
+                raise ValueError("writer runtime changed")
+            blob = b"".join((_CENTERED, self._rows.astype("<f4", copy=False).tobytes(),
+                             self._postings.pack(self._layout)))
+            receipt = _receipt(blob, self._binding.digest, runtime_sha256, writer=True)
+            self._binding.validate()
+            self._runtime = runtime_sha256
+            return blob, receipt
+
+    @classmethod
+    def restore_cache(cls, atlas, directory, docs, blob, *, receipt, runtime_sha256):
+        """Restore a centered map and writer before applying the next Atlas update."""
+        binding = _embedding_binding(atlas, directory)
+        if (type(blob) is not bytes or not blob.startswith(_CENTERED)
+                or _receipt(blob, binding.digest, runtime_sha256, writer=True) != receipt):
+            raise ValueError("centered writer receipt mismatch")
+        heads = tuple(p for p in _embedding_pointers(binding) if p.byte_start == 0)
+        keys = tuple(p.source_id for p in heads)
+        rows = np.frombuffer(blob, dtype="<f4", offset=len(_CENTERED),
+                             count=len(keys) * 4096).reshape(len(keys), 4096).copy()
+        if not keys or not np.allclose(np.linalg.norm(rows, axis=1), 1., atol=1e-5):
+            raise ValueError("invalid centered source rows")
+        postings = HeadingPostings.unpack(keys, memoryview(blob)[len(_CENTERED) + rows.nbytes:])
+        bank = SourceMap((binding, heads, rows, postings.links(keys)))
+        writer = cls(bank, docs)
+        writer._rows, writer._postings, writer._runtime = rows, postings, runtime_sha256
+        binding.validate()
+        return bank, writer
 
     def _remember(self, bank, layout, refit):
         if tuple(layout) != tuple(p.source_id for p in bank.pointers):
@@ -81,6 +139,7 @@ class SourceMapUpdater:
             raise ValueError("expected all active sources")
         hashes = {k: v["content_sha256"] for k, v in census.items()}
         bank._binding.validate()
+        self._binding = bank._binding
         self._hashes = hashes
         self._live = bank.live
         self._layout, self._codes = layout, codes
@@ -108,14 +167,20 @@ class SourceMapUpdater:
                 binding, checked, _ = _ranking_sources(atlas, self._directory, data, False, False)
             pointers = _embedding_pointers(binding)
             layout = _layout(pointers)
-            if refit or any(layout.get(k) != v for k, v in self._contributors.items()):
+            if not layout:
+                raise ValueError("expected at least one indexed source")
+            if refit or (self._rows is None and any(
+                    layout.get(k) != v for k, v in self._contributors.items())):
                 if delta:
                     raise ValueError("center contributors changed, use refresh with all current sources")
                 mode = "live" if self._live else "bits"
-                bank = SourceMap(prepare(atlas, self._directory, checked, self._docs), mode)
+                prepared = prepare(atlas, self._directory, checked, self._docs)
+                bank = SourceMap(prepared, mode)
                 postings = HeadingPostings().update(checked, layout) if self._postings else None
                 binding.validate()
                 self._remember(bank, layout, True)
+                if self._rows is not None:
+                    self._rows = prepared[2]
                 self._postings = postings
                 return bank, UpdateWork(len(layout), 0, len(pointers), True)
 
@@ -129,10 +194,11 @@ class SourceMapUpdater:
                 verify(checked, fresh, layout, census)
                 binding.validate()
             selected = [p for p in pointers if p.source_id in fresh]
-            codes = np.empty((len(layout), self._codes.shape[1]), dtype=np.uint8)
+            previous = self._codes if self._rows is None else self._rows
+            updated = np.empty((len(layout), previous.shape[1]), dtype=previous.dtype)
             for i, s in enumerate(layout):
                 if s not in fresh:
-                    codes[i] = self._codes[old[s]]
+                    updated[i] = previous[old[s]]
             if selected:
                 texts = [checked[p.source_id][p.byte_start:p.byte_end].decode() for p in selected]
                 values = unit(self._docs(texts))
@@ -140,8 +206,10 @@ class SourceMapUpdater:
                     raise ValueError("expected one 8B row per changed span")
                 starts = [i for i, p in enumerate(selected) if p.byte_start == 0]
                 rows = unit(np.add.reduceat(values, starts, axis=0))
-                transformed = rotate(rows if self._live else unit(rows - self._center), self._signs)
-                codes[[i for i, s in enumerate(layout) if s in fresh]] = np.packbits(transformed >= 0, axis=1)
+                if self._rows is None:
+                    transformed = rotate(rows if self._live else unit(rows - self._center), self._signs)
+                    rows = np.packbits(transformed >= 0, axis=1)
+                updated[[i for i, s in enumerate(layout) if s in fresh]] = rows
             first = [i for i, p in enumerate(pointers) if p.byte_start == 0]
             postings = None
             if self._postings is not None:
@@ -149,6 +217,14 @@ class SourceMapUpdater:
                 links = postings.links(layout)
             else:
                 links = compile_mentions(pointers, checked)[first][:, first].tocsr()
+            if self._rows is not None:
+                heads = tuple(pointers[i] for i in first)
+                bank = SourceMap((binding, heads, updated, links))
+                self._remember(bank, layout, True)
+                self._rows = updated
+                self._postings = postings
+                return bank, UpdateWork(len(layout), len(layout) - len(fresh), len(selected), True)
+            codes = updated
             bank = SourceMap.__new__(SourceMap)
             bank._binding = binding
             bank.pointers = tuple(pointers[i] for i in first)

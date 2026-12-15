@@ -73,3 +73,66 @@ def test_refresh_rebinds_incoming_links_and_forgets_retired_rows(tmp_path):
     assert all(p.source_id != "c" for p in retired.pointers)
     with pytest.raises(ValueError, match="publication"):
         writer.refresh(Atlas.load(tmp_path, atlas.encoder), data)
+
+
+def test_centered_writer_restores_and_refits_without_old_documents(tmp_path):
+    calls = []
+
+    def encode(texts):
+        calls.extend(texts)
+        return np.stack([np.random.default_rng(int.from_bytes(sha256(t.encode()).digest()))
+                         .standard_normal(4096, dtype=np.float32) for t in texts])
+
+    data = {"a": b"Amber Lake\nBlue Valley next to the mountain.",
+            "b": b"Blue Valley\nCopper Hills. " * 80, "c": b"Copper Hills\nAmber Lake."}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=tmp_path)
+    prepared = prepare(atlas, tmp_path, data, encode)
+    bank, writer = SourceMapUpdater.centered(prepared, encode, index_sources=data)
+    prepared[2].fill(0)
+    runtime = "3" * 64
+    blob, proof = writer.export_cache(runtime_sha256=runtime)
+    assert writer.row_bytes == 3 * 4096 * 4
+    with pytest.raises(ValueError, match="runtime"):
+        writer.export_cache(runtime_sha256="2" * 64)
+    atlas = Atlas.load(tmp_path, atlas.encoder)
+    calls.clear()
+    for bad, recipe in [(blob[:-1], runtime), (blob, "4" * 64)]:
+        with pytest.raises(ValueError, match="receipt"):
+            SourceMapUpdater.restore_cache(atlas, tmp_path, encode, bad,
+                                           receipt=proof, runtime_sha256=recipe)
+    original, writer = SourceMapUpdater.restore_cache(
+        atlas, tmp_path, encode, blob, receipt=proof, runtime_sha256=runtime)
+    assert not calls and writer.export_cache(runtime_sha256=runtime) == (blob, proof)
+    assert original.export(runtime_sha256=runtime) == bank.export(runtime_sha256=runtime)
+
+    for changes, withdrawals in [({}, ["b"]), ({"a": b"Red Lake\nNew valley."}, []),
+                                 ({"0": b"New Valley\nCopper Hills. " * 70}, [])]:
+        atlas.maintain(add_or_edit_sources=list(changes.items()), withdraw_sources=withdrawals,
+                       persist_dir=tmp_path)
+        with pytest.raises(RuntimeError, match="generation"):
+            writer.export_cache(runtime_sha256=runtime)
+        with pytest.raises(ValueError, match="receipt"):
+            SourceMapUpdater.restore_cache(atlas, tmp_path, encode, blob,
+                                           receipt=proof, runtime_sha256=runtime)
+        calls.clear()
+        with pytest.raises(ValueError):
+            writer.refresh_delta(atlas, {**changes, "extra": b"bad"})
+        assert not calls
+        result, work = writer.refresh_delta(atlas, changes)
+        assert work.encoded_spans == len(calls)
+        assert bool(calls) == bool(changes)
+        for key in withdrawals:
+            del data[key]
+        data.update(changes)
+        assert work.refit and work.reused_sources == len(data) - len(changes)
+        assert writer.row_bytes == len(data) * 4096 * 4
+        ref, other = SourceMapUpdater.centered(prepare(atlas, tmp_path, data, encode),
+                                                encode, index_sources=data)
+        assert result.export(runtime_sha256=runtime) == ref.export(runtime_sha256=runtime)
+        blob, proof = writer.export_cache(runtime_sha256=runtime)
+        assert (blob, proof) == other.export_cache(runtime_sha256=runtime)
+        calls.clear()
+        restored, writer = SourceMapUpdater.restore_cache(
+            atlas, tmp_path, encode, blob, receipt=proof, runtime_sha256=runtime)
+        assert not calls and restored.export(runtime_sha256=runtime) == ref.export(runtime_sha256=runtime)

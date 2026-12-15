@@ -91,6 +91,30 @@ class HeadingPostings:
     def nbytes(self):
         return sum(block.nbytes for block in self.blocks)
 
+    def pack(self, keys):
+        """Serialize fingerprints in caller-supplied source order for a private writer."""
+        docs = {k: pair for block in self.blocks for k, pair in block.docs.items()}
+        if set(keys) != docs.keys():
+            raise ValueError("inconsistent posting coverage")
+        parts = [part for key in keys for part in docs[key]]
+        lengths = np.asarray([len(part) for part in parts], dtype="<u8")
+        return lengths.tobytes() + b"".join(parts)
+
+    @classmethod
+    def unpack(cls, keys, payload):
+        """Rebuild the sorted lookup only after verification of the enclosing artifact."""
+        lengths = np.frombuffer(payload, dtype="<u8", count=2 * len(keys))
+        offset = lengths.nbytes
+        if any(int(n) % 16 for n in lengths) or offset + sum(map(int, lengths)) != len(payload):
+            raise ValueError("invalid posting lengths")
+        docs = {}
+        for key, (a, b) in zip(keys, lengths.reshape(-1, 2), strict=True):
+            mid = offset + int(a)
+            end = mid + int(b)
+            docs[key] = bytes(payload[offset:mid]), bytes(payload[mid:end])
+            offset = end
+        return cls((_Block(docs),))
+
     def update(self, changes, keys):
         """Copy affected blocks only. Dropped entries do not survive as tombstones."""
         keep = set(keys) - set(changes)

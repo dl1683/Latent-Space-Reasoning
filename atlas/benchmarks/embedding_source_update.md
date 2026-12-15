@@ -4,7 +4,9 @@ Use [SourceMapUpdater](embedding_source_update.py) to avoid sending unchanged
 documents through the encoder after additions. Construct it **before** the
 first change. It retains a private copy of the binary codes, center and
 rotation, plus a digest layout for the current and center-setting sources.
-It does not keep the dense vectors.
+The default constructor discards dense vectors. The optional
+[`centered` writer](#recenter-from-retained-source-vectors) keeps one per
+source so edits and withdrawals can update the mean from changed files alone.
 
 ```python
 from atlas.benchmarks.embedding_source_update import SourceMapUpdater
@@ -23,6 +25,85 @@ explicitly. Export and restore the returned bank as usual. After restart a
 new updater conservatively considers all restored sources contributors.
 The caller must retire old private artifacts and replace the writer on any
 authorization or encoder change. A failed refresh does not roll back Atlas.
+
+## Recenter from retained source vectors
+
+Use this path for frequent changes to the original corpus when there is
+room for private writer state. Build once from the same verified input
+as the serving map. Keep the writer cache separate from serving artifacts.
+
+```python
+from atlas.benchmarks.embedding_source_map import prepare
+from atlas.benchmarks.embedding_source_update import SourceMapUpdater
+
+prepared = prepare(atlas, directory, initial_sources, encode_documents)
+bank, writer = SourceMapUpdater.centered(prepared, encode_documents,
+                                         index_sources=initial_sources)
+del prepared
+blob, proof = writer.export_cache(runtime_sha256=runtime)
+```
+
+On restart, restore against the same persisted Atlas generation before
+applying the next edit. Keep the receipt and runtime SHA-256 independently
+trusted. Bind the runtime to the exact encoder, preprocessing, tokenization,
+pooling and numeric settings. Rebuild on a change in authorization or recipe.
+
+```python
+from atlas.engine import Atlas
+
+atlas = Atlas.load(directory, atlas_encoder)
+bank, writer = SourceMapUpdater.restore_cache(
+    atlas, directory, encode_documents, blob, receipt=proof, runtime_sha256=runtime)
+atlas.maintain(add_or_edit_sources=list(changes.items()),
+               withdraw_sources=withdrawals, persist_dir=directory)
+bank, work = writer.refresh_delta(atlas, changes)
+new_blob, new_proof = writer.export_cache(runtime_sha256=runtime)
+```
+
+Supply only the complete bytes of added and edited sources. For withdrawals
+alone pass `{}`. Unchanged sources keep their normalized float32 rows.
+The writer recomputes the mean, signs and heading links across the new
+census. `work.refit` is true and `work.reused_sources` counts retained
+source vectors. The refreshed binary codes can change even for those
+sources. The work still scales with corpus size. Use `refresh(..., refit=True)`
+with all current bytes for a full re-encode.
+
+The private cache holds 16384 vector bytes per source plus heading and
+body token fingerprints and framing. Retire earlier copies after changes.
+It stores neither original file bytes nor a lexical search companion.
+The [hybrid search checkpoint](embedding_map_session.md#restart-and-refresh)
+is specific to a generation and still needs a separate refresh.
+Atlas maintenance, checkpoint publication and retirement are separate
+operations. If refresh fails, retry against the active generation with
+the same in-memory writer. An earlier cache cannot restore against a newer
+manifest.
+
+### Refit replay after restart
+
+Begin with the 6606-source TRAIN snapshot from
+[training_inputs](embedding_hybrid_controls.py) and cached
+Qwen3-VL-Embedding-8B NF4 span vectors. Export the writer, reload Atlas
+and restore the writer before **each** operation below. Check equality
+of the re-exported writer and serving artifacts before maintenance.
+Withdraw all 512 CosQA sources. Next, replace the first remaining source
+in sorted ID order with the second source's bytes under the first ID.
+Finally add back the first 32 entries in sorted CosQA source order.
+Compare each new map with a fresh centered build on the same generation.
+
+| Change | Reused source vectors | Span rows requested vs full | Unchanged sources with new codes | Refresh vs full seconds |
+|---|---:|---:|---:|---:|
+| Withdraw 512 | 6094 | 0 / 6507 | 6094 | 1.35 / 9.61 |
+| Replace one | 6093 | 2 / 6508 | 1708 | 1.29 / 11.01 |
+| Add 32 | 6094 | 32 / 6540 | 6053 | 1.34 / 9.22 |
+
+All three binary map exports and receipts matched fresh builds exactly.
+The initial writer artifact was 112521305 bytes, including 108232704
+vector bytes. Recovery from the in-memory blob took 1.65 seconds with
+zero document encoder calls. These observations exclude Atlas maintenance,
+checkpoint I/O and search rebuilding. Both refresh and full rebuild used
+cached vectors. The times do not measure GPU inference. Numeric equality
+depends on reproducing the same encoder rows. A changed code means at
+least one bit differed. It does not imply a ranking or answer change.
 
 ## Changed-source-only refresh
 

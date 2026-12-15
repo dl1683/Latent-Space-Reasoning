@@ -643,6 +643,10 @@ receipt separately from the artifact. Discard stale requests and refresh
 both artifacts after edits or withdrawals. An old file on disk is not
 erased by invalidation.
 
+For the centered map, a separate [private writer cache](embedding_source_update.md#recenter-from-retained-source-vectors)
+can refit the mean and signs without re-encoding unchanged documents.
+The search companion still requires its own rebuild after a change.
+
 ## Replay check
 
 On the 6606-source mixed TRAIN snapshot, restoring both artifacts
