@@ -285,6 +285,30 @@ def test_latent_evidence_without_lexical_overlap_or_a_follow_index(tmp_path):
     assert follow(question, OpenLedger(paths, 2, 9)) == ()
     assert follow(question, OpenLedger(paths, 2, 9)) == ((b, data["b"]),)
 
+    search = Mock(return_value=iter((b, a, c)))
+    with pytest.raises(ValueError, match="callable"):
+        session.evidence_reader(version="direct", strategy="latent_search")
+    with pytest.raises(ValueError, match="callable"):
+        session.evidence_reader(version="direct", strategy="latent", search=search)
+    hybrid = session.evidence_reader(version="direct", strategy="latent_search", search=search)
+    session.rank.reset_mock()
+    session.rank.side_effect = [(a, b), (b,), (), (b,), (b,)]
+    ledger = OpenLedger(paths, 2, 9)
+    assert hybrid(question, ledger) == ((b, data["b"]), (c, data["c"]))
+    session.rank.assert_called_once_with(question, version="direct", k=16)
+    assert ledger.verified == 2 and ledger.bytes_read == 9
+    assert hybrid(question, OpenLedger(paths, 1, 9)) == ((b, data["b"]),)
+    assert hybrid(question, OpenLedger(paths, 2, 9)) == ()
+    search.assert_called_once_with(prompt)
+    search.return_value = iter((c, replace(b, data_version=b.data_version + 1)))
+    ledger = OpenLedger(paths, 2, 9)
+    with pytest.raises(RuntimeError, match="generation"):
+        hybrid(question, ledger)
+    assert ledger.calls == 1
+    search.return_value = (c,) * 17
+    with pytest.raises(ValueError, match="at most 16"):
+        hybrid(question, OpenLedger(paths, 2, 9))
+
     again = Mock(return_value=(c,))
     session.rank_with_followup = Mock(return_value=((b,), again))
     biased = session.evidence_reader(version="direct", strategy="latent_follow", gamma=1., gate_weighted=True)
@@ -744,6 +768,9 @@ def test_latent_follow_replay_separates_seed_choice_from_conditioning(monkeypatc
     assert arms["shared_matched"]["shared_value_wins_losses"] == [1, 0]
     assert arms["shared_value"]["abstentions"] == arms["shared_lexical"]["abstentions"] == 1
     assert arms["adaptive_lexical"]["opens"] == 3
+    assert arms["adaptive_query_only"]["opens"] == 3
+    assert arms["adaptive_bm25"]["adaptive_query_only_wins_losses"] == [0, 0]
+    assert arms["shared_query_only"]["abstentions"] == 1
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["adaptive_value"]["both"] == 2
     assert report["prefix_completion"]["first_complete"]["adaptive_matched"]["matched"]["left_only"] == 3
     assert session.rank.call_count == 12

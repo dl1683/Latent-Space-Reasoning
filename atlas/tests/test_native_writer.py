@@ -275,8 +275,8 @@ class NativeWriterTests(unittest.TestCase):
             self.assertEqual([m for _, m, _ in seen], [None, None, matched, matched, matched, other, other])
             self.assertEqual(sum(r["calls"] for r in ranks.values()), 7)
             links = report["reader_cost"]["neighbors"]
-            self.assertEqual(set(links), {"adaptive_value", "adaptive_lexical", "adaptive_bm25"})
-            self.assertEqual([meter["calls"] for meter in links.values()], [1, 1, 1])
+            self.assertEqual(set(links), {"adaptive_value", "adaptive_lexical", "adaptive_bm25", "adaptive_query_only"})
+            self.assertEqual([meter["calls"] for meter in links.values()], [1, 1, 1, 1])
             self.assertEqual(report["arms"]["shared_matched"]["abstentions"], 1)
             self.assertEqual(report["arms"]["adaptive_matched"]["all_complete"], 1)
             self.assertIsNone(harness._worlds.head().payload)

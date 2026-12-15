@@ -473,8 +473,8 @@ def _latent_read(paths, index, question, first, follow):
 
 
 def _seed_controls(paths, index, neighbors, session, version, question, first, prefix, results, costs, reuse):
-    """Same charged seed, three follow-ups without another donor invocation."""
-    for method in ("value", "lexical", "bm25"):
+    """Same charged seed, four follow-ups without another donor invocation."""
+    for method in ("value", "lexical", "bm25", "query_only"):
         label = prefix + method
 
         def expand(prompt):
@@ -484,7 +484,7 @@ def _seed_controls(paths, index, neighbors, session, version, question, first, p
             elif method == "lexical":
                 hits = neighbors.rank(first[0], None, method, 16)
             else:
-                hits = _lexical(index, prompt)
+                hits = _lexical(index, question if method == "query_only" else prompt)
             if costs is not None:
                 meter = costs.setdefault("neighbors", {}).setdefault(label, Counter())
                 meter.update(calls=1, wall_ms=(perf_counter() - start) * 1000, abstentions=int(not hits))
@@ -729,9 +729,9 @@ def _reach(paths, index, cases):
 
 def _neighbor_refs(arm):
     if arm.startswith("shared_"):
-        return ("shared_value", "shared_lexical", "shared_bm25")
-    if arm == "adaptive_matched":
-        return ("adaptive_value", "adaptive_lexical", "adaptive_bm25")
+        return ("shared_value", "shared_lexical", "shared_bm25", "shared_query_only")
+    if arm in ("adaptive_matched", "adaptive_bm25"):
+        return ("adaptive_value", "adaptive_lexical", "adaptive_bm25", "adaptive_query_only")
     return ()
 
 
@@ -1120,7 +1120,10 @@ def run(path, panel=0, title_last=False, *, session=None, foreign=False, oracle=
     These controls ignore question text after seed selection, exclude all
     spans from the seed source and need no further donor calls. The reader
     can revisit another span of that source. shared_bm25 and adaptive_bm25
-    use the same full conditioned prompt and can revisit it too. Compare whole policies here,
+    use the same full conditioned prompt and can revisit it too. Compare
+    each to its query_only counterpart which charges the very same seed
+    and runs BM25 on the question alone to isolate passage conditioning.
+    Compare whole policies here,
     use shared_off and shared_foreign for causal memory comparisons.
     prefix_diagnostics=True (development only) scores complete annotated
     evidence in strict prefixes of actual verified read traces, at five

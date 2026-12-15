@@ -37,6 +37,12 @@ For direct latent ranking at any positive open budget, load with
 enable_ranking=True alone and use session.evidence_reader(version=version,
 strategy="latent"). Each question needs its own ledger.
 
+To use the latent index only for the first read, pass a trusted local
+search function returning ranked Atlas pointers for the same snapshot::
+
+    read = session.evidence_reader(version=version, strategy="latent_search", search=search)
+    evidence = read(question, ledger)
+
 For a recurrent session with reuse_writer_prefix=True and enable_ranking=True,
 the harness can retain private checkpoints across restarts. Store the receipt
 separately in trusted storage. See native_checkpoint for the trust contract::
@@ -634,7 +640,7 @@ class NativeSession:
         return read.value
 
     def evidence_reader(self, *, version: str, strategy: str = "reserved", gamma: float | None = None,
-                        gate_weighted: bool = False):
+                        gate_weighted: bool = False, search=None):
         """Bind a budgeted harness read to one verified UTF-8 Atlas generation.
 
         Enable ranking at load. Supply a fresh OpenLedger
@@ -645,6 +651,12 @@ class NativeSession:
         again with its verified text if budget remains. Only new pointers
         from the second ranking are read. This also works without enable_follow.
         An explicit gamma reuses the first ranking's attention for the second.
+        "latent_search" instead calls search(prompt) once with the question
+        and first verified passage. Only supply an authorized local ranker
+        that does not open sources. It may return up to 16 active pointers.
+        Empty results stop. The ledger charges both stages. To isolate the
+        first choice, supply a ranker that ignores the passage and uses the
+        original question alone. No second donor call or lexical index required.
         "reserved" (default) and "reserved_or_latent" require enable_follow.
         The first twelve blind reads stay fixed. Only when a tail exists,
         rank using the first verified passage. An explicit gamma additionally
@@ -657,10 +669,12 @@ class NativeSession:
         import math
         from atlas.benchmarks.verified_opens import follow_reserved, read_ranked
 
-        if strategy not in ("reserved", "latent", "latent_follow", "reserved_or_latent"):
+        if strategy not in ("reserved", "latent", "latent_follow", "latent_search", "reserved_or_latent"):
             raise ValueError("unknown evidence strategy")
+        if (not callable(search) if strategy == "latent_search" else search is not None):
+            raise ValueError("supply a local search callable only for latent_search")
         needs_index = strategy in ("reserved", "reserved_or_latent")
-        if strategy == "latent" and gamma is not None:
+        if strategy in ("latent", "latent_search") and gamma is not None:
             raise ValueError("direct ranking has no follow-up bias")
         if gamma is not None and (type(gamma) not in (int, float) or not math.isfinite(gamma) or gamma < 0):
             raise ValueError("expected finite nonnegative gamma")
@@ -700,6 +714,25 @@ class NativeSession:
         def read(question, ledger):
             again = None
 
+            def checked(pointers):
+                from itertools import islice
+                from atlas.snapshot import Pointer
+
+                if pointers is None:
+                    raise ValueError("expected ranked pointers or an empty sequence")
+                pointers = tuple(islice(pointers, 17))
+                if len(pointers) > 16:
+                    raise ValueError("expected at most 16 pointers")
+                snapshot = current().pin.payload
+                if any(not isinstance(p, Pointer) or p.unit_id not in snapshot.active_ids
+                       or snapshot.pointers[p.unit_id] != p for p in pointers):
+                    raise RuntimeError("ranking does not match the active Atlas generation")
+                return pointers
+
+            def expand(prompt):
+                current()
+                return checked(search(prompt))
+
             def direct(prompt):
                 nonlocal again
                 if again is not None:
@@ -709,10 +742,7 @@ class NativeSession:
                         prompt, version=version, gamma=gamma, gate_weighted=gate_weighted, k=16)
                 else:
                     pointers = self.rank(prompt, version=version, k=16)
-                snapshot = current().pin.payload
-                if any(p.unit_id not in snapshot.active_ids or snapshot.pointers[p.unit_id] != p for p in pointers):
-                    raise RuntimeError("ranking does not match the active Atlas generation")
-                return pointers
+                return checked(pointers)
 
             def rank(prompt):
                 if gamma is None:
@@ -726,8 +756,8 @@ class NativeSession:
             if index is not None:
                 opened = follow_reserved(ledger, question, rank, navigate, validate=current)
             if not opened and strategy != "reserved":
-                opened = read_ranked(ledger, question, direct, validate=current,
-                                     follow=direct if strategy == "latent_follow" else None)
+                follow = {"latent_follow": direct, "latent_search": expand}.get(strategy)
+                opened = read_ranked(ledger, question, direct, validate=current, follow=follow)
             current()
             return opened
 
