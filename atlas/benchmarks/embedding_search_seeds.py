@@ -67,7 +67,8 @@ def pooled_train(wiki, musique_train):
     return data, cases, set.union(*(changed for _, _, changed in groups))
 
 
-def replay(data, cases, changed, encode_documents, encode_query, *, match_spend=True, attribution=False):
+def replay(data, cases, changed, encode_documents, encode_query, *, match_spend=True,
+           attribution=False, routes=False):
     """Use trusted TRAIN panels only. Each arm reads from its own fresh ledger."""
 
     atlas = Atlas()
@@ -80,6 +81,12 @@ def replay(data, cases, changed, encode_documents, encode_query, *, match_spend=
         index = NavigationIndex(FollowIndex(atlas.snapshot.pointers, data))
         rank = bind_embeddings(atlas, root / "index", data, encode_documents,
                                mode="joint_then_centered", int8=True, projection_rank=512)
+        if routes:
+            from atlas.benchmarks.embedding_routes import compare
+
+            if attribution or not match_spend:
+                raise ValueError("routes requires matched spend without attribution")
+            return compare(index, rank, paths, data, cases, changed, encode_query)
         if attribution:
             from atlas.benchmarks.embedding_seed_audit import diagnose
 
