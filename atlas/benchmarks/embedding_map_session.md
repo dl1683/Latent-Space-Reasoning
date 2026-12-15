@@ -272,6 +272,53 @@ the uncentered map than requiring all 16 wins. Agreement here measures
 sensitivity to the supplied comparisons. It cannot establish a topic's
 presence or absence and should not exclude sources from search.
 
+## Does the surrounding corpus change what a harness finds?
+
+We held the same 6094 prose candidates in the same order and changed only
+the reference mean from all 6606 sources to prose alone. Both source and
+query vectors use the new mean. The binary map recomputes signs using the
+same rotation. Code was ineligible for ranking in both conditions. This
+isolates the effect of corpus composition through centering.
+
+On the binary map 1853 distinct prose sources switched winners in at
+least one of groups A through D (588, 835, 226 and 446 respectively).
+In A, 585 moved toward the programming prompt and 3 moved away. Across
+the broader 16 crossed comparisons, 3945 sources changed at least one
+strict win. These are paired changes across means, separate from the
+within-map disagreements above. Float32 also showed 1872 group switches
+counting each source once and 4065 sources with a changed strict win.
+
+For the 480 2Wiki and 80 MuSiQue training questions, count a success
+when all labeled source IDs appear in the first eight, with altered
+supports scored as misses. Changes in membership ignore reorderings.
+
+| Representation and comparison | First changed | Membership changed | All sources before → after | Wins / losses |
+|---|---:|---:|---:|---:|
+| Float32, mixed mean → prose mean | 1 | 62 | 379 → 379 | 0 / 0 |
+| Binary, mixed mean → prose mean | 12 | 191 | 377 → 376 | 0 / 1 |
+| Float32, independent → mixed mean | 40 | 422 | 370 → 379 | 10 / 1 |
+| Binary, independent → mixed mean | 58 | 482 | 366 → 377 | 15 / 4 |
+
+Centering helped shortlist coverage here, even as relative topic labels
+shifted substantially. Keep the search path open when the overview
+suggests a topic is scarce. This exploratory comparison uses cached
+Qwen3-VL-Embedding-8B NF4 outputs. It excludes links, lexical search,
+verified reads and answer generation. It does not test unseen queries.
+
+To reproduce, build `prepared` on the complete mixed `data` returned by
+`training_inputs(wiki, musique, coir)` in embedding_hybrid_controls.
+Use the same cached document and query encoders and the JSON groups above.
+
+```python
+from atlas.benchmarks.embedding_code_transfer import code_panel
+from atlas.benchmarks.embedding_corpus_refit import compare
+
+code, _, _ = code_panel(coir)
+topics = [t for key in "ABCD" for t in groups[key]]
+report = compare(prepared, code, topics, questions[:560], labels[:560],
+                 changed, encode_query, k=8)
+```
+
 ## Restart and refresh
 
 ```python
