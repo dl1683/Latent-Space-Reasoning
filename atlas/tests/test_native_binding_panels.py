@@ -4,7 +4,7 @@ import pytest
 
 from atlas.benchmarks.native_answer_loss import _assignment_targets, _check_binding_targets
 from atlas.benchmarks.native_binding_panels import (
-    _articles, _assignments, crossed_binding_orders, score_binding_orders,
+    _articles, _assignments, binding_fit_batches, crossed_binding_orders, score_binding_orders,
 )
 from atlas.engine import Atlas
 
@@ -26,6 +26,36 @@ def test_distinct_article_sources_exclude_redactions_and_normalized_overlap():
     rows = {"a": b"First\nBody", "b": b" FIRST \nNovel", "c": b"Other\n body ",
             "d": b"Redacted\nRemoved", "e": b"Another\nNew"}
     assert list(dict(_articles(rows, {"d"}))) == ["a", "e"]
+
+
+@pytest.mark.parametrize("size,steps", [(12, 4), (13, 13), (14, 14)])
+def test_binding_batches_cover_all_destinations_without_changing_the_corpus_table(size, steps):
+    articles = {str(i): f"Title {i}\nBody {i}".encode() for i in range(size)}
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(articles.items()))
+    pointers = tuple(atlas.snapshot.pointers)
+    options = dict(reorder=False, temperature=.1, weight=1.)
+    original = list(_assignments(articles, pointers, ("Amber", "Birch", "Cedar"), "ABC", **options))
+    batches = list(binding_fit_batches(original))
+    assert batches[0] == original
+    assert len(batches) == steps
+    exposures = Counter()
+    for grid in batches:
+        targets = []
+        for (docs, plan), (reference, base) in zip(grid, original, strict=True):
+            assert docs[:-1] == reference[:-1]
+            assert plan.pointers is base.pointers and plan.labels.keys() == base.labels.keys()
+            targets.append([(frozenset(pos), frozenset(neg)) for pos, neg in plan.labels.values()])
+            for (target,), rivals in plan.labels.values():
+                assert {target, *rivals} == set(pointers)
+                assert f"«Title {target.source_id}»" in docs[-1]
+                exposures[target] += 1
+        _check_binding_targets(targets, 3, 6)
+    assert set(exposures) == set(pointers)
+    assert set(exposures.values()) == {54 * steps // size}
+    transfer = list(_assignments(articles, pointers, ("Delta", "Elm", "Flint"), "XYZ", **options))
+    with pytest.raises(ValueError, match="never a transfer"):
+        next(binding_fit_batches(transfer))
 
 
 def test_binding_changes_line_order_without_changing_any_target_or_candidate():

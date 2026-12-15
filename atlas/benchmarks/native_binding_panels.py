@@ -6,11 +6,15 @@ natural MuSiQue questions. No model weights, inference or optimization here.
 """
 from hashlib import sha256
 from itertools import permutations
+from math import gcd
 
 from atlas.benchmarks.native_answer_loss import _writer_windows
 from atlas.benchmarks.native_musique_navigation import _normalize, _panel
 from atlas.benchmarks.native_value_index import EvidencePlan, ValueBuilder
 from atlas.engine import Atlas
+
+_FIT_DESKS = ("Amber", "Birch", "Cedar")
+_FIT_CODES = "ABC"
 
 
 def _articles(data, changed):
@@ -27,13 +31,17 @@ def _articles(data, changed):
         yield name, raw
 
 
-def _assignments(articles, pointers, desks, codes, *, reorder, temperature, weight):
-    """Three questions per world. Neither endpoint nor the world alone fixes the target."""
+def _destinations(articles, pointers):
     candidates = [p for p in pointers if p.byte_start == 0 and p.byte_end == len(articles[p.source_id])]
     if len(candidates) < 3:
         raise ValueError("need three whole articles in the interior")
-    # Avoid making the first three table positions the three possible answers.
-    choices = sorted(candidates, key=lambda p: sha256(("route:" + p.source_id).encode()).digest())[:3]
+    return sorted(candidates, key=lambda p: sha256(("route:" + p.source_id).encode()).digest())
+
+
+def _assignments(articles, pointers, desks, codes, *, reorder, temperature, weight, choices=None):
+    """Three questions per world. Neither endpoint nor the world alone fixes the target."""
+    if choices is None:
+        choices = _destinations(articles, pointers)[:3]
     titles = [articles[p.source_id].decode().split("\n", 1)[0] for p in choices]
     names = ("assignments", *articles, "directory")
     docs = [v.decode() for v in articles.values()]
@@ -68,7 +76,7 @@ def binding_panels(reader, path, *, temperature, weight, capacity=8160, max_corp
     if len(articles) < 640:
         raise ValueError("insufficient independent articles")
     result = []
-    for offset, desks, codes in ((0, ("Amber", "Birch", "Cedar"), "ABC"),
+    for offset, desks, codes in ((0, _FIT_DESKS, _FIT_CODES),
                                  (320, ("Delta", "Elm", "Flint"), "XYZ")):
         block = dict(articles[offset:offset + 320])
         atlas = Atlas()
@@ -92,6 +100,32 @@ def binding_panels(reader, path, *, temperature, weight, capacity=8160, max_corp
         if offset:
             result.append(list(make(pool, reorder=True)))
     return tuple(result)
+
+
+def binding_fit_batches(fit):
+    """Yield one balanced cycle of 3×6 grids from binding_panels' fit only.
+
+    Each yielded grid replaces one ordinary binding_step at the same
+    question count. Keep the full pointer objective for the comparison.
+    Compare equal numbers of steps with repeatedly fitting the original
+    grid. Record all grids actually used for the transfer overlap check.
+    Only whole interior articles can be destinations. A complete cycle
+    weights them equally even when their count is not divisible by three.
+    """
+    if len(fit) != 18:
+        raise ValueError("expected the original fit grid")
+    docs, plan = fit[0]
+    articles = dict(zip(plan.names[1:-1], (d.encode() for d in docs[1:-1]), strict=True))
+    candidates = _destinations(articles, plan.pointers)
+    size = len(candidates)
+    for step in range(size // gcd(size, 3)):
+        choices = [candidates[(3 * step + i) % size] for i in range(3)]
+        grid = list(_assignments(articles, plan.pointers, _FIT_DESKS, _FIT_CODES,
+                                 temperature=plan.temperature, weight=plan.weight,
+                                 reorder=False, choices=choices))
+        if step == 0 and grid != list(fit):
+            raise ValueError("expected the original fit grid, never a transfer grid")
+        yield grid
 
 
 def crossed_binding_orders(transfer):
