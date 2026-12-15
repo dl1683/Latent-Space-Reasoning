@@ -1959,3 +1959,33 @@ results, verify identical merged vision features, DeepStack inputs
 and three-axis positions across both masks. Scope the SDPA audit
 to the language decoder. Measure source recovery separately from
 answer correctness and compare with a title-only image control.
+
+#### Matched native capture for review
+
+[Input pins](native_multimodal_inputs.csv) cover the original records
+and both complete orders. Pass the last three columns as `expected`
+to [capture_orders](native_multimodal.py). The caller must supply an
+admitted donor, watchdog callback and predeclared numerical limits.
+This does not grant admission. The processor is pinned as above.
+
+Each original image gets one vision call per bank. Keep its 64 merged
+rows and all three DeepStack arrays together. Reorder these blocks
+without reversing patches. For each order use native placeholder
+scatter, modality masks and three-axis positions, cloning the same
+decoder inputs independently for joint and isolated forwards. Compare
+the first record's content and terminal state across masks. The decoder
+audit checks every observed mask and samples head zero at the second
+record boundary, a later text and image position, and the final token
+in each layer. It does not check vision attention.
+
+The two returned sets of TokenViews contain content rows and terminal
+rows respectively, always in original record order. Normalize terminal
+rows before cosine comparison. File-isolated terminal states still use
+the packed absolute positions. They are not a measured standalone
+embedding baseline. Record vision, decoder and query costs separately.
+The panel needs 142 image calls and 48 decoder passes before queries
+or independent controls. This is an accounting estimate.
+
+CPU checks used the actual processor and explicit 4096-wide fixture
+arrays for scatter, DeepStack handoff, SDPA and reversal. They establish
+neither live numerical parity nor retrieval performance.

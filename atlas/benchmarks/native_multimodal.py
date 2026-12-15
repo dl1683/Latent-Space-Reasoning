@@ -1,12 +1,13 @@
-"""CPU input preparation for the Qwen3-VL-Embedding-8B multimodal comparison.
+"""Input preparation and guarded Qwen3-VL-Embedding-8B multimodal comparison.
 
-No model execution. Supply the pinned AutoProcessor, model config and ordered
+For CPU preparation supply the pinned AutoProcessor, model config and ordered
 (title or text, original image bytes or None) records. Prepare each complete
 order once. Keep the returned tensors private and unchanged across masks.
-Native visual feature injection and a decoder-only audit are still required.
+Only capture_orders runs the donor. No loader or automatic runtime admission.
 """
 import hashlib
 import io
+import json
 from types import MethodType, SimpleNamespace
 
 import torch
@@ -89,3 +90,135 @@ def tensor_digest(tensor):
     h = hashlib.sha256(str((tuple(tensor.shape), tensor.dtype)).encode())
     h.update(tensor.contiguous().view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
+
+
+
+def source_digest(records):
+    """Bind original bytes even when decoding gives identical pixels."""
+    keys = [hashlib.sha256(body.encode() + b"\0" + (raw or b"")).hexdigest()
+            for body, raw in records]
+    return hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+
+
+def input_digest(batch):
+    """Bind an unpadded order including the exact content rows to retain."""
+    fields = {k: tensor_digest(v) for k, v in batch.items() if k != "offsets"}
+    fields["offsets"] = batch["offsets"]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _vision(model, batch, before, device):
+    """One guarded native vision call per image, independent of record order."""
+    features = []
+    for pixels, grid in zip(batch["pixel_values"].split(256), batch["image_grid_thw"], strict=True):
+        before()
+        result = model.get_image_features(pixels.to(device), grid[None].to(device), return_dict=True)
+        merged, = result.pooler_output
+        rows = (merged, *result.deepstack_features)
+        if len(rows) != 4 or any(x.shape != (64, 4096) or not x.is_floating_point()
+                                 or not torch.isfinite(x).all() for x in rows):
+            raise RuntimeError("invalid merged or DeepStack image rows")
+        features.append(tuple(x.detach().cpu().clone() for x in rows))
+    return features
+
+
+def _decoder_inputs(model, batch, features):
+    embedding = model.get_input_embeddings()
+    device = embedding.weight.device
+    ids = batch["input_ids"].to(device)
+    text = embedding(ids)
+    merged, *deep = (torch.cat(rows).to(text) for rows in zip(*features, strict=True))
+    mask, _ = model.get_placeholder_mask(ids, inputs_embeds=text, image_features=merged)
+    if (not torch.equal(mask[..., 0], batch["mm_token_type_ids"].to(device).bool())
+            or len(deep) != 3 or any(v.shape != merged.shape for v in deep)):
+        raise RuntimeError("visual placeholder alignment changed")
+    return dict(inputs_embeds=text.masked_scatter(mask, merged), visual_pos_masks=mask[..., 0],
+                deepstack_visual_embeds=deep, position_ids=batch["position_ids"].to(device))
+
+
+def _decode(language, shared, batch, separate, tolerance):
+    from atlas.benchmarks.native_facet_sdpa import _Audit
+
+    owners = batch["owners"].to(shared["inputs_embeds"].device)
+    n = owners.numel()
+    mask = torch.ones(n, n, device=owners.device, dtype=torch.bool).tril_()
+    if separate:
+        mask &= owners[:, None] == owners[None, :]
+    # Probe actual content after a record boundary in both modalities.
+    starts = {}
+    for pos in batch["offsets"][1:]:
+        starts.setdefault(int(batch["mm_token_type_ids"][0, pos[0]]), pos[0])
+    if set(starts) != {0, 1}:
+        raise ValueError("expected text and image content after the first record")
+    boundary = int(torch.where(batch["owners"] == 1)[0][0])
+    mask = mask[None, None]
+    audit = _Audit(mask, boundary, tolerance, content=starts[0], extra=(starts[1], n-1))
+    # Keep originals inaccessible to in-place decoder changes in either arm.
+    inputs = {k: [v.clone() for v in x] if isinstance(x, list) else x.clone() for k, x in shared.items()}
+    with audit:
+        result = language(**inputs, attention_mask=mask, use_cache=False, return_dict=True)
+    hidden = result.last_hidden_state
+    if (len(audit.errors) != 36 or getattr(result, "past_key_values", None) is not None
+            or hidden.shape != (1, n, 4096) or not torch.isfinite(hidden).all()):
+        raise RuntimeError("unexpected multimodal decoder output")
+    ends = torch.bincount(batch["owners"]).cumsum(0) - 1
+    pooled = hidden[0, ends].float().cpu()
+    spans = tuple(hidden[0, list(pos)].float().cpu() for pos in batch["offsets"])
+    if any((x.norm(dim=-1) == 0).any() for x in (*spans, pooled)):
+        raise RuntimeError("zero multimodal output")
+    return spans, pooled, max(audit.errors)
+
+
+@torch.inference_mode()
+def capture_orders(model, processor, records, expected, *, before, max_tokens, tolerance, boundary_limit):
+    """Run only with a separately admitted 8B donor and a guarded before().
+
+    Supply trusted (source_digest, forward, reverse) from preprocessing. Return content
+    rows and terminal rows in original record order, both with TokenViews
+    fields. The caller owns pacing, telemetry, source binding and release.
+    """
+    import math
+    from atlas.benchmarks.native_facet_capture import TokenViews
+    from atlas.benchmarks.native_facet_pilot import checked_language
+
+    if (not 0 < max_tokens <= 4096 or not all(math.isfinite(x) and x >= 0
+                                              for x in (tolerance, boundary_limit))):
+        raise ValueError("invalid predeclared multimodal limits")
+    language = checked_language(model, processor.tokenizer, before, boundary_limit)
+    if model.visual.training or list(model.config.vision_config.deepstack_visual_indexes) != [8, 16, 24]:
+        raise ValueError("unexpected visual model")
+    records = tuple(records)
+    sources, forward_pin, reverse_pin = expected
+    if source_digest(records) != sources:
+        raise ValueError("original records changed before capture")
+    batches = [prepare(processor, model.config, order, max_tokens=max_tokens)
+               for order in (records, records[::-1])]
+    if tuple(map(input_digest, batches)) != (forward_pin, reverse_pin):
+        raise ValueError("multimodal bank changed before capture")
+    forward, reverse = batches
+    if not torch.equal(forward["pixel_values"].reshape(-1, 256, 1536).flip(0),
+                       reverse["pixel_values"].reshape(-1, 256, 1536)):
+        raise ValueError("record reversal changed patch order")
+    features = _vision(model, forward, before, language.embed_tokens.weight.device)
+    states, terminals, errors, drift = [], [], [], []
+    for reverse_order, batch in enumerate(batches):
+        for separate in (False, True):
+            before()
+            if not separate:
+                shared = _decoder_inputs(model, batch, features[::-1] if reverse_order else features)
+            rows, last, error = _decode(language, shared, batch, separate, tolerance)
+            # Compare the entire first retained record, including the pooled terminal.
+            first = torch.cat((rows[0], last[:1]))
+            if not separate:
+                reference = first
+            else:
+                scale = torch.maximum(reference.norm(dim=-1), first.norm(dim=-1))
+                diff = float(((reference-first).norm(dim=-1)/scale).max())
+                if not math.isfinite(diff) or diff > boundary_limit:
+                    raise RuntimeError("multimodal first-record drift")
+                drift.append(diff)
+                del shared
+            states.append(rows[::-1] if reverse_order else rows)
+            terminals.append(last.flip(0) if reverse_order else last)
+            errors.append(error)
+    return TokenViews(*states), TokenViews(*terminals), tuple(errors), tuple(drift)

@@ -17,10 +17,13 @@ from atlas.benchmarks.native_facet_capture import capture
 class _Audit(TorchFunctionMode):
     """Check actual eager SDPA inputs and recompute sampled rows per layer."""
 
-    def __init__(self, mask, boundary, tolerance, *, content=None):
+    def __init__(self, mask, boundary, tolerance, *, content=None, extra=()):
         super().__init__()
         self.mask = mask.clone()
         self.probes = (boundary,) if content in (None, boundary) else (boundary, content)
+        self.probes = tuple(dict.fromkeys((*self.probes, *extra)))
+        if any(type(i) is not int or not 0 <= i < mask.shape[-1] for i in self.probes):
+            raise ValueError("invalid SDPA probe position")
         self.tolerance = tolerance
         self.errors = []
 

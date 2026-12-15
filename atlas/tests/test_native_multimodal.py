@@ -44,3 +44,83 @@ def test_native_records_reverse_as_units_and_preserve_position_grid():
         prepare(processor, config, [("<|image_pad|>", None), *records], max_tokens=4096)
     with pytest.raises(ValueError, match="both"):
         prepare(processor, config, records[1:2], max_tokens=4096)
+
+
+
+def test_capture_uses_same_visual_rows_and_only_changes_cross_record_attention(monkeypatch):
+    """Exercise real processor, scatter, masks and SDPA with explicit 8B-shaped arrays."""
+    from types import SimpleNamespace
+    from atlas.benchmarks import native_facet_pilot as pilot
+    from atlas.benchmarks.native_multimodal import capture_orders, input_digest, source_digest
+
+    path = (Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-VL-Embedding-8B"
+            / "snapshots" / REVISION)
+    if not (path / "preprocessor_config.json").exists():
+        pytest.skip("requires pinned 8B processor")
+    transformers = pytest.importorskip("transformers")
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
+    image = pytest.importorskip("PIL.Image")
+    processor = transformers.AutoProcessor.from_pretrained(path, local_files_only=True)
+    config = transformers.Qwen3VLConfig.from_pretrained(path, local_files_only=True)
+    records = []
+    for color in ("red", "blue"):
+        raw = BytesIO()
+        image.new("RGB", (48, 48), color).save(raw, format="PNG")
+        records.extend(((color, raw.getvalue()), (color + " label", None)))
+    batches = [prepare(processor, config, order, max_tokens=4096) for order in (records, records[::-1])]
+    pins = (source_digest(records), *map(input_digest, batches))
+    calls, guards, decoded = [], [], []
+
+    class Probe:
+        visual = SimpleNamespace(training=False)
+        get_placeholder_mask = Qwen3VLModel.get_placeholder_mask
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def get_image_features(self, pixels, grid, return_dict):
+            assert grid.tolist() == [[1, 16, 16]] and pixels.shape == (256, 1536)
+            calls.append(tensor_digest(pixels))
+            rows = torch.full((64, 4096), float(len(calls)))
+            return SimpleNamespace(pooler_output=(rows,), deepstack_features=[rows+i for i in (2, 4, 6)])
+
+        def __call__(self, *, inputs_embeds, visual_pos_masks, deepstack_visual_embeds,
+                     position_ids, attention_mask, use_cache, return_dict):
+            arm = len(decoded)
+            batch = batches[arm//2]
+            assert not use_cache and return_dict and torch.equal(position_ids, batch["position_ids"])
+            owners = batch["owners"]
+            n = len(owners)
+            expected = torch.ones(n, n, dtype=torch.bool).tril()
+            if arm % 2:
+                expected &= owners[:, None] == owners[None, :]
+            assert torch.equal(attention_mask[0, 0], expected)
+            visual = inputs_embeds[visual_pos_masks]
+            assert visual[::64, 0].tolist() == ([1., 2.] if arm < 2 else [2., 1.])
+            for i, layer in enumerate(deepstack_visual_embeds):
+                assert torch.equal(layer, visual+2*(i+1))
+            decoded.append(arm)
+            q = torch.zeros(1, 32, n, 128)
+            v = torch.ones_like(q)
+            for _ in range(36):
+                torch.nn.functional.scaled_dot_product_attention(q, q, v, attn_mask=attention_mask)
+            deepstack_visual_embeds[0].zero_()
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    model = Probe()
+    model.config = config
+    model.embed_tokens = lambda ids: torch.ones(1, ids.shape[-1], 4096)
+    model.embed_tokens.weight = torch.empty(0)
+    monkeypatch.setattr(pilot, "checked_language", lambda *args: model)
+    opts = dict(before=lambda: guards.append(True), max_tokens=4096, tolerance=.001, boundary_limit=0.)
+    with pytest.raises(ValueError, match="changed"):
+        capture_orders(model, processor, records, (pins[0], pins[2], pins[1]), **opts)
+    with pytest.raises(ValueError, match="original"):
+        capture_orders(model, processor, records[::-1], pins, **opts)
+    assert not calls and not guards
+    views, pooled, errors, drift = capture_orders(model, processor, records, pins, **opts)
+    assert len(set(calls)) == 2 and len(guards) == 6 and decoded == list(range(4))
+    assert len(errors) == 4 and max(errors) < .001 and drift == (0., 0.)
+    for order, last in zip(views, pooled):
+        assert [float(order[k][0, 0]) for k in (0, 2)] == [1., 2.]
+        assert last.shape == (4, 4096)
