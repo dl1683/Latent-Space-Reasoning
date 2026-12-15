@@ -45,7 +45,7 @@ def _public_files():
             and (f.count("/") == 1 or f.startswith("atlas/benchmarks/native_"))}
 
 
-def _cases(data):
+def _cases(data, *, all_calls=False):
     trees = {f: ast.parse(b) for f, b in data.items()}
     lines = {f: b.splitlines(keepends=True) for f, b in data.items()}
 
@@ -66,13 +66,17 @@ def _cases(data):
                     if (src, alias.name) in exports and src != f:
                         imports[alias.asname or alias.name] = (src, alias.name)
         for fn in ast.walk(tree):
-            if not isinstance(fn, ast.FunctionDef) or not ast.get_docstring(fn):
+            if not isinstance(fn, ast.FunctionDef) or not (all_calls or ast.get_docstring(fn)):
                 continue
-            query = ast.get_docstring(fn).splitlines()[0]
+            query = "" if all_calls else ast.get_docstring(fn).splitlines()[0]
             calls = {}
             for call in ast.walk(fn):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in imports:
                     calls.setdefault(imports[call.func.id], call.func)
+            if all_calls:
+                for key, symbol in calls.items():
+                    yield query, span(f, symbol, symbol.id), exports[key]
+                continue
             if len(calls) != 1 or len(query.split()) < 5:
                 continue
             key, symbol = next(iter(calls.items()))
@@ -103,9 +107,44 @@ def _paraphrase(cases):
     return [(q, call, definition) for q, (_, call, definition) in zip(queries, cases, strict=True)]
 
 
+def _destinations(streams, cross, idf):
+    """Weight occurrences by their left context across the entire corpus.
+
+    Reward predecessors followed once each by many rare terms. Normalize by
+    sqrt(frequency + 1) so an isolated bigram has little support. Store the
+    strongest occurrence per term per span. No labels, queries or syntax rules.
+    """
+    pairs = Counter((a, b) for seq in streams for a, b in zip(seq, seq[1:]))
+    totals, distinct = Counter(), Counter()
+    for (a, b), count in pairs.items():
+        totals[a] += count
+        if count == 1:
+            distinct[a] += idf[b] ** 2
+    strength = np.array([distinct[i] / np.sqrt(totals[i] + 1) for i in range(len(idf))])
+    top = int(strength.argmax())
+    dest = sparse.lil_matrix((len(streams), len(idf)))
+    without = sparse.lil_matrix(dest.shape)
+    only = sparse.lil_matrix(dest.shape)
+    for i, seq in enumerate(streams):
+        for a, b in zip(seq, seq[1:]):
+            if cross[b]:
+                value = strength[a] ** 2 * idf[b] / pairs[a, b]
+                dest[i, b] = max(dest[i, b], value)
+                if a == top:
+                    only[i, b] = idf[b]
+                else:
+                    without[i, b] = max(without[i, b], value)
+    return {"roles": dest.tocsr(), "drop_top": without.tocsr(), "top_only": only.tocsr()}, top
+
+
 def run(directory, *, mask_docstrings=False, paraphrase=False):
     data = _public_files()
     cases = list(_cases(data))
+    targets = {d for _, _, d in cases}
+    extra = {}
+    for _, caller, target in _cases(data, all_calls=True):
+        if target not in targets:
+            extra.setdefault(target, caller)
     if paraphrase:
         cases = _paraphrase(cases)
     if mask_docstrings:
@@ -128,14 +167,16 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
     pointers = list(atlas.snapshot.pointers)
     index = {p.unit_id: i for i, p in enumerate(pointers)}
     sources = np.array([p.source_id for p in pointers])
-    vocab, rows, cols, counts = {}, [], [], []
+    vocab, rows, cols, counts, streams = {}, [], [], [], []
     for i, p in enumerate(pointers):
         chunk = data[p.source_id][p.byte_start:p.byte_end]
         if hashlib.sha256(chunk).hexdigest() != p.sha256:
             raise ValueError("source span mismatch")
-        for word, count in Counter(tokenize_generic(chunk.decode())).items():
+        sequence = tokenize_generic(chunk.decode())
+        streams.append([vocab.setdefault(w, len(vocab)) for w in sequence])
+        for word, count in Counter(sequence).items():
             rows.append(i)
-            cols.append(vocab.setdefault(word, len(vocab)))
+            cols.append(vocab[word])
             counts.append(float(count))
     n = len(pointers)
     x = sparse.csr_matrix((counts, (rows, cols)), shape=(n, len(vocab)))
@@ -161,6 +202,9 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
     links = (incidence @ sparse.diags(cross * idf**2 / np.maximum(df - 1, 1)) @ incidence.T).toarray()
     links[sources[:, None] == sources[None, :]] = 0
     shuffled = links[:, np.random.default_rng(42).permutation(n)]
+    routes, top = _destinations(streams, cross, idf)
+    rng = np.random.default_rng(42)
+    routes["permuted"] = _destinations([rng.permutation(s) for s in streams], cross, idf)[0]["roles"]
 
     def vector(text):
         v = np.zeros(len(vocab))
@@ -184,15 +228,35 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
             if len(opened) == k:
                 break
 
+    def contains(i, target):
+        f, start, end = target
+        p = pointers[i]
+        return p.source_id == f and p.byte_start <= start and end <= p.byte_end
+
+    def follow(caller, definition, words, totals):
+        for mode in ("other", "all_terms", "links", *routes):
+            ledger = OpenLedger(paths, 8, 8 * 65536)
+            opened = {}
+            take(ledger, opened, [caller], 1)
+            if mode in routes:
+                scores = routes[mode] @ vector(opened[caller])
+            elif mode == "other":
+                scores = bm @ (vector(opened[caller]) * (1 - words))
+            elif mode == "all_terms":
+                scores = bm @ vector(opened[caller])
+            else:
+                scores = links[caller].copy()
+            scores[sources == sources[caller]] = -np.inf
+            take(ledger, opened, rank(scores), 8)
+            if ledger.verified != 8:
+                raise RuntimeError("unequal oracle budget")
+            for k in (1, 4, 7):
+                totals[f"{mode}_at_{k}"] += int(any(contains(i, definition) for i in list(opened)[1:k + 1]))
+
     results = []
     unreachable = 0
     oracle = Counter()
     for q, call, definition in cases:
-        def contains(i, target):
-            f, start, end = target
-            p = pointers[i]
-            return p.source_id == f and p.byte_start <= start and end <= p.byte_end
-
         caller = next((i for i in range(n) if contains(i, call)), None)
         if caller is None or not any(contains(i, definition) for i in range(n)):
             unreachable += 1
@@ -207,7 +271,9 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
         for arm in ("bm25", "atlas", "rank256", "iter", "iter_other", "atlas_other",
                     "atlas_first_other", "links", "first_link", "shuffled", "rank256_link", "bm25_link",
                     "rank256_other", "rank256_first_other", "rank256_shuffled", "bm25_first_other",
-                    "tfidf", "tfidf_first_other", "tfidf_link"):
+                    "tfidf", "tfidf_first_other", "tfidf_link", "rank256_roles", "atlas_roles",
+                    "bm25_roles", "tfidf_roles", "rank256_permuted", "rank256_drop_top", "rank256_top_only",
+                    "rank256_multi", "atlas_multi", "bm25_multi", "tfidf_multi"):
             ledger = OpenLedger(paths, 8, 8 * 65536)
             opened = {}
 
@@ -218,13 +284,24 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
                 take(ledger, opened, initial, 4)
                 single = arm.endswith(("_link", "_first_other")) or arm == "rank256_shuffled"
                 anchors = list(opened)[:1 if single else 4]
-                if arm == "links" or arm.endswith(("_link", "shuffled")):
+                mode = arm.partition("_")[2]
+                if mode == "multi":
+                    # Allocate one follow-up to each of the four entry points.
+                    for i in anchors:
+                        scores = routes["roles"] @ vector(opened[i])
+                        scores[sources == sources[i]] = -np.inf
+                        take(ledger, opened, rank(scores), len(opened) + 1)
+                elif mode in routes:
+                    scores = routes[mode] @ vector(opened[anchors[0]])
+                    scores[sources == sources[anchors[0]]] = -np.inf
+                elif arm == "links" or arm.endswith(("_link", "shuffled")):
                     scores = (shuffled if arm.endswith("shuffled") else links)[anchors].sum(axis=0)
                 else:
                     scores = bm @ (vector("\n".join(opened[i] for i in anchors)) * (1 - words))
                     if arm.endswith("other"):
                         scores[np.isin(sources, sources[anchors])] = -np.inf
-                take(ledger, opened, rank(scores), 8)
+                if mode != "multi":
+                    take(ledger, opened, rank(scores), 8)
             if ledger.verified != 8:
                 raise RuntimeError("unequal verified open count")
 
@@ -234,18 +311,16 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
         # Labels enter only after every blind arm finishes. No helper name
         # or definition location is supplied to the follow-up scorer.
         if caller is not None:
-            for mode in ("other", "links"):
-                ledger = OpenLedger(paths, 8, 8 * 65536)
-                opened = {}
-                take(ledger, opened, [caller], 1)
-                scores = (bm @ (vector(opened[caller]) * (1 - words))
-                          if mode == "other" else links[caller].copy())
-                scores[sources == sources[caller]] = -np.inf
-                take(ledger, opened, rank(scores), 8)
-                if ledger.verified != 8:
-                    raise RuntimeError("unequal oracle budget")
-                for k in (4, 7):
-                    oracle[f"{mode}_at_{k}"] += int(any(contains(i, definition) for i in list(opened)[1:k + 1]))
+            follow(caller, definition, words, oracle)
+
+    # One first observed caller per additional distinct helper. Same codebase,
+    # no natural language query and no overlap with the original definitions.
+    transfer = Counter()
+    for definition, call in extra.items():
+        caller = next((i for i in range(n) if contains(i, call)), None)
+        if caller is None or not any(contains(i, definition) for i in range(n)):
+            raise ValueError("unreachable additional helper")
+        follow(caller, definition, vector(""), transfer)
 
     def paired(left, right):
         diffs = Counter(r[left][2] - r[right][2] for r in results)
@@ -255,6 +330,7 @@ def run(directory, *, mask_docstrings=False, paraphrase=False):
                 mask_docstrings=mask_docstrings, paraphrase=paraphrase, verbatim_queries=verbatim,
                 unreachable=unreachable,
                 oracle_call_then_definition=dict(oracle),
+                top_context=list(vocab)[top], extra_definitions=len(extra), extra_oracle=dict(transfer),
                 caller_files=len({c[0] for _, c, _ in cases}),
                 factor_bytes=basis.nbytes + terms.nbytes,
                 tfidf_bytes=tf.data.nbytes + tf.indices.nbytes + tf.indptr.nbytes,
