@@ -2034,3 +2034,24 @@ banks. A joint reader must improve the first read or change the routing
 policy to increase full hits here. All 16 correct first reads already
 led to the required image. Report gains and losses against follow on
 the same questions, including the eight first-read failures.
+
+#### Replay the frozen panel offline
+
+Use [the pinned dataset directory](https://github.com/allenai/multimodalqa/tree/4dd14328c6d02a4daa357cc6032915a0b14602e3/dataset)
+containing the original train, images, texts and tables gzip files.
+Supply the [original image archive](https://github.com/allenai/multimodalqa/blob/4dd14328c6d02a4daa357cc6032915a0b14602e3/README.md)
+or a ZIP subset retaining original filenames and bytes. The last argument
+is the local processor snapshot directory named for the 8B revision above.
+
+```sh
+python -m atlas.benchmarks.native_multimodal_panel DATASET_DIR IMAGES_ZIP PROCESSOR_DIR
+```
+
+The [replay](native_multimodal_panel.py) reconstructs the 12 frozen
+unions from the inventory hashes, checks source bytes, matches both
+processor orders and recomputes the six controls. It reads the committed
+question hashes and verifies the supporting source sets against TRAIN.
+It checks that the marked 10-bank subset contains 40 distinct support
+digests. It does not repeat the original search for eligible banks.
+No model weights or network calls are needed. The expected total is
+288 verified source opens, including the known-text diagnostic.
