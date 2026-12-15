@@ -1989,3 +1989,48 @@ or independent controls. This is an accounting estimate.
 CPU checks used the actual processor and explicit 4096-wide fixture
 arrays for scatter, DeepStack handoff, SDPA and reversal. They establish
 neither live numerical parity nor retrieval performance.
+
+#### Title-only image retrieval control
+
+The [two-open control](native_multimodal_reads.py) recovered **16/24**
+complete source pairs and both questions in **6/12** banks without
+using pixels for ranking. It followed image titles mentioned in the
+first verified text. This exploratory comparator was chosen after
+inspecting support titles, before any model scores. Keep it alongside
+the native pooled and isolated controls. It tests source retrieval,
+not the ability to answer visual questions.
+
+[Per-question results](native_multimodal_controls.csv) use the input
+digest prefix and SHA-256 of each unmodified TRAIN question in UTF-8.
+For each question start a fresh OpenLedger capped at two full sources
+and the sum of the two largest payload sizes in its bank. Check the
+digest of each payload. Charge original image bytes or the UTF-8 text
+or table body, including its title. Report the corresponding expanded
+input tokens separately, including the image title and terminal token.
+No byte limit rules out a two-source choice. Each arm gets 48 opens.
+
+| Method | First relevant | Text hits | Image hits | Both | Paired banks | Irrelevant opens | Bytes | Tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Global BM25 | 16 | 20 | 0 | 0 | 0 | 28 | 23,102 | 6,547 |
+| Split BM25 | 16 | 16 | 2 | 2 | 0 | 30 | 1,005,541 | 5,408 |
+| Follow title | 16 | 16 | 16 | 16 | 6 | 16 | 1,203,084 | 5,401 |
+| Follow swapped question | 0 | 0 | 0 | 0 | 0 | 48 | 1,203,084 | 5,401 |
+| Fixed first of each modality | 0 | 0 | 2 | 0 | 0 | 46 | 1,209,214 | 5,576 |
+| Known text, diagnostic | 24 | 24 | 23 | 23 | 11 | 1 | 1,208,351 | 5,698 |
+
+Rank the canonical records using BM25 on text, tables and image titles.
+Global takes the top two. Split and follow use the known modality
+constraint, starting at the highest non-image result, including tables.
+Split takes the highest-ranked image. Follow prioritizes the longest
+contiguous image title by word count in the verified first read, then
+uses BM25 order for ties or no match. Swapped uses the other question
+throughout and reproduces its exact reads. Fixed uses the first
+non-image and first image in digest order. Known text supplies the
+labeled text for read one and is excluded from blind comparisons.
+
+On the 10-bank subset without repeated support digests, follow recovered
+12/20 pairs and 4/10 banks. Direct split BM25 recovered 1/20 and no
+banks. A joint reader must improve the first read or change the routing
+policy to increase full hits here. All 16 correct first reads already
+led to the required image. Report gains and losses against follow on
+the same questions, including the eight first-read failures.

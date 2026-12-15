@@ -124,3 +124,35 @@ def test_capture_uses_same_visual_rows_and_only_changes_cross_record_attention(m
     for order, last in zip(views, pooled):
         assert [float(order[k][0, 0]) for k in (0, 2)] == [1., 2.]
         assert last.shape == (4, 4096)
+
+
+def test_title_follow_uses_verified_text_and_full_image_payload(tmp_path):
+    from atlas.benchmarks.native_multimodal_reads import Sources
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    records = [("The concert was held in New York.", None), ("York", b"first"),
+               ("New York", b"second"), ("Yorkshire", b"third")]
+    ids = ("text", "a", "b", "c")
+    paths = {k: tmp_path / k for k in ids}
+    for k, (body, raw) in zip(ids, records):
+        paths[k].write_bytes(raw or body.encode())
+    bank = Sources.bind(ids, records)
+    ledger = OpenLedger(paths, 2, 200)
+    result = bank.read(ledger, (0, 3, 1, 2), title_follow=True)
+    assert result == (("text", records[0][0].encode()), ("b", b"second"))
+    assert ledger.verified == ledger.calls == 2
+    assert ledger.bytes_read == len(records[0][0].encode()) + 6
+    with pytest.raises(ValueError, match="fresh"):
+        bank.read(ledger, (0, 1))
+    with pytest.raises(ValueError, match="all image"):
+        bank.read(OpenLedger(paths, 2, 200), (0, 1), title_follow=True)
+    assert bank.lexical(OpenLedger(paths, 2, 200), "concert", "split")[1][0] == "a"
+    assert bank.lexical(OpenLedger(paths, 2, 200), "concert", "follow") == result
+    paths["b"].write_bytes(b"edited")
+    with pytest.raises(RuntimeError, match="unverified"):
+        bank.lexical(OpenLedger(paths, 2, 200), "concert", "follow")
+    paths["text"].write_bytes(b"changed")
+    ledger = OpenLedger(paths, 2, 200)
+    with pytest.raises(RuntimeError, match="unverified"):
+        bank.lexical(ledger, "concert", "follow")
+    assert ledger.calls == 1 and not ledger.verified
