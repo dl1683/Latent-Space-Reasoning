@@ -96,9 +96,10 @@ def replay(data, cases, docs, query):
             search = index.shortlist(q, 3072, "two_pass", False, max_opens=8)
             lexical = index.shortlist(q, 16384, "bm25", False, max_opens=16)
             order = index.shortlist(q, 8192, "two_pass", False, max_opens=8, ranked=lexical)
-            linked = tuple(dict.fromkeys((*order[:4], *mentions.propose(order[:4]), *order[4:], *lexical)))
+            extra = mentions.propose(order[:4]) if len(order) >= 4 else ()
+            linked = tuple(dict.fromkeys((*order[:4], *extra, *order[4:], *lexical)))
             row = {}
-            for name, plan in (("search", search), ("heading", linked),
+            for name, plan in (("bm25", lexical), ("search", search), ("heading", linked),
                                ("map", bank.expand(bank.rank(v))), ("fusion", bank.hybrid_plan(v, linked))):
                 pairs = read_ranked(OpenLedger(paths, 8, 3072), q, lambda _: plan,
                                     validate=bank._binding.validate)
