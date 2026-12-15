@@ -466,15 +466,19 @@ def public_inputs(tokenizer):
 
 
 def check_recurrent_parity(reader: NativeKvReader, gated: GatedLatentReader, p: NativeWorldParameters, *,
-                           loss_tol: tuple[float, float], grad_tol: tuple[float, float]) -> dict:
+                           loss_tol: tuple[float, float], grad_tol: tuple[float, float],
+                           replay_bytes: int = 0) -> dict:
     """Compare the complete two-window graph with sequential answer backward and replay.
 
     Use a private deterministic eval reader with no outstanding gradients. The
     reference holds both writer graphs and both questions simultaneously. Caller
     admits that peak separately and supplies tolerances before execution.
+    Positive replay_bytes requires actual CPU bank reuse in the candidate.
     """
     from atlas.benchmarks.native_answer_loss import _aligned_cases, _writer_windows
 
+    if type(replay_bytes) is not int or replay_bytes < 0 or (replay_bytes and torch.device(reader.device).type != "cpu"):
+        raise ValueError("expected a nonnegative replay budget and CPU for retention")
     if (reader.model.training or gated.training or p.training or not torch.is_grad_enabled()
             or torch.is_inference_mode_enabled() or gated.gates_all_zero()
             or reader.sink_prefix != CHAT_SINK_PREFIX or gated.base_model is not reader.model
@@ -512,8 +516,12 @@ def check_recurrent_parity(reader: NativeKvReader, gated: GatedLatentReader, p: 
 
     try:
         expected, early_peak, grads = reference()
+        cost = {} if replay_bytes else None
         actual = recurrent_gradients(reader, gated, p, docs, examples, eos_id=eos,
-                                     max_total_tokens=limit, max_corpus_tokens=512)
+                                     max_total_tokens=limit, max_corpus_tokens=512,
+                                     replay_bytes=replay_bytes, replay_cost=cost)
+        if cost is not None and not cost["reused_windows"]:
+            raise RuntimeError("requested replay parity did not reuse any CPU banks")
         if not torch.isfinite(expected) or not torch.isfinite(expected.new_tensor(actual)):
             raise FloatingPointError("nonfinite recurrent loss")
         torch.testing.assert_close(expected.new_tensor(actual), expected, atol=loss_tol[0], rtol=loss_tol[1])
@@ -531,7 +539,7 @@ def check_recurrent_parity(reader: NativeKvReader, gated: GatedLatentReader, p: 
                 raise RuntimeError(f"no shared gradient signal for {group}")
         return dict(input_sha256=digest, window_tokens=[w.shape[1] for w in windows],
                     first_slot_grad_max=early_peak, loss=actual, loss_abs=abs(actual - float(expected)),
-                    gradient_max_abs=errors)
+                    gradient_max_abs=errors, **({"writer_prefill": cost} if cost is not None else {}))
     finally:
         for t in params.values():
             t.grad = None

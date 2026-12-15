@@ -465,6 +465,7 @@ class NativeWriterTests(unittest.TestCase):
             from transformers.cache_utils import DynamicCache
 
             roots, gradients = [], []
+            gradient_snapshots = []
 
             def prepare(m):
                 if crossed:
@@ -475,6 +476,17 @@ class NativeWriterTests(unittest.TestCase):
             def check_writer_gradients():
                 for p in (params.seeds, params.project.weight, params.transition.weight, self.gated.adapters.gate):
                     self.assertGreater(p.grad.abs().max().item(), 0.)
+                if not crossed:
+                    # Both arms have gradients when the recording optimizer runs.
+                    # Check every element without retaining large tensor copies.
+                    from hashlib import sha256
+                    snapshot = {}
+                    for label, module in (("joint", params), ("adapter", self.gated.adapters),
+                                          ("control", fit.control)):
+                        for name, p in module.named_parameters():
+                            if p.requires_grad:
+                                snapshot[label, name] = sha256(p.grad.detach().contiguous().numpy()).digest()
+                    gradient_snapshots.append(snapshot)
                 if crossed:
                     # Compare shared checkpoint gradients with four independent
                     # histories under the very same downstream gradients.
@@ -586,6 +598,20 @@ class NativeWriterTests(unittest.TestCase):
                 self.assertEqual(meter["prefill_tokens"], sum(w.shape[1] for w in windows))
                 self.assertEqual(meter["prefill_tokens"] + meter["reused_tokens"], tokens)
                 self.assertLessEqual(meter["retained_bytes"], budget)
+            self.assertEqual(len(gradient_snapshots), 3)
+            self.assertEqual(gradient_snapshots[1:], gradient_snapshots[:1] * 2)
+            self.assertEqual({label for label, name in gradient_snapshots[0]}, {"joint", "adapter", "control"})
+
+            # A failed private read must release retained banks before the
+            # exception leaves the step, even when the caller holds its traceback.
+            retained = native._ReplayBanks(cap)
+            self.gated.trunk_forward.side_effect = RuntimeError("interrupted reader")
+            with patch.object(native, "_ReplayBanks", return_value=retained), \
+                    patch.object(native, "write_world", write), self.assertRaisesRegex(RuntimeError, "interrupted"):
+                fit.pointer_step(docs, plan, max_total_tokens=128, max_corpus_tokens=512, replay_bytes=cap)
+            self.assertGreater(retained.cost["retained_bytes"], 0)
+            self.assertFalse(retained.saved)
+            self.assertTrue(all(p.grad is None for _, tensors in fit._arms for p in tensors))
 
     def test_replay_limit_charges_backing_storage_and_keeps_no_oversize_view(self):
         reader = self.reader
@@ -701,7 +727,11 @@ class NativeWriterTests(unittest.TestCase):
 
         reader, _ = self._recording_reader()
         reader.model.parameters.return_value = ()
-        reader._prefill_cpu_ids = lambda ids: ids.float().mean() / 10000
+        def prefill(ids):
+            with torch.inference_mode():
+                value = ids.float().mean() / 10000
+                return value, value.clone(), ids.shape[1]
+        reader._prefill_cpu_ids = prefill
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(37)
             p = native.NativeWorldParameters(self.seeds, 512).eval()
@@ -715,16 +745,16 @@ class NativeWriterTests(unittest.TestCase):
             return adapter._bridged(slots, ROLE_GLOBAL) * adapter.gate.repeat_interleave(128)
 
         def write(r, g, bank, seeds, project, prior=None):
-            return project(seeds * bank + (0 if prior is None else residual(prior)))
+            return project(seeds * bank[0].clone() + (0 if prior is None else residual(prior)))
 
         def answer(r, g, bank, slots, q, y, transition):
             self.assertIsNone(bank)
             x = transition(residual(slots).mean(1))
             return SimpleNamespace(loss=(x - y.shape[1]).square().mean())
 
-        def run():
+        def run(replay_bytes=0):
             return check.check_recurrent_parity(reader, self.gated, p, loss_tol=(0., 0.),
-                                                grad_tol=(1e-6, 1e-5))
+                                                grad_tol=(1e-6, 1e-5), replay_bytes=replay_bytes)
 
         tensors = [*p.parameters(), *adapter.parameters()]
         with patch.object(native, "write_world", write), patch.object(check, "write_world", write), \
@@ -732,6 +762,12 @@ class NativeWriterTests(unittest.TestCase):
             report = run()
             self.assertEqual(len(report["gradient_max_abs"]), len(tensors))
             self.assertGreater(report["first_slot_grad_max"], 0)
+            self.assertTrue(all(t.grad is None for t in tensors))
+            cached = run(8)
+            self.assertEqual(cached.pop("writer_prefill")["reused_windows"], 1)
+            self.assertEqual(cached, report)
+            with self.assertRaisesRegex(RuntimeError, "did not reuse"):
+                run(1)
             self.assertTrue(all(t.grad is None for t in tensors))
 
             def corrupt(*args, **kwargs):

@@ -464,7 +464,7 @@ def _aligned_cases(reader, examples, base, prefix, eos_id, max_total_tokens, raw
 def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params: NativeWorldParameters,
                         documents: Sequence[str], examples: Sequence[tuple[str, str]], *,
                         eos_id: int, max_total_tokens: int, max_corpus_tokens: int,
-                        pack_documents: bool = False,
+                        pack_documents: bool = False, replay_bytes: int = 0, replay_cost: dict | None = None,
                         evidence: Sequence[Callable] | EvidencePlan | None = None) -> float:
     """Accumulate mean answer gradients for NativeSession's slot-only path.
 
@@ -478,11 +478,25 @@ def recurrent_gradients(reader: NativeKvReader, gated: GatedLatentReader, params
     same frozen window prefills, or an EvidencePlan to pool those windows
     directly on the first pass. Never attach targets to the writer itself.
     Match NativeSession's pack_documents option at training and serving time.
+    Optionally retain CPU banks as in MatchedWorldFit.recurrent_step.
+    Pass an empty replay_cost dict to record actual prefill and reuse counts.
     """
-    batch, state, _ = _recurrent_world(
-        reader, gated, params, documents, examples, eos_id=eos_id, max_total_tokens=max_total_tokens,
-        max_corpus_tokens=max_corpus_tokens, pack_documents=pack_documents, evidence=evidence)
-    return _backward_answers(reader, gated, [batch], [state], params.transition)[0]
+    if replay_cost is not None and (not isinstance(replay_cost, dict) or replay_cost):
+        raise ValueError("expected an empty replay cost dictionary")
+    banks = _ReplayBanks(replay_bytes)
+    if replay_bytes and torch.device(reader.device).type != "cpu":
+        raise ValueError("replay retention requires a CPU reader")
+    try:
+        batch, state, _ = _recurrent_world(
+            reader, gated, params, documents, examples, eos_id=eos_id, max_total_tokens=max_total_tokens,
+            max_corpus_tokens=max_corpus_tokens, pack_documents=pack_documents, evidence=evidence,
+            banks=banks if replay_bytes or replay_cost is not None else None)
+        loss = _backward_answers(reader, gated, [batch], [state], params.transition)[0]
+        if replay_cost is not None:
+            replay_cost.update(banks.cost)
+        return loss
+    finally:
+        banks.saved.clear()
 
 
 class _PointerBatch(NamedTuple):
