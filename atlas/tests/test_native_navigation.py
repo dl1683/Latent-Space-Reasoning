@@ -362,6 +362,56 @@ def test_external_embedding_restore_keeps_rank_and_cross_source_links(tmp_path, 
         session.restore_embeddings(atlas, tmp_path, blob, receipt=receipt, runtime_sha256=runtime)
 
 
+def test_verified_stream_resumes_without_replaying_or_reading_ahead(tmp_path):
+    from itertools import islice
+    from unittest.mock import Mock
+    import torch
+    from atlas.benchmarks.native_session import bind_embeddings
+    from atlas.benchmarks.verified_opens import OpenLedger
+
+    data = {"a": b"one", "b": b"two", "c": b"three", "d": b"four"}
+    paths = {name: tmp_path / name for name in data}
+    for name, path in paths.items():
+        path.write_bytes(data[name])
+    directory = tmp_path / "index"
+    atlas = Atlas()
+    atlas.maintain(add_or_edit_sources=list(data.items()), persist_dir=directory)
+    rank = bind_embeddings(atlas, directory, data, lambda _: torch.eye(4), mode="raw")
+    encode = Mock(side_effect=lambda q: [4., 3., 2., 1.] if q == "q" else [1., 2., 3., 4.])
+    read = rank.evidence_reader(encode)
+    refine = Mock(return_value="bridge")
+    ledger = OpenLedger(paths, 4, 30)
+    pending = read("q", ledger, stream=True, refine=refine, interleave=True)
+    encode.assert_not_called()
+    first = next(pending)
+    assert ledger.calls == 1 and first[1] == b"one"
+    refine.assert_not_called()
+    middle = tuple(islice(pending, 2))
+    assert [raw for _, raw in middle] == [b"four", b"two"]
+    assert (ledger.calls, ledger.bytes_read) == (3, 10)
+    refine.assert_called_once_with("q", (first,))
+    assert [raw for _, raw in pending] == [b"three"]
+    assert ledger.verified == 4
+    assert encode.call_count == 2
+
+    for action in ("close", "reuse", "edit"):
+        ledger = OpenLedger(paths, 4, 30)
+        pending = read("q", ledger, stream=True, refine=refine)
+        next(pending)
+        if action == "close":
+            pending.close()
+        elif action == "reuse":
+            ledger.open("a", 0, 3, first[0].sha256)
+            with pytest.raises(RuntimeError, match="ledger changed"):
+                next(pending)
+        else:
+            atlas.maintain(add_or_edit_sources=[("b", b"edited")], persist_dir=directory)
+            with pytest.raises(RuntimeError, match="generation changed"):
+                next(pending)
+        assert ledger.calls == (2 if action == "reuse" else 1)
+        assert refine.call_count == 1
+
+
 def test_shared_projection_changes_only_verified_refinements(tmp_path, monkeypatch):
     from unittest.mock import Mock
     import torch

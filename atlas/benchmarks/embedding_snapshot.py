@@ -224,6 +224,18 @@ class EmbeddingRanker:
         With interleave=True, alternate the new plan with the unconsumed
         original plan, starting with the new plan. The ledger skips duplicates
         and unaffordable spans across both orders.
+
+        With stream=True the caller can pause and resume a single iterator.
+        Keep its ledger exclusive. Each next() opens at most one new span.
+        Refinement waits until the next request. For example::
+
+            from itertools import islice
+            pending = read(question, ledger, refine=refine, interleave=True, stream=True)
+            batch = tuple(islice(pending, 4))
+            if need_more(batch):
+                batch += tuple(islice(pending, 2))
+            pending.close()
+
         A rejected read raises and remains charged. Rebind after edits.
         """
         from atlas.benchmarks.verified_opens import read_ranked
@@ -233,7 +245,7 @@ class EmbeddingRanker:
         validate = self._binding.validate
         validate()
 
-        def read(question, ledger, *, stop=None, refine=None, interleave=False):
+        def read(question, ledger, *, stop=None, refine=None, interleave=False, stream=False):
             from itertools import zip_longest
 
             validate()
@@ -275,7 +287,7 @@ class EmbeddingRanker:
                 return tuple(p for pair in zip_longest(updated, tail) for p in pair if p is not None)
 
             opened = read_ranked(ledger, question, initial, validate=validate, stop=stop,
-                                 replan=replan if refine is not None else None)
+                                 replan=replan if refine is not None else None, stream=stream)
             validate()
             return opened
 

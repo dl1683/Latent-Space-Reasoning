@@ -80,7 +80,7 @@ def _verified_pair(ledger, p, validate):
     return p, raw
 
 
-def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None, replan=None):
+def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None, replan=None, stream=False):
     """Read a version-bound ranking, skipping spans that cannot fit.
 
     Optional follow(text) replaces the remaining ranking once, after the
@@ -91,14 +91,32 @@ def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None
     once, after a verified read. Empty replacement ends the read. The same
     ledger and seen pointers apply, and stop takes precedence. Incompatible
     with follow.
+
+    stream=True yields pairs on demand. Keep the ledger exclusive to the
+    iterator. A stop decision precedes delivery of the last pair.
+    Refinement waits for the next request.
     """
+    if type(stream) is not bool:
+        raise TypeError("expected a boolean stream option")
     _check_request(ledger, question)
     if stop is not None and not callable(stop):
         raise TypeError("expected a callable stopping rule")
     if replan is not None and (not callable(replan) or follow is not None):
         raise TypeError("replan must be callable and cannot be combined with follow")
+    pending = _iter_ranked(ledger, question, rank, validate, follow, stop, replan, stream)
+    return pending if stream else tuple(pending)
+
+
+def _iter_ranked(ledger, question, rank, validate, follow, stop, replan, stream):
+    def usage():
+        return ledger.calls, ledger.bytes_read, ledger.verified, ledger.max_calls, ledger.max_bytes
+
+    if stream:
+        _check_request(ledger, question)
+        if validate is not None:
+            validate()
     if not ledger.max_calls or not ledger.max_bytes:
-        return ()
+        return
     opened = []
 
     def consume(pointers, *, first_only=False):
@@ -112,14 +130,23 @@ def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None
             if p not in seen and p.byte_end - p.byte_start <= ledger.max_bytes - ledger.bytes_read:
                 opened.append(_verified_pair(ledger, p, validate))
                 seen.add(p)
+                done = False
                 if stop is not None:
                     done = stop(tuple(opened))
                     if validate is not None:
                         validate()
                     if type(done) is not bool:
                         raise TypeError("stopping rule must return a boolean")
-                    if done:
-                        return True
+                if stream:
+                    before = usage()
+                yield opened[-1]
+                if stream:
+                    if usage() != before:
+                        raise RuntimeError("read ledger changed while paused")
+                    if validate is not None:
+                        validate()
+                if done:
+                    return True
                 if (replan is not None and ledger.calls < ledger.max_calls
                         and ledger.bytes_read < ledger.max_bytes):
                     replacement = replan(tuple(opened))
@@ -127,16 +154,15 @@ def read_ranked(ledger, question, rank, *, validate=None, follow=None, stop=None
                         validate()
                     if replacement is not None:
                         replan = None
-                        return consume(replacement)
+                        return (yield from consume(replacement))
                 if first_only:
                     break
         return False
 
-    stopped = consume(rank(question), first_only=follow is not None)
+    stopped = yield from consume(rank(question), first_only=follow is not None)
     if (not stopped and follow is not None and opened and ledger.calls < ledger.max_calls
             and ledger.bytes_read < ledger.max_bytes):
-        consume(follow(follow_prompt(question, opened[0][1])))
-    return tuple(opened)
+        yield from consume(follow(follow_prompt(question, opened[0][1])))
 
 
 def reserved_row(navigate, baseline, ranked):
