@@ -19,6 +19,7 @@ Before building the full standalone model, the immediate concrete target is a **
 2. **Dumb, verified source pointers:** Exact raw files stay behind simple, domain-agnostic pointers `(source_id, span, hash)` so anything referenced can be opened verbatim when exact facts or citations are needed. *The Atlas orients; the source verifies.*
 3. **Free-flowing local interaction with a harness:** A capable local reader (8B+ target; no tiny standalone reader) co-evolved with the latent state reads the snapshot directly (zero raw corpus text reads, zero cloud model calls reading or writing the map at serve time) and responds in free-form natural language plus pointers to whatever the harness asks, across as many turns or phrasings as needed.
 4. **How we judge success:** Same harness, same search budget—**Blind Search** vs. **Atlas-then-Search**—graded blind and reference-free on grounded, expert-quality answers and whether the Atlas helps the harness find relevant evidence blind search misses (especially evidence sharing zero words with the query). Token savings are a bonus.
+5. **Multimodal end-goal gate:** A text-only result validates only the text Atlas milestone. The full goal requires one shared latent state and capable reader to answer held-out questions that combine image, audio, and video information not recoverable from captions or transcripts alone, then verify exact frame or time-span pointers against the raw media.
 
 ## Operating Rules
 
