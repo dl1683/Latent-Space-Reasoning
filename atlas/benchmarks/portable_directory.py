@@ -1,0 +1,146 @@
+"""Product-quantized directory for an independently pinned 8B vector bank.
+
+Only the builder imports the repository clustering implementation. Query
+time requires NumPy and a callback that gathers full rows by position.
+"""
+from hashlib import sha256
+from io import BytesIO
+
+import numpy as np
+
+
+def _unit(x):
+    x = np.asarray(x, dtype=np.float32)
+    norms = np.linalg.norm(x, axis=-1, keepdims=True)
+    if not np.isfinite(norms).all() or np.any(norms == 0):
+        raise ValueError("invalid vector")
+    return x / norms
+
+
+def build(rows, links, *, bank_digest):
+    """Fit 64 subspaces of 64 coordinates using only document vectors."""
+    from atlas.benchmarks.joint_mteb_router import _spherical_kmeans
+
+    rows = _unit(rows)
+    n = len(rows)
+    if not n or rows.shape != (n, 4096) or links.shape != (n, n):
+        raise ValueError("misaligned corpus")
+    if len(bank_digest) != 64 or len(bytes.fromhex(bank_digest)) != 32:
+        raise ValueError("expected bank SHA-256")
+    mean = rows.mean(0)
+    centered = (rows - mean).reshape(n, 64, 64)
+    codes = np.empty((64, n), np.uint8)
+    tables = np.zeros((64, 64, 64), np.float32)
+    for i in range(64):
+        block = np.ascontiguousarray(centered[:, i])
+        norms = np.linalg.norm(block, axis=1, keepdims=True)
+        labels, _ = _spherical_kmeans(block / np.maximum(norms, 1e-12), 64, seed=27+i)
+        codes[i] = labels
+        # Average the unscaled residuals to retain subspace magnitudes.
+        np.add.at(tables[i], labels, block)
+        tables[i] /= np.maximum(1, np.bincount(labels, minlength=64))[:, None]
+    graph = links.maximum(links.T).tocsr()
+    graph.eliminate_zeros()
+    out = BytesIO()
+    np.savez(out, bank_digest=bank_digest, codes=codes, tables=tables,
+             indptr=graph.indptr, indices=graph.indices)
+    blob = out.getvalue()
+    return blob, sha256(blob).hexdigest()
+
+
+class Directory:
+    def __init__(self, blob, *, digest, bank_digest):
+        if sha256(blob).hexdigest() != digest:
+            raise ValueError("directory digest mismatch")
+        with np.load(BytesIO(blob), allow_pickle=False) as data:
+            if data["bank_digest"].item() != bank_digest:
+                raise ValueError("wrong bank")
+            self.codes, self.tables = data["codes"], data["tables"]
+            self.indptr, self.indices = data["indptr"], data["indices"]
+        self.count = self.codes.shape[1]
+
+    def order(self, query):
+        """Omit the query's dot product with the common mean from all scores."""
+        q = _unit(query)
+        if q.shape != (4096,):
+            raise ValueError("expected one 8B query")
+        products = np.einsum("ijk,ik->ij", self.tables, q.reshape(64, 64))
+        score = np.zeros(self.count, np.float32)
+        for values, codes in zip(products, self.codes):
+            score += values[codes]
+        return np.argsort(-score, kind="stable")
+
+    def route(self, query, gather, *, policy="links"):
+        """Return up to 128 positions in exact cosine order, with source-order ties."""
+        if policy not in ("links", "plain", "shuffled"):
+            raise ValueError("unknown policy")
+        q = _unit(query)
+        order = self.order(query)
+        head = order[:96]
+
+        def score(ids):
+            if not len(ids):
+                return np.empty(0, np.float32)
+            vectors = _unit(gather(ids))
+            if vectors.shape != (len(ids), 4096):
+                raise ValueError("unaligned vector gather")
+            return vectors @ q
+
+        scores = score(head)
+        seeds = head[np.lexsort((head, -scores))[:8]]
+        related = set()
+        if policy != "plain":
+            for i in seeds:
+                related.update(self.indices[self.indptr[i]:self.indptr[i+1]])
+            if policy == "shuffled":
+                mapping = np.random.default_rng(27).permutation(self.count)
+                related = {mapping[i] for i in related}
+        tail = order[96:]
+        if related:
+            mask = np.isin(tail, list(related))
+            tail = np.r_[tail[mask], tail[~mask]]
+        tail = tail[:32]
+        selected = np.r_[head, tail]
+        values = np.r_[scores, score(tail)]
+        return selected[np.lexsort((selected, -values))]
+
+    def plan(self, ranking, sizes, *, limit=8, max_bytes=4096):
+        """Promote a lead neighbor and a vote from eight seeds within the shortlist."""
+        if len(sizes) != self.count or limit < 1 or max_bytes < 0:
+            raise ValueError("invalid sizes or budget")
+        if any(i < 0 or i >= self.count or sizes[i] <= 0 for i in ranking):
+            raise ValueError("invalid source")
+        selected = []
+        remaining = max_bytes
+
+        def take(order):
+            nonlocal remaining
+            for i in order:
+                if len(selected) >= limit:
+                    return
+                if i not in selected and sizes[i] <= remaining:
+                    selected.append(int(i))
+                    remaining -= int(sizes[i])
+                    return
+
+        def neighbors(i):
+            return self.indices[self.indptr[i]:self.indptr[i+1]]
+
+        take(ranking)
+        if not selected:
+            return []
+        near = set(neighbors(selected[0]))
+        take(i for i in ranking if i in near)
+        votes = {}
+        for rank, seed in enumerate(ranking[:8], 1):
+            dest = neighbors(seed)
+            for i in dest:
+                votes[i] = votes.get(i, 0.) + (1. / rank) / len(dest)
+        take(sorted(ranking, key=lambda i: -votes.get(i, 0.)))
+        tail = iter(ranking)
+        while len(selected) < limit and remaining:
+            before = len(selected)
+            take(tail)
+            if len(selected) == before:
+                break
+        return selected
