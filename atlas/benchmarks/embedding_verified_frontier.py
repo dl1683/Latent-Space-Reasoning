@@ -40,7 +40,7 @@ def proposals(priority, opened, sizes, remaining):
     return [int(i) for i in order if i not in opened and sizes[i] <= remaining]
 
 
-def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
+def replay(bank, questions, lookup, *, residual=False, linked_cap=False, route=None):
     """lookup(prompt) returns a frozen follow-up vector or None for a cache miss.
 
     Yield None for missing prompts. Every policy independently verifies the
@@ -48,7 +48,10 @@ def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
     With residual=True also test one promotion after any early title choice.
     The latter arms report changes relative to early_titles.
     Set linked_cap=True to further limit them to early_titles actual spend.
+    An optional PhraseRoute adds routing controls to the residual comparison.
     """
+    if route is not None and not residual:
+        raise ValueError("routing requires residual controls")
     bodies, rows, links, queries, targets = bank
     rows, queries = unit(rows), unit(queries)
     if rows.shape != (len(bodies), 4096) or queries.shape != (len(questions), 4096):
@@ -58,6 +61,8 @@ def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
     shuffle = np.random.default_rng(27).permutation(len(rows))
     sizes = np.array(list(map(len, bodies)))
     receipts = [(len(b), sha256(b).hexdigest()) for b in bodies]
+    if route is not None and route.digests != tuple(digest for _, digest in receipts):
+        raise ValueError("route does not match source order or contents")
     cache = {}
 
     def nearest(i):
@@ -132,6 +137,8 @@ def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
                     "corpus": residual_scores(scores, affinity, lead),
                     "question_first": q, "follow_first": f,
                 }
+                if route is not None:
+                    priorities.update(route.priorities(scores, lead, graph))
                 for name, priority in priorities.items():
                     ledger, _ = start(cap.calls, cap.bytes_read)
                     selected = {lead}
@@ -162,9 +169,17 @@ def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
                 # Offline proposal reach beyond the linked set. A hit here
                 # requires replacing existing reads, with gold hindsight.
                 if not target <= linked and result["fits_budget"]:
+                    lists = {}
                     for name, priority in dict(priorities, early_titles=scores).items():
                         unseen = proposals(priority, linked, sizes, cap.bytes_read - sizes[lead])
+                        lists[name] = unseen
                         result[name]["completion_rank"] = max(unseen.index(i) + 1 for i in target - linked)
+                    if route is not None:
+                        from atlas.benchmarks.embedding_phrase_route import expansion
+                        result["expansion"] = expansion(lists, target - linked)
+                        seeds = np.argsort(-scores, kind="stable")[:8]
+                        result["expansion"]["title_reachable"] = len(
+                            (target - linked) & set(graph[seeds].indices))
             yield result
 
 
