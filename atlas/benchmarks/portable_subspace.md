@@ -250,3 +250,54 @@ costs matched the earlier replay. This still rebuilds the global phrase
 matrix from cached tokens, recomputes frequencies and serializes the
 full table. Row counts measure avoided scoring, not elapsed time or
 peak memory. Heading links remain a separate input to the directory.
+
+### Update the three artifacts together
+
+```python
+from atlas.benchmarks.portable_maintenance import Builder
+
+state = Builder(keys, bodies_by_hash, vectors_by_hash, bank_digest=pin)
+updated = Builder(new_keys, added_bytes_by_hash, added_vectors_by_hash,
+                  bank_digest=new_pin, prior=state)
+directory, block4, pointers = updated.artifacts  # each is (bytes, sha256)
+```
+
+Supply a complete ordered manifest of distinct SHA-256 hashes of whole
+UTF-8 sources. Omission retires a source. For a revision with additions
+or retirements, provide bytes and 4096-wide vectors only for newly
+appearing hashes. The host authenticates the bank pin, order and
+encoder identity. A surviving digest must always mean the same vector.
+Rebuild after changing the embedding recipe. Publish all three receipts
+together. Keep the builder private because tokens reveal source content.
+It caches heading and body tokens but checks heading uniqueness and
+matches across the entire new manifest, including unchanged documents.
+
+On the mixed 7,182-source development bank above with 64 synthetic
+replacements, single-thread CPU timings in seconds were
+
+| Trial | Build | Phrase graph and packing | Heading links | Directory and block4 | Total |
+|---|---|---:|---:|---:|---:|
+| 1 | Update | .964 | .076 | .052 | 1.092 |
+| 1 | Full | 7.528 | 6.101 | .788 | 14.417 |
+| 2 | Full | 7.919 | 6.004 | .715 | 14.639 |
+| 2 | Update | .959 | .063 | .059 | 1.081 |
+| 3 | Update | .973 | .083 | .068 | 1.124 |
+| 3 | Full | 7.785 | 5.652 | .651 | 14.087 |
+
+All six builds produced identical directory, block4 and pointer bytes
+and receipts. Median elapsed time fell from 14.417 to 1.092 seconds
+(13.2x). Global phrase work dominates the remaining update cost.
+Use `portable_maintenance.compare(before, after)` with each snapshot
+given as (sorted hashes, bytes map, vector map, pin). Each update starts
+from the same original state. Times exclude preparing inputs, computing
+the host pin, 8B inference, disk I/O and serving. This measures repeated
+in-memory builds on one machine and one edit pattern.
+
+The original builder retained roughly 68.6 MB (decimal), including
+29.9 MB of phrase state, 3.1 MB extra heading state, 17.5 MB serialized
+artifacts and 18.1 MB loaded reader state. Estimate from unique Python
+objects via sys.getsizeof and array payloads via nbytes including CSR
+buffers. Array views can share storage. This excludes host inputs,
+temporary workspace and the next version held during publication.
+Only the three artifacts (17,525,239 bytes after editing) travel to
+the reader. Source storage and the host manifest are separate.

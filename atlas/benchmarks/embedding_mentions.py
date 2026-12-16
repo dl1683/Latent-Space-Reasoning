@@ -71,10 +71,10 @@ def heading_body(raw):
 
 def compile_mentions(pointers, data):
     """Match unambiguous multi-token headings anywhere in other source bodies."""
-    heads, groups = defaultdict(list), defaultdict(list)
+    groups = defaultdict(list)
     for i, p in enumerate(pointers):
         groups[p.source_id].append(i)
-    bodies = {}
+    parts, starts = {}, {}
     for key, ids in groups.items():
         raw = data[key]
         end = 0
@@ -84,14 +84,24 @@ def compile_mentions(pointers, data):
                 raise ValueError("expected a contiguous verified snapshot")
             end = p.byte_end
             if not p.byte_start:
-                first = i
-        title, body = heading_body(raw)
+                starts[key] = i
         if end != len(raw):
             raise ValueError("expected complete source")
-        tokens = tuple(tokenize_generic(title))
+        parts[key] = mention_tokens(raw)
+    return match_mentions([p.source_id for p in pointers], groups, starts, parts)
+
+
+def mention_tokens(raw):
+    title, body = heading_body(raw)
+    return tuple(tokenize_generic(title)), tuple(tokenize_generic(body))
+
+
+def match_mentions(sources, groups, starts, parts):
+    """Recompute ambiguity and destinations across all verified sources."""
+    heads = defaultdict(list)
+    for key, (tokens, _) in parts.items():
         if len(tokens) >= 2:
-            heads[tokens].append(first)
-        bodies[key] = tokenize_generic(body)
+            heads[tokens].append(starts[key])
     trie = {}
     for tokens, ids in heads.items():
         if len(ids) != 1:
@@ -101,7 +111,7 @@ def compile_mentions(pointers, data):
             node = node.setdefault(word, {})
         node[None] = ids[0]
     src, dst, weights = [], [], []
-    for key, tokens in bodies.items():
+    for key, (_, tokens) in parts.items():
         matches = {}
         for start in range(len(tokens)):
             node = trie
@@ -109,7 +119,7 @@ def compile_mentions(pointers, data):
                 node = node.get(tokens[j])
                 if node is None:
                     break
-                if None in node and pointers[node[None]].source_id != key:
+                if None in node and sources[node[None]] != key:
                     matches.setdefault(node[None], 1 / (start + 1) ** .5)
         for i in groups[key]:
             for target, weight in matches.items():
@@ -117,7 +127,7 @@ def compile_mentions(pointers, data):
                 dst.append(target)
                 weights.append(weight)
     return csr_matrix((np.asarray(weights, dtype=np.float32), (src, dst)),
-                      shape=(len(pointers), len(pointers)))
+                      shape=(len(sources), len(sources)))
 
 
 class MentionIndex:
