@@ -563,6 +563,59 @@ needed any target beyond the prefix's direct phrase neighborhood. An
 evaluation of implicit relations needs earlier decisions and separate
 reporting of the common budget and actual spend.
 
+### Can parallel relationships select the next two reads?
+
+Keep the first two sources A and B from the matched delayed phrase
+plan. For each source take up to 32 outgoing phrase neighbors, excluding
+both anchors. Consider every distinct affordable pair C and D, one from
+each list. Preserve the original plan when no pair fits. Otherwise open
+C and D next and resume the original remaining order, skipping duplicates
+and unaffordable sources. Every read is verified. The matched condition
+caps costs at the original plan's actual calls and bytes per question.
+The common cap is eight opens and 4,096 bytes. Both columns for four
+reads are prefixes of the corresponding eight-read plan.
+
+Use [audit](portable_parallel.py) on the three existing prose banks.
+Rank uses the reciprocal square root of the product of the two one-based
+link ranks. The relation score measures the cosine between C−A and D−B
+after normalizing each document vector. Destination compares C to D
+directly. Weighted scores multiply rank by one plus cosine. The sketch
+randomly permutes and signs 4,096 coordinates, sums groups of 16 and
+quantizes each row to 256 signed bytes (1,560,064 bytes total). Shuffled
+permutes which document receives each sketch. Both use seed 27. The
+wide controls fetch the full 8B rows for all candidate endpoints offline,
+potentially beyond the original 128 gathered rows.
+
+| [Verified results](portable_parallel.csv) /560 | Matched 4 | Matched 8 | Common 4 | Common 8 |
+|---|---:|---:|---:|---:|
+| Original plan | 425 | 482 | 425 | 482 |
+| Link rank | 413 | 474 | 414 | 479 |
+| Weighted destination | 413 | 474 | 412 | 477 |
+| Weighted relation | 409 | 472 | 408 | 476 |
+| Weighted shuffled relation | 413 | 474 | 413 | 478 |
+| Destination alone | 314 | 436 | 312 | 462 |
+| Relation alone | 300 | 420 | 300 | 453 |
+| Shuffled relation alone | 299 | 426 | 297 | 457 |
+| Full-width destination alone | 315 | 433 | 313 | 460 |
+| Full-width relation alone | 295 | 425 | 292 | 454 |
+
+The weighted relation changed only 11 matched pairs versus rank.
+The unweighted and full-width controls were added after observing
+that limited movement. Hindsight feasibility checks use labels only
+after forming the proposals. An affordable pair or the fallback could
+complete 507 questions by four reads matched, or 514 at the common cap.
+For 292 questions the first two already sufficed.
+
+Filter to supports=4 and lead_hits=2 for 79 questions where both early
+reads were labeled sources. Under either budget 77 had a complete pair
+available. Within four reads the original plan got 34, rank 37,
+unweighted sketch relation two and full-width relation zero. These
+are conditional counts on reused development questions. The membership
+of this slice is unavailable to the reader. Preserving the candidate
+lists offers a test of question-conditioned selection. Neither simple
+vector differences nor destination similarity justify changing the
+default plan. No answer quality assessment or new model execution.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
