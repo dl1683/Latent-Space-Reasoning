@@ -132,6 +132,28 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(s._reader.calls, 1)
         self.assertEqual(len(s.session_receipts), 1)
 
+    def test_chat_reranks_verified_cache_without_resetting_budget(self):
+        s = self.session()
+        s.args.k = 1
+        s.args.read_calls = 1
+        with patch.object(s, "chat") as chat:
+            s.execute("/chat orchard")
+            first = s.last_pointers[0]
+            first_prompt = chat.call_args
+            s.execute("/chat orchard")
+            self.assertEqual(chat.call_args, first_prompt)
+            self.assertEqual(s.last_pointers[0], first)
+            self.assertEqual(chat.call_count, 2)
+            self.assertEqual(s._reader.calls, 1)
+            self.assertEqual(s._reader.remaining_calls, 0)
+            self.assertEqual(len(s.session_receipts), 1)
+            self.assertIn("orchard harvest of", chat.call_args.args[1])
+            s.execute("/follow 1 orchard")
+            self.assertTrue(all(p.unit_id != first.unit_id for p in s.last_pointers))
+            self.assertEqual(s._reader.calls, 1)
+        with self.assertRaisesRegex(ValueError, "cannot follow"):
+            s._reader.orient("orchard", follow_id=0, include_opened=True)
+
     def test_chat(self):
         for args in (["--chat-backend", "ollama", "/chat orchard"],
                      ["--chat-backend", "ollama", "--chat", "orchard"],

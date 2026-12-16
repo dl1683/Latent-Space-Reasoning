@@ -159,15 +159,22 @@ class CoreReadSession:
         query: str,
         *,
         follow_id: str | int | None = None,
+        include_opened: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Run another orientation on this pin and retain its offers and read budget."""
+        """Run another orientation on this pin and retain its offers and read budget.
+
+        include_opened ranks previously verified pointers again for a fresh answer;
+        it does not reset receipts, allow a second physical read, or follow a receipt.
+        """
         self._require_current()
         if "opened" in kwargs or "follow_id" in kwargs:
             raise ValueError("opened and follow_id are owned by this read session")
+        if include_opened and follow_id is not None:
+            raise ValueError("cannot follow a receipt while including opened pointers")
         result = self._atlas.orient(
             query,
-            opened=self.core_opened or None,
+            opened=None if include_opened else (self.core_opened or None),
             follow_id=follow_id,
             **kwargs,
         )

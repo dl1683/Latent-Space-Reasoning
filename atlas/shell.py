@@ -438,16 +438,18 @@ class Session:
         a = self.args
         extra = {} if a.fusion_mode == "rrf" else dict(
             evidence_set=True, hybrid_bm25=True, folder_diversity=True)
+        include_opened = chat and follow_id is None
         if self._reader is None:
             result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k),
                                        max_per_source=a.max_per_source or None,
                                        fusion_mode=a.fusion_mode,
-                                       opened=self.session_receipts or None, follow_id=follow_id, **extra)
+                                       opened=None if include_opened else (self.session_receipts or None),
+                                       follow_id=follow_id, **extra)
         else:
             result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k),
                                          max_per_source=a.max_per_source or None,
                                          fusion_mode=a.fusion_mode,
-                                         follow_id=follow_id, **extra)
+                                         follow_id=follow_id, include_opened=include_opened, **extra)
         if self._reader is not None:
             self.session_receipts = self._reader.core_opened
         self.question, self.last_pointers, self.last_result = q, result.pointers, result
