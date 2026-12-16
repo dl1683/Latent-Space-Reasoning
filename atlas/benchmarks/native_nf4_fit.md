@@ -454,3 +454,75 @@ could indicate compatibility between representations. Score verified
 hits separately from rank and margin. The controlled-value test uses
 the real 40 source files and deliberately exchanges two coordinates
 to test the four cells. It supplies no model quality estimate.
+
+### Independent review: qualification versus discovery
+
+Reviewed the exact/isolated prefill path at `93c5671a`, including
+`FitVisibilityReader`, `bank_checks`, `qualify` and `crossed_reads`.
+The two masks preserve token IDs and positions; the latter replay
+correctly crosses the query values with the whole table and its center.
+The frozen cutoff is appropriate for an **in-sample mechanism check**
+without choosing a new checkpoint. The exact writer now writes once
+over the whole bank rather than six recurrent window writes; do not
+compare exact versus old windowed loss as a pure prefill intervention.
+Within exact mode the two visibility arms do match that writer schedule.
+The ordinary 8B FOLLOW control already recovers both targets (2/2).
+Thus even perfect exact joint ranking cannot improve two-open complete
+coverage on these examples. The qualification can diagnose competence,
+not discovery advantage or transfer. Retain the agreed custody, memory
+and launch gates. Do not add a new model run to this receipt.
+
+Recomputed the 1,120 rows of [the pair audit](portable_pair_audit.csv)
+and 560 rows of [the two-anchor replay](portable_follow_pair.csv), using
+only the published development results. Of the 82 two-read gains of
+complementary versus dense ordering, 70 were already complete by eight
+dense reads. Of the 27 gains at matched two-read cost, 21 were already
+complete by eight dense reads. Acceleration is useful but different
+from finding evidence the ordinary reader misses. The respective
+remaining 12 and six are gross new early completions, not net gains.
+
+| Fixed reference | All 560 | Last 160 |
+|---|---:|---:|
+| Two-read dense | 229 | 60 |
+| Two-read complementary | 292 | 68 |
+| Two-read cost-matched complementary | 246 | 62 |
+| Eight-read complementary | 445 | 119 |
+| Eight-read two-anchor links | 457 | 120 |
+| Eight-read cost-matched two-anchor links | 449 | 119 |
+
+The 103 questions needing >2 sources cannot complete at two opens.
+Among the 457 two-source cases, 423 had a gold ranked lead; 112 of those
+still missed at two reads under both dense and unrestricted complementary
+ordering. This is a descriptive candidate diagnostic, not an oracle
+feasibility guarantee (the remaining source might not fit or be in the
+pool). Reproduction: filter pair rows to missing=0; count dense_2=0
+and joint_2=1 (or matched_2=1), then split by dense_8. For the two-anchor
+matched comparison, select linked8_full only when linked8_calls and
+linked8_bytes are each no greater than the original8 counterparts.
+Do not use the observed labels to select a policy.
+
+**Next decision.** Complete only the separately admitted exact
+qualification first. If the donor is competent but the reader fails,
+the priority is a native readout that locates evidence, not another
+independent-vector covariance/projection sweep. In a fresh authorized
+development comparison preserve the natural lead, common candidates,
+verified receipts and per-case read budgets; include FOLLOW, pair and
+two-anchor links as relevant strong controls. Report early savings
+separately from full-budget new discoveries, regressions, and wrong-lead
+cases. No oracle lead in the headline. An identical reader with isolated
+prefill, slots off and feedback paused must establish the joint-state
+contribution, not just similarity.
+
+For a later mechanism-specific test, if the exact comparison merits
+one, consider cutting only the verified lead's outgoing prefill
+connections to other documents while keeping every source visible at
+query time. In a causal decoder with token-local non-attention layers,
+removing every cross-document attention edge from lead keys to outside
+query rows makes outside corpus rows independent of lead content by
+layer induction (given fixed positions, lengths, and all other inputs).
+Cutting only the lead-to-target edges does not suffice: intermediate
+documents can carry the lead signal. The proposed cut isolates prefill
+transport from query-time access; the writer can still combine sources
+after prefill. This is a conditional architectural argument, not a
+measurement or authorization to extend the current fit. No new model
+execution or evaluation occurred in this review.
