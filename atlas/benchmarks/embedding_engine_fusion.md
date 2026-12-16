@@ -316,3 +316,42 @@ The residual recovered all 126 targets in one group but lost ground on
 the other groups. Labels define these groups after ranking and cannot
 select a policy at query time. These full-bank diagnostics ignore byte
 limits and cost more than the reader. They do not warrant a default change.
+
+### Disjoint TRAIN screen before scoring
+
+Use [joint_reader_screen.panel](joint_reader_screen.py) with the pinned
+2Wiki train-00000 shard, MuSiQue-Ans TRAIN JSONL and CoSQA snapshot root
+from embedding_code_transfer. It returns screening counts, additions keyed
+by source digest and (dataset, question, support IDs, overlap scores).
+Use the entire 6,606-source reference corpus plus all 1,630 additions in
+one index. Keep case metadata outside the reader.
+
+Exclude normalized question matches and any normalized title or body
+overlap with the original replay, including distractors. Require distinct
+nonempty titles and bodies, at least two supports and unchanged supporting
+text after sanitization. For each support compute the minimum document
+frequency among tokens also in the question or any other support, using
+the corpus size if there are none. Higher scores mean weaker lexical cues.
+Screen for at least one score above 66 on the reference bank. Resolve
+overlaps between candidates in SHA-256 order of question ID, then recompute
+scores on the full 8,236 documents. No retrieval results enter selection.
+
+| TRAIN | Rows | Passed disjointness and structure | Eligible | Selected | Above 82 | Above 411 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2Wiki | 83,727 | 10,696 | 108 | 87 | 83 | 1 |
+| MuSiQue | 19,938 | 7,725 | 153 | 38 | 38 | 6 |
+
+Each qualifying question has exactly one support above the respective
+threshold. Four cases dropped below the 1% cutoff after pooling and stay
+in the 125-question complete-set denominator. The 286 supports fit within
+eight calls and 4,096 bytes per question. No held split was opened.
+Disjointness is relative to the 720-question replay. Other TRAIN studies
+may have used these records. Common words, paraphrases, distractor links
+and pretraining can all still help.
+
+For the first evaluation, report verified recovery of the 121 low-overlap
+sources as primary, all 125 complete sets and the seven stricter cases
+separately. Compare default JointReader, follow, centered dense retrieval
+and BM25 under the same fixed caps. Report calls and bytes. Keep the
+original 8B encoder and prompts fixed and report each dataset separately.
+This is a proposed evaluation. The screen did not encode the new inputs.
