@@ -10,6 +10,37 @@ from scipy.sparse import csr_matrix
 from atlas.benchmarks.portable_directory import Directory, build
 
 
+def test_extend_reorders_prior_codes_and_replaces_graph_without_refitting():
+    rows = np.random.default_rng(21).normal(size=(77, 4096)).astype(np.float32)
+    keys = [str(i) for i in range(77)]
+    blob, pin = build(rows[:75], csr_matrix((75, 75)), bank_digest="a"*64, row_keys=keys[:75])
+    parent = Directory(blob, digest=pin, bank_digest="a"*64)
+    graph = csr_matrix(([1], ([0], [76])), shape=(77, 77))
+    args = dict(prior_keys=keys[:75], row_keys=keys[::-1], bank_digest="b"*64)
+    added = dict(zip(keys[75:], rows[75:]))
+    child_blob, child_pin = parent.extend(added, graph, **args)
+    child = Directory(child_blob, digest=child_pin, bank_digest="b"*64)
+    assert np.array_equal(child.codes[:, ::-1][:, :75], parent.codes)
+    assert np.array_equal(child.mean, parent.mean) and np.array_equal(child.tables, parent.tables)
+    assert child.plan([0, 2, 76], [1]*77, limit=2) == [0, 76]
+    assert parent.count == 75 and not len(parent.indices)
+    delta = (rows[76] / np.linalg.norm(rows[76]) - parent.mean).reshape(64, 64)
+    for i, table in enumerate(child.tables):
+        used = np.unique(parent.codes[i])
+        closest = np.sum((table[used] - delta[i])**2, axis=1).argmin()
+        assert child.codes[i, 0] == used[closest]
+    with pytest.raises(ValueError, match="prior key"):
+        parent.extend(added, graph, **dict(args, prior_keys=keys[:75][::-1]))
+    with pytest.raises(ValueError, match="unchanged"):
+        parent.extend({"0": rows[0], "76": rows[76]}, graph, **args)
+    with pytest.raises(ValueError, match="distinct"):
+        parent.extend(added, graph, **dict(args, row_keys=keys[:-1]+["0"]))
+    with pytest.raises(ValueError, match="new bank"):
+        parent.extend(added, graph, **dict(args, bank_digest="a"*64))
+    with pytest.raises(ValueError, match="wrong bank"):
+        Directory(child_blob, digest=child_pin, bank_digest="a"*64)
+
+
 def test_directory_boundaries_and_full_row_budget():
     rows = np.random.default_rng(9).normal(size=(180, 4096)).astype(np.float32)
     graph = csr_matrix(([1], ([3], [179])), shape=(180, 180))

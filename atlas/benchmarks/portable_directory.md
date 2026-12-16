@@ -24,6 +24,78 @@ in order and verify each suggested source against the manifest. The
 callback can use a memory-mapped matrix. It receives 96 positions, then
 at most 32 more. No request needs a full dense similarity scan.
 
+## Add sources without refitting the directory
+
+Supply ordered immutable row keys at initial build to retain the original
+mean and an order digest. This adds 17,132 bytes to the serialized
+directory here. Keep the key list in the backing manifest. Each key
+must identify a specific source version and embedding recipe. The replay
+uses SHA-256 of source bytes under one fixed recipe. A host that changes
+the recipe must rebuild.
+
+```python
+blob, digest = build(rows, links, bank_digest=pin, row_keys=keys)
+old = Directory(blob, digest=digest, bank_digest=pin)
+updated, receipt = old.extend(
+    new_vectors_by_key, updated_links, prior_keys=keys,
+    row_keys=updated_keys, bank_digest=updated_pin)
+current = Directory(updated, digest=receipt, bank_digest=updated_pin)
+```
+
+The new key order may interleave old and new sources. Supply the entire
+updated link matrix in that order, including changes among old sources.
+A duplicate title can make an old link ambiguous. The host owns backing
+bank verification and must publish matching versions together. A key
+digest alone cannot detect a silently replaced vector under the same key.
+
+The append operation reads old codes and shared tables, with no old
+full vectors or document text. Normalize new vectors, subtract the
+original mean and choose the nearest stored reconstruction in each
+64-coordinate block by squared Euclidean distance. Only previously
+occupied codes compete. The original spherical fit and these assignments
+are different procedures. Rewriting the directory still costs work
+proportional to its size. This interface supports additions only.
+Older snapshots remain readable and require a keyed build before growing.
+
+### Paired growth replay
+
+Run `portable_directory_replay.growth(banks, questions)` with the same
+three banks below in fit400, sixth, mu80 order. Start with 4,000 sources,
+add 800 more 2Wiki passages and then 1,294 MuSiQue passages. Build the
+heading graph independently at each size. Verify that each old code
+survives by key. Adding 2,094 vectors in one call produced the same codes
+as the two stages in this run.
+
+Use the [single-search lead policy](portable_search_session.md) with
+the same exact-vector and verified read budgets. Every final refit
+case reproduced the earlier directory ignore arm on complete sets,
+support hits, calls, bytes and off-target bytes. Blank original fields
+in the [paired results](portable_growth.csv) are questions introduced
+after the first build.
+
+| Questions | Initial / 4,000 sources | Extended / 6,094 | Refit / 6,094 |
+|---|---:|---:|---:|
+| First 400 | 317 | 316 | 317 |
+| Next 80 | — | 66 | 66 |
+| MuSiQue 80 | — | 52 | 52 |
+| All 560 | — | 434 | 435 |
+
+Of the 317 initial successes, extension retained 315 and refitting
+retained 313. Against refitting, extension gained three complete sets
+and lost four across the full 560. Both spent 4,349 reads. Extension
+used 1,085,416 off-target bytes versus 1,079,687 for refitting.
+The [graph control](portable_search_session.md) still leads at 439.
+
+One CPU run timed directory creation including serialization at
+0.038 and 0.051 seconds for the two increments, 0.086 seconds combined
+in a single call and 3.668 seconds for the final fresh fit. Both final
+directories occupied 1,491,012 bytes. These are observations on cached
+8B vectors. The harness separately rebuilt the backing bank, graph and
+search index. Those costs, model inference and disk publication are
+excluded. This tests maintenance of the compressed index on familiar
+TRAIN questions. It gives no evidence for end-to-end incremental neural
+encoding or long-term stability under repeated distribution shifts.
+
 ## Mixed-corpus replay
 
 Use the six 2Wiki TRAIN groups from embedding_anchor_navigation.pooled

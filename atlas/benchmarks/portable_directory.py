@@ -17,7 +17,21 @@ def _unit(x):
     return x / norms
 
 
-def build(rows, links, *, bank_digest):
+def _manifest(keys, count):
+    if isinstance(keys, (str, bytes)):
+        raise ValueError("expected distinct immutable row keys")
+    keys = tuple(keys)
+    if (len(keys) != count or any(not isinstance(k, str) or not k or "\0" in k for k in keys)
+            or len(set(keys)) != count):
+        raise ValueError("expected distinct immutable row keys")
+    return keys
+
+
+def _key_digest(keys):
+    return sha256(b"\0".join(k.encode() for k in keys)).hexdigest()
+
+
+def build(rows, links, *, bank_digest, row_keys=None):
     """Fit 64 subspaces of 64 coordinates using only document vectors."""
     from atlas.benchmarks.joint_mteb_router import _spherical_kmeans
 
@@ -39,11 +53,16 @@ def build(rows, links, *, bank_digest):
         # Average the unscaled residuals to retain subspace magnitudes.
         np.add.at(tables[i], labels, block)
         tables[i] /= np.maximum(1, np.bincount(labels, minlength=64))[:, None]
+    state = {} if row_keys is None else dict(key_digest=_key_digest(_manifest(row_keys, n)), mean=mean)
+    return _snapshot(bank_digest, codes, tables, links, **state)
+
+
+def _snapshot(bank_digest, codes, tables, links, **state):
     graph = links.maximum(links.T).tocsr()
     graph.eliminate_zeros()
     out = BytesIO()
     np.savez(out, bank_digest=bank_digest, codes=codes, tables=tables,
-             indptr=graph.indptr, indices=graph.indices)
+             indptr=graph.indptr, indices=graph.indices, **state)
     blob = out.getvalue()
     return blob, sha256(blob).hexdigest()
 
@@ -58,7 +77,45 @@ class Directory:
             self.bank_digest = bank_digest
             self.codes, self.tables = data["codes"], data["tables"]
             self.indptr, self.indices = data["indptr"], data["indices"]
+            self.key_digest = data["key_digest"].item() if "key_digest" in data else None
+            self.mean = data.get("mean")
         self.count = self.codes.shape[1]
+
+    def extend(self, added, links, *, prior_keys, row_keys, bank_digest):
+        """Return a new snapshot for a superset in caller order. Only new rows are read.
+
+        The host binds immutable row keys to source version and encoder, supplies
+        the complete updated graph, and authenticates both backing banks.
+        """
+        if self.key_digest is None or self.mean is None:
+            raise ValueError("build with row_keys before extending")
+        prior_keys = _manifest(prior_keys, self.count)
+        if _key_digest(prior_keys) != self.key_digest:
+            raise ValueError("prior key order mismatch")
+        if (bank_digest == self.bank_digest or len(bank_digest) != 64
+                or len(bytes.fromhex(bank_digest)) != 32):
+            raise ValueError("expected new bank SHA-256")
+        n = self.count + len(added)
+        keys = _manifest(row_keys, n)
+        if (not added or links.shape != (n, n)
+                or set(keys).difference(prior_keys) != set(added)):
+            raise ValueError("expected unchanged prior keys and aligned additions")
+        positions = {k: i for i, k in enumerate(keys)}
+        dest = [positions[k] for k in added]
+        rows = _unit(list(added.values()))
+        if rows.shape != (len(added), 4096):
+            raise ValueError("expected 4096-wide additions")
+        blocks = (rows - self.mean).reshape(len(added), 64, 64)
+        codes = np.empty((64, n), np.uint8)
+        codes[:, [positions[k] for k in prior_keys]] = self.codes
+        for i, table in enumerate(self.tables):
+            # Nearest stored reconstruction. Omit the common squared input norm.
+            used = np.unique(self.codes[i])
+            centers = table[used]
+            scores = 2 * (np.ascontiguousarray(blocks[:, i]) @ centers.T)
+            scores -= np.sum(centers * centers, axis=1)
+            codes[i, dest] = used[scores.argmax(axis=1)]
+        return _snapshot(bank_digest, codes, self.tables, links, key_digest=_key_digest(keys), mean=self.mean)
 
     def order(self, query):
         """Omit the query's dot product with the common mean from all scores."""

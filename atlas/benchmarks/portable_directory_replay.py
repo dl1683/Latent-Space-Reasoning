@@ -12,6 +12,86 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.snapshot import Pointer
 
 
+def growth(banks, questions):
+    """Compare two append batches to one append and a fresh fit on identical sources."""
+    from atlas.benchmarks.joint_mteb_diffusion import BM25Index
+    from atlas.benchmarks.portable_remaining import Reader, export
+    from atlas.benchmarks.portable_search_session import session
+
+    if len(banks) != 3:
+        raise ValueError("expected initial bank and two increments")
+    vectors, data, cases, stats = {}, {}, [], []
+    previous = None
+    for step, (panel, (sources, matrix, _, queries, targets)) in enumerate(banks.items()):
+        names = [sha256(b).hexdigest() for b in sources]
+        if len(set(names)) != len(names) or data.keys() & set(names):
+            raise ValueError("expected disjoint sources")
+        data.update(zip(names, sources, strict=True))
+        added = dict(zip(names, matrix, strict=True))
+        vectors.update(added)
+        for i, (text, vector, gold) in enumerate(zip(questions[panel], queries, targets, strict=True)):
+            cases.append((panel, i, text, vector, {names[j] for j in gold}))
+        keys = sorted(data)
+        bodies = [data[k] for k in keys]
+        rows = np.stack([vectors[k] for k in keys])
+        pointers = [Pointer(i, k, "1", 0, len(data[k]), k, 1, 1) for i, k in enumerate(keys)]
+        graph = compile_mentions(pointers, data)
+        blob, pin = export(keys, bodies, rows, graph, runtime="cached-vl8")
+
+        def make(label, parent=None):
+            if parent is not None:
+                directory, prior = parent
+                batch = {k: vectors[k] for k in vectors.keys() - set(prior)}
+            start = perf_counter()
+            if parent is None:
+                snapshot, digest = build(rows, graph, bank_digest=pin, row_keys=keys)
+            else:
+                snapshot, digest = directory.extend(batch, graph, bank_digest=pin,
+                                                    prior_keys=prior, row_keys=keys)
+            stats.append((label, len(keys), len(snapshot), perf_counter()-start))
+            result = Directory(snapshot, digest=digest, bank_digest=pin)
+            if parent is not None:
+                dest = np.searchsorted(keys, prior)
+                if not np.array_equal(result.codes[:, dest], directory.codes):
+                    raise RuntimeError("prior code changed")
+            return result
+
+        current = make("original" if not step else "append", previous)
+        previous = current, keys
+        if step == 0:
+            initial = previous
+            original = {}
+            arms = {"original": current}
+        elif step == 1:
+            continue
+        else:
+            if not np.array_equal(make("single", initial).codes, current.codes):
+                raise RuntimeError("batch-dependent assignments")
+            arms = {"extended": current, "refit": make("refit")}
+        reader = Reader(blob, digest=pin, runtime="cached-vl8")
+        lex = BM25Index.build([b.decode() for b in bodies])
+        results = []
+        with TemporaryDirectory() as tmp:
+            paths = {k: Path(tmp)/str(i) for i, k in enumerate(keys)}
+            for key in keys:
+                paths[key].write_bytes(data[key])
+            for name, i, text, vector, gold in cases:
+                target = {reader.positions[k] for k in gold}
+                row = dict(panel=name, ordinal=i)
+                for arm, directory in arms.items():
+                    chosen, calls, spent, _ = session(reader, directory, lex, paths, text, vector,
+                                                      "directory_follow", bridge=True, bridge_mode="reuse")
+                    row.update({arm+"_full": int(target <= chosen), arm+"_hits": len(target & chosen),
+                                arm+"_off": sum(len(bodies[k]) for k in chosen - target),
+                                arm+"_calls": calls, arm+"_spent": spent})
+                if not step:
+                    original[name, i] = row
+                else:
+                    row.update(original.get((name, i), {}))
+                    results.append(row)
+    return stats, results
+
+
 def replay(banks, *, questions=None, compare_reads=False):
     if compare_reads and questions is None:
         raise ValueError("read comparison needs the external search ranking")
