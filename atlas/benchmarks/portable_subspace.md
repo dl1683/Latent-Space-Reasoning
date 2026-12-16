@@ -342,3 +342,50 @@ Promotion was designed after inspecting the original prefix results.
 It remains opt-in. The first complete prefix is known only to the
 evaluator. This replay cannot establish that a harness will recognize
 when to stop, save actual calls, or answer correctly.
+
+## Can the index decide when to stop?
+
+Use [portable_checkpoint.replay](portable_checkpoint.py) with the same
+inputs as the prefix replay. It chooses between the first four reads
+of the promoted plan and the full plan before opening sources. Each
+arm executes only its chosen reads. This simulates a harness using
+index signals alone. The decision sees neither questions in text form
+nor evidence text, panel IDs or labels. The score calculation reuses
+the 128 compressed rows already gathered by the linked route.
+
+* Gap stops if all candidates above the largest adjacent cosine drop
+  among the first eight ranked candidates appear in the first four reads.
+* Links stops if all outgoing heading destinations of reads one and two
+  appear in the first four reads. No destinations also passes.
+* Both requires gap and links. Pair requires a heading edge between
+  reads one and two in either direction. Strict requires all three.
+  Pair and strict were added after examining the first results.
+
+| [Multi-source development replay](portable_checkpoint.csv) | Shortened | Reads | Bytes | Complete /560 | Lost vs full | Expected random losses |
+|---|---:|---:|---:|---:|---:|---:|
+| Full | 0 | 4,365 | 1,654,445 | 431 | 0 | 0 |
+| Four | 553 | 2,237 | 977,342 | 375 | 56 | 56 |
+| Gap | 490 | 2,461 | 1,051,871 | 385 | 46 | 50.20 |
+| Links | 459 | 2,588 | 1,100,991 | 387 | 44 | 46.97 |
+| Both | 413 | 2,755 | 1,155,792 | 396 | 35 | 42.60 |
+| Pair | 51 | 4,176 | 1,597,687 | 426 | 5 | 4.86 |
+| Strict | 32 | 4,245 | 1,621,198 | 428 | 3 | 3.26 |
+
+For each panel and original plan length, randomly choose the same
+number of plans to shorten. The exact expected loss is that group's
+fraction shortened times its count of full successes requiring more
+than four reads. Sum across groups with `expected_losses(rows, arm)`.
+This matches calls exactly. Byte costs can differ.
+
+Both saved 1,610 calls but 97 of its 413 early stops lacked required
+sources. In 35 cases continuing would have recovered them. On the 80
+MuSiQue cases it shortened 61 plans, missing evidence on 23 of those
+and sacrificing five full successes. On the separate code queries it
+shortened 155 of 160 plans and lost six of 154 full hits (5.81 expected
+random losses). Pair never fired on code.
+
+Keep the full plan available. The difference against matched random
+stopping is small in this exploratory comparison. A closed heading
+neighborhood gives no guarantee that the question is resolved. A
+future harness can compare its own decisions after reading the text
+against these receipts at equal read cost.
