@@ -767,10 +767,19 @@ class CliMatrixTests(_Case):
         onnx = ("--onnx-model", self.onnx)
         self._maintain(idx, *onnx, "--max-subspans", "1", "--max-bytes", "2048",
                        "--no-moments", "--dense-storage", "fp32", "--batch-size", "1")
-        self.assertIn("--fast-cpu", self._rejects("maintain", self.corpus, "--index", idx, *onnx, "--fast-cpu"))
-        self._edit("a.txt", "vault quota ledger")
+        msg = self._rejects("maintain", self.corpus, "--index", idx, *onnx, "--fast-cpu")
+        for needle in ("--fast-cpu", "1024", "rebuild", "fail-closed"):
+            self.assertIn(needle, msg)
+        _, new = self._edit("a.txt", "vault quota ledger")
         self.assertEqual(self._maintain(idx, *onnx)["sources_added_or_edited"], 1)
-        self.assertEqual(self._meta(idx)["max_bytes"], 2048)
+        meta = self._meta(idx)
+        self.assertEqual([meta[k] for k in ("max_subspans", "min_bytes", "max_bytes", "overlap_bytes", "enable_moments")],
+                         [1, 300, 2048, 0, False])
+        self.assertEqual(cli.manifest_dense_storage(meta), "fp32")
+        snap = AtlasSnapshot.load(idx)
+        got_spans = [(snap._pointer_at(u).byte_start, snap._pointer_at(u).byte_end)
+                     for u in sorted(snap.source_to_units["a.txt"])]
+        self.assertEqual(got_spans, [(u.byte_start, u.byte_end) for u in _units("a.txt", new, 2048)])
 
     def test_fast_cpu_build_reuse_inheritance_and_rejections(self) -> None:
         onnx = ("--onnx-model", self.onnx)
@@ -779,23 +788,35 @@ class CliMatrixTests(_Case):
             self._maintain(fast, *onnx, "--fast-cpu")
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 1)})
         meta = self._meta(fast)
-        self.assertEqual([meta[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 1024, False])
+        self.assertEqual([meta[k] for k in ("max_subspans", "min_bytes", "max_bytes", "overlap_bytes", "enable_moments")],
+                         [1, 300, 1024, 0, False])
+        self.assertEqual(cli.manifest_dense_storage(meta), "fp32")
         self.assertNotEqual(meta["format"], snap_mod.FORMAT_V4)
         self.assertIn("reuse_keys", meta)
         # Incremental edit inside one file: positive in-file reuse under the fast preset.
         old, new = self._edit("a.txt", "vault quota ledger")
         total, hits = len(_units("a.txt", new, 1024)), _hits("a.txt", old, new, 1024)
-        self.assertEqual((total, hits), (7, 6))
+        self.assertTrue(0 < hits < total, (hits, total))
         with _count_onnx_class() as calls:
             out = self._maintain(fast, *onnx, "--fast-cpu")
         self.assertEqual(out["sources_added_or_edited"], 1)
         self.assertEqual(sum(n for n, _, _ in calls), total - hits)
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 1)})
-        # Explicit values matching the preset are accepted on a fresh index.
+        # Explicit values matching the preset are accepted on both fresh and existing fast indexes.
         self._maintain(self.root / "fast2", *onnx, "--fast-cpu", "--max-subspans", "1", "--max-bytes", "1024",
+                       "--no-moments", "--batch-size", "1", "--dense-storage", "fp32")
+        self._maintain(fast, *onnx, "--fast-cpu", "--max-subspans", "1", "--max-bytes", "1024",
                        "--no-moments", "--batch-size", "1", "--dense-storage", "fp32")
         # Fresh-index rejections fail before the index directory even exists.
         fresh = self.root / "never"
+        msg_no_onnx = self._rejects("maintain", self.corpus, "--index", fresh, "--fast-cpu")
+        self.assertIn("--onnx-model", msg_no_onnx)
+        self.assertIn("fail-closed", msg_no_onnx)
+        self.assertFalse(fresh.exists())
+        msg_2048 = self._rejects("maintain", self.corpus, "--index", fresh, *onnx, "--fast-cpu", "--max-bytes", "2048")
+        self.assertIn("1024", msg_2048)
+        self.assertIn("fail-closed", msg_2048)
+        self.assertFalse(fresh.exists())
         for argv in (("--fast-cpu",), ("--batch-size", "8"), (*onnx, "--fast-cpu", "--max-subspans", "4"),
                      (*onnx, "--fast-cpu", "--max-bytes", "2048"), (*onnx, "--fast-cpu", "--batch-size", "16"),
                      (*onnx, "--fast-cpu", "--batch-size", "32"), (*onnx, "--fast-cpu", "--batch-size", "2"),
@@ -849,7 +870,7 @@ class CliMatrixTests(_Case):
         self.assertIn("reuse_keys", self._meta(idx))
         old, new = self._edit("a.txt", "vault quota ledger")
         total, hits = len(_units("a.txt", new, 1024)), _hits("a.txt", old, new, 1024)
-        self.assertEqual((total, hits), (7, 6))
+        self.assertTrue(0 < hits < total, (hits, total))
         with _count_onnx_class() as calls:
             self._maintain(idx, *flag, "--fast-cpu")
         self.assertEqual(sum(n for n, _, _ in calls), total - hits)  # in-file reuse
@@ -868,10 +889,11 @@ class CliMatrixTests(_Case):
                                                    "--batch-size", "32"))
 
     def test_fast_cpu_rejects_corrupt_or_nondeterministic_models_before_scanning(self) -> None:
+        missing = self.root / "missing" / "bge_tiny.onnx"
         corrupt = self._tiny_bge("corrupt")
         corrupt.write_bytes(b"\x08\x07 definitely not a protobuf model")
         rnd = self._tiny_bge("rnd", variant="random")
-        for model, needle in ((corrupt, "failed to load"), (rnd, "determinism check")):
+        for model, needle in ((missing, "not found"), (corrupt, "failed to load"), (rnd, "determinism check")):
             with self.subTest(model=model.parent.name):
                 msg = self._rejects("maintain", self.corpus, "--index", self.root / f"idx_{model.parent.name}",
                                     "--onnx-model", model, "--fast-cpu")

@@ -110,8 +110,12 @@ def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) ->
         raise SystemExit("--no-moments conflicts with the existing index (enable_moments=True) (fail-closed)")
     if fast and ({k: have[k] for k in _FAST_CPU_STRUCTURE} != {k: _FAST_CPU[k] for k in _FAST_CPU_STRUCTURE}
                  or manifest_dense_storage(meta) != _FAST_CPU["dense_storage"]):
-        raise SystemExit(f"--fast-cpu: the existing index was not built with the fast preset ({have}); "
-                         "rebuild it with --fast-cpu (fail-closed)")
+        have_preset = {**have, "dense_storage": manifest_dense_storage(meta)}
+        want_preset = {k: _FAST_CPU[k] for k in (*_FAST_CPU_STRUCTURE, "dense_storage")}
+        raise SystemExit(
+            f"--fast-cpu: the existing index ({have_preset}) does not match the fast preset ({want_preset}); "
+            "rebuild it with --fast-cpu or omit --fast-cpu to keep its existing segmentation (fail-closed)"
+        )
     return {**have, "batch_size": bs, "fast_cpu": fast}
 
 
@@ -204,7 +208,10 @@ def _encoder(
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Malformed atlas manifest at {manifest}: {exc}") from exc
     if onnx_model is not None:
-        return _onnx_encoder(Path(onnx_model), default_build_dim("onnx") if dim is None else int(dim), None)
+        try:
+            return _onnx_encoder(Path(onnx_model), default_build_dim("onnx") if dim is None else int(dim), None)
+        except OSError as exc:
+            raise SystemExit(f"--onnx-model: {exc} (fail-closed)") from exc
     resolved = _auto_encoder_name() if name == "auto" else _ENCODERS[name]
     if resolved == "harrier" and dim is None:  # pinned to its native width; never the 256-d default
         return _make_encoder(resolved, dim=HARRIER_NATIVE_DIM, device="cpu")
