@@ -113,7 +113,7 @@ def alternatives(texts, queries, tables):
     return results
 
 
-def file_records(files, texts, records, offsets):
+def file_records(files, texts, records, offsets, *, allow_single=False):
     """Group complete framed spans without changing a single token.
 
     The existing four-pass capture reverses the record sequence but
@@ -121,7 +121,7 @@ def file_records(files, texts, records, offsets):
     Boundary checks then cover every content row in the first visible
     file. Restore exact span boundaries only after checking drift.
     """
-    if not len(texts) == len(records) == len(offsets) or len(files) < 2:
+    if not len(texts) == len(records) == len(offsets) or len(files) < (1 if allow_single else 2):
         raise ValueError("unaligned files and span frames")
     ids, positions, splits = [], [], []
     index = 0
