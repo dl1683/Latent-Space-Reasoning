@@ -762,6 +762,16 @@ class CliMatrixTests(_Case):
             cli.main([str(a) for a in argv])
         return str(cm.exception.code)
 
+    def test_former_fast_cpu_requires_nonpreset_maintenance(self) -> None:
+        idx = self.root / "former_fast"
+        onnx = ("--onnx-model", self.onnx)
+        self._maintain(idx, *onnx, "--max-subspans", "1", "--max-bytes", "2048",
+                       "--no-moments", "--dense-storage", "fp32", "--batch-size", "1")
+        self.assertIn("--fast-cpu", self._rejects("maintain", self.corpus, "--index", idx, *onnx, "--fast-cpu"))
+        self._edit("a.txt", "vault quota ledger")
+        self.assertEqual(self._maintain(idx, *onnx)["sources_added_or_edited"], 1)
+        self.assertEqual(self._meta(idx)["max_bytes"], 2048)
+
     def test_fast_cpu_build_reuse_inheritance_and_rejections(self) -> None:
         onnx = ("--onnx-model", self.onnx)
         fast = self.root / "fast"
@@ -769,25 +779,25 @@ class CliMatrixTests(_Case):
             self._maintain(fast, *onnx, "--fast-cpu")
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 1)})
         meta = self._meta(fast)
-        self.assertEqual([meta[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 2048, False])
+        self.assertEqual([meta[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 1024, False])
         self.assertNotEqual(meta["format"], snap_mod.FORMAT_V4)
         self.assertIn("reuse_keys", meta)
         # Incremental edit inside one file: positive in-file reuse under the fast preset.
         old, new = self._edit("a.txt", "vault quota ledger")
-        total, hits = len(_units("a.txt", new, 2048)), _hits("a.txt", old, new, 2048)
-        self.assertTrue(0 < hits < total, (hits, total))
+        total, hits = len(_units("a.txt", new, 1024)), _hits("a.txt", old, new, 1024)
+        self.assertEqual((total, hits), (7, 6))
         with _count_onnx_class() as calls:
             out = self._maintain(fast, *onnx, "--fast-cpu")
         self.assertEqual(out["sources_added_or_edited"], 1)
         self.assertEqual(sum(n for n, _, _ in calls), total - hits)
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 1)})
         # Explicit values matching the preset are accepted on a fresh index.
-        self._maintain(self.root / "fast2", *onnx, "--fast-cpu", "--max-subspans", "1", "--max-bytes", "2048",
+        self._maintain(self.root / "fast2", *onnx, "--fast-cpu", "--max-subspans", "1", "--max-bytes", "1024",
                        "--no-moments", "--batch-size", "1", "--dense-storage", "fp32")
         # Fresh-index rejections fail before the index directory even exists.
         fresh = self.root / "never"
         for argv in (("--fast-cpu",), ("--batch-size", "8"), (*onnx, "--fast-cpu", "--max-subspans", "4"),
-                     (*onnx, "--fast-cpu", "--max-bytes", "1024"), (*onnx, "--fast-cpu", "--batch-size", "16"),
+                     (*onnx, "--fast-cpu", "--max-bytes", "2048"), (*onnx, "--fast-cpu", "--batch-size", "16"),
                      (*onnx, "--fast-cpu", "--batch-size", "32"), (*onnx, "--fast-cpu", "--batch-size", "2"),
                      (*onnx, "--fast-cpu", "--dense-storage", "int8"), (*onnx, "--batch-size", "0"),
                      (*onnx, "--batch-size", "33"), ("--max-subspans", "0"), ("--max-bytes", "299"),
@@ -802,7 +812,7 @@ class CliMatrixTests(_Case):
         for idx, argv in ((fast, ()), (fast, ("--encoder", "hashing")), (std, ()), (std, (*onnx, "--fast-cpu")),
                           (std, (*onnx, "--max-subspans", "1")), (std, (*onnx, "--max-bytes", "2048")),
                           (std, (*onnx, "--no-moments")), (fast, (*onnx, "--max-subspans", "4")),
-                          (fast, (*onnx, "--max-bytes", "1024"))):
+                          (fast, (*onnx, "--max-bytes", "2048"))):
             with self.subTest(existing=idx.name, argv=argv):
                 self._rejects("maintain", self.corpus, "--index", idx, *argv)
         self._maintain(std, *onnx, "--max-subspans", "4", "--max-bytes", "1024")  # matching explicit: accepted
@@ -814,9 +824,9 @@ class CliMatrixTests(_Case):
         with _count_onnx_class() as calls:
             self._maintain(fast, *onnx, "--batch-size", "8")
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 8)})
-        self.assertEqual(sum(n for n, _, _ in calls), len(_units("a.txt", new, 2048)))
+        self.assertEqual(sum(n for n, _, _ in calls), len(_units("a.txt", new, 1024)))
         meta = self._meta(fast)
-        self.assertEqual([meta[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 2048, False])
+        self.assertEqual([meta[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 1024, False])
         self.assertNotIn("reuse_keys", meta)
         (fast / cli.SALIENT_FILE).write_bytes(b"")
         self.assertIn("salient", self._rejects("maintain", self.corpus, "--index", fast, *onnx))
@@ -838,8 +848,8 @@ class CliMatrixTests(_Case):
         self.assertEqual({(ms, bs) for _, ms, bs in calls}, {(1, 1)})
         self.assertIn("reuse_keys", self._meta(idx))
         old, new = self._edit("a.txt", "vault quota ledger")
-        total, hits = len(_units("a.txt", new, 2048)), _hits("a.txt", old, new, 2048)
-        self.assertTrue(0 < hits < total, (hits, total))
+        total, hits = len(_units("a.txt", new, 1024)), _hits("a.txt", old, new, 1024)
+        self.assertEqual((total, hits), (7, 6))
         with _count_onnx_class() as calls:
             self._maintain(idx, *flag, "--fast-cpu")
         self.assertEqual(sum(n for n, _, _ in calls), total - hits)  # in-file reuse

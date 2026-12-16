@@ -49,11 +49,11 @@ _SKIP_DIRS = frozenset(_IGNORE_DIRS)  # the canonical scanner's skip set (incl. 
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _CLI_LOCKS: dict[str, threading.Lock] = {}
 _CLI_LOCKS_GUARD = threading.Lock()
-# `maintain --fast-cpu` preset for an ONNX index: one routing pass per unit (no sub-spans), 2 KiB chunks,
+# `maintain --fast-cpu` preset for an ONNX index: one routing pass per unit (no sub-spans), 1 KiB chunks,
 # no moment forest, FP32 dense storage (the reuse-capable storage) and runtime batch size 1: the only ONNX
 # batch size whose vectors are batch-composition-free by construction (no padding, no cross-row
 # interaction), hence the only one that keeps exact vector reuse (`reuse_mode = singleton_bs1`).
-_FAST_CPU = {"max_subspans": 1, "max_bytes": 2048, "enable_moments": False, "dense_storage": "fp32", "batch_size": 1}
+_FAST_CPU = {"max_subspans": 1, "max_bytes": 1024, "enable_moments": False, "dense_storage": "fp32", "batch_size": 1}
 _FAST_CPU_STRUCTURE = ("max_subspans", "max_bytes", "enable_moments")
 _UNPINNED: Any = object()  # `_encoder(meta=...)` default: read the manifest from disk (not generation-pinned)
 
@@ -592,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
                      help=f"ONNX mini-batch size (1..{ONNX_MAX_BATCH}; requires --onnx-model; runtime-only)")
     p_m.add_argument("--fast-cpu", action="store_true", default=False,
                      help="consumer-CPU ONNX preset for a NEW index (requires --onnx-model): --max-subspans 1 "
-                          "--max-bytes 2048 --no-moments --dense-storage fp32 --batch-size 1 (the only ONNX "
+                          "--max-bytes 1024 --no-moments --dense-storage fp32 --batch-size 1 (the only ONNX "
                           "batch size with exact vector reuse)")
 
     p_o = sub.add_parser("orient", help="Orient a question over the snapshot (no raw reads)")
