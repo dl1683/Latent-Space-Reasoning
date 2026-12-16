@@ -78,3 +78,31 @@ all six plans have executed. [Paired outcomes](portable_search_session.csv)
 contain only public panel ordinals and metrics. Off counts bytes outside
 annotated sources. New zero counts zero-overlap supports absent from
 dense. Unique zero excludes those found by BM25, dense or graph + follow.
+
+## Verified passage search as a second query
+
+After the [31-case audit](embedding_unlinked_panel.md), run the same
+560 questions with `bridge=True`. The second search uses all distinct
+terms from the verified first read absent from the question with postings
+in another document. From the top 128 results open the highest positive
+affordable new match, if any, within the existing budget. Resume first
+search hits for the remaining plan. Follow uses the **most recent**
+receipt, so taking that extra result changes the routing anchor too.
+This compares two complete policies, without isolating either effect.
+
+| Policy | Prior full | Passage full | Gains/losses | Passage postings |
+|---|---:|---:|---:|---:|
+| BM25 | 299 | 320 | 33/12 | 20708635 |
+| Dense | 361 | 381 | 32/12 | 20802851 |
+| Graph | 377 | 403 | 47/21 | 20819945 |
+| Directory | 373 | 397 | 46/22 | 20816774 |
+| Graph + follow | 440 | 403 | 10/47 | 20819945 |
+| Directory + follow | 435 | 395 | 15/55 | 20816774 |
+
+The stronger lexical comparison increases search work at unchanged
+search-call and read caps. BM25 and dense now each find two of the six
+zero-overlap sources. The four graph-based variants find five each.
+Keep the original follow policy as the reference. An unconditional
+passage read hurt both anchored variants. These are cached 8B development
+results, without answer grading. Join the [passage rows](portable_search_bridge.csv)
+to the earlier rows on panel and ordinal.

@@ -48,3 +48,13 @@ def test_feedback_seeds_only_from_verified_lead():
     assert row["feedback_positive"] == row["feedback_gaps"] == row["feedback"] == 1
     assert row["feedback_opens"] == 8 and not row["any_heading"]
     assert row["bm25_gaps"] == row["linked_gaps"] == 0
+
+
+def test_shared_feedback_skips_terms_confined_to_the_lead():
+    data = {f"other{i}": b"apple unrelated" for i in range(12)}
+    data.update(lead=b"apple apple apple aaa bbb ccc aurora", gap=b"Winter\naurora")
+    row, = evaluate(data, [("apple", {"lead", "gap"})], feedback=True, audit=True)
+    assert row["extra"] == 3 and row["shared_extra"] == 0
+    assert row["feedback_positive"] == 0
+    assert row["shared_positive"] == row["passage_positive"] == row["passage"] == 1
+    assert row["passage_opens"] == 8

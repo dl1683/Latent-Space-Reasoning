@@ -168,3 +168,8 @@ def test_two_search_calls_share_one_budget():
     assert result["zero"] == 1 and result["directory_follow_zero"] == 1
     for name in ARMS:
         assert result[name + "_calls"] <= 8 and result[name + "_spent"] <= 4096
+    bridge, = replay(list(map(str, range(10))), bodies, rows, graph, cases, runtime="test",
+                     bridge=True)
+    for name in ARMS:
+        assert bridge[name + "_full"] == 1
+        assert bridge[name + "_calls"] <= 8 and bridge[name + "_spent"] <= 4096

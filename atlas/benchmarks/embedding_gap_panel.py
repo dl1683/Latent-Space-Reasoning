@@ -67,7 +67,24 @@ def plans(index, graph, question):
     return dict(bm25=order, linked=np.r_[order[0], tail[np.argsort(-expanded[tail], kind="stable")]])
 
 
-def evaluate(data, cases, *, feedback=False):
+def _feedback(index, tokens, raw, *, audit):
+    """Three searches from verified bytes, with no access to relevance labels."""
+    from atlas.benchmarks.joint_mteb_diffusion import PRF_EXPANSION_TERMS
+
+    extra = set(_tokens(raw.decode())) - set(tokens)
+    ranked = sorted(extra, key=lambda t: (-index.idf[t], t))
+    original = ranked[:PRF_EXPANSION_TERMS]
+    scores = dict(feedback=index.score(tokens, extra_terms=original)[0])
+    shared = [t for t in ranked if len(index.postings[t][0]) > 1]
+    if audit:
+        scores["shared"] = index.score(tokens, extra_terms=shared[:PRF_EXPANSION_TERMS])[0]
+        scores["passage"] = index.score(shared)[0]
+    return scores, len(original), len(set(original) & set(shared))
+
+
+def evaluate(data, cases, *, feedback=False, audit=False):
+    if audit and not feedback:
+        raise ValueError("audit requires feedback")
     ids = sorted(data)
     index = BM25Index.build([data[k].decode() for k in ids])
     receipts = [(len(data[k]), sha256(data[k]).hexdigest()) for k in ids]
@@ -90,21 +107,26 @@ def evaluate(data, cases, *, feedback=False):
                 row[name+"_opens"] = ledger.verified
                 row[name+"_bytes"] = ledger.bytes_read
             if feedback:
-                from atlas.benchmarks.joint_mteb_diffusion import PRF_EXPANSION_TERMS
-
-                ledger = OpenLedger(paths, 8, 4096)
-                lead = next(int(i) for i in orders["bm25"] if receipts[i][0] <= ledger.max_bytes)
-                raw = ledger.open(lead, 0, *receipts[lead])
-                if raw is None:
-                    raise ValueError("lead verification failed")
-                tokens = _tokens(question)
-                extra = set(_tokens(raw.decode())) - set(tokens)
-                expansion = sorted(extra, key=lambda t: (-index.idf[t], t))[:PRF_EXPANSION_TERMS]
-                scores, _ = index.score(tokens, extra_terms=expansion)
-                ranked = np.argsort(-scores, kind="stable")
-                chosen["feedback"] = {lead} | read(ledger, receipts, ranked[ranked != lead])
-                row["feedback_opens"] = ledger.verified
-                row["feedback_bytes"] = ledger.bytes_read
+                lead = next(int(i) for i in orders["bm25"] if receipts[i][0] <= 4096)
+                for name in (("feedback", "shared", "passage") if audit else ("feedback",)):
+                    ledger = OpenLedger(paths, 8, 4096)
+                    raw = ledger.open(lead, 0, *receipts[lead])
+                    if raw is None:
+                        raise ValueError("lead verification failed")
+                    if name == "feedback":
+                        first_raw = raw
+                        scores, count, shared = _feedback(index, _tokens(question), raw, audit=audit)
+                    elif raw != first_raw:
+                        raise ValueError("verified leads differ")
+                    ranked = np.argsort(-scores[name], kind="stable")
+                    if name == "passage":
+                        # Reserve one positive bridge, resume original question order.
+                        bridge = [i for i in ranked if i != lead and scores[name][i] > 0
+                                  and receipts[i][0] <= 4096 - len(raw)]
+                        ranked = np.r_[np.asarray(bridge[:1], dtype=int), orders["bm25"]]
+                    chosen[name] = {lead} | read(ledger, receipts, ranked[ranked != lead])
+                    row[name+"_opens"] = ledger.verified
+                    row[name+"_bytes"] = ledger.bytes_read
             target = {ids.index(k) for k in support}
             terms = set(_tokens(question))
             gap = {i for i in target if terms.isdisjoint(index.tokens_by_document[i])}
@@ -112,7 +134,11 @@ def evaluate(data, cases, *, feedback=False):
                 raise ValueError("no zero-overlap support")
             if feedback:
                 row["any_heading"] = sum(bool(graph.getrow(i).nnz) for i in gap)
-                row["feedback_positive"] = sum(int(scores[i] > 0) for i in gap)
+                row["feedback_positive"] = sum(int(scores["feedback"][i] > 0) for i in gap)
+                if audit:
+                    row.update(extra=count, shared_extra=shared, lead_gold=int(lead in target),
+                               shared_positive=sum(int(scores["shared"][i] > 0) for i in gap),
+                               passage_positive=sum(int(scores["passage"][i] > 0) for i in gap))
             row.update(supports=len(target), gaps=len(gap),
                        affordable=int(len(target) <= 8 and sum(receipts[i][0] for i in target) <= 4096),
                        connected=sum(bool(target.intersection(graph.getrow(i).indices)) for i in gap))

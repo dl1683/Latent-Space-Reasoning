@@ -87,3 +87,41 @@ The [paired rows](embedding_unlinked_panel.csv) contain global zero-based
 ordinals and aggregate read and coverage fields. Connected counts gap
 sources linked to another support. Any heading counts gap sources linked
 anywhere in the pool. Irrelevant counts reads outside the labeled set.
+
+## A stronger lexical control at two scales
+
+The three rarest terms from the first verified passage were all confined
+to that passage on 25/31 questions. Only 12 of 93 expansion terms had a
+posting elsewhere. A zero score for that feedback arm understates what a
+harness can do with ordinary search.
+
+Call `evaluate(data, cases, feedback=True, audit=True)` for the small bank
+and repeat after adding the 6,094 earlier directory sources, keyed by
+SHA-256 of served bytes plus .txt. Sort all IDs together, rebuild the
+indexes and keep the same 31 questions and targets. The SHA-256 of the
+concatenated sorted mixed keys is
+`51f832effdd42677aec8f41e883145a516c1d9faff8bc791a12f0ceac2480fa6`.
+All earlier small-bank fields reproduced. On the larger bank 39/93
+expansion terms occurred elsewhere. Twelve leads had none.
+
+The shared control restricts the original three expansion terms to
+those with postings outside the lead. Passage instead issues the second
+search with **all distinct lead words absent from the question and
+present in another source**, without the original question. Spend one
+read on its highest positive affordable new result, then resume the
+original BM25 ranking. All reads share the original ledger. The methods
+were proposed after observing the initial feedback failure.
+
+| Bank | BM25 | Linked | Feedback | Shared | Passage | Passage calls / bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 229 sources | 0 | 1 | 0 | 2 | 12 | 230 / 104063 |
+| 6,323 sources | 0 | 1 | 0 | 1 | 8 | 240 / 102956 |
+
+Counts are verified complete sets out of 31. The eight larger-bank
+passage hits were a subset of the original twelve. All twelve had a
+correct first read and no compiled heading edge to the missing source.
+The large-bank hits split six 2Wiki and two MuSiQue. Explicit token
+overlap between passages remains a viable bridge even when a question
+shares no words with a target. Include this control in any comparison
+against latent routing. [Paired audit](embedding_unlinked_feedback.csv)
+records positive scores separately from verified hits.

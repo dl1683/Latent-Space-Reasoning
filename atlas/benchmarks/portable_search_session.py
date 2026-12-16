@@ -13,7 +13,15 @@ from atlas.benchmarks.verified_opens import OpenLedger
 ARMS = ("bm25", "dense", "graph", "directory", "graph_follow", "directory_follow")
 
 
-def session(index, directory, lex, paths, question, vector, arm):
+def passage_search(lex, tokens, raw):
+    """Use distinct new terms from a verified source with postings in other documents."""
+    terms = set(_tokens(raw.decode())) - set(tokens)
+    shared = sorted((t for t in terms if len(lex.postings[t][0]) > 1),
+                    key=lambda t: (-lex.idf[t], t))
+    return lex.score(shared)
+
+
+def session(index, directory, lex, paths, question, vector, arm, *, bridge=False):
     """The only feedback text comes from the first successful ledger open."""
     if arm not in ARMS:
         raise ValueError("unknown session arm")
@@ -24,14 +32,34 @@ def session(index, directory, lex, paths, question, vector, arm):
     selected = set()
     postings = 0
     for turn in range(2):
-        scores, touched = lex.score(tokens, extra_terms=extra)
-        postings += touched
+        if bridge and turn:
+            # Resume the initial search order after one fresh passage proposal.
+            related, touched = passage_search(lex, tokens, raw)
+            postings += touched
+        else:
+            scores, touched = lex.score(tokens, extra_terms=extra)
+            postings += touched
         order = np.argsort(-scores, kind="stable")
         hits = [int(i) for i in order[:128] if scores[i] > 0]
         remaining = ledger.max_bytes - ledger.bytes_read
         limit = ledger.max_calls - ledger.calls if turn else 1
         if remaining == 0 or not limit:
             break
+        if bridge and turn:
+            for candidate in np.argsort(-related, kind="stable")[:128]:
+                if related[candidate] <= 0:
+                    break
+                if candidate not in selected and index.sizes[candidate] <= remaining:
+                    receipt = index._candidate(candidate)
+                    if ledger.open(receipt["id"], 0, receipt["bytes"], receipt["sha256"]) is None:
+                        raise ValueError("unverified passage proposal")
+                    selected.add(int(candidate))
+                    opened.append(receipt)
+                    remaining -= receipt["bytes"]
+                    limit -= 1
+                    break
+            if not remaining or not limit:
+                break
         anchor = index.positions[opened[-1]["id"]] if opened and arm.endswith("_follow") else None
         if arm.startswith("directory"):
             plan = index.orient(directory, vector=vector, search=[str(index.ids[i]) for i in hits],
@@ -73,13 +101,13 @@ def session(index, directory, lex, paths, question, vector, arm):
                 raise ValueError("invalid verified session read")
             selected.add(i)
             opened.append(receipt)
-            if not turn:
+            if not turn and not bridge:
                 terms = set(_tokens(raw.decode())) - set(tokens)
                 extra = sorted(terms, key=lambda t: (-lex.idf[t], t))[:PRF_EXPANSION_TERMS]
     return selected, ledger.calls, ledger.bytes_read, postings
 
 
-def replay(ids, bodies, rows, graph, cases, *, runtime):
+def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False):
     blob, digest = export(ids, bodies, rows, graph, runtime=runtime)
     index = Reader(blob, digest=digest, runtime=runtime)
     snapshot, pin = build(rows, graph, bank_digest=digest)
@@ -90,7 +118,7 @@ def replay(ids, bodies, rows, graph, cases, *, runtime):
         for key, body in zip(ids, bodies, strict=True):
             paths[key].write_bytes(body)
         for panel, ordinal, question, vector, target in cases:
-            plans = {arm: session(index, directory, lex, paths, question, vector, arm)
+            plans = {arm: session(index, directory, lex, paths, question, vector, arm, bridge=bridge)
                      for arm in ARMS}
             words = set(_tokens(question))
             zero = {i for i in target if words.isdisjoint(lex.tokens_by_document[i])}
