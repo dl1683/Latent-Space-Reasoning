@@ -89,6 +89,11 @@ def main() -> None:
     parser.add_argument("--max-gpu-burst-seconds", type=float, default=120.0)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume from valid JSONL rows already written to --output",
+    )
     args = parser.parse_args()
 
     model_path = str(args.model_path) if args.model_path else args.model_id
@@ -144,6 +149,45 @@ def main() -> None:
     if not selected:
         raise RuntimeError("no evaluation rows fit the prompt limit")
 
+    completed: set[int] = set()
+    prior_rows: list[dict[str, Any]] = []
+    if args.resume and args.output.exists():
+        with args.output.open("r", encoding="utf-8") as existing:
+            for line_number, line in enumerate(existing, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"cannot resume: malformed JSONL at {args.output}:{line_number}"
+                    ) from exc
+                expected = {
+                    "model_id": args.model_id,
+                    "model_revision": model_revision,
+                    "load_in_4bit": args.load_in_4bit,
+                    "dataset_sha256": dataset_sha256,
+                    "max_new_tokens": args.max_new_tokens,
+                    "device": args.device,
+                }
+                if any(item.get(key) != value for key, value in expected.items()):
+                    raise ValueError(
+                        f"cannot resume: run metadata mismatch at {args.output}:{line_number}"
+                    )
+                ordinal = item.get("ordinal")
+                if not isinstance(ordinal, int) or not 0 <= ordinal < len(selected):
+                    raise ValueError(
+                        f"cannot resume: invalid row ordinal at {args.output}:{line_number}"
+                    )
+                if ordinal in completed or str(item.get("row_id")) != str(
+                    selected[ordinal][0].get("id", selected[ordinal][0].get("_id", ""))
+                ):
+                    raise ValueError(
+                        f"cannot resume: duplicate or mismatched row at {args.output}:{line_number}"
+                    )
+                completed.add(ordinal)
+                prior_rows.append(item)
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     totals = {
         "support": 0,
@@ -154,8 +198,22 @@ def main() -> None:
     }
     gpu_bursts = []
     cpu_inference_seconds = []
-    with args.output.open("w", encoding="utf-8") as output:
+    for item in prior_rows:
+        totals["support"] += len(item["gold_titles"])
+        totals["recall_at_k"] += float(item["recall_at_k"])
+        totals["precision_at_k"] += float(item["precision_at_k"])
+        totals["reciprocal_rank"] += float(item["reciprocal_rank"])
+        totals["exact_set"] += int(bool(item["exact_set"]))
+        cpu_metrics = item.get("cpu") or {}
+        if cpu_metrics.get("inference_seconds") is not None:
+            cpu_inference_seconds.append(float(cpu_metrics["inference_seconds"]))
+        if item.get("gpu_guard") is not None:
+            gpu_bursts.append(item["gpu_guard"])
+    output_mode = "a" if args.resume and args.output.exists() else "w"
+    with args.output.open(output_mode, encoding="utf-8") as output:
         for ordinal, (row, sources, support, input_ids) in enumerate(selected):
+            if ordinal in completed:
+                continue
             device = model.get_input_embeddings().weight.device
             input_ids = input_ids.to(device)
             inference_started = time.perf_counter()
@@ -269,6 +327,7 @@ def main() -> None:
                 )
                 + "\n"
             )
+            output.flush()
             if (ordinal + 1) % 8 == 0 or ordinal + 1 == len(selected):
                 print(f"completed={ordinal + 1}/{len(selected)}", flush=True)
             if args.device == "cpu" and args.cpu_cooldown_seconds:
