@@ -72,3 +72,69 @@ for these panels. No native scoring result is claimed. Tests use controlled
 values for shapes, centering conventions, assignment and ties. A discovery
 claim still requires fresh data, matched text and isolated controls, paused
 feedback, slots off, and verified gains and losses at the full budget.
+
+## Sending a menu to an external harness
+
+The [standard-library packet](native_plan_packet.py) sends the branches,
+source sizes, original order and delayed baseline once. The first four
+original positions are protected. The baseline determines the call and
+byte limits. A branch contains ordered destination IDs for one protected
+position, excluding the protected positions themselves. IDs are positions
+in one pinned inventory. The packet contains no text or latent values.
+
+```python
+from atlas.benchmarks.native_plan_packet import Packet
+
+host = Packet.build(original, baseline, sizes, table.neighbors)
+payload = host.encode()
+# The harness receives payload and returns an action.
+preview = Packet.decode(payload)
+assert preview.resolve("base") == tuple(baseline)
+assert preview.resolve([]) == host.resolve([])
+# Resolve the returned action against the original host object.
+selected = host.resolve(action)
+remaining_reads = selected[len(host.prefix):]
+```
+
+Return the JSON string `"base"` to keep the delayed baseline or an array
+of zero, one or two ordered destination IDs. An empty array skips both
+insertions and resumes the original tail within the delayed caps.
+Two distinct IDs must be backed by distinct branches. The host rejects
+ineligible, repeated or unaffordable requests, then fills unused room from
+the original tail. This operation does not materialize a list of plans.
+Use the host's pinned snapshot and verified ledger for the remaining
+reads. Keep the packet associated with the request and snapshot on the
+host. Canonical decoding checks structure only and cannot authenticate
+the sender or distinguish snapshots with equal costs.
+
+For a native comparison, use `preview.expand(pointers)` on the same
+trusted packet to reconstruct the ordered menu. The audit round-trips
+every depth and checks equality of every ordered plan against the full
+reference at depth 32. Depth counts retained links per branch after
+excluding the prefix. Every depth keeps baseline and abstention.
+
+| [Depth replay](native_plan_packet.csv) | Median packet bytes | Median plans | Reachable /560 | Reachable in review slice /23 |
+|---|---:|---:|---:|---:|
+| 0 | 245 | 2 | 485 | 2 |
+| 1 | 275 | 10 | 490 | 2 |
+| 2 | 327.5 | 33 | 501 | 9 |
+| 4 | 436 | 117 | 513 | 19 |
+| 8 | 663 | 455 | 515 | 21 |
+| 16 | 1,120 | 1,781.5 | 516 | 22 |
+| 32 | 1,971.5 | 6,614 | 517 | 23 |
+
+Reproduce with `list(audit(banks, packets=True))`. Join panel and ordinal
+to portable_neighbors.csv and portable_conditioned.csv. The [review
+slice](https://github.com/dl1683/Latent-Space-Reasoning/issues/7#issuecomment-7758422241)
+requires raw_seed_bound=1 and base8_full=raw_seed_switch=matched_fused_full=0.
+These are post-hoc availability checks. There is no learned choice here.
+The baseline alone covers 482. Even with zero links the optional original
+tail makes three more cases possible, so report this control separately.
+
+Across all 560 questions the full packet totals 1,083,404 bytes compared
+with 59,100,358 for compact JSON arrays of all ordered suffixes after
+the prefix, about 54.6 times smaller in aggregate. Flat suffixes are
+smaller on 35 questions. These are uncompressed ASCII byte counts only.
+The comparison excludes any shared snapshot, descriptions, instructions,
+model tokens and vector transfers. A harness still needs a signal for
+choosing among opaque IDs. Keep the full packet for parity comparisons.
