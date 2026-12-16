@@ -348,3 +348,33 @@ two verified opens separately from ordinary donor answers. Isolation
 still permits integration at query time. Any difference measures the
 additional effect of cross-document prefill on these two fit cases.
 This preflight grants no launch or extension to other inventories.
+
+### Visibility wiring for review
+
+`FitVisibilityReader` adds a one-use prefill path for the 2,941 pinned
+IDs and the exact 40 frame lengths. It inherits directly from the CPU
+NF4 reader. Temporary hooks supply the explicit mask to the decoder and
+check the mask at each attention module in order. They are removed before
+the writer, prompt and private steps. A failed prefill consumes the reader.
+
+The offline test traces both conditions through the pinned Qwen3-8B
+architecture using PyTorch meta tensors. At the scaled dot-product
+attention call it checks the actual CPU mask, the causal flag and Q/K/V
+shapes, then substitutes a shape-only result. Both masks reached all
+36 calls. Removing the mask at layer 17 stopped the trace and left no
+prefill hooks. The test computes no attention values and loads no weights.
+
+After separate admission use a fresh FitVisibilityReader per condition
+with the preflight receipt and isolate flag. Use components, restore with
+expected_sha256=CUTOFF, then qualify under the caller's watchdog. This
+selects one exact write and four matched arms per question. The separate
+trained_off transition only applies to the old prefix-free query path.
+Here off removes global slots while keeping the exact bank accessible.
+
+Compare the private stable and later digests before interpreting paired
+outcomes. Stable covers all first-layer keys and values plus the header
+and first frame in every subsequent layer. It must agree across arms.
+Later covers the remaining rows and must differ to demonstrate any
+effect on stored state. Neither digest establishes useful retrieval.
+Keep numerical parity checks, ordinary donor answer evaluation and
+measured memory use separate from this wiring result.

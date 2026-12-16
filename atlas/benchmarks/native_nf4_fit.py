@@ -16,6 +16,7 @@ from atlas.gated_reader import GatedLatentReader
 
 
 INPUTS = "8e59616302a9558260a26c10e3c76b384fcf30b8aeb9dd4b0f901a4a7f014b2c"
+CUTOFF = "eff62513fe02e05d2ffaaf9c3df04a58047e8e3bade5a2859e966bf73340190b"
 
 
 class PairedReader(NativeNF4Reader):
@@ -115,6 +116,77 @@ def prefill_visibility(header, lengths, *, isolate):
     if isolate:
         allowed[:, header:] &= groups[:, None] == groups[None, header:]
     return allowed[None, None]
+
+
+class FitVisibilityReader(NativeNF4Reader):
+    """One fixed corpus prefill per private reader. No ID-only cache across arms."""
+
+    def __init__(self, snapshot_path, *, device, receipt, isolate):
+        lengths = tuple(receipt["frame_lengths"])
+        if (receipt["inputs"] != INPUTS or receipt["header"] != 3
+                or sha256(json.dumps(lengths).encode()).hexdigest()
+                != "30f1cc142906bac555fc9242781fe74b79e5f941b3999f63d2cce2be8bbd965a"
+                or snapshot_path.name != "b968826d9c46dd6066d109eabc6255188de91218"):
+            raise ValueError("expected the pinned 40-frame preflight")
+        self._visibility = prefill_visibility(3, lengths, isolate=isolate)
+        self.isolate = isolate
+        self._first_end = receipt["header"] + lengths[0]
+        self._consumed = False
+        super().__init__(snapshot_path, device=device)
+
+    def _prefill_cpu_ids(self, cpu_ids):
+        from contextlib import ExitStack
+        from atlas.kv_reader import active_kv_mask_len
+
+        if (self._consumed or cpu_ids.device.type != "cpu" or cpu_ids.dtype != torch.long
+                or cpu_ids.shape != (1, 2941) or active_kv_mask_len() is not None
+                or sha256(cpu_ids.numpy().tobytes()).hexdigest()
+                != "ff3920e875208bf446f23e2fe56b0c927a62220890526bdca50b4aff7ff68077"):
+            raise ValueError("expected a fresh exact fit prefill")
+        self._consumed = True
+        decoder = self.model.model
+        expected = self._visibility
+        seen = []
+
+        def inject(module, args, kwargs):
+            if kwargs.get("attention_mask") is not None or kwargs.get("past_key_values") is not None:
+                raise RuntimeError("unexpected prefill context")
+            return args, dict(kwargs, attention_mask=expected.clone())
+
+        def check(module, args, kwargs):
+            mask = kwargs.get("attention_mask")
+            if (module.layer_idx != len(seen) or mask is None or mask.dtype != torch.bool
+                    or not torch.equal(mask, expected)):
+                raise RuntimeError("unexpected prefill layer or visibility")
+            seen.append(module.layer_idx)
+
+        with ExitStack() as stack:
+            stack.callback(decoder.register_forward_pre_hook(inject, with_kwargs=True).remove)
+            for layer in decoder.layers:
+                stack.callback(layer.self_attn.register_forward_pre_hook(check, with_kwargs=True).remove)
+            bank = super()._prefill_cpu_ids(cpu_ids)
+        if seen != list(range(36)):
+            raise RuntimeError("incomplete prefill visibility audit")
+        return bank
+
+
+def bank_checks(bank, first_end):
+    """Hash unchanged and potentially affected K/V regions without copying the whole bank."""
+    key, value, length = bank
+    if (length != 2941 or first_end != 70 or any(
+            t.device.type != "cpu" or t.dtype != torch.bfloat16 or t.shape != (36, 8, length, 128)
+            for t in (key, value))):
+        raise ValueError("unexpected fit bank layout")
+    stable, later = sha256(), sha256()
+    for tensor in (key, value):
+        for i, layer in enumerate(tensor):
+            if not torch.isfinite(layer).all():
+                raise ValueError("nonfinite fit bank")
+            # Before layer zero attention all K/V rows are context-independent.
+            cut = first_end if i else length
+            stable.update(layer[:, :cut].contiguous().view(torch.uint8).numpy().tobytes())
+            later.update(layer[:, cut:].contiguous().view(torch.uint8).numpy().tobytes())
+    return dict(stable=stable.hexdigest(), later=later.hexdigest())
 
 
 def exact_preflight(path, snapshot, *, limit=4096, answer_tokens=32):
@@ -254,6 +326,12 @@ def restore(fit, directory, *, expected_sha256):
         t.copy_(saved[k])
     if any(not torch.equal(t, saved[k]) for k, t in _tensors(fit).items()):
         raise RuntimeError("failed to restore weights")
+    if isinstance(fit.reader, FitVisibilityReader):
+        fit.reader._restored = (expected_sha256, _fit_versions(fit))
+
+
+def _fit_versions(fit):
+    return tuple((name, tensor.data_ptr(), tensor._version) for name, tensor in _tensors(fit).items())
 
 
 def _read_views(rank, question, lead, paths):
@@ -288,16 +366,28 @@ def qualify(fit, path, before):
     from atlas.benchmarks.native_session import NativeSession
 
     data, cases = _bank(path)
-    session = NativeSession(fit.reader, fit.gated, fit.params, max_total_tokens=512,
-                            slot_only_max_corpus_tokens=4096)
-    arms = (("matched", True, False, None), ("off", False, False, None),
-            ("trained_off", False, False, fit.control), ("pause", True, True, None),
-            ("off_pause", False, True, None))
+    exact = isinstance(fit.reader, FitVisibilityReader)
+    if exact and getattr(fit.reader, "_restored", None) != (CUTOFF, _fit_versions(fit)):
+        raise ValueError("restore the frozen cutoff fit before exact comparison")
+    settings = (dict(max_total_tokens=4096) if exact else
+                dict(max_total_tokens=512, slot_only_max_corpus_tokens=4096))
+    session = NativeSession(fit.reader, fit.gated, fit.params, **settings)
+    arms = [("matched", True, False, None), ("off", False, False, None),
+            ("pause", True, True, None), ("off_pause", False, True, None)]
+    if not exact:
+        arms.insert(2, ("trained_off", False, False, fit.control))
     rows = []
     with TemporaryDirectory() as folder:
         atlas, directory, paths, pointers = build_bank(data, folder)
         try:
+            if exact:
+                before()
             version = session.load_atlas(atlas, directory, data, enable_ranking=True)
+            extra = {}
+            if exact:
+                bank = session._worlds.head().payload.bank
+                extra = dict(isolate=fit.reader.isolate, checkpoint=CUTOFF,
+                             **bank_checks(bank, fit.reader._first_end))
             for i, (question, lead, target, negatives) in enumerate(cases):
                 for arm, slots, pause, transition in arms:
                     before()
@@ -308,6 +398,9 @@ def qualify(fit, path, before):
                                              step_diagnostics=True)
 
                     row, views = _read_views(rank, question, pointers[lead], paths)
+                    if exact and (row["memory_tokens"] != 2941 or row["writer_passes"] != 1
+                                  or row["latent_steps"] != 2 or row["generated_tokens"]):
+                        raise RuntimeError("unexpected exact read budget")
                     if set(row["pointers"]) != set(pointers.values()):
                         raise RuntimeError("incomplete pooled ranking")
                     scores = dict(zip(row["pointers"], row["pointer_scores"], strict=True))
@@ -316,7 +409,7 @@ def qualify(fit, path, before):
                     rows.append(dict(question=i, arm=arm, loss=float(loss), writes=row["writer_passes"],
                                      hits={k: int(target in ids) for k, (ids, _) in views.items()},
                                      bytes={k: n for k, (_, n) in views.items()},
-                                     **competition(row, lead, target, negatives)))
+                                     **extra, **competition(row, lead, target, negatives)))
         finally:
             session.invalidate()
     return rows

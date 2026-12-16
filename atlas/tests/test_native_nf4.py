@@ -48,6 +48,83 @@ def test_exact_fit_framing_without_weights():
         exact_preflight(path, snapshot, limit=3077)
 
 
+@pytest.mark.skipif(not os.getenv("ATLAS_QWEN3_8B") or not os.getenv("ATLAS_MUSIQUE_TRAIN"),
+                    reason="needs pinned tokenizer and public fit file")
+def test_fit_masks_reach_all_qwen3_sdpa_calls_without_weights(monkeypatch):
+    from transformers import Qwen3Config, Qwen3ForCausalLM, AutoTokenizer
+    from atlas.kv_reader import CHAT_SINK_PREFIX, serialize_exact_prefix_units, register_masked_sdpa
+    from atlas.benchmarks.native_nf4_fit import FitVisibilityReader, exact_preflight, prefill_visibility
+
+    path = Path(os.environ["ATLAS_MUSIQUE_TRAIN"])
+    snapshot = Path(os.environ["ATLAS_QWEN3_8B"])
+    receipt = exact_preflight(path, snapshot)
+    docs, _, _ = training_inputs(path, one_read=True)
+    tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+    ids = tokenizer(CHAT_SINK_PREFIX + serialize_exact_prefix_units(docs), return_tensors="pt").input_ids
+
+    def shape_only(reader, root, *, device):
+        cfg = Qwen3Config.from_pretrained(root, local_files_only=True)
+        cfg._attn_implementation = register_masked_sdpa()
+        with torch.device("meta"):
+            reader.model = Qwen3ForCausalLM(cfg).eval()
+        reader.device = "meta"
+        reader.n_layers = cfg.num_hidden_layers
+
+    def inspect(query, key, value, *, attn_mask, is_causal, **kwargs):
+        assert query.is_meta and key.is_meta and value.is_meta
+        assert query.shape == key.shape == value.shape == (1, 32, 2941, 128)
+        assert is_causal is False and torch.equal(attn_mask, expected)
+        calls.append(1)
+        return torch.empty_like(query)
+
+    monkeypatch.setattr(NativeNF4Reader, "__init__", shape_only)
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", inspect)
+    for isolate in (False, True):
+        calls = []
+        expected = prefill_visibility(3, receipt["frame_lengths"], isolate=isolate)
+        reader = FitVisibilityReader(snapshot, device="cpu", receipt=receipt, isolate=isolate)
+        with pytest.raises(ValueError, match="fresh exact"):
+            reader._prefill_cpu_ids(ids.flip(1))
+        k, v, length = reader._prefill_cpu_ids(ids)
+        assert len(calls) == 36 and length == 2941
+        assert k.shape == v.shape == (36, 8, length, 128)
+        assert not reader.model.model._forward_pre_hooks
+        assert all(not layer.self_attn._forward_pre_hooks for layer in reader.model.model.layers)
+        with pytest.raises(ValueError, match="fresh exact"):
+            reader._prefill_cpu_ids(ids)
+
+    reader = FitVisibilityReader(snapshot, device="cpu", receipt=receipt, isolate=True)
+
+    def strip_mask(module, args, kwargs):
+        return args, dict(kwargs, attention_mask=None)
+
+    with reader.model.model.layers[17].self_attn.register_forward_pre_hook(strip_mask, with_kwargs=True):
+        with pytest.raises(RuntimeError, match="visibility"):
+            reader._prefill_cpu_ids(ids)
+    assert not reader.model.model._forward_pre_hooks
+    assert all(not layer.self_attn._forward_pre_hooks for layer in reader.model.model.layers)
+    with pytest.raises(ValueError, match="fresh exact"):
+        reader._prefill_cpu_ids(ids)
+
+
+def test_bank_checks_partition_invariant_rows_without_a_donor():
+    from atlas.benchmarks.native_nf4_fit import bank_checks
+
+    # Broadcast layers and heads. Only the hash input has the full bank geometry.
+    raw = torch.zeros(36, 1, 2941, 128, dtype=torch.bfloat16)
+    bank = (raw.expand(-1, 8, -1, -1), raw.expand(-1, 8, -1, -1), 2941)
+    baseline = bank_checks(bank, 70)
+    raw[1, 0, 70, 0] = 1
+    affected = bank_checks(bank, 70)
+    assert baseline["stable"] == affected["stable"] and baseline["later"] != affected["later"]
+    raw[0, 0, 70, 0] = 1
+    invariant = bank_checks(bank, 70)
+    assert invariant["stable"] != affected["stable"] and invariant["later"] == affected["later"]
+    raw[0, 0, 1, 0] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite"):
+        bank_checks(bank, 70)
+
+
 def test_never_shares_dense_bank_identity():
     with pytest.raises(RuntimeError, match="dense bank"):
         _ = NativeNF4Reader.__new__(NativeNF4Reader).fingerprint
