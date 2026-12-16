@@ -70,12 +70,36 @@ class Directory:
             score += values[codes]
         return np.argsort(-score, kind="stable")
 
-    def route(self, query, gather, *, policy="links"):
-        """Return up to 128 positions in exact cosine order, with source-order ties."""
+    def route(self, query, gather, *, policy="links", search=()):
+        """Interleave up to 128 external results with approximate positions.
+
+        The external ranker must share the pinned manifest. Duplicates are
+        removed before either vector gather. No search results are required.
+        """
+        from itertools import islice
+
+        other = list(islice(search, 128))
+        if any(not isinstance(i, (int, np.integer)) or isinstance(i, bool)
+               or not 0 <= i < self.count for i in other):
+            raise ValueError("invalid search position")
+        order = self.order(query)
+        if other:
+            # After the last external candidate, resume the directory order.
+            prefix = dict.fromkeys(i for pair in zip(order, other) for i in pair)
+            front = np.fromiter(prefix, dtype=np.intp)
+            tail = order[len(other):]
+            order = np.r_[front, tail[~np.isin(tail, front)]]
+        return self.rerank(query, gather, order, policy=policy)
+
+    def rerank(self, query, gather, order, *, policy="links"):
+        """Score a full proposal permutation using at most 128 exact vectors."""
         if policy not in ("links", "plain", "shuffled"):
             raise ValueError("unknown policy")
+        order = np.asarray(order)
+        if (order.shape != (self.count,) or order.dtype.kind not in "iu"
+                or order.min() < 0 or order.max() >= self.count or len(np.unique(order)) != self.count):
+            raise ValueError("expected a permutation of the source positions")
         q = _unit(query)
-        order = self.order(query)
         head = order[:96]
 
         def score(ids):

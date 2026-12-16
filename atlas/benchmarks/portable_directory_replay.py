@@ -12,7 +12,7 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.snapshot import Pointer
 
 
-def replay(banks):
+def replay(banks, *, questions=None):
     bodies = [body for bank in banks.values() for body in bank[0]]
     ids = [sha256(body).hexdigest() for body in bodies]
     if len(set(ids)) != len(ids):
@@ -35,31 +35,52 @@ def replay(banks):
         paths = {i: Path(tmp)/str(i) for i in range(len(rows))}
         for i, p in enumerate(pointers):
             paths[i].write_bytes(data[p.source_id])
-        results = _evaluate(banks, directory, rows, positions, paths, pointers)
+        search = None
+        if questions is not None:
+            from atlas.benchmarks.joint_mteb_diffusion import BM25Index
+            search = BM25Index.build([data[p.source_id].decode() for p in pointers])
+        results = _evaluate(banks, directory, rows, positions, paths, pointers, questions, search)
     return stats, results
 
 
-def _evaluate(banks, directory, rows, positions, paths, pointers):
+def _evaluate(banks, directory, rows, positions, paths, pointers, questions, search):
     results = []
     sizes = [p.byte_end for p in pointers]
     offset = 0
     full = _unit(rows)
     for panel, (sources, _, _, queries, targets) in banks.items():
+        if search is not None and len(questions[panel]) != len(queries):
+            raise ValueError("misaligned questions")
         for ordinal, (query, gold) in enumerate(zip(queries, targets, strict=True)):
             target = {int(positions[offset+i]) for i in gold}
             exact = np.argsort(-(full @ _unit(query)), kind="stable")
             plans = {"exact": exact[:128], "codes": directory.order(query)[:128]}
-            for policy in ("plain", "links", "shuffled"):
+            arms = ["plain", "links", "shuffled"]
+            if search is not None:
+                from atlas.benchmarks.joint_mteb_diffusion import _tokens
+                scores, touched = search.score(_tokens(questions[panel][ordinal]))
+                lexical = np.argsort(-scores, kind="stable")
+                positive = lexical[scores[lexical] > 0]
+                arms.extend(["lexical", "hybrid", "hybrid_plain"])
+            for policy in arms:
                 calls = []
 
                 def gather(indices):
                     calls.extend(indices)
                     return rows[indices]
 
-                plans[policy] = directory.route(query, gather, policy=policy)
+                if policy == "lexical":
+                    plans[policy] = directory.rerank(query, gather, lexical)
+                elif policy in ("hybrid", "hybrid_plain"):
+                    mode = "links" if policy == "hybrid" else "plain"
+                    plans[policy] = directory.route(query, gather, policy=mode, search=positive)
+                else:
+                    plans[policy] = directory.route(query, gather, policy=policy)
                 if len(calls) != len(set(calls)) or len(calls) != min(128, len(rows)):
                     raise RuntimeError("wrong vector budget")
             result = dict(panel=panel, ordinal=ordinal, supports=len(target))
+            if search is not None:
+                result["postings"] = touched
             for name, ranking in plans.items():
                 result[name + "_same"] = int(ranking[0] == exact[0])
                 result[name + "_lead"] = int(ranking[0] in target)

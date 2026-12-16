@@ -31,6 +31,18 @@ def test_directory_boundaries_and_full_row_budget():
     assert directory.plan(ranking, [100]*180, max_bytes=199) == [3]
     with pytest.raises(ValueError, match="gather"):
         directory.route(rows[3], lambda _: rows[:1])
+    outside = int(directory.order(rows[3])[-1])
+    seen.clear()
+    hybrid = directory.route(rows[3], gather, search=iter([outside, outside]))
+    assert seen[1] == outside and outside in hybrid
+    assert len(set(seen)) == len(seen) == 128
+    cosines = rows[hybrid] @ rows[3] / np.linalg.norm(rows[hybrid], axis=1)
+    assert np.all(np.diff(cosines) <= 0)
+    with pytest.raises(ValueError, match="permutation"):
+        directory.rerank(rows[3], gather, np.zeros(180, dtype=int))
+    for bad in (-1, 180, 0.5, True, None):
+        with pytest.raises(ValueError, match="search position"):
+            directory.route(rows[3], gather, search=[bad])
 
 
 def test_small_identical_bank_stable_ties_and_budget_skips():

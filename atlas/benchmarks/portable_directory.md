@@ -78,3 +78,64 @@ ordinals. The same column compares first ranked positions before budget
 checks. Lead measures whether that position is a support. Eight and pool
 measure all-support inclusion before planning. Full requires verified
 reads. Off counts bytes outside annotated supports.
+
+## Let the harness bring its search results
+
+The directory now accepts an external ranking. Map search hits to the
+same pinned source positions and pass the best first. The caller owns
+the search service, manifest alignment and actual source verification.
+
+```python
+ranking = directory.route(query, gather, search=search_positions)
+positions = directory.plan(ranking, sizes, limit=8, max_bytes=4096)
+```
+
+The router alternates directory and external positions, directory first,
+keeping the first occurrence of each. It consumes at most 128 search
+hits. It gathers 96 vectors in that order, then prioritizes title
+neighbors from the best eight for the remaining 32 positions as before.
+For an independent comparison, directory.rerank(query, gather, order)
+accepts a complete source permutation without consulting the codes.
+
+### Replay with the existing BM25 implementation
+
+Use the banks above and supply `questions=questions` to replay, mapping
+each panel to the original question texts in bank order. The run checked
+source bytes and support positions against the public panels. Build
+joint_mteb_diffusion.BM25Index once over the same globally sorted,
+complete sources. Score original question tokens without expansion.
+The hybrid takes only positive hits. The BM25 proposal control ranks
+the whole inventory by BM25 with stable source-order ties, then uses
+the same exact 8B reranking and title routing. All restricted arms score
+128 distinct full vectors. All policies use the same final title-aware
+read planner. Hybrid plain skips title expansion during candidate
+generation only. BM25 touches 7,344,025 postings over 560 questions.
+Its separate index and compute are additional costs outside the 1.47 MB
+directory and vector budget. This experiment makes no speed claim.
+
+| Proposals | Same first as scan | All supports in 128 | Verified 2Wiki /480 | Verified MuSiQue /80 | Total /560 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full scan | 560 | 463 | 381 | 53 | 434 | 4387 | 1663894 |
+| Directory + links | 541 | 421 | 305 | 44 | 349 | 4369 | 1641946 |
+| BM25 + links | 554 | 513 | 388 | 51 | 439 | 4351 | 1684160 |
+| Hybrid plain | 558 | 451 | 339 | 51 | 390 | 4363 | 1636112 |
+| Hybrid + links | 558 | 533 | 383 | 52 | 435 | 4348 | 1660039 |
+
+Hybrid + links recovered 86 of the 87 original losses against a full
+scan. Compared directly with the scan it gained three and lost two.
+Compared with the directory + links it gained 88 and lost two.
+
+**Candidate coverage and verified coverage favor different policies.**
+Against the BM25 proposal control the hybrid gained 21 complete pools
+and lost one. At read time it gained ten complete sets and lost 14.
+Thirteen of those 14 losses still had every required source in the
+hybrid pool. Those cases require a better choice of reads within the
+budget. The BM25 proposal control remains the stronger aggregate
+verified result here. These are familiar TRAIN questions. The hybrid
+experiment followed inspection of the initial misses.
+
+Join [search results](portable_directory_search.csv) to the original
+outcomes by panel and ordinal. The lexical columns are the BM25 proposal
+control with 8B reranking. Hybrid uses title expansion. Postings counts
+the BM25 work per query. Pool always evaluates the first 128, even
+though the full scan can plan reads beyond that cutoff.
