@@ -78,3 +78,48 @@ Keep the baseline available. This is a geometric control on independent
 embeddings, with no native donor update or evidence of joint reasoning.
 Retain the same candidate schedule in each future matched comparison.
 A larger or smaller limit changes the decision problem.
+
+## Can a harness reuse its original 128 source rows?
+
+```python
+from atlas.benchmarks.native_plan_budget import select
+
+sub, extra, choices = select(packet, schedule(packet, menu, limit=8),
+                             cached, query, gather, cap=2)
+action = packet.action_for(choices["residual"])
+```
+
+Use the 128 position-to-vector entries cached during orientation, tied
+to the same manifest and encoder. The host supplies a gather callback
+returning requested rows in order. The helper requests only the missing
+positions in extra, in one batch if needed. Preserve the two scored
+positions for both baseline and empty before filling spare capacity by
+interleaved neighbor rank. Reject insufficient fallback capacity. Keep
+the original order of all plans whose first two post-prefix positions
+can be scored. Later tail reads do not need vector scores.
+
+Run `native_plan_menu.audit(banks, budgets=True)` on the same cached 8B
+inputs. Each alternative starts with the same orientation cache. The
+[receipts](native_plan_budget.csv) give measured row requests, possible
+completions and actual verified completions. Source calls and bytes
+below refer to the residual arm.
+
+| Extra cap per question | Extra rows | States | Reachable | Fixed | Residual | Swap | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 1,098 | 2,877 | 512 | 452 | 460 | 458 | 3,852 | 1,487,846 |
+| 4 | 2,185 | 3,658 | 514 | 451 | 459 | 454 | 3,853 | 1,487,234 |
+| 8 | 4,325 | 4,134 | 515 | 451 | 459 | 455 | 3,852 | 1,485,173 |
+| 16 | 8,533 | 4,141 | 515 | 451 | 459 | 455 | 3,854 | 1,485,675 |
+| 32 | 16,763 | 4,145 | 515 | 451 | 459 | 455 | 3,856 | 1,485,776 |
+| 64 | 31,308 | 4,152 | 516 | 451 | 459 | 455 | 3,856 | 1,485,576 |
+| Uncapped | 40,215 | 4,155 | 516 | 451 | 460 | 455 | 3,858 | 1,485,471 |
+
+At cap two, residual gained fit400 ordinal 217 and lost sixth ordinal
+35 against uncapped. It preserved only 24 of the 29 additional reachable
+cases vs 28 uncapped. Swaps were possible on 527 vs 528 questions.
+Total vector requests including orientation fell from 111,895 to
+72,778 (35.0%). This measures rows requested from a local cache-backed
+callback. No network timing, native state transfer or live inference was
+measured. The limited schedule is useful as a cheap control. Keep the
+uncapped comparison for candidate reach and retain the stronger
+482-completion baseline for serving.

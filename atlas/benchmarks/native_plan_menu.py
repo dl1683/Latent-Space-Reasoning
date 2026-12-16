@@ -92,9 +92,9 @@ def score_menu(menu, table, values):
     return scores
 
 
-def audit(banks, *, packets=False, schedules=False, residual=False):
-    """Offline inventory and ceiling check only. No native model or scoring."""
-    if sum((packets, schedules, residual)) > 1:
+def audit(banks, *, packets=False, schedules=False, residual=False, budgets=False):
+    """Offline inventory and cached embedding diagnostics. No native model launch."""
+    if sum((packets, schedules, residual, budgets)) > 1:
         raise ValueError("choose a single diagnostic")
     from atlas.benchmarks.embedding_phrase_route import PhraseRoute
     from atlas.benchmarks.portable_corpus_basis import follow_pair
@@ -109,7 +109,17 @@ def audit(banks, *, packets=False, schedules=False, residual=False):
     offset = 0
     for panel, (sources, _, _, queries, targets) in banks.items():
         for ordinal, (query, gold) in enumerate(zip(queries, targets, strict=True)):
-            order, scores = orient(directory, query, lambda ids: rows[ids])
+            cached = {}
+
+            def gather(ids):
+                values = rows[ids]
+                if budgets:
+                    if cached.keys() & set(ids) or len(set(ids)) != len(ids):
+                        raise RuntimeError("duplicate orientation vectors")
+                    cached.update(zip(ids, values, strict=True))
+                return values
+
+            order, scores = orient(directory, query, gather)
             plan = follow_pair(directory, order, sizes, scores["partner_rank"])
             base = table.extend(plan, sizes)
             menu = build_menu(pointers, plan, base, table.neighbors)
@@ -120,9 +130,16 @@ def audit(banks, *, packets=False, schedules=False, residual=False):
                         or sum(sizes[i] for i in p) > budget):
                     raise ValueError("illegal menu plan")
             target = {int(positions[offset+i]) for i in gold}
-            if residual:
-                from atlas.benchmarks.native_plan_residual import measure
-                metrics = measure(menu, plan, sizes, table, target, rows=rows, order=order,
+            if residual or budgets:
+                if budgets:
+                    from atlas.benchmarks.native_plan_budget import measure
+                    if len(cached) != 128 or set(cached) != set(order):
+                        raise RuntimeError("unexpected orientation pool")
+                    source = dict(cached=cached)
+                else:
+                    from atlas.benchmarks.native_plan_residual import measure
+                    source = dict(order=order)
+                metrics = measure(menu, plan, sizes, table, target, rows=rows, **source,
                                   query=query, data=data, pin=directory.bank_digest)
                 yield dict(panel=panel, ordinal=ordinal, **metrics)
                 continue
