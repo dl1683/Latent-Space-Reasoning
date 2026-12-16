@@ -61,3 +61,27 @@ def select(primary, secondary, sizes, *, calls, budget, compare=False):
     return dict(weave=greedy(woven), fusion=greedy(sorted(primary, key=fusion.get, reverse=True)),
                 steep=steep, packed=_pack(ordered, utility, sizes, calls, budget),
                 single=_pack(primary, single, sizes, calls, budget))
+
+
+def replan(primary, secondary, sizes, baseline):
+    """Replace an unexecuted read plan without increasing either of its costs."""
+    primary, baseline = list(primary), list(baseline)
+    if len(set(baseline)) != len(baseline) or not set(baseline) <= set(primary):
+        raise ValueError("expected a distinct baseline from the same shortlist")
+    return select(primary, secondary, sizes, calls=len(baseline),
+                  budget=sum(sizes[i] for i in baseline))
+
+
+def controls(primary, secondary, sizes, baseline, calls, budget):
+    """Isolate call and byte constraints, then remove secondary rank information."""
+    count, cost = len(baseline), sum(sizes[i] for i in baseline)
+    if count > calls or cost > budget:
+        raise ValueError("baseline exceeds host caps")
+    members = set(secondary)
+    membership = [i for i in primary if i in members]
+    yield "nominal", select(primary, secondary, sizes, calls=calls, budget=budget)
+    yield "count", select(primary, secondary, sizes, calls=count, budget=budget)
+    yield "bytes", select(primary, secondary, sizes, calls=calls, budget=cost)
+    yield "strict", replan(primary, secondary, sizes, baseline)
+    yield "membership", replan(primary, membership, sizes, baseline)
+    yield "primary", replan(primary, (), sizes, baseline)

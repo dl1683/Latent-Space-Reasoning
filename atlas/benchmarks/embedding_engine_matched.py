@@ -59,13 +59,17 @@ def comparison(pointers, data, docs, links, *, selection=False):
                 raise RuntimeError("planner and verified ledger disagree")
             record(arm, pool, opened, spent, total)
             if selection and arm == "hybrid":
-                from atlas.benchmarks.embedding_engine_selection import select
+                from atlas.benchmarks.embedding_engine_selection import controls, select
                 primary = directory.plan(pool, sizes, limit=len(pool), max_bytes=sum(sizes[i] for i in pool))
                 if set(primary) != set(pool):
                     raise RuntimeError("incomplete primary ranking")
-                variants = select(primary, expand(bounded, links), sizes, calls=calls, budget=cost,
-                                  compare=True)
-                for name, selected in variants.items():
+                secondary = expand(bounded, links)
+                if selection == "costs":
+                    variants = controls(primary, secondary, sizes, plan, calls, cost)
+                else:
+                    variants = select(primary, secondary, sizes, calls=calls, budget=cost,
+                                      compare=True).items()
+                for name, selected in variants:
                     reads = _read(selected, pointers, paths, calls, cost)
                     if reads[0] != selected:
                         raise RuntimeError("unverified selection")

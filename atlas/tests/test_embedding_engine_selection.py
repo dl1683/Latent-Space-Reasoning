@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from atlas.benchmarks.embedding_engine_selection import _pack, select
+from atlas.benchmarks.embedding_engine_selection import _pack, replan, select
 
 
 def test_packed_cost_and_rank_tradeoff_against_exhaustive():
@@ -52,3 +52,35 @@ def test_fixed_pool_and_individual_caps():
             assert int(r[arm+"_full"]) <= int(r[arm+"_pool"]) <= 1-int(r["changed_target"])
             for cost in ("calls", "bytes"):
                 assert int(r[arm+"_"+cost]) <= int(old["base_"+cost])
+
+
+def test_replan_preserves_both_limits_including_empty_plan():
+    args = [1, 2, 3, 4], [0, 4, 3], [10, 10, 10, 1, 19]
+    assert replan(*args, []) == []
+    assert replan(*args, [1, 2]) == [4, 3]
+    assert replan(*args, [2]) == [1]
+    for invalid in ([0], [2, 2]):
+        with pytest.raises(ValueError, match="baseline"):
+            replan(*args, invalid)
+
+
+def test_common_caps_against_prior_verified_receipts():
+    root = Path(__file__).resolve().parents[1]/"benchmarks"
+
+    def load(name):
+        with (root/f"embedding_engine_{name}.csv").open() as f:
+            return list(csv.DictReader(f))
+
+    actual = load("costs")
+    assert len(actual) == 720
+    for r, base, earlier in zip(actual, load("matched"), load("selection"), strict=True):
+        for key in ("panel", "ordinal", "changed_target"):
+            assert r[key] == base[key] == earlier[key]
+        for field in ("calls", "bytes", "pool", "full"):
+            assert r["nominal_"+field] == earlier["steep_"+field]
+        for arm in ("count", "bytes", "strict", "membership", "primary"):
+            assert r[arm+"_pool"] == base["hybrid_pool"]
+            assert int(r[arm+"_full"]) <= int(r[arm+"_pool"])
+            for cost in ("calls", "bytes"):
+                cap = "base" if (arm, cost) in (("count", "bytes"), ("bytes", "calls")) else "hybrid"
+                assert int(r[arm+"_"+cost]) <= int(base[cap+"_"+cost])

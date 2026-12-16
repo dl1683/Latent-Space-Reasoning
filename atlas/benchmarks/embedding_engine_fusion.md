@@ -139,3 +139,49 @@ Packed gained three and lost 12 vs Steep. Optimizing rank utility
 did not improve evidence recovery. Steep was selected after examining
 these familiar panels and only led Weave by two. Keep this optional
 until tested on independent questions. No engine defaults changed.
+
+## Replace an unexecuted plan within its own costs
+
+```python
+from atlas.benchmarks.embedding_engine_selection import replan
+
+replacement = replan(primary, secondary, sizes, baseline)
+```
+
+Use positions from one pinned inventory. Pass the complete primary
+priority list before budget filtering, the linked bounded order, positive
+source byte lengths and the intended hybrid read plan. The replacement
+uses at most the baseline's number of reads and sum of source lengths.
+The original need never be executed. Verify the returned positions
+through the host ledger. These limits concern whole-source payloads.
+They exclude the cost of producing either ranking.
+
+Run the same replay with `matched=True, selection="costs"`. Every
+variant uses the same 128-position pool. Nominal repeats Steep under
+the previous rrf caps. Count and Bytes tighten just one cap to actual
+hybrid spend. Strict tightens both. Membership also tightens both but
+replaces secondary order with primary order among secondary members.
+Primary drops the second ranking entirely and consumes the full heading
+priority list greedily. This can differ from the original hybrid, which
+checks affordability while constructing its heading priorities.
+
+| [Budget replay](embedding_engine_costs.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Complete /720 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Original hybrid | 325 | 47 | 154 | 526 | 4,948 | 1,571,562 |
+| Nominal | 347 | 49 | 153 | 549 | 5,146 | 1,577,676 |
+| Count | 346 | 49 | 153 | 548 | 4,887 | 1,541,647 |
+| Bytes | 350 | 49 | 153 | 552 | 5,098 | 1,545,156 |
+| Strict | 349 | 49 | 153 | 551 | 4,855 | 1,510,807 |
+| Membership | 332 | 47 | 155 | 534 | 4,893 | 1,553,694 |
+| Primary | 326 | 47 | 154 | 527 | 4,941 | 1,569,689 |
+
+Strict gained 36 and lost 11 against the original hybrid. It retained
+all 473 cases previously solved by both hybrid and linked bounded,
+completed 76 of their 106 disagreements and solved two additional
+cases. Its 25 net gains break down as +19 fit400, +5 sixth, +2 MuSiQue
+and −1 code. Relative to Membership it gained 30 and lost 13, so the
+secondary order helped on this panel. Tightening a byte cap can change
+which document fits next. Strict gained four and lost two vs Nominal.
+The replay reproduced the nominal receipts and all previous matched
+controls. The selected ranking rule and these caps have been examined
+on the same development questions. Independent transfer remains open.
