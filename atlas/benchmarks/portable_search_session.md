@@ -106,3 +106,47 @@ Keep the original follow policy as the reference. An unconditional
 passage read hurt both anchored variants. These are cached 8B development
 results, without answer grading. Join the [passage rows](portable_search_bridge.csv)
 to the earlier rows on panel and ordinal.
+
+## Choosing the lead independently of read order
+
+Keep the original search hits and ask the map for another plan after
+opening a lead. A host that later opens a side result can keep following
+the lead through Python or JSON lines with the same request fields.
+
+```python
+rest = send(dict(vector=q, search=first_hits, opened=[lead, side],
+                 follow_id=lead["id"], limit=6,
+                 max_bytes=4096-lead["bytes"]-side["bytes"]))["candidates"]
+```
+
+Use either `follow_id` or `follow_last=True`. The reader requires a
+matching snapshot receipt for the chosen ID. Only the host can establish
+that the bytes were actually read. Both sources stay excluded.
+
+Run `replay(..., anchor_study=True)` for the [paired rows](portable_search_anchors.csv).
+Expanded and latest reproduced both prior files on all seven shared
+metrics per question. The remaining three rows after expanded all score
+the same passage query and reuse the original question ranking. Ignore
+discards the proposal, first opens it if possible and retains the lead,
+and latest changes the lead to the newest receipt. Wins and losses compare
+full support recovery with the preceding row in each column.
+
+| Mode | Graph /560 | Wins/losses | Directory /560 | Wins/losses |
+|---|---:|---:|---:|---:|
+| Expanded | 440 | – | 435 | – |
+| Ignore | 439 | 0/1 | 435 | 0/0 |
+| First | 427 | 9/21 | 420 | 11/26 |
+| Latest | 403 | 6/30 | 395 | 6/31 |
+
+On this path the extra read costs the directory 15 net completions,
+then switching leads costs 25 more. All eight conditions recover five
+of six zero-overlap supports. The compressed ranking still trails the
+graph control overall.
+
+For a lower-cost reference, call `session(..., bridge=True, bridge_mode="reuse")`
+with either follow arm. Skipping passage search reproduced the ignore
+source sets, calls and bytes for every question in both arms. Each used
+7,344,025 BM25 posting visits versus 14,695,278 for expanded directory
+and 14,695,238 for expanded graph. This measures lexical work only.
+Both routing passes still run. These familiar TRAIN questions cannot
+establish blind answer quality or generalization to unlinked evidence.

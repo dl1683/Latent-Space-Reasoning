@@ -1,4 +1,4 @@
-"""Two search calls sharing one verified read budget on the portable 8B map."""
+"""Up to two search calls sharing one verified read budget on the portable 8B map."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,10 +21,18 @@ def passage_search(lex, tokens, raw):
     return lex.score(shared)
 
 
-def session(index, directory, lex, paths, question, vector, arm, *, bridge=False):
-    """The only feedback text comes from the first successful ledger open."""
+def session(index, directory, lex, paths, question, vector, arm, *, bridge=False,
+            bridge_mode="latest"):
+    """Feedback comes only from the first successful ledger open.
+
+    With bridge enabled, reuse skips the second search, ignore runs it
+    without opening the proposal, and first/latest open the proposal if
+    affordable and select the respective lead for follow arms.
+    """
     if arm not in ARMS:
         raise ValueError("unknown session arm")
+    if bridge_mode not in ("reuse", "ignore", "first", "latest") or (not bridge and bridge_mode != "latest"):
+        raise ValueError("invalid passage mode")
     ledger = OpenLedger(paths, 8, 4096)
     tokens = _tokens(question)
     extra = []
@@ -34,8 +42,9 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
     for turn in range(2):
         if bridge and turn:
             # Resume the initial search order after one fresh passage proposal.
-            related, touched = passage_search(lex, tokens, raw)
-            postings += touched
+            if bridge_mode != "reuse":
+                related, touched = passage_search(lex, tokens, raw)
+                postings += touched
         else:
             scores, touched = lex.score(tokens, extra_terms=extra)
             postings += touched
@@ -45,7 +54,7 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
         limit = ledger.max_calls - ledger.calls if turn else 1
         if remaining == 0 or not limit:
             break
-        if bridge and turn:
+        if bridge and turn and bridge_mode in ("first", "latest"):
             for candidate in np.argsort(-related, kind="stable")[:128]:
                 if related[candidate] <= 0:
                     break
@@ -60,11 +69,14 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
                     break
             if not remaining or not limit:
                 break
-        anchor = index.positions[opened[-1]["id"]] if opened and arm.endswith("_follow") else None
+        follow = None
+        if opened and arm.endswith("_follow"):
+            follow = opened[0 if bridge_mode == "first" else -1]["id"]
+        anchor = index.positions[follow] if follow is not None else None
         if arm.startswith("directory"):
             plan = index.orient(directory, vector=vector, search=[str(index.ids[i]) for i in hits],
                                 opened=opened, limit=limit, max_bytes=remaining,
-                                follow_last=anchor is not None)
+                                follow_id=follow)
         elif arm.startswith("graph"):
             # Only the returned search hits carry rank information. All
             # remaining source positions are in canonical order.
@@ -107,7 +119,15 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
     return selected, ledger.calls, ledger.bytes_read, postings
 
 
-def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False):
+def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False, anchor_study=False):
+    if anchor_study and bridge:
+        raise ValueError("anchor study already includes passage search")
+    jobs = [(arm, arm, bridge, "latest") for arm in ARMS]
+    if anchor_study:
+        jobs = [(arm + "_" + mode, arm, mode != "expanded",
+                 "latest" if mode == "expanded" else mode)
+                for arm in ("graph_follow", "directory_follow")
+                for mode in ("expanded", "ignore", "first", "latest")]
     blob, digest = export(ids, bodies, rows, graph, runtime=runtime)
     index = Reader(blob, digest=digest, runtime=runtime)
     snapshot, pin = build(rows, graph, bank_digest=digest)
@@ -118,8 +138,9 @@ def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False):
         for key, body in zip(ids, bodies, strict=True):
             paths[key].write_bytes(body)
         for panel, ordinal, question, vector, target in cases:
-            plans = {arm: session(index, directory, lex, paths, question, vector, arm, bridge=bridge)
-                     for arm in ARMS}
+            plans = {name: session(index, directory, lex, paths, question, vector, arm,
+                                   bridge=use_bridge, bridge_mode=mode)
+                     for name, arm, use_bridge, mode in jobs}
             words = set(_tokens(question))
             zero = {i for i in target if words.isdisjoint(lex.tokens_by_document[i])}
             result = dict(panel=panel, ordinal=ordinal, supports=len(target), zero=len(zero))
@@ -131,6 +152,8 @@ def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False):
                 result[arm+"_spent"] = spent
                 result[arm+"_off"] = sum(len(bodies[i]) for i in chosen - target)
                 result[arm+"_postings"] = postings
+                if anchor_study:
+                    continue
                 result[arm+"_new_zero"] = len((zero & chosen) - plans["dense"][0])
                 result[arm+"_unique_zero"] = len((zero & chosen) - plans["graph_follow"][0]
                                                  - plans["dense"][0] - plans["bm25"][0])

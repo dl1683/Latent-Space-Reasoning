@@ -152,7 +152,7 @@ class Reader:
         return dict(id=str(self.ids[i]), bytes=int(self.sizes[i]), sha256=str(self.digests[i]))
 
     def orient(self, directory, *, vector, search=(), opened=(), limit=8, max_bytes=4096,
-               follow_last=False):
+               follow_last=False, follow_id=None):
         """Return receipt proposals for a remaining budget. No source I/O or session state."""
         if directory.bank_digest != self.digest or directory.count != len(self.ids):
             raise ValueError("directory and map mismatch")
@@ -178,6 +178,12 @@ class Reader:
             skip.add(i)
             last = i
         anchor = last if follow_last else None
+        if follow_id is not None:
+            if follow_last:
+                raise ValueError("choose either follow_id or follow_last")
+            anchor = position(follow_id)
+            if anchor not in skip:
+                raise ValueError("follow_id requires a prior receipt")
         ranking = directory.route(vector, self.gather, search=map(position, search), exclude=skip,
                                   follow=anchor)
         if anchor is not None:

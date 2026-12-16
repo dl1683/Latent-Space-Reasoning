@@ -125,12 +125,14 @@ def test_isolated_directory_cli(tmp_path):
     receipt = dict(id="a", bytes=1, sha256=sha256(b"a").hexdigest())
     req = dict(vector=rows[0].tolist(), search=["a"], limit=1)
     requests = [req, dict(req, opened=[dict(receipt, bytes=2)]), dict(req, opened=[receipt]),
-                dict(req, opened=[receipt], follow_last=True)]
+                dict(req, opened=[receipt], follow_last=True),
+                dict(req, opened=[receipt], follow_id="a")]
     proc = subprocess.run([sys.executable, "-I", portable.__file__, str(bank_file),
                            "--runtime", "r", "--digest", pin, "--directory", str(directory_file),
                            "--directory-digest", digest], input="\n".join(map(json.dumps, requests)),
                           text=True, capture_output=True, check=True)
-    first, error, second, linked = map(json.loads, proc.stdout.splitlines())
+    first, error, second, linked, explicit = map(json.loads, proc.stdout.splitlines())
+    assert explicit == linked
     assert first["candidates"] == [receipt] and "error" in error
     assert second["candidates"][0]["id"] == "b"
     assert linked["candidates"][0]["id"] == "c"
@@ -151,6 +153,17 @@ def test_follow_last_uses_verified_edge_without_reopening_anchor():
     req = dict(vector=rows[1], limit=1, max_bytes=2, opened=lead)
     assert reader.orient(directory, **req)[0]["id"] == "b"
     assert reader.orient(directory, follow_last=True, **req)[0]["id"] == "e"
+    pair = lead + reader.orient(directory, **req)
+    later = dict(vector=rows[2], opened=pair, limit=1, max_bytes=2)
+    assert reader.orient(directory, follow_last=True, **later)[0]["id"] == "c"
+    assert reader.orient(directory, follow_id="a", **later)[0]["id"] == "e"
+    with pytest.raises(ValueError, match="prior receipt"):
+        reader.orient(directory, follow_id="c", **later)
+    with pytest.raises(ValueError, match="either"):
+        reader.orient(directory, follow_id="a", follow_last=True, **later)
+    with pytest.raises(ValueError, match="stale"):
+        reader.orient(directory, follow_id="a", vector=rows[2],
+                      opened=[dict(pair[0], bytes=2), pair[1]])
     req["max_bytes"] = 1
     assert reader.orient(directory, follow_last=True, **req)[0]["id"] == "b"
     with pytest.raises(ValueError, match="prior receipt"):
@@ -173,3 +186,33 @@ def test_two_search_calls_share_one_budget():
     for name in ARMS:
         assert bridge[name + "_full"] == 1
         assert bridge[name + "_calls"] <= 8 and bridge[name + "_spent"] <= 4096
+    study, = replay(list(map(str, range(10))), bodies, rows, graph, cases, runtime="test",
+                    anchor_study=True)
+    for arm in ("directory_follow", "graph_follow"):
+        for metric in ("full", "calls", "spent", "off", "postings", "hits", "zero"):
+            assert study[f"{arm}_expanded_{metric}"] == result[f"{arm}_{metric}"]
+            assert study[f"{arm}_latest_{metric}"] == bridge[f"{arm}_{metric}"]
+        assert study[arm+"_first_postings"] == study[arm+"_ignore_postings"]
+
+
+def test_reuse_makes_one_search_and_keeps_the_original_lead(monkeypatch):
+    from atlas.benchmarks import portable_search_session as s
+
+    bodies = [b"where island volcano", b"volcano sea"]
+    rows = np.eye(2, 4096, dtype=np.float32)
+    graph = csr_matrix(([1], ([0], [1])), shape=(2, 2))
+    blob, pin = s.export(["a", "b"], bodies, rows, graph, runtime="test")
+    reader = s.Reader(blob, digest=pin, runtime="test")
+    snapshot, digest = s.build(rows, graph, bank_digest=pin)
+    directory = s.Directory(snapshot, digest=digest, bank_digest=pin)
+    lex = s.BM25Index.build([b.decode() for b in bodies])
+    with s.TemporaryDirectory() as tmp:
+        paths = {k: s.Path(tmp)/k for k in "ab"}
+        for path, body in zip(paths.values(), bodies):
+            path.write_bytes(body)
+        args = (reader, directory, lex, paths, "where island", rows[0], "directory_follow")
+        control = s.session(*args, bridge=True, bridge_mode="ignore")
+        monkeypatch.setattr(s, "passage_search", lambda *_: pytest.fail("second search"))
+        single = s.session(*args, bridge=True, bridge_mode="reuse")
+        assert single[:3] == control[:3] and single[0] == {0, 1}
+        assert single[3] < control[3]
