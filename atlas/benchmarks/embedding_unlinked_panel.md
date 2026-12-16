@@ -125,3 +125,64 @@ overlap between passages remains a viable bridge even when a question
 shares no words with a target. Include this control in any comparison
 against latent routing. [Paired audit](embedding_unlinked_feedback.csv)
 records positive scores separately from verified hits.
+
+## Independent review: distinguish lead failure from bridge failure
+
+Recomputed all 62 published rows in [the paired audit](embedding_unlinked_feedback.csv)
+at `8234a1d0`, retaining both banks and all 31 questions. The existing
+passage and linked controls have disjoint complete-set successes.
+
+| Bank | Natural BM25 lead is gold | Passage score positive for gap | Passage completes | Either linked or passage completes | Neither completes, gold lead |
+|---|---:|---:|---:|---:|---:|
+| 229 | 26/31 | 31/31 | 12/31 | 13/31 | 13/31 |
+| 6,323 | 23/31 | 30/31 | 8/31 | 9/31 | 14/31 |
+
+All passage completions occur with a gold natural lead; 12/26 and 8/23
+are conditional descriptive rates. In the larger inventory, 21 of the
+22 questions missed by both controls still have a positive lexical
+passage score for the gap. Positive is not top rank and is not proof of
+sufficient evidence. Five and eight questions respectively start with a
+non-gold lead; a wrong lead is not necessarily irrecoverable within the
+budget. The union is an oracle diagnostic, not a policy or parity
+threshold. The aggregate CSV does not identify exact lead sizes, target
+ranks or all candidate identities.
+
+Selection review: `select` checks title/body reuse, direct mentions and
+unchanged support receipts before pinning; `evaluate` runs lexical
+plans before mapping labels to target indices. The selection is
+label-conditioned and modifies the distractor distribution; do not call
+it a blind population estimate. For the enlarged inventory independently
+check normalized title/body collisions and cross-inventory near-duplicates
+(see H1-lite's containment rule), and report possible alternate valid
+witnesses without dropping failures or changing the pinned panel.
+No direct title mention does not exclude aliases, paraphrases or lexical
+bridges. The above positive scores are a direct example.
+
+Decision for the next separately admitted comparison: keep the natural
+first read, its actual verified receipt and the remaining ledger fixed
+for a bridge-only diagnostic; also report natural end-to-end results for
+all 31 questions. Use the passage-only search, explicit-link control and
+the same 8B question+verified-passage re-encoder
+(`native_text_control.FOLLOW`) as strong comparators. Freeze the actual
+read policy and preserve the first lead ID, not the most recent read
+(see the `follow_id` result in [portable_search_session](portable_search_session.md)).
+Record gap rank, all-support inclusion in the common shortlist, actual
+verified opens, bytes outside labeled support, paired gains/losses and
+answer quality separately. Do not choose a policy per case from labels.
+
+A compressed directory trained over independently encoded rows is a
+useful orientation component, not a jointly contextualized neural
+world. The proposed 40 independent encoding batches qualify that
+control only. To credit genuine joint-state value, use a separately
+authorized retained joint representation with the same donor, source
+inventory and fixed reader, compare against matched isolated state and
+memory/transition-off arms, and test useful answer/evidence changes
+under targeted interventions. The 29,129 independently framed document
+tokens are not an exact joint-frame resource preflight. Do not reopen
+the closed zero-shot cosine/MaxSim lines or launch a longer forward
+under this panel's existing tokenizer-only receipt.
+
+No new model inference, source corpus replay, training, or frozen
+evaluation was performed for this review. The full-context qualification
+on the earlier fit cases remains a separate prerequisite, not a new
+requirement to expand that closed evaluation.
