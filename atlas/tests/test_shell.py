@@ -108,7 +108,9 @@ class ShellTest(unittest.TestCase):
         self.assertIn("orchard harvest of " + receipts[0]["source_id"], self.out.getvalue())
 
     def test_chat(self):
-        for args in (["/chat orchard"], ["--chat", "orchard"], ["/c orchard"]):
+        for args in (["--chat-backend", "ollama", "/chat orchard"],
+                     ["--chat-backend", "ollama", "--chat", "orchard"],
+                     ["--chat-backend", "ollama", "/c orchard"]):
             self.http.reset_mock()
             self.http.side_effect = [response_ok(json.dumps(LOCAL).encode()), response_ok(
                 b'{"message":{"content":"ri"}}\n{"message":{"content":"pe"},"done":true}\n')]
