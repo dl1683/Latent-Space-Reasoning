@@ -14,7 +14,8 @@ class CoreReadSession:
 
     fetch_range receives (source_id, source_version, byte_start, byte_end) and
     must return those exact bytes. The host maps source IDs to its own storage.
-    Only pointers returned by the bound OrientationResult may be opened.
+    Only pointers returned by the initial or subsequent session orientations may
+    be opened. All turns share the same pin, receipts, and read budget.
     """
 
     def __init__(
@@ -50,19 +51,29 @@ class CoreReadSession:
         self._pointers: dict[int, Any] = {}
         self._read_units: set[int] = set()
 
-        active_ids = state.active_set
+        self._register_orientation(orientation)
+        if not self._pointers:
+            raise ValueError("orientation result contains no readable pointers")
+
+    def _register_orientation(self, orientation: Any) -> None:
+        """Validate a complete result before extending the session's offer set."""
+        self._require_current()
+        if (orientation.epoch_id, orientation.data_version) != (self.epoch_id, self.data_version):
+            raise StaleCoreGeneration("orientation result no longer matches the active Atlas generation")
+        state = self._pin.payload
+        offered = {}
         for pointer in orientation.pointers:
             unit_id = int(pointer.unit_id)
-            if unit_id not in active_ids:
+            if unit_id not in state.active_set:
                 raise StaleCoreGeneration("orientation returned a pointer outside its active Atlas pin")
             pinned_pointer = state.pointers[unit_id]
             if pointer != pinned_pointer:
                 raise StaleCoreGeneration("orientation pointer differs from the pinned Atlas unit")
-            if unit_id in self._pointers:
+            if unit_id in offered:
                 raise ValueError("orientation contains a duplicate pointer unit")
-            self._pointers[unit_id] = pinned_pointer
-        if not self._pointers:
-            raise ValueError("orientation result contains no readable pointers")
+            offered[unit_id] = pinned_pointer
+        self._require_current()
+        self._pointers.update(offered)
 
     def _require_current(self) -> None:
         head = self._atlas.head()
@@ -149,10 +160,12 @@ class CoreReadSession:
         selected = len(self._opened) - 1 if follow_id is None else follow_id
         if "opened" in kwargs or "follow_id" in kwargs:
             raise ValueError("opened and follow_id are owned by this read session")
-        return self._atlas.orient(
+        result = self._atlas.orient(
             query,
             opened=self.core_opened,
             follow_id=selected,
             **kwargs,
         )
+        self._register_orientation(result)
+        return result
 
