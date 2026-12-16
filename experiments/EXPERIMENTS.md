@@ -11,6 +11,41 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-16 — Phase 2A.0 15-arm scoring and 1024 B `--fast-cpu` ablation on 12 paired coding tasks
+
+**Question.** Can a scoring change locate edits from behavior alone? Can shorter chunks reduce truncation without losing verified evidence?
+
+**Setup.** Compare 15 scoring arms on the same 12 tasks with identifiers and with all identifiers removed. Freeze 33M `bge-small` and return eight pointers. The coding, vocabulary and ONNX figures below are reported development observations. The implementation commits (`a707b3c3`, `affdd8db`, `1ff6881d`, `cec60550`, `833e6a0b`) do not supply paired task rows or full timing and truncation sample counts.
+
+**Result.**
+
+- **Anchored.** Switching from convex IDF plus coordination to `bounded_rrf` (`c=8, coord=0.0`) raised `H_recall@8` from 0.264 to 0.542 and `H_all@8` from 0/12 to 4/12. `NearHunk_any` reached 12/12. The vocabulary guardrail passed 15/15.
+- **Unanchored.** Every arm scored 0/12 on `H_all@8`, with `H_recall@8 ≤ 0.083`. Proximity on anchored tasks does not imply complete localization.
+- **Maintenance.** At the 512-token limit, truncation fell from 69.0% at 2048 B to 0.089% at 1024 B. INT8 ONNX drift fell from 0.019–0.027 with larger batches to 0.0 with `singleton_bs1`. One three-file update reused 99.1% in 6.50 s.
+- **Independent read control.** On [560 frozen 8B prose plans](../atlas/benchmarks/portable_directory.md) (`f478e105`), serial 2048 B and 1024 B reads both completed 481 sets by eight calls. Total calls rose from 4,098 to 4,232 ([portable_read_boundaries.csv](../atlas/benchmarks/portable_read_boundaries.csv)). This isolates read boundaries with rankings fixed.
+
+**What we learned.** Bounded votes reduced the pull of common prose on anchored tasks. The identifier-free results expose a representation limit for the tested scorer family. Compare stronger encoders on candidate recall before testing local readers on fixed pools.
+
+---
+
+## 2026-12-16 — Portable 8B directory, block4 serving, bounded_rrf replay, stale-link revision, and read-policy selection (`21d24506..0a46900d`)
+
+**Question.** Which misses require new candidates, which require better read order, and what must change after an edit?
+
+**Setup.** Replay cached 8B vectors on 720 previously examined training questions (560 prose, 160 code). Count complete verified evidence sets. Growth and neighbor controls use the prose panel. The edit control uses synthetic assignments. These are separate development comparisons with different budgets.
+
+**Result.**
+
+- [Engine fusion](../atlas/benchmarks/embedding_engine_fusion.md) at `cec60550` reached **359 → 491 → 561/720** for RRF, bounded RRF and bounded plus heading links. Bounded gained 132 but read 157,806 more bytes ([embedding_engine_fusion.csv](../atlas/benchmarks/embedding_engine_fusion.csv)). At per-query RRF caps the sequence was 359 → 467 → 526 ([embedding_engine_matched.csv](../atlas/benchmarks/embedding_engine_matched.csv)).
+- Linked bounded and hybrid tied at 526. In 104/106 disagreements the losing pool already held all gold sources. On the same 128 hybrid candidates, `replan` (Strict) reached **551/720**, reducing calls from 4,948 to 4,855 and bytes from 1,571,562 to 1,510,807 ([embedding_engine_costs.csv](../atlas/benchmarks/embedding_engine_costs.csv)). Ranking costs are excluded.
+- [Fixed linked directory + `block4`](../atlas/benchmarks/portable_subspace.md) reached **585/720** versus 589/720 FP32 with 15.70 MB of resident payload plus manifest, without a dense serving bank ([portable_residual.csv](../atlas/benchmarks/portable_residual.csv)). In one [directory growth run](../atlas/benchmarks/portable_directory.md), two extensions took 0.038 + 0.051 = **0.089 s** versus 3.668 s for refitting, including serialization but excluding encoding and publication. Extension recovered 434/560 versus 435/560 after refitting ([portable_growth.csv](../atlas/benchmarks/portable_growth.csv)).
+- With revised vectors, current links recovered **58/64** changed assignments versus **0/64** with stale links ([portable_revision.csv](../atlas/benchmarks/portable_revision.csv)). Refreshing affected phrase links rescored 913 surviving rows as well as the 64 replacements.
+- [Verified lead follow-up](../atlas/benchmarks/portable_search_session.md) improved directory recovery from 373 to 435 and graph recovery from 377 to 440 of 560 ([portable_search_session.csv](../atlas/benchmarks/portable_search_session.csv)). Separately, unconditional corpus-adjusted neighbor promotion fell from **439 to 432/560** ([portable_association.csv](../atlas/benchmarks/portable_association.csv)).
+
+**What we learned.** Test read order under both cost caps when the pool is complete. Refresh cross-document links when phrase eligibility changes. Measure live answer quality and total work separately before promoting the portable reader.
+
+---
+
 ## 2026-12-14 — Gemma-4 3-unique-global-layer KV cartridge probe: architectural audit verified, underpowered oracle / negative global-only signal
 
 **Question.** On a hybrid sliding/global KV-sharing model (`google/gemma-4-E2B-it`, 35 layers where only 3 unique global KV layers `[4, 9, 14]` feed all 7 global layers `[4, 9, 14, 19, 24, 29, 34]`), does storing only those 3 unique global KV layers (`786,432 B` BF16 / `384 KB` INT8 for 128 tokens, 3.0x smaller than all 15 unique layers) retain counterfactual swap accuracy, and does question-independent incoming-attention top-k pruning beat byte-matched random slots?

@@ -1,6 +1,12 @@
-# Empirical Lessons Carried Forward (2026-12-01, updated 2026-12-14)
+# Empirical Lessons Carried Forward (2026-12-01, updated 2026-12-16)
 
 Distilled from archived work and the December 2026 sandbox experiments. These lessons separate measured bottlenecks from proposed mechanisms. Current protocols and numerical results live in [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
+
+## Update, 2026-12-16: core unlock, scoring fix, and representation boundary
+
+**Separate ranking from discovery.** In the [reported coding probes](experiments/EXPERIMENTS.md), convex IDF plus coordination favored common words and prose. Ordinary IDF with `bounded_rrf` (`c=8, coord=0.0`) raised anchored hunk recall at eight from 0.264 to 0.542 on 12 tasks. The [8B replay](atlas/benchmarks/embedding_engine_fusion.md) gained 132 complete sets on 720 questions at nominal caps. Without identifiers, all 15 arms missed complete coverage on all 12 coding tasks with frozen 33M `bge-small`. Test 0.6B–8B encoders for missing candidates and listwise local readers for candidates already reached.
+
+**Measure the whole edit cycle.** After a read, pass verified `opened` receipts to suppress spans already inspected and use `follow_id` to follow a relevant lead. After an edit, refresh the snapshot and reverify receipts before continuing. Measure any savings over the full task. Wave-1C limits stale edit terms and checks collateral invalidation of `doc_hist` (`833e6a0b`).
 
 ## Assumptions ledger
 
@@ -8,6 +14,9 @@ Statuses apply only to the stated scope. **New** rows capture assumptions requir
 
 | Assumption | Status and evidence | What would falsify it |
 |---|---|---|
+| INT8 ONNX vectors can be reused across batches. | **Rejected in the reported probe.** `DynamicQuantizeLinear` drift was 0.019–0.027 at batch sizes above one versus 0.0 for `singleton_bs1`. | Recheck artifact-bound singleton parity after each model change. |
+| 2048 B fits the 512-token window. | **Rejected.** Reported truncation fell from 69.0% to 0.089% at 1024 B. Separately, [560 frozen plans](atlas/benchmarks/portable_directory.md) retained 481 → 481 complete sets by eight serial calls (`f478e105`). | Check truncation and early evidence on each corpus. |
+| More candidates resolve most ranking disagreements. | **Unsupported.** In 104/106 matched disagreements the losing pool contained all labeled sources. Compare [search interleaving](atlas/benchmarks/portable_search_session.md) and [Strict replanning](atlas/benchmarks/embedding_engine_fusion.md) (`289dbf2c`, `2bbec0a8`). | Compare pool growth against reordering at identical read caps. |
 | One persistent, query-blind snapshot can serve many late text queries locally. | **SUPPORTED for navigation.** [G4] and [M-DRIFT] reused snapshots across tasks. | A supported orientation request needs raw-source access, remote inference or a query-specific rebuild. |
 | Parser-free segmentation and indexing generalize across domains. | **WEAKENED as a quality claim.** Earlier code and prose results differed; [G4] covers one prose corpus. | A source-family-disjoint domain repeatedly needs domain-specific parsing to match simple controls. |
 | Global compression needs source-addressable fine state to preserve arbitrary distinctions. | **SUPPORTED as a design constraint.** Pooling and projection lost identity; [H1-lite] further bounds the tested frozen representation. | At matched bytes, a global-only representation preserves arbitrary rare distinctions under identity swaps and late queries. |
@@ -85,6 +94,8 @@ Next steps, in order of expected information:
 2. **Contextual and late encoding improved hard-evidence reach in bounded probes.** Zero-word-overlap reach rose from `6` to `18/24`, and regulatory-authority reach from `4` to `11/16`, though complete-set gains were not statistically significant.
 3. **Exact source pointers remain non-negotiable for verbatim facts.** Approximations blur numbers, clauses and edge cases. The harness opens and verifies source spans through its native tools; the Atlas approximates structure and orients.
 4. **Persistence and final rebuild parity are established on measured slices.** Restart and recurrence controls exercised persistence mechanics, while [M-DRIFT] and [M-CHURN] measured maintained-versus-rebuilt retrieval. Representation quality, evidence use, retained storage and cumulative update time have distinct gates.
+5. **Keep a verified lead.** On [560 questions](atlas/benchmarks/portable_search_session.md), following the lead gained 62 complete sets for the directory and 63 for the graph. `follow_id` lets the host retain that lead across reads (`cc7fa8bf`, `5910366b`). `ReadSession` resumes verified ranges within budget (`98cfd746`).
+6. **Separate storage from refresh cost.** [Fixed directory + `block4`](atlas/benchmarks/portable_subspace.md) used 15.70 MB plus manifest for 585/720 versus 589/720 FP32. In a separate [cached-vector growth run](atlas/benchmarks/portable_directory.md), two `Directory.extend` steps totaled 0.089 s versus 3.67 s for a refit.
 
 ## Dead Ends and Structural Ceilings (Do Not Repeat)
 
@@ -98,6 +109,8 @@ Next steps, in order of expected information:
 5. **Planner and writer map exposure are different interventions.** Noisy map excerpts shown directly to the final writer hurt groundedness and reduced one public multi-hop F1 from `0.607` to `0.233`. Exact opened spans must ground final claims.
 6. **Single-panel compression breaks under compositional revisions.** Compressing state only to its current single-query response subspace destroys distinctions needed when another factor changes later.
 7. **Always test honest simple controls.** Use blind search at equal full budget, full-rank random bases and document-cluster-disjoint splits. One full-rank random control tied the tested neural operator on `256/256` cases; closed-form fitted map scorers failed to beat shuffled or identity controls on disjoint splits.
+8. **Avoid unconditional neighbor promotion.** [Corpus-adjusted promotion](atlas/benchmarks/portable_search_session.md) reduced complete sets from 439 to 432 of 560 (`51895395`).
+9. **Do not refresh vectors alone.** [Current links recovered 58/64 changed assignments versus 0/64 stale](atlas/benchmarks/portable_subspace.md) (`9dfc9966`). Inspect old and new phrase counts before filtering. Crossing a frequency cutoff changes edges between untouched documents (`634301e5`).
 
 ## Process Lessons
 
