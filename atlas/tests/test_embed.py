@@ -33,6 +33,8 @@ from atlas.embed import (
     resolve_encoder_prompts,
 )
 from atlas import cli, mcp_orient
+from atlas import embed as embed_mod
+from atlas.embed import ONNX_MAX_THREADS, OnnxCpuEncoder, default_onnx_threads, make_bge_onnx_encoder
 from atlas.engine import Atlas
 
 HARRIER_PROMPTS = {
@@ -536,7 +538,6 @@ class CodexAuditRegressionTests(_TmpCase):
         self.assertFalse((idx / "manifest.json").exists())
 
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAB_ONNX = REPO_ROOT / "data_local" / "_tracka_lab" / "bge_small_fp32.onnx"
 
@@ -554,7 +555,7 @@ sys.meta_path.insert(0, _Block())
 import numpy as np
 import atlas, atlas.cli, atlas.mcp_orient
 heavy_after_import = sorted(m for m in ("torch", "transformers", "onnxruntime") if m in sys.modules)
-from atlas.embed import OnnxCpuEncoder, qr_projection, _l2_normalize
+from atlas.embed import OnnxCpuEncoder, default_onnx_threads, qr_projection, _l2_normalize
 
 onnx_path, tok_path, emb_path = sys.argv[1:4]
 emb = np.load(emb_path)
@@ -577,6 +578,7 @@ print(json.dumps({
     "spin_intra": so.get_session_config_entry("session.intra_op.allow_spinning"),
     "spin_inter": so.get_session_config_entry("session.inter_op.allow_spinning"),
     "model_id": enc.model_id,
+    "cap": default_onnx_threads(),
 }))
 """
 
@@ -632,7 +634,9 @@ class OnnxCpuEncoderTests(_TmpCase):
         self.assertLess(out["order_err"], 1e-5)  # length-sorted batches scattered back to input order
         self.assertLess(out["single_err"], 1e-5)
         self.assertEqual(out["providers"], ["CPUExecutionProvider"])
-        self.assertEqual((out["intra"], out["inter"]), (4, 1))  # threads=16 requested, capped at 4
+        # threads=16 requested: clamped to min(ONNX_MAX_THREADS, process-available CPUs).
+        self.assertTrue(1 <= out["cap"] <= 8, out["cap"])
+        self.assertEqual((out["intra"], out["inter"]), (out["cap"], 1))
         self.assertEqual((out["spin_intra"], out["spin_inter"]), ("0", "0"))
         self.assertTrue(out["model_id"].startswith("onnx:tiny:d=4:pool=cls:"))
 
@@ -758,10 +762,34 @@ class OnnxCpuEncoderTests(_TmpCase):
         enc = self._encoder(onnx_path, tok_path)
         enc.encode(["alpha beta"])
         so = enc.session_options
+        cap = default_onnx_threads()
         self.assertEqual(so.execution_mode, ort.ExecutionMode.ORT_SEQUENTIAL)
-        self.assertLessEqual(so.intra_op_num_threads, 4)
+        self.assertEqual(so.intra_op_num_threads, cap)  # threads=16 requested
+        self.assertTrue(1 <= so.intra_op_num_threads <= cap <= ONNX_MAX_THREADS)
         self.assertEqual(so.inter_op_num_threads, 1)
+        self.assertEqual((so.get_session_config_entry("session.intra_op.allow_spinning"),
+                          so.get_session_config_entry("session.inter_op.allow_spinning")), ("0", "0"))
         self.assertEqual(enc._sess.get_providers(), ["CPUExecutionProvider"])
+        self.assertEqual(self._encoder(onnx_path, tok_path, threads=None)._threads, cap)  # None = the cap
+
+    def test_thread_count_is_numerically_inert_and_never_in_model_id(self) -> None:
+        onnx_path, tok_path, emb_path, vocab = self._tiny_model()
+        cap = default_onnx_threads()
+        texts = ["alpha", "beta gamma delta epsilon zeta", "gamma beta", "delta"]
+        outs, ids = {}, set()
+        for threads in sorted({1, min(4, cap), cap}):
+            enc = self._encoder(onnx_path, tok_path, threads=threads)
+            try:
+                outs[threads] = enc.encode(texts)
+                self.assertEqual(enc.session_options.intra_op_num_threads, threads)
+                self.assertTrue(enc.supports_singleton_reuse())
+                ids.add(enc.model_id)
+            finally:
+                enc.close()
+        self.assertEqual(len(ids), 1)  # runtime-only: thread count never enters model_id
+        for threads, out in outs.items():
+            np.testing.assert_allclose(out, outs[1], atol=1e-5, err_msg=f"threads={threads}")
+
 
     def test_session_runs_exactly_the_hashed_bytes(self) -> None:
         import hashlib
@@ -847,6 +875,219 @@ class OnnxCpuEncoderTests(_TmpCase):
         self.assertNotEqual(fp32_id, make_bge_onnx_encoder(int8, dim=256).model_id)
         with self.assertRaises(SystemExit):
             _onnx_encoder(int8, 256, fp32_id)
+
+
+class AvailableCpuCountTests(_TmpCase):
+    """The ONNX thread cap reads the real process limits: Windows affinity, POSIX affinity, cgroup quotas."""
+
+    @staticmethod
+    def _kernel32(proc_mask: int, ok: int = 1):
+        def get_mask(handle, proc_ref, sys_ref):
+            proc_ref._obj.value, sys_ref._obj.value = proc_mask, 0xFFFF
+            return ok
+
+        return SimpleNamespace(GetCurrentProcess=lambda: -1, GetProcessAffinityMask=get_mask)
+
+    @contextlib.contextmanager
+    def _host(self, *, windows: bool = False, linux: bool = False, n: int = 16):
+        """A 16-CPU host whose OS-specific probes are switched explicitly (no real limits leak in)."""
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(embed_mod, "_IS_WINDOWS", windows))
+            st.enter_context(mock.patch.object(embed_mod, "_IS_LINUX", linux))
+            st.enter_context(mock.patch.object(os, "process_cpu_count", create=True, return_value=n))
+            st.enter_context(mock.patch.object(os, "cpu_count", return_value=n))
+            st.enter_context(mock.patch.object(os, "sched_getaffinity", create=True, return_value=set(range(n))))
+            yield
+
+    def test_windows_affinity_mask_caps_threads(self) -> None:
+        self.assertEqual(embed_mod._windows_affinity_count(self._kernel32(0b101)), 2)
+        self.assertIsNone(embed_mod._windows_affinity_count(self._kernel32(0)))  # multi-group: unknown
+        self.assertIsNone(embed_mod._windows_affinity_count(self._kernel32(0b101, ok=0)))  # call failed
+        if os.name == "nt":  # the real pointer-sized call agrees with the OS
+            self.assertTrue(1 <= embed_mod._windows_affinity_count() <= (os.cpu_count() or 1))
+        with self._host(windows=True), mock.patch.object(embed_mod, "_load_kernel32",
+                                                          return_value=self._kernel32(0b101)):
+            self.assertEqual(embed_mod._available_cpu_count(), 2)
+            self.assertEqual(default_onnx_threads(), 2)
+            onnx_path, tok_path = self.root / "m.onnx", self.root / "tokenizer.json"
+            onnx_path.write_bytes(b"x")
+            tok_path.write_bytes(b"{}")
+            for threads in (None, 16, 2):
+                enc = OnnxCpuEncoder(onnx_path, tok_path, dim=4, native_dim=8, threads=threads)
+                self.assertEqual(enc._threads, 2, threads)
+            self.assertEqual(OnnxCpuEncoder(onnx_path, tok_path, dim=4, native_dim=8, threads=1)._threads, 1)
+            self.assertEqual(make_bge_onnx_encoder(onnx_path, tokenizer_path=tok_path, threads=16)._threads, 2)
+        with self._host():
+            self.assertEqual(default_onnx_threads(), ONNX_MAX_THREADS)  # 16 CPUs, ceiling 8
+
+    def test_posix_sched_getaffinity_caps_threads(self) -> None:
+        with self._host(), mock.patch.object(os, "sched_getaffinity", create=True, return_value={0, 2}):
+            self.assertEqual(embed_mod._sched_affinity_count(), 2)
+            self.assertEqual(embed_mod._available_cpu_count(), 2)
+        with self._host(), mock.patch.object(os, "sched_getaffinity", create=True, side_effect=OSError):
+            self.assertIsNone(embed_mod._sched_affinity_count())
+            self.assertEqual(embed_mod._available_cpu_count(), 16)
+
+    def test_process_cpu_count_oserror_falls_back_to_cpu_count(self) -> None:
+        onnx_path, tok_path = self.root / "m.onnx", self.root / "tokenizer.json"
+        onnx_path.write_bytes(b"x")
+        tok_path.write_bytes(b"{}")
+        # process_cpu_count() -> sched_getaffinity(0) raising must never abort encoder construction.
+        with self._host(), mock.patch.object(os, "process_cpu_count", create=True, side_effect=OSError), \
+                mock.patch.object(os, "sched_getaffinity", create=True, side_effect=OSError), \
+                mock.patch.object(os, "cpu_count", return_value=6):
+            self.assertEqual(embed_mod._available_cpu_count(), 6)
+            self.assertEqual(default_onnx_threads(), 6)
+            self.assertEqual(OnnxCpuEncoder(onnx_path, tok_path, dim=4, native_dim=8)._threads, 6)
+            with mock.patch.object(os, "cpu_count", return_value=None):
+                self.assertEqual(embed_mod._available_cpu_count(), 1)  # nothing known: never below 1
+
+    def _cgroup(self, proc: str, files: dict[str, str], name: str = "host",
+                mounts: list[tuple[str, str, str]] | None = None) -> tuple[Path, Path, Path]:
+        """A synthetic `/proc/self/cgroup` + `/sys/fs/cgroup` tree under the temp dir, plus a
+        `/proc/self/mountinfo` listing `mounts` as `(fstype, mount root, super options)` all mounted at
+        the tree root (`mounts=None`: no mountinfo file, the conventional-layout fallback)."""
+        root = self.root / name / "sys_fs_cgroup"
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        (self.root / name / "proc_cgroup").write_text(proc, encoding="utf-8")
+        mountinfo = self.root / name / "mountinfo"
+        if mounts is not None:
+            point = root.as_posix().replace(" ", "\\040")
+            mountinfo.write_text("".join(
+                f"{30 + i} 1 0:{30 + i} {mroot} {point} rw,nosuid shared:{i} - {fs} {fs} rw,{opts}\n"
+                for i, (fs, mroot, opts) in enumerate(mounts)
+            ), encoding="utf-8")
+        return self.root / name / "proc_cgroup", root, mountinfo
+
+    def test_linux_cgroup_v2_quota_walks_the_process_path(self) -> None:
+        q = embed_mod._cgroup_cpu_quota
+        proc, root, mi = self._cgroup("0::/kubepods/pod1/ctr\n", {
+            "cpu.max": "max 100000\n", "kubepods/cpu.max": "max 100000\n",
+            "kubepods/pod1/cpu.max": "250000 100000\n", "kubepods/pod1/ctr/cpu.max": "max 100000\n",
+        })
+        self.assertEqual(q(proc, root, mi), 2)  # the ancestor quota binds, never only the root file
+        (root / "kubepods/pod1/ctr/cpu.max").write_text("150000 100000\n", encoding="utf-8")
+        self.assertEqual(q(proc, root, mi), 1)  # floor(1.5) -> 1
+        (root / "kubepods/pod1/ctr/cpu.max").write_text("50000 100000\n", encoding="utf-8")
+        self.assertEqual(q(proc, root, mi), 1)  # sub-CPU quotas floor at 1
+        for name in ("kubepods/pod1/ctr/cpu.max", "kubepods/pod1/cpu.max"):
+            (root / name).write_text("max 100000\n", encoding="utf-8")
+        self.assertIsNone(q(proc, root, mi))  # unbounded everywhere
+        (root / "kubepods/cpu.max").write_text("garbage\n", encoding="utf-8")
+        self.assertIsNone(q(proc, root, mi))  # parse errors ignored
+        self.assertIsNone(q(self.root / "missing", root, mi))
+        (root / "kubepods/cpu.max").write_text("max 100000\n", encoding="utf-8")
+        (root / "kubepods/pod1/cpu.max").write_text("250000 100000\n", encoding="utf-8")
+        with self._host(linux=True), mock.patch.object(embed_mod, "_PROC_SELF_CGROUP", proc), \
+                mock.patch.object(embed_mod, "_CGROUP_ROOT", root), \
+                mock.patch.object(embed_mod, "_PROC_SELF_MOUNTINFO", mi):
+            self.assertEqual(embed_mod._available_cpu_count(), 2)
+            self.assertEqual(default_onnx_threads(), 2)
+
+    def test_linux_cgroup_v1_quota_walks_the_process_path(self) -> None:
+        q = embed_mod._cgroup_cpu_quota
+        proc, root, mi = self._cgroup("12:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n", {
+            "cpu,cpuacct/cpu.cfs_quota_us": "-1\n", "cpu,cpuacct/cpu.cfs_period_us": "100000\n",
+            "cpu,cpuacct/docker/cpu.cfs_quota_us": "-1\n", "cpu,cpuacct/docker/cpu.cfs_period_us": "100000\n",
+            "cpu,cpuacct/docker/abc/cpu.cfs_quota_us": "250000\n",
+            "cpu,cpuacct/docker/abc/cpu.cfs_period_us": "100000\n",
+        })
+        self.assertEqual(q(proc, root, mi), 2)
+        (root / "cpu,cpuacct/docker/abc/cpu.cfs_quota_us").write_text("150000\n", encoding="utf-8")
+        self.assertEqual(q(proc, root, mi), 1)
+        (root / "cpu,cpuacct/docker/abc/cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
+        self.assertIsNone(q(proc, root, mi))  # -1 = unbounded
+        # Namespaced container view: the cgroup path is absent under the mount, the mount root binds.
+        proc2, root2, mi2 = self._cgroup("3:cpu:/docker/xyz\n", {"cpu/cpu.cfs_quota_us": "300000\n",
+                                                                 "cpu/cpu.cfs_period_us": "100000\n"}, name="ns")
+        self.assertEqual(q(proc2, root2, mi2), 3)
+
+    def test_linux_cgroup_subtree_mounts_resolve_through_mountinfo(self) -> None:
+        q = embed_mod._cgroup_cpu_quota
+        # v2: the pod subtree is mounted at the cgroup root; the quota sits on the nested container.
+        proc, root, mi = self._cgroup("0::/kubepods/pod1/ctr\n", {
+            "cpu.max": "max 100000\n", "ctr/cpu.max": "300000 100000\n",
+        }, name="v2sub", mounts=[("cgroup2", "/kubepods/pod1", "nsdelegate")])
+        self.assertEqual(q(proc, root, mi), 3)  # mapped relative to the mount root: <mount>/ctr/cpu.max
+        self.assertIsNone(q(proc, root, self.root / "v2sub" / "absent"))  # fallback layout misses the subtree
+        # Only listed cgroup mounts count: a cgroup2 mount elsewhere never reads this tree.
+        mi.write_text(f"30 1 0:30 / {(self.root / 'nowhere').as_posix()} rw - cgroup2 cgroup2 rw\n"
+                      f"31 1 0:31 / {root.as_posix()} rw - tmpfs tmpfs rw\n", encoding="utf-8")
+        self.assertIsNone(q(proc, root, mi))
+        # v1: the cpu,cpuacct hierarchy is mounted from the /docker subtree straight at the tree root.
+        proc, root, mi = self._cgroup("12:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n", {
+            "cpu.cfs_quota_us": "-1\n", "cpu.cfs_period_us": "100000\n",
+            "abc/cpu.cfs_quota_us": "250000\n", "abc/cpu.cfs_period_us": "100000\n",
+        }, name="v1sub", mounts=[("cgroup", "/docker", "cpu,cpuacct"), ("cgroup", "/", "memory")])
+        self.assertEqual(q(proc, root, mi), 2)
+        self.assertIsNone(q(proc, root, self.root / "v1sub" / "absent"))
+        with self._host(linux=True), mock.patch.object(embed_mod, "_PROC_SELF_CGROUP", proc), \
+                mock.patch.object(embed_mod, "_CGROUP_ROOT", self.root / "elsewhere"), \
+                mock.patch.object(embed_mod, "_PROC_SELF_MOUNTINFO", mi):
+            self.assertEqual(embed_mod._available_cpu_count(), 2)  # the default path reads mountinfo too
+
+    def test_linux_cgroup_unrelated_prefix_mount_never_leaks_its_quota(self) -> None:
+        q = embed_mod._cgroup_cpu_quota
+        for fs, proc_line, opts, qfile, fmt in (
+            ("cgroup2", "0::/pod10/ctr\n", "nsdelegate", ("cpu.max",), lambda n: (f"{n * 100000} 100000\n",)),
+            ("cgroup", "4:cpu,cpuacct:/pod10/ctr\n", "cpu,cpuacct", ("cpu.cfs_quota_us", "cpu.cfs_period_us"),
+             lambda n: (f"{n * 100000}\n", "100000\n")),
+        ):
+            for other_root, ctr in (("/pod10", "ctr"), ("/", "pod10/ctr")):
+                with self.subTest(fs=fs, other_root=other_root):
+                    case = self.root / f"collide_{fs}_{other_root.strip('/') or 'root'}"
+                    pod1, other = case / "pod1_mnt", case / "other_mnt"
+                    for d, rel, n in ((pod1, "", 1), (other, ctr, 4)):  # /pod1: 1 CPU; /pod10/ctr: 4 CPUs
+                        (d / rel).mkdir(parents=True, exist_ok=True)
+                        for name, text in zip(qfile, fmt(n)):
+                            (d / rel / name).write_text(text, encoding="utf-8")
+                    proc = case / "proc_cgroup"
+                    proc.write_text(proc_line, encoding="utf-8")
+                    mi = case / "mountinfo"
+                    p1, p2 = (d.as_posix().replace(" ", "\\040") for d in (pod1, other))
+                    pod1_line = f"30 1 0:30 /pod1 {p1} rw - {fs} {fs} rw,{opts}\n"
+                    other_line = f"31 1 0:31 {other_root} {p2} rw - {fs} {fs} rw,{opts}\n"
+                    mi.write_text(pod1_line + other_line, encoding="utf-8")
+                    self.assertEqual(q(proc, case / "elsewhere", mi), 4)  # never /pod1's 1-CPU quota
+                    mi.write_text(pod1_line, encoding="utf-8")
+                    self.assertIsNone(q(proc, case / "elsewhere", mi))  # only the unrelated mount: no quota
+
+    def test_linux_cgroup_non_utf8_bytes_never_discard_the_mount_table(self) -> None:
+        q = embed_mod._cgroup_cpu_quota
+        proc, root, mi = self._cgroup("0::/ctr\n", {"ctr/cpu.max": "200000 100000\n"}, name="badbytes",
+                                      mounts=[("cgroup2", "/", "nsdelegate")])
+        good = mi.read_bytes()
+        # An unrelated mount whose mount point holds a raw 0xff byte, before and after the cgroup2 entry.
+        bad = b"40 1 8:1 / /mnt/disk\xff rw,relatime shared:9 - ext4 /dev/sda1 rw\n"
+        mi.write_bytes(bad + good + bad)
+        self.assertEqual(q(proc, self.root / "elsewhere", mi), 2)  # mountinfo still resolves, no fallback
+        # A non-UTF-8 byte in an unrelated /proc/self/cgroup line never discards the cpu hierarchy either.
+        proc.write_bytes(b"12:memory:/odd\xffname\n0::/ctr\n")
+        self.assertEqual(q(proc, self.root / "elsewhere", mi), 2)
+
+    def test_linux_cgroup_path_keeps_trailing_whitespace(self) -> None:
+        # An in-memory filesystem: Windows cannot hold a directory name ending in a space.
+        files = {
+            "/proc/self/cgroup": "0::/kubepods/ctr \r\n",
+            "/proc/self/mountinfo": "30 1 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+            "/sys/fs/cgroup/kubepods/ctr /cpu.max": "200000 100000\n",
+            "/sys/fs/cgroup/kubepods/ctr/cpu.max": "500000 100000\n",
+        }
+
+        def read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            try:
+                return files[path.as_posix()]
+            except KeyError:
+                raise FileNotFoundError(path) from None
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text):
+            self.assertEqual(embed_mod._cgroup_cpu_quota(Path("/proc/self/cgroup"), Path("/sys/fs/cgroup"),
+                                                         Path("/proc/self/mountinfo")), 2)
+            files["/sys/fs/cgroup/kubepods/ctr /cpu.max"] = "max 100000\n"
+            self.assertIsNone(embed_mod._cgroup_cpu_quota(Path("/proc/self/cgroup"), Path("/sys/fs/cgroup"),
+                                                          Path("/proc/self/mountinfo")))  # never "ctr"'s quota
 
 
 class OnnxOutputShapeTests(_TmpCase):

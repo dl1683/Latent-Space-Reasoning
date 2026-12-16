@@ -7034,7 +7034,10 @@ class Commit3bInt8StorageTests(unittest.TestCase):
             corpus.mkdir()
             for sid, data in _corpus(12):
                 (corpus / sid).write_bytes(data)
-            argv = ["maintain", str(corpus), "--index", str(idx), "--encoder", "hashing", "--dense-storage", "int8"]
+            argv = [
+                "maintain", str(corpus), "--index", str(idx), "--encoder", "hashing",
+                "--moments", "--dense-storage", "int8",
+            ]
             with patch("sys.stdout"):
                 self.assertEqual(cli.main(argv), 0)
             meta = _manifest(idx)
@@ -7044,11 +7047,11 @@ class Commit3bInt8StorageTests(unittest.TestCase):
             for p in corpus.iterdir():
                 p.unlink()
             with patch("sys.stdout"):
-                self.assertEqual(cli.main(argv[:-2]), 0)  # flag omitted: the index keeps int8
+                self.assertEqual(cli.main(argv[:-3]), 0)  # flags omitted: the index keeps moments + int8
             self.assertEqual(_manifest(idx)["n_active"], 0)
             (corpus / "back.txt").write_bytes(b"Record back covers ledger subsystem beta_1 again.")
             with patch("sys.stdout"):
-                self.assertEqual(cli.main(argv[:-2]), 0)
+                self.assertEqual(cli.main(argv[:-3]), 0)
             meta = _manifest(idx)
             self.assertEqual((meta["format"], meta["epoch_id"], meta["n_active"]), ("latent-atlas-v4", epoch, 1))
             np.testing.assert_array_equal(np.load(idx / meta["arrays_dir"] / "moment_anchors.npy"), anchors)

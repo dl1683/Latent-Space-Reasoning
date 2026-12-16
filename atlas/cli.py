@@ -1,7 +1,7 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient] [--[no-]containers]
-                               [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--no-moments]
+                               [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--[no-]moments]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
                                [--tail-lift | --bounded-rrf | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift|bounded_rrf]
 
@@ -73,7 +73,12 @@ def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) ->
     encoder's default; always 1 under `--fast-cpu`, which rejects any other explicit value here, i.e.
     before the index directory or lockfile exists)."""
     ms, mb, bs = (getattr(args, k, None) for k in ("max_subspans", "max_bytes", "batch_size"))
-    no_moments, fast = bool(getattr(args, "no_moments", False)), bool(getattr(args, "fast_cpu", False))
+    fast = bool(getattr(args, "fast_cpu", False))
+    # Tri-state moments (None = unset): `--moments` / `--no-moments`; a legacy `no_moments=True` namespace
+    # (direct callers predating the paired flags) still means False.
+    moments_opt = getattr(args, "moments", None)
+    if moments_opt is None and bool(getattr(args, "no_moments", False)):
+        moments_opt = False
     onnx = getattr(args, "onnx_model", None) is not None
     min_bytes = _CHUNK_CONFIG_DEFAULTS["min_bytes"]
     if ms is not None and not _positive_int(ms):
@@ -87,6 +92,8 @@ def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) ->
             raise SystemExit(f"{flag} requires --onnx-model (fail-closed)")
     if onnx and getattr(args, "salient", False):
         raise SystemExit("--salient uses the torch token-state encoder; cannot combine with --onnx-model (fail-closed)")
+    if fast and moments_opt is True:
+        raise SystemExit("--fast-cpu conflicts with --moments (the fast preset has no moment forest) (fail-closed)")
     if fast:
         explicit = {"max_subspans": ms, "max_bytes": mb, "dense_storage": getattr(args, "dense_storage", None),
                     "batch_size": bs}
@@ -98,9 +105,13 @@ def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) ->
     if meta is None:
         if fast:
             return {**{k: _FAST_CPU[k] for k in _FAST_CPU_STRUCTURE}, "batch_size": bs, "fast_cpu": True}
-        return {"max_subspans": _CHUNK_CONFIG_DEFAULTS["max_subspans"] if ms is None else ms,
+        # A fresh CLI index defaults to one routing pass per unit and no moment forest (no sub-span encodes;
+        # bounded_rrf pointers are unchanged); explicit --max-subspans N / --moments opt back in.
+        # `_CHUNK_CONFIG_DEFAULTS` (what an existing index without explicit keys inherits) is unchanged.
+        return {"max_subspans": 1 if ms is None else ms,
                 "max_bytes": _CHUNK_CONFIG_DEFAULTS["max_bytes"] if mb is None else mb,
-                "enable_moments": not no_moments, "batch_size": bs, "fast_cpu": False}
+                "enable_moments": False if moments_opt is None else moments_opt,
+                "batch_size": bs, "fast_cpu": False}
     if str(meta.get("encoder_id", "")).startswith("onnx:") and not onnx:
         raise SystemExit("Existing index was built with the ONNX encoder: pass --onnx-model (fail-closed)")
     have = {k: meta.get(k, _CHUNK_CONFIG_DEFAULTS[k]) for k in ("max_subspans", "max_bytes")}
@@ -109,8 +120,10 @@ def _maintain_settings(args: argparse.Namespace, meta: dict[str, Any] | None) ->
         if want is not None and want != have[key]:
             raise SystemExit(f"{flag} {want} conflicts with the existing index ({key}={have[key]!r}); "
                              "rebuild the index to change it (fail-closed)")
-    if no_moments and have["enable_moments"] is not False:
-        raise SystemExit("--no-moments conflicts with the existing index (enable_moments=True) (fail-closed)")
+    if moments_opt is not None and moments_opt != have["enable_moments"]:
+        flag = "--moments" if moments_opt else "--no-moments"
+        raise SystemExit(f"{flag} conflicts with the existing index (enable_moments={have['enable_moments']!r}); "
+                         "rebuild the index to change it (fail-closed)")
     if fast and ({k: have[k] for k in _FAST_CPU_STRUCTURE} != {k: _FAST_CPU[k] for k in _FAST_CPU_STRUCTURE}
                  or manifest_dense_storage(meta) != _FAST_CPU["dense_storage"]):
         have_preset = {**have, "dense_storage": manifest_dense_storage(meta)}
@@ -745,11 +758,15 @@ def main(argv: list[str] | None = None) -> int:
     p_m.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,
                      help="dense columns for a NEW index (default fp32); an existing index keeps its own")
     p_m.add_argument("--max-subspans", type=int, default=None,
-                     help="sub-span vectors per unit for a NEW index (>= 1, default 4); an existing index keeps its own")
+                     help="sub-span vectors per unit for a NEW index (>= 1, default 1); an existing index keeps its own")
     p_m.add_argument("--max-bytes", type=int, default=None,
                      help="max chunk bytes for a NEW index (>= 300, default 1024); an existing index keeps its own")
-    p_m.add_argument("--no-moments", action="store_true", default=False,
-                     help="build a NEW index without the moment forest")
+    moments = p_m.add_mutually_exclusive_group()
+    moments.add_argument("--moments", dest="moments", action="store_const", const=True, default=None,
+                         help="build a NEW index with the moment forest (default off); an existing index keeps its own")
+    moments.add_argument("--no-moments", dest="moments", action="store_const", const=False,
+                         help="build a NEW index without the moment forest (the fresh default); an existing index "
+                              "keeps its own")
     p_m.add_argument("--batch-size", type=int, default=None,
                      help=f"ONNX mini-batch size (1..{ONNX_MAX_BATCH}; requires --onnx-model; runtime-only)")
     p_m.add_argument("--fast-cpu", action="store_true", default=False,

@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Any, Callable, Protocol, Sequence
@@ -925,8 +927,171 @@ def make_harrier_encoder(
     )
 
 
-ONNX_MAX_THREADS = 4
+ONNX_MAX_THREADS = 8  # hard ceiling; the effective default is capped by the process-available CPUs
 ONNX_MAX_BATCH = 32
+_IS_WINDOWS = os.name == "nt"
+_IS_LINUX = sys.platform.startswith("linux")
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_PROC_SELF_MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def _load_kernel32() -> Any:
+    """`kernel32` with pointer-sized `GetProcessAffinityMask` prototypes (DWORD_PTR = size_t)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.argtypes = ()
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetProcessAffinityMask.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+    )
+    k32.GetProcessAffinityMask.restype = wintypes.BOOL
+    return k32
+
+
+def _windows_affinity_count(kernel32: Any = None) -> int | None:
+    """CPUs in this process's Windows affinity mask; None when unavailable (call failure, zero mask, e.g.
+    a process spanning several processor groups)."""
+    import ctypes
+
+    try:
+        k32 = _load_kernel32() if kernel32 is None else kernel32
+        proc_mask, sys_mask = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        ok = k32.GetProcessAffinityMask(k32.GetCurrentProcess(), ctypes.byref(proc_mask), ctypes.byref(sys_mask))
+    except (OSError, AttributeError, TypeError, ValueError, ctypes.ArgumentError):
+        return None
+    n = int(proc_mask.value).bit_count()
+    return n if ok and n > 0 else None
+
+
+def _sched_affinity_count() -> int | None:
+    """CPUs in this process's POSIX affinity set (`os.sched_getaffinity(0)`); None when unavailable."""
+    getaff = getattr(os, "sched_getaffinity", None)
+    if getaff is None:
+        return None
+    try:
+        n = len(getaff(0))
+    except OSError:
+        return None
+    return n if n > 0 else None
+
+
+def _cgroup_mounts(mountinfo_path: Path) -> list[tuple[str, str, frozenset[str], Path]] | None:
+    """`(fstype, mount root, super options, mount point)` for every `cgroup` / `cgroup2` mount listed in a
+    `/proc/<pid>/mountinfo` file (octal escapes such as `\040` decoded); None when it cannot be read. Raw
+    non-UTF-8 bytes decode via `surrogateescape`, so one odd unrelated mount never discards the table."""
+    try:
+        text = mountinfo_path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+
+    def unescape(field: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+    out = []
+    for line in text.split("\n"):
+        f = line.rstrip("\r\n").split(" ")
+        try:
+            sep = f.index("-", 6)  # id parent dev root mount_point options [optional...] - fstype source super
+        except ValueError:
+            continue
+        if len(f) >= sep + 4 and f[sep + 1] in ("cgroup", "cgroup2"):
+            out.append((f[sep + 1], unescape(f[3]), frozenset(f[sep + 3].split(",")), Path(unescape(f[4]))))
+    return out
+
+
+def _cgroup_cpu_quota(
+    proc_cgroup: Path | None = None, root: Path | None = None, mountinfo_path: Path | None = None,
+) -> int | None:
+    """Tightest whole-CPU quota (`max(1, floor(quota / period))`) along THIS process's cgroup path: v2
+    `cpu.max` and v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us`, each read from the process's own cgroup up
+    to its mount point (a container's view may only expose the mount root). Mounts come from `mountinfo`
+    (`cgroup2`, and `cgroup` carrying the `cpu` controller); the process path is mapped relative to each
+    mount's root, so a subtree mount (root `/kubepods/pod1` at `/sys/fs/cgroup`) still finds the nested
+    quota. A subtree mount whose root is not a whole-component prefix of the process path is rejected (an
+    unrelated `/pod1` mount never lends its quota to `/pod10/ctr`). Only an unreadable `mountinfo` falls
+    back to the conventional layout under `root`. Non-UTF-8 bytes decode via `surrogateescape`. None = no
+    finite quota found. Paths default to `/proc/self/cgroup`, `/sys/fs/cgroup` and `/proc/self/mountinfo`."""
+    proc_cgroup = _PROC_SELF_CGROUP if proc_cgroup is None else proc_cgroup
+    root = _CGROUP_ROOT if root is None else root
+    mountinfo_path = _PROC_SELF_MOUNTINFO if mountinfo_path is None else mountinfo_path
+    try:
+        lines = proc_cgroup.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+    except OSError:
+        return None
+    mounts = _cgroup_mounts(mountinfo_path)
+    best: int | None = None
+
+    def take(quota: int, period: int) -> None:
+        nonlocal best
+        if quota > 0 and period > 0:
+            n = max(1, math.floor(quota / period))
+            best = n if best is None else min(best, n)
+
+    def bases(v2: bool, controllers: str) -> list[tuple[Path, str]]:  # (mount point, mount root)
+        if mounts is None:  # no mountinfo: the conventional layout under `root`
+            dirs = (root,) if v2 else (root / controllers, root / "cpu", root / "cpu,cpuacct")
+            return [(d, "/") for d in dict.fromkeys(dirs)]
+        if v2:
+            return [(mp, mr) for fs, mr, _, mp in mounts if fs == "cgroup2"]
+        return [(mp, mr) for fs, mr, opts, mp in mounts if fs == "cgroup" and "cpu" in opts]
+
+    def chain(base: Path, mount_root: str, rel: str) -> list[Path]:  # base/<rel under mount root>, ..., base
+        parts = [x for x in rel.split("/") if x and x not in (".", "..")]
+        head = [x for x in mount_root.split("/") if x and x not in (".", "..")]
+        if head and parts[:len(head)] != head:  # an unrelated subtree mount: never read its quota
+            return []
+        sub = parts[len(head):]
+        return [base.joinpath(*sub[:i]) for i in range(len(sub), -1, -1)]
+
+    for line in lines:
+        fields = line.rstrip("\r\n").split(":", 2)  # never strip(): cgroup names may end in whitespace
+        if len(fields) != 3:
+            continue
+        hier, controllers, rel = fields
+        if hier == "0" and controllers == "":  # cgroup v2 unified hierarchy
+            for base, mount_root in bases(True, controllers):
+                for d in chain(base, mount_root, rel):
+                    try:
+                        quota, period = (d / "cpu.max").read_text(encoding="utf-8").split()[:2]
+                        if quota != "max":
+                            take(int(quota), int(period))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        continue
+        elif "cpu" in controllers.split(","):  # cgroup v1 cpu controller
+            for base, mount_root in bases(False, controllers):
+                for d in chain(base, mount_root, rel):
+                    try:
+                        take(int((d / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip()),
+                             int((d / "cpu.cfs_period_us").read_text(encoding="utf-8").strip()))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        continue
+    return best
+
+
+def _available_cpu_count() -> int:
+    """CPUs this process may actually use: `os.process_cpu_count()` (else `os.cpu_count()`, also when the
+    affinity query underneath raises OSError), capped by the Windows affinity mask, the POSIX affinity set
+    and Linux cgroup CPU quotas; always >= 1."""
+    pcc = getattr(os, "process_cpu_count", None)
+    try:
+        n = pcc() if pcc is not None else None
+    except OSError:  # e.g. sched_getaffinity(0) refused: never abort encoder construction
+        n = None
+    n = n or os.cpu_count() or 1
+    caps = [_windows_affinity_count() if _IS_WINDOWS else None, _sched_affinity_count(),
+            _cgroup_cpu_quota() if _IS_LINUX else None]
+    for cap in caps:
+        if cap is not None:
+            n = min(n, cap)
+    return max(1, int(n))
+
+
+def default_onnx_threads() -> int:
+    """Default ONNX intra-op threads: `min(ONNX_MAX_THREADS, process-available CPUs)`."""
+    return min(ONNX_MAX_THREADS, _available_cpu_count())
 
 
 def _file_sha256(path: Path) -> str:
@@ -943,8 +1108,9 @@ class OnnxCpuEncoder:
     CLS pooling over a BERT-style export (rank-2 pre-pooled `[B, H]` or rank-3
     `last_hidden_state`), then either native width (`dim == native_dim`) or the legacy seeded QR
     projection (`dim < native_dim`, identical matrix to `LocalTransformerEncoder`), then L2 norm.
-    CPU safety: CPUExecutionProvider only, <= 4 intra-op threads, 1 inter-op thread, sequential
-    execution, no idle spinning; length-sorted mini-batches with exact input order restored.
+    CPU safety: CPUExecutionProvider only, <= ONNX_MAX_THREADS intra-op threads (capped by the
+    process-available CPUs, `default_onnx_threads()`), 1 inter-op thread, sequential execution, no idle
+    spinning; length-sorted mini-batches with exact input order restored.
 
     `model_id` is artifact-bound (ONNX + tokenizer SHA-256 and the full encoding recipe), so a
     different export, tokenizer, prefix or projection can never share an id; it serves only
@@ -966,7 +1132,7 @@ class OnnxCpuEncoder:
         query_prefix: str = BGE_QUERY_PREFIX,
         max_length: int = 512,
         batch_size: int = 16,
-        threads: int = ONNX_MAX_THREADS,
+        threads: int | None = None,
         projection_seed: int = QR_PROJECTION_SEED,
         slug: str | None = None,
     ) -> None:
@@ -989,7 +1155,8 @@ class OnnxCpuEncoder:
         self._query_prefix = query_prefix
         self._max_length = int(max_length)
         self._batch_size = min(max(1, int(batch_size)), ONNX_MAX_BATCH)
-        self._threads = min(max(1, int(threads)), ONNX_MAX_THREADS)
+        cap = default_onnx_threads()  # runtime-only: never part of `model_id`
+        self._threads = cap if threads is None else min(max(1, int(threads)), cap)
         self._seed = int(projection_seed)
         self._proj = qr_projection(native_dim, dim, self._seed) if dim != native_dim else None
         self._slug = slug or self._onnx_path.stem
@@ -1254,12 +1421,14 @@ def make_bge_onnx_encoder(
     dim: int = BGE_NATIVE_DIM,
     tokenizer_path: str | Path | None = None,
     batch_size: int = 16,
-    threads: int = ONNX_MAX_THREADS,
+    threads: int | None = None,
 ) -> OnnxCpuEncoder:
     """BGE-small ONNX CPU encoder (native 384-d by default; `dim` in 1..384 selects the legacy QR
     projection); tokenizer from `tokenizer_path`, a sibling `tokenizer.json`, or the cached bge-small
-    snapshot (fail-closed if none)."""
+    snapshot (fail-closed if none). `threads` (None = `default_onnx_threads()`) is clamped to that cap."""
     dim = validate_bge_dim(dim)
+    cap = default_onnx_threads()
+    threads = cap if threads is None else min(max(1, int(threads)), cap)
     onnx_p = Path(onnx_path)
     if tokenizer_path is None:
         sibling = onnx_p.parent / "tokenizer.json"

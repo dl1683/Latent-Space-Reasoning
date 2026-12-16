@@ -113,9 +113,11 @@ DESCRIPTION = (
     "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns ranked "
     "hash-pinned pointers first (source_id, line/byte span, sha256, epoch_id, data_version), followed "
     "by orientation and coverage notes. Open and verify cited spans yourself with bounded targeted "
-    "reads, not full-file reads. In Claude Code, when line_start/line_end are present, Read source_id "
-    "with offset=max(1, line_start-10) and limit=line_end-line_start+60 (one read per pointer; extend "
-    "once if a table, list, or clause continues); otherwise use the byte span with a byte-aware tool. "
+    "reads (for short files known to be <= 250 lines, a single full-file read is fine; avoid full-file "
+    "reads on longer files). When line_start/line_end are present, read source_id with a bounded "
+    "file-read tool (offset=max(1, line_start-10) and limit=line_end-line_start+60) or bounded shell line "
+    "slice (one read per pointer; extend once if a table, list, or clause continues); otherwise use the "
+    "byte span with a byte-aware tool. "
     "A pointer with a locator (pdf:page=N / docx:para=N) names extracted document text, not raw bytes: "
     "pdf:page=N is zero-based (pdf:page=0 is the first page); add 1 when selecting it in a 1-based PDF viewer. "
     "read that page or paragraph with a PDF/DOCX-aware tool (utf8_start/utf8_end index its extracted UTF-8 text). "
@@ -1045,11 +1047,11 @@ class OrientServer:
                         if not pin_sha or f"sha256:{pin_sha}" != disk_now:
                             stale = True
                             abort_reason = "unpersisted_pin" if not pin_sha else "pin_manifest_mismatch"
-                            del call
+                            call = None  # release the discarded result (never served)
                             break
                 if not stale:
                     break
-                del call
+                call = None
             adopted_before_abort = self._adopted_disk_token is not None
         finally:
             self._orient_lock.release()
@@ -1265,6 +1267,14 @@ class OrientServer:
                         [str(folder), int(total), int(in_k_by_dir.get(str(folder), 0))]
                         for folder, total in accepted_folders[:6]
                     ]
+                # Engine facts only, never on an empty snapshot (its fixed wire stays byte-identical):
+                # the engine-ordered unlisted siblings (late Tier-1 pointers excluded above), capped here
+                # only, and the raw engine warning tokens (never the ABSENCE_CLAUSE prose).
+                if n_units > 0:
+                    if unlisted:
+                        bl_payload["unlisted_siblings"] = unlisted[:6]
+                    if warnings:
+                        bl_payload["warnings"] = warnings
             if self.output_style == "free_form":
                 unique_srcs = list(dict.fromkeys(p["source_id"] for p in bl_pointers))
                 fact_bits = [f"{len(bl_pointers)} spans across {len(unique_srcs)} files in snapshot e{d['epoch_id']}.v{d['data_version']}"]
@@ -1433,7 +1443,8 @@ class OrientServer:
                             f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
                             "obs/edited_lines when edited), "
                             "safe-source query-term counts, bridge terms that also occur "
-                            "in unreturned sources, score-tail facts, and a brief factual summary."
+                            "in unreturned sources, score-tail facts, unlisted sibling paths and coverage warnings "
+                            "(when present), and a brief factual summary."
                         )
                     else:
                         returns_desc = (
@@ -1441,8 +1452,11 @@ class OrientServer:
                             f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
                             "obs/edited_lines when edited), "
                             "safe-source query-term counts, bridge terms that also occur "
-                            "in unreturned sources, and score-tail facts."
+                            "in unreturned sources, score-tail facts, and unlisted sibling paths and coverage "
+                            "warnings (when present)."
                         )
+                    if self.output_style != "pointers_only":
+                        returns_desc += " For short files with indexed_lines <= 250, a single full read avoids re-slicing."
                     returns_desc += line_note
                     # Arm-neutral: the same factual text for every built-in retrieval configuration.
                     desc = (

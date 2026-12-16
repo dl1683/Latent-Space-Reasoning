@@ -822,21 +822,28 @@ class CliMatrixTests(_Case):
                      (*onnx, "--fast-cpu", "--batch-size", "32"), (*onnx, "--fast-cpu", "--batch-size", "2"),
                      (*onnx, "--fast-cpu", "--dense-storage", "int8"), (*onnx, "--batch-size", "0"),
                      (*onnx, "--batch-size", "33"), ("--max-subspans", "0"), ("--max-bytes", "299"),
-                     (*onnx, "--salient")):
+                     (*onnx, "--salient"), (*onnx, "--fast-cpu", "--moments"), ("--moments", "--no-moments"),
+                     (*onnx, "--fast-cpu", "--moments", "--no-moments")):
             with self.subTest(fresh=argv):
                 self._rejects("maintain", self.corpus, "--index", fresh, *argv)
                 self.assertFalse(fresh.exists())
         # Existing-index rejections (before any scan).
         std = self.root / "std"
-        self._maintain(std, *onnx)  # standard ONNX index: 4 / 1024 / moments
+        self._maintain(std, *onnx, "--max-subspans", "4", "--moments")  # the legacy ONNX structure, opted into
         self.assertEqual([self._meta(std)[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [4, 1024, True])
         for idx, argv in ((fast, ()), (fast, ("--encoder", "hashing")), (std, ()), (std, (*onnx, "--fast-cpu")),
                           (std, (*onnx, "--max-subspans", "1")), (std, (*onnx, "--max-bytes", "2048")),
                           (std, (*onnx, "--no-moments")), (fast, (*onnx, "--max-subspans", "4")),
-                          (fast, (*onnx, "--max-bytes", "2048"))):
+                          (fast, (*onnx, "--max-bytes", "2048")), (fast, (*onnx, "--moments")),
+                          (fast, (*onnx, "--fast-cpu", "--moments")), (std, (*onnx, "--moments", "--no-moments"))):
             with self.subTest(existing=idx.name, argv=argv):
                 self._rejects("maintain", self.corpus, "--index", idx, *argv)
-        self._maintain(std, *onnx, "--max-subspans", "4", "--max-bytes", "1024")  # matching explicit: accepted
+        self.assertIn("enable_moments=False", self._rejects("maintain", self.corpus, "--index", fast, *onnx,
+                                                            "--moments"))
+        # Matching explicit values are accepted; an omitted moments flag inherits the persisted True.
+        self._maintain(std, *onnx, "--max-subspans", "4", "--max-bytes", "1024", "--moments")
+        self._maintain(std, *onnx)
+        self.assertEqual([self._meta(std)[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [4, 1024, True])
         self.assertIn("fail-closed", self._rejects("maintain", self.corpus, "--index", fast, *onnx, "--fast-cpu",
                                                    "--batch-size", "32"))
         # Omitted structure inherits the persisted fast settings; a runtime batch size above 1 runs, but

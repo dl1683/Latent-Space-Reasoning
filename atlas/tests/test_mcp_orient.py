@@ -2008,6 +2008,14 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertIn("atlas_orient again", listed(OrientServer(atlas)))
         self.assertIn("offset=max(1, line_start-10) and limit=line_end-line_start+60", listed(OrientServer(atlas)))
         self.assertIn("pdf:page=N is zero-based (pdf:page=0 is the first page)", listed(OrientServer(atlas)))
+        full_desc = listed(OrientServer(atlas))  # harness-agnostic, short-file full reads qualified
+        self.assertIn("When line_start/line_end are present, read source_id with a bounded file-read tool "
+                      "(offset=max(1, line_start-10) and limit=line_end-line_start+60) or bounded shell line slice "
+                      "(one read per pointer; extend once if a table, list, or clause continues); otherwise use the "
+                      "byte span with a byte-aware tool.", full_desc)
+        self.assertIn("for short files known to be <= 250 lines, a single full-file read is fine", full_desc)
+        self.assertNotIn("In Claude Code", full_desc)
+        self.assertTrue(full_desc.endswith(mcp_orient.SUBQUERIES_HINT))
 
 
     def test_compact_payload_shrinks_and_preserves_custody(self) -> None:
@@ -3391,9 +3399,15 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         self.assertEqual(sc["snapshot"]["n_sources"], 3)
         self.assertTrue(sc["snapshot"]["top_k_only"])
         self.assertFalse(sc["snapshot"]["live_disk"])
-        self.assertNotIn("warnings", sc)
+        self.assertNotIn("warnings", sc)  # the engine raised none on this query
         self.assertNotIn("check unlisted", txt)
         self.assertEqual(len(sc["pointers"]), 1)
+        self.assertEqual(sc["pointers"][0]["source_id"], "notes/general_a.md")
+        self.assertEqual(sc["unlisted_siblings"],  # engine order; the listed pointer excluded
+                         ["notes/general_b.md", "policies/DIFFUSION_SPEND_POLICY_DECISION.md"])
+        for needed in ("unlisted sibling paths and coverage warnings (when present)",
+                       "For short files with indexed_lines <= 250, a single full read avoids re-slicing."):
+            self.assertIn(needed, desc)
         self.assertNotIn("span_bytes", sc["pointers"][0])
         self.assertIn("indexed_lines", sc["pointers"][0])
         self.assertIn("query_terms", sc)
@@ -3418,6 +3432,9 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         self.assertNotIn("orientation_text", _bl(out_po))
         self.assertNotIn("subqueries_applied", _bl(out_po))
         self.assertEqual(set(_bl(out_po)), {"pointers", "snapshot"})
+        po_desc = srv_po.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"][0]["description"]
+        for absent in ("unlisted sibling", "coverage warnings", "indexed_lines <= 250", "raw files"):
+            self.assertNotIn(absent, po_desc)
 
     def test_lean_mcp_span_wording_follows_public_derived_containers_only(self) -> None:
         """Raw line/byte wording always; PDF/DOCX locator/UTF-8 wording ONLY when a PUBLIC derived container is
@@ -4205,6 +4222,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
             payload["query_terms"] = {"ledger": [1, 1], "retention": [1, 1], "cobalt": [2, 2]}
         payload["score_tail"] = [0.032787, 0.032258, 0.015873, 2] if hit else [0.016393, 0.016129, 0.015873, 3]
         payload["dirs"] = [["notes", 2, 1], ["docs", 1, 1]]
+        payload["unlisted_siblings"] = ["notes/other.md"]  # engine fact; no engine warnings on either query
         if style == "free_form":
             payload["orientation_text"] = "2 spans across 2 files in snapshot e1.v1."
         return payload
@@ -4251,6 +4269,110 @@ class V3dChannelAndContractTests(unittest.TestCase):
                     empty["orientation_text"] = "0 spans across 0 files in snapshot e1.v2."
                 out = server.call_orient({"query": "WithdrawThis9", "k": 2})
                 self.assertEqual(out["content"][0]["text"], _wire(empty))
+
+    # ---- Lean wire: engine unlisted_siblings / raw warnings (never on an empty snapshot or pointers_only) ----
+
+    @staticmethod
+    def _forged(atlas: Atlas, style: str, **overrides) -> tuple[OrientServer, OrientServer, OrientServer]:
+        """(lean text-only, lean structured opt-in, legacy full) servers over a backend whose result dict
+        carries `overrides` (a callable receives the real result)."""
+
+        class Forging(AtlasBackend):
+            def orient(self, query, **kwargs):
+                res, receipt = super().orient(query, **kwargs)
+                return _proxy_result(res, **{k: v(res) if callable(v) else v for k, v in overrides.items()}), receipt
+
+        backend = Forging(atlas, evidence_set=True, hybrid_bm25=True)
+        return (OrientServer(atlas, backend=backend, lean_mcp=True, output_style=style),
+                OrientServer(atlas, backend=backend, lean_mcp=True, output_style=style,
+                             include_structured_content=True),
+                OrientServer(atlas, backend=backend))
+
+    def test_lean_unlisted_siblings_capped_engine_ordered_late_pointers_excluded(self) -> None:
+        atlas = self._atlas()
+        call = {"query": "cobalt retention ledger", "k": 2}
+        sibs = [f"notes/s{i}.md" for i in range(9)]
+        for style in ("compact_facts", "free_form"):
+            with self.subTest(style=style):
+                # A Tier-1 adapter may append a pointer late: its source never reads as unlisted.
+                lean, opt_in, legacy = self._forged(atlas, style,
+                                                    unlisted_siblings=lambda res: [res.pointers[0].source_id, *sibs])
+                out = lean.call_orient(call)
+                self.assertEqual(_bl(out)["unlisted_siblings"], sibs[:6])
+                both = opt_in.call_orient(call)
+                self.assertEqual(both["content"], out["content"])
+                self.assertEqual(both["structuredContent"], _bl(out))
+                self.assertEqual(legacy.call_orient(call)["structuredContent"]["unlisted_siblings"], sibs)  # uncapped
+                self.assertNotIn("unlisted_siblings", _bl(self._forged(atlas, style, unlisted_siblings=[])[0]
+                                                         .call_orient(call)))
+        po = self._forged(atlas, "pointers_only", unlisted_siblings=sibs, warnings=["UNCOVERED_FACET"])[0]
+        self.assertEqual(set(_bl(po.call_orient(call))), {"pointers", "snapshot"})
+
+    def test_lean_warnings_are_raw_engine_tokens_on_a_live_snapshot_only(self) -> None:
+        atlas = self._atlas()
+        call = {"query": "cobalt retention ledger", "k": 2}
+        toks = ["UNCOVERED_FACET", "PARTIAL_FRONTIER"]
+        for style in ("compact_facts", "free_form"):
+            with self.subTest(style=style):
+                lean, opt_in, legacy = self._forged(atlas, style, warnings=toks)
+                out = lean.call_orient(call)
+                text = out["content"][0]["text"]
+                self.assertEqual(_bl(out)["warnings"], toks)
+                self.assertNotIn(mcp_orient.ABSENCE_CLAUSE, text)
+                self.assertNotIn("NOT exhaustive", text)
+                self.assertEqual(opt_in.call_orient(call)["structuredContent"], _bl(out))
+                self.assertEqual(legacy.call_orient(call)["structuredContent"]["warnings"][-1],
+                                 mcp_orient.ABSENCE_CLAUSE)  # the legacy wire keeps its prose
+                self.assertNotIn("warnings", _bl(self._forged(atlas, style, warnings=[])[0].call_orient(call)))
+        # n_units == 0: the engine does warn, yet the lean wire stays the fixed empty contract.
+        empty = self._atlas({"docs/x.txt": b"WithdrawThis9 unique evidence.\n"})
+        empty.maintain(withdraw_sources=["docs/x.txt"])
+        call_e = {"query": "WithdrawThis9", "k": 2}
+        kw = dict(evidence_set=True, hybrid_bm25=True)
+        legacy_w = OrientServer(empty, **kw).call_orient(call_e)["structuredContent"]["warnings"]
+        self.assertTrue(set(legacy_w) - {mcp_orient.ABSENCE_CLAUSE}, legacy_w)  # premise: raw engine tokens exist
+        for style in _V3D_STYLES:
+            with self.subTest(style=style, empty=True):
+                sc = _bl(OrientServer(empty, lean_mcp=True, output_style=style, **kw).call_orient(call_e))
+                self.assertEqual(sc["snapshot"]["n_units"], 0)
+                self.assertNotIn("warnings", sc)
+                self.assertNotIn("unlisted_siblings", sc)
+
+    def test_lean_unlisted_siblings_never_leak_secret_or_withdrawn_paths(self) -> None:
+        from atlas import engine as engine_mod
+        from atlas.chunk import is_secret_path_v3
+
+        visible = [f"vault/note_{i}.md" for i in range(8)]
+        # Both rules withhold the first two; each of the last two is caught by ONE lineage's rule only
+        # (sorted ahead of the notes so the version-only rule would surface it as a sibling).
+        v3_only, v2_only = "vault/zz_ab3d4ef6ghij.md", "vault/\u0130sk_live_abcdef123456.md"
+        secret = ("vault/sk_live_abc123.txt", "vault/ghp_1234567890abcdef.env", v3_only, v2_only)
+        frags = ("sk_live_abc123", "ghp_1234567890abcdef", "ab3d4ef6ghij", "sk_live_abcdef123456")
+        self.assertEqual([s for s in secret[:2] if not is_secret_path_v3(s)], [])
+        self.assertEqual([is_secret_path_v3(v3_only), engine_mod._secret_like_path(v3_only, version=2)], [True, False])
+        self.assertEqual([is_secret_path_v3(v2_only), engine_mod._secret_like_path(v2_only, version=2)], [False, True])
+        sources = [(sid, f"quokka ledger vault routing marker{i}\n".encode())
+                   for i, sid in enumerate((*visible, *secret))]
+        sources += [(f"misc/f{i}.md", f"filler topic{i} orchard pruning\n".encode()) for i in range(4)]
+        enc = HashingEncoder(dim=64)
+        gone = visible[-1]
+        for tv in (1, 2, 3):  # cross-version custody: a v1/v2 pin withholds the same paths as a v3 pin
+            atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=tv), enc)
+            atlas.maintain(withdraw_sources=[gone])
+            for style in ("compact_facts", "free_form"):
+                with self.subTest(tokenizer_version=tv, style=style):
+                    server = OrientServer(atlas, lean_mcp=True, output_style=style, include_structured_content=True,
+                                          evidence_set=True, hybrid_bm25=True)
+                    out = server.call_orient({"query": "quokka ledger vault routing", "k": 1})
+                    sc = out["structuredContent"]
+                    self.assertEqual(sc, json.loads(out["content"][0]["text"]))  # channel parity
+                    self.assertTrue(sc.get("unlisted_siblings"), sc)
+                    self.assertLessEqual(len(sc["unlisted_siblings"]), 6)
+                    live_public = {*visible[:-1], *(sid for sid, _ in sources if sid.startswith("misc/"))}
+                    self.assertTrue(set(sc["unlisted_siblings"]) <= live_public, sc["unlisted_siblings"])
+                    wire = json.dumps(out, ensure_ascii=False)
+                    self.assertEqual([f for f in frags if f in wire], [])
+                    self.assertNotIn(gone, wire)
 
     def test_v3d_text_only_default_opt_in_and_legacy_guard(self) -> None:
         atlas = self._atlas()

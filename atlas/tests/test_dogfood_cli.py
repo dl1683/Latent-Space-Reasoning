@@ -19,6 +19,7 @@ from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
 from atlas import chunk as chunk_mod
 from atlas import cli as cli_mod
 from atlas import shell as shell_mod
+from atlas import snapshot as snap_mod
 from atlas.cli import main as cli_main
 from atlas.engine import signature_clue
 from atlas.salient import SalientBank
@@ -357,6 +358,95 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("large.md", dict(result.sources))
             self.assertEqual((rep["sources_seen"], rep["sources_unchanged"],
                               rep["sources_added_or_edited"], rep["saved"]), (2, 2, 0, False))
+
+    def test_fresh_maintain_defaults_moments_flags_and_bounded_rrf_parity(self) -> None:
+        keys = ("max_subspans", "max_bytes", "enable_moments")
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, plain, legacy = Path(tmp) / "corpus", Path(tmp) / "plain", Path(tmp) / "legacy"
+            sources = _code_corpus(12) + [("long.txt", _lines_text(150)), ("docs/ledger.md", (
+                "Vault quota ledger refund policy and reconciliation notes. " * 30 + "\n").encode())]
+            _write(corpus, sources)
+
+            def meta(idx: Path) -> list:
+                m = json.loads((idx / "manifest.json").read_text(encoding="utf-8"))
+                return [m[k] for k in keys]
+
+            real_units, seen = HashingEncoder.encode_units, []
+
+            def spy(enc, texts, *, max_subspans=4):
+                seen.append(max_subspans)
+                return real_units(enc, texts, max_subspans=max_subspans)
+
+            with mock.patch.object(HashingEncoder, "encode_units", spy):
+                _cli("maintain", str(corpus), "--index", str(plain), "--encoder", "hashing")
+                plain_calls = set(seen)
+                seen.clear()
+                _cli("maintain", str(corpus), "--index", str(legacy), "--encoder", "hashing",
+                     "--max-subspans", "4", "--moments")
+            # Premise: the two builds really differ (no sub-span encodes on the fresh default).
+            self.assertEqual((plain_calls, set(seen)), ({1}, {4}))
+            self.assertEqual(meta(plain), [1, 1024, False])  # fresh CLI default: no sub-spans, no moments
+            self.assertEqual(meta(legacy), [4, 1024, True])  # the former default stays one flag pair away
+            self.assertTrue(AtlasSnapshot.load(legacy).enable_moments)
+            # Existing indexes inherit their persisted structure; a mismatching explicit flag fails pre-scan.
+            _cli("maintain", str(corpus), "--index", str(plain))
+            _cli("maintain", str(corpus), "--index", str(legacy))
+            _cli("maintain", str(corpus), "--index", str(plain), "--no-moments")
+            self.assertEqual((meta(plain), meta(legacy)), ([1, 1024, False], [4, 1024, True]))
+            for idx, argv in ((plain, ("--moments",)), (legacy, ("--no-moments",)), (plain, ("--max-subspans", "4")),
+                              (plain, ("--moments", "--no-moments")), (Path(tmp) / "never", ("--moments", "--no-moments"))):
+                with self.subTest(idx=idx.name, argv=argv), contextlib.redirect_stderr(io.StringIO()), \
+                        mock.patch.object(cli_mod, "_scan_corpus", side_effect=AssertionError("scanned")), \
+                        self.assertRaises(SystemExit):
+                    cli_main(["maintain", str(corpus), "--index", str(idx), *argv])
+            self.assertFalse((Path(tmp) / "never").exists())
+            # bounded_rrf retrieval parity: [1, False] and [4, True] serve identical pointers and scores.
+            for q in ("vault quota ledger", "zephyrlink route", "line 120 alpha", "json payload_3 handler"):
+                with self.subTest(query=q):
+                    a, b = (_cli("orient", q, "--index", str(i), "--bounded-rrf", "--k", "5", "--json")
+                            for i in (plain, legacy))
+                    self.assertTrue(a["pointers"])
+                    self.assertEqual((a["pointers"], a["pointer_scores"]), (b["pointers"], b["pointer_scores"]))
+            # Legacy default retrieval: exactly the library build with the former defaults (sorted scan order).
+            enc, differs = HashingEncoder(dim=256), []
+            ref, fresh_ref = (Atlas(AtlasSnapshot.build_from_sources(sorted(sources), enc, max_subspans=n,
+                                                                     enable_moments=m), enc)
+                              for n, m in ((4, True), (1, False)))
+            for q in ("vault quota ledger", "zephyrlink route", "line 120 alpha"):
+                with self.subTest(legacy_query=q):
+                    got = _cli("orient", q, "--index", str(legacy), "--json")
+                    want, fresh = (r.orient(q, k=10, sig_2hop=False, hop2_quota=3, max_per_source=2).to_dict()
+                                   for r in (ref, fresh_ref))
+                    got, want, fresh = ((d["pointers"], d["pointer_scores"]) for d in (got, want, fresh))
+                    self.assertTrue(got[0])
+                    self.assertEqual(got, want)
+                    differs.append(want != fresh)
+            self.assertTrue(any(differs))  # premise: the reference really pins the legacy structure
+
+    def test_maintain_settings_moments_resolution_and_legacy_namespace(self) -> None:
+        settings = cli_mod._maintain_settings
+        fresh = settings(SimpleNamespace(), None)
+        self.assertEqual([fresh[k] for k in ("max_subspans", "max_bytes", "enable_moments")], [1, 1024, False])
+        self.assertTrue(settings(SimpleNamespace(moments=True), None)["enable_moments"])
+        self.assertFalse(settings(SimpleNamespace(no_moments=True), None)["enable_moments"])  # pre-flag callers
+        self.assertEqual(settings(SimpleNamespace(max_subspans=3), None)["max_subspans"], 3)
+        # Library defaults are untouched: a legacy manifest without explicit keys inherits 4 / moments on.
+        chunk_defaults = snap_mod._CHUNK_CONFIG_DEFAULTS
+        self.assertEqual(chunk_defaults["max_subspans"], 4)
+        legacy = settings(SimpleNamespace(), {"dim": 64})
+        self.assertEqual([legacy[k] for k in ("max_subspans", "max_bytes", "enable_moments")],
+                         [4, chunk_defaults["max_bytes"], True])
+        self.assertTrue(settings(SimpleNamespace(moments=True), {"dim": 64})["enable_moments"])
+        for args, meta, needle in (
+            (SimpleNamespace(no_moments=True), {"dim": 64}, "--no-moments"),
+            (SimpleNamespace(moments=False), {"dim": 64, "enable_moments": True}, "enable_moments=True"),
+            (SimpleNamespace(moments=True), {"dim": 64, "enable_moments": False}, "--moments"),
+            (SimpleNamespace(fast_cpu=True, moments=True, onnx_model=Path("m.onnx")), None, "--moments"),
+        ):
+            with self.subTest(args=args, meta=meta), self.assertRaises(SystemExit) as cm:
+                settings(args, meta)
+            self.assertIn(needle, str(cm.exception.code))
+            self.assertIn("fail-closed", str(cm.exception.code))
 
     def test_maintain_then_orient_without_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
