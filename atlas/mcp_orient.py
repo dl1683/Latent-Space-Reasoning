@@ -56,14 +56,38 @@ _RECEIPT_FIELDS = {
     "epoch_id": {"type": "integer", "minimum": 0},
     "data_version": {"type": "integer", "minimum": 0},
 }
+# A DERIVED receipt (PDF / DOCX unit): the exact derived identity, never raw offsets.
+_LOCATOR_PATTERN = r"^(pdf:page|docx:para)=(0|[1-9][0-9]*)$"
+_DERIVED_RECEIPT_FIELDS = {
+    "source_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
+    "file_sha256": _DIGEST,
+    "extractor_spec_sha256": _DIGEST,
+    "locator": {"type": "string", "pattern": _LOCATOR_PATTERN},
+    "utf8_start": {"type": "integer", "minimum": 0},
+    "utf8_end": {"type": "integer", "minimum": 1},
+    "derived_span_sha256": _DIGEST,
+    "epoch_id": {"type": "integer", "minimum": 0},
+    "data_version": {"type": "integer", "minimum": 0},
+}
+_DERIVED_OPTIONAL = {"unit_id": {"type": "integer", "minimum": 0}, "kind": {"type": "string", "enum": ["derived"]}}
+_DERIVED_ONLY_KEYS = frozenset(_DERIVED_RECEIPT_FIELDS) - {"source_id", "epoch_id", "data_version"}
 _IMPACT_PROPERTIES = {
     "opened": {
         "type": ["array", "null"], "maxItems": 16,
+        # ONE closed object over the union of both variants' fields; `oneOf` picks the variant by its
+        # required set and forbids the other variant's exclusive fields (no mixed receipts).
         "items": {
-            "type": "object", "additionalProperties": False, "required": list(_RECEIPT_FIELDS),
+            "type": "object", "additionalProperties": False,
             "properties": {
                 **_RECEIPT_FIELDS, "chunk_sha256s": {"type": "array", "minItems": 1, "items": _DIGEST},
+                **_DERIVED_RECEIPT_FIELDS, **_DERIVED_OPTIONAL,
             },
+            "oneOf": [
+                {"required": list(_RECEIPT_FIELDS),
+                 "not": {"anyOf": [{"required": [k]} for k in sorted(_DERIVED_ONLY_KEYS | {"kind", "unit_id"})]}},
+                {"required": list(_DERIVED_RECEIPT_FIELDS),
+                 "not": {"anyOf": [{"required": [k]} for k in ("byte_end", "byte_start", "chunk_sha256s", "sha256")]}},
+            ],
         },
     },
     "follow_id": {"type": ["string", "integer", "null"], "minLength": 1, "minimum": 0},
@@ -92,6 +116,8 @@ DESCRIPTION = (
     "reads, not full-file reads. In Claude Code, when line_start/line_end are present, Read source_id "
     "with offset=max(1, line_start-10) and limit=line_end-line_start+60 (one read per pointer; extend "
     "once if a table, list, or clause continues); otherwise use the byte span with a byte-aware tool. "
+    "A pointer with a locator (pdf:page=N / docx:para=N) names extracted document text, not raw bytes: "
+    "read that page or paragraph with a PDF/DOCX-aware tool (utf8_start/utf8_end index its extracted UTF-8 text). "
     "Preserve pointer order and roles, call atlas_orient again with new terms from "
     "opened files, and reserve Grep for facets not covered by the returned pointers and notes."
     " additional_sources (when present) are lower-ranked, unverified candidate paths without spans: "
@@ -163,6 +189,51 @@ def _supports_impact_orient(backend: Any) -> bool:
     return getattr(backend, "supports_impact_orient", False) is True
 
 
+def _derived_receipt(item: dict[str, Any], invalid: Exception) -> dict[str, Any]:
+    """A strictly validated derived receipt copy (exact key set, no raw field mixed in)."""
+    keys = item.keys()
+    if (not _DERIVED_RECEIPT_FIELDS.keys() <= keys or keys - _DERIVED_RECEIPT_FIELDS.keys() - _DERIVED_OPTIONAL.keys()
+            or item.get("kind", "derived") != "derived"):
+        raise invalid
+    r = item.copy()
+    if not isinstance(r["source_id"], str) or not r["source_id"].strip():
+        raise invalid
+    for field in ("utf8_start", "utf8_end", "epoch_id", "data_version", *(("unit_id",) if "unit_id" in r else ())):
+        r[field] = _json_integer(r[field])
+        if type(r[field]) is not int or r[field] < 0:
+            raise invalid
+    if (r["utf8_end"] <= r["utf8_start"] or not isinstance(r["locator"], str)
+            or not re.fullmatch(_LOCATOR_PATTERN, r["locator"])
+            or any(not isinstance(r[h], str) or not re.fullmatch(_DIGEST["pattern"], r[h])
+                   for h in ("file_sha256", "extractor_spec_sha256", "derived_span_sha256"))):
+        raise invalid
+    return r
+
+
+def _is_derived(p: dict[str, Any]) -> bool:
+    return "locator" in p
+
+
+def _custody_fields(p: dict[str, Any]) -> dict[str, Any]:
+    """The receipt-grade custody fields of one serialized pointer: raw or derived, never mixed."""
+    if _is_derived(p):
+        return {k: p[k] for k in _DERIVED_RECEIPT_FIELDS}
+    return {k: p[k] for k in _RECEIPT_FIELDS}
+
+
+def _location(source: str, p: dict[str, Any], *, line_sep: str = ":L", line_mid: str = "-L") -> str:
+    """Human location: `[pdf:page=N]` / `[docx:para=N]` + UTF-8 span for derived, lines or bytes for raw."""
+    if _is_derived(p):
+        return f"{source} [{p['locator']}] utf8=[{p['utf8_start']}:{p['utf8_end']}]"
+    if "line_start" in p:
+        return f"{source}{line_sep}{p['line_start']}{line_mid}{p['line_end']}"
+    return f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
+
+
+def _span_digest(p: dict[str, Any]) -> str:
+    return p["derived_span_sha256"] if _is_derived(p) else p["sha256"]
+
+
 def _impact_kwargs(opened: Any, follow_id: Any) -> dict[str, Any]:
     if opened is None and follow_id is None:
         return {}
@@ -171,6 +242,9 @@ def _impact_kwargs(opened: Any, follow_id: Any) -> dict[str, Any]:
         raise invalid
     receipts = []
     for item in opened:
+        if isinstance(item, dict) and (item.keys() & _DERIVED_ONLY_KEYS or item.get("kind") == "derived"):
+            receipts.append(_derived_receipt(item, invalid))
+            continue
         if (not isinstance(item, dict) or not _RECEIPT_FIELDS.keys() <= item.keys()
                 or item.keys() - _RECEIPT_FIELDS.keys() - {"chunk_sha256s"}):
             raise invalid
@@ -191,7 +265,9 @@ def _impact_kwargs(opened: Any, follow_id: Any) -> dict[str, Any]:
     if follow_id is not None:
         follow_id = _json_integer(follow_id)
         if isinstance(follow_id, str):
-            if not follow_id.strip() or sum(follow_id in (r["sha256"], r["source_id"]) for r in receipts) != 1:
+            if not follow_id.strip() or sum(
+                follow_id in (r.get("sha256", r.get("derived_span_sha256")), r["source_id"]) for r in receipts
+            ) != 1:
                 raise invalid
         elif type(follow_id) is not int or not 0 <= follow_id < len(receipts):
             raise invalid
@@ -1094,14 +1170,7 @@ class OrientServer:
             wire_lane_free = getattr(self.backend, "fusion_mode", "rrf") in ("tail_lift", "bounded_rrf")
             bl_pointers = []
             for idx_p, p in enumerate(pointers):
-                item: dict[str, Any] = {
-                    "source_id": p["source_id"],
-                    "byte_start": p["byte_start"],
-                    "byte_end": p["byte_end"],
-                    "sha256": p["sha256"],
-                    "epoch_id": p["epoch_id"],
-                    "data_version": p["data_version"],
-                }
+                item: dict[str, Any] = _custody_fields(p)
                 if "line_start" in p:
                     item["line_start"], item["line_end"] = p["line_start"], p["line_end"]
                 if self.output_style != "pointers_only":
@@ -1210,7 +1279,7 @@ class OrientServer:
         if self.compact:
             compact_pointers = []
             for p in pointers:
-                item = {key: p[key] for key in (
+                item = {"unit_id": p["unit_id"], **_custody_fields(p)} if _is_derived(p) else {key: p[key] for key in (
                     "unit_id", "source_id", "source_version", "byte_start", "byte_end",
                     "sha256", "epoch_id", "data_version",
                 )}
@@ -1233,12 +1302,8 @@ class OrientServer:
         lines = []
         if self.compact:
             for i, p in enumerate(pointers, start=1):
-                source = _shown(p["source_id"])
-                if "line_start" in p:
-                    location = f"{source}:L{p['line_start']}-L{p['line_end']}"
-                else:
-                    location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
-                line = f"[{i}] {location} sha={p['sha256'][:12]}..."
+                location = _location(_shown(p["source_id"]), p)
+                line = f"[{i}] {location} sha={_span_digest(p)[:12]}..."
                 siblings = p.get("sibling_sources") or []
                 if siblings:
                     line += f" (sibs: {', '.join(_shown(s) for s in siblings[:3])})"
@@ -1249,14 +1314,10 @@ class OrientServer:
                 lines.append(ABSENCE_CLAUSE)
         else:
             for i, (p, role, sc) in enumerate(zip(pointers, d["pointer_roles"], d["pointer_scores"])):
-                source = _shown(p["source_id"])
-                if "line_start" in p:
-                    location = f"{source}:{p['line_start']}-{p['line_end']}"
-                    custody = f" bytes=[{p['byte_start']}:{p['byte_end']}]"
-                else:
-                    location = f"{source}:bytes=[{p['byte_start']}:{p['byte_end']}]"
-                    custody = ""
-                line = f"[{role}] {sc:.3f} {location}{custody} sha256={p['sha256']}"
+                location = _location(_shown(p["source_id"]), p, line_sep=":", line_mid="-")
+                custody = (f" bytes=[{p['byte_start']}:{p['byte_end']}]"
+                           if not _is_derived(p) and "line_start" in p else "")
+                line = f"[{role}] {sc:.3f} {location}{custody} sha256={_span_digest(p)}"
                 if i < len(terms) and terms[i]:
                     line += f" terms=[{', '.join(terms[i])}]"
                 if i < len(dups) and dups[i]:
@@ -1681,8 +1742,16 @@ def snapshot_content_digest(snap: Any) -> str:
     whiten_w0 = getattr(snap, "whiten_w0", None)
     if whiten_w0 is not None:
         h.update(whiten_w0.tobytes())
-    for uid in sorted(int(u) for u in snap.active_ids):
-        p = snap._pointer_at(uid)
+    items = [(uid, snap._pointer_at(uid)) for uid in sorted(int(u) for u in snap.active_ids)]
+    if any(getattr(p, "kind", "raw") == "derived" for _uid, p in items):
+        # Generations serving derived (PDF / DOCX) units: versioned canonical identity of EVERY pointer
+        # (raw and derived), never raw byte offsets for a derived span. Raw-only stays legacy below.
+        from .snapshot import CANONICAL_PIN_DIGEST_TAG, update_canonical_pointer_digest  # lazy: stdlib-only import
+
+        h.update(f"pointers-{CANONICAL_PIN_DIGEST_TAG}\n".encode("ascii"))
+        update_canonical_pointer_digest(h, items, snap.source_census)
+        return h.hexdigest()
+    for uid, p in items:
         h.update(f"{uid}:{p.source_id}:{p.byte_start}:{p.byte_end}:{p.sha256}\n".encode("utf-8"))
     return h.hexdigest()
 

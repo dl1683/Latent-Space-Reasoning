@@ -2,9 +2,11 @@
 
 Commands:
   python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto] [--deep --kv-model <snap>]
+      [--[no-]containers]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
       [--evidence-set [--fusion-mode tail_lift] [--hybrid-bm25 | --bm25-only] [--dedup-revisions] [--max-per-source N]]
-  python -m atlas maintain <atlas_dir>  [--add <path>...] [--withdraw <source_id>...] [--enrich] [--rotate]
+  python -m atlas maintain <atlas_dir>  [--add <path>...] [--sync <dir>] [--withdraw <source_id>...] [--enrich] [--rotate]
+      [--[no-]containers]
   python -m atlas info     <atlas_dir>  [--deep]
 
 Tier 1 (optional persistent KV checkpoints) lives in `--kv-dir` (default: the bank recorded in
@@ -13,6 +15,11 @@ Qwen3 snapshot directory. `maintain` (and an in-place `build`) always reopens th
 from its HEAD (no model weights) and revokes retired units before the new Tier-0 head is
 published; with `--kv-model` it also encodes the new units. Tier-1 receipts appear in the JSON
 output only when a Tier-1 flag is passed.
+
+`.pdf` / `.docx` files are indexed as derived container sources (extracted text, pointers carry
+`locator` + `utf8_start/utf8_end` + `derived_span_sha256`) when the container policy is on: a fresh
+`build` defaults to on (off with Tier-1, which has no derived ingestion); `maintain` inherits the
+index's persisted policy; `--containers` / `--no-containers` override it.
 """
 from __future__ import annotations
 
@@ -27,7 +34,9 @@ import re
 import sys
 from typing import Any
 
-from .chunk import _canonical_compare_str, _is_link_or_junction, scan_directory_sources, unique_sources
+from .chunk import (
+    _canonical_compare_str, _is_link_or_junction, container_kind, scan_directory_sources, unique_sources,
+)
 from .embed import (
     Encoder,
     HashingEncoder,
@@ -41,12 +50,13 @@ from .embed import (
     validate_bge_dim,
     validate_encoder_for_snapshot,
 )
-from .engine import Atlas, revoke_tier1, sync_tier1
+from .engine import Atlas, reject_derived_tier1, revoke_tier1, sync_tier1
+from .extract import MAX_CONTAINER_BYTES, ExtractorUnavailableError
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
 from .snapshot import (
-    _ABSENT_MANIFEST_TOKEN, DENSE_STORAGE_MODES, FORMAT_V4, AtlasSnapshot, SnapshotConflict, _disk_key,
-    _manifest_token_from_bytes,
-    _read_manifest_bytes, _save_lock,
+    _ABSENT_MANIFEST_TOKEN, _INT8_FORMATS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
+    _active_extractor_spec, _disk_key, _manifest_token_from_bytes, _read_manifest_bytes, _save_lock,
+    source_unchanged,
 )
 
 # Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
@@ -209,8 +219,8 @@ def default_build_dim(encoder_name: str) -> int:
 
 
 def manifest_dense_storage(meta: Mapping[str, Any] | None) -> str:
-    """Dense storage a parsed manifest pins ("int8" for FORMAT_V4, else "fp32")."""
-    return "int8" if isinstance(meta, Mapping) and meta.get("format") == FORMAT_V4 else "fp32"
+    """Dense storage a parsed manifest pins ("int8" for the INT8 formats, raw or derived; else "fp32")."""
+    return "int8" if isinstance(meta, Mapping) and meta.get("format") in _INT8_FORMATS else "fp32"
 
 
 def _infer_encoder_from_manifest(
@@ -281,15 +291,38 @@ def _manifest_bytes_token(atlas_dir: Path) -> str | None:
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def _census_skip_sha256(meta: Mapping[str, Any]) -> dict[str, str]:
+def _census_skip_sha256(meta: Mapping[str, Any], include_containers: bool = False) -> dict[str, str]:
     """source_id -> full-file sha256 for census entries (active-only) that record a 64-hex
-    `content_sha256` and a non-empty `byte_len`; legacy manifests yield {} (no skipping)."""
+    `content_sha256` and a non-empty `byte_len`; legacy manifests yield {} (no skipping).
+
+    Only entries whose variant this sync would stage IDENTICALLY may skip: a raw entry stays raw
+    (never a `.pdf` / `.docx` under `include_containers`), and a derived entry needs the policy on
+    and the ACTIVE extractor spec it was extracted under (spec drift, an unavailable extractor or an
+    `extractor_unavailable` record re-reads the file, so drift reaches the full identity check)."""
     census = meta.get("source_census")
     if not isinstance(census, Mapping):
         return {}
+    specs: dict[str, str | None] = {}
+
+    def active_spec(container: str) -> str | None:
+        if container not in specs:
+            try:
+                specs[container] = _active_extractor_spec(container)
+            except ExtractorUnavailableError:
+                specs[container] = None
+        return specs[container]
+
     out: dict[str, str] = {}
     for sid, entry in census.items():
         if not isinstance(entry, Mapping):
+            continue
+        container = container_kind(str(sid)) if include_containers else None
+        if entry.get("kind") == "derived":
+            if (container is None or entry.get("container") != container
+                    or entry.get("container_status") == "extractor_unavailable"
+                    or entry.get("extractor_spec_sha256") != active_spec(container)):
+                continue
+        elif container is not None:
             continue
         sha, n = entry.get("content_sha256"), entry.get("byte_len", -1)
         if (isinstance(sha, str) and _SHA256_HEX_RE.fullmatch(sha)
@@ -404,10 +437,11 @@ def _validated_target(p: Path, protected: tuple[Path, ...], what: str) -> Path:
     return rp
 
 
-def _read_direct_add(rp: Path, protected: tuple[Path, ...]) -> bytes:
+def _read_direct_add(rp: Path, protected: tuple[Path, ...], *, container: bool = False) -> bytes:
     """Handle-bound direct-file --add: open `rp` ONCE and read from that handle only after its
     kernel canonical path is outside every protected dir, exactly equal (case-preserving) to the
-    validated `rp`, and the same file (st_dev, st_ino) that was validated."""
+    validated `rp`, and the same file (st_dev, st_ino) that was validated. A `container` read is
+    bounded by the pinned `MAX_CONTAINER_BYTES` (an oversized container is refused, never truncated)."""
     from .chunk import _open_handle_bound
 
     try:
@@ -421,28 +455,39 @@ def _read_direct_add(rp: Path, protected: tuple[Path, ...]) -> bytes:
             or (fh_st.st_dev, fh_st.st_ino) != (rp_st.st_dev, rp_st.st_ino)
         ):
             raise SystemExit(f"maintain --add: {rp} changed between validation and open; refusing to read it")
-        return stream.read()
+        if not container:
+            return stream.read()
+        raw = stream.read(MAX_CONTAINER_BYTES + 1)
+        if len(raw) > MAX_CONTAINER_BYTES:
+            raise SystemExit(f"maintain --add: container {rp} exceeds {MAX_CONTAINER_BYTES} bytes")
+        return raw
 
 
 def _read_add_targets(
     paths: list[Path], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
+    *, include_containers: bool = False,
 ) -> tuple[list[tuple[str, bytes]], list[str]]:
     """Validate and read every --add target against ONE attempt's protected dirs: (sources, empty ids).
-    Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous."""
+    Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous.
+    `include_containers` (the resolved policy) admits `.pdf` / `.docx` as container sources."""
     added: list[tuple[str, bytes]] = []
     added_empty: list[str] = []
     for p in paths:
         rp = _validated_target(p, protected, "--add")
         if rp.is_dir():
             try:
-                dscan = scan_directory_sources(str(rp), exclude_paths=excl, expected_root=rp)
+                dscan = scan_directory_sources(
+                    str(rp), exclude_paths=excl, expected_root=rp, include_containers=include_containers,
+                )
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"maintain --add: {exc}") from exc
             added.extend(dscan.sources)
             added_empty.extend(dscan.empty)
         elif rp.is_file():
             sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
-            raw = _read_direct_add(rp, protected)
+            # `container` is passed only when set, so text reads keep the 2-argument form.
+            is_container = include_containers and container_kind(sid) is not None
+            raw = _read_direct_add(rp, protected, container=True) if is_container else _read_direct_add(rp, protected)
             if len(raw) == 0:
                 added_empty.append(sid)
             else:
@@ -459,18 +504,28 @@ _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 def _effective_changes(
     snap: AtlasSnapshot, adds: list[tuple[str, bytes]], withdraws: list[str], empties: list[str],
+    *, include_containers: bool | None = None,
 ) -> bool:
     """Lower bound of `AtlasSnapshot._maintain_in_place` changing (epoch_id, data_version) for these
     inputs (enrich/rotate excluded). Errs toward "no change": a false no-op only costs one extra
-    late head check, while a missed no-op would skip it and silently ignore a newer head."""
+    late head check, while a missed no-op would skip it and silently ignore a newer head.
+    A container-policy change (`include_containers` != the persisted one) is a change on its own, as
+    is a container add whose variant / extractor spec differs from its census record."""
     census, s2u = snap.source_census, snap.source_to_units
+    policy = snap.include_containers if include_containers is None else include_containers
+    if policy != snap.include_containers:
+        return True
     active = snap.active_source_ids()
     if any(sid in active for sid in withdraws):  # census entry or live units -> removed/retired
         return True
     for sid, data in [*adds, *((sid, b"") for sid in empties)]:
         prev = census.get(sid)
-        if s2u.get(sid) or prev is None or prev.get("content_sha256") != hashlib.sha256(data).hexdigest():
+        sha = hashlib.sha256(data).hexdigest()
+        if s2u.get(sid) or prev is None or prev.get("content_sha256") != sha:
             return True  # live units retire, a fresh census entry, or a new revision
+        if data and not source_unchanged(snap, sid, sha, include_containers=policy) and (
+                prev.get("kind") == "derived" or (policy and container_kind(sid) is not None)):
+            return True  # a container's variant / active extractor spec drifted
         if not data and (prev.get("byte_len") != 0 or prev.get("indexed_unit_count") != 0):
             return True
     return False
@@ -604,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
+    p_build.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
+                         help="index .pdf/.docx as derived container sources (default: on, off with Tier-1)")
 
     p_orient = sub.add_parser("orient", help="Orient over an existing Latent Atlas (zero raw file reads)")
     p_orient.add_argument("atlas_dir", type=Path)
@@ -640,6 +697,8 @@ def main(argv: list[str] | None = None) -> int:
     p_maint.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None)
     p_maint.add_argument("--onnx-model", type=Path, default=None, help="torch-free BGE ONNX CPU encoder")
     _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
+    p_maint.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
+                         help="index .pdf/.docx as derived container sources (default: the persisted policy)")
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")
     p_info.add_argument("atlas_dir", type=Path)
@@ -730,6 +789,12 @@ def main(argv: list[str] | None = None) -> int:
             name = args.encoder or "hash"
             enc = _make_encoder(name, dim=build_dim(name), device="cpu")
         tier1 = args.deep or args.kv_model is not None
+        # Fresh builds index containers by default; Tier-1 has no derived ingestion yet, so a Tier-1
+        # build defaults to text-only and refuses an explicit --containers before any scan or write.
+        if args.containers and tier1:
+            raise SystemExit("build: --containers cannot combine with Tier-1 (--deep / --kv-model): Tier-1 has "
+                             "no derived (.pdf/.docx) ingestion; use --no-containers (fail-closed)")
+        policy = (not tier1) if args.containers is None else bool(args.containers)
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
         # The Atlas and KV dirs are never corpus: pruned from the scan, and never the scan root.
@@ -748,14 +813,15 @@ def main(argv: list[str] | None = None) -> int:
                 atlas = Atlas(
                     AtlasSnapshot.build_from_sources(
                         sources, enc, empty_sources=scan.empty, enable_moments=not args.no_moments,
-                        dense_storage=dense_storage,
+                        dense_storage=dense_storage, include_containers=policy,
                     ),
                     enc,
                 )
+                reject_derived_tier1(atlas.snapshot, what="build --deep")  # before save / revocation
             else:
                 atlas = Atlas.build_directory(
                     corpus_p, encoder=enc, exclude_paths=excl, expected_root=corpus_p,
-                    enable_moments=not args.no_moments, dense_storage=dense_storage,
+                    enable_moments=not args.no_moments, dense_storage=dense_storage, include_containers=policy,
                 )
         except (OSError, ValueError) as exc:
             raise SystemExit(f"build: {exc}") from exc
@@ -854,10 +920,9 @@ def main(argv: list[str] | None = None) -> int:
             print(res.orientation_text)
             print("\nVerified Pointers (open directly with your own file tool):")
             for p, role, sc in zip(res.pointers, res.pointer_roles, res.pointer_scores):
-                print(
-                    f"  [{role:6s} {sc:.3f}] {p.source_id} bytes[{p.byte_start}:{p.byte_end}] "
-                    f"sha256={p.sha256[:12]} (e{p.epoch_id}.v{p.data_version})"
-                )
+                where = (f"[{p.locator}] utf8[{p.utf8_start}:{p.utf8_end}] sha256={p.derived_span_sha256[:12]}"
+                         if p.kind == "derived" else f"bytes[{p.byte_start}:{p.byte_end}] sha256={p.sha256[:12]}")
+                print(f"  [{role:6s} {sc:.3f}] {p.source_id} {where} (e{p.epoch_id}.v{p.data_version})")
         return 0
 
     if args.cmd == "maintain":
@@ -880,6 +945,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"no manifest.json in {args.atlas_dir}")
             pre_token = hashlib.sha256(raw_pre).hexdigest()
             pre_meta = json.loads(raw_pre.decode("utf-8"))
+            # Container policy of THIS generation: an explicit flag wins, else the persisted one
+            # (legacy manifests without it: text-only).
+            policy = (bool(pre_meta.get("include_containers", False)) if args.containers is None
+                      else bool(args.containers))
+            if policy and pre_meta.get("tokenizer_version") != 3:
+                raise SystemExit("maintain: --containers requires a tokenizer-v3 index (fail-closed)")
             # Re-resolved every attempt: a bank a peer linked since the last attempt is never
             # scanned as corpus and always receives this attempt's revocations. The canonical
             # bank path is pinned ONCE, before scanning; every later use (store, link, fence,
@@ -893,16 +964,18 @@ def main(argv: list[str] | None = None) -> int:
             excl = tuple(str(pp) for pp in protected)
             sync_p = _validated_target(args.sync, protected, "--sync") if args.sync is not None else None
             if sync_p is not None:
-                skip_sha = None if (args.deep or args.kv_model is not None) else _census_skip_sha256(pre_meta)
+                skip_sha = (None if (args.deep or args.kv_model is not None)
+                            else _census_skip_sha256(pre_meta, include_containers=policy))
                 try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
                     scan = scan_directory_sources(
                         str(sync_p), exclude_paths=excl, expected_root=sync_p, skip_unchanged_sha256=skip_sha,
+                        include_containers=policy,
                     )
                 except (OSError, ValueError) as exc:
                     raise SystemExit(f"maintain --sync: {exc}") from exc
             # Read inside the attempt (after the scan, before the pin check): a retry never
             # submits bytes read under a superseded generation.
-            added, added_empty = _read_add_targets(args.add, base, protected, excl)
+            added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy)
             snap = AtlasSnapshot.load(args.atlas_dir)  # no encoder yet: a newer generation never validates
             if snap._loaded_manifest_sha256 != pre_token:
                 if attempt == _PIN_ATTEMPTS:
@@ -918,18 +991,14 @@ def main(argv: list[str] | None = None) -> int:
 
                 live_sources = dict(scan.sources)
                 read_errors = sorted(sid for sid, _ in scan.errors)
-                # Existing source -> source_version (first 16 hex of full-file sha256)
-                existing_ver: dict[str, str] = {}
-                for sid, uids in snap.source_to_units.items():
-                    if uids:
-                        existing_ver[sid] = snap.pointers[uids[0]].source_version
+                # Full identity (variant + whole-file sha256 + active extractor spec), never a
+                # truncated source_version comparison.
                 for sid, raw in live_sources.items():
-                    cur_ver = sha256_bytes(raw)[:16]
-                    if existing_ver.get(sid) != cur_ver:
+                    if not source_unchanged(snap, sid, sha256_bytes(raw), include_containers=policy):
                         adds.append((sid, raw))
                 empties = [
                     sid for sid in scan.empty
-                    if sid in existing_ver or (snap.source_census.get(sid) or {}).get("byte_len") != 0
+                    if snap.source_to_units.get(sid) or (snap.source_census.get(sid) or {}).get("byte_len") != 0
                 ]
                 # A transient read error is never a physical deletion: keep every source at or
                 # under an error path as-is (a root-level error protects them all). A streamed
@@ -969,7 +1038,8 @@ def main(argv: list[str] | None = None) -> int:
             # source changes nothing, so the engine never saves (no CAS). A head committed (or a
             # bank attached) since the pinned read must not be silently ignored.
             no_op = sync_p is not None and not (
-                args.enrich or args.rotate or _effective_changes(snap, adds, withdraws, empties)
+                args.enrich or args.rotate
+                or _effective_changes(snap, adds, withdraws, empties, include_containers=policy)
             )
             if no_op and (
                 _manifest_bytes_token(args.atlas_dir) != pre_token
@@ -984,6 +1054,18 @@ def main(argv: list[str] | None = None) -> int:
             if _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, atlas.kv_store is not None):
                 raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
 
+        if args.deep or args.kv_model is not None:
+            # Tier-1 has no derived ingestion: refuse BEFORE any bank creation, relink, maintenance
+            # mutation, revocation or publication (the prior manifest and bindings stay untouched).
+            # Judged on the POST-sync state: live derived sources this sync neither withdraws nor
+            # re-stages as raw, plus every container it admits.
+            raw_adds = {sid for sid, _ in adds if not (policy and container_kind(sid))}
+            live_derived = {snap._pointer_at(int(u)).source_id for u in snap.active_ids
+                            if int(u) in snap._derived}
+            if (live_derived - set(withdraws) - raw_adds
+                    or (policy and any(container_kind(sid) for sid, _ in adds))):
+                raise SystemExit("maintain: Tier-1 (--deep / --kv-model) cannot cover .pdf/.docx container "
+                                 "sources; rerun with --no-containers or without Tier-1 (fail-closed)")
         reader = None
         try:
             if args.deep or args.kv_model is not None:
@@ -1012,12 +1094,16 @@ def main(argv: list[str] | None = None) -> int:
                     rotate_epoch=args.rotate,
                     persist_dir=args.atlas_dir,
                     before_commit=before_commit,
+                    include_containers=policy,
                 )
                 revocation = atlas.last_tier1_revocation
                 if args.sync is not None and not args.rotate and rep.recommend_rotate:
                     rep = atlas.maintain(rotate_epoch=True, persist_dir=args.atlas_dir, before_commit=before_commit)
             except _Tier1AttachmentChanged as exc:
                 raise SystemExit(f"maintain: {exc}") from exc
+            except ExtractorUnavailableError as exc:
+                raise SystemExit(f"maintain: {exc}; an indexed container cannot be re-verified, so nothing "
+                                 "was changed (install the extractor or rerun with --no-containers)") from exc
             out: dict[str, Any] = dict(rep.__dict__)
             if read_errors:
                 out["read_errors"] = read_errors

@@ -161,6 +161,12 @@ class DocxExtractTests(unittest.TestCase):
         spec = docx_extractor_spec()
         self.assertEqual(spec, {
             "name": "docx_xml_v1",
+            "policy_version": 2,
+            "max_container_bytes": extract.MAX_CONTAINER_BYTES,
+            "max_zip_entries": extract.MAX_ZIP_ENTRIES,
+            "max_xml_bytes": extract.MAX_XML_BYTES,
+            "max_xml_depth": extract.MAX_XML_DEPTH,
+            "max_extracted_bytes": extract.MAX_EXTRACTED_BYTES,
             "part": "word/document.xml",
             "accepted_xml_encoding": "utf-8",
             "paragraph_numbering": "xml_order_all_w_p_including_tables",
@@ -353,6 +359,11 @@ class PdfExtractTests(unittest.TestCase):
         self.assertEqual(spec["flags"], 18)
         self.assertEqual(spec["sort"], True)
         self.assertEqual((spec["page_order"], spec["line_ending"], spec["encoding"]), ("0..N-1", "lf", "utf-8"))
+        self.assertEqual(
+            (spec["policy_version"], spec["max_container_bytes"], spec["max_pages"], spec["max_page_bytes"],
+             spec["max_extracted_bytes"]),
+            (2, extract.MAX_CONTAINER_BYTES, extract.MAX_PAGES, extract.MAX_PAGE_BYTES, extract.MAX_EXTRACTED_BYTES),
+        )
 
     def test_multipage_roundtrip_and_uncovered(self):
         raw = self.pdf(["First page café", "", "Third\npage"])
@@ -532,8 +543,9 @@ class VerifyDerivedSpanTests(unittest.TestCase):
 
     def test_locator_missing_and_duplicate(self):
         self.rejects("locator_missing", locator="docx:para=9")
-        self.rejects("locator_missing", locator="docx:page=0")
-        for bad in (0, None, "", "DOCX:para=0", "xlsx:sheet=0", "para=0"):
+        # Only canonical locators reach extraction (no alternate key, sign, leading zero or whitespace).
+        for bad in (0, None, "", "DOCX:para=0", "xlsx:sheet=0", "para=0", "docx:page=0", "docx:para=01",
+                    "docx:para=-1", " docx:para=0", "docx:para=0\n", "pdf:page=+1", "pdf:page=\uff11"):
             self.rejects("unknown_locator", locator=bad)
         # A `pdf:` locator is checked against the PDF spec, never the DOCX one.
         fake_pdf_spec = {"name": "pymupdf_text_v1", "fitz_version": ["test"]}
@@ -787,6 +799,1149 @@ class StrayNulTxtAdmissionTests(unittest.TestCase):
                 # Line provenance hashes the RAW bytes: the stray NUL is still a real edit there.
                 self.assertNotEqual(snap_mod._redacted_line_hashes(data),
                                     snap_mod._redacted_line_hashes(data.replace(b"\x00", b" ")))
+
+
+# ------------------------------------------------------------------ Track 2B: derived-pointer integration
+# Plan section 5 regression tests (CPU only, HashingEncoder, fitz-generated PDFs, zipfile DOCX).
+
+import contextlib  # noqa: E402
+import os  # noqa: E402
+import shutil  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from atlas import __main__ as atlas_main  # noqa: E402
+from atlas import cli, mcp_orient, shell, wave1c  # noqa: E402
+from atlas.core_read_session import CoreReadSession  # noqa: E402
+from atlas.embed import HashingEncoder  # noqa: E402
+from atlas.engine import Atlas  # noqa: E402
+from atlas.kv_reader import KvBankStore  # noqa: E402
+from atlas.snapshot import AtlasSnapshot, DerivedPointer, pointer_to_wire_dict  # noqa: E402
+
+needs_fitz = unittest.skipIf(fitz is None, "PyMuPDF (fitz) not installed")
+_NO_FITZ = {"fitz": None}
+# Every AtlasSnapshot.load mode a reader uses (the MCP / `orient --bm25-only` reader is mmap + dense-free).
+_LOAD_MODES = ({}, {"mmap": True}, {"load_dense": False}, {"mmap": True, "load_dense": False})
+_DERIVED_IDENTITY = ("file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
+                     "derived_span_sha256")
+
+
+def _docx(*paras: str) -> bytes:
+    return make_docx(document_xml("".join(para(run(t)) for t in paras)))
+
+
+def _pdf(*pages: str) -> bytes:
+    return PdfExtractTests.pdf(list(pages))
+
+
+def _derived_ptrs(snap) -> list:
+    ptrs = [snap._pointer_at(int(u)) for u in sorted(int(u) for u in snap.active_ids)]
+    return [p for p in ptrs if p.kind == "derived"]
+
+
+def _file_tree(d: Path) -> dict[str, bytes]:
+    """Every file under `d` (relative path -> exact bytes); {} when `d` is absent."""
+    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()} if d.exists() else {}
+
+
+def _attach_genesis_bank(index: Path) -> Path:
+    """A real (model-free) Tier-1 bank linked to `index`: maintain attaches it and revokes into it."""
+    kv = atlas_main._default_kv_dir(index)
+    KvBankStore(kv, fingerprint="a" * 64)
+    atlas_main._link_kv_dir(index, kv)
+    return kv
+
+
+def _drifted_docx_spec(orig=extract.docx_extractor_spec):
+    return lambda: {**orig(), "policy_version": 99}
+
+
+class _CorpusCase(unittest.TestCase):
+    """A real corpus directory + index directory driven through both CLI maintenance paths."""
+
+    def setUp(self):
+        base = Path(tempfile.mkdtemp(prefix="t2b-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root, self.index = base / "corpus", base / "index"
+        self.root.mkdir()
+
+    def write(self, name: str, data: bytes) -> None:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def _run(self, fn, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fn(argv)
+        self.assertEqual(rc, 0)
+        return json.loads(buf.getvalue())
+
+    def cli_maintain(self, *flags):
+        return self._run(cli.main, ["maintain", str(self.root), "--index", str(self.index), "--encoder", "hashing",
+                                    *flags])
+
+    def main_sync(self, *flags):
+        return self._run(atlas_main.main, ["maintain", str(self.index), "--sync", str(self.root), *flags])
+
+    def manifest_bytes(self) -> bytes:
+        return (self.index / "manifest.json").read_bytes()
+
+    def meta(self) -> dict:
+        return json.loads(self.manifest_bytes())
+
+    def version(self) -> tuple[int, int]:
+        m = self.meta()
+        return int(m["epoch_id"]), int(m["data_version"])
+
+    def atlas(self) -> Atlas:
+        return Atlas.load(self.index, encoder=cli._encoder(self.index, "hashing"))
+
+    def content(self):
+        """Served content identity (active units + per-source custody), independent of the epoch /
+        data_version a `--sync` auto-rotation may advance on a tiny, drifting hashing corpus."""
+        snap = AtlasSnapshot.load(self.index)
+        keys = ("content_sha256", "kind", "extractor_spec_sha256", "container_status")
+        census = {sid: tuple(e.get(k) for k in keys) for sid, e in snap.source_census.items()
+                  if sid in snap.active_source_ids()}
+        return frozenset(int(u) for u in snap.active_ids), census, snap.include_containers
+
+
+class Track2BDuplicatePagesAndReceiptsTests(unittest.TestCase):
+    """Section 5 items 1 + 2: duplicate pages / paragraphs, follow semantics, forged + mixed receipts."""
+
+    QUERY = "Same repeated paragraph text"
+
+    def _atlas(self, name: str, data: bytes) -> Atlas:
+        enc = HashingEncoder(dim=64)
+        snap = AtlasSnapshot.build_from_sources(
+            [("notes.txt", b"unrelated notes about llamas and alpacas\n" * 3), (name, data)], enc,
+            include_containers=True,
+        )
+        return Atlas(snap, enc)
+
+    def _cases(self):
+        yield "memo.docx", _docx("Alpha unique introduction", self.QUERY, self.QUERY)
+        if fitz is not None:
+            yield "doc.pdf", _pdf("Alpha unique introduction", self.QUERY, self.QUERY)
+
+    def _dups(self, atlas):
+        by_digest: dict[str, list] = {}
+        for p in _derived_ptrs(atlas.snapshot):
+            by_digest.setdefault(p.derived_span_sha256, []).append(p)
+        dups = [ps for ps in by_digest.values() if len(ps) == 2]
+        self.assertEqual(len(dups), 1)
+        p1, p2 = sorted(dups[0], key=lambda p: p.unit_id)
+        self.assertNotEqual(p1.locator, p2.locator)
+        return p1, p2
+
+    def test_duplicate_pages_suppression_and_follow(self):
+        for name, data in self._cases():
+            with self.subTest(container=name):
+                atlas = self._atlas(name, data)
+                p1, p2 = self._dups(atlas)
+                with self.assertRaises(AttributeError):
+                    p1.byte_start  # the guarded variant never exposes raw fields
+                w = pointer_to_wire_dict(p1)
+                self.assertNotIn("byte_start", w)
+                before = {p.unit_id for p in atlas.orient(self.QUERY, k=8, max_per_source=None).pointers}
+                self.assertTrue({p1.unit_id, p2.unit_id} <= before)  # non-vacuous premise
+                res = atlas.orient(self.QUERY, k=8, max_per_source=None, opened=[w])
+                ids = {p.unit_id for p in res.pointers}
+                self.assertNotIn(p1.unit_id, ids)  # exactly the opened unit is suppressed ...
+                self.assertIn(p2.unit_id, ids)  # ... never its byte-identical sibling page
+                # A digest / source string cannot tell the duplicate pages apart: refused, never guessed.
+                for selector in (p1.derived_span_sha256, name):
+                    with self.assertRaisesRegex(ValueError, "ambiguous"):
+                        atlas.orient(self.QUERY, k=8, opened=[w], follow_id=selector)
+                # Receipt index and exact derived identity select it unambiguously.
+                for selector in (0, dict(w), p1):
+                    atlas.orient(self.QUERY, k=8, opened=[w], follow_id=selector)
+                # A derived identity of the OTHER page selects nothing.
+                with self.assertRaises(ValueError):
+                    atlas.orient(self.QUERY, k=8, opened=[w], follow_id=pointer_to_wire_dict(p2))
+
+    def test_forged_raw_whole_container_and_mixed_receipts_rejected(self):
+        for name, data in self._cases():
+            with self.subTest(container=name):
+                atlas = self._atlas(name, data)
+                p1, _p2 = self._dups(atlas)
+                census = atlas.snapshot.source_census[name]
+                self.assertEqual(census["content_sha256"], sha(data))
+                state = atlas.head().payload
+                forged = {"source_id": name, "byte_start": 0, "byte_end": len(data), "sha256": sha(data),
+                          "epoch_id": int(state.epoch_id), "data_version": int(state.data_version)}
+                w = pointer_to_wire_dict(p1)
+                bad = (
+                    [forged],  # raw whole-container receipt for a container source
+                    [{**w, "byte_start": 0}],  # mixed raw + derived fields
+                    [{**w, "sha256": p1.derived_span_sha256}],
+                    [{**w, "kind": "raw"}],
+                    [{**w, "derived_span_sha256": "0" * 64}],  # verified against the live unit
+                    [{**w, "locator": w["locator"].replace("=", "=0")}],  # non-canonical locator
+                )
+                for opened in bad:
+                    with self.assertRaises(ValueError, msg=opened):
+                        atlas.orient(self.QUERY, k=4, opened=opened)
+                server = mcp_orient.OrientServer(atlas)
+                for opened in bad:  # malformed or unverifiable: refused, never served
+                    with self.assertRaises(mcp_orient.RpcError, msg=opened):
+                        server.call_orient({"query": self.QUERY, "k": 4, "opened": opened})
+                ok = server.call_orient({"query": self.QUERY, "k": 4, "opened": [w]})
+                self.assertFalse(ok.get("isError"))
+
+
+class Track2BSpecDriftTests(_CorpusCase):
+    """Section 5 item 3: extractor-spec drift through the full scan AND the streamed fast path."""
+
+    def test_spec_drift_full_scan_and_streamed_fast_path(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llamas", "Second paragraph about alpacas"))
+        self.cli_maintain()
+        meta = self.meta()
+        self.assertEqual((meta["format"], meta["include_containers"]), (snap_mod.FORMAT_V4_DERIVED, True))
+        old = pointer_to_wire_dict(_derived_ptrs(AtlasSnapshot.load(self.index))[0])
+        base = self.content()
+
+        # Unchanged + same spec: both paths are no-ops, and the streamed path may skip the container.
+        v = self.version()
+        self.cli_maintain()
+        self.assertEqual(self.version(), v)
+        self.main_sync()
+        self.assertEqual(self.content(), base)
+        self.assertIn("memo.docx", atlas_main._census_skip_sha256(self.meta(), include_containers=True))
+        self.assertNotIn("memo.docx", atlas_main._census_skip_sha256(self.meta(), include_containers=False))
+
+        drift = _drifted_docx_spec()
+        with mock.patch.object(extract, "docx_extractor_spec", drift), \
+                mock.patch.object(snap_mod, "docx_extractor_spec", drift):
+            # The streamed fast path must not skip a container whose pinned spec drifted.
+            self.assertNotIn("memo.docx", atlas_main._census_skip_sha256(self.meta(), include_containers=True))
+            self.main_sync()
+            c1 = self.content()
+            self.assertNotEqual(c1, base)
+            self.assertNotIn(old["unit_id"], c1[0])  # re-extracted: the old unit is retired
+            snap = AtlasSnapshot.load(self.index)
+            self.assertTrue(all(p.extractor_spec_sha256 == spec_sha256(drift()) for p in _derived_ptrs(snap)))
+            self.assertEqual(snap.source_census["memo.docx"]["extractor_spec_sha256"], spec_sha256(drift()))
+            self.main_sync()
+            self.assertEqual(self.content(), c1)  # converged: no repeated re-extraction
+            with self.assertRaises(ValueError):  # the old receipt is invalidated
+                self.atlas().orient("llamas memo", k=4, opened=[old])
+        # The spec drifts back: the FULL scan (cli maintain) re-extracts too.
+        self.cli_maintain()
+        c2 = self.content()
+        self.assertNotEqual(c2, c1)
+        self.assertEqual(AtlasSnapshot.load(self.index).source_census["memo.docx"]["extractor_spec_sha256"],
+                         spec_sha256(extract.docx_extractor_spec()))
+        v2 = self.version()
+        self.cli_maintain()
+        self.assertEqual(self.version(), v2)
+        self.main_sync()
+        self.assertEqual(self.content(), c2)
+
+
+@needs_fitz
+class Track2BExtractorUnavailableTests(_CorpusCase):
+    """Section 5 item 4: PyMuPDF vanishing mid-sync aborts the whole transaction atomically."""
+
+    def test_fitz_unavailable_aborts_both_paths_before_any_mutation(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("doc.pdf", _pdf("Quarterly revenue grew strongly", "Second page text"))
+        self.cli_maintain()
+        before = self.manifest_bytes()
+        self.write("notes.txt", b"edited notes about orchards and pears\n" * 4)  # a pending raw edit too
+        for edit_pdf in (False, True):
+            if edit_pdf:
+                self.write("doc.pdf", _pdf("Quarterly revenue grew strongly", "Edited second page"))
+            with self.subTest(edit_pdf=edit_pdf), mock.patch.dict(sys.modules, _NO_FITZ):
+                for runner in (self.cli_maintain, self.main_sync):
+                    with self.assertRaisesRegex(SystemExit, "nothing was changed"):
+                        runner()
+                    self.assertEqual(self.manifest_bytes(), before)  # no revocation, no publication
+        self.cli_maintain()  # the extractor is back: the pending edits land
+        self.assertNotEqual(self.manifest_bytes(), before)
+        snap = AtlasSnapshot.load(self.index)
+        self.assertEqual({p.locator for p in _derived_ptrs(snap)}, {"pdf:page=0", "pdf:page=1"})
+
+    def test_fitz_vanishing_after_the_unchanged_verdict_aborts_before_revocation(self):
+        """Genuine mid-sync loss: the PDF is ALREADY judged unchanged (skip map / streamed digest on the
+        --sync path, the full-identity verdict on the cli path) and only then does PyMuPDF vanish, while
+        another file's edit makes the transaction real. The commit-time re-check must abort it with the
+        prior manifest, the live pin and the Tier-1 revocation ledger byte-identical."""
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("doc.pdf", _pdf("Quarterly revenue grew strongly", "Second page text"))
+        self.cli_maintain()
+        kv = _attach_genesis_bank(self.index)
+        live = self.atlas()
+        before, bank_before = self.manifest_bytes(), _file_tree(kv)
+        head_before = live.head()
+        pin_before = wave1c._compute_pin_digest(head_before.payload)
+        edited = b"edited notes about orchards and pears\n" * 4
+        self.write("notes.txt", edited)
+        real_scan, real_verdict = atlas_main.scan_directory_sources, cli.source_unchanged
+
+        def scan_then_vanish(*a, **k):
+            scan = real_scan(*a, **k)
+            self.assertIn("doc.pdf", scan.unchanged)  # skipped via the skip map: never re-read or re-judged
+            sys.modules["fitz"] = None
+            return scan
+
+        def verdict_then_vanish(snap, sid, *a, **k):
+            out = real_verdict(snap, sid, *a, **k)
+            if sid == "doc.pdf":
+                self.assertTrue(out)  # judged unchanged while the extractor was still present
+                sys.modules["fitz"] = None
+            return out
+
+        for label, runner, hook in (
+                ("main --sync (skip map)", self.main_sync, mock.patch.object(atlas_main, "scan_directory_sources",
+                                                                           scan_then_vanish)),
+                ("cli maintain (full scan)", self.cli_maintain, mock.patch.object(cli, "source_unchanged",
+                                                                                verdict_then_vanish))):
+            with self.subTest(label):
+                with mock.patch.dict(sys.modules), hook, \
+                        self.assertRaisesRegex(SystemExit, "became unavailable before commit.*nothing was changed"):
+                    runner()
+                self.assertEqual(self.manifest_bytes(), before)
+                self.assertEqual(_file_tree(kv), bank_before)  # zero revocation
+                self.assertEqual(wave1c._compute_pin_digest(self.atlas().head().payload), pin_before)
+        # In-process: the live engine pin is not advanced either (same version, same digest).
+        with mock.patch.dict(sys.modules, _NO_FITZ), \
+                self.assertRaisesRegex(extract.ExtractorUnavailableError, "before commit"):
+            live.maintain(add_or_edit_sources=[("notes.txt", edited)], persist_dir=self.index, include_containers=True)
+        self.assertEqual(live.head().version, head_before.version)
+        self.assertEqual(wave1c._compute_pin_digest(live.head().payload), pin_before)
+        self.assertEqual((self.manifest_bytes(), _file_tree(kv)), (before, bank_before))
+        # The extractor is back: the pending edit lands AND revokes into the bank (non-vacuous).
+        self.main_sync()
+        self.assertNotEqual(self.manifest_bytes(), before)
+        self.assertNotEqual(_file_tree(kv), bank_before)
+        self.assertEqual({p.locator for p in _derived_ptrs(AtlasSnapshot.load(self.index))}, {"pdf:page=0", "pdf:page=1"})
+
+    def test_extractor_spec_drift_after_the_skip_map_aborts(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llamas"))
+        self.cli_maintain()
+        before = self.manifest_bytes()
+        self.write("notes.txt", b"edited notes about orchards and pears\n" * 4)
+        real_scan, drift = atlas_main.scan_directory_sources, _drifted_docx_spec()
+        patches = []
+
+        def scan_then_drift(*a, **k):
+            scan = real_scan(*a, **k)
+            self.assertIn("memo.docx", scan.unchanged)
+            for target in (extract, snap_mod):
+                patches.append(mock.patch.object(target, "docx_extractor_spec", drift))
+                patches[-1].start()
+            return scan
+
+        try:
+            with mock.patch.object(atlas_main, "scan_directory_sources", scan_then_drift), \
+                    self.assertRaisesRegex(SystemExit, "spec drifted.*before commit"):
+                self.main_sync()
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(self.manifest_bytes(), before)
+
+    def test_never_indexed_pdf_without_fitz_is_recorded_not_fatal(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("doc.pdf", _pdf("Quarterly revenue grew strongly"))
+        with mock.patch.dict(sys.modules, _NO_FITZ):
+            self.cli_maintain()
+            v, c = self.version(), self.content()
+            census = AtlasSnapshot.load(self.index).source_census["doc.pdf"]
+            self.assertEqual(census["container_status"], "extractor_unavailable")
+            self.cli_maintain()
+            self.assertEqual(self.version(), v)  # repeated fitz-less syncs stay no-ops
+            self.main_sync()
+            self.assertEqual(self.content(), c)
+        self.cli_maintain()  # fitz is back: now extracted
+        snap = AtlasSnapshot.load(self.index)
+        self.assertEqual(snap.source_census["doc.pdf"]["container_status"], "ok")
+        self.assertTrue(_derived_ptrs(snap))
+
+
+class Track2BRebuildPublicationGateTests(_CorpusCase):
+    """In-place `build` publishes through AtlasSnapshot.save without `maintain`: an extractor that
+    vanishes or drifts after staging must abort before Tier-1 revocation and the manifest swap."""
+
+    def build(self):
+        return self._run(atlas_main.main, ["build", str(self.root), "--out", str(self.index)])
+
+    def _rebuild_aborts(self, name: str, data: bytes, perturb, pattern: str) -> None:
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write(name, data)
+        self.build()
+        self.assertTrue(self.meta()["include_containers"])
+        kv = _attach_genesis_bank(self.index)
+        self.write("notes.txt", b"edited notes about orchards and pears\n" * 4)  # old bindings must go
+        index_before, bank_before = _file_tree(self.index), _file_tree(kv)
+        link_before = (self.index / atlas_main.TIER1_LINK).read_bytes()
+        pin_before = wave1c._compute_pin_digest(self.atlas().head().payload)
+        real_save, fired = Atlas.save, []
+
+        with contextlib.ExitStack() as stack:
+            def save_then_perturb(atlas_self, *a, **k):  # staged in memory; perturb before publication
+                fired.append(True)
+                perturb(stack)
+                return real_save(atlas_self, *a, **k)
+
+            with mock.patch.object(Atlas, "save", save_then_perturb), \
+                    mock.patch.object(atlas_main, "_revoke_replaced", wraps=atlas_main._revoke_replaced) as revoke, \
+                    self.assertRaisesRegex(extract.ExtractorUnavailableError, pattern):
+                self.build()
+        self.assertEqual(fired, [True])
+        revoke.assert_not_called()  # the gate fires before the revocation callback
+        self.assertEqual(_file_tree(self.index), index_before)  # manifest + link, no staged leftovers
+        self.assertEqual((self.index / atlas_main.TIER1_LINK).read_bytes(), link_before)
+        self.assertEqual(_file_tree(kv), bank_before)  # zero revocation
+        self.assertEqual(wave1c._compute_pin_digest(self.atlas().head().payload), pin_before)
+        # Extractor restored: the same rebuild publishes AND revokes into the bank (non-vacuous).
+        self.build()
+        self.assertNotEqual(self.manifest_bytes(), index_before["manifest.json"])
+        self.assertNotEqual(_file_tree(kv), bank_before)
+
+    def test_rebuild_spec_drift_after_staging_aborts(self):
+        drift = _drifted_docx_spec()
+
+        def perturb(stack):
+            for target in (extract, snap_mod):
+                stack.enter_context(mock.patch.object(target, "docx_extractor_spec", drift))
+
+        self._rebuild_aborts("memo.docx", _docx("Quarterly memo about llamas"), perturb, "spec drifted.*before commit")
+
+    @needs_fitz
+    def test_rebuild_fitz_vanishing_after_staging_aborts(self):
+        self._rebuild_aborts("doc.pdf", _pdf("Quarterly revenue grew strongly", "Second page text"),
+                             lambda stack: stack.enter_context(mock.patch.dict(sys.modules, _NO_FITZ)),
+                             "became unavailable before commit")
+
+
+class Track2BLifecycleTests(_CorpusCase):
+    """Section 5 item 5: text bootstrap -> container -> withdraw -> reload -> new container."""
+
+    def _container(self, stem: str, text: str) -> tuple[str, bytes]:
+        if fitz is not None:
+            return f"{stem}.pdf", _pdf(text)
+        return f"{stem}.docx", _docx(text)
+
+    def test_lifecycle(self):
+        self.write("a.txt", b"text only bootstrap about orchards\n" * 4)
+        self.cli_maintain()
+        meta = self.meta()
+        # A text-only corpus stays in its legacy-readable raw format; the ON policy still persists.
+        self.assertEqual((meta["format"], meta["include_containers"]), (snap_mod.FORMAT_V3, True))
+        self.assertNotIn("derived_units", meta)
+        self.assertTrue(AtlasSnapshot.load(self.index).include_containers)
+
+        name, data = self._container("first", "Quarterly revenue grew strongly in llama farming")
+        self.write(name, data)
+        self.cli_maintain()
+        first = _derived_ptrs(AtlasSnapshot.load(self.index))
+        self.assertTrue(first)
+        self.assertTrue(all(p.source_id == name and p.file_sha256 == sha(data) for p in first))
+        self.assertEqual(self.meta()["format"], snap_mod.FORMAT_V4_DERIVED)
+
+        (self.root / name).unlink()
+        self.cli_maintain()
+        snap = AtlasSnapshot.load(self.index, mmap=True)  # reload ("restart")
+        self.assertEqual(_derived_ptrs(snap), [])
+        self.assertTrue(snap.include_containers)
+        self.assertNotIn(name, snap.active_source_ids())
+        meta = self.meta()
+        self.assertEqual(meta["format"], snap_mod.FORMAT_V4_DERIVED)  # retired derived rows keep the format
+        self.assertEqual(meta["derived_units"]["rows"], len(first))  # ... and stay covered by the sidecar
+
+        name2, data2 = self._container("second", "Alpaca shearing season notes")
+        self.write(name2, data2)
+        self.main_sync()  # the other maintenance path inherits the persisted policy
+        second = _derived_ptrs(AtlasSnapshot.load(self.index))
+        self.assertEqual({p.source_id for p in second}, {name2})
+        res = self.atlas().orient("alpaca shearing season", k=4)
+        self.assertIn(name2, {p.source_id for p in res.pointers})
+
+
+class Track2BSidecarTests(_CorpusCase):
+    """Section 5 item 6: the derived sidecar is validated on every load; legacy readers fail closed."""
+
+    # The pre-derived reader's exact `_FORMAT_TOKENIZERS` table (commit 891c723f, before Track 2B).
+    LEGACY_FORMAT_TOKENIZERS = {
+        snap_mod.FORMAT_V1: (chunk_mod.TOKENIZER_VERSION_V1,),
+        snap_mod.FORMAT_V2: (chunk_mod.TOKENIZER_VERSION_V1,),
+        snap_mod.FORMAT_V3: (chunk_mod.TOKENIZER_VERSION_V2, chunk_mod.TOKENIZER_VERSION_V3),
+        snap_mod.FORMAT_V4: (chunk_mod.TOKENIZER_VERSION_V2, chunk_mod.TOKENIZER_VERSION_V3),
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.write("a.txt", b"plain text notes about orchards\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llamas", "Second paragraph about alpacas"))
+        self.write("old.docx", _docx("Retired memo paragraph"))
+        self.cli_maintain()
+        (self.root / "old.docx").unlink()
+        self.cli_maintain()  # leaves retired derived rows
+        self.sidecar = self.index / self.meta()["arrays_dir"] / "derived_units.npy"
+        self.good_sidecar = self.sidecar.read_bytes()
+        self.good_manifest = self.manifest_bytes()
+        self.doc = json.loads(np.load(self.sidecar).tobytes().decode("ascii"))
+        self.active = {int(u) for u in AtlasSnapshot.load(self.index).active_ids}
+        self.retired_uid = next(r[0] for r in self.doc["rows"] if r[0] not in self.active)  # non-vacuous
+
+    def _loads_fail(self):
+        for kw in _LOAD_MODES:
+            with self.assertRaises(ValueError, msg=kw):
+                AtlasSnapshot.load(self.index, **kw)
+
+    def _write_doc(self, doc, *, fix_manifest: bool):
+        payload = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii")
+        np.save(self.sidecar, np.frombuffer(payload, dtype=np.uint8))
+        if fix_manifest:  # a CONSISTENT digest + row count: only the semantic checks can catch it
+            meta = json.loads(self.good_manifest)
+            meta["derived_units"] = {"schema": meta["derived_units"]["schema"], "rows": len(doc["rows"]),
+                                     "sha256": hashlib.sha256(payload).hexdigest()}
+            (self.index / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def restore(self):
+        self.sidecar.write_bytes(self.good_sidecar)
+        (self.index / "manifest.json").write_bytes(self.good_manifest)
+        for kw in _LOAD_MODES:
+            AtlasSnapshot.load(self.index, **kw)
+
+    def test_missing_truncated_swapped_and_inconsistent_sidecar(self):
+        self.restore()
+        self.sidecar.unlink()
+        self._loads_fail()
+        self.restore()
+        self.sidecar.write_bytes(self.good_sidecar[:-7])  # truncated
+        self._loads_fail()
+        self.restore()
+        rows = self.doc["rows"]
+        self.assertGreaterEqual(len(rows), 3)
+        swapped = [list(r) for r in rows]
+        swapped[0][1], swapped[1][1] = rows[1][1], rows[0][1]
+        self._write_doc({**self.doc, "rows": swapped}, fix_manifest=False)  # digest mismatch
+        self._loads_fail()
+        self.restore()
+        ret, last_active = self.retired_uid, max(r[0] for r in rows if r[0] in self.active)
+        variants = {
+            "retired row with a foreign container kind": [
+                [r[0], "pdf:page=0" if r[0] == ret else r[1], r[2], r[3]] for r in rows],
+            "retired row with a malformed file digest": [
+                [r[0], r[1], "F" * 64 if r[0] == ret else r[2], r[3]] for r in rows],
+            "retired row dropped below a later row's id": [r for r in rows if r[0] != ret] + [rows[0]],
+            # Pure deletion: still strictly increasing, zero duplicate uids, digest + row count rewritten.
+            # Only the persisted per-unit `unit_kind` discriminator can tell the row is missing.
+            "retired row purely deleted": [r for r in rows if r[0] != ret],
+            "active row dropped": [r for r in rows if r[0] != last_active],
+            "active row file digest swapped": [
+                [r[0], r[1], ("f" * 64) if r[0] == last_active else r[2], r[3]] for r in rows],
+            "active row spec drift": [[r[0], r[1], r[2], "e" * 64] for r in rows],
+            "uids out of order": list(reversed(rows)),
+            "non-canonical locator": [[r[0], r[1].replace("=", "=0"), r[2], r[3]] for r in rows],
+            "uid out of range": [*rows, [self.doc["n_units"], rows[0][1], rows[0][2], rows[0][3]]],
+        }
+        for label, new_rows in variants.items():
+            with self.subTest(label):
+                self._write_doc({**self.doc, "rows": new_rows}, fix_manifest=True)
+                self._loads_fail()
+                self.restore()
+        with self.subTest("wrong n_units"):
+            self._write_doc({**self.doc, "n_units": self.doc["n_units"] + 1}, fix_manifest=True)
+            self._loads_fail()
+            self.restore()
+
+    def test_unit_kind_column_is_validated(self):
+        col = self.sidecar.parent / "unit_kind.npy"
+        good = col.read_bytes()
+        kind = np.load(col)
+        self.assertEqual((kind.dtype, kind.shape), (np.uint8, (self.doc["n_units"],)))
+        self.assertEqual({int(u) for u in np.flatnonzero(kind == 1)}, {r[0] for r in self.doc["rows"]})
+        self.assertEqual(kind[self.retired_uid], 1)  # retired derived rows stay marked
+        raw_uid = next(u for u in range(len(kind)) if kind[u] == 0)
+        bad = {
+            "missing": None,
+            "wrong length": kind[:-1],
+            "wrong dtype": kind.astype(np.int64),
+            "value outside {0, 1}": np.where(np.arange(len(kind)) == raw_uid, 2, kind).astype(np.uint8),
+            "retired row flipped to raw": np.where(np.arange(len(kind)) == self.retired_uid, 0, kind).astype(np.uint8),
+            "raw row flipped to derived": np.where(np.arange(len(kind)) == raw_uid, 1, kind).astype(np.uint8),
+        }
+        for label, arr in bad.items():
+            with self.subTest(label):
+                if arr is None:
+                    col.unlink()
+                else:
+                    np.save(col, arr)
+                self._loads_fail()
+                col.write_bytes(good)
+        for kw in _LOAD_MODES:
+            AtlasSnapshot.load(self.index, **kw)
+
+    def test_legacy_validator_rejects_derived_formats(self):
+        # Runs the REAL manifest validator (`validate_manifest_format_and_tokenizer`, the first gate of
+        # every `AtlasSnapshot.load`) with its `_FORMAT_TOKENIZERS` table restricted to the exact legacy
+        # one, against real `atlas-v4-derived` and `atlas-v5-int8-derived` manifests on disk.
+        meta = self.meta()
+        self.assertEqual(meta["format"], snap_mod.FORMAT_V4_DERIVED)
+        int8_dir = self.index.parent / "int8-legacy"
+        AtlasSnapshot.build_from_sources([("memo.docx", _docx("Quarterly memo about llamas"))], HashingEncoder(dim=64),
+                                         include_containers=True, dense_storage="int8").save(int8_dir)
+        raw_on = self.index.parent / "raw-on"  # an ON-policy generation with no container yet stays raw
+        AtlasSnapshot.build_from_sources([("a.txt", b"plain text notes\n" * 9)], HashingEncoder(dim=64),
+                                         include_containers=True).save(raw_on)
+        manifests = {d: json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                     for d in (self.index, int8_dir, raw_on)}
+        self.assertEqual([m["format"] for m in manifests.values()],
+                         [snap_mod.FORMAT_V4_DERIVED, snap_mod.FORMAT_V5_INT8_DERIVED, snap_mod.FORMAT_V3])
+        for d in (self.index, int8_dir, raw_on):  # the current reader accepts all three
+            AtlasSnapshot.load(d)
+        with mock.patch.dict(snap_mod._FORMAT_TOKENIZERS, self.LEGACY_FORMAT_TOKENIZERS, clear=True):
+            for d in (self.index, int8_dir):
+                with self.subTest(fmt=manifests[d]["format"]):
+                    with self.assertRaisesRegex(ValueError, "unsupported manifest format"):
+                        snap_mod.validate_manifest_format_and_tokenizer(manifests[d])
+                    for kw in _LOAD_MODES:
+                        with self.assertRaisesRegex(ValueError, "unsupported manifest format"):
+                            AtlasSnapshot.load(d, **kw)
+            # Positive control: the legacy table still reads the text-only ON-policy raw manifest.
+            self.assertEqual(snap_mod.validate_manifest_format_and_tokenizer(manifests[raw_on]),
+                             (snap_mod.FORMAT_V3, chunk_mod.TOKENIZER_VERSION_V3))
+        self.assertEqual(set(snap_mod._FORMAT_TOKENIZERS) - set(self.LEGACY_FORMAT_TOKENIZERS),
+                         {snap_mod.FORMAT_V4_DERIVED, snap_mod.FORMAT_V5_INT8_DERIVED})
+        # The current validator: a raw format may not carry derived keys; a derived one needs them.
+        for fmt, drop in ((snap_mod.FORMAT_V3, None), (meta["format"], "derived_units"),
+                          (meta["format"], "include_containers")):
+            bad = {k: v for k, v in meta.items() if k != drop}
+            bad["format"] = fmt
+            (self.index / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+            with self.subTest(fmt=fmt, drop=drop), self.assertRaises(ValueError):
+                AtlasSnapshot.load(self.index)
+        self.restore()
+
+    def test_int8_derived_format(self):
+        enc = HashingEncoder(dim=64)
+        snap = AtlasSnapshot.build_from_sources(
+            [("memo.docx", _docx("Quarterly memo about llamas"))], enc, include_containers=True,
+            dense_storage="int8")
+        out = self.index.parent / "int8"
+        snap.save(out)
+        meta = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["format"], snap_mod.FORMAT_V5_INT8_DERIVED)
+        self.assertEqual(atlas_main.manifest_dense_storage(meta), "int8")
+        self.assertEqual(len(_derived_ptrs(AtlasSnapshot.load(out, mmap=True))), 1)
+
+
+class Track2BUtf8AndRedactionTests(unittest.TestCase):
+    """Section 5 item 7: multibyte UTF-8 splits and a multiline secret across DOCX paragraphs."""
+
+    def test_multibyte_boundaries_strict(self):
+        text = ("naïve café 日本語テキスト 🦙🦙 " * 40).encode("utf-8")
+        for max_b in (8, 16, 33, 64):
+            min_b = max_b // 2
+            spans = chunk_mod.utf8_chunk_spans(text, min_bytes=min_b, max_bytes=max_b, overlap_bytes=min_b // 2)
+            self.assertGreater(len(spans), 3)
+            prev = -1
+            for a, b in spans:
+                self.assertGreater(a, prev)  # strictly forward progress
+                prev = a
+                text[a:b].decode("utf-8", errors="strict")  # never splits a code point
+            self.assertEqual((spans[0][0], spans[-1][1]), (0, len(text)))
+        raw = _docx("naïve café 日本語テキスト 🦙 " * 30)
+        ext = extract_docx(raw)
+        units = chunk_mod.chunk_derived("m.docx", ext, min_bytes=20, max_bytes=40, overlap_bytes=10)
+        self.assertGreater(len(units), 3)
+        seg = ext.segments[0].utf8_bytes
+        for u in units:
+            self.assertEqual(u.text, seg[u.byte_start:u.byte_end].decode("utf-8", errors="strict"))
+            self.assertEqual(u.sha256, sha(seg[u.byte_start:u.byte_end]))
+
+    def test_multiline_pem_across_docx_paragraphs_is_redacted(self):
+        payload, payload2 = "MIIBOgIBAAJBAKj34GkxFhD9", "Zm9vYmFyYmF6"
+        raw = _docx("Deployment notes for the llama cluster.", "-----BEGIN RSA PRIVATE KEY-----", payload,
+                    payload2, "-----END RSA PRIVATE KEY-----", "Rotate the key monthly.")
+        # Premise: redacting each paragraph on its own would leak the payload paragraphs.
+        for line in (payload, payload2):
+            self.assertEqual(chunk_mod.redact_source_bytes_v3(line.encode())[1], ())
+        staged, _lines, info = snap_mod._stage_source(
+            "keys.docx", raw, tokenizer_version=chunk_mod.TOKENIZER_VERSION_V3, include_containers=True,
+            min_bytes=300, max_bytes=1024, overlap_bytes=0, previously_indexed=False)
+        self.assertEqual(info["container_status"], "ok")
+        joined = "\n".join(u.text for u in staged)
+        for frag in (payload, payload2, payload[8:20]):
+            self.assertNotIn(frag, joined)
+        self.assertIn("Rotate the key monthly", joined)
+        self.assertIn("Deployment notes", joined)
+        snap = AtlasSnapshot.build_from_sources([("keys.docx", raw)], HashingEncoder(dim=64),
+                                                include_containers=True)
+        # Caller-supplied derived units never bypass full admission (no synthetic `ok` census backfill).
+        routing, mvs = HashingEncoder(dim=64).encode_units([u.text for u in staged], max_subspans=4)
+        with self.assertRaisesRegex(ValueError, "does not accept unverified derived units"):
+            AtlasSnapshot.build_from_precomputed(staged, routing, mvs, tokenizer_version=chunk_mod.TOKENIZER_VERSION_V3,
+                                                 redacted_text_provenance=True, include_containers=True)
+        segs = {s.locator: s.utf8_bytes for s in extract_docx(raw).segments}
+        ptrs = _derived_ptrs(snap)
+        self.assertTrue(ptrs)
+        for p in ptrs:
+            # The custody digest stays bound to the ORIGINAL extracted bytes and verifies end to end.
+            orig = segs[p.locator][p.utf8_start:p.utf8_end]
+            self.assertEqual(p.derived_span_sha256, sha(orig))
+            self.assertEqual(verify_derived_span(raw, **{k: getattr(p, k) for k in _DERIVED_IDENTITY}), orig)
+
+
+class Track2BServingSurfaceTests(_CorpusCase):
+    """Section 5 item 8: both maintenance paths, real CoreReadSession + shell reads and /chat, both
+    MCP renderers, both pin digests."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("notes.txt", b"plain text notes about orchards and pears\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llama shearing", "Second paragraph about alpacas"))
+        if fitz is not None:
+            self.write("doc.pdf", _pdf("Revenue grew strongly in llama farming", "Appendix alpaca census"))
+
+    def test_both_maintenance_paths_admit_containers(self):
+        out = self.cli_maintain()
+        self.assertTrue(out["include_containers"])
+        cli_ptrs = {(p.source_id, p.locator) for p in _derived_ptrs(AtlasSnapshot.load(self.index))}
+        self.assertIn(("memo.docx", "docx:para=0"), cli_ptrs)
+        shutil.rmtree(self.index)
+        self._run(atlas_main.main, ["build", str(self.root), "--out", str(self.index)])
+        self.assertTrue(self.meta()["include_containers"])
+        self.assertEqual({(p.source_id, p.locator) for p in _derived_ptrs(AtlasSnapshot.load(self.index))},
+                         cli_ptrs)
+        before = {p.unit_id for p in _derived_ptrs(AtlasSnapshot.load(self.index)) if p.source_id == "memo.docx"}
+        self.write("memo.docx", _docx("Quarterly memo about llama shearing", "Edited alpaca paragraph"))
+        self.main_sync()
+        after = [p for p in _derived_ptrs(AtlasSnapshot.load(self.index)) if p.source_id == "memo.docx"]
+        self.assertTrue(after and before.isdisjoint({p.unit_id for p in after}))
+        # Human orient displays of both CLIs never touch raw fields of a derived pointer.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            atlas_main.main(["orient", str(self.index), "llama shearing memo", "--k", "8"])
+            cli.main(["orient", "llama shearing memo", "--index", str(self.index), "--k", "8",
+                      "--max-per-source", "0"])
+        self.assertIn("[docx:para=", buf.getvalue())
+
+    def test_cli_derived_follow_selectors(self):
+        self.write("dup.docx", _docx("Repeated quarterly paragraph text", "Repeated quarterly paragraph text"))
+        self.cli_maintain()
+        snap = AtlasSnapshot.load(self.index)
+        p1, p2 = sorted((p for p in _derived_ptrs(snap) if p.source_id == "dup.docx"), key=lambda p: p.unit_id)
+        self.assertEqual(p1.derived_span_sha256, p2.derived_span_sha256)
+        opened = self.index.parent / "opened.json"
+
+        def orient(receipts, follow):
+            opened.write_text(json.dumps(receipts), encoding="utf-8")
+            return self._run(cli.main, ["orient", "repeated quarterly paragraph", "--index", str(self.index),
+                                        "--json", "--opened-json", str(opened), "--follow-id", follow])
+
+        w = pointer_to_wire_dict(p1)
+        out = orient([w], "index:0")
+        self.assertNotIn(p1.unit_id, {p.get("unit_id") for p in out["pointers"]})
+        # Positive control: a sha: / source: follow of a derived receipt whose text is unique works ...
+        unique = next(p for p in _derived_ptrs(snap) if p.source_id == "memo.docx" and p.locator == "docx:para=0")
+        for follow in (f"sha:{unique.derived_span_sha256}",):
+            orient([pointer_to_wire_dict(unique)], follow)
+        # ... while the duplicate paragraphs make the same selectors ambiguous: refused, never guessed.
+        for follow in (f"sha:{p1.derived_span_sha256}", "source:dup.docx"):
+            with self.subTest(follow=follow), self.assertRaisesRegex(SystemExit, "--follow-id"):
+                orient([w], follow)
+        for bad in ([{**w, "byte_start": 0}], [{**w, "chunk_sha256s": [p1.derived_span_sha256]}]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "Invalid --opened-json"):
+                orient(bad, "index:0")
+
+    def test_core_read_session_and_shell_reads_and_chat(self):
+        self.cli_maintain()
+        atlas = self.atlas()
+        res = atlas.orient("llama shearing memo alpacas", k=8, max_per_source=None)
+        derived = [p for p in res.pointers if p.kind == "derived" and p.source_id == "memo.docx"]
+        self.assertTrue(derived)
+        p = derived[0]
+        state = atlas.head().payload
+        root, excludes = self.root.resolve(), (self.index.resolve(),)
+        segs = {s.locator: s.utf8_bytes for s in extract_docx((self.root / "memo.docx").read_bytes()).segments}
+        expected = segs[p.locator][p.utf8_start:p.utf8_end]
+
+        reader = CoreReadSession(atlas, res, verified_reader=lambda q: shell._verified_bytes(state, root, excludes, q),
+                                 calls=8, max_bytes=1 << 20)
+        opened = reader.read(p)
+        self.assertEqual(opened[1], expected)
+        row = reader.core_opened[-1]
+        self.assertEqual({k: row[k] for k in _DERIVED_IDENTITY}, {k: getattr(p, k) for k in _DERIVED_IDENTITY})
+        self.assertFalse({"byte_start", "byte_end", "sha256", "chunk_sha256s"} & set(row))
+        nxt = reader.orient("llama shearing memo alpacas", k=8, max_per_source=None)  # receipts round-trip
+        self.assertNotIn(p.unit_id, {q.unit_id for q in nxt.pointers})
+        # A raw fetch_range session can never open a derived pointer.
+        raw_reader = CoreReadSession(atlas, res, fetch_range=lambda *a: b"x", calls=8, max_bytes=1 << 20)
+        with self.assertRaisesRegex(ValueError, "verified_reader"):
+            raw_reader.read(p)
+        # A pointer forged onto the right file but a different span is refused by the shell verifier.
+        fields = {f: getattr(p, f) for f in DerivedPointer.__dataclass_fields__}
+        for forged in ({**fields, "utf8_end": p.utf8_end - 1},
+                       {**fields, "locator": "docx:para=9"},
+                       {**fields, "file_sha256": "0" * 64}):
+            with self.assertRaises(ValueError, msg=forged):
+                shell._verified_bytes(state, root, excludes, DerivedPointer(**forged))
+
+        # The trusted fast path needs a FULLY admitted census record: a synthetic / non-ok / size-less
+        # entry (the old precomputed backfill shape) is refused before any span is re-derived.
+        targets = [p]
+        if fitz is not None:  # the single-page PDF fast path (`_verify_admitted_pdf_span`)
+            pdf_p = next(q for q in _derived_ptrs(atlas.snapshot) if q.source_id == "doc.pdf")
+            self.assertEqual(shell._verified_bytes(state, root, excludes, pdf_p)[:7], b"Revenue")
+            targets.append(pdf_p)
+        never = AssertionError("span verified")
+        for q in targets:
+            obs = dict(state.source_obs[q.source_id])
+            self.assertEqual((obs["container_status"], obs["byte_len"]),
+                             ("ok", (self.root / q.source_id).stat().st_size))
+            for label, patch in (("status", {"container_status": "excluded:corrupt"}), ("byte_len 0", {"byte_len": 0}),
+                                 ("byte_len off", {"byte_len": obs["byte_len"] + 1})):
+                forged_state = dc_replace(state, source_obs={**state.source_obs, q.source_id: {**obs, **patch}})
+                with self.subTest(q.source_id, label=label), \
+                        mock.patch.object(extract, "verify_derived_span", side_effect=never), \
+                        mock.patch.object(extract, "_verify_admitted_pdf_span", side_effect=never), \
+                        self.assertRaisesRegex(ValueError, "not a fully admitted container"):
+                    shell._verified_bytes(forged_state, root, excludes, q)
+
+        # The real interactive shell: /open on a derived pointer and /chat evidence.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.dict(os.environ, ATLAS_INDEX=str(self.index), ATLAS_CORPUS=str(self.root)):
+            with mock.patch.object(shell.Session, "orient", autospec=True) as run:
+                self.assertEqual(shell.main(["test"]), 0)
+                session = run.call_args.args[0]
+            session.args.max_per_source = 0
+            session.execute("llama shearing memo")
+            self.assertIn("[docx:para=", out.getvalue())
+            n = next(i for i, q in enumerate(session.last_pointers, 1)
+                     if q.kind == "derived" and q.source_id == "memo.docx")
+            session.execute(f"/open {n}")
+            self.assertIn(session.last_pointers[n - 1].locator, {r.get("locator") for r in session.session_receipts})
+            with mock.patch.object(shell.Session, "chat", autospec=True) as chat:
+                session.execute("/chat llama shearing memo")
+            evidence = chat.call_args.args[2]
+            self.assertIn("[docx:para=", evidence)
+            self.assertIn("llama shearing", evidence)
+
+    def test_mcp_renderers_and_pin_digests(self):
+        self.cli_maintain()
+        atlas = self.atlas()
+        q = {"query": "llama shearing memo alpacas", "k": 6}
+        for kw in ({}, {"compact": True}, {"lean_mcp": True}, {"lean_mcp": True, "output_style": "free_form"}):
+            with self.subTest(**kw):
+                out = mcp_orient.OrientServer(atlas, max_per_source=0, **kw).call_orient(q)
+                self.assertFalse(out.get("isError"))
+                text = out["content"][0]["text"]
+                self.assertIn("docx:para=", text)
+                sc = out.get("structuredContent") or json.loads(text)
+                ptrs = [p for p in sc["pointers"] if "locator" in p]
+                self.assertTrue(ptrs)
+                for p in ptrs:
+                    self.assertFalse({"byte_start", "byte_end", "sha256"} & set(p))
+        d_mcp, d_pin = mcp_orient.snapshot_content_digest(atlas.snapshot), wave1c._compute_pin_digest(atlas.head().payload)
+        # Raw-only pins keep the exact legacy wave1c digest formula.
+        enc = HashingEncoder(dim=64)
+        rs = Atlas(AtlasSnapshot.build_from_sources([("notes.txt", b"plain notes\n" * 9)], enc), enc).head().payload
+        h = hashlib.sha256(f"wave1c-pin-v1:{int(rs.epoch_id)}:{int(rs.data_version)}\n".encode())
+        for uid in sorted(int(u) for u in rs.active_ids):
+            p = rs.pointers[uid]
+            h.update(f"{uid}:{p.source_id}:{p.byte_start}:{p.byte_end}:{p.sha256}\n".encode())
+        self.assertEqual(wave1c._compute_pin_digest(rs), h.hexdigest())
+        # Census independence: a derived pointer's file_sha256 must agree with its census record (both
+        # digests share `update_canonical_pointer_digest`); a missing / short / foreign record fails closed.
+        state = atlas.head().payload
+        obs = dict(state.source_obs["memo.docx"])
+        for label, rec in (("disagreeing digest", {**obs, "content_sha256": "0" * 64}),
+                           ("16-hex digest", {**obs, "content_sha256": obs["content_sha256"][:16]}),
+                           ("raw-kind record", {k: v for k, v in obs.items() if k != "kind"}),
+                           ("missing record", None)):
+            census = {k: v for k, v in state.source_obs.items() if k != "memo.docx"}
+            if rec is not None:
+                census["memo.docx"] = rec
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "fail-closed"):
+                wave1c._compute_pin_digest(dc_replace(state, source_obs=census))
+        # P2-1: only a full 64-hex census digest proves "unchanged" (no 16-hex source_version fallback).
+        legacy = AtlasSnapshot.load(self.index)
+        sha_txt = sha((self.root / "notes.txt").read_bytes())
+        self.assertTrue(snap_mod.source_unchanged(legacy, "notes.txt", sha_txt, include_containers=True))
+        for bad in ("", sha_txt[:16]):
+            legacy.source_census["notes.txt"] = {**legacy.source_census["notes.txt"], "content_sha256": bad}
+            self.assertFalse(snap_mod.source_unchanged(legacy, "notes.txt", sha_txt, include_containers=True))
+        # A derived identity change moves both digests.
+        self.write("memo.docx", _docx("Quarterly memo about llama shearing", "Second paragraph about alpacas",
+                                      "Third paragraph"))
+        self.cli_maintain()
+        atlas2 = self.atlas()
+        self.assertNotEqual(mcp_orient.snapshot_content_digest(atlas2.snapshot), d_mcp)
+        self.assertNotEqual(wave1c._compute_pin_digest(atlas2.head().payload), d_pin)
+
+
+class Track2BRawCensusConvergenceTests(_CorpusCase):
+    """P2-1: with no 16-hex `source_version` fallback, an untracked raw census entry (precomputed /
+    pre-census build: `content_sha256 == ""`) is re-staged ONCE, gains its full 64-hex digest, and every
+    later sync over identical bytes is a no-op (never resubmitted forever)."""
+
+    def test_untracked_raw_census_converges_to_full_digests(self):
+        files = {"a.txt": b"alpha notes about orchards\n" * 20, "b.txt": b"beta notes about pears\n" * 20}
+        for sid, data in files.items():
+            self.write(sid, data)
+        enc = HashingEncoder(dim=64)
+        units = [u for sid, d in files.items()
+                 for u in chunk_mod.chunk_bytes(sid, d, min_bytes=300, max_bytes=1024, overlap_bytes=0)]
+        routing, mvs = enc.encode_units([u.text for u in units], max_subspans=4)
+        AtlasSnapshot.build_from_precomputed(units, routing, mvs, encoder_id=enc.model_id).save(self.index)
+        self.assertEqual({e["content_sha256"] for e in self.meta()["source_census"].values()}, {""})
+        self.main_sync()
+        census = self.meta()["source_census"]
+        self.assertEqual({sid: e["content_sha256"] for sid, e in census.items()},
+                         {sid: sha(d) for sid, d in files.items()})
+        v = self.version()
+        for _ in range(2):
+            self.main_sync()
+            self.assertEqual(self.version(), v)
+
+
+class Track2BPolicyAndReplacementTests(_CorpusCase):
+    """Section 5 item 9: same-byte policy / spec changes, image-only PDFs, .txt <-> container
+    replacement, and the admitted-PDF fast path vs full verification."""
+
+    def test_same_byte_policy_flip_and_policy_only_change(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llamas"))
+        self.cli_maintain()
+        v0 = self.version()
+        self.cli_maintain("--no-containers")
+        v1 = self.version()
+        self.assertGreater(v1, v0)
+        self.assertFalse(self.meta()["include_containers"])
+        self.assertEqual(_derived_ptrs(AtlasSnapshot.load(self.index)), [])
+        c1 = self.content()
+        self.cli_maintain()  # inherits the persisted (now off) policy: no-op on both paths
+        self.assertEqual(self.version(), v1)
+        self.main_sync()
+        self.assertEqual(self.content(), c1)
+        self.main_sync("--containers")
+        self.assertTrue(self.meta()["include_containers"])
+        self.assertTrue(_derived_ptrs(AtlasSnapshot.load(self.index)))
+        # A policy-only change (no container in the corpus) still advances and persists.
+        (self.root / "memo.docx").unlink()
+        self.cli_maintain()
+        v2 = self.version()
+        self.cli_maintain("--no-containers")
+        self.assertGreater(self.version(), v2)
+        self.assertFalse(self.meta()["include_containers"])
+        # Text-only fresh index: a policy flip alone on a raw-format generation.
+        shutil.rmtree(self.index)
+        self.cli_maintain("--no-containers")
+        self.assertNotIn("include_containers", self.meta())
+        v3 = self.version()
+        self.cli_maintain("--containers")
+        self.assertGreater(self.version(), v3)
+        self.assertEqual((self.meta()["format"], self.meta()["include_containers"]), (snap_mod.FORMAT_V3, True))
+
+    @needs_fitz
+    def test_image_only_pdf_zero_units_is_stable(self):
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("scan.pdf", PdfExtractTests.pdf(["IMAGE", "IMAGE"]))
+        self.cli_maintain()
+        v = self.version()
+        snap = AtlasSnapshot.load(self.index)
+        census = snap.source_census["scan.pdf"]
+        self.assertEqual((census["kind"], census["container_status"], census["uncovered_pages"]),
+                         ("derived", "empty_container", 2))
+        self.assertEqual(census["content_sha256"], sha((self.root / "scan.pdf").read_bytes()))
+        self.assertEqual(_derived_ptrs(snap), [])
+        self.assertEqual(self.meta()["format"], snap_mod.FORMAT_V4_DERIVED)
+        c = self.content()
+        self.cli_maintain()
+        self.assertEqual(self.version(), v)
+        self.main_sync()
+        self.assertEqual(self.content(), c)
+
+    def test_txt_container_replacement(self):
+        container = ("report.pdf", _pdf("Quarterly report on llamas")) if fitz is not None else \
+            ("report.docx", _docx("Quarterly report on llamas"))
+        self.write("report.txt", b"Quarterly report on llamas, text edition\n" * 3)
+        self.cli_maintain()
+        (self.root / "report.txt").unlink()
+        self.write(*container)
+        self.main_sync()
+        snap = AtlasSnapshot.load(self.index)
+        self.assertNotIn("report.txt", snap.active_source_ids())
+        ptrs = _derived_ptrs(snap)
+        self.assertEqual({p.source_id for p in ptrs}, {container[0]})
+        self.assertTrue(all((p.line_start, p.line_end) == (0, 0) for p in ptrs))
+        (self.root / container[0]).unlink()
+        self.write("report.txt", b"Back to text\n" * 3)
+        self.cli_maintain()
+        snap = AtlasSnapshot.load(self.index)
+        self.assertEqual(_derived_ptrs(snap), [])
+        raw = [snap._pointer_at(int(u)) for u in snap.active_ids]
+        self.assertTrue(raw and all(p.kind == "raw" and p.source_id == "report.txt" and p.line_start >= 1
+                                    for p in raw))
+
+    @needs_fitz
+    def test_pdf_fast_path_vs_full_verify_cumulative_overflow(self):
+        raw = _pdf("a" * 40, "b" * 40)
+        with mock.patch.object(extract, "MAX_EXTRACTED_BYTES", 60):
+            # Admission (full extraction) refuses the container: it never yields an admitted pointer.
+            assert_reason(self, ContainerExtractionError, "resource_limit_pdf", extract_pdf, raw)
+            spec = spec_sha256(extract.pdf_extractor_spec())
+            doc = extract._open_pdf(fitz, raw)
+            try:
+                page0 = extract._pdf_page_bytes(doc, 0, extract._pdf_flags(fitz))
+            finally:
+                doc.close()
+            args = dict(file_sha256=sha(raw), extractor_spec_sha256=spec, locator="pdf:page=0",
+                        utf8_start=0, utf8_end=len(page0), derived_span_sha256=sha(page0))
+            assert_reason(self, SpanVerificationError, "extraction_failed", verify_derived_span, raw, **args)
+            # The private fast path checks one page only: sound ONLY behind full admission.
+            self.assertEqual(extract._verify_admitted_pdf_span(raw, **args), page0)
+
+    def test_pdf_fast_path_vs_full_verify_lazy_corruption_on_another_page(self):
+        class Page:
+            def __init__(self, doc, p):
+                self.doc, self.p = doc, p
+
+            def get_text(self, *a, **k):
+                if self.p == 1:
+                    self.doc.is_repaired = True  # MuPDF repairs lazily while loading page 1
+                return f"page {self.p} text"
+
+        class Doc(_FakeDoc):
+            page_count = 2
+
+            def load_page(self, p):
+                return Page(self, p)
+
+        fake = mock.Mock(TEXT_DEHYPHENATE=16, TEXT_PRESERVE_WHITESPACE=2, version=("0", "0", None))
+        fake.open.side_effect = lambda *a, **k: Doc(False)
+        raw = b"%PDF-fake-two-pages"
+        with mock.patch.dict(sys.modules, {"fitz": fake}):
+            assert_reason(self, ContainerExtractionError, "corrupt_pdf", extract_pdf, raw)
+            spec = spec_sha256(extract.pdf_extractor_spec())
+            base = dict(file_sha256=sha(raw), extractor_spec_sha256=spec, utf8_start=0)
+            p0 = dict(base, locator="pdf:page=0", utf8_end=len(b"page 0 text"),
+                      derived_span_sha256=sha(b"page 0 text"))
+            p1 = dict(base, locator="pdf:page=1", utf8_end=len(b"page 1 text"),
+                      derived_span_sha256=sha(b"page 1 text"))
+            assert_reason(self, SpanVerificationError, "extraction_failed", verify_derived_span, raw, **p0)
+            self.assertEqual(extract._verify_admitted_pdf_span(raw, **p0), b"page 0 text")
+            assert_reason(self, SpanVerificationError, "extraction_failed", extract._verify_admitted_pdf_span,
+                          raw, **p1)
+
+
+class Track2BPreflightTests(_CorpusCase):
+    """Section 5 item 10: Tier-1 and salient preflight refuse BEFORE any mutation."""
+
+    REFUSAL = r"cannot cover \.pdf/\.docx container"  # emitted only by the two container preflights
+
+    def setUp(self):
+        super().setUp()
+        self.write("notes.txt", b"plain text notes about orchards\n" * 4)
+        self.write("memo.docx", _docx("Quarterly memo about llamas"))
+        self.cli_maintain()
+        self.before = self.manifest_bytes()
+        self.write("notes.txt", b"edited notes about orchards\n" * 4)  # a pending edit
+
+    def _untouched(self):
+        self.assertEqual(self.manifest_bytes(), self.before)
+        self.assertFalse((self.index / atlas_main.TIER1_LINK).exists())
+        self.assertFalse(atlas_main._default_kv_dir(self.index).exists())
+        self.assertFalse((self.index / cli.SALIENT_FILE).exists())
+
+    def test_tier1_preflight(self):
+        model = self.index.parent / "no-model"
+        with mock.patch.object(atlas_main, "_make_kv_reader", side_effect=AssertionError("reader loaded")):
+            for flags in (["--kv-model", str(model)], ["--deep", "--kv-model", str(model)]):
+                with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                    self.main_sync(*flags)
+                self._untouched()
+            out = self.index.parent / "tier1-build"
+            with self.assertRaisesRegex(SystemExit, "Tier-1"):
+                self._run(atlas_main.main, ["build", str(self.root), "--out", str(out), "--containers",
+                                            "--deep", "--kv-model", str(model)])
+            self.assertFalse((out / "manifest.json").exists())
+            # Opting out (text-only) passes the preflight and only then needs a real reader.
+            with self.assertRaisesRegex(AssertionError, "reader loaded"):
+                self.main_sync("--no-containers", "--kv-model", str(model))
+        self.assertEqual(self.manifest_bytes(), self.before)
+
+    def test_salient_preflight(self):
+        with mock.patch.object(cli, "_token_encoder_for", side_effect=AssertionError("token encoder loaded")):
+            with self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                self.cli_maintain("--salient")
+            self._untouched()
+            # A fresh --salient index defaults to text-only; an explicit --containers is refused.
+            fresh = self.index.parent / "fresh-salient"
+            with self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                self._run(cli.main, ["maintain", str(self.root), "--index", str(fresh), "--encoder", "hashing",
+                                     "--salient", "--containers"])
+            self.assertFalse((fresh / "manifest.json").exists())
+
+    def test_preflight_rejections_leave_existing_tier1_bindings_and_pin_identical(self):
+        """Mixed corpus (raw + container) with an EXISTING attached Tier-1 bank: every Tier-1 / salient
+        preflight refusal leaves the bank, its binding link, the manifest and both pin digests
+        byte-identical (the bank is attached, so a commit WOULD have revoked into it)."""
+        kv = _attach_genesis_bank(self.index)
+        link = (self.index / atlas_main.TIER1_LINK).read_bytes()
+        bank = _file_tree(kv)
+        self.assertTrue(bank)
+        pin = wave1c._compute_pin_digest(self.atlas().head().payload)
+        content = mcp_orient.snapshot_content_digest(AtlasSnapshot.load(self.index))
+
+        def identical():
+            self.assertEqual(self.manifest_bytes(), self.before)
+            self.assertEqual((self.index / atlas_main.TIER1_LINK).read_bytes(), link)
+            self.assertEqual(_file_tree(kv), bank)
+            self.assertEqual(wave1c._compute_pin_digest(self.atlas().head().payload), pin)
+            self.assertEqual(mcp_orient.snapshot_content_digest(AtlasSnapshot.load(self.index)), content)
+            self.assertFalse((self.index / cli.SALIENT_FILE).exists())
+
+        model = self.index.parent / "no-model"
+        with mock.patch.object(atlas_main, "_make_kv_reader", side_effect=AssertionError("reader loaded")):
+            for flags in (["--kv-model", str(model)], ["--deep", "--kv-model", str(model)]):
+                with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                    self.main_sync(*flags)
+                identical()
+        with mock.patch.object(cli, "_token_encoder_for", side_effect=AssertionError("token encoder loaded")):
+            with self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                self.cli_maintain("--salient")
+            identical()
+        # Non-vacuous: without Tier-1 / salient flags the pending edit commits AND revokes into the bank.
+        self.main_sync()
+        self.assertNotEqual(self.manifest_bytes(), self.before)
+        self.assertNotEqual(_file_tree(kv), bank)
+        self.assertEqual((self.index / atlas_main.TIER1_LINK).read_bytes(), link)
+
+    def _text_only_index_then_new_container(self):
+        """A policy-ON index with NO live derived source yet: only the "this sync admits a container"
+        clause can refuse (the live-derived clause has nothing to see)."""
+        shutil.rmtree(self.index)
+        (self.root / "memo.docx").unlink()
+        self.cli_maintain()
+        meta = self.meta()
+        self.assertEqual((meta["format"], meta["include_containers"]), (snap_mod.FORMAT_V3, True))
+        self.before = self.manifest_bytes()
+        self.write("new.docx", _docx("A brand new memo about alpacas"))
+
+    def test_tier1_preflight_refuses_a_newly_admitted_container(self):
+        self._text_only_index_then_new_container()
+        model = self.index.parent / "no-model"
+        with mock.patch.object(atlas_main, "_make_kv_reader", side_effect=AssertionError("reader loaded")):
+            with self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                self.main_sync("--kv-model", str(model))
+        self._untouched()
+
+    def test_salient_preflight_refuses_a_newly_admitted_container(self):
+        self._text_only_index_then_new_container()
+        with mock.patch.object(cli, "_token_encoder_for", side_effect=AssertionError("token encoder loaded")):
+            with self.assertRaisesRegex(SystemExit, self.REFUSAL):
+                self.cli_maintain("--salient")
+        self._untouched()
 
 
 if __name__ == "__main__":

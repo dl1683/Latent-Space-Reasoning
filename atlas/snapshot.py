@@ -45,6 +45,9 @@ from .chunk import (
     _check_tokenizer_version,
     _is_link_or_junction,
     chunk_bytes,
+    chunk_derived,
+    container_kind,
+    derived_logical_document,
     has_secret_prefix_v2,
     is_secret_path_v3,
     redact_path_v3,
@@ -53,6 +56,17 @@ from .chunk import (
 )
 from .embed import (
     Encoder, _encoder_batch_gen, _encoder_fingerprint, _encoder_tx_state, validate_encoder_for_snapshot,
+)
+from .extract import (
+    ContainerExtractionError,
+    ExtractorUnavailableError,
+    canonical_pointer_identity,
+    docx_extractor_spec,
+    extract_docx,
+    extract_pdf,
+    parse_locator,
+    pdf_extractor_spec,
+    spec_sha256,
 )
 from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
@@ -69,6 +83,16 @@ _V3_TRASH_ARRAYS_DIR_RE = re.compile(r"\.trash_arrays_e[0-9]+_v[0-9]+_[0-9a-f]{8
 # v4 = v3 lineage rules + dual-channel unit-norm INT8 dense columns (`raw_x_q8`/`raw_x_inv`,
 # `z_epoch_q8`/`z_epoch_inv`) and a persisted `live_x_sum`; `"dense_storage": "int8"` is required.
 FORMAT_V4 = "latent-atlas-v4"
+# Derived-capable formats: the FORMAT_V3 (FP32) / FORMAT_V4 (INT8) column layouts plus PDF / DOCX
+# container sources, whose units carry UTF-8 spans of extracted text (NOT raw byte offsets) in the
+# shared p_b0 / p_b1 / p_sha columns, bound by a checksum-pinned derived-unit sidecar. Every pre-derived
+# reader rejects these strings in `validate_manifest_format_and_tokenizer` (fail closed: never reads
+# derived spans as raw offsets). Tokenizer v3 only (whole logical-document v3 redaction).
+FORMAT_V4_DERIVED = "atlas-v4-derived"  # FP32 dense columns
+FORMAT_V5_INT8_DERIVED = "atlas-v5-int8-derived"  # INT8 dense columns (`dense_storage: "int8"`)
+_DERIVED_FORMATS = (FORMAT_V4_DERIVED, FORMAT_V5_INT8_DERIVED)
+_MINTED_ARRAYS_FORMATS = (FORMAT_V3, FORMAT_V4, *_DERIVED_FORMATS)
+_INT8_FORMATS = (FORMAT_V4, FORMAT_V5_INT8_DERIVED)
 DENSE_STORAGE_MODES = ("fp32", "int8")
 # Immutable format <-> tokenizer table (never derived from TOKENIZER_VERSION_CURRENT).
 _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
@@ -76,15 +100,27 @@ _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
     FORMAT_V2: (TOKENIZER_VERSION_V1,),
     FORMAT_V3: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
     FORMAT_V4: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
+    FORMAT_V4_DERIVED: (TOKENIZER_VERSION_V3,),
+    FORMAT_V5_INT8_DERIVED: (TOKENIZER_VERSION_V3,),
 }
 _V4_DENSE_FILES = ("raw_x_q8", "raw_x_inv", "z_epoch_q8", "z_epoch_inv", "live_x_sum")
 _DECODE_CHUNK_ROWS = 4096
 
 
-def _manifest_format_fields(tokenizer_version: int, dense_storage: str = "fp32") -> dict[str, Any]:
+def _manifest_format_fields(
+    tokenizer_version: int, dense_storage: str = "fp32", *, derived: bool = False,
+) -> dict[str, Any]:
     """Format keys save() writes for a lineage's tokenizer: v1 keeps bit-compatible FORMAT_V2 (no
     tokenizer key); v2 and v3 write FORMAT_V3 with their exact version (never downgraded). INT8
-    dense storage writes FORMAT_V4 + `dense_storage` (v2 / v3 tokenizers only)."""
+    dense storage writes FORMAT_V4 + `dense_storage` (v2 / v3 tokenizers only). A `derived`
+    (container-capable) generation writes FORMAT_V4_DERIVED (FP32) / FORMAT_V5_INT8_DERIVED (INT8),
+    tokenizer v3 only."""
+    if derived:
+        if tokenizer_version != TOKENIZER_VERSION_V3:
+            raise ValueError(f"derived container formats require tokenizer v3 (got {tokenizer_version!r})")
+        if dense_storage == "int8":
+            return {"format": FORMAT_V5_INT8_DERIVED, "tokenizer_version": 3, "dense_storage": "int8"}
+        return {"format": FORMAT_V4_DERIVED, "tokenizer_version": 3}
     if dense_storage == "int8":
         if tokenizer_version not in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
             raise ValueError(f"{FORMAT_V4} requires tokenizer v2 or v3 (got {tokenizer_version!r})")
@@ -131,6 +167,108 @@ def _redact_units_and_lines(
     if lines is not None:
         lines = _redacted_line_hashes_from_redacted(redacted, intervals)
     return units, lines
+
+
+# Census keys only a container (derived) source entry carries; a raw entry never has any of them.
+_CONTAINER_CENSUS_KEYS = ("kind", "container", "extractor_spec_sha256", "container_status", "uncovered_pages")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def _active_extractor_spec(container: str) -> str:
+    """Pinned spec digest of the ACTIVE extractor for `container` (ExtractorUnavailableError for a
+    PDF without PyMuPDF)."""
+    return spec_sha256(pdf_extractor_spec() if container == "pdf" else docx_extractor_spec())
+
+
+def source_unchanged(snapshot: "AtlasSnapshot", source_id: str, file_sha256: str, *, include_containers: bool) -> bool:
+    """True when a scanned `source_id` (FULL whole-file digest `file_sha256`) needs no re-staging under
+    `include_containers`: same variant, same full digest and, for a container, the same ACTIVE
+    extractor spec (spec drift re-extracts). Never a truncated-version comparison: a raw census entry
+    without a full 64-hex `content_sha256` (legacy / precomputed) is "changed" and re-staged.
+    A container whose extractor is unavailable is "changed" (its re-staging then aborts the sync when
+    it was indexed), except a record that was itself only ever `extractor_unavailable`."""
+    entry = snapshot.source_census.get(source_id) or {}
+    container = container_kind(source_id) if include_containers else None
+    if container is None:
+        uids = snapshot.source_to_units.get(source_id) or ()
+        if entry.get("kind") == "derived" or not uids:
+            return False
+        # Only a full 64-hex census digest can prove "unchanged"; a missing one (legacy / precomputed
+        # untracked entry) re-stages the source (fail closed, never a 16-hex source_version match).
+        full = entry.get("content_sha256")
+        return isinstance(full, str) and _HEX64_RE.fullmatch(full) is not None and full == file_sha256
+    if entry.get("kind") != "derived" or entry.get("container") != container or entry.get("content_sha256") != file_sha256:
+        return False
+    try:
+        spec = _active_extractor_spec(container)
+    except ExtractorUnavailableError:
+        return entry.get("container_status") == "extractor_unavailable"
+    return entry.get("container_status") != "extractor_unavailable" and entry.get("extractor_spec_sha256") == spec
+
+
+def _stage_source(
+    source_id: str, data: bytes, *, tokenizer_version: int, include_containers: bool,
+    min_bytes: int, max_bytes: int, overlap_bytes: int, previously_indexed: bool,
+) -> tuple[list[RawUnit], tuple[bytes, ...] | None, dict[str, Any] | None]:
+    """`(units, line digests | None, container census fields | None)` of ONE source.
+
+    Raw sources (any source while `include_containers` is off): `chunk_bytes` + whole-source v3
+    redaction, exactly as before. A container source (`.pdf` / `.docx` under `include_containers`):
+    full fail-closed extraction, UTF-8-safe derived chunking per segment, and ONE v3 redaction over the
+    WHOLE logical document (all segments joined, so a secret crossing a page / paragraph boundary is
+    caught); unit `text` is the redacted slice while each unit's `derived_span_sha256` stays bound to
+    the ORIGINAL segment bytes; line digests fingerprint the extracted text (never raw PDF / ZIP
+    bytes). A deterministic extraction failure (corrupt / encrypted / oversized / unsafe) yields zero
+    units and an explicit `excluded:<reason>` status (the source is retired, never served stale). A
+    missing extractor aborts the transaction (ExtractorUnavailableError) when the source was already
+    indexed, and is recorded as `extractor_unavailable` (zero units) otherwise."""
+    container = container_kind(source_id) if include_containers else None
+    if container is None:
+        return (*_redact_units_and_lines(
+            source_id, data,
+            chunk_bytes(source_id, data, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes),
+            tokenizer_version,
+        ), None)
+    if tokenizer_version != TOKENIZER_VERSION_V3:
+        raise ValueError("container (derived) sources require a tokenizer-v3 lineage (fail-closed)")
+    lines: tuple[bytes, ...] | None = None if is_withheld_path(source_id) else ()
+    info: dict[str, Any] = {"kind": "derived", "container": container, "extractor_spec_sha256": "",
+                            "container_status": "", "uncovered_pages": None}
+    try:
+        extracted = extract_pdf(data) if container == "pdf" else extract_docx(data)
+    except ExtractorUnavailableError:
+        if previously_indexed:
+            raise  # never retire / revoke an indexed container because the extractor vanished
+        info["container_status"] = "extractor_unavailable"
+        return [], lines, info
+    except ContainerExtractionError as exc:
+        info["extractor_spec_sha256"] = _active_extractor_spec(container)
+        info["container_status"] = f"excluded:{exc.reason}"
+        return [], lines, info
+    info["extractor_spec_sha256"] = extracted.extractor_spec_sha256
+    info["container_status"] = extracted.status
+    if container == "pdf":
+        info["uncovered_pages"] = int(extracted.uncovered_pages or 0)
+    units = chunk_derived(
+        source_id, extracted, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
+    )
+    joined, offsets = derived_logical_document(extracted.segments)
+    if joined:
+        redacted, intervals = redact_source_bytes_v3(joined)
+        if intervals:
+            seg_off = {seg.locator: off for seg, off in zip(extracted.segments, offsets)}
+            units = [
+                _dc_replace(u, text=redacted[seg_off[u.locator] + u.byte_start: seg_off[u.locator] + u.byte_end]
+                            .decode("utf-8", errors="strict"))
+                for u in units
+            ]
+        if lines is not None:
+            lines = _redacted_line_hashes_from_redacted(redacted, intervals)
+    return units, lines, info
+
+
+def _container_fields(entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: entry[k] for k in _CONTAINER_CENSUS_KEYS if k in entry}
 
 
 def _frozen_sources(sources: Iterable[tuple[str, Any]]) -> tuple[tuple[str, bytes], ...]:
@@ -352,16 +490,25 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
     if not isinstance(fmt, str) or fmt not in _FORMAT_TOKENIZERS:
         raise ValueError(f"unsupported manifest format {fmt!r}")
     allowed = _FORMAT_TOKENIZERS[fmt]
-    if fmt == FORMAT_V4:
+    if fmt in _INT8_FORMATS:
         if meta.get("dense_storage") != "int8":
-            raise ValueError(f"{FORMAT_V4} manifest requires dense_storage 'int8' (got {meta.get('dense_storage')!r})")
+            raise ValueError(f"{fmt} manifest requires dense_storage 'int8' (got {meta.get('dense_storage')!r})")
         adir = meta.get("arrays_dir")
         if not isinstance(adir, str) or _V3_ARRAYS_DIR_RE.fullmatch(adir) is None:
-            raise ValueError(f"{FORMAT_V4} manifest arrays_dir is not a writer-minted column set")
+            raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
     elif "dense_storage" in meta:
         raise ValueError(f"manifest format {fmt!r} cannot carry dense_storage {meta['dense_storage']!r}")
+    if fmt in _DERIVED_FORMATS:
+        if not isinstance(meta.get("derived_units"), dict) or type(meta.get("include_containers")) is not bool:
+            raise ValueError(f"{fmt} manifest requires a derived_units sidecar spec and a bool include_containers")
+    elif "derived_units" in meta:
+        raise ValueError(f"manifest format {fmt!r} cannot carry derived container metadata")
+    elif "include_containers" in meta and (meta["include_containers"] is not True
+                                           or meta.get("tokenizer_version") != TOKENIZER_VERSION_V3):
+        # A raw generation may persist an ON policy (text-only so far) and nothing else.
+        raise ValueError(f"manifest format {fmt!r} carries an invalid include_containers policy")
     if "tokenizer_version" not in meta:
-        if fmt in (FORMAT_V3, FORMAT_V4):
+        if fmt in _MINTED_ARRAYS_FORMATS:
             raise ValueError(f"{fmt} manifest is missing tokenizer_version")
         _check_arrays_dir_name(fmt, meta)
         return fmt, allowed[0]
@@ -375,7 +522,7 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
 def _check_arrays_dir_name(fmt: str, meta: Mapping[str, Any]) -> None:
     """A present FORMAT_V2 / FORMAT_V3 `arrays_dir` must be ONE plain directory name under the atlas
     root: no slash or backslash separator, no `..` / `.`, no drive or absolute spelling (ValueError)."""
-    if fmt not in (FORMAT_V2, FORMAT_V3, FORMAT_V4) or "arrays_dir" not in meta:
+    if fmt not in (FORMAT_V2, *_MINTED_ARRAYS_FORMATS) or "arrays_dir" not in meta:
         return
     name = meta["arrays_dir"]
     if not isinstance(name, str):
@@ -388,6 +535,11 @@ def _check_arrays_dir_name(fmt: str, meta: Mapping[str, Any]) -> None:
 
 
 _MMAP_MIN_BYTES = 1 << 16
+_DERIVED_SIDECAR_SCHEMA = 1
+# Derived generations persist an independent per-unit variant column (0 = raw, 1 = derived) covering
+# EVERY append-only row (active AND retired); the sidecar's uid set must equal its 1-rows exactly.
+_UNIT_KIND_COLUMN = "unit_kind"
+_UNIT_KIND_RAW, _UNIT_KIND_DERIVED = 0, 1
 
 
 def _sum_rows_f64(
@@ -494,7 +646,10 @@ _COW_FIELDS = frozenset({
 
 @dataclass(frozen=True)
 class Pointer:
-    """Dumb verified source pointer emitted by orient(). Never opened by Atlas."""
+    """Dumb verified RAW source pointer emitted by orient(). Never opened by Atlas.
+
+    `[byte_start, byte_end)` are raw file byte offsets and `sha256` hashes those raw bytes. A PDF /
+    DOCX container unit is a `DerivedPointer` instead (no raw offsets at all)."""
 
     unit_id: int
     source_id: str
@@ -506,6 +661,10 @@ class Pointer:
     data_version: int
     line_start: int = 0  # 1-indexed inclusive line span (0 = unknown); not part of the binding
     line_end: int = 0
+
+    @property
+    def kind(self) -> str:
+        return "raw"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -526,6 +685,152 @@ class Pointer:
             separators=(",", ":"), ensure_ascii=True,
         )
         return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+_RAW_ONLY_FIELDS = frozenset({"byte_start", "byte_end", "sha256"})
+_DERIVED_WIRE_FIELDS = (
+    "unit_id", "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
+    "derived_span_sha256", "epoch_id", "data_version",
+)
+_RAW_WIRE_FIELDS = ("unit_id", "source_id", "source_version", "byte_start", "byte_end", "sha256", "epoch_id",
+                    "data_version")
+
+
+@dataclass(frozen=True)
+class DerivedPointer:
+    """Dumb verified DERIVED pointer into a PDF / DOCX container. Never opened by Atlas.
+
+    `[utf8_start, utf8_end)` is a UTF-8 byte span of the extracted text of `locator` (`pdf:page=N` /
+    `docx:para=N`) under the pinned extractor `extractor_spec_sha256`, `derived_span_sha256` hashes
+    that span, and `file_sha256` (full 64-hex) is the container file's identity. There are NO raw
+    file offsets: `.byte_start` / `.byte_end` / `.sha256` raise AttributeError (as `.utf8_start`,
+    `.locator`, ... do on a raw `Pointer`). `source_version` (= `file_sha256[:16]`) is display /
+    staleness only; lines are always 0 (unknown)."""
+
+    unit_id: int
+    source_id: str
+    source_version: str
+    file_sha256: str
+    extractor_spec_sha256: str
+    locator: str
+    utf8_start: int
+    utf8_end: int
+    derived_span_sha256: str
+    epoch_id: int
+    data_version: int
+    line_start: int = 0
+    line_end: int = 0
+
+    def __getattr__(self, name: str) -> Any:  # only reached when normal lookup fails
+        if name in _RAW_ONLY_FIELDS:
+            raise AttributeError(
+                f"derived pointer ({self.__dict__.get('locator')!r}) has no raw {name!r}: it names a UTF-8 span "
+                "of extracted text (utf8_start / utf8_end / derived_span_sha256), never raw file bytes"
+            )
+        raise AttributeError(name)
+
+    @property
+    def kind(self) -> str:
+        return "derived"
+
+    def to_dict(self) -> dict[str, Any]:
+        return pointer_to_wire_dict(self)
+
+    @property
+    def binding_sha256(self) -> str:
+        """Tier-1 binding (`atlas-pointer-binding-v2-derived`): unit_id + the full derived identity."""
+        payload = json.dumps(
+            ["atlas-pointer-binding-v2-derived", int(self.unit_id), self.source_id, self.file_sha256,
+             self.extractor_spec_sha256, self.locator, int(self.utf8_start), int(self.utf8_end),
+             self.derived_span_sha256],
+            separators=(",", ":"), ensure_ascii=True,
+        )
+        return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+AnyPointer = Pointer | DerivedPointer
+
+
+def is_derived_pointer(ptr: Any) -> bool:
+    return isinstance(ptr, DerivedPointer)
+
+
+def pointer_span_len(ptr: AnyPointer) -> int:
+    """Byte length of the pointed span (raw bytes, or UTF-8 bytes of extracted text)."""
+    if isinstance(ptr, DerivedPointer):
+        return int(ptr.utf8_end) - int(ptr.utf8_start)
+    return int(ptr.byte_end) - int(ptr.byte_start)
+
+
+def pointer_content_sha256(ptr: AnyPointer) -> str:
+    """The span-content digest (raw `sha256` / `derived_span_sha256`) for RANKING / CONTENT-GROUPING
+    ONLY (dedup, near-duplicate collapse). NEVER receipt equivalence or custody: identical text on two
+    pages (or in two files) shares it; use `pointer_canonical_identity` / `pointer_binding_sha256`."""
+    return ptr.derived_span_sha256 if isinstance(ptr, DerivedPointer) else ptr.sha256
+
+
+def pointer_binding_sha256(ptr: AnyPointer) -> str:
+    """Tier-1 binding: `atlas-pointer-binding-v1` (raw) / `atlas-pointer-binding-v2-derived`."""
+    return ptr.binding_sha256
+
+
+def pointer_r5_identity_dict(ptr: AnyPointer, *, file_sha256: str) -> dict[str, Any]:
+    """Salon R5 section 5 identity (exact key set, transport-only `unit_id` stripped).
+
+    `file_sha256` is the FULL 64-hex whole-file digest from the verified census (never the 16-hex
+    `source_version`); it must agree with the pointer's own identity (ValueError otherwise)."""
+    if not isinstance(file_sha256, str) or len(file_sha256) != 64:
+        raise ValueError("pointer identity requires the full 64-hex file_sha256")
+    if isinstance(ptr, DerivedPointer):
+        if file_sha256 != ptr.file_sha256:
+            raise ValueError("derived pointer file_sha256 disagrees with the verified census")
+        return {
+            "kind": "derived", "source_id": ptr.source_id, "epoch_id": int(ptr.epoch_id),
+            "data_version": int(ptr.data_version), "file_sha256": ptr.file_sha256,
+            "extractor_spec_sha256": ptr.extractor_spec_sha256, "locator": ptr.locator,
+            "utf8_start": int(ptr.utf8_start), "utf8_end": int(ptr.utf8_end),
+            "derived_span_sha256": ptr.derived_span_sha256,
+        }
+    if file_sha256[:16] != ptr.source_version:
+        raise ValueError("raw pointer source_version disagrees with the verified census file_sha256")
+    return {
+        "kind": "raw", "source_id": ptr.source_id, "file_sha256": file_sha256, "epoch_id": int(ptr.epoch_id),
+        "data_version": int(ptr.data_version), "byte_start": int(ptr.byte_start), "byte_end": int(ptr.byte_end),
+        "span_sha256": ptr.sha256,
+    }
+
+
+def pointer_canonical_identity(ptr: AnyPointer, *, file_sha256: str) -> bytes:
+    """`extract.canonical_pointer_identity` of `pointer_r5_identity_dict` (strict, exact key set)."""
+    return canonical_pointer_identity(pointer_r5_identity_dict(ptr, file_sha256=file_sha256))
+
+
+CANONICAL_PIN_DIGEST_TAG = "v2-canonical"
+
+
+def update_canonical_pointer_digest(
+    h: Any, items: Iterable[tuple[int, AnyPointer]], census: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Feed `uid:canonical_pointer_identity\n` for every (uid, pointer) into hasher `h` (the shared
+    `v2-canonical` pin-digest body for generations serving derived units). Every pointer's full 64-hex
+    `file_sha256` comes from the verified census (never the 16-hex `source_version`); a derived pointer
+    must ALSO independently agree with it (and with a `derived` census record). A missing, malformed or
+    inconsistent one raises ValueError (fail closed)."""
+    for uid, p in items:
+        entry = census.get(p.source_id) or {}
+        fsha = entry.get("content_sha256")
+        if not (isinstance(fsha, str) and _HEX64_RE.fullmatch(fsha)):
+            raise ValueError(f"census for {p.source_id!r} lacks a full 64-hex file_sha256 (fail-closed)")
+        if isinstance(p, DerivedPointer) and (entry.get("kind") != "derived" or p.file_sha256 != fsha):
+            raise ValueError(f"derived pointer {int(uid)} file_sha256 disagrees with the census (fail-closed)")
+        h.update(f"{int(uid)}:".encode("ascii") + pointer_canonical_identity(p, file_sha256=fsha) + b"\n")
+
+
+def pointer_to_wire_dict(ptr: AnyPointer, *, include_unit_id: bool = True) -> dict[str, Any]:
+    """Wire form: the exact 8-field raw schema (legacy `Pointer.to_dict` minus the line span) or the
+    exact 10-field derived schema. Raw and derived keys never mix."""
+    fields = _DERIVED_WIRE_FIELDS if isinstance(ptr, DerivedPointer) else _RAW_WIRE_FIELDS
+    return {f: getattr(ptr, f) for f in fields if include_unit_id or f != "unit_id"}
 
 
 # ----------------------------------------------------------------------
@@ -659,7 +964,7 @@ def _parse_published_arrays(raw: bytes | None) -> tuple[str | None, dict[str, fl
         prev = None
     else:
         prev = meta.get("arrays_dir")
-        if fmt in (FORMAT_V3, FORMAT_V4):
+        if fmt in _MINTED_ARRAYS_FORMATS:
             if not isinstance(prev, str) or _V3_ARRAYS_DIR_RE.fullmatch(prev) is None:
                 return None, {}, None, False
         elif not isinstance(prev, str) or not prev.strip():  # FORMAT_V2
@@ -981,14 +1286,38 @@ def _census_entry(
 
 
 def _census_from_json(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    return {
-        str(sid): _census_entry(
+    out: dict[str, dict[str, Any]] = {}
+    for sid, e in raw.items():
+        entry = _census_entry(
             e["occurrence_id"], e.get("first_observed_v"), e.get("last_content_change_v"),
             e.get("content_sha256", ""), e.get("byte_len", 0), e.get("indexed_unit_count", 0),
             e.get("revision_count", 0), e.get("delta_status", "unknown"), e.get("changed_line_intervals", ()),
         )
-        for sid, e in raw.items()
-    }
+        if any(k in e for k in _CONTAINER_CENSUS_KEYS):
+            entry.update(_check_container_census(str(sid), e))
+        out[str(sid)] = entry
+    return out
+
+
+def _check_container_census(sid: str, e: Mapping[str, Any]) -> dict[str, Any]:
+    """The validated container fields of one persisted census entry (ValueError: fail closed)."""
+    fields = _container_fields(e)
+    if set(fields) != set(_CONTAINER_CENSUS_KEYS) or fields["kind"] != "derived":
+        raise ValueError(f"census entry {sid!r} has incomplete container metadata")
+    if fields["container"] != container_kind(sid):
+        raise ValueError(f"census entry {sid!r} container {fields['container']!r} does not match its path")
+    spec, status, unc = fields["extractor_spec_sha256"], fields["container_status"], fields["uncovered_pages"]
+    if not isinstance(status, str) or not (
+        status in ("ok", "empty_container", "extractor_unavailable") or status.startswith("excluded:")
+    ):
+        raise ValueError(f"census entry {sid!r} has an invalid container_status {status!r}")
+    if not isinstance(spec, str) or not (_HEX64_RE.fullmatch(spec) or (spec == "" and status == "extractor_unavailable")):
+        raise ValueError(f"census entry {sid!r} has an invalid extractor_spec_sha256")
+    if not (unc is None or (type(unc) is int and unc >= 0)):
+        raise ValueError(f"census entry {sid!r} has an invalid uncovered_pages")
+    if not _HEX64_RE.fullmatch(str(e.get("content_sha256", ""))):
+        raise ValueError(f"census entry {sid!r} container lacks its full file_sha256")
+    return fields
 
 
 def _source_id_set(name: str, values: Iterable[str]) -> list[str]:
@@ -1231,6 +1560,7 @@ class AtlasSnapshot:
         min_bytes: int = 300,
         max_bytes: int = 1024,
         overlap_bytes: int = 0,
+        include_containers: bool = False,
     ) -> None:
         self.dim = int(dim)
         # Persisted chunking / sub-span defaults every maintain() inherits unless overridden per call.
@@ -1243,6 +1573,12 @@ class AtlasSnapshot:
         self.dense_storage: str = str(dense_storage)
         # Lexical tokenizer pinned for this lineage's whole life (vocab, postings, query terms).
         self._tokenizer_version: int = _check_tokenizer_version(tokenizer_version)
+        # Persisted container policy (`.pdf` / `.docx` as derived sources); every maintain() inherits it.
+        if type(include_containers) is not bool:
+            raise ValueError(f"include_containers must be a bool (got {include_containers!r})")
+        if include_containers and self._tokenizer_version != TOKENIZER_VERSION_V3:
+            raise ValueError("include_containers requires a tokenizer-v3 lineage (fail-closed)")
+        self.include_containers: bool = include_containers
         if self.dense_storage == "int8" and self._tokenizer_version not in (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3):
             raise ValueError("dense_storage='int8' (FORMAT_V4) requires tokenizer v2 or v3")
         # Encode units as "{source_id}\n{text}" so every chunk carries its source identity
@@ -1320,6 +1656,10 @@ class AtlasSnapshot:
         self._src_lookup: dict[str, int] = {}
         self._ver_names: list[str] = []
         self._ver_lookup: dict[str, int] = {}
+        # Append-only derived-unit metadata (active AND retired rows): unit_id -> (locator, file_sha256,
+        # extractor_spec_sha256). For these units p_b0 / p_b1 / p_sha privately hold utf8_start /
+        # utf8_end / derived_span_sha256 (never raw offsets). Copied on fork, shared by frozen views.
+        self._derived: dict[int, tuple[str, str, str]] = {}
         # CSR multivector codes: int8 [M, d] + fp16 [M]
         self._mv_off = np.zeros(1, dtype=np.int64)
         self._mvq = np.zeros((0, d), dtype=np.int8)
@@ -1561,7 +1901,23 @@ class AtlasSnapshot:
     def _block_paths(self) -> _IndexedView:
         return _IndexedView(self._n, self._block_path_for)
 
-    def _pointer_at(self, i: int) -> Pointer:
+    def _pointer_at(self, i: int) -> AnyPointer:
+        meta = self._derived.get(i)
+        if meta is not None:
+            locator, file_sha, spec = meta
+            return DerivedPointer(
+                unit_id=i,
+                source_id=self._src_names[int(self._p_src[i])],
+                source_version=self._ver_names[int(self._p_ver[i])],
+                file_sha256=file_sha,
+                extractor_spec_sha256=spec,
+                locator=locator,
+                utf8_start=int(self._p_b0[i]),
+                utf8_end=int(self._p_b1[i]),
+                derived_span_sha256=self._p_sha[i].decode("ascii"),
+                epoch_id=int(self._p_epoch[i]),
+                data_version=int(self._p_dv[i]),
+            )
         return Pointer(
             unit_id=i,
             source_id=self._src_names[int(self._p_src[i])],
@@ -1612,6 +1968,7 @@ class AtlasSnapshot:
         sha = unit.sha256.encode("ascii")
         if len(sha) > 64:
             raise ValueError("sha256 field longer than 64 ascii characters")
+        derived_meta = self._check_unit_kind(unit)
         uid = self._n
         need = uid + 1
         self._active = _grow(self._active, need, False)
@@ -1657,6 +2014,8 @@ class AtlasSnapshot:
         self._p_sha[uid] = sha
         self._p_epoch[uid] = self.epoch_id
         self._p_dv[uid] = data_version
+        if derived_meta is not None:
+            self._derived[uid] = derived_meta
         self._adj_dst[uid] = -1
         self._adj_w[uid] = 0.0
         self._adj_len[uid] = 0
@@ -1689,6 +2048,28 @@ class AtlasSnapshot:
         self._n_active += 1
         self._n = need
         return uid
+
+    def _check_unit_kind(self, unit: RawUnit) -> tuple[str, str, str] | None:
+        """None for a raw unit; the validated `(locator, file_sha256, spec)` row of a derived one."""
+        if unit.kind == "raw":
+            if unit.locator or unit.file_sha256 or unit.extractor_spec_sha256:
+                raise ValueError("raw unit carries derived container fields")
+            return None
+        if unit.kind != "derived":
+            raise ValueError(f"unknown unit kind {unit.kind!r}")
+        if self.tokenizer_version != TOKENIZER_VERSION_V3:
+            raise ValueError("derived container units require a tokenizer-v3 lineage (fail-closed)")
+        container, _idx = parse_locator(unit.locator)
+        if container != container_kind(unit.source_id):
+            raise ValueError(f"derived locator {unit.locator!r} does not match source {unit.source_id!r}")
+        for name in ("file_sha256", "extractor_spec_sha256", "sha256"):
+            if not _HEX64_RE.fullmatch(getattr(unit, name)):
+                raise ValueError(f"derived unit {name} must be a 64-char lowercase hex digest")
+        if unit.source_version != unit.file_sha256[:16]:
+            raise ValueError("derived unit source_version must be its file_sha256 prefix")
+        if not 0 <= int(unit.byte_start) < int(unit.byte_end) or unit.line_start or unit.line_end:
+            raise ValueError("derived unit needs a non-empty UTF-8 span and no line span")
+        return unit.locator, unit.file_sha256, unit.extractor_spec_sha256
 
     def _post_unit(self, uid: int, source_id: str, sig: Mapping[str, float]) -> None:
         """Insert uid into capped postings (per-source fan-out cap)."""
@@ -1819,6 +2200,7 @@ class AtlasSnapshot:
             _ver_lookup=dict(self._ver_lookup),
             _vocab=list(self._vocab),
             _vocab_lookup=dict(self._vocab_lookup),
+            _derived=dict(self._derived),
             # Maintenance removes old source entries and appends only to new
             # entries; existing per-source lists are never mutated in place.
             source_to_units=defaultdict(list, self.source_to_units),
@@ -2391,18 +2773,26 @@ class AtlasSnapshot:
         max_subspans, min_bytes, max_bytes, overlap_bytes = _check_chunk_config(
             max_subspans, min_bytes, max_bytes, overlap_bytes
         )
+        include_containers = kwargs.setdefault("include_containers", False)
+        if type(include_containers) is not bool:
+            raise ValueError(f"include_containers must be a bool (got {include_containers!r})")
+        if include_containers and tv != TOKENIZER_VERSION_V3:
+            raise ValueError("include_containers requires a tokenizer-v3 lineage (fail-closed)")
         raw_units: list[RawUnit] = []
         line_hashes: dict[str, tuple[bytes, ...]] = {}
+        container_info: dict[str, dict[str, Any]] = {}
         for source_id, data in sources:
-            # ONE whole-source v3 redaction per source feeds both unit sanitization and line digests.
-            units, lines = _redact_units_and_lines(
-                source_id, data,
-                chunk_bytes(source_id, data, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes),
-                tv,
+            # ONE whole-source (or whole logical-document) v3 redaction per source feeds both unit
+            # sanitization and line digests.
+            units, lines, info = _stage_source(
+                source_id, data, tokenizer_version=tv, include_containers=include_containers,
+                min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes, previously_indexed=False,
             )
             raw_units.extend(units)
             if lines is not None:
                 line_hashes[source_id] = lines
+            if info is not None:
+                container_info[source_id] = info
         use_ctx = bool(kwargs.get("include_source_context", True))
         texts = _encoder_texts(raw_units, use_ctx, tv)
         # Bound BEFORE encoding: the weights that load next must be exactly the fingerprinted checkpoint.
@@ -2420,7 +2810,7 @@ class AtlasSnapshot:
         if fp is not None and _encoder_tx_state(encoder, _encoder_fingerprint) != (fp, tx_gen):
             # The recipe changed while encoding: the vectors may mix precisions, so build nothing.
             raise ValueError(_FP_DRIFT_MSG)
-        snap = cls.build_from_precomputed(
+        snap = cls._build_precomputed_snapshot(
             raw_units, routing, multivecs, encoder_id=encoder.model_id,
             redacted_text_provenance=tv >= TOKENIZER_VERSION_V3,
             **{**kwargs, "include_source_context": use_ctx, "max_subspans": max_subspans, "min_bytes": min_bytes,
@@ -2437,6 +2827,8 @@ class AtlasSnapshot:
                 snap.next_occurrence_id, v, v, hashlib.sha256(data).hexdigest(), len(data),
                 units_per_source.get(sid, 0), 0, "initial",
             )
+            if sid in container_info:  # the container's real size and full file_sha256 (above), + spec
+                snap.source_census[sid].update(container_info[sid])
             if not is_withheld_path(sid):  # a withheld path keeps no line digests at all
                 snap._active_line_hashes[sid] = line_hashes.get(sid, ())  # observed empty files: ()
             snap.next_occurrence_id += 1
@@ -2457,7 +2849,33 @@ class AtlasSnapshot:
 
         The lineage tokenizer defaults to v2 here (caller-encoded vectors carry no redaction
         provenance). Tokenizer v3 fails closed unless `redacted_text_provenance` attests that every
-        unit `text` AND every vector came from whole-source `redact_source_bytes_v3` bytes."""
+        unit `text` AND every vector came from whole-source `redact_source_bytes_v3` bytes.
+
+        Raw units only: a derived (container) unit is admitted solely through a full `extract_pdf` /
+        `extract_docx` (`build_from_sources` / `maintain`), never from caller-supplied rows."""
+        if any(getattr(u, "kind", "raw") != "raw" for u in units):
+            raise ValueError("build_from_precomputed does not accept unverified derived units")
+        snap = cls._build_precomputed_snapshot(
+            units, routing_vecs, multivecs, encoder_id=encoder_id,
+            redacted_text_provenance=redacted_text_provenance, **kwargs,
+        )
+        snap._backfill_untracked_census()
+        return snap
+
+    @classmethod
+    def _build_precomputed_snapshot(
+        cls,
+        units: Sequence[RawUnit],
+        routing_vecs: np.ndarray,
+        multivecs: Sequence[np.ndarray],
+        *,
+        encoder_id: str,
+        redacted_text_provenance: bool,
+        **kwargs: Any,
+    ) -> "AtlasSnapshot":
+        """Shared epoch-1 build over already-encoded units WITHOUT a census. `build_from_precomputed`
+        (raw only, untracked backfill) and `build_from_sources` (which admitted every derived unit via
+        full extraction and writes the tracked census itself) are its only callers."""
         kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_V2)
         tv = _check_tokenizer_version(kwargs["tokenizer_version"])
         if tv >= TOKENIZER_VERSION_V3 and redacted_text_provenance is not True:
@@ -2483,8 +2901,45 @@ class AtlasSnapshot:
         if n == 0:
             return snap
         snap._build_precomputed_units(units, routing_vecs, multivecs)
-        snap._backfill_untracked_census()
         return snap
+
+    def _revalidate_container_extractors(self) -> None:
+        """Commit-time custody re-check of a container-policy generation about to be published.
+
+        EVERY surviving container record (skipped-unchanged, unchanged-after-read and freshly staged
+        alike; ok / empty / excluded) must still match the ACTIVE extractor: it must be importable
+        and its pinned spec must equal the record's `extractor_spec_sha256`. A record that was only
+        ever `extractor_unavailable` pins nothing and is exempt. Raises ExtractorUnavailableError
+        (the transaction then aborts before any Tier-1 revocation or manifest swap)."""
+        if not self.include_containers:
+            return
+        active: dict[str, str] = {}
+        for sid, e in sorted(self.source_census.items()):
+            if e.get("kind") != "derived" or e.get("container_status") == "extractor_unavailable":
+                continue
+            container = str(e.get("container"))
+            if container not in active:
+                try:
+                    active[container] = _active_extractor_spec(container)
+                except ExtractorUnavailableError as exc:
+                    raise ExtractorUnavailableError(
+                        f"the {container} extractor became unavailable before commit ({sid!r} is indexed)"
+                    ) from exc
+            if e.get("extractor_spec_sha256") != active[container]:
+                raise ExtractorUnavailableError(
+                    f"the active {container} extractor spec drifted from the one {sid!r} was admitted "
+                    "under before commit (rerun the sync to re-extract it under the active spec)"
+                )
+
+    def _previously_indexed(self, source_id: str) -> bool:
+        """True when `source_id` has live units or a census record of a container this policy ever
+        extracted (ok / empty / excluded): a vanished extractor must then abort the sync rather than
+        overwrite that record. A record that was only ever `extractor_unavailable` holds nothing to
+        protect, so it may be re-recorded (keeps a fitz-less host's repeated syncs live)."""
+        if self.source_to_units.get(source_id):
+            return True
+        entry = self.source_census.get(source_id) or {}
+        return entry.get("kind") == "derived" and entry.get("container_status") != "extractor_unavailable"
 
     def _backfill_untracked_census(self) -> None:
         """Census entries for indexed sources without provenance (legacy / precomputed builds).
@@ -2497,6 +2952,10 @@ class AtlasSnapshot:
         self._own("source_census")
         for sid in missing:
             uids = self.source_to_units[sid]
+            if any(u in self._derived for u in uids):
+                # Never synthesized: a container record (`container_status`, size, spec) exists only
+                # from a full `extract_*` admission, so an untracked derived source fails closed.
+                raise ValueError(f"derived source {sid!r} has no admitted container census record (fail-closed)")
             byte_len = int(max(int(self._p_b1[u]) for u in uids))
             self.source_census[sid] = _census_entry(
                 self.next_occurrence_id, None, None, "", byte_len, len(uids), 0, "unknown",
@@ -2649,6 +3108,7 @@ class AtlasSnapshot:
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
+        include_containers: bool | None = None,
     ) -> MaintenanceReport:
         """Atomically update, grow, withdraw, enrich, or rotate the Atlas snapshot.
 
@@ -2658,6 +3118,8 @@ class AtlasSnapshot:
         0-byte files (census only); duplicate or conflicting source ids raise ValueError.
         Omitted (None) chunking / sub-span settings inherit the snapshot's persisted ones; explicit
         values apply to this call only (chunking, reuse keys, encoding) and never change them.
+        `include_containers` (None = the persisted policy) selects whether `.pdf` / `.docx` sources are
+        extracted as derived containers; an explicit value that differs is persisted (a change).
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
@@ -2676,6 +3138,7 @@ class AtlasSnapshot:
                 enrich=enrich,
                 rotate_epoch=rotate_epoch,
                 new_edge_scorer=new_edge_scorer,
+                include_containers=include_containers,
             )
             if (
                 candidate.epoch_id != self.epoch_id
@@ -2698,10 +3161,17 @@ class AtlasSnapshot:
         enrich: bool = False,
         rotate_epoch: bool = False,
         new_edge_scorer: EdgeScorerFn | None = None,
+        include_containers: bool | None = None,
     ) -> MaintenanceReport:
         """Apply maintenance to a private candidate; callers own rollback."""
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
+        if include_containers is not None and type(include_containers) is not bool:
+            raise ValueError(f"include_containers must be a bool or None (got {include_containers!r})")
+        policy = self.include_containers if include_containers is None else include_containers
+        if policy and self.tokenizer_version != TOKENIZER_VERSION_V3:
+            raise ValueError("include_containers requires a tokenizer-v3 lineage (fail-closed)")
+        policy_changed = policy != self.include_containers
         # Resolved once (None -> persisted default); call-local, the persisted attributes never change here.
         max_subspans, min_bytes, max_bytes, overlap_bytes = _check_chunk_config(
             self.max_subspans if max_subspans is None else max_subspans,
@@ -2753,20 +3223,25 @@ class AtlasSnapshot:
             )
             staged_keys: np.ndarray | None = None
             staged_lines: dict[str, tuple[bytes, ...]] = {}
+            staged_containers: dict[str, dict[str, Any]] = {}
             if sources_frozen:
                 assert encoder is not None
                 tv = self.tokenizer_version
                 for src_id, raw in sources_frozen:
-                    # v3: redaction is recomputed over the FULL edited source, never chunk-local, and
-                    # ONE pass per source feeds both the unit texts and the provenance line digests.
-                    units, lines = _redact_units_and_lines(
-                        src_id, raw,
-                        chunk_bytes(src_id, raw, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes),
-                        tv,
+                    # v3: redaction is recomputed over the FULL edited source (or the whole logical
+                    # document of a container), never chunk-local, and ONE pass per source feeds both
+                    # the unit texts and the provenance line digests. Every extraction runs here, BEFORE
+                    # any live state changes: a vanished extractor aborts the whole transaction.
+                    units, lines, info = _stage_source(
+                        src_id, raw, tokenizer_version=tv, include_containers=policy,
+                        min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
+                        previously_indexed=self._previously_indexed(src_id),
                     )
                     staged_new_units.extend(units)
                     if lines is not None:
                         staged_lines[src_id] = lines
+                    if info is not None:
+                        staged_containers[src_id] = info
                 if staged_new_units:
                     texts = _encoder_texts(staged_new_units, self.include_source_context, tv)
                     # The batch-size generation brackets EVERY encode (INT8 and keyless included); the
@@ -2833,6 +3308,7 @@ class AtlasSnapshot:
             provenance = self._plan_provenance(
                 sources_frozen, empty_ids, withdraw_ids,
                 Counter(u.source_id for u in staged_new_units), v_start + 1, line_hashes=staged_lines,
+                containers=staged_containers,
             )
 
             if new_edge_scorer is not None:
@@ -2936,7 +3412,9 @@ class AtlasSnapshot:
 
             # 3. Publish new data_version (once per call) before rebuilding affected rows
             census_changed = self._apply_provenance(*provenance)
-            if retired_uids or added_uids or census_changed or enrich or new_edge_scorer is not None:
+            self.include_containers = policy  # persisted with this generation (a change on its own)
+            if (retired_uids or added_uids or census_changed or policy_changed or enrich
+                    or new_edge_scorer is not None):
                 self.data_version += 1
 
             # 4. Bounded local adjacency repair (or full enrich / scorer refresh);
@@ -2981,6 +3459,7 @@ class AtlasSnapshot:
         next_v: int,
         *,
         line_hashes: Mapping[str, tuple[bytes, ...]],
+        containers: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[bytes, ...]], list[str], list[list[int]], int]:
         """Stage census updates without mutating anything (source membership != unit membership).
 
@@ -2989,7 +3468,15 @@ class AtlasSnapshot:
         `sources_frozen` are the exact materialized bytes the units were staged from, and `line_hashes`
         their digests from that same staging redaction pass: never recomputed here. A non-withheld,
         non-empty source without a pre-staged entry raises RuntimeError (fail-closed).
+
+        `containers` (source_id -> container census fields of `_stage_source`) marks derived sources:
+        `content_sha256` / `byte_len` stay the container FILE's full digest and real size, the line
+        digests are those of the extracted logical document (never raw PDF / ZIP bytes), a change of
+        kind or extractor spec is a content change, and the secret-only-rotation shortcut never fires
+        for a container (two image-only revisions both have zero lines). A raw entry never keeps any
+        container field.
         """
+        containers = containers or {}
         census, s2u = self.source_census, self.source_to_units
         lines_store: dict[str, tuple[bytes, ...]] | None = None
 
@@ -3015,6 +3502,7 @@ class AtlasSnapshot:
         items = [*sources_frozen, *((sid, b"") for sid in empty_ids)]
         for sid, data in items:
             sha = hashlib.sha256(data).hexdigest()
+            fields = dict(containers.get(sid) or {})
             # Secret paths keep no digests and no edit-provenance side channels (raw sha stays
             # internal custody only); every other source fingerprints its v3-redacted bytes.
             secret = is_withheld_path(sid)
@@ -3028,7 +3516,8 @@ class AtlasSnapshot:
             prev = census.get(sid)
             indexed = bool(s2u.get(sid))
             if prev is None and not indexed:  # fresh appearance (or re-add after withdrawal)
-                updates[sid] = _census_entry(occ, next_v, next_v, sha, len(data), n_units, 0, "initial")
+                updates[sid] = {**_census_entry(occ, next_v, next_v, sha, len(data), n_units, 0, "initial"),
+                                **fields}
                 if not secret:
                     line_updates[sid] = lines
                 occ += 1
@@ -3036,22 +3525,30 @@ class AtlasSnapshot:
             if prev is None:  # indexed but untracked: should not survive backfill, stay honest anyway
                 prev = _census_entry(occ, None, None, "", 0, len(s2u[sid]), 0, "unknown")
                 occ += 1
+            prev_fields = _container_fields(prev)
+            # Container identity (kind + pinned extractor spec) is part of the content: a policy flip
+            # or extractor drift over the same file bytes re-extracts and counts as a change.
+            identity_same = (prev_fields.get("kind"), prev_fields.get("extractor_spec_sha256")) == (
+                fields.get("kind"), fields.get("extractor_spec_sha256"))
             if prev["content_sha256"]:
-                same = prev["content_sha256"] == sha
+                same = prev["content_sha256"] == sha and identity_same
             else:  # legacy entry: only the 16-hex source_version and byte length are known
-                same = bool(data) and indexed and int(prev["byte_len"]) == len(data) and (
+                same = bool(data) and indexed and not fields and int(prev["byte_len"]) == len(data) and (
                     self._ver_names[int(self._p_ver[s2u[sid][0]])] == sha[:16]
                 )
-            # A secret path's edit, or a benign source whose redacted lines are unchanged (secret-only
+            base = {k: v for k, v in prev.items() if k not in _CONTAINER_CENSUS_KEYS}
+            # A secret path's edit, or a benign RAW source whose redacted lines are unchanged (secret-only
             # rotation), records the new raw sha but never bumps revision / last change / intervals.
-            if not same and (secret or (prev["content_sha256"] and sid in fingerprints()
-                                        and fingerprints()[sid] == lines)):
-                base_entry = _scrub_secret_census(prev) if secret else prev
-                updates[sid] = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
+            if not same and identity_same and (secret or (
+                    not fields and prev["content_sha256"] and sid in fingerprints() and fingerprints()[sid] == lines)):
+                base_entry = _scrub_secret_census(base) if secret else base
+                updates[sid] = {**base_entry, "content_sha256": sha, "byte_len": len(data),
+                                "indexed_unit_count": n_units, **fields}
                 continue
             if same:
-                base_entry = _scrub_secret_census(prev) if secret else prev
-                entry = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units}
+                base_entry = _scrub_secret_census(base) if secret else base
+                entry = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units,
+                         **fields}
                 if entry != census.get(sid):
                     updates[sid] = entry
                 if not secret and fingerprints().get(sid) != lines:
@@ -3074,10 +3571,10 @@ class AtlasSnapshot:
             # An untracked legacy occurrence starts being observed at its first tracked change
             # (never backfilled from pointer data_version); its delta stays "unknown".
             first_v = next_v if prev["first_observed_v"] is None else prev["first_observed_v"]
-            updates[sid] = _census_entry(
+            updates[sid] = {**_census_entry(
                 prev["occurrence_id"], first_v, next_v, sha, len(data), n_units,
                 int(prev["revision_count"]) + 1, status, intervals,
-            )
+            ), **fields}
             line_updates[sid] = lines
         return updates, line_updates, removed, retired, occ
 
@@ -3252,6 +3749,113 @@ class AtlasSnapshot:
     # ------------------------------------------------------------------
     # Atomic Disk Persistence (save / load)
     # ------------------------------------------------------------------
+
+    def _is_derived_generation(self) -> bool:
+        """True when this generation must persist in a derived format: any derived row exists in the
+        append-only columns (retired included) or any census entry is a container. Never downgrades a
+        generation whose columns hold derived spans to a raw format. An ON policy over a corpus with no
+        container yet stays in its raw format (legacy-readable) and persists `include_containers: true`."""
+        return bool(self._derived or any("kind" in e for e in self.source_census.values()))
+
+    def _derived_sidecar_bytes(self, n: int) -> bytes:
+        rows = [[int(u), loc, fsha, spec] for u, (loc, fsha, spec) in sorted(self._derived.items()) if u < n]
+        return json.dumps({"schema": _DERIVED_SIDECAR_SCHEMA, "n_units": int(n), "rows": rows},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+    def _unit_kind_column(self, n: int) -> np.ndarray:
+        """uint8[n] variant discriminator of every append-only row (retired included)."""
+        kind = np.full(n, _UNIT_KIND_RAW, dtype=np.uint8)
+        uids = [u for u in self._derived if u < n]
+        if uids:
+            kind[np.asarray(uids, dtype=np.int64)] = _UNIT_KIND_DERIVED
+        return kind
+
+    def _check_unit_kind_column(self, adir: Path, derived_uids: Iterable[int]) -> None:
+        """Fail closed unless `unit_kind.npy` is uint8[n_units] in {0, 1} whose 1-rows equal the
+        sidecar's uid set EXACTLY (a sidecar missing even one retired derived row is refused)."""
+        try:
+            kind = np.load(adir / f"{_UNIT_KIND_COLUMN}.npy", allow_pickle=False)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"unit_kind column is missing or unreadable: {exc} (fail-closed)") from exc
+        if not isinstance(kind, np.ndarray) or kind.dtype != np.uint8 or tuple(kind.shape) != (self._n,):
+            raise ValueError(f"unit_kind column must be uint8 of shape ({self._n},) (fail-closed)")
+        if bool(np.any(kind > _UNIT_KIND_DERIVED)):
+            raise ValueError("unit_kind column holds a value outside {0, 1} (fail-closed)")
+        marked = {int(u) for u in np.flatnonzero(kind == _UNIT_KIND_DERIVED)}
+        if marked != set(derived_uids):
+            raise ValueError("derived_units sidecar rows disagree with the unit_kind column (fail-closed)")
+
+    def _load_derived(self, adir: Path | None, meta: Mapping[str, Any], fmt: str) -> None:
+        """Restore and validate the derived sidecar (fail closed on ANY mismatch). Runs on every load
+        (mmap, BM25-only and full alike) after the columns and the census are restored."""
+        self._derived = {}
+        if fmt not in _DERIVED_FORMATS:
+            for sid, e in self.source_census.items():
+                if "kind" in e:
+                    raise ValueError(f"raw-format manifest carries container census entry {sid!r} (fail-closed)")
+            self.include_containers = meta.get("include_containers") is True  # validated: v3 lineage only
+            return
+        self.include_containers = bool(meta["include_containers"])
+        spec = meta["derived_units"]
+        if (set(spec) != {"schema", "rows", "sha256"} or spec.get("schema") != _DERIVED_SIDECAR_SCHEMA
+                or type(spec.get("rows")) is not int or not isinstance(spec.get("sha256"), str)):
+            raise ValueError("derived_units sidecar spec is malformed (fail-closed)")
+        assert adir is not None
+        path = adir / "derived_units.npy"
+        try:
+            arr = np.load(path, allow_pickle=False)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"derived_units sidecar is missing or unreadable: {exc} (fail-closed)") from exc
+        if not isinstance(arr, np.ndarray) or arr.dtype != np.uint8 or arr.ndim != 1:
+            raise ValueError("derived_units sidecar must be a 1-D uint8 array (fail-closed)")
+        payload = arr.tobytes()
+        if hashlib.sha256(payload).hexdigest() != spec["sha256"]:
+            raise ValueError("derived_units sidecar digest mismatch (fail-closed)")
+        try:
+            doc = json.loads(payload.decode("ascii"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("derived_units sidecar is not canonical JSON (fail-closed)") from exc
+        n = self._n
+        if (not isinstance(doc, dict) or set(doc) != {"schema", "n_units", "rows"} or doc["schema"] != _DERIVED_SIDECAR_SCHEMA
+                or doc["n_units"] != n or not isinstance(doc["rows"], list) or len(doc["rows"]) != spec["rows"]):
+            raise ValueError("derived_units sidecar cardinality / schema mismatch (fail-closed)")
+        prev = -1
+        derived: dict[int, tuple[str, str, str]] = {}
+        for row in doc["rows"]:
+            if not (isinstance(row, list) and len(row) == 4 and type(row[0]) is int):
+                raise ValueError("derived_units sidecar row is malformed (fail-closed)")
+            uid, loc, fsha, sp = row
+            if not prev < uid < n:
+                raise ValueError("derived_units sidecar unit ids are not strictly increasing in range (fail-closed)")
+            prev = uid
+            if not (isinstance(fsha, str) and _HEX64_RE.fullmatch(fsha) and isinstance(sp, str) and _HEX64_RE.fullmatch(sp)):
+                raise ValueError(f"derived unit {uid} has a malformed file / spec digest (fail-closed)")
+            try:
+                container, _idx = parse_locator(loc)
+            except ValueError as exc:
+                raise ValueError(f"derived unit {uid}: {exc} (fail-closed)") from None
+            sid = self._src_names[int(self._p_src[uid])]
+            sha = self._p_sha[uid]
+            b0, b1 = int(self._p_b0[uid]), int(self._p_b1[uid])
+            if (container != container_kind(sid) or self._ver_names[int(self._p_ver[uid])] != fsha[:16]
+                    or not 0 <= b0 < b1 or int(self._p_lstart[uid]) or int(self._p_lend[uid])
+                    or not _HEX64_RE.fullmatch(bytes(sha).decode("ascii", "replace"))):
+                raise ValueError(f"derived unit {uid} is inconsistent with its pointer columns (fail-closed)")
+            if bool(self._active[uid]):
+                e = self.source_census.get(sid)
+                if (e is None or e.get("kind") != "derived" or e.get("content_sha256") != fsha
+                        or e.get("extractor_spec_sha256") != sp):
+                    raise ValueError(f"active derived unit {uid} disagrees with the source census (fail-closed)")
+            derived[uid] = (loc, fsha, sp)
+        self._check_unit_kind_column(adir, derived)  # retired-row completeness, independent of the sidecar
+        for sid, e in self.source_census.items():  # a container source never serves a raw unit
+            if e.get("kind") == "derived" and any(u not in derived for u in self.source_to_units.get(sid, ())):
+                raise ValueError(f"container source {sid!r} has active units without derived metadata (fail-closed)")
+        for uid in derived:  # a derived row's active source must be a container census entry
+            sid = self._src_names[int(self._p_src[uid])]
+            if bool(self._active[uid]) and self.source_census.get(sid, {}).get("kind") != "derived":
+                raise ValueError(f"derived unit {uid} belongs to a non-container source (fail-closed)")
+        self._derived = derived
 
     def _params(self) -> dict[str, Any]:
         return {
@@ -3432,10 +4036,23 @@ class AtlasSnapshot:
                     "sha256": hashlib.sha256(np.ascontiguousarray(reuse_keys).tobytes()).hexdigest(),
                 }
 
+            # Derived (container) generations persist a checksum-bound sidecar covering EVERY derived row
+            # (active AND retired) under a format every pre-derived reader refuses.
+            derived_format = self._is_derived_generation()
+            derived_spec: dict[str, Any] | None = None
+            if derived_format:
+                payload = self._derived_sidecar_bytes(n)
+                arrays["derived_units"] = np.frombuffer(payload, dtype=np.uint8)
+                arrays[_UNIT_KIND_COLUMN] = self._unit_kind_column(n)
+                derived_spec = {
+                    "schema": _DERIVED_SIDECAR_SCHEMA,
+                    "rows": sum(1 for u in self._derived if u < n),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
             # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
             # v2 or v3 lineage writes v3 with its exact tokenizer, which every pre-v3 reader refuses.
-            fmt_fields = _manifest_format_fields(self.tokenizer_version, self.dense_storage)
+            fmt_fields = _manifest_format_fields(self.tokenizer_version, self.dense_storage, derived=derived_format)
             meta = {
                 **fmt_fields,
                 "arrays_dir": arrays_dir,
@@ -3468,6 +4085,11 @@ class AtlasSnapshot:
             }
             if reuse_meta is not None:
                 meta["reuse_keys"] = reuse_meta
+            if derived_spec is not None:
+                meta["include_containers"] = bool(self.include_containers)
+                meta["derived_units"] = derived_spec
+            elif self.include_containers:
+                meta["include_containers"] = True  # raw generation: the persisted ON policy only
             final = out / "manifest.json"
             # One writer per directory across threads and processes: column write, manifest
             # swap, and pruning all happen under the lock, so no saver can prune another
@@ -3578,6 +4200,10 @@ class AtlasSnapshot:
                         fh.flush()
                         os.fsync(fh.fileno())
                     new_token = _manifest_token_from_bytes(raw_meta)
+                    # Shared commit gate (in-place `build` publishes here without `maintain`): a
+                    # container extractor that vanished or drifted after staging aborts BEFORE any
+                    # Tier-1 revocation callback or manifest swap; the staged set is then discarded.
+                    self._revalidate_container_extractors()
                     if before_replace is not None:
                         before_replace(new_token)
                     _replace_with_retry(tmp, final)
@@ -3708,7 +4334,7 @@ class AtlasSnapshot:
         meta = json.loads(raw_meta.decode("utf-8"))
         # Fail closed on the format/tokenizer pair BEFORE any column (or arrays.npz) is opened.
         fmt, tv = validate_manifest_format_and_tokenizer(meta)
-        if fmt in (FORMAT_V3, FORMAT_V4) and (
+        if fmt in _MINTED_ARRAYS_FORMATS and (
             not isinstance(meta.get("arrays_dir"), str) or _V3_ARRAYS_DIR_RE.fullmatch(meta["arrays_dir"]) is None
         ):
             raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
@@ -3746,7 +4372,7 @@ class AtlasSnapshot:
             # Older manifests predate source-context encoding; keep them bit-compatible.
             include_source_context=bool(meta.get("include_source_context", False)),
             tokenizer_version=tv,
-            dense_storage="int8" if fmt == FORMAT_V4 else "fp32",
+            dense_storage="int8" if fmt in _INT8_FORMATS else "fp32",
             # Legacy manifests omit these: historical defaults (any custom legacy setting is unrecoverable).
             # Present values are validated fail-closed by the constructor.
             **{k: meta.get(k, v) for k, v in _CHUNK_CONFIG_DEFAULTS.items()},
@@ -3757,13 +4383,14 @@ class AtlasSnapshot:
         snap._retired_in_epoch = int(meta["retired_in_epoch"])
         # The dense-free flag is passed only when set, so the dense loader keeps its plain signature.
         dense_kw: dict[str, Any] = {} if load_dense else {"load_dense": False}
-        if fmt in (FORMAT_V2, FORMAT_V3, FORMAT_V4):
+        if fmt in (FORMAT_V2, *_MINTED_ARRAYS_FORMATS):
             anchors = snap._load_v2(root, meta, mmap=mmap, **dense_kw)
             has_moments = bool(meta.get("has_moments", True))
         else:
             anchors = snap._load_v1(root, meta, **dense_kw)
             has_moments = True
         snap._load_provenance(meta)
+        snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
         # save()/refresh()/sync_tier1() CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)

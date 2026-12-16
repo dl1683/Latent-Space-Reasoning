@@ -11,9 +11,9 @@ import sys
 import time
 from urllib import request
 
-from . import chunk, cli
+from . import chunk, cli, extract
 from .__main__ import verify_snapshot_encoder
-from .core_read_session import CoreReadSession, bounded_receipts
+from .core_read_session import CoreReadSession, bounded_receipts, receipt_key
 from .engine import Atlas
 
 HELP = """Type a question to orient, or use /chat QUESTION (alias /c) for a local answer.
@@ -51,7 +51,7 @@ def _safe_query_terms(query, tokenizer_version):
 def _pointer_facts(result, i, safe_terms):
     """Zero-plaintext structural facts for pointer `i`: lines, hot bands, matched query terms."""
     p, facts = result.pointers[i], []
-    if type(p.line_start) is int and type(p.line_end) is int and 1 <= p.line_start <= p.line_end:
+    if getattr(p, "kind", "raw") == "raw" and type(p.line_start) is int and type(p.line_end) is int and 1 <= p.line_start <= p.line_end:
         facts.append(f"L{p.line_start}-{p.line_end}")
     bands = result.pointer_hot_bands[i] if i < len(result.pointer_hot_bands) else ()
     if bands:
@@ -266,18 +266,20 @@ class TransformersLocalChat:
             time.sleep(self.cooldown_seconds)
 
 
-def _verified_range(state, root, excludes, sid, source_version, start, end):
+def _check_sid(sid):
+    """`sid`'s path parts, refusing separators, drive colons, NUL, dot segments and skipped dirs."""
     if not isinstance(sid, str) or any(c in sid for c in ("\\", ":", "\x00")):
         raise ValueError("invalid source path")
     parts = sid.split("/")
     skip = {d.lower() for d in cli._SKIP_DIRS}
     if any(p in ("", ".", "..") or p.lower() in skip for p in parts):
         raise ValueError("invalid or excluded source path")
-    expected = state.source_obs.get(sid, {}).get("content_sha256")
-    if not expected:
-        raise ValueError("missing source digest")
-    if not isinstance(source_version, str) or source_version != expected[:16]:
-        raise ValueError("stale source version — run /maintain")
+    return parts
+
+
+def _source_path(root, excludes, sid):
+    """The in-root path of `sid` (`_check_sid`), refusing links, reparse points and excludes."""
+    parts = _check_sid(sid)
     path = root
     try:
         for part in parts:
@@ -286,8 +288,73 @@ def _verified_range(state, root, excludes, sid, source_version, start, end):
             if (stat.S_ISLNK(attrs.st_mode)
                     or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise ValueError("refusing link or reparse point")
-        if any(path.is_relative_to(ex) for ex in excludes):
-            raise ValueError("excluded source")
+    except OSError as exc:
+        raise ValueError("cannot verify file — run /maintain") from exc
+    if any(path.is_relative_to(ex) for ex in excludes):
+        raise ValueError("excluded source")
+    return path
+
+
+def _verified_derived(state, root, excludes, ptr):
+    """Re-derive one derived (PDF / DOCX) span from the live container, bound to the pinned census.
+
+    The container's whole-file digest must equal BOTH the pointer's and the pinned census'
+    `file_sha256` and its spec the pinned `extractor_spec_sha256`: only then is the pointer a unit of
+    the trusted, fully admitted generation, so a PDF uses the single-page admitted fast path; DOCX
+    always re-extracts in full (`verify_derived_span`). A census record that is not a full `extract_*`
+    admission (`container_status != "ok"`, or a `byte_len` that is not the live container's size) is
+    refused outright: no fast path is ever authorized by a synthetic record."""
+    obs = state.source_obs.get(ptr.source_id, {})
+    if (obs.get("kind") != "derived" or obs.get("content_sha256") != ptr.file_sha256
+            or obs.get("extractor_spec_sha256") != ptr.extractor_spec_sha256):
+        raise ValueError("stale container identity — run /maintain")
+    byte_len = obs.get("byte_len")
+    if obs.get("container_status") != "ok" or type(byte_len) is not int or byte_len <= 0:
+        raise ValueError("not a fully admitted container — run /maintain")
+    if int(ptr.unit_id) not in state.active_set or state.pointers[int(ptr.unit_id)] != ptr:
+        raise ValueError("pointer is not a unit of the pinned generation")
+    path = _source_path(root, excludes, ptr.source_id)
+    try:
+        raw = chunk._read_scanned_file(path, root, excludes, cli._MAX_FILE_BYTES, container=True)
+    except OSError as exc:
+        raise ValueError("cannot verify file — run /maintain") from exc
+    if not isinstance(raw, bytes) or chunk.sha256_bytes(raw) != ptr.file_sha256:
+        raise ValueError("stale file — run /maintain")
+    if len(raw) != byte_len:  # the admitted record is bound to the container's real size
+        raise ValueError("not a fully admitted container — run /maintain")
+    verify = (extract._verify_admitted_pdf_span if ptr.locator.startswith("pdf:")
+              else extract.verify_derived_span)
+    try:
+        return verify(
+            raw, file_sha256=ptr.file_sha256, extractor_spec_sha256=ptr.extractor_spec_sha256, locator=ptr.locator,
+            utf8_start=ptr.utf8_start, utf8_end=ptr.utf8_end, derived_span_sha256=ptr.derived_span_sha256,
+        )
+    except (extract.SpanVerificationError, extract.ExtractorUnavailableError) as exc:
+        raise ValueError(f"derived span failed verification ({getattr(exc, 'reason', exc)}) — run /maintain") from exc
+
+
+def _location(p):
+    """`bytes=[a:b]` for raw pointers, `[pdf:page=N] utf8=[a:b]` / `[docx:para=N] ...` for derived."""
+    if getattr(p, "kind", "raw") == "derived":
+        return f"[{p.locator}] utf8=[{p.utf8_start}:{p.utf8_end}]"
+    return f"bytes=[{p.byte_start}:{p.byte_end}]"
+
+
+def _span_len(p):
+    if getattr(p, "kind", "raw") == "derived":
+        return int(p.utf8_end) - int(p.utf8_start)
+    return int(p.byte_end) - int(p.byte_start)
+
+
+def _verified_range(state, root, excludes, sid, source_version, start, end):
+    _check_sid(sid)
+    expected = state.source_obs.get(sid, {}).get("content_sha256")
+    if not expected:
+        raise ValueError("missing source digest")
+    if not isinstance(source_version, str) or source_version != expected[:16]:
+        raise ValueError("stale source version — run /maintain")
+    path = _source_path(root, excludes, sid)
+    try:
         raw = chunk._read_scanned_file(path, root, excludes, cli._MAX_FILE_BYTES)
     except OSError as exc:
         raise ValueError("cannot verify file — run /maintain") from exc
@@ -299,6 +366,11 @@ def _verified_range(state, root, excludes, sid, source_version, start, end):
 
 
 def _verified_bytes(state, root, excludes, ptr):
+    """Custody-verified span bytes of ONE pinned pointer (raw byte range or derived container span)."""
+    if getattr(ptr, "kind", "raw") == "derived":
+        return _verified_derived(state, root, excludes, ptr)
+    if (state.source_obs.get(ptr.source_id) or {}).get("kind") == "derived":
+        raise ValueError("raw pointer into a container source (fail-closed)")
     span = _verified_range(
         state, root, excludes, ptr.source_id, ptr.source_version, ptr.byte_start, ptr.byte_end
     )
@@ -363,7 +435,9 @@ class Session:
             if opened is None:
                 texts.append(None)
                 continue
-            text = opened[1].decode("utf-8", errors="replace")
+            # Derived spans are strict UTF-8 by construction; raw spans keep the lenient decode.
+            text = opened[1].decode("utf-8", errors="strict" if getattr(pointer, "kind", "raw") == "derived"
+                                    else "replace")
             self._read_cache[key] = text
             texts.append(text)
         receipts = self._reader.core_opened
@@ -375,10 +449,8 @@ class Session:
 
     @staticmethod
     def _receipt_key(receipt):
-        fields = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
-        if hasattr(receipt, "source_id"):
-            return tuple(getattr(receipt, field) for field in fields)
-        return tuple(receipt[field] for field in fields)
+        """Variant-complete cache / receipt key (derived keys carry locator, file and spec digests)."""
+        return receipt_key(receipt)
 
     def _new_reader(self, result):
         state = self.atlas.head().payload
@@ -387,13 +459,13 @@ class Session:
         excludes = tuple(p.resolve() for p in paths if p is not None)
         root = self.corpus()
 
-        def fetch_range(source_id, source_version, start, end):
-            return _verified_range(state, root, excludes, source_id, source_version, start, end)
+        def verified_reader(pointer):  # the ONE pointer-aware verified read path (raw and derived)
+            return _verified_bytes(state, root, excludes, pointer)
 
         self._reader = CoreReadSession(
             self.atlas,
             result,
-            fetch_range,
+            verified_reader=verified_reader,
             calls=self.args.read_calls,
             max_bytes=self.args.read_bytes,
         )
@@ -472,10 +544,11 @@ class Session:
             print(" ".join(summary))
         labels = []
         for i, p in enumerate(result.pointers, 1):
-            label = f"[{i}] {p.source_id} bytes=[{p.byte_start}:{p.byte_end}]"
+            label = f"[{i}] {p.source_id} {_location(p)}"
             labels.append(label)
             facts = "".join(" " + f for f in _pointer_facts(result, i - 1, safe_terms))
-            print(f"{label} sha256={p.sha256} epoch={p.epoch_id} version={p.data_version}{facts}")
+            digest = p.derived_span_sha256 if getattr(p, "kind", "raw") == "derived" else p.sha256
+            print(f"{label} sha256={digest} epoch={p.epoch_id} version={p.data_version}{facts}")
         if chat:
             if not labels:
                 raise ValueError("no evidence to open")
@@ -488,7 +561,7 @@ class Session:
             evidence_rows, used, fits, first_new = [], 0, False, len(self.session_receipts)
             for label, p in zip(labels, result.pointers):
                 cached = self._read_cache.get(self._receipt_key(p))
-                bound = len(cached.encode("utf-8")) if cached is not None else 3 * (int(p.byte_end) - int(p.byte_start))
+                bound = len(cached.encode("utf-8")) if cached is not None else 3 * _span_len(p)
                 if used + bound > _CHAT_EXCERPT_CAP:
                     continue
                 fits = True

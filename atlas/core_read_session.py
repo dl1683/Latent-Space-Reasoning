@@ -6,6 +6,24 @@ from typing import Any, Callable, Sequence
 
 MAX_FORWARDED_RECEIPTS = 16  # the bounded `opened` view forwarded to Atlas.orient (MCP maxItems)
 _RECEIPT_FIELDS = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
+# Complete derived (PDF / DOCX) receipt identity: never collapsed onto a raw key.
+_DERIVED_RECEIPT_FIELDS = (
+    "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
+    "derived_span_sha256", "epoch_id", "data_version",
+)
+
+
+def _is_derived(obj: Any) -> bool:
+    return (obj.get("kind") == "derived" or "locator" in obj) if isinstance(obj, dict) else (
+        getattr(obj, "kind", "raw") == "derived")
+
+
+def receipt_key(obj: Any) -> tuple[Any, ...]:
+    """Variant-complete identity of a pointer or receipt (raw / derived keys never collide)."""
+    fields = _DERIVED_RECEIPT_FIELDS if _is_derived(obj) else _RECEIPT_FIELDS
+    if isinstance(obj, dict):
+        return ("derived" if fields is _DERIVED_RECEIPT_FIELDS else "raw", *(obj[k] for k in fields))
+    return ("derived" if fields is _DERIVED_RECEIPT_FIELDS else "raw", *(getattr(obj, k) for k in fields))
 
 
 def bounded_receipts(
@@ -35,23 +53,30 @@ class StaleCoreGeneration(RuntimeError):
 class CoreReadSession:
     """Bind exact pointer reads to one core Atlas orientation generation.
 
-    fetch_range receives (source_id, source_version, byte_start, byte_end) and
-    must return those exact bytes. The host maps source IDs to its own storage.
-    Only pointers returned by the initial or subsequent session orientations may
-    be opened. All turns share the same pin, receipts, and read budget.
+    Exactly one reader: `fetch_range(source_id, source_version, byte_start, byte_end)` must return
+    those exact raw bytes (raw pointers only); `verified_reader(pointer)` receives the pinned pointer
+    itself (raw OR derived) and must return its custody-verified span bytes (a derived reader
+    re-derives the span from the container: `extract.verify_derived_span` /
+    `_verify_admitted_pdf_span`). The session re-checks every returned span's length and digest. Only
+    pointers returned by the initial or subsequent session orientations may be opened. All turns
+    share the same pin, receipts, and read budget.
     """
 
     def __init__(
         self,
         atlas: Any,
         orientation: Any,
-        fetch_range: Callable[[str, str, int, int], bytes],
+        fetch_range: Callable[[str, str, int, int], bytes] | None = None,
         *,
+        verified_reader: Callable[[Any], bytes] | None = None,
         calls: int = 8,
         max_bytes: int = 4096,
     ) -> None:
-        if not callable(fetch_range):
-            raise ValueError("fetch_range must be callable")
+        if (fetch_range is None) == (verified_reader is None):
+            raise ValueError("pass exactly one of fetch_range or verified_reader")
+        if not callable(fetch_range if verified_reader is None else verified_reader):
+            raise ValueError("fetch_range must be callable" if verified_reader is None
+                             else "verified_reader must be callable")
         if type(calls) is not int or calls < 0 or type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("read call and byte budgets must be nonnegative integers")
         if not hasattr(orientation, "epoch_id") or not hasattr(orientation, "data_version"):
@@ -66,6 +91,7 @@ class CoreReadSession:
             raise StaleCoreGeneration("orientation result no longer matches the active Atlas generation")
         self._pin_version = int(self._pin.version)
         self._fetch_range = fetch_range
+        self._verified_reader = verified_reader
         self._max_calls = calls
         self._max_bytes = max_bytes
         self._spent = 0
@@ -110,19 +136,14 @@ class CoreReadSession:
     def core_opened(self) -> list[dict[str, Any]]:
         """Defensive copies of verified receipts for Atlas.orient(opened=...)."""
         self._require_current()
-        return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) for row in self._opened]
+        return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) if "chunk_sha256s" in row else dict(row)
+                for row in self._opened]
 
     def receipt_index(self, pointer_or_receipt: Any) -> int | None:
         """Index of a verified receipt in the full session receipt list (None = never read)."""
         self._require_current()
-        if isinstance(pointer_or_receipt, dict):
-            values = tuple(pointer_or_receipt[k] for k in _RECEIPT_FIELDS)
-        else:
-            values = tuple(getattr(pointer_or_receipt, k) for k in _RECEIPT_FIELDS)
-        return next(
-            (i for i, row in enumerate(self._opened) if tuple(row[k] for k in _RECEIPT_FIELDS) == values),
-            None,
-        )
+        values = receipt_key(pointer_or_receipt)
+        return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values), None)
 
     def forwarded_receipts(self, follow_id: Any = None) -> tuple[list[dict[str, Any]], int | None]:
         """Bounded `opened` view (see `bounded_receipts`) and the follow_id rebased onto it.
@@ -169,40 +190,54 @@ class CoreReadSession:
             raise ValueError("pointer fields do not match the bound Atlas unit")
         if unit_id in self._read_units:
             raise ValueError("pointer has already been read in this session")
-        start, end = int(pinned.byte_start), int(pinned.byte_end)
+        derived = _is_derived(pinned)
+        if derived:
+            start, end, want = int(pinned.utf8_start), int(pinned.utf8_end), pinned.derived_span_sha256
+            if self._verified_reader is None:
+                raise ValueError("derived (PDF/DOCX) pointers need a verified_reader, not a raw fetch_range")
+        else:
+            start, end, want = int(pinned.byte_start), int(pinned.byte_end), pinned.sha256
         expected_size = end - start
         if self._calls >= self._max_calls or self._spent + expected_size > self._max_bytes:
             return None
 
         self._calls += 1
-        raw = self._fetch_range(
-            str(pinned.source_id),
-            str(pinned.source_version),
-            start,
-            end,
-        )
+        if self._verified_reader is not None:
+            raw = self._verified_reader(pinned)
+        else:
+            raw = self._fetch_range(
+                str(pinned.source_id),
+                str(pinned.source_version),
+                start,
+                end,
+            )
         if type(raw) is not bytes:
             raise ValueError("expected range bytes")
         self._spent += len(raw)
         if len(raw) != expected_size:
             raise ValueError("wrong range length")
         digest = sha256(raw).hexdigest()
-        if digest != pinned.sha256:
+        if digest != want:
             raise ValueError("unverified pointer range")
         self._require_current()
         self._read_units.add(unit_id)
 
-        self._opened.append(
-            {
-                "source_id": pinned.source_id,
-                "byte_start": start,
-                "byte_end": end,
-                "sha256": digest,
-                "epoch_id": self.epoch_id,
-                "data_version": self.data_version,
-                "chunk_sha256s": [digest],
-            }
-        )
+        if derived:
+            row = {k: getattr(pinned, k) for k in _DERIVED_RECEIPT_FIELDS}
+            row.update(epoch_id=self.epoch_id, data_version=self.data_version)
+            self._opened.append(row)
+        else:
+            self._opened.append(
+                {
+                    "source_id": pinned.source_id,
+                    "byte_start": start,
+                    "byte_end": end,
+                    "sha256": digest,
+                    "epoch_id": self.epoch_id,
+                    "data_version": self.data_version,
+                    "chunk_sha256s": [digest],
+                }
+            )
         return start, raw
 
     def orient(

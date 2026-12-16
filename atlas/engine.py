@@ -64,11 +64,15 @@ from .kv_reader import (
     ModelFingerprintMismatch,
     NativeKvReader,
 )
+from .extract import parse_locator
 from .snapshot import (
+    AnyPointer,
     AtlasSnapshot,
+    DerivedPointer,
     EdgeScorerFn,
     MaintenanceReport,
     Pointer,
+    pointer_content_sha256,
     _disk_key,
     _disk_manifest_token,
     _manifest_token_from_bytes,
@@ -95,7 +99,7 @@ _OPENED_REQUIRED_KEYS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class _OpenedReceipt:
-    """Harness receipt with optional ordered snapshot chunk hashes for `orient(..., opened=...)`."""
+    """RAW harness receipt with optional ordered snapshot chunk hashes for `orient(..., opened=...)`."""
 
     source_id: str
     byte_start: int
@@ -104,6 +108,95 @@ class _OpenedReceipt:
     epoch_id: int
     data_version: int
     chunk_sha256s: tuple[str, ...] | None = None
+
+    @property
+    def kind(self) -> str:
+        return "raw"
+
+
+# A DERIVED receipt (one verified PDF / DOCX unit): the exact derived identity, never raw offsets.
+_DERIVED_RECEIPT_KEYS = frozenset({
+    "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
+    "derived_span_sha256", "epoch_id", "data_version",
+})
+_DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind"})
+_RAW_RECEIPT_ONLY_KEYS = frozenset({"byte_start", "byte_end", "sha256", "chunk_sha256s"})
+_DERIVED_ONLY_KEYS = _DERIVED_RECEIPT_KEYS - {"source_id", "epoch_id", "data_version"}
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedReceipt:
+    """DERIVED harness receipt: exactly one verified derived unit (suppresses only that unit).
+
+    `digest_ambiguous` (set by verification, never by the caller) marks a span digest shared by
+    several active units of the same source (identical text on two pages): string digest / source
+    selectors are then refused; an exact identity or the receipt index still selects it."""
+
+    source_id: str
+    file_sha256: str
+    extractor_spec_sha256: str
+    locator: str
+    utf8_start: int
+    utf8_end: int
+    derived_span_sha256: str
+    epoch_id: int
+    data_version: int
+    unit_id: int | None = None
+    digest_ambiguous: bool = False
+
+    @property
+    def kind(self) -> str:
+        return "derived"
+
+    def identity(self) -> tuple[Any, ...]:
+        return (self.source_id, self.file_sha256, self.extractor_spec_sha256, self.locator,
+                self.utf8_start, self.utf8_end, self.derived_span_sha256, self.epoch_id, self.data_version)
+
+
+_AnyReceipt = _OpenedReceipt | _DerivedReceipt
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in _HEX64 for c in value)
+
+
+def _parse_derived_fields(fields: Mapping[str, Any], what: str) -> _DerivedReceipt:
+    """Strictly validated derived identity (exact key set + optional unit_id / kind="derived")."""
+    keys = set(fields.keys())
+    if keys & _RAW_RECEIPT_ONLY_KEYS:
+        raise ValueError(f"{what} mixes raw and derived pointer fields (fail-closed)")
+    missing = sorted(_DERIVED_RECEIPT_KEYS - keys)
+    unknown = sorted(keys - _DERIVED_RECEIPT_KEYS - _DERIVED_RECEIPT_OPTIONAL)
+    if missing or unknown:
+        raise ValueError(f"{what} derived receipt needs exactly {sorted(_DERIVED_RECEIPT_KEYS)} "
+                         f"(missing {missing}, unexpected {unknown})")
+    if "kind" in keys and fields["kind"] != "derived":
+        raise ValueError(f"{what} derived receipt kind must be 'derived'")
+    src = fields["source_id"]
+    if not isinstance(src, str) or not src.strip():
+        raise ValueError(f"{what}.source_id must be a non-empty string")
+    for k in ("file_sha256", "extractor_spec_sha256", "derived_span_sha256"):
+        if not _is_hex64(fields[k]):
+            raise ValueError(f"{what}.{k} must be a 64-char lowercase hex digest")
+    try:
+        parse_locator(fields["locator"])
+    except ValueError as exc:
+        raise ValueError(f"{what}.locator: {exc}") from None
+    a, b, ep, dv = (fields[k] for k in ("utf8_start", "utf8_end", "epoch_id", "data_version"))
+    if not all(_is_strict_int(v) for v in (a, b, ep, dv)) or a < 0 or b <= a or ep < 0 or dv < 0:
+        raise ValueError(f"{what} utf8 span / epoch_id / data_version must be strict non-negative ints, start < end")
+    uid = fields.get("unit_id")
+    if uid is not None and (not _is_strict_int(uid) or uid < 0):
+        raise ValueError(f"{what}.unit_id must be a non-negative strict integer")
+    return _DerivedReceipt(
+        source_id=src, file_sha256=fields["file_sha256"], extractor_spec_sha256=fields["extractor_spec_sha256"],
+        locator=fields["locator"], utf8_start=int(a), utf8_end=int(b), derived_span_sha256=fields["derived_span_sha256"],
+        epoch_id=int(ep), data_version=int(dv), unit_id=None if uid is None else int(uid),
+    )
+
+
+def _derived_fields_of(ptr: DerivedPointer) -> dict[str, Any]:
+    return {k: getattr(ptr, k) for k in (*_DERIVED_RECEIPT_KEYS, "unit_id")}
 
 
 def _parse_chunk_hashes(value: Any) -> tuple[str, ...]:
@@ -117,8 +210,11 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
-    """Fail-closed parser for `opened`: requires six pointer fields and validates optional manifests."""
+def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
+    """Fail-closed parser for `opened`: a strict tagged union. RAW receipts need the six raw pointer
+    fields (optional `chunk_sha256s` manifest); DERIVED receipts need the exact derived identity
+    (`_DERIVED_RECEIPT_KEYS`, optional `unit_id` / `kind="derived"`). A receipt mixing raw and
+    derived fields is rejected."""
     if opened is None:
         return ()
     if isinstance(opened, (str, bytes, bytearray, Mapping)):
@@ -127,14 +223,27 @@ def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
         items = list(opened)
     except TypeError as exc:
         raise ValueError("opened must be a sequence of 6-field pointer receipts") from exc
-    out: list[_OpenedReceipt] = []
+    out: list[_AnyReceipt] = []
     for i, item in enumerate(items):
         if isinstance(item, (str, bytes, bytearray)):
             raise ValueError(
                 f"opened[{i}] must be a complete 6-field pointer receipt, not a bare source_id string"
             )
         manifest = None
+        if isinstance(item, DerivedPointer):
+            out.append(_parse_derived_fields(_derived_fields_of(item), f"opened[{i}]"))
+            continue
+        if isinstance(item, _DerivedReceipt):  # re-validated; verification owns digest_ambiguous
+            fields = {k: getattr(item, k) for k in _DERIVED_RECEIPT_KEYS}
+            out.append(_parse_derived_fields({**fields, "unit_id": item.unit_id}, f"opened[{i}]"))
+            continue
+        if isinstance(item, Mapping) and (
+                set(item.keys()) & _DERIVED_ONLY_KEYS or item.get("kind") == "derived"):
+            out.append(_parse_derived_fields(item, f"opened[{i}]"))
+            continue
         if isinstance(item, Mapping):
+            if "kind" in item and item["kind"] != "raw":
+                raise ValueError(f"opened[{i}].kind must be 'raw' or 'derived'")
             if "chunk_sha256s" in item:
                 manifest = _parse_chunk_hashes(item["chunk_sha256s"])
             missing = sorted(_OPENED_REQUIRED_KEYS - set(item.keys()))
@@ -200,12 +309,45 @@ def _safe_error_source_label(source_id: str, tokenizer_version: int) -> str:
     return repr(source_id)
 
 
+def _match_derived_follow(follow_id: Any, receipt: _DerivedReceipt, uid: int) -> bool:
+    """Selector semantics for a DERIVED receipt. A digest / source string selects it only when its
+    span digest is unique within its source (`digest_ambiguous` raises: identical text on several
+    pages); an exact derived identity (mapping or DerivedPointer) always does. Raw-only selectors
+    (byte tuples, raw mappings, raw Pointers) never select a derived receipt."""
+    if isinstance(follow_id, str):
+        if not follow_id.strip():
+            raise ValueError("follow_id string must be non-empty")
+        if follow_id not in (receipt.derived_span_sha256, receipt.source_id):
+            return False
+        if receipt.digest_ambiguous:
+            raise ValueError(
+                "ambiguous follow_id: identical derived text appears on several pages/paragraphs of this "
+                "source; follow by exact derived identity or receipt index"
+            )
+        return True
+    if isinstance(follow_id, DerivedPointer):
+        other = _parse_derived_fields(_derived_fields_of(follow_id), "follow_id")
+    elif isinstance(follow_id, Mapping) and (set(follow_id.keys()) & _DERIVED_ONLY_KEYS or follow_id.get("kind") == "derived"):
+        other = _parse_derived_fields(follow_id, "follow_id")
+    else:
+        return False
+    return other.identity() == receipt.identity() and (other.unit_id is None or other.unit_id == uid)
+
+
 def _match_follow_id(
     follow_id: Any,
-    receipt: _OpenedReceipt,
-    matched_ptrs: tuple[Pointer, ...],
+    receipt: _AnyReceipt,
+    matched_ptrs: tuple[AnyPointer, ...],
     is_whole_source: bool,
 ) -> bool:
+    if isinstance(receipt, _DerivedReceipt):
+        return _match_derived_follow(follow_id, receipt, matched_ptrs[0].unit_id)
+    if isinstance(follow_id, DerivedPointer) or (
+            isinstance(follow_id, Mapping) and (set(follow_id.keys()) & _DERIVED_ONLY_KEYS or follow_id.get("kind") == "derived")):
+        _parse_derived_fields(_derived_fields_of(follow_id) if isinstance(follow_id, DerivedPointer) else follow_id,
+                              "follow_id")
+        return False  # a derived selector never selects a raw receipt
+
     def _check_extra_ptr_fields(
         *,
         has_uid: bool, uid_val: Any = None,
@@ -443,7 +585,7 @@ def _safe_follow_units(state: _EnginePinState, uids: Sequence[int]) -> set[int]:
     return {int(u) for u in uids if u in state.active_set and state._pos_safe_mask[state.id_to_pos[u]]}
 
 
-_VerifiedReceipt = tuple[_OpenedReceipt, tuple[int, ...], tuple[Pointer, ...], bool]
+_VerifiedReceipt = tuple[_AnyReceipt, tuple[int, ...], tuple[AnyPointer, ...], bool]
 
 
 def _verify_opened_and_follow(
@@ -489,8 +631,39 @@ def _resolve_follow_index(verified: Sequence[_VerifiedReceipt], follow_id: Any) 
     return matches[0]
 
 
+def _verify_derived_receipt(
+    state: _EnginePinState, i: int, r: _DerivedReceipt, pos_slice: np.ndarray, tv: int,
+) -> _VerifiedReceipt:
+    """Exactly one active, custody-safe derived unit with this exact identity (no whole-source
+    fallback, no manifest): the receipt suppresses ONLY that unit, never a page interval."""
+    obs = state.source_obs.get(r.source_id) or {}
+    label = _safe_error_source_label(r.source_id, tv)
+    if (obs.get("kind") != "derived" or obs.get("content_sha256") != r.file_sha256
+            or obs.get("extractor_spec_sha256") != r.extractor_spec_sha256):
+        raise ValueError(f"opened[{i}] derived receipt does not match the pinned container identity of {label}")
+    match: list[tuple[int, DerivedPointer]] = []
+    same_digest = 0
+    for p_val in pos_slice:
+        p_idx = int(p_val)
+        uid = int(state.active_ids[p_idx])
+        ptr = state.pointers[uid]
+        if not isinstance(ptr, DerivedPointer):
+            raise ValueError(f"opened[{i}] container source {label} has a non-derived unit (fail-closed)")
+        if ptr.derived_span_sha256 == r.derived_span_sha256:
+            same_digest += 1
+        if (bool(state._pos_safe_mask[p_idx]) and ptr.locator == r.locator and ptr.utf8_start == r.utf8_start
+                and ptr.utf8_end == r.utf8_end and ptr.derived_span_sha256 == r.derived_span_sha256
+                and ptr.file_sha256 == r.file_sha256 and ptr.extractor_spec_sha256 == r.extractor_spec_sha256):
+            match.append((p_idx, ptr))
+    if len(match) != 1 or (r.unit_id is not None and r.unit_id != match[0][1].unit_id):
+        raise ValueError(f"opened[{i}] derived identity does not match exactly one active pinned unit of {label} "
+                         f"[{r.locator} {r.utf8_start}:{r.utf8_end}]")
+    verified_r = dataclasses.replace(r, digest_ambiguous=same_digest > 1)
+    return verified_r, (match[0][1].unit_id,), (match[0][1],), False
+
+
 def _verify_opened(
-    state: _EnginePinState, receipts: tuple[_OpenedReceipt, ...],
+    state: _EnginePinState, receipts: tuple[_AnyReceipt, ...],
 ) -> tuple[np.ndarray, set[int], list[_VerifiedReceipt]]:
     """Verify every `opened` receipt against the pinned snapshot (fail-closed) and build the
     span-level suppression mask."""
@@ -517,6 +690,19 @@ def _verify_opened(
         if not bool(state._src_safe_mask[si]):
             raise ValueError(f"opened[{i}] references a custody-unsafe source (fail-closed)")
         pos_slice = state._src_pos_idx[int(state._src_pos_off[si]): int(state._src_pos_off[si + 1])]
+        if isinstance(r, _DerivedReceipt):
+            v = _verify_derived_receipt(state, i, r, pos_slice, tv)
+            p_idx = int(state.id_to_pos[v[1][0]])
+            suppressed_mask[p_idx] = True  # the exact verified unit ONLY (never a cross-page interval)
+            suppressed_uids.add(v[1][0])
+            verified.append(v)
+            continue
+        if (state.source_obs.get(r.source_id) or {}).get("kind") == "derived":
+            label = _safe_error_source_label(r.source_id, tv)
+            raise ValueError(
+                f"opened[{i}] is a raw byte receipt for container source {label}: containers are addressed "
+                "only by derived receipts (fail-closed)"
+            )
         if r.chunk_sha256s is not None:
             chunks = _verify_manifest(state, r, pos_slice)
             uids = tuple(c.unit_id for c in chunks)
@@ -1204,7 +1390,9 @@ class _BinaryBM25:
         self.path_dl: np.ndarray = np.zeros(0, dtype=np.float64)
         self.path_avgdl: float = 1.0
         self._pos_source_ids: list[str] = []
-        # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes.
+        # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes. RANKING /
+        # CONTENT-GROUPING ONLY: p_sha holds the raw span digest or a derived unit's derived_span_sha256
+        # (identical text on two PDF pages groups together); never receipt equivalence or custody.
         if state.p_sha is not None and act.size:
             _, self.sha_group, self.sha_size = np.unique(
                 np.asarray(state.p_sha)[act], return_inverse=True, return_counts=True)
@@ -2311,7 +2499,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             tok_tid=tok_tid,
             vocab=frozen._vocab,
             vocab_len=int(frozen._frozen_vocab_len),
-            p_sha=_ro_view(frozen._p_sha[:n]),
+            p_sha=_ro_view(frozen._p_sha[:n]),  # content digests: ranking / content-grouping ONLY
             p_src=p_src,
             src_names=frozen._src_names,
             raw_x=raw_x,
@@ -2709,6 +2897,8 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         pos_line_end = np.zeros(state.n_active, dtype=np.int32)
         for pos, uid_value in enumerate(state.active_ids):
             ptr = state.pointers[int(uid_value)]
+            if isinstance(ptr, DerivedPointer):  # derived units have no raw line coordinates
+                continue
             ls = int(ptr.line_start) if ptr.line_start is not None else 0
             le = int(ptr.line_end) if ptr.line_end is not None else 0
             if ls > 0 and le > 0 and le >= ls:
@@ -3453,9 +3643,9 @@ def _pointer_line_facts(
         primary_pos = int(primary_pos)
         src_idx = int(pos_src[primary_pos])
         indexed.append(int(state._src_max_line[src_idx]))
-        if (ptr.line_start is None or ptr.line_end is None
+        if (isinstance(ptr, DerivedPointer) or ptr.line_start is None or ptr.line_end is None
                 or int(ptr.line_start) <= 0 or int(ptr.line_end) < int(ptr.line_start)):
-            all_bands.append(())
+            all_bands.append(())  # derived units have no raw line coordinates
             continue
         score_lane = hop2_scores if ptr.unit_id in hop2_ids and hop2_scores is not None else lane_scores
         primary_score = float(score_lane[primary_pos])
@@ -3803,6 +3993,19 @@ def revoke_tier1(kv_store: KvBankStore, pointers: Sequence[Pointer], *, reason: 
     raise AssertionError("unreachable")
 
 
+def snapshot_has_derived(snapshot: AtlasSnapshot) -> bool:
+    """True when the snapshot serves at least one active PDF / DOCX derived container unit."""
+    return any(snapshot._is_active(u) for u in snapshot._derived)
+
+
+def reject_derived_tier1(snapshot: AtlasSnapshot, *, what: str = "Tier-1 sync") -> None:
+    """Pre-mutation preflight: Tier-1 KV ingestion of derived container units does not exist yet, so
+    a snapshot serving derived units (mixed or container-only) is refused (fail-closed) BEFORE any write."""
+    if snapshot_has_derived(snapshot):
+        raise ValueError(f"{what} does not support PDF/DOCX derived container units yet (fail-closed); "
+                         "rebuild without containers (--no-containers) to use Tier 1")
+
+
 def sync_tier1(
     snapshot: AtlasSnapshot,
     kv_store: KvBankStore,
@@ -3834,6 +4037,7 @@ def sync_tier1(
         raise ValueError("max_length must be >= 2")
     if kv_reader is not None and kv_reader.fingerprint != kv_store.fingerprint:
         raise ModelFingerprintMismatch("kv_reader fingerprint does not match the Tier-1 store")
+    reject_derived_tier1(snapshot)  # before any bank policy bind, revocation or publication
     with snapshot._lock:
         start_state_ref = snapshot.__dict__
         active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
@@ -4082,7 +4286,10 @@ class Atlas:
         """Fresh atlas over `root_dir`; `tokenizer_version` pins the lineage's lexical tokenizer (v1 and
         v2 controls share this exact build path: same scan, chunking, epoch rotation and centering)."""
         enc = encoder or HashingEncoder(dim=256)
-        scan = scan_directory_sources(str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root)
+        scan = scan_directory_sources(
+            str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root,
+            include_containers=bool(snapshot_kwargs.get("include_containers", False)),
+        )
         if scan.errors:
             details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
             raise OSError(f"directory scan failed: {details}")
@@ -4244,6 +4451,7 @@ class Atlas:
         overlap_bytes: int | None = None,
         persist_dir: str | Path | None = None,
         before_commit: Callable[[], None] | None = None,
+        include_containers: bool | None = None,
     ) -> MaintenanceReport:
         """Continuously grow, edit, withdraw, enrich, or rotate the Atlas.
 
@@ -4291,6 +4499,7 @@ class Atlas:
                     enrich=enrich,
                     rotate_epoch=rotate_epoch,
                     new_edge_scorer=new_edge_scorer,
+                    include_containers=include_containers,
                 )
                 changed = (
                     report.epoch_id != expected.payload.epoch_id
@@ -4309,6 +4518,9 @@ class Atlas:
                     def revoke_retired() -> None:
                         if before_commit is not None:
                             before_commit()
+                        # Skip maps / unchanged verdicts were decided earlier: a container extractor
+                        # that vanished or drifted since aborts here, before revocation or swap.
+                        candidate._revalidate_container_extractors()
                         if store is None:
                             return
                         old_ids = expected.payload.active_ids
@@ -5576,7 +5788,8 @@ class Atlas:
             return result
         order = pos[np.lexsort((state.active_ids[pos], -follow_scores[pos]))]
         existing_uids = {p.unit_id for p in result.pointers}
-        existing_hashes = {p.sha256 for p in result.pointers}
+        # Ranking / content-grouping ONLY (span-content digest, raw or derived): never receipt custody.
+        existing_hashes = {pointer_content_sha256(p) for p in result.pointers}
         src_counts = Counter(p.source_id for p in result.pointers)
         max_promote = min(max(1, k // 2), k)
         candidates: list[tuple[Pointer, float]] = []
@@ -5585,13 +5798,13 @@ class Atlas:
             if uid in existing_uids:
                 continue
             ptr = state.pointers[uid]
-            if ptr.sha256 in existing_hashes:
+            if pointer_content_sha256(ptr) in existing_hashes:
                 continue
             if max_per_source is not None and src_counts[ptr.source_id] >= max_per_source:
                 continue
             candidates.append((ptr, float(follow_scores[p_idx])))
             existing_uids.add(uid)
-            existing_hashes.add(ptr.sha256)
+            existing_hashes.add(pointer_content_sha256(ptr))
             src_counts[ptr.source_id] += 1
             if len(candidates) >= max_promote:
                 break
@@ -5765,7 +5978,9 @@ class Atlas:
             pick: int | None = None
             for u in order_ids:
                 ptr = state.pointers[u]
-                if ptr.sha256 in seen_hashes or (max_per_source is not None and src_counts[ptr.source_id] >= max_per_source):
+                # Ranking / content-grouping ONLY (`pointer_content_sha256`), never receipt custody.
+                if (pointer_content_sha256(ptr) in seen_hashes
+                        or (max_per_source is not None and src_counts[ptr.source_id] >= max_per_source)):
                     continue
                 if pick is None:
                     pick = u
@@ -5777,15 +5992,15 @@ class Atlas:
             ptr = state.pointers[pick]
             selected.append(ptr)
             seen_folders.add(folders[pick])
-            seen_hashes.add(ptr.sha256)
+            seen_hashes.add(pointer_content_sha256(ptr))
             src_counts[ptr.source_id] += 1
 
         if len(selected) < k:
             for u in order_ids:
                 ptr = state.pointers[u]
-                if ptr.sha256 not in seen_hashes:
+                if pointer_content_sha256(ptr) not in seen_hashes:
                     selected.append(ptr)
-                    seen_hashes.add(ptr.sha256)
+                    seen_hashes.add(pointer_content_sha256(ptr))
                     if len(selected) == k:
                         break
 
@@ -7182,7 +7397,8 @@ class Atlas:
             if f_pos.size:
                 f_order = f_pos[np.lexsort((state.active_ids[f_pos], -follow_scores[f_pos]))]
                 existing_uids = set(final)
-                existing_hashes = {state.pointers[u].sha256 for u in final}
+                # Ranking / content-grouping ONLY (`pointer_content_sha256`), never receipt custody.
+                existing_hashes = {pointer_content_sha256(state.pointers[u]) for u in final}
                 f_src_counts = Counter(state.pointers[u].source_id for u in final)
                 max_promote = min(max(1, k // 2), k)
                 promoted: list[tuple[int, float]] = []
@@ -7191,13 +7407,13 @@ class Atlas:
                     if uid in existing_uids or uid in suppressed_uids or uid in collapsed_members:
                         continue
                     ptr = state.pointers[uid]
-                    if ptr.sha256 in existing_hashes:
+                    if pointer_content_sha256(ptr) in existing_hashes:
                         continue
                     if max_per_source is not None and f_src_counts[ptr.source_id] >= max_per_source:
                         continue
                     promoted.append((uid, float(follow_scores[p_idx])))
                     existing_uids.add(uid)
-                    existing_hashes.add(ptr.sha256)
+                    existing_hashes.add(pointer_content_sha256(ptr))
                     f_src_counts[ptr.source_id] += 1
                     if len(promoted) >= max_promote:
                         break
@@ -7581,11 +7797,11 @@ class Atlas:
         other_spans_out: list[tuple[tuple[int, int], ...]] = []
         for p_u in ptrs:
             extras: list[tuple[int, int]] = []
-            if p_u.line_start is not None and p_u.line_end is not None:
+            if not isinstance(p_u, DerivedPointer) and p_u.line_start is not None and p_u.line_end is not None:
                 seen_ranges = [(int(p_u.line_start), int(p_u.line_end))]
                 for cu in by_src_cand.get(p_u.source_id, ()):
                     cp = state.pointers[cu]
-                    if cp.line_start is None or cp.line_end is None:
+                    if isinstance(cp, DerivedPointer) or cp.line_start is None or cp.line_end is None:
                         continue
                     ls, le = int(cp.line_start), int(cp.line_end)
                     if all(abs(ls - a) >= 40 and abs(le - b) >= 40 for a, b in seen_ranges):

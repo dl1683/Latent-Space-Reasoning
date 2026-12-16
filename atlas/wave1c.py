@@ -202,10 +202,20 @@ def pin_state_digest(state: Any) -> str:
 
 
 def _compute_pin_digest(state: Any) -> str:
+    """Raw-only pins keep the exact legacy `wave1c-pin-v1` digest; a pin serving derived (PDF / DOCX)
+    units hashes `wave1c-pin-v2-canonical` + uid + canonical R5 identity of EVERY pointer (the same
+    rule as `mcp_orient.snapshot_content_digest`)."""
+    items = [(uid, state.pointers[uid]) for uid in sorted(int(u) for u in state.active_ids)]
     h = hashlib.sha256()
+    if any(getattr(p, "kind", "raw") == "derived" for _uid, p in items):
+        from .snapshot import CANONICAL_PIN_DIGEST_TAG, update_canonical_pointer_digest
+
+        h.update(f"wave1c-pin-{CANONICAL_PIN_DIGEST_TAG}:{int(state.epoch_id)}:{int(state.data_version)}\n"
+                 .encode("utf-8"))
+        update_canonical_pointer_digest(h, items, state.source_obs)
+        return h.hexdigest()
     h.update(f"wave1c-pin-v1:{int(state.epoch_id)}:{int(state.data_version)}\n".encode("utf-8"))
-    for uid in sorted(int(u) for u in state.active_ids):
-        p = state.pointers[uid]
+    for uid, p in items:
         h.update(f"{uid}:{p.source_id}:{p.byte_start}:{p.byte_end}:{p.sha256}\n".encode("utf-8"))
     return h.hexdigest()
 

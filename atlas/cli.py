@@ -1,6 +1,6 @@
 """Lean dogfood CLI for the Latent Atlas: exactly two jobs.
 
-  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient]
+  python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient] [--[no-]containers]
                                [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--no-moments]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
                                [--tail-lift | --bounded-rrf | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift|bounded_rrf]
@@ -25,17 +25,20 @@ from .__main__ import (
     _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
     _onnx_encoder, default_build_dim, manifest_dense_storage, verify_snapshot_encoder,
 )
-from .chunk import _IGNORE_DIRS, scan_directory_sources, sha256_bytes, unique_sources
+from .chunk import _IGNORE_DIRS, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
     HARRIER_NATIVE_DIM, ONNX_MAX_BATCH, Encoder, OnnxCpuEncoder, discover_default_bge_snapshot,
     discover_default_nomic_snapshot, validate_encoder_for_snapshot,
 )
-from .engine import Atlas, _OPENED_REQUIRED_KEYS, _parse_opened_receipts
+from .extract import ExtractorUnavailableError
+from .engine import (
+    Atlas, _DERIVED_RECEIPT_KEYS, _DERIVED_RECEIPT_OPTIONAL, _OPENED_REQUIRED_KEYS, _parse_opened_receipts,
+)
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import (
     _ABSENT_MANIFEST_TOKEN, _CHUNK_CONFIG_DEFAULTS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
-    _check_chunk_config, _disk_key, _os_unlock, _read_manifest_bytes, _try_os_lock,
+    _check_chunk_config, _disk_key, _os_unlock, _read_manifest_bytes, _try_os_lock, source_unchanged,
 )
 import contextlib
 import hashlib
@@ -305,17 +308,32 @@ def _load_bank(path: Path) -> SalientBank:
 
 def _scan_corpus(
     corpus: Path, exclude_dirs: tuple[Path, ...], *, scan_stats: dict[str, Any] | None = None,
+    include_containers: bool = False,
 ) -> tuple[list[tuple[str, bytes]], list[str], set[str], list[str]]:
     """`scan_directory_sources` with `exclude_dirs` pruned BEFORE any file bytes are read.
     Returns `(sources, empty_ids, excluded_ids, read_errors)`: bytes are actually read, so a
     0-byte file is observed (never inferred from `st_size`). Callers abort on any read error,
     so every active source absent from both lists (deleted, oversized, binary, symlinked,
-    excluded) is retired. `scan_stats` is forwarded to the scanner (diagnostic counts only)."""
+    excluded) is retired. `scan_stats` is forwarded to the scanner (diagnostic counts only);
+    `include_containers` admits `.pdf` / `.docx` as container sources (the resolved policy)."""
     scan = scan_directory_sources(
         str(corpus), max_file_bytes=_MAX_FILE_BYTES, ignore_dirs=_SKIP_DIRS,
         exclude_paths=tuple(str(p) for p in exclude_dirs), scan_stats=scan_stats,
+        include_containers=include_containers,
     )
     return scan.sources, scan.empty, set(scan.excluded), [f"{sid}: {msg}" for sid, msg in scan.errors]
+
+
+def _container_policy(args: argparse.Namespace, meta: dict[str, Any] | None) -> bool:
+    """Resolved `.pdf` / `.docx` policy: an explicit `--containers` / `--no-containers` wins; an
+    existing index inherits its persisted policy (legacy manifests without one: False); a fresh index
+    defaults to True, except with `--salient` (whose token-state bank has no derived support)."""
+    explicit = getattr(args, "containers", None)
+    if explicit is not None:
+        return bool(explicit)
+    if meta is not None:
+        return bool(meta.get("include_containers", False))
+    return not getattr(args, "salient", False)
 
 
 def _maintain(args: argparse.Namespace) -> dict[str, Any]:
@@ -356,8 +374,13 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
+        policy = _container_policy(args, pinned_meta)
+        if policy and pinned_meta is not None and pinned_meta.get("tokenizer_version") != 3:
+            raise SystemExit("maintain: --containers requires a tokenizer-v3 index (fail-closed)")
         scan_stats: dict[str, Any] = {}
-        sources, empty_ids, excluded_ids, read_errors = _scan_corpus(corpus, excludes, scan_stats=scan_stats)
+        sources, empty_ids, excluded_ids, read_errors = _scan_corpus(
+            corpus, excludes, scan_stats=scan_stats, include_containers=policy,
+        )
         try:
             sources = unique_sources(sources, what="corpus scan")
         except ValueError as exc:
@@ -377,37 +400,44 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             # the dim / dense-storage settings were checked on.
             if pinned_raw is None or atlas.snapshot._loaded_manifest_sha256 != hashlib.sha256(pinned_raw).hexdigest():
                 raise SystemExit(f"maintain: {index} changed concurrently; retry")
-            indexed = {
-                sid: atlas.snapshot._pointer_at(uids[0]).source_version
-                for sid, uids in atlas.snapshot.source_to_units.items() if uids
-            }
         else:
             # The resolved structure is persisted on the snapshot; every later maintain inherits it.
             fresh = AtlasSnapshot(
                 dim=enc.dim, encoder_id=enc.model_id, dense_storage=getattr(args, "dense_storage", None) or "fp32",
                 max_subspans=settings["max_subspans"], max_bytes=settings["max_bytes"],
-                enable_moments=settings["enable_moments"],
+                enable_moments=settings["enable_moments"], include_containers=policy,
             )
             # First publication CAS: save() refuses if a peer (e.g. `build`, which does not take the
             # CLI maintenance lock) creates the manifest after the absence observed above.
             fresh.__dict__.setdefault("_disk_bases", {})[_disk_key(index)] = _ABSENT_MANIFEST_TOKEN
-            atlas, indexed = Atlas(fresh, enc), {}
+            atlas = Atlas(fresh, enc)
         snap = atlas.snapshot
         if args.salient or existing_bank is not None:
             # Fail closed before mutating or saving the Atlas if the encoder does not support --salient.
             _check_salient_encoder_supported(enc)
+            # The token-state bank re-tokenizes raw source bytes: no derived (container) support yet.
+            # Judged on the POST-sync corpus: every container the scan admits under the policy (a
+            # policy-off scan never returns one, so live derived sources are then withdrawn).
+            if policy and any(container_kind(sid) for sid, _ in sources):
+                raise SystemExit("--salient / an existing salient bank cannot cover .pdf/.docx container "
+                                 "sources; rerun with --no-containers (fail-closed, nothing changed)")
         seen_ids = {sid for sid, _ in sources} | set(empty_ids)
-        changed = [(sid, data) for sid, data in sources if indexed.get(sid) != sha256_bytes(data)[:16]]
+        # Full identity (variant + whole-file digest + active extractor spec), never a truncated version.
+        changed = [
+            (sid, data) for sid, data in sources
+            if not source_unchanged(snap, sid, sha256_bytes(data), include_containers=policy)
+        ]
         # Observed empty files: new, or previously non-empty (revokes units, keeps identity).
         empties = [
             sid for sid in empty_ids
-            if sid in indexed or (snap.source_census.get(sid) or {}).get("byte_len") != 0
+            if snap.source_to_units.get(sid) or (snap.source_census.get(sid) or {}).get("byte_len") != 0
         ]
         # Diff against every active source (incl. empty ones); read_errors already aborted.
         gone = sorted(snap.active_source_ids() - seen_ids)
         report = None
         saved = False
-        if changed or gone or empties:
+        policy_changed = policy != snap.include_containers
+        if changed or gone or empties or policy_changed:
             # Only a never-fitted epoch (fresh bootstrap / empty build) rotates on first ingest; an epoch
             # whose live rows were all withdrawn keeps its frozen center and restored moment anchors.
             first = snap._n_active == 0 and snap.epoch_unit_count == 0
@@ -415,10 +445,13 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 report = atlas.maintain(
                     add_or_edit_sources=changed, withdraw_sources=gone, empty_sources=empties,
-                    rotate_epoch=first and bool(changed), persist_dir=index,
+                    rotate_epoch=first and bool(changed), persist_dir=index, include_containers=policy,
                 )
             except SnapshotConflict as exc:
                 raise SystemExit(f"maintain: {index} changed concurrently; retry ({exc})") from exc
+            except ExtractorUnavailableError as exc:
+                raise SystemExit(f"maintain: {exc}; an indexed container cannot be re-verified, so nothing "
+                                 "was changed (install the extractor or rerun with --no-containers)") from exc
             saved = (report.epoch_id, report.data_version) != before
         if not saved and not manifest_exists:
             try:
@@ -438,6 +471,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             "sources_empty": len(empty_ids),
             "sources_added_or_edited": len(changed),
             "sources_withdrawn": len(gone),
+            "include_containers": policy,
             "sources_skipped_oversized": int(scan_stats.get("oversized", 0)),
             "sources_skipped_binary": int(scan_stats.get("binary", 0)),
             "sources_excluded_total": len(excluded_ids),
@@ -482,6 +516,17 @@ def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existin
         _close(tok_enc)
 
 
+def _is_derived_receipt(r: dict[str, Any]) -> bool:
+    return bool(r.keys() & (_DERIVED_RECEIPT_KEYS - _OPENED_REQUIRED_KEYS)) or r.get("kind") == "derived"
+
+
+def _receipt_keys(r: dict[str, Any]) -> frozenset[str]:
+    """Keys a receipt of `r`'s variant may carry (the engine parser then enforces the exact shape)."""
+    if _is_derived_receipt(r):
+        return _DERIVED_RECEIPT_KEYS | _DERIVED_RECEIPT_OPTIONAL
+    return _OPENED_REQUIRED_KEYS | {"chunk_sha256s"}
+
+
 def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict[str, Any]:
     if path is None and follow is None:
         return {}
@@ -498,8 +543,7 @@ def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict
 
     try:
         opened = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
-        allowed = _OPENED_REQUIRED_KEYS | {"chunk_sha256s"}
-        if not isinstance(opened, list) or any(not isinstance(r, dict) or r.keys() - allowed for r in opened):
+        if not isinstance(opened, list) or any(not isinstance(r, dict) or r.keys() - _receipt_keys(r) for r in opened):
             raise ValueError("expected receipt array")
         _parse_opened_receipts(opened)
     except (OSError, ValueError, RecursionError):
@@ -519,11 +563,16 @@ def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict
             raise SystemExit("--follow-id index outside opened")
         extra["follow_id"] = index
     elif sep and prefix in ("source", "sha"):
-        field = "source_id" if prefix == "source" else "sha256"
-        matches = [i for i, r in enumerate(opened) if r[field] == value]
+        def field(r: dict[str, Any]) -> Any:
+            if prefix == "source":
+                return r["source_id"]
+            return r["derived_span_sha256"] if _is_derived_receipt(r) else r["sha256"]
+        matches = [i for i, r in enumerate(opened) if field(r) == value]
         if len(matches) != 1:
             raise SystemExit("--follow-id must match exactly one opened receipt")
-        extra["follow_id"] = matches[0]
+        # A derived receipt is selected by the engine's string semantics, which refuse a digest repeated
+        # on several pages / paragraphs of the source (never silently resolved to one receipt index).
+        extra["follow_id"] = value if _is_derived_receipt(opened[matches[0]]) else matches[0]
     else:
         extra["follow_id"] = follow
     return extra
@@ -645,10 +694,16 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
         rows = zip(ptrs, roles, scores)
     lines = [text]
     for p, role, score in rows:
-        lines.append(
-            f"[{role}] {score:.3f} {p.source_id}:L{p.line_start}-L{p.line_end} "
-            f"bytes=[{p.byte_start}:{p.byte_end}] sha={p.sha256[:12]}"
-        )
+        if p.kind == "derived":
+            lines.append(
+                f"[{role}] {score:.3f} {p.source_id} [{p.locator}] "
+                f"utf8=[{p.utf8_start}:{p.utf8_end}] sha={p.derived_span_sha256[:12]}"
+            )
+        else:
+            lines.append(
+                f"[{role}] {score:.3f} {p.source_id}:L{p.line_start}-L{p.line_end} "
+                f"bytes=[{p.byte_start}:{p.byte_end}] sha={p.sha256[:12]}"
+            )
     return "\n".join(lines)
 
 
@@ -665,6 +720,9 @@ def main(argv: list[str] | None = None) -> int:
     p_m.add_argument("--encoder", **enc_kw)
     p_m.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_m.add_argument("--salient", action="store_true", default=False, help=sal_help)
+    p_m.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
+                     help="index .pdf/.docx as derived container sources (default: the index's persisted "
+                          "policy; a fresh index: on, unless --salient)")
     p_m.add_argument("--dim", type=int, default=None,
                      help="routing width for a NEW index (default: 384 for bge/--onnx-model, else 256)")
     p_m.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,

@@ -48,6 +48,9 @@ _EXCLUDED_PART_PATTERNS = (
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _XML_DECL_ENCODING = re.compile(rb"\A<\?xml[^>]*?\bencoding\s*=\s*[\"']([^\"']*)[\"']")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+# Canonical locators: one non-negative decimal index, no sign, no leading zero, no whitespace.
+_LOCATOR_RE = re.compile(r"(pdf):page=(0|[1-9][0-9]*)|(docx):para=(0|[1-9][0-9]*)", re.ASCII)
+EXTRACTOR_POLICY_VERSION = 2
 
 
 class ContainerExtractionError(ValueError):
@@ -118,10 +121,23 @@ def _pdf_flags(fitz) -> int:
     return int(fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE)
 
 
+def parse_locator(locator: Any) -> tuple[str, int]:
+    """`(container, index)` of a canonical `pdf:page=N` / `docx:para=N` locator, else ValueError."""
+    m = _LOCATOR_RE.fullmatch(locator) if isinstance(locator, str) else None
+    if m is None:
+        raise ValueError(f"non-canonical derived locator {locator!r}")
+    return ("pdf", int(m.group(2))) if m.group(1) else ("docx", int(m.group(4)))
+
+
 def pdf_extractor_spec() -> dict[str, Any]:
     fitz = _load_fitz()
     return {
         "name": "pymupdf_text_v1",
+        "policy_version": EXTRACTOR_POLICY_VERSION,
+        "max_container_bytes": MAX_CONTAINER_BYTES,
+        "max_pages": MAX_PAGES,
+        "max_page_bytes": MAX_PAGE_BYTES,
+        "max_extracted_bytes": MAX_EXTRACTED_BYTES,
         "fitz_version": list(fitz.version),
         "flags": _pdf_flags(fitz),
         "sort": True,
@@ -134,6 +150,12 @@ def pdf_extractor_spec() -> dict[str, Any]:
 def docx_extractor_spec() -> dict[str, Any]:
     return {
         "name": "docx_xml_v1",
+        "policy_version": EXTRACTOR_POLICY_VERSION,
+        "max_container_bytes": MAX_CONTAINER_BYTES,
+        "max_zip_entries": MAX_ZIP_ENTRIES,
+        "max_xml_bytes": MAX_XML_BYTES,
+        "max_xml_depth": MAX_XML_DEPTH,
+        "max_extracted_bytes": MAX_EXTRACTED_BYTES,
         "part": DOCX_PART,
         "accepted_xml_encoding": "utf-8",
         "paragraph_numbering": "xml_order_all_w_p_including_tables",
@@ -156,12 +178,8 @@ def _require_bytes(raw: Any, reason: str) -> bytes:
     return raw
 
 
-def extract_pdf(raw: bytes) -> ContainerExtract:
-    """Extract per-page LF-normalized UTF-8 text; reject every encrypted/repaired/oversized PDF."""
-    fitz = _load_fitz()
-    raw = _require_bytes(raw, "resource_limit_pdf")
-    spec_hash = spec_sha256(pdf_extractor_spec())
-    flags = _pdf_flags(fitz)
+def _open_pdf(fitz, raw: bytes):
+    """Open `raw` and reject encryption / repair; the caller closes the returned document."""
     try:
         doc = fitz.open(stream=raw, filetype="pdf")
     except Exception as exc:
@@ -171,19 +189,39 @@ def extract_pdf(raw: bytes) -> ContainerExtract:
             raise ContainerExtractionError("encrypted_pdf")
         if doc.is_repaired:
             raise ContainerExtractionError("corrupt_pdf", "document required repair")
-        total = int(doc.page_count)
-        if total > MAX_PAGES:
+        if int(doc.page_count) > MAX_PAGES:
             raise ContainerExtractionError("resource_limit_pdf", "page count exceeds max_pages")
+    except BaseException:
+        doc.close()
+        raise
+    return doc
+
+
+def _pdf_page_bytes(doc, p: int, flags: int) -> bytes:
+    """LF-normalized UTF-8 text of page `p` (bounded by `MAX_PAGE_BYTES`)."""
+    try:
+        text = doc.load_page(p).get_text("text", flags=flags, sort=True)
+        data = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    except Exception as exc:
+        raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
+    if len(data) > MAX_PAGE_BYTES:
+        raise ContainerExtractionError("resource_limit_pdf", f"page {p} exceeds max_page_bytes")
+    return data
+
+
+def extract_pdf(raw: bytes) -> ContainerExtract:
+    """Extract per-page LF-normalized UTF-8 text; reject every encrypted/repaired/oversized PDF."""
+    fitz = _load_fitz()
+    raw = _require_bytes(raw, "resource_limit_pdf")
+    spec_hash = spec_sha256(pdf_extractor_spec())
+    flags = _pdf_flags(fitz)
+    doc = _open_pdf(fitz, raw)
+    try:
+        total = int(doc.page_count)
         segments: list[DerivedSegment] = []
         extracted_bytes = 0
         for p in range(total):
-            try:
-                text = doc.load_page(p).get_text("text", flags=flags, sort=True)
-                data = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-            except Exception as exc:
-                raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
-            if len(data) > MAX_PAGE_BYTES:
-                raise ContainerExtractionError("resource_limit_pdf", f"page {p} exceeds max_page_bytes")
+            data = _pdf_page_bytes(doc, p, flags)
             extracted_bytes += len(data)
             if extracted_bytes > MAX_EXTRACTED_BYTES:
                 raise ContainerExtractionError("resource_limit_pdf", "output exceeds max_extracted_bytes")
@@ -390,6 +428,34 @@ def canonical_pointer_identity(pointer: Mapping[str, Any]) -> bytes:
     return canonical_json({key: pointer[key] for key in fields})
 
 
+def _check_span(seg: bytes, utf8_start: Any, utf8_end: Any, derived_span_sha256: Any) -> bytes:
+    """Steps (5)-(6) of span custody: strict int offsets on UTF-8 boundaries, then the span hash."""
+    if type(utf8_start) is not int or type(utf8_end) is not int:
+        raise SpanVerificationError("offset_type")
+    if not 0 <= utf8_start < utf8_end <= len(seg):
+        raise SpanVerificationError("offset_range")
+    if (seg[utf8_start] & 0xC0) == 0x80 or (utf8_end < len(seg) and (seg[utf8_end] & 0xC0) == 0x80):
+        raise SpanVerificationError("utf8_boundary")
+    span = seg[utf8_start:utf8_end]
+    if not isinstance(derived_span_sha256, str) or _sha256(span) != derived_span_sha256:
+        raise SpanVerificationError("derived_span_sha256_mismatch")
+    return span
+
+
+def _check_identity(raw: Any, file_sha256: Any, locator: Any) -> tuple[bytes, str, int]:
+    """Steps (1)-(2a): bytes-like input, whole-file identity, canonical locator."""
+    raw = bytes(raw) if isinstance(raw, (bytearray, memoryview)) else raw
+    if not isinstance(raw, bytes):
+        raise TypeError("raw_container_bytes must be bytes-like")
+    if not isinstance(file_sha256, str) or _sha256(raw) != file_sha256:
+        raise SpanVerificationError("file_sha256_mismatch")
+    try:
+        container, index = parse_locator(locator)
+    except ValueError:
+        raise SpanVerificationError("unknown_locator") from None
+    return raw, container, index
+
+
 def verify_derived_span(
     raw_container_bytes: bytes,
     *,
@@ -400,21 +466,17 @@ def verify_derived_span(
     utf8_end: int,
     derived_span_sha256: str,
 ) -> bytes:
-    """Re-derive and return the exact span bytes, or raise `SpanVerificationError`."""
-    raw = bytes(raw_container_bytes) if isinstance(raw_container_bytes, (bytearray, memoryview)) else raw_container_bytes
-    if not isinstance(raw, bytes):
-        raise TypeError("raw_container_bytes must be bytes-like")
-    # (1) whole-file identity.
-    if not isinstance(file_sha256, str) or _sha256(raw) != file_sha256:
-        raise SpanVerificationError("file_sha256_mismatch")
-    # (2) the locator prefix selects the extractor; the pointer must name its exact active spec.
-    # DOCX never touches PyMuPDF; only `pdf:` locators raise ExtractorUnavailableError without it.
-    if isinstance(locator, str) and locator.startswith("docx:"):
+    """Re-derive and return the exact span bytes, or raise `SpanVerificationError`.
+
+    Always a FULL re-extraction (cumulative output limits, every sibling page / paragraph, lazy
+    repair anywhere in the document): safe for arbitrary untrusted pointers."""
+    # (1) whole-file identity; (2) the canonical locator selects the extractor and the pointer must
+    # name its exact active spec. DOCX never touches PyMuPDF; only `pdf:` locators need it.
+    raw, container, _index = _check_identity(raw_container_bytes, file_sha256, locator)
+    if container == "docx":
         expected_spec, extractor = docx_extractor_spec(), extract_docx
-    elif isinstance(locator, str) and locator.startswith("pdf:"):
-        expected_spec, extractor = pdf_extractor_spec(), extract_pdf
     else:
-        raise SpanVerificationError("unknown_locator")
+        expected_spec, extractor = pdf_extractor_spec(), extract_pdf
     if not isinstance(extractor_spec_sha256, str) or extractor_spec_sha256 != spec_sha256(expected_spec):
         raise SpanVerificationError("extractor_spec_mismatch")
     # (3) deterministic re-extraction from the same bytes.
@@ -430,16 +492,47 @@ def verify_derived_span(
         raise SpanVerificationError("locator_missing")
     if len(matches) > 1:
         raise SpanVerificationError("locator_duplicate")
-    seg = matches[0].utf8_bytes
-    # (5) strict integer offsets, in range, on UTF-8 character boundaries.
-    if type(utf8_start) is not int or type(utf8_end) is not int:
-        raise SpanVerificationError("offset_type")
-    if not 0 <= utf8_start < utf8_end <= len(seg):
-        raise SpanVerificationError("offset_range")
-    if (seg[utf8_start] & 0xC0) == 0x80 or (utf8_end < len(seg) and (seg[utf8_end] & 0xC0) == 0x80):
-        raise SpanVerificationError("utf8_boundary")
-    span = seg[utf8_start:utf8_end]
-    # (6) exact span hash.
-    if not isinstance(derived_span_sha256, str) or _sha256(span) != derived_span_sha256:
-        raise SpanVerificationError("derived_span_sha256_mismatch")
-    return span
+    # (5)-(6) strict offsets on UTF-8 boundaries and the exact span hash.
+    return _check_span(matches[0].utf8_bytes, utf8_start, utf8_end, derived_span_sha256)
+
+
+def _verify_admitted_pdf_span(
+    raw_container_bytes: bytes,
+    *,
+    file_sha256: str,
+    extractor_spec_sha256: str,
+    locator: str,
+    utf8_start: int,
+    utf8_end: int,
+    derived_span_sha256: str,
+) -> bytes:
+    """Single-page re-derivation for a pointer of a TRUSTED, fully admitted snapshot generation.
+
+    PRIVATE: callers must first prove the pointer is a unit of the pinned generation whose identical
+    `file_sha256` and identical pinned `extractor_spec_sha256` already passed FULL `extract_pdf`
+    admission (cumulative output limits and every other page were checked then). It re-checks the
+    file identity, spec, container size, encryption, repair (before and after the page load), page
+    count and range, the page's byte limit and non-emptiness, then the span (same helpers as
+    `extract_pdf`). Never use it for untrusted pointers: use `verify_derived_span`."""
+    raw, container, page = _check_identity(raw_container_bytes, file_sha256, locator)
+    if container != "pdf":
+        raise SpanVerificationError("unknown_locator", "admitted fast path serves pdf locators only")
+    fitz = _load_fitz()
+    if not isinstance(extractor_spec_sha256, str) or extractor_spec_sha256 != spec_sha256(pdf_extractor_spec()):
+        raise SpanVerificationError("extractor_spec_mismatch")
+    try:
+        raw = _require_bytes(raw, "resource_limit_pdf")
+        doc = _open_pdf(fitz, raw)
+        try:
+            if not 0 <= page < int(doc.page_count):
+                raise SpanVerificationError("locator_missing")
+            data = _pdf_page_bytes(doc, page, _pdf_flags(fitz))
+            if doc.is_repaired:
+                raise ContainerExtractionError("corrupt_pdf", "document required repair")
+        finally:
+            doc.close()
+    except ContainerExtractionError as exc:
+        raise SpanVerificationError("extraction_failed", exc.reason) from exc
+    if not data.strip():
+        raise SpanVerificationError("locator_missing")
+    return _check_span(data, utf8_start, utf8_end, derived_span_sha256)

@@ -20,6 +20,8 @@ from typing import Any, BinaryIO, Iterable, Mapping
 
 import numpy as np
 
+from .extract import MAX_CONTAINER_BYTES as _MAX_CONTAINER_BYTES
+
 # Lexical tokenizer versions, each fixed per lineage and frozen bit-for-bit once shipped. v1 is the
 # legacy grammar (persisted v1/v2-format snapshots and the HashingEncoder); v2 is the span-first
 # numeric-aware grammar; v3 is the v2 grammar over a position-preserving custody redaction (calendar-
@@ -135,7 +137,14 @@ _WIDE_SPAN_RE_V2 = re.compile(r"[$€£¥]?[\w.,:/+\-]+")
 
 @dataclass(frozen=True)
 class RawUnit:
-    """One parser-free byte span from a source document."""
+    """One parser-free span from a source document (internal staging record, never a public pointer).
+
+    `kind == "raw"`: `[byte_start, byte_end)` are raw file byte offsets and `sha256` hashes those raw
+    bytes. `kind == "derived"` (a PDF / DOCX container unit): the SAME three slots privately carry the
+    UTF-8 span `[utf8_start, utf8_end)` inside the extracted text of `locator` and its
+    `derived_span_sha256`, bound to the container by `file_sha256` (full 64-hex) and the pinned
+    `extractor_spec_sha256`; they are never raw file offsets (`snapshot.DerivedPointer` exposes them
+    under their derived names only)."""
 
     source_id: str
     source_version: str
@@ -143,8 +152,12 @@ class RawUnit:
     byte_end: int
     sha256: str
     text: str
-    line_start: int = 0  # 1-indexed inclusive line span (0 = unknown)
+    line_start: int = 0  # 1-indexed inclusive line span (0 = unknown; always 0 for derived units)
     line_end: int = 0
+    kind: str = "raw"
+    locator: str = ""
+    file_sha256: str = ""
+    extractor_spec_sha256: str = ""
 
     def __post_init__(self) -> None:
         # Index view only: a stray NUL (e.g. an admitted `.txt`) reads as one space, 1-for-1, for every
@@ -1107,6 +1120,107 @@ def chunk_bytes(
     return units
 
 
+def _utf8_back(data: bytes, pos: int, floor: int) -> int:
+    """`pos` moved back (never below `floor`) onto a UTF-8 character boundary."""
+    while floor < pos < len(data) and (data[pos] & 0xC0) == 0x80:
+        pos -= 1
+    return pos
+
+
+def _utf8_forward(data: bytes, pos: int) -> int:
+    """`pos` moved forward onto a UTF-8 character boundary (or the end)."""
+    while pos < len(data) and (data[pos] & 0xC0) == 0x80:
+        pos += 1
+    return pos
+
+
+def utf8_chunk_spans(
+    data: bytes, *, min_bytes: int = 300, max_bytes: int = 1024, overlap_bytes: int = 0,
+) -> list[tuple[int, int]]:
+    """`chunk_bytes` segmentation for STRICT UTF-8 text (derived container segments only).
+
+    Same split preferences as `_find_split_point`, but every split candidate (rolling-hash anchor
+    and hard fallback included) and every overlap restart is snapped onto a UTF-8 character
+    boundary, with strict forward progress, so every span decodes with `errors="strict"`. Raw
+    `chunk_bytes` keeps its historical boundaries untouched."""
+    if min_bytes <= 0 or max_bytes < min_bytes:
+        raise ValueError("require 0 < min_bytes <= max_bytes")
+    if overlap_bytes < 0 or overlap_bytes >= min_bytes:
+        raise ValueError("require 0 <= overlap_bytes < min_bytes")
+    n = len(data)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < n:
+        if n - start <= max_bytes:
+            end = n
+        else:
+            min_end = min(start + min_bytes, n)
+            target_end = min(start + max_bytes, n)
+            end = _utf8_back(data, _find_split_point(data, start, target_end, min_end), start)
+            if end <= start:  # cannot happen for valid UTF-8 (a char is <= 4 bytes < min_bytes)
+                end = _utf8_forward(data, target_end)
+        spans.append((start, end))
+        if end >= n:
+            break
+        nxt = max(start + 1, end - overlap_bytes) if overlap_bytes > 0 else end
+        start = _utf8_forward(data, nxt)
+    return spans
+
+
+CONTAINER_SUFFIXES = {".pdf": "pdf", ".docx": "docx"}
+DERIVED_SEGMENT_JOINER = b"\n\n"  # logical-document separator between extracted segments
+
+
+def container_kind(source_id: str | Path) -> str | None:
+    """"pdf" / "docx" for a container source path (case-insensitive suffix), else None."""
+    return CONTAINER_SUFFIXES.get(Path(str(source_id)).suffix.lower())
+
+
+def derived_logical_document(segments: Any) -> tuple[bytes, tuple[int, ...]]:
+    """`(joined, offsets)`: every extracted segment's UTF-8 bytes joined by `DERIVED_SEGMENT_JOINER`
+    into ONE logical document, and the start offset of each segment inside it (same order)."""
+    offsets: list[int] = []
+    parts: list[bytes] = []
+    pos = 0
+    for i, seg in enumerate(segments):
+        if i:
+            parts.append(DERIVED_SEGMENT_JOINER)
+            pos += len(DERIVED_SEGMENT_JOINER)
+        offsets.append(pos)
+        parts.append(seg.utf8_bytes)
+        pos += len(seg.utf8_bytes)
+    return b"".join(parts), tuple(offsets)
+
+
+def chunk_derived(
+    source_id: str,
+    extracted: Any,
+    *,
+    min_bytes: int = 300,
+    max_bytes: int = 1024,
+    overlap_bytes: int = 0,
+) -> list[RawUnit]:
+    """Derived units of ONE extracted container (`extract.ContainerExtract`), segment by segment.
+
+    Each unit names its segment `locator`, a UTF-8 span inside that segment's extracted bytes, and
+    `sha256(seg[utf8_start:utf8_end])` (the `derived_span_sha256`), bound to the container's full
+    `file_sha256` and pinned `extractor_spec_sha256`. `text` is the strict UTF-8 decode of the
+    ORIGINAL span (callers redact it over the whole logical document); lines are unknown (0)."""
+    fsha, spec = extracted.file_sha256, extracted.extractor_spec_sha256
+    ver = fsha[:16]
+    units: list[RawUnit] = []
+    for seg in extracted.segments:
+        data = seg.utf8_bytes
+        for a, b in utf8_chunk_spans(data, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes):
+            span = data[a:b]
+            units.append(RawUnit(
+                source_id=source_id, source_version=ver, byte_start=a, byte_end=b, sha256=sha256_bytes(span),
+                text=span.decode("utf-8", errors="strict"), kind="derived", locator=seg.locator,
+                file_sha256=fsha, extractor_spec_sha256=spec,
+            ))
+    return units
+
+
 def subspan_texts(text: str, max_subspans: int = 4) -> list[str]:
     """Split one unit into up to max_subspans generic sub-segments for multivector codes."""
     t = text.strip()
@@ -1434,12 +1548,25 @@ def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple
         raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
 
 
-def _stream_digest(stream: BinaryIO, max_file_bytes: int, *, is_txt: bool = False) -> tuple[str, int] | object:
+def _stream_digest(
+    stream: BinaryIO, max_file_bytes: int, *, is_txt: bool = False, container: bool = False,
+) -> tuple[str, int] | object:
     """(sha256 hex, byte length) of `stream` from offset 0 in 64 KB chunks (no resident copy);
     a policy-exclusion sentinel otherwise: `_BINARY` or `_OVERSIZED`, judged by the same
-    `_TextAdmissionClassifier` as a full read (`is_txt`: the conservative stray-NUL `.txt` rule)."""
+    `_TextAdmissionClassifier` as a full read (`is_txt`: the conservative stray-NUL `.txt` rule).
+    `container` (an admitted PDF / DOCX): no text classification at all, only the size cap."""
     stream.seek(0)
     hasher = hashlib.sha256()
+    if container:
+        total = 0
+        while True:
+            chunk = stream.read(_STREAM_CHUNK)
+            if not chunk:
+                return hasher.hexdigest(), total
+            total += len(chunk)
+            if total > max_file_bytes:
+                return _OVERSIZED
+            hasher.update(chunk)
     cls = _TextAdmissionClassifier(is_txt, max_file_bytes)
     while True:
         chunk = stream.read(_STREAM_CHUNK)
@@ -1454,7 +1581,7 @@ def _stream_digest(stream: BinaryIO, max_file_bytes: int, *, is_txt: bool = Fals
 
 def _read_scanned_file(
     path: Path, root: Path, excludes: tuple[Path, ...], max_file_bytes: int,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = None, *, container: bool = False,
 ) -> bytes | object:
     """Handle-bound scanner read: `_OVERSIZED` = over the cap by `fstat` (policy exclusion, never
     read); bytes otherwise (the caller classifies an over-cap / NUL-headed read); OSError for a
@@ -1465,8 +1592,14 @@ def _read_scanned_file(
     match returns `_UNCHANGED`; binary / oversized returns `_BINARY` / `_OVERSIZED`; 0 bytes returns b"". On a
     mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
     (bounded) must reproduce the streamed length and digest; a concurrent mutation gets one
-    retry, then raises OSError (a transient read error, never a deletion)."""
-    is_txt = _is_txt(path)
+    retry, then raises OSError (a transient read error, never a deletion).
+
+    `container` (an admitted PDF / DOCX): the cap is the pinned extractor `MAX_CONTAINER_BYTES`
+    (never `max_file_bytes`) and the bytes are never text-classified, on the streamed and the full
+    read path alike."""
+    is_txt = _is_txt(path) and not container
+    if container:
+        max_file_bytes = _MAX_CONTAINER_BYTES
     stream, st, actual = _open_handle_bound(path)
     with stream:
         _verify_scanned_handle(actual, path, root, excludes)
@@ -1490,8 +1623,9 @@ def _read_scanned_file(
         for _attempt in (0, 1):
             if _attempt:
                 recheck_handle()
-            # `is_txt` is passed only when set, so non-`.txt` calls keep the 2-argument form.
+            # `is_txt` / `container` are passed only when set, so plain calls keep the 2-argument form.
             probe = (_stream_digest(stream, max_file_bytes, is_txt=True) if is_txt
+                     else _stream_digest(stream, max_file_bytes, container=True) if container
                      else _stream_digest(stream, max_file_bytes))
             recheck_handle()
             if probe is _BINARY or probe is _OVERSIZED:
@@ -1537,6 +1671,7 @@ def scan_directory_sources(
     expected_root: str | Path | None = None,
     skip_unchanged_sha256: Mapping[str, str] | None = None,
     scan_stats: dict[str, Any] | None = None,
+    include_containers: bool = False,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
@@ -1566,6 +1701,11 @@ def scan_directory_sources(
     `skip_unchanged_sha256` (source_id -> full-file sha256 hex) streams those files through
     SHA-256 instead of holding their bytes: an exact match is listed in `unchanged` (no bytes),
     anything else is classified exactly as an ordinary read.
+
+    `include_containers` (default False: the legacy text-only policy) admits `.pdf` / `.docx`
+    files (`container_kind`) as container sources: their raw bytes are returned in `sources`
+    unclassified (callers extract them), capped by the pinned `extract.MAX_CONTAINER_BYTES` instead
+    of `max_file_bytes` on both the streamed-digest and the full-read path.
 
     `scan_stats` (optional, diagnostic only) is filled with `oversized` and `binary` exclusion
     counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
@@ -1649,8 +1789,11 @@ def scan_directory_sources(
             if outside_or_link(fp) or not fp.is_file():
                 continue
             rel = fp.relative_to(root_p).as_posix()
+            is_container = bool(include_containers) and container_kind(fp) is not None
             try:
-                raw = _read_scanned_file(fp, root_p, excludes, max_file_bytes, skip_sha.get(rel))
+                raw = _read_scanned_file(
+                    fp, root_p, excludes, max_file_bytes, skip_sha.get(rel), container=is_container,
+                )
             except CustodyViolationError:
                 raise
             except OSError as exc:
@@ -1659,7 +1802,10 @@ def scan_directory_sources(
             if raw is _UNCHANGED:
                 unchanged.append(rel)
                 continue
-            if isinstance(raw, bytes) and raw:
+            if isinstance(raw, bytes) and raw and is_container:
+                if len(raw) > _MAX_CONTAINER_BYTES:  # grew past the pinned cap after `fstat`
+                    raw = _OVERSIZED
+            elif isinstance(raw, bytes) and raw:
                 # The same classifier as `_stream_digest` (an over-cap read grew past the cap after `fstat`).
                 verdict = _classify_bytes(raw, is_txt=_is_txt(fp), max_file_bytes=max_file_bytes)
                 if verdict is not _TEXT:
