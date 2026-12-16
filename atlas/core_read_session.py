@@ -1,0 +1,158 @@
+"""Host-side bridge from exact source reads to core Atlas impact orientation."""
+from __future__ import annotations
+
+from hashlib import sha256
+from typing import Any, Callable
+
+
+class StaleCoreGeneration(RuntimeError):
+    """The Atlas pin changed after the orientation used to start this read session."""
+
+
+class CoreReadSession:
+    """Bind exact pointer reads to one core Atlas orientation generation.
+
+    fetch_range receives (source_id, source_version, byte_start, byte_end) and
+    must return those exact bytes. The host maps source IDs to its own storage.
+    Only pointers returned by the bound OrientationResult may be opened.
+    """
+
+    def __init__(
+        self,
+        atlas: Any,
+        orientation: Any,
+        fetch_range: Callable[[str, str, int, int], bytes],
+        *,
+        calls: int = 8,
+        max_bytes: int = 4096,
+    ) -> None:
+        if not callable(fetch_range):
+            raise ValueError("fetch_range must be callable")
+        if type(calls) is not int or calls < 0 or type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("read call and byte budgets must be nonnegative integers")
+        if not hasattr(orientation, "epoch_id") or not hasattr(orientation, "data_version"):
+            raise ValueError("orientation must be a core Atlas OrientationResult")
+
+        self._atlas = atlas
+        self.epoch_id = int(orientation.epoch_id)
+        self.data_version = int(orientation.data_version)
+        self._pin = atlas.head()
+        state = self._pin.payload
+        if (state.epoch_id, state.data_version) != (self.epoch_id, self.data_version):
+            raise StaleCoreGeneration("orientation result no longer matches the active Atlas generation")
+        self._pin_version = int(self._pin.version)
+        self._fetch_range = fetch_range
+        self._max_calls = calls
+        self._max_bytes = max_bytes
+        self._spent = 0
+        self._calls = 0
+        self._opened: list[dict[str, Any]] = []
+        self._pointers: dict[int, Any] = {}
+        self._read_units: set[int] = set()
+
+        active_ids = state.active_set
+        for pointer in orientation.pointers:
+            unit_id = int(pointer.unit_id)
+            if unit_id not in active_ids:
+                raise StaleCoreGeneration("orientation returned a pointer outside its active Atlas pin")
+            pinned_pointer = state.pointers[unit_id]
+            if pointer != pinned_pointer:
+                raise StaleCoreGeneration("orientation pointer differs from the pinned Atlas unit")
+            if unit_id in self._pointers:
+                raise ValueError("orientation contains a duplicate pointer unit")
+            self._pointers[unit_id] = pinned_pointer
+        if not self._pointers:
+            raise ValueError("orientation result contains no readable pointers")
+
+    def _require_current(self) -> None:
+        head = self._atlas.head()
+        state = head.payload
+        if (
+            int(head.version) != self._pin_version
+            or int(state.epoch_id) != self.epoch_id
+            or int(state.data_version) != self.data_version
+        ):
+            raise StaleCoreGeneration("Atlas generation changed during the read session")
+
+    @property
+    def core_opened(self) -> list[dict[str, Any]]:
+        """Defensive copies of verified receipts for Atlas.orient(opened=...)."""
+        self._require_current()
+        return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) for row in self._opened]
+
+    @property
+    def calls(self) -> int:
+        return self._calls
+
+    @property
+    def spent(self) -> int:
+        return self._spent
+
+    def read(self, pointer: Any) -> tuple[int, bytes] | None:
+        """Fetch and verify one exact pointer; failed bytes never produce a receipt."""
+        self._require_current()
+        unit_id = getattr(pointer, "unit_id", None)
+        if type(unit_id) is not int or unit_id not in self._pointers:
+            raise ValueError("pointer was not returned by the bound orientation")
+        pinned = self._pointers[unit_id]
+        if pointer != pinned:
+            raise ValueError("pointer fields do not match the bound Atlas unit")
+        if unit_id in self._read_units:
+            raise ValueError("pointer has already been read in this session")
+        start, end = int(pinned.byte_start), int(pinned.byte_end)
+        expected_size = end - start
+        if self._calls >= self._max_calls or self._spent + expected_size > self._max_bytes:
+            return None
+
+        self._calls += 1
+        raw = self._fetch_range(
+            str(pinned.source_id),
+            str(pinned.source_version),
+            start,
+            end,
+        )
+        if type(raw) is not bytes:
+            raise ValueError("expected range bytes")
+        self._spent += len(raw)
+        if len(raw) != expected_size:
+            raise ValueError("wrong range length")
+        digest = sha256(raw).hexdigest()
+        if digest != pinned.sha256:
+            raise ValueError("unverified pointer range")
+        self._require_current()
+        self._read_units.add(unit_id)
+
+        self._opened.append(
+            {
+                "source_id": pinned.source_id,
+                "byte_start": start,
+                "byte_end": end,
+                "sha256": digest,
+                "epoch_id": self.epoch_id,
+                "data_version": self.data_version,
+                "chunk_sha256s": [digest],
+            }
+        )
+        return start, raw
+
+    def orient_after_read(
+        self,
+        query: str,
+        *,
+        follow_id: str | int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Re-orient with these verified receipts and follow the latest read by default."""
+        self._require_current()
+        if not self._opened:
+            raise ValueError("no verified pointer ranges are available to follow")
+        selected = len(self._opened) - 1 if follow_id is None else follow_id
+        if "opened" in kwargs or "follow_id" in kwargs:
+            raise ValueError("opened and follow_id are owned by this read session")
+        return self._atlas.orient(
+            query,
+            opened=self.core_opened,
+            follow_id=selected,
+            **kwargs,
+        )
+

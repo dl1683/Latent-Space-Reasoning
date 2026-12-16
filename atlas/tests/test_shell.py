@@ -105,7 +105,7 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(ordinary.kwargs["opened"], receipts)
         self.assertIsNone(ordinary.kwargs["follow_id"])
         self.assertIsNone(first.kwargs["opened"])
-        self.assertIn("orchard harvest of " + receipts[0].source_id, self.out.getvalue())
+        self.assertIn("orchard harvest of " + receipts[0]["source_id"], self.out.getvalue())
 
     def test_chat(self):
         for args in (["/chat orchard"], ["--chat", "orchard"], ["/c orchard"]):

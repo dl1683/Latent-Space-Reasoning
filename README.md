@@ -104,6 +104,21 @@ Use `-1` to hide CUDA on Windows, where an empty string can leave it visible. Ke
 
 After verifying bytes, pass optional `opened` receipts to suppress those spans. Set `follow_id` to a zero-based receipt index or a unique source ID or SHA to seek related files. Both default and lean MCP accept the [receipt fields](ARCHITECTURE.md#47-verified-impact-orientation-shipped). Refresh receipts after edits change the snapshot.
 
+Python harnesses can use `CoreReadSession` to bind exact range reads to the orientation generation that produced them. It accepts only returned pointers, verifies each host-fetched range against the pinned pointer hash, and exposes partial receipts for a follow-up orientation:
+
+```python
+from atlas import CoreReadSession
+
+result = atlas.orient(question, k=8)
+session = CoreReadSession(atlas, result, fetch_range, calls=8, max_bytes=4096)
+candidate = result.pointers[0]
+opened = session.read(candidate)  # host fetch_range(source_id, version, start, end)
+if opened is not None:
+    result = session.orient_after_read(question, k=8)
+```
+
+The session rejects stale generations and never turns an unverified read into a receipt. The host callback still owns source-ID resolution and file access.
+
 ### CLI check
 
 ```bash

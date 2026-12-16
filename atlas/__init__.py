@@ -9,6 +9,7 @@ from .embed import (
     discover_default_nomic_snapshot,
 )
 from .engine import Atlas, FunnelTelemetry, OrientationResult
+from .core_read_session import CoreReadSession, StaleCoreGeneration
 from .moments import (
     FixedPositiveRbfMap,
     MomentForest,
@@ -31,6 +32,7 @@ from .wsp import (
 __all__ = [
     "Atlas",
     "AtlasSnapshot",
+    "CoreReadSession",
     "Encoder",
     "FixedPositiveRbfMap",
     "FunnelTelemetry",
@@ -40,6 +42,7 @@ __all__ = [
     "MomentForest",
     "MomentSummary",
     "OrientationResult",
+    "StaleCoreGeneration",
     "Pointer",
     "RawUnit",
     "WspBridgeOperator",

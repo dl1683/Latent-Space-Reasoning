@@ -12,6 +12,7 @@ from urllib import request
 
 from . import chunk, cli
 from .__main__ import verify_snapshot_encoder
+from .core_read_session import CoreReadSession
 from .engine import Atlas
 
 HELP = """Type a question to orient, or use /chat QUESTION (alias /c) for a local answer.
@@ -109,7 +110,7 @@ def _chat(url, model, question, evidence):
             print()
 
 
-def _verified(state, root, excludes, ptr):
+def _verified_bytes(state, root, excludes, ptr):
     sid = ptr.source_id
     if not isinstance(sid, str) or any(c in sid for c in ("\\", ":", "\x00")):
         raise ValueError("invalid source path")
@@ -140,7 +141,11 @@ def _verified(state, root, excludes, ptr):
     span = raw[start:end]
     if chunk.sha256_bytes(span) != ptr.sha256:
         raise ValueError("invalid span digest")
-    return span.decode("utf-8", errors="replace")
+    return span
+
+
+def _verified(state, root, excludes, ptr):
+    return _verified_bytes(state, root, excludes, ptr).decode("utf-8", errors="replace")
 
 
 class Session:
@@ -161,6 +166,8 @@ class Session:
     def clear(self):
         self.last_pointers = []
         self.session_receipts = []
+        self.last_read_receipts = []
+        self.last_result = None
         self.question = ""
 
     def corpus(self):
@@ -171,11 +178,76 @@ class Session:
         return Path(self._corpus_root)
 
     def read(self, pointers):
+        if not pointers:
+            return []
+        if self.last_result is None:
+            raise ValueError("orient before opening a pointer")
         state = self.atlas.head().payload
         index = Path(self.args.index).resolve()
         paths = (index, cli._default_kv_dir(index), cli._linked_kv_dir(index))
         excludes = tuple(p.resolve() for p in paths if p is not None)
-        return [_verified(state, self.corpus(), excludes, p) for p in pointers]
+        root = self.corpus()
+
+        def fetch_range(source_id, source_version, start, end):
+            matches = [
+                pointer
+                for pointer in self.last_result.pointers
+                if pointer.source_id == source_id
+                and pointer.source_version == source_version
+                and pointer.byte_start == start
+                and pointer.byte_end == end
+            ]
+            if len(matches) != 1:
+                raise ValueError("range does not match one pointer from the active orientation")
+            return _verified_bytes(state, root, excludes, matches[0])
+
+        max_bytes = sum(int(pointer.byte_end) - int(pointer.byte_start) for pointer in pointers)
+        reader = CoreReadSession(
+            self.atlas,
+            self.last_result,
+            fetch_range,
+            calls=len(pointers),
+            max_bytes=max_bytes,
+        )
+        texts = []
+        for pointer in pointers:
+            opened = reader.read(pointer)
+            if opened is None:
+                raise ValueError("read budget does not cover selected pointers")
+            texts.append(opened[1].decode("utf-8", errors="replace"))
+        self.last_read_receipts = reader.core_opened
+        for receipt in self.last_read_receipts:
+            if self._receipt_index(receipt) is None:
+                self.session_receipts.append(receipt)
+        return texts
+
+    def _receipt_index(self, pointer_or_receipt):
+        fields = (
+            "source_id",
+            "byte_start",
+            "byte_end",
+            "sha256",
+            "epoch_id",
+            "data_version",
+        )
+        values = (
+            pointer_or_receipt.source_id,
+            pointer_or_receipt.byte_start,
+            pointer_or_receipt.byte_end,
+            pointer_or_receipt.sha256,
+            pointer_or_receipt.epoch_id,
+            pointer_or_receipt.data_version,
+        ) if hasattr(pointer_or_receipt, "source_id") else tuple(
+            pointer_or_receipt[key] for key in fields
+        )
+        return next(
+            (
+                index
+                for index, receipt in enumerate(self.session_receipts)
+                if tuple(receipt[key] for key in fields) == values
+            ),
+            None,
+        )
 
     def maintain(self):
         self.invalid = True
@@ -203,7 +275,7 @@ class Session:
             evidence_set=True, hybrid_bm25=True, folder_diversity=True)
         result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
                                    opened=self.session_receipts or None, follow_id=follow_id, **extra)
-        self.question, self.last_pointers = q, result.pointers
+        self.question, self.last_pointers, self.last_result = q, result.pointers, result
         print(result.orientation_text)
         labels = []
         for i, p in enumerate(result.pointers, 1):
@@ -245,13 +317,14 @@ class Session:
                 raise ValueError("pointer number out of range")
             ptr = self.last_pointers[n - 1]
             text, = self.read([ptr])
-            if ptr not in self.session_receipts:
-                self.session_receipts.append(ptr)
             if cmd == "/open":
                 print(text)
             else:
+                receipt_index = self._receipt_index(ptr)
+                if receipt_index is None:
+                    raise ValueError("verified pointer receipt is missing")
                 self.orient(fields[1] if len(fields) > 1 else self.question,
-                            follow_id=self.session_receipts.index(ptr))
+                            follow_id=receipt_index)
         elif cmd in ("/chat", "/c"):
             self.orient(arg, chat=True)
         elif cmd.startswith("/"):
