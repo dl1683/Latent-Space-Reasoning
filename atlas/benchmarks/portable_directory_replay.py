@@ -92,11 +92,9 @@ def growth(banks, questions):
     return stats, results
 
 
-def replay(banks, *, questions=None, compare_reads=False, codec="fitted"):
+def _inventory(banks, codec):
     if codec not in ("fitted", "additive", "fixed"):
         raise ValueError("unknown directory codec")
-    if compare_reads and questions is None:
-        raise ValueError("read comparison needs the external search ranking")
     bodies = [body for bank in banks.values() for body in bank[0]]
     ids = [sha256(body).hexdigest() for body in bodies]
     if len(set(ids)) != len(ids):
@@ -120,6 +118,76 @@ def replay(banks, *, questions=None, compare_reads=False, codec="fitted"):
     directory = Directory(blob, digest=receipt, bank_digest=digest.hexdigest())
     stats = dict(sources=len(rows), directory_bytes=len(blob), row_bytes=rows.nbytes,
                  edges=links.nnz, build_seconds=perf_counter()-start)
+    return directory, rows, positions, pointers, data, stats
+
+
+def transfer(banks, code, changed_bodies):
+    """Count changed CoSQA positives as misses, retaining all read costs."""
+    if "cosqa" in banks:
+        raise ValueError("code collection already present")
+    changed = {i for i, body in enumerate(code[0]) if body in changed_bodies}
+    if len(changed) != len(changed_bodies):
+        raise ValueError("expected changed source bytes from this collection")
+    stats, results = replay({**banks, "cosqa": code}, codec="fixed")
+    for row in results:
+        altered = row["panel"] == "cosqa" and bool(code[4][row["ordinal"]] & changed)
+        row["changed_target"] = int(altered)
+        if altered:
+            for arm in ("exact", "codes", "plain", "links", "shuffled"):
+                for field in ("full", "pool", "lead", "eight"):
+                    row[arm + "_" + field] = 0
+                row[arm + "_off"] = row[arm + "_bytes"]
+    return stats, results
+
+
+def collection_shift(banks, code):
+    """Compare intact routing, whole collection removal and labeled row exclusion."""
+    if "cosqa" in banks or not banks:
+        raise ValueError("expected prose inventories only")
+    results = []
+    questions = code[3].astype(np.float64)
+    questions /= np.linalg.norm(questions, axis=1, keepdims=True)
+    for condition in ("no_code", "intact", "exclude_targets"):
+        present = condition != "no_code"
+        inventory = {**banks, "cosqa": code} if present else banks
+        directory, rows, positions, _, _, _ = _inventory(inventory, "fixed")
+        is_code = np.zeros(len(rows), dtype=bool)
+        if present:
+            is_code[positions[-len(code[0]):]] = True
+        reference = rows.astype(np.float64)
+        reference /= np.linalg.norm(reference, axis=1, keepdims=True)
+        scores = questions @ reference.T
+        del reference
+        for i, (query, gold) in enumerate(zip(code[3], code[4], strict=True)):
+            excluded = []
+            if condition == "exclude_targets":
+                excluded = positions[-len(code[0]):][list(gold)].tolist()
+                scores[i, excluded] = -np.inf
+            first, second = np.argsort(-scores[i], kind="stable")[:2]
+            order = directory.order(query)
+            order = order[~np.isin(order, excluded)]
+            rank = int(np.flatnonzero(order == first)[0]) + 1
+            gathered = []
+
+            def gather(indices):
+                gathered.extend(indices)
+                return rows[indices]
+
+            winner = directory.route(query, gather, exclude=excluded)[0]
+            if (set(gathered).intersection(excluded) or len(gathered) != len(set(gathered))
+                    or len(gathered) != min(len(rows) - len(excluded), 128)):
+                raise RuntimeError("wrong vector budget")
+            results.append(dict(ordinal=i, condition=condition, approx_rank=rank,
+                                exact_cosine=scores[i, first], routed_cosine=scores[i, winner],
+                                margin=scores[i, first] - scores[i, second],
+                                same=int(winner == first), routed_code=int(is_code[winner])))
+    return results
+
+
+def replay(banks, *, questions=None, compare_reads=False, codec="fitted"):
+    if compare_reads and questions is None:
+        raise ValueError("read comparison needs the external search ranking")
+    directory, rows, positions, pointers, data, stats = _inventory(banks, codec)
     with TemporaryDirectory() as tmp:
         paths = {i: Path(tmp)/str(i) for i in range(len(rows))}
         for i, p in enumerate(pointers):

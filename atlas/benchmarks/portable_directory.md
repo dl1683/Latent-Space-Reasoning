@@ -100,6 +100,51 @@ and fixed_reduced for the fixed counterpart, and initial and fresh for
 the fitted controls from portable_retire.csv. Codes, plain, links and
 shuffled fields use no external search.
 
+### Can the harness tell when the evidence is missing?
+
+Use the fixed directory to suggest where to look. A high score can persist
+even when the labeled source is excluded. On 37 of 160 questions the top
+score stayed identical after exclusion.
+
+Append 512 CoSQA TRAIN sources to the 6,094 prose sources above. Use
+`embedding_code_transfer.code_panel` at CoIR-Retrieval/cosqa revision
+`bc5efb7e9d437246ce393ed19d772e08e4a79535` and prepare the code bank
+with `embedding_anchor_navigation.prepare_corpus` using the same cached
+Qwen3-VL-Embedding-8B NF4 pipeline. Pass the three prose banks in
+fit400, sixth, mu80 order to `portable_directory_replay.transfer` with
+the prepared code bank and `{data[k] for k in changed}` from code_panel.
+Four sources changed during sanitization. Charge both changed code
+positives as misses and retain their costs. Prose uses the existing
+served-source convention. These are previously used development questions.
+
+The [mixed replay](portable_transfer.csv) has a 460,898-byte directory
+plus 108,232,704 bytes of vectors. Reranking 128 vectors matched the
+exhaustive first choice on all 720 questions. On prose, linked routing
+preserved all 560 prior completion outcomes (435 complete). On code,
+only 121 first choices received label credit. Within eight verified
+opens and 4,096 bytes, linked routing recovered 154 code targets
+versus 155 for exhaustive ranking. Plain and shuffled also recovered
+154. This comparison provides no evidence of a benefit from links on code.
+
+Run `collection_shift(banks, code)` on the same 160 code queries. Compare
+the linked winner with a separate exhaustive float64 cosine scan.
+Exclude each query's labeled row from both rankings before scoring
+the remaining candidates in the last arm. No source reads are needed.
+
+| Inventory | Routed to code | Matches scan | Median routed cosine | Median scan lead over runner-up |
+| --- | ---: | ---: | ---: | ---: |
+| All sources | 159 | 160 | .708 | .092 |
+| Prose only | 0 | 88 | .405 | .008 |
+| Labeled row excluded | 157 | 154 | .609 | .025 |
+
+In the [paired audit](portable_transfer_agreement.csv), the scan winner's
+worst approximate rank grew from 33 intact to 2,158 on prose alone.
+Using routed cosine to distinguish intact from prose only gives AUROC
+.998, falling to .789 against labeled-row exclusion (all cross-arm pairs,
+half credit for ties). Other sources may also answer the question.
+These controls measure collection and label availability. They cannot
+establish answerability or justify a universal stopping threshold.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

@@ -10,6 +10,23 @@ from scipy.sparse import csr_matrix
 from atlas.benchmarks.portable_directory import Directory, build
 
 
+def test_collection_shift_excludes_only_the_current_target_and_keeps_costs():
+    from atlas.benchmarks.portable_directory_replay import collection_shift, transfer
+
+    rows = np.eye(4, 4096, dtype=np.float32)
+    prose = {"text": ([b"one", b"two"], rows[:2], None, rows[:1], [{0}])}
+    code = ([b"alpha", b"beta"], rows[2:], None, rows[2:] + .25*rows[2:][::-1], [{0}, {1}])
+    shifted = collection_shift(prose, code)
+    assert [r["routed_code"] for r in shifted] == [0, 0, 1, 1, 1, 1]
+    assert [r["exact_cosine"] for r in shifted] == pytest.approx(
+        [0, 0, *([1/np.sqrt(1.0625)]*2), *([.25/np.sqrt(1.0625)]*2)])
+    with pytest.raises(ValueError, match="source bytes"):
+        transfer(prose, code, {"key"})
+    _, results = transfer(prose, code, {b"beta"})
+    assert [r["links_full"] for r in results] == [1, 1, 0]
+    assert results[-1]["links_off"] == results[-1]["links_bytes"] > 0
+
+
 def test_fixed_sign_control_same_groups_and_source_independent_scores():
     from atlas.benchmarks.portable_directory import build_additive
 
