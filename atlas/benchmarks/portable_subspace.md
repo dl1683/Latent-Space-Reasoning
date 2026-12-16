@@ -167,9 +167,9 @@ ranking = new_directory.route(query, new_store.gather)
 Keep both receipts and any optional phrase table bound to the same
 snapshot. Publish them together after rebuilding affected links. The
 caller owns snapshot publication and authentication. This operation
-rewrites both artifacts, so copying is linear in retained rows. It
-does not incrementally update the phrase graph. The learned subspace
-and residual codec still require a separate rebuild.
+rewrites both artifacts, so copying is linear in retained rows. Update
+the optional phrase graph separately as described below. The learned
+subspace and residual codec still require a separate rebuild.
 
 ### When vectors change but the links stay stale
 
@@ -210,3 +210,43 @@ Among 32 unchanged assignments, both graph arms completed the same
 favoring explicit phrase links. These counts demonstrate a dependency
 on refreshing relationships. They do not establish general semantic
 binding, native joint reasoning or generated answer correctness.
+
+### Refresh phrase links from the edited bytes
+
+The [private builder](portable_phrase_revision.py) can update a
+whole-source PhraseRoute using only new source bytes and prior builder
+state. Use unique SHA-256 content digests in vector-bank order. Keep
+the builder in a trusted process. It retains sensitive token sequences
+and the complete sparse phrase matrix, including rare phrases omitted
+from the serving table. Drop superseded states after publication and
+rebuild after a tokenizer or scoring change.
+
+```python
+from atlas.benchmarks.portable_phrase_revision import PhraseState
+from atlas.benchmarks.portable_pointers import Pointers, build
+
+state = PhraseState(old_hashes, old_bytes_by_hash)
+updated = PhraseState(new_hashes, added_bytes_by_hash, prior=state)
+payload, receipt = build(updated, bank_digest=new_pin, source_digests=new_hashes)
+routes = Pointers(payload, digest=receipt, bank_digest=new_pin, count=len(new_hashes))
+```
+
+Supply exactly the new digests as keys of added_bytes_by_hash. At fixed
+source count and stable relative order of surviving rows, rescore every
+new row and every surviving row that might share a relevant phrase with
+a retired or new source. Inspect both versions before frequency filtering.
+A phrase in more than the cutoff plus the number of replacements cannot
+become eligible in one update. A singleton in the edited source cannot
+link to a survivor in that version. Remap the remaining rows by digest.
+If source count changes, global weights change. If survivors reorder,
+stable tie breaks may change. Either condition triggers full scoring
+while preserving token reuse.
+
+The 7,182-source replay above tokenized 64 new bodies and rescored
+977 rows, including 913 surviving rows. It reused 6,205 outgoing rows.
+Both snapshots matched clean builds on every sparse index and weight
+and all 459,692 packed pointer bytes. The 192 per-question results and
+costs matched the earlier replay. This still rebuilds the global phrase
+matrix from cached tokens, recomputes frequencies and serializes the
+full table. Row counts measure avoided scoring, not elapsed time or
+peak memory. Heading links remain a separate input to the directory.

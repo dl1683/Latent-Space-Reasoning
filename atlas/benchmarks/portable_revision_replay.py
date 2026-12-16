@@ -9,6 +9,8 @@ from atlas.benchmarks.embedding_phrase_route import PhraseRoute
 from atlas.benchmarks.portable_directory import Directory
 from atlas.benchmarks.portable_directory_replay import _inventory
 from atlas.benchmarks.portable_pointer_expansion import expand
+from atlas.benchmarks.portable_phrase_revision import PhraseState
+from atlas.benchmarks.portable_pointers import build
 from atlas.benchmarks.portable_residual import Refinement, export
 from atlas.benchmarks.verified_opens import OpenLedger
 
@@ -43,7 +45,16 @@ def replay(banks, before, after):
                 raise RuntimeError("disagreement with clean build")
             directory, store = updated, Refinement(updated, blob, digest=receipt)
         sizes = [p.byte_end for p in pointers]
-        graph = PhraseRoute([data[k] for k in keys]).links
+        clean = PhraseRoute([data[k] for k in keys])
+        state = (PhraseState(keys, data) if not edited else
+                 PhraseState(keys, {k: data[k] for k in added}, prior=state))
+        graph = state.links
+        if not all(np.array_equal(getattr(graph, k), getattr(clean.links, k))
+                   for k in ("indptr", "indices", "data")):
+            raise RuntimeError("different phrase graph")
+        packed = build(state, bank_digest=pin, source_digests=keys)
+        if packed != build(clean, bank_digest=pin, source_digests=keys):
+            raise RuntimeError("different packed pointers")
         if not edited:
             original = graph
         mapping = old_positions[np.argsort(positions)]
@@ -75,4 +86,5 @@ def replay(banks, before, after):
                     row[arm+"_calls"], row[arm+"_bytes"] = ledger.calls, ledger.bytes_read
                 results.append(row)
     return dict(sources=stats["sources"], added=len(added), kept=len(keys)-len(added),
-                directory=len(db), store=len(blob)), results
+                directory=len(db), store=len(blob), rescored=state.rescored,
+                pointers=len(packed[0])), results

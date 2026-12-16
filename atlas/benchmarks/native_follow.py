@@ -195,13 +195,22 @@ class PhraseGraph:
 
     def __init__(self, index, sources, *, unigrams=False):
         self.index = index
-        n = len(index.pointers)
+
+        def streams():
+            for p in index.pointers:
+                span = sources[p.source_id][p.byte_start:p.byte_end]
+                if sha256(span).hexdigest() != p.sha256:
+                    raise ValueError("phrase graph source changed")
+                yield tokenize_generic(span.decode())
+
+        x = self.active(self.features(streams(), len(index.pointers), unigrams=unigrams))
+        self.links = self.score_rows(x, index.sources)
+
+    @staticmethod
+    def features(streams, n, *, unigrams=False):
+        """Compile phrase occurrences in source order."""
         vocab, columns, values, offsets = {}, [], [], [0]
-        for p in index.pointers:
-            span = sources[p.source_id][p.byte_start:p.byte_end]
-            if sha256(span).hexdigest() != p.sha256:
-                raise ValueError("phrase graph source changed")
-            tokens = list(tokenize_generic(span.decode()))
+        for tokens in streams:
             seen = set()
             for j in range(len(tokens)):
                 for width in range(1, min(1 if unigrams else 4, len(tokens) - j) + 1):
@@ -211,27 +220,36 @@ class PhraseGraph:
                         columns.append(vocab.setdefault(phrase, len(vocab)))
                         values.append((1 + j) ** -.75)
             offsets.append(len(columns))
-        x = sparse.csr_matrix((values, columns, offsets), shape=(n, len(vocab)))
-        del vocab, values, columns
+        return sparse.csr_matrix((values, columns, offsets), shape=(n, len(vocab)))
+
+    @staticmethod
+    def active(x):
+        n = x.shape[0]
         df = x.getnnz(axis=0)
         keep = (df > 1) & (df <= max(4, n // 20))
-        x = x[:, keep]
-        targets = x.multiply(np.log((n + 1) / df[keep]) ** 2).T.tocsr()
+        return x[:, keep]
+
+    @staticmethod
+    def score_rows(x, sources, selected=None):
+        """Use global frequencies even when refreshing only some outgoing rows."""
+        n = x.shape[0]
+        selected = np.arange(n) if selected is None else selected
+        targets = x.multiply(np.log((n + 1) / x.getnnz(axis=0)) ** 2).T.tocsr()
         columns, values, offsets = [], [], [0]
-        for start in range(0, n, 64):
-            block = x[start:start + 64].sign() @ targets
+        for start in range(0, len(selected), 64):
+            block = x[selected[start:start + 64]].sign() @ targets
             block.sort_indices()
             for row in range(block.shape[0]):
                 sl = slice(*block.indptr[row:row + 2])
                 dest, scores = block.indices[sl], block.data[sl]
-                valid = index.sources[dest] != index.sources[start + row]
+                valid = sources[dest] != sources[selected[start + row]]
                 dest, scores = dest[valid], scores[valid]
                 order = np.argsort(-scores, kind="stable")[:32]
                 weights = scores[order] ** 2
                 columns.extend(dest[order])
                 values.extend(weights / max(1., weights.sum()))
                 offsets.append(len(columns))
-        self.links = sparse.csr_matrix((values, columns, offsets), shape=(n, n))
+        return sparse.csr_matrix((values, columns, offsets), shape=(len(selected), n))
 
     def rank(self, question, *, shuffled=False):
         """Pool up to eight lexical seeds. Return proposals for verified reads."""
