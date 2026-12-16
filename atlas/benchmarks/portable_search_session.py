@@ -22,7 +22,7 @@ def passage_search(lex, tokens, raw):
 
 
 def session(index, directory, lex, paths, question, vector, arm, *, bridge=False,
-            bridge_mode="latest"):
+            bridge_mode="latest", association=None):
     """Feedback comes only from the first successful ledger open.
 
     With bridge enabled, reuse skips the second search, ignore runs it
@@ -31,6 +31,8 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
     """
     if arm not in ARMS:
         raise ValueError("unknown session arm")
+    if association is not None and (bridge_mode != "reuse" or arm != "graph_follow"):
+        raise ValueError("association requires graph follow with one search")
     if bridge_mode not in ("reuse", "ignore", "first", "latest") or (not bridge and bridge_mode != "latest"):
         raise ValueError("invalid passage mode")
     ledger = OpenLedger(paths, 8, 4096)
@@ -103,6 +105,9 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
                 if index.sizes[i] <= remaining:
                     plan.append(index._candidate(i))
                     remaining -= int(index.sizes[i])
+        if turn and association is not None:
+            from atlas.benchmarks.portable_association import promote
+            plan = promote(index, plan, int(association[anchor]), limit, remaining)
         if not plan:
             break
         for receipt in plan:
@@ -119,10 +124,18 @@ def session(index, directory, lex, paths, question, vector, arm, *, bridge=False
     return selected, ledger.calls, ledger.bytes_read, postings
 
 
-def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False, anchor_study=False):
+def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False, anchor_study=False,
+           association_study=False):
+    if association_study and (anchor_study or bridge):
+        raise ValueError("run association study separately")
     if anchor_study and bridge:
         raise ValueError("anchor study already includes passage search")
     jobs = [(arm, arm, bridge, "latest") for arm in ARMS]
+    partners = {}
+    if association_study:
+        from atlas.benchmarks.portable_association import associations
+        partners = associations(rows, graph)
+        jobs = [(name, "graph_follow", True, "reuse") for name in ("base", *partners)]
     if anchor_study:
         jobs = [(arm + "_" + mode, arm, mode != "expanded",
                  "latest" if mode == "expanded" else mode)
@@ -139,7 +152,7 @@ def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False, anchor_stu
             paths[key].write_bytes(body)
         for panel, ordinal, question, vector, target in cases:
             plans = {name: session(index, directory, lex, paths, question, vector, arm,
-                                   bridge=use_bridge, bridge_mode=mode)
+                                   bridge=use_bridge, bridge_mode=mode, association=partners.get(name))
                      for name, arm, use_bridge, mode in jobs}
             words = set(_tokens(question))
             zero = {i for i in target if words.isdisjoint(lex.tokens_by_document[i])}
@@ -152,7 +165,7 @@ def replay(ids, bodies, rows, graph, cases, *, runtime, bridge=False, anchor_stu
                 result[arm+"_spent"] = spent
                 result[arm+"_off"] = sum(len(bodies[i]) for i in chosen - target)
                 result[arm+"_postings"] = postings
-                if anchor_study:
+                if anchor_study or association_study:
                     continue
                 result[arm+"_new_zero"] = len((zero & chosen) - plans["dense"][0])
                 result[arm+"_unique_zero"] = len((zero & chosen) - plans["graph_follow"][0]

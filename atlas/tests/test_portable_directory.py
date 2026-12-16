@@ -216,3 +216,41 @@ def test_reuse_makes_one_search_and_keeps_the_original_lead(monkeypatch):
         single = s.session(*args, bridge=True, bridge_mode="reuse")
         assert single[:3] == control[:3] and single[0] == {0, 1}
         assert single[3] < control[3]
+
+
+def test_joint_partners_match_feature_space_solution_and_exclude_both_link_directions():
+    from atlas.benchmarks.portable_association import associations
+
+    x = np.random.default_rng(72).normal(size=(23, 6))
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    links = csr_matrix((np.ones(22), (np.zeros(22, int), np.arange(1, 23))), shape=(23, 23))
+    partners = associations(np.pad(x, ((0, 0), (0, 4090))), links)
+    for dest in partners.values():
+        assert dest[0] == -1 and not np.any(dest == 0)
+        assert not np.any(dest == np.arange(23))
+    x -= x.mean(axis=0)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    z = x @ np.linalg.inv(np.linalg.cholesky(np.eye(6) + x.T @ x)).T
+    z /= np.linalg.norm(z, axis=1, keepdims=True)
+    gram = z @ z.T
+    np.fill_diagonal(gram, 0)
+    gram[0, :] = gram[:, 0] = 0
+    expected = np.where(gram.max(axis=1) > 0, gram.argmax(axis=1), -1)
+    np.testing.assert_array_equal(partners["joint"], expected)
+
+
+def test_partner_preserves_first_continuation_and_respects_remaining_budget():
+    from atlas.benchmarks.portable_association import promote
+    from atlas.benchmarks.portable_remaining import Reader, export
+
+    rows = np.eye(4, 4096, dtype=np.float32)
+    blob, digest = export(list("abcd"), [b"a", b"bb", b"c", b"ddd"], rows,
+                          csr_matrix((4, 4)), runtime="test")
+    index = Reader(blob, digest=digest, runtime="test")
+    a, b, c, d = map(index._candidate, range(4))
+    plan = [a, b, c]
+    assert promote(index, plan, 3, 3, 5) == [a, d, c]
+    assert promote(index, plan, 3, 2, 5) == [a, d]
+    assert promote(index, plan, 3, 3, 3) == [a, b]
+    assert promote(index, plan, 2, 3, 4) == plan
+    assert promote(index, plan, -1, 3, 4) == plan

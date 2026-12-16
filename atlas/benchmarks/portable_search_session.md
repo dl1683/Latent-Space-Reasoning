@@ -150,3 +150,35 @@ source sets, calls and bytes for every question in both arms. Each used
 and 14,695,238 for expanded graph. This measures lexical work only.
 Both routing passes still run. These familiar TRAIN questions cannot
 establish blind answer quality or generalization to unlinked evidence.
+
+## Should the lead spend a read on a corpus-adjusted neighbor?
+
+Rejected for automatic use. The experiment began before review b1282383
+on the existing 560 cached development cases only. No new forward pass.
+Run `replay(..., association_study=True)` for the [paired outcomes](portable_association.csv).
+Base reproduces every graph ignore row on full sets, support hits,
+zero hits, calls, bytes and off-target bytes, with the second search removed.
+
+Fit one positive partner per source, excluding itself and title links
+in both directions. Compare cosine on unit rows, cosine after centering
+and renormalizing (X), and cosine in the metric inverse(I + XᵀX).
+The latter discounts directions common across the corpus. Its CSV
+prefix is joint, meaning a corpus statistic on independent vectors.
+It does not encode the sources together in the donor model. The offline
+diagnostic materializes a quadratic matrix and stores one int32 per
+source per arm for lookup. No query or label enters partner fitting.
+
+Keep the verified lead and first graph continuation, offer the lead's
+partner third only if absent from the plan, then fit the original tail
+in the remaining budget. If the proposal is unaffordable, skip it.
+
+| Rule | 2Wiki /480 | MuSiQue /80 | Full /560 | Wins/losses vs base | Off-target bytes |
+|---|---:|---:|---:|---:|---:|
+| Base | 388 | 51 | 439 | – | 1,097,922 |
+| Cosine | 382 | 54 | 436 | 5/8 | 1,089,030 |
+| Centered | 381 | 53 | 434 | 3/8 | 1,096,074 |
+| Corpus-adjusted | 379 | 53 | 432 | 4/11 | 1,086,127 |
+
+All find five of six zero-overlap supports. Changing 3,129 of 6,094
+partner choices relative to cosine did not improve coverage. Lower
+off-target bytes accompanied fewer reads. Keep the graph control.
