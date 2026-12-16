@@ -439,8 +439,32 @@ def _capture_rank(project, rank, table, prompt, queries, key):
     return result
 
 
-def crossed_reads(path, joint, isolated):
-    """Hold the query fixed while replacing the whole pointer table, including its mean."""
+def _checked_live(live, traces, keys):
+    """Align both original qualify outputs before replaying any intervention."""
+    aligned = {}
+    for trace in traces:
+        if trace.get("pooled_ids", {}).keys() != keys:
+            raise ValueError("missing private live read identities")
+        for i, arm in keys:
+            aligned[trace["isolate"], i, arm] = None
+    for row in live:
+        key = row["isolate"], row["question"], row["arm"]
+        if key not in aligned or aligned[key] is not None:
+            raise ValueError("unexpected or repeated live condition")
+        trace = traces[int(key[0])]
+        if (row["writes"] != 1 or row["isolate"] is not trace["isolate"]
+                or any(row[k] != trace[k] for k in ("stable", "later", "checkpoint"))):
+            raise ValueError("live run does not match captured bank")
+        aligned[key] = row
+    if any(row is None for row in aligned.values()):
+        raise ValueError("missing live condition")
+    return aligned
+
+
+def crossed_reads(path, joint, isolated, *, live=None, split_center=False):
+    """Cross captured queries and passage tables, optionally varying query centering separately."""
+    from atlas.benchmarks.native_value_index import ValueIndex
+
     arms = ("matched", "off", "pause", "off_pause")
     keys = {(i, arm) for i in range(2) for arm in arms}
     for expected, trace in enumerate((joint, isolated)):
@@ -449,15 +473,22 @@ def crossed_reads(path, joint, isolated):
             raise ValueError("incomplete or mismatched visibility trace")
     if joint["stable"] != isolated["stable"] or joint["later"] == isolated["later"]:
         raise ValueError("inconsistent prefill intervention")
+    traces = (joint, isolated)
+    originals = _checked_live(live, traces, keys) if live is not None else None
     data, cases = _bank(path)
     rows = []
     with TemporaryDirectory() as folder:
         _, _, paths, pointers = build_bank(data, folder)
-        for source in (joint, isolated):
+        tables = [(s, s) for s in traces]
+        if split_center:
+            tables.extend(((joint, isolated), (isolated, joint)))
+        for source, center in tables:
             table = source["table"]
             if (table.pointers != joint["table"].pointers or len(table.pointers) != len(data)
                     or set(table.pointers) != set(pointers.values())):
                 raise ValueError("unaligned pointer inventory")
+            if source is not center:
+                table = ValueIndex.from_centered(table.pointers, table.rows, center["table"].center)
             for query in (joint, isolated):
                 for i, (question, lead, target, negatives) in enumerate(cases):
                     for arm in arms:
@@ -475,10 +506,23 @@ def crossed_reads(path, joint, isolated):
                         opened = read_ranked(ledger, question, lambda _: (pointers[lead],), follow=follow)
                         if ledger.verified != 2 or len(opened) != 2:
                             raise RuntimeError("incomplete crossed read")
-                        rows.append(dict(question=i, arm=arm, isolated_table=source["isolate"],
-                                         isolated_query=query["isolate"], spent=ledger.bytes_read,
-                                         hit=int(opened[1][0].source_id == target),
-                                         **competition(ranking, lead, target, negatives)))
+                        result = dict(question=i, arm=arm, isolated_table=source["isolate"],
+                                      isolated_query=query["isolate"], spent=ledger.bytes_read,
+                                      hit=int(opened[1][0].source_id == target),
+                                      **competition(ranking, lead, target, negatives))
+                        if split_center:
+                            result["isolated_center"] = center["isolate"]
+                        if originals is not None and source is center is query:
+                            original = originals[source["isolate"], i, arm]
+                            live_ids = source["pooled_ids"][i, arm]
+                            if (tuple(p.source_id for p, _ in opened) != live_ids
+                                    or result["spent"] != original["bytes"]["pooled"]
+                                    or result["hit"] != original["hits"]["pooled"]
+                                    or any(result[k] != original[k] for k in (
+                                        "rank", "margin", "judged_ahead", "unjudged_ahead",
+                                        "boundary_judged"))):
+                                raise RuntimeError("offline replay differs from live pooled read")
+                        rows.append(result)
     return rows
 
 
@@ -501,7 +545,7 @@ def qualify(fit, path, before, *, answer_log=None, readout_trace=None):
             ("pause", True, True, None), ("off_pause", False, True, None)]
     if not exact:
         arms.insert(2, ("trained_off", False, False, fit.control))
-    rows, answers, queries = [], [], {}
+    rows, answers, queries, pooled_ids = [], [], {}, {}
     with TemporaryDirectory() as folder:
         atlas, directory, paths, pointers = build_bank(data, folder)
         try:
@@ -528,6 +572,8 @@ def qualify(fit, path, before, *, answer_log=None, readout_trace=None):
                         project = fit.reader.model.model.layers[35].self_attn.v_proj
                         rank = partial(_capture_rank, project, rank, table, queries=queries, key=(i, arm))
                     row, views = _read_views(rank, question, pointers[lead], paths)
+                    if readout_trace is not None:
+                        pooled_ids[i, arm] = views["pooled"][0]
                     if exact and (row["memory_tokens"] != 2941 or row["writer_passes"] != 1
                                   or row["latent_steps"] != 2 or row["generated_tokens"]):
                         raise RuntimeError("unexpected exact read budget")
@@ -549,5 +595,5 @@ def qualify(fit, path, before, *, answer_log=None, readout_trace=None):
     if answer_log is not None:
         answer_log.extend(answers)
     if readout_trace is not None:
-        readout_trace.update(extra, table=table, queries=queries)
+        readout_trace.update(extra, table=table, queries=queries, pooled_ids=pooled_ids)
     return rows

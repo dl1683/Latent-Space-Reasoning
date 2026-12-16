@@ -131,7 +131,7 @@ def test_never_shares_dense_bank_identity():
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_MUSIQUE_TRAIN"), reason="needs pinned public fit file")
-def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path):
+def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path, monkeypatch):
     from atlas.benchmarks.native_nf4_fit import _bank, _capture_rank, crossed_reads, CUTOFF
     from atlas.benchmarks.native_shared_lead import build_bank
     from atlas.benchmarks.native_value_index import ValueIndex
@@ -139,6 +139,7 @@ def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path):
 
     path = Path(os.environ["ATLAS_MUSIQUE_TRAIN"])
     data, cases = _bank(path)
+    monkeypatch.setattr("atlas.benchmarks.native_nf4_fit._bank", lambda _: (data, cases))
     _, _, _, pointers = build_bank(data, tmp_path)
     keys = sorted(data)
     traces = []
@@ -171,8 +172,35 @@ def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path):
                            stable="common", later=str(isolate)))
     rows = crossed_reads(path, *traces)
     assert len(rows) == 32
+    with pytest.raises(ValueError, match="private live read identities"):
+        crossed_reads(path, *traces, live=[])
     assert all(r["hit"] == int(r["isolated_query"] == r["isolated_table"]) for r in rows)
     assert all(r["spent"] <= 4096 and r["hit"] == int(r["rank"] == 1) for r in rows)
+    live = []
+    for trace in traces:
+        trace["pooled_ids"] = {(i, arm): cases[i][1:3] for i, arm in trace["queries"]}
+        for r in rows:
+            if r["isolated_query"] == r["isolated_table"] == trace["isolate"]:
+                live.append(dict(**r, isolate=trace["isolate"], stable=trace["stable"],
+                                 later=trace["later"], checkpoint=CUTOFF, writes=1,
+                                 hits={"pooled": r["hit"]}, bytes={"pooled": r["spent"]}))
+    split = crossed_reads(path, *traces, live=live[::-1], split_center=True)
+    assert len(split) == 64
+    assert [dict(r, isolated_center=r["isolated_table"]) for r in rows] == split[:32]
+    with pytest.raises(ValueError, match="missing live"):
+        crossed_reads(path, *traces, live=live[:-1])
+    with pytest.raises(ValueError, match="repeated live"):
+        crossed_reads(path, *traces, live=live + live[:1])
+    with pytest.raises(RuntimeError, match="live pooled"):
+        crossed_reads(path, *traces, live=[dict(live[0], margin=-9), *live[1:]])
+    traces[0]["pooled_ids"][0, "matched"] = cases[0][1], cases[1][2]
+    with pytest.raises(RuntimeError, match="live pooled"):
+        crossed_reads(path, *traces, live=live)
+    # Hold all rows and raw query values constant while changing only query centering.
+    traces[1]["table"].center[a] += 2
+    shifted = crossed_reads(path, *traces, split_center=True)
+    assert all(r == s for r, s in zip(split, shifted) if not r["isolated_center"])
+    assert any(r["hit"] != s["hit"] for r, s in zip(split, shifted) if r["isolated_center"])
     traces[1]["queries"][0, "off"] = traces[1]["queries"][1, "off"]
     with pytest.raises(ValueError, match="verified prompt"):
         crossed_reads(path, *traces)

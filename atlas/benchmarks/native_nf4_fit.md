@@ -455,6 +455,44 @@ hits separately from rank and margin. The controlled-value test uses
 the real 40 source files and deliberately exchanges two coordinates
 to test the four cells. It supplies no model quality estimate.
 
+### Check live read identity and separate query centering
+
+Keep the original four cells as the primary comparison. For separately
+admitted runs retain both returned qualify lists and their private traces.
+Each new trace also records the ordered pair of source IDs actually
+opened for each pooled read. Keep those IDs and the value tensors private.
+
+```python
+live = joint_results + isolated_results
+primary = crossed_reads(path, joint_trace, isolated_trace, live=live)
+```
+
+The 16 original conditions must each occur once, with the same checkpoint,
+one write and matching bank digests. Each matched replay must reproduce
+both source IDs in order, verified bytes, target hit, rank, judged and
+unjudged competitors ahead, boundary type and margin. Equal cost or
+equal hit status alone could conceal a different missed source. Older
+traces without identities can still run the original unchecked comparison.
+
+An optional diagnostic uses the same private captures. With
+`split_center=True`, crossed_reads returns 64 rows. The first 32 retain
+the original table and its query center together. The extra 32 keep the
+stored, normalized passage rows unchanged and subtract the *other*
+bank's mean from the captured query before normalization. Compare
+isolated_center values at fixed question, arm, isolated_table and
+isolated_query. A changed hit in this contrast can arise solely from
+the query offset. Conversely, change isolated_table at a fixed center
+and query to compare the stored rows, including their original centering.
+The off-diagonal combinations are offline interventions and require no
+additional donor calls. They do not add independent questions.
+
+The offline controlled-value test on the 40 pinned passages changes
+one coordinate of one query center. At least one verified hit changes,
+while every replay using the untouched center stays identical. The test
+also rejects a changed pooled source ID or margin. This demonstrates
+the distinction in the scoring implementation only. It supplies no
+measurement of an 8B model effect or new launch authorization.
+
 ### Independent review: qualification versus discovery
 
 Reviewed the exact/isolated prefill path at `93c5671a`, including
