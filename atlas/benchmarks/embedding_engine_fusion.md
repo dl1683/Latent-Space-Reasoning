@@ -238,3 +238,42 @@ The nine net gains come entirely from fit400, with one loss on each
 other panel. These totals use different budgets from the strict replay.
 They exclude search, encoding and index costs. No independent validation,
 answer quality or latency claim.
+
+### Optional cross-source phrase links
+
+Construct JointReader with `phrase_links=True` and pass `follow=True` to
+plan or read. This adds a private table of up to 32 destinations per source
+ranked by shared uncommon token sequences (459,692 bytes for 7,182 sources,
+excluding builder memory). The reader keeps the first four planned sources,
+tries one affordable neighbor of each of the first two, then fills remaining
+slots from the original plan. Both original costs are upper bounds. This
+can reach beyond the 128 refined vectors without another vector lookup.
+Plans of four or fewer reads cannot benefit. Rebuild on every snapshot.
+
+Run [joint_reader_switch.replay](joint_reader_switch.py) with the same
+6,606 distractors and frozen 8B document and query lookup for the 576
+synthetic sources in embedding_switch. Use no host proposals. Rebuild for
+each assignment and phase. Only 64 dispatches change per assignment. Both
+possible trips remain searchable. Count success only if both the dispatch
+and correct trip are read. Outside counts edited successes whose trip was
+absent from the original refinement pool.
+
+| Assignment | Before /64 | Edited /64 | Outside | Unchanged after /32 |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 61 | 63 | 43 | 31 |
+| 17 | 60 | 60 | 44 | 32 |
+| 43 | 61 | 60 | 47 | 30 |
+| 91 | 59 | 60 | 45 | 30 |
+
+With follow off there were zero complete pairs in either phase, despite
+reading every changed dispatch. With follow on, 179 of 243 edited successes
+needed a destination outside the shortlist. Neither mode opened an obsolete
+trip after the edit. These are repeated synthetic question templates with
+explicit phrase overlap. The result measures a lexical graph added to the
+8B index. It cannot establish that the embeddings learned these relations.
+
+On the original assignment's edited corpus, also run the same two modes on
+the 720 public development questions, counting altered code targets as
+misses. Coverage changed from 585 to 583 (20 gained, 22 lost). By panel,
+fit400 moved 312 to 311, sixth 66 to 68, MuSiQue 53 to 50 and CoSQA
+remained 154. Keep this switch optional.

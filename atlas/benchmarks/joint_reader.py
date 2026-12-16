@@ -28,7 +28,7 @@ class Source:
 class JointReader:
     """Build once from trusted source-keyed vectors. Rebuild after any update."""
 
-    def __init__(self, snapshot, pointers, bodies, vectors):
+    def __init__(self, snapshot, pointers, bodies, vectors, *, phrase_links=False):
         self._sources = tuple(map(Source.copy, pointers))
         keys = [p.source_id for p in self._sources]
         if (not isinstance(snapshot, str) or not snapshot or not keys
@@ -51,8 +51,17 @@ class JointReader:
         self._directory = Directory(raw, digest=receipt, bank_digest=pin)
         blob, receipt = export(self._directory, rows, bank_digest=pin, residual=False)
         self._store = Refinement(self._directory, blob, digest=receipt)
+        self._phrases = None
+        if phrase_links:
+            from atlas.benchmarks.embedding_phrase_route import PhraseRoute
+            from atlas.benchmarks.portable_pointers import Pointers, build
 
-    def plan(self, snapshot, query, proposals=(), *, calls=8, max_bytes=4096):
+            graph = PhraseRoute([bodies[k] for k in keys])
+            packed, receipt = build(graph, bank_digest=pin,
+                                    source_digests=[p.sha256 for p in self._sources])
+            self._phrases = Pointers(packed, digest=receipt, bank_digest=pin, count=len(keys))
+
+    def plan(self, snapshot, query, proposals=(), *, calls=8, max_bytes=4096, follow=False):
         """Return immutable source pointers. No document fetch or label input."""
         if snapshot != self._snapshot:
             raise ValueError("snapshot changed")
@@ -65,20 +74,24 @@ class JointReader:
             if i is None or Source.copy(p) != self._sources[i] or i in order or len(order) >= 128:
                 raise ValueError("unknown, stale, duplicate or excess proposal")
             order.append(i)
+        if follow and self._phrases is None:
+            raise ValueError("build with phrase_links=True to follow related sources")
         if not calls or not max_bytes:
             return ()
         directory, sizes = self._directory, self._sizes
         pool = directory.route(query, self._store.gather, search=order)
         baseline = directory.plan(pool, sizes, limit=calls, max_bytes=max_bytes)
-        if not order or not baseline:
-            return tuple(self._sources[i] for i in baseline)
-        primary = directory.plan(pool, sizes, limit=len(pool), max_bytes=sum(sizes[i] for i in pool))
-        chosen = replan(primary, expand(order, self._links), sizes, baseline)
+        chosen = baseline
+        if order and baseline:
+            primary = directory.plan(pool, sizes, limit=len(pool), max_bytes=sum(sizes[i] for i in pool))
+            chosen = replan(primary, expand(order, self._links), sizes, baseline)
+        if follow:
+            chosen = self._phrases.extend(chosen, sizes)
         return tuple(self._sources[i] for i in chosen)
 
-    def read(self, snapshot, query, fetch, proposals=(), *, calls=8, max_bytes=4096):
+    def read(self, snapshot, query, fetch, proposals=(), *, calls=8, max_bytes=4096, follow=False):
         """Fetch only planned ranges. Host must enforce snapshot and source version."""
-        plan = self.plan(snapshot, query, proposals, calls=calls, max_bytes=max_bytes)
+        plan = self.plan(snapshot, query, proposals, calls=calls, max_bytes=max_bytes, follow=follow)
         session = ReadSession(snapshot, fetch, calls=calls, max_bytes=max_bytes)
         result = []
         for p in plan:
