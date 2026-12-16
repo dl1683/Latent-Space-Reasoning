@@ -71,7 +71,7 @@ class Directory:
             score += values[codes]
         return np.argsort(-score, kind="stable")
 
-    def route(self, query, gather, *, policy="links", search=(), exclude=()):
+    def route(self, query, gather, *, policy="links", search=(), exclude=(), follow=None):
         """Interleave up to 128 external results with approximate positions.
 
         The external ranker must share the pinned manifest. Duplicates are
@@ -90,9 +90,9 @@ class Directory:
             front = np.fromiter(prefix, dtype=np.intp)
             tail = order[len(other):]
             order = np.r_[front, tail[~np.isin(tail, front)]]
-        return self.rerank(query, gather, order, policy=policy, exclude=exclude)
+        return self.rerank(query, gather, order, policy=policy, exclude=exclude, follow=follow)
 
-    def rerank(self, query, gather, order, *, policy="links", exclude=()):
+    def rerank(self, query, gather, order, *, policy="links", exclude=(), follow=None):
         """Score a full proposal permutation using at most 128 exact vectors."""
         if policy not in ("links", "plain", "shuffled"):
             raise ValueError("unknown policy")
@@ -102,6 +102,8 @@ class Directory:
             raise ValueError("expected a permutation of the source positions")
         q = _unit(query)
         exclude = list(exclude)
+        if follow is not None and (follow not in exclude or not 0 <= follow < self.count):
+            raise ValueError("follow requires an excluded source")
         if exclude:
             order = order[~np.isin(order, exclude)]
         head = order[:96]
@@ -116,6 +118,8 @@ class Directory:
 
         scores = score(head)
         seeds = head[np.lexsort((head, -scores))[:8]]
+        if follow is not None:
+            seeds = np.r_[follow, seeds[:7]]
         related = set()
         if policy != "plain":
             for i in seeds:

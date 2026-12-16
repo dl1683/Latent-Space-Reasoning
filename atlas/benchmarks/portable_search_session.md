@@ -1,0 +1,80 @@
+# Carry a verified lead across two searches
+
+The [portable directory](portable_directory.md) normally removes opened
+sources before choosing routing seeds. That also drops the first source's
+title links. When continuing the same question, use the last receipt as
+one of the eight routing seeds and the starting point for read planning.
+The reader still excludes every prior receipt from the vector gathers
+and returned candidates. The host remains responsible for verifying
+opens, retaining the ordered receipts and enforcing the total budget.
+
+```python
+lead, = send(dict(vector=q, search=first_hits, limit=1, max_bytes=4096))["candidates"]
+body = verified_open(lead)
+next_hits = search_again(question, body)
+rest = send(dict(vector=q, search=next_hits, opened=[lead], follow_last=True,
+                 limit=7, max_bytes=4096-len(body)))["candidates"]
+```
+
+This example assumes an affordable first result. Check for an empty
+response or error before proceeding. The flag defaults to false because
+the most recent source might be unrelated to a new question.
+
+## Controlled replay
+
+Same 560 familiar TRAIN questions over 6,094 sources as the directory
+experiment. Each condition runs its own two BM25 searches and one
+eight-call, 4,096-byte ledger per question. On turn one open one source
+and verify it against the snapshot. Add up to three highest-IDF distinct
+tokens from the returned bytes absent from the question, breaking ties
+alphabetically, each with weight 0.5. Search again and spend only the
+remaining budget. No model-generated answers. The original 8B question
+vector stays fixed. Each search returns up to 128 positive matches.
+
+* BM25 follows lexical order. Dense reranks those hits by 8B cosine.
+* Graph uses the BM25 order with remaining positions in canonical order,
+  scores 96 rows then 32 more with title expansion, and plans title-aware
+  reads. It never scores the compressed codes.
+* Directory interleaves the same type of search hits with the compressed
+  code ranking before the same 96 + 32 reranking and read planner.
+* Follow means the last receipt anchors both title expansion and planning
+  on turn two. Without it, that source only enters the exclusion set.
+
+These policies share search and read caps. Exact vector work differs
+from BM25 alone, and different first reads can change second-search
+posting counts. Compare graph with directory to isolate the additional
+code ranking. The graph control still uses the map's explicit links.
+
+| Policy | Full 2Wiki /480 | Full MuSiQue /80 | Total /560 | Supports /1315 | Zero overlap /6 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BM25 | 280 | 19 | 299 | 944 | 0 | 4381 | 1670679 |
+| Dense | 317 | 44 | 361 | 1040 | 0 | 4390 | 1637941 |
+| Graph | 329 | 48 | 377 | 1096 | 3 | 4380 | 1684171 |
+| Directory | 323 | 50 | 373 | 1089 | 4 | 4376 | 1661351 |
+| Graph + follow | 389 | 51 | 440 | 1179 | 5 | 4351 | 1685135 |
+| Directory + follow | 383 | 52 | 435 | 1172 | 5 | 4348 | 1660140 |
+
+Directory + follow gained 72 complete sets and lost ten versus directory
+without the anchor. Its full-set decisions matched the earlier one-search
+hybrid on every question. The second search provided no demonstrated
+full-set advantage here. Against graph + follow, directory + follow gained
+ten and lost 15. Eight of those wins were also missed by dense and BM25.
+The strongest aggregate result came from explicit links and search.
+
+Zero overlap uses disjoint sets of case-folded Unicode word tokens in the
+original question and entire annotated source, including its heading.
+Only six question-source pairs qualify. Both follow policies recovered
+the same five. This is too little evidence to establish generalization.
+
+## Reproduction
+
+Use the mixed inventory, original questions and source order in
+[portable_directory_replay](portable_directory_replay.py). Call
+portable_search_session.replay with the ordered SHA-256 IDs, corresponding
+bodies, pooled rows, globally compiled title graph and cases of
+(panel, ordinal, question, query vector, set of global target positions).
+The runtime string used here was `cached-vl8`. Cases are graded after
+all six plans have executed. [Paired outcomes](portable_search_session.csv)
+contain only public panel ordinals and metrics. Off counts bytes outside
+annotated sources. New zero counts zero-overlap supports absent from
+dense. Unique zero excludes those found by BM25, dense or graph + follow.

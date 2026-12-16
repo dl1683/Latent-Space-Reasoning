@@ -151,7 +151,8 @@ class Reader:
     def _candidate(self, i):
         return dict(id=str(self.ids[i]), bytes=int(self.sizes[i]), sha256=str(self.digests[i]))
 
-    def orient(self, directory, *, vector, search=(), opened=(), limit=8, max_bytes=4096):
+    def orient(self, directory, *, vector, search=(), opened=(), limit=8, max_bytes=4096,
+               follow_last=False):
         """Return receipt proposals for a remaining budget. No source I/O or session state."""
         if directory.bank_digest != self.digest or directory.count != len(self.ids):
             raise ValueError("directory and map mismatch")
@@ -164,7 +165,10 @@ class Reader:
                 raise ValueError("unknown source")
             return self.positions[key]
 
+        if type(follow_last) is not bool or (follow_last and not opened):
+            raise ValueError("follow_last requires a prior receipt")
         skip = set()
+        last = None
         for receipt in opened:
             if not isinstance(receipt, dict) or type(receipt.get("bytes")) is not int:
                 raise ValueError("invalid receipt")
@@ -172,9 +176,18 @@ class Reader:
             if receipt != self._candidate(i):
                 raise ValueError("stale receipt")
             skip.add(i)
-        ranking = directory.route(vector, self.gather, search=map(position, search), exclude=skip)
-        return [self._candidate(i) for i in directory.plan(ranking, self.sizes, limit=limit,
-                                                           max_bytes=max_bytes)]
+            last = i
+        anchor = last if follow_last else None
+        ranking = directory.route(vector, self.gather, search=map(position, search), exclude=skip,
+                                  follow=anchor)
+        if anchor is not None:
+            # Reuse the existing planner with the prior read as a fixed first
+            # position. Never fetch it or charge it to the remaining budget.
+            plan = directory.plan(np.r_[anchor, ranking], self.sizes, limit=limit + 1,
+                                  max_bytes=max_bytes + int(self.sizes[anchor]))[1:]
+        else:
+            plan = directory.plan(ranking, self.sizes, limit=limit, max_bytes=max_bytes)
+        return [self._candidate(i) for i in plan]
 
     def _links(self, i):
         return self.b[self.indptr[i]:self.indptr[i+1]]

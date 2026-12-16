@@ -1,0 +1,109 @@
+"""Two search calls sharing one verified read budget on the portable 8B map."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from atlas.benchmarks.joint_mteb_diffusion import BM25Index, PRF_EXPANSION_TERMS, _tokens
+from atlas.benchmarks.portable_directory import Directory, build
+from atlas.benchmarks.portable_remaining import Reader, export
+from atlas.benchmarks.verified_opens import OpenLedger
+
+
+ARMS = ("bm25", "dense", "graph", "directory", "graph_follow", "directory_follow")
+
+
+def session(index, directory, lex, paths, question, vector, arm):
+    """The only feedback text comes from the first successful ledger open."""
+    if arm not in ARMS:
+        raise ValueError("unknown session arm")
+    ledger = OpenLedger(paths, 8, 4096)
+    tokens = _tokens(question)
+    extra = []
+    opened = []
+    selected = set()
+    postings = 0
+    for turn in range(2):
+        scores, touched = lex.score(tokens, extra_terms=extra)
+        postings += touched
+        order = np.argsort(-scores, kind="stable")
+        hits = [int(i) for i in order[:128] if scores[i] > 0]
+        remaining = ledger.max_bytes - ledger.bytes_read
+        limit = ledger.max_calls - ledger.calls if turn else 1
+        if remaining == 0 or not limit:
+            break
+        anchor = index.positions[opened[-1]["id"]] if opened and arm.endswith("_follow") else None
+        if arm.startswith("directory"):
+            plan = index.orient(directory, vector=vector, search=[str(index.ids[i]) for i in hits],
+                                opened=opened, limit=limit, max_bytes=remaining,
+                                follow_last=anchor is not None)
+        elif arm.startswith("graph"):
+            # Only the returned search hits carry rank information. All
+            # remaining source positions are in canonical order.
+            tail = np.ones(len(scores), bool)
+            tail[hits] = False
+            ranking = directory.rerank(vector, index.gather,
+                                        np.r_[np.asarray(hits, dtype=int), np.flatnonzero(tail)],
+                                        exclude=selected, follow=anchor)
+            if anchor is None:
+                picked = directory.plan(ranking, index.sizes, limit=limit, max_bytes=remaining)
+            else:
+                picked = directory.plan(np.r_[anchor, ranking], index.sizes, limit=limit+1,
+                                        max_bytes=remaining+int(index.sizes[anchor]))[1:]
+            plan = [index._candidate(i) for i in picked]
+        else:
+            candidates = [i for i in hits if i not in selected]
+            if arm == "dense" and candidates:
+                values = index.gather(candidates) @ vector
+                candidates = [candidates[i] for i in np.argsort(-values, kind="stable")]
+            plan = []
+            for i in candidates:
+                if len(plan) == limit:
+                    break
+                if index.sizes[i] <= remaining:
+                    plan.append(index._candidate(i))
+                    remaining -= int(index.sizes[i])
+        if not plan:
+            break
+        for receipt in plan:
+            key = receipt["id"]
+            raw = ledger.open(key, 0, receipt["bytes"], receipt["sha256"])
+            i = index.positions[key]
+            if raw is None or i in selected:
+                raise ValueError("invalid verified session read")
+            selected.add(i)
+            opened.append(receipt)
+            if not turn:
+                terms = set(_tokens(raw.decode())) - set(tokens)
+                extra = sorted(terms, key=lambda t: (-lex.idf[t], t))[:PRF_EXPANSION_TERMS]
+    return selected, ledger.calls, ledger.bytes_read, postings
+
+
+def replay(ids, bodies, rows, graph, cases, *, runtime):
+    blob, digest = export(ids, bodies, rows, graph, runtime=runtime)
+    index = Reader(blob, digest=digest, runtime=runtime)
+    snapshot, pin = build(rows, graph, bank_digest=digest)
+    directory = Directory(snapshot, digest=pin, bank_digest=digest)
+    lex = BM25Index.build([b.decode() for b in bodies])
+    with TemporaryDirectory() as tmp:
+        paths = {key: Path(tmp)/str(i) for i, key in enumerate(ids)}
+        for key, body in zip(ids, bodies, strict=True):
+            paths[key].write_bytes(body)
+        for panel, ordinal, question, vector, target in cases:
+            plans = {arm: session(index, directory, lex, paths, question, vector, arm)
+                     for arm in ARMS}
+            words = set(_tokens(question))
+            zero = {i for i in target if words.isdisjoint(lex.tokens_by_document[i])}
+            result = dict(panel=panel, ordinal=ordinal, supports=len(target), zero=len(zero))
+            for arm, (chosen, calls, spent, postings) in plans.items():
+                result[arm+"_full"] = int(target <= chosen)
+                result[arm+"_hits"] = len(target & chosen)
+                result[arm+"_zero"] = len(zero & chosen)
+                result[arm+"_calls"] = calls
+                result[arm+"_spent"] = spent
+                result[arm+"_off"] = sum(len(bodies[i]) for i in chosen - target)
+                result[arm+"_postings"] = postings
+                result[arm+"_new_zero"] = len((zero & chosen) - plans["dense"][0])
+                result[arm+"_unique_zero"] = len((zero & chosen) - plans["graph_follow"][0]
+                                                 - plans["dense"][0] - plans["bm25"][0])
+            yield result

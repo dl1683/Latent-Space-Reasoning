@@ -184,6 +184,9 @@ for vector, hits, remaining_calls, remaining_bytes in turns:
 ```
 
 The reader excludes validated receipts before gathering up to 128 rows.
+For a continuation of the same question, optionally pass
+`follow_last=True` alongside a nonempty ordered receipt list. The
+[two-search replay](portable_search_session.md) explains when to use it.
 It stores no conversation state. It cannot prove that the caller performed
 an open. Packed maps decode selected rows only. Their approximate scores
 can differ from float32. Without the directory flags the original two-stage

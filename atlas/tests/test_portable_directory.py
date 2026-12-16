@@ -116,7 +116,7 @@ def test_isolated_directory_cli(tmp_path):
     from atlas.benchmarks import portable_remaining as portable
 
     rows = np.eye(3, 4096, dtype=np.float32)
-    graph = csr_matrix((3, 3))
+    graph = csr_matrix(([1], ([0], [2])), shape=(3, 3))
     bank, pin = portable.export(["a", "b", "c"], [b"a", b"b", b"c"], rows, graph, runtime="r")
     blob, digest = build(rows, graph, bank_digest=pin)
     bank_file, directory_file = tmp_path / "bank", tmp_path / "directory"
@@ -124,11 +124,47 @@ def test_isolated_directory_cli(tmp_path):
     directory_file.write_bytes(blob)
     receipt = dict(id="a", bytes=1, sha256=sha256(b"a").hexdigest())
     req = dict(vector=rows[0].tolist(), search=["a"], limit=1)
-    requests = [req, dict(req, opened=[dict(receipt, bytes=2)]), dict(req, opened=[receipt])]
+    requests = [req, dict(req, opened=[dict(receipt, bytes=2)]), dict(req, opened=[receipt]),
+                dict(req, opened=[receipt], follow_last=True)]
     proc = subprocess.run([sys.executable, "-I", portable.__file__, str(bank_file),
                            "--runtime", "r", "--digest", pin, "--directory", str(directory_file),
                            "--directory-digest", digest], input="\n".join(map(json.dumps, requests)),
                           text=True, capture_output=True, check=True)
-    first, error, second = map(json.loads, proc.stdout.splitlines())
+    first, error, second, linked = map(json.loads, proc.stdout.splitlines())
     assert first["candidates"] == [receipt] and "error" in error
     assert second["candidates"][0]["id"] == "b"
+    assert linked["candidates"][0]["id"] == "c"
+
+
+def test_follow_last_uses_verified_edge_without_reopening_anchor():
+    from atlas.benchmarks.portable_remaining import Reader, export
+
+    rows = np.eye(5, 4096, dtype=np.float32)
+    graph = csr_matrix(([1], ([0], [4])), shape=(5, 5))
+    bank, pin = export(list("abcde"), [b"big", b"b", b"c", b"d", b"ee"], rows,
+                       graph, runtime="fixture")
+    reader = Reader(bank, digest=pin, runtime="fixture")
+    blob, digest = build(rows, graph, bank_digest=pin)
+    directory = Directory(blob, digest=digest, bank_digest=pin)
+    lead = reader.orient(directory, vector=rows[0], limit=1)
+    assert lead[0]["id"] == "a"
+    req = dict(vector=rows[1], limit=1, max_bytes=2, opened=lead)
+    assert reader.orient(directory, **req)[0]["id"] == "b"
+    assert reader.orient(directory, follow_last=True, **req)[0]["id"] == "e"
+    req["max_bytes"] = 1
+    assert reader.orient(directory, follow_last=True, **req)[0]["id"] == "b"
+    with pytest.raises(ValueError, match="prior receipt"):
+        reader.orient(directory, vector=rows[0], follow_last=True)
+
+
+def test_two_search_calls_share_one_budget():
+    from atlas.benchmarks.portable_search_session import replay, ARMS
+
+    bodies = [b"where island volcano", b"volcano sea"] + [b"where"] * 8
+    rows = np.eye(10, 4096, dtype=np.float32)
+    graph = csr_matrix(([1], ([0], [1])), shape=(10, 10))
+    cases = [("test", 0, "where island", rows[0], {0, 1})]
+    result, = replay(list(map(str, range(10))), bodies, rows, graph, cases, runtime="test")
+    assert result["zero"] == 1 and result["directory_follow_zero"] == 1
+    for name in ARMS:
+        assert result[name + "_calls"] <= 8 and result[name + "_spent"] <= 4096
