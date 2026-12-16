@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from atlas.benchmarks.native_nf4 import NativeNF4Reader
-from atlas.benchmarks.native_nf4_fit import _read_views
+from atlas.benchmarks.native_nf4_fit import PairedReader, _read_views, competition, training_inputs
 from atlas.gated_reader import DonorCrossAttentionAdapter
 from atlas.snapshot import Pointer
 
@@ -17,6 +17,56 @@ from atlas.snapshot import Pointer
 def test_never_shares_dense_bank_identity():
     with pytest.raises(RuntimeError, match="dense bank"):
         _ = NativeNF4Reader.__new__(NativeNF4Reader).fingerprint
+
+
+def test_paired_prefill_cache_rejects_changes_and_releases(monkeypatch):
+    def prefill(self, ids):
+        return (ids.clone(), ids.clone(), ids.shape[1])
+
+    monkeypatch.setattr(NativeNF4Reader, "_prefill_cpu_ids", prefill)
+    monkeypatch.setattr(NativeNF4Reader, "__init__", lambda *args, **kwargs: None)
+    reader = PairedReader(None, device="cpu")
+    reader.model = SimpleNamespace(training=False, parameters=lambda: ())
+    ids = torch.tensor([[5, 9]])
+    bank = reader._prefill_cpu_ids(ids)
+    assert reader._prefill_cpu_ids(ids.clone()) is bank
+    assert reader._prefill_cpu_ids(ids.flip(1)) is not bank
+    assert reader.hits == 1 and reader.used == 64
+    with pytest.raises(ValueError):
+        reader._prefill_cpu_ids(ids.expand(2, -1))
+    reader.used = 512*2**20
+    with pytest.raises(RuntimeError, match="budget"):
+        reader._prefill_cpu_ids(ids + 1)
+    assert len(reader.saved) == 2
+    reader.model.training = True
+    with pytest.raises(ValueError):
+        reader._prefill_cpu_ids(ids)
+    reader.close()
+    assert not reader.saved and reader.used == 0
+
+
+def test_competition_preserves_serving_tie_order_and_skips_lead():
+    row = dict(pointers=[SimpleNamespace(source_id=k) for k in ("lead", "other", "neg", "target")],
+               pointer_scores=[1., .75, .5, .5])
+    assert competition(row, "lead", "target", ["neg"]) == dict(
+        rank=3, judged_ahead=1, unjudged_ahead=1, margin=-.25, boundary_judged=0)
+    assert competition(row, "lead", "other", ["neg"]) == dict(
+        rank=1, judged_ahead=0, unjudged_ahead=0, margin=.25, boundary_judged=1)
+
+
+def test_one_read_plan_preserves_labels_excludes_verified_lead(monkeypatch):
+    data = {sha256(raw).hexdigest()+".txt": raw for raw in (b"one", b"two", b"three", b"four")}
+    a, b, c, d = data
+    cases = [("q1", a, b, [c]), ("q2", c, d, [b])]
+    monkeypatch.setattr("atlas.benchmarks.native_nf4_fit._bank", lambda path: (data, cases))
+    docs, primary, pin = training_inputs(None)
+    docs2, cutoff, pin2 = training_inputs(None, one_read=True)
+    assert (docs, pin) == (docs2, pin2)
+    assert primary.read_limits is None and cutoff._replace(read_limits=None) == primary
+    for prompt, lead in zip(primary.labels, (a, c), strict=True):
+        count, p = cutoff.read_limits[prompt]
+        assert count == 1 and p.source_id == lead
+        assert all(p not in group for group in primary.labels[prompt])
 
 
 def test_views_get_independent_verified_reads(tmp_path):

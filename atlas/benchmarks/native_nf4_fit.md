@@ -125,3 +125,52 @@ including donor load, with peak RSS 9,007,009,792 bytes. Before scaling,
 measure where the better judged loss fails to improve the open decision.
 In particular, distinguish outranking by the same record's distractors
 from outranking by unjudged passages in the other record.
+
+## Does including all 39 choices in the training cutoff fix the misses?
+
+**Neither target reached the first position.** Keeping the pooled
+readout, seed, fit records, initial recipe and one-step budget fixed,
+we ran a fresh fit with `training_inputs(musique_path, one_read=True)`.
+Both fitted arms retained their 18 labeled distractors. The existing
+ValueIndex read-limit term adds the positive part of the gap between
+the best competitor and target, divided by 0.07. Exclude the verified
+lead. Detach the competitor score so only the positive receives this
+extra gradient. The identity of the top competitor still affects which
+updates are active. All possible second reads fit the byte cap.
+
+| Pooled decision | Baseline ranks | Cutoff ranks | Baseline mean judged loss | Cutoff mean judged loss |
+|---|---|---|---:|---:|
+| Matched slots | 8, 7 | 7, 7 | 1.792394 | 1.770598 |
+| Same transition without slots | 8, 9 | 7, 9 | 1.950876 | 1.941411 |
+| Independent transition without slots | 7, 9 | 7, 9 | 1.911604 | 1.917232 |
+| Fixed pause with slots | 9, 2 | 6, 2 | 1.983966 | 1.981583 |
+| Fixed pause without slots | 3, 1 | 3, 1 | 2.058987 | 2.058987 |
+
+The [paired rows](native_nf4_cutoff.csv) report post-update judged
+loss on the same scale for both fits. Margin is the target cosine
+minus the highest other unopened cosine. On question 0 the matched
+margin moved from −0.03286 to −0.01619. One judged distractor and six
+unjudged passages initially outranked the target. The cutoff removed
+one unjudged passage from that count. The same rank gain occurred
+without slots. On question 1 all six passages ahead of the target
+were judged distractors under both fits. Its margin barely moved
+(−0.04984 to −0.04891). Neither learned arm had any individual step
+hits. Two training cases cannot establish generalization.
+
+For scale, BM25 over the same 40 whole documents with stable filename
+ties and the same verified lead and one further open ranked the targets
+4/4 for question alone, 1/11 for lead alone and 1/9 for follow_prompt.
+Only the latter two recovered question 0. These lexical references
+cannot substitute for a strong text re-encoder.
+
+The CPU run used an in-process cache of the six frozen prefills keyed
+by exact token IDs. PairedReader implements this for the exclusive
+single-corpus experiment. Use it in place of NativeNF4Reader above.
+After step, qualify the new fit, remove the gated reader hooks, then
+create fresh components on the same donor, restore the baseline and
+qualify again. Recompute all learned writes and readouts. Dispose of
+the reader after both passes. Cache usage was 435,879,936 bytes with
+12 hits. All ten baseline rows reproduced every previously recorded
+field exactly. End-to-end time was 996 s, peak RSS 10,464,247,808 bytes.
+The cutoff artifact SHA-256 was
+`eff62513fe02e05d2ffaaf9c3df04a58047e8e3bade5a2859e966bf73340190b`.

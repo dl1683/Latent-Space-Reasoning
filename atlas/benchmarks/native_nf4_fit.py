@@ -8,6 +8,7 @@ from safetensors.torch import load_file, save_file
 
 from atlas.benchmarks.native_answer_loss import MatchedWorldFit, NativeWorldParameters
 from atlas.benchmarks.native_musique_navigation import TRAIN, _development_split, _separate_records, _source
+from atlas.benchmarks.native_nf4 import NativeNF4Reader
 from atlas.benchmarks.native_shared_lead import build_bank
 from atlas.benchmarks.native_value_index import EvidencePlan
 from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, read_ranked
@@ -15,6 +16,43 @@ from atlas.gated_reader import GatedLatentReader
 
 
 INPUTS = "8e59616302a9558260a26c10e3c76b384fcf30b8aeb9dd4b0f901a4a7f014b2c"
+
+
+class PairedReader(NativeNF4Reader):
+    """One private CPU process, immutable donor, one corpus and fixed numerical settings.
+
+    Only share prefill from the frozen model between training and paired
+    readouts. Recompute every write, adapter projection and feedback step.
+    Dispose of this reader after comparison. No persistent cache.
+    """
+    def __init__(self, snapshot_path, *, device):
+        self.saved = {}
+        self.used = self.hits = 0
+        super().__init__(snapshot_path, device=device)
+
+    def _prefill_cpu_ids(self, ids):
+        from atlas.kv_reader import active_kv_mask_len
+
+        if (ids.ndim != 2 or ids.shape[0] != 1 or ids.dtype != torch.long or ids.device.type != "cpu"
+                or self.model.training or active_kv_mask_len() is not None
+                or any(t.requires_grad for t in self.model.parameters())):
+            raise ValueError("expected a single unmasked CPU sequence on a frozen donor")
+        key = tuple(ids[0].tolist())
+        if key in self.saved:
+            self.hits += 1
+            return self.saved[key]
+        bank = super()._prefill_cpu_ids(ids)
+        size = sum(t.untyped_storage().nbytes() for t in bank[:2])
+        if self.used + size > 512*2**20:
+            raise RuntimeError("paired prefill budget exceeded")
+        self.used += size
+        self.saved[key] = bank
+        return bank
+
+    def close(self):
+        self.saved.clear()
+        self.used = self.hits = 0
+        super().close()
 
 
 def _bank(path):
@@ -43,20 +81,26 @@ def _bank(path):
     return data, cases
 
 
-def training_inputs(path):
+def training_inputs(path, *, one_read=False):
     """Two shortest eligible two-hop inventories by 8B framed length, fixed before training."""
     data, cases = _bank(path)
     names = tuple(sorted(data))
-    labels = {}
+    labels, limits = {}, {}
     with TemporaryDirectory() as folder:
         _, _, paths, pointers = build_bank(data, folder)
         for question, lead, target, negatives in cases:
             ledger = OpenLedger(paths, 1, 4096)
             ((_, passage),) = read_ranked(ledger, question, lambda _: (pointers[lead],))
-            labels[follow_prompt(question, passage)] = ([pointers[target]], [pointers[n] for n in negatives])
+            prompt = follow_prompt(question, passage)
+            labels[prompt] = ([pointers[target]], [pointers[n] for n in negatives])
+            if one_read:
+                if any(len(passage) + len(data[n]) > 4096 for n in names if n != lead):
+                    raise ValueError("full-table cutoff assumes every continuation fits")
+                limits[prompt] = (1, pointers[lead])
     if len(labels) != 2:
         raise ValueError("duplicate prompts")
-    plan = EvidencePlan(names, tuple(pointers[n] for n in names), labels, temperature=.07, weight=1.)
+    plan = EvidencePlan(names, tuple(pointers[n] for n in names), labels, temperature=.07, weight=1.,
+                        read_limits=limits if one_read else None)
     return tuple(data[n].decode() for n in names), plan, INPUTS
 
 
@@ -99,7 +143,8 @@ def step(fit, inputs, directory):
         raise RuntimeError("checkpoint mismatch")
     with path.open("rb") as f:
         digest = file_digest(f, "sha256").hexdigest()
-    receipt = dict(result=result, changes=deltas, inputs=pin, weights=digest)
+    receipt = dict(result=result, changes=deltas, inputs=pin, weights=digest,
+                   objective="one_read" if plan.read_limits is not None else "judged")
     (directory / "receipt.json").write_text(json.dumps(receipt, allow_nan=False), encoding="utf-8")
     return receipt
 
@@ -144,6 +189,17 @@ def _read_views(rank, question, lead, paths):
     return row, results
 
 
+def competition(row, lead, target, negatives):
+    """Partition the serving order without treating unjudged passages as wrong answers."""
+    order = [p.source_id for p in row["pointers"] if p.source_id != lead]
+    scores = {p.source_id: s for p, s in zip(row["pointers"], row["pointer_scores"], strict=True)}
+    ahead = order[:order.index(target)]
+    judged = sum(n in negatives for n in ahead)
+    best = next(n for n in order if n != target)
+    return dict(rank=len(ahead)+1, judged_ahead=judged, unjudged_ahead=len(ahead)-judged,
+                margin=scores[target]-scores[best], boundary_judged=int(best in negatives))
+
+
 def qualify(fit, path, before):
     """In-sample wiring check on the two training cases. Never select a checkpoint here."""
     from atlas.benchmarks.native_session import NativeSession
@@ -177,8 +233,7 @@ def qualify(fit, path, before):
                     rows.append(dict(question=i, arm=arm, loss=float(loss), writes=row["writer_passes"],
                                      hits={k: int(target in ids) for k, (ids, _) in views.items()},
                                      bytes={k: n for k, (_, n) in views.items()},
-                                     rank=1 + [p.source_id for p in row["pointers"]
-                                               if p.source_id != lead].index(target)))
+                                     **competition(row, lead, target, negatives)))
         finally:
             session.invalidate()
     return rows
