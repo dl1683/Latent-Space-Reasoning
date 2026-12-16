@@ -793,6 +793,53 @@ with cooling and readmission between them. Kept the same thresholds,
 weights, masks, positions, inputs and scoring. Accepted peaks were
 59–68 C. These times measure the guarded pilot, not serving latency.
 
+### Does the third read follow serialization order?
+
+Reexamining the frozen Qwen3-VL-Embedding-8B traces above reveals a
+preference for earlier spans under joint visibility. Many changed reads
+occurred after the evidence was already complete. No tuning, new donor
+calls or changed selection rules were used.
+
+The third read is the first decision that the facet policy can change.
+The two orders share the first two reads within each budget. Number
+the active spans in canonical order from zero. If forward chooses index
+f and reverse chooses index r, positive (r − f)/(N − 1) indicates a
+shift toward the beginning of the respective serialized inventories.
+The denominator counts span intervals, not tokens. Reversal changes
+both preceding context and absolute position. The isolated comparison
+keeps those positions while blocking cross-record attention.
+
+| Budget and subset | Eligible | Earlier | Later | Same | Mean shift | Different sentence gain at third | Different final completion |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Four calls, 2,048 bytes | 31 | 21 | 2 | 8 | .388 | 6 | 1 |
+| Four, incomplete after two | 20 | 10 | 2 | 8 | .219 | 6 | 1 |
+| Three calls, 1,536 bytes | 32 | 20 | 2 | 10 | .354 | 5 | 2 |
+| Three, incomplete after two | 22 | 11 | 1 | 10 | .252 | 5 | 2 |
+
+At four calls, one question had no affordable third read. In 14 of 16
+banks the sum of paired shifts favored earlier spans. The comparison
+with isolated visibility changed zero third choices at either budget.
+The two budgets reuse the same 32 questions and may have different
+prefixes. Each bank contributes two correlated questions. These are
+descriptive results from a post-hoc diagnostic.
+
+Among the 23 changes at four calls, 11 occurred on already complete
+prefixes. Of the other 12, six changed the number of new supporting
+sentences at the third read. Forward recovered more in five and reverse
+in one. Final complete sets were 16/32 forward, 15/32 reverse, 17/32
+with the existing averaged scores, and 21/32 linked. The trace records
+the chosen spans, so it cannot identify the underlying attention or
+score mechanism. In future comparisons report order sensitivity on
+incomplete prefixes separately from all changed decisions.
+
+Run [audit](native_facet_order.py) with the pinned wiki shard, MuSiQue
+TRAIN file, cached tokenizer and private trace directory from the
+original run. Use summarize(rows, 4) or summarize(rows, 3), optionally
+filtering to prefix_full=0. The [numeric rows](native_facet_order.csv)
+omit source IDs. Position −1 means no third read. The saved joint
+average, isolated average and linked totals for both full sets and
+sentences match every bank and cap in native_facet_measurements.csv.
+
 ### Can one promotion change the result?
 
 Use [opportunity](native_facet_opportunity.py) only after freezing reads.
