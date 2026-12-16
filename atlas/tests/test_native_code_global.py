@@ -20,11 +20,14 @@ def test_scatter_global_positions_and_identical_singleton(monkeypatch):
     monkeypatch.setattr(global_code, "checked_capture", lambda *a, **kw: (views, (0.,)*4))
     monkeypatch.setattr(global_code, "checked_independent", lambda *a, **kw: (None, [rows[2:].numpy()]))
     scores = {arm: np.full((1, 3), np.nan) for arm in (*TokenViews._fields, "joint", "separate")}
+    facets = {arm: [np.full((3, 1), np.nan)] for arm in ("joint", "separate")}
     for indices in ([2, 0], [1]):
         records = ((1,),)*len(indices)
         offsets = ((0,),)*len(indices)
         batch = (indices, records, offsets, records)
-        global_code._score_batch(None, batch, None, [rows[0:1]], scores)
+        global_code._score_batch(None, batch, None, [rows[0:1]], scores, facets=facets)
+    for tables in facets.values():
+        np.testing.assert_allclose(tables[0], [[0.], [0.], [1.]])
     for table in scores.values():
         np.testing.assert_allclose(table, [[0., 0., 1.]])
     scores["joint"][0, 0] = np.nan

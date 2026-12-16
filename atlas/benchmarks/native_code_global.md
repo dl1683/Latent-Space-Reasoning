@@ -112,3 +112,50 @@ combined matching choose its singletons leaves only native_second apart.
 This exploratory result does not change the original comparison or
 show better retrieval. Hold layouts identical between joint and isolated
 encoding to separate the effect of group selection from attention.
+
+## Do the groups help a harness find the evidence?
+
+Run [native_code_group_route.replay](native_code_group_route.py) on
+`prepare(tokenizer)`. This is a lexical control using the pinned 8B
+tokenizer for file packing. It has no model scores. For each distinct
+within-word lowercase ASCII question 4-gram, give each containing span
+log(344 / (1 + span frequency)) credit. Take the maximum per feature
+across spans within a file or group, then sum. Break ties by earliest
+span. Pick the best global test-name match within the winning set.
+The second read can follow symbols in either direction across all 70
+files. Only verified coverage of both matching intervals earns credit.
+Every arm uses two reads and at most 2,048 bytes per question.
+
+The normalized control divides the pooled score by the square root
+of distinct group 4-grams, floored at one. It was added after examining
+the raw scores. Short drops the shared instruction during group
+selection. Rotation uses the preceding short question, wrapping around.
+Test-name ranking always sees the real full query. Symbols keeps the
+original singleton files. Combined can change them.
+
+| [Selection](native_code_group_route.csv) | At least one right file /17 | Both files in winner | Endpoint on first read | Verified pair | Total bytes |
+|---|---:|---:|---:|---:|---:|
+| Full, single | 4 | 0 | 0 | 0 | 28,550 |
+| Full, greedy | 5 | 2 | 2 | 2 | 27,560 |
+| Full, symbols | 5 | 4 | 3 | 3 | 29,204 |
+| Full, combined | 5 | 4 | 3 | 3 | 30,076 |
+| Short normalized, single | 9 | 0 | 5 | 4 | 28,529 |
+| Short normalized, greedy | 10 | 6 | 4 | 4 | 28,355 |
+| Short normalized, symbols | 9 | 7 | 5 | 4 | 29,503 |
+| Short normalized, combined | 9 | 8 | 5 | 4 | 29,588 |
+
+All rotated arms matched zero pairs. Short normalized combined had
+16 pairs available in the layout, selected eight correct groups and
+verified four pairs. Against single it gained code_controls and
+reference but lost edit_probe and fourth. The ability to put two files
+together did not translate into a reliable end-to-end gain here.
+
+For a future 8B comparison, `run(..., compare_groups=True)` optionally
+retains the two order-averaged span-by-query-token MaxSim tables during
+scoring. It applies the same unnormalized maximum pooling and test-name
+choice within individual files and the original greedy groups. It adds
+verified diagnostic reads with independent ledgers but no extra model
+forwards. The original direct span arms stay unchanged. The optional
+path reproduced all 68 full-query lexical control comparisons when both
+table inputs were populated with the lexical features above (17 queries,
+two scopes and two copies). Live hidden-state results remain pending.

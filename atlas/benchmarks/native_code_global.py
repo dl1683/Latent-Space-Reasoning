@@ -110,16 +110,18 @@ def _capture(language, batch, before):
     return span_views(views, splits), (errors, drift)
 
 
-def _score_batch(language, batch, before, queries, scores):
+def _score_batch(language, batch, before, queries, scores, *, facets=None):
     """Release each group's token rows before acquiring another group."""
     views, audit = _capture(language, batch, before)
     for i, query in enumerate(queries):
         for arm, table in paired_facets(query, views).items():
             scores[arm][i, batch[0]] = table.mean(axis=1)
+            if facets is not None and arm in facets:
+                facets[arm][i][batch[0]] = table
     return audit
 
 
-def evaluate(panel, scores):
+def evaluate(panel, scores, *, facets=None):
     """The supplied matrices must span the full inventory for every query."""
     data, pointers, _, layout = panel
     names = tasks()
@@ -129,6 +131,12 @@ def evaluate(panel, scores):
     texts = [data[p.source_id][p.byte_start:p.byte_end] for p in pointers]
     index = [symbols(t) for t in texts]
     owner = {key: j for j, group in enumerate(layout) for i, key in enumerate(data) if i in group}
+    if facets is not None:
+        from atlas.benchmarks.native_code_group_route import route
+        positions = {k: i for i, k in enumerate(data)}
+        owners = [positions[p.source_id] for p in pointers]
+        if set(facets) != {"joint", "separate"} or any(len(x) != len(names) for x in facets.values()):
+            raise ValueError("expected both global facet tables")
     results = []
     with TemporaryDirectory() as tmp:
         paths = {k: Path(tmp)/str(i) for i, k in enumerate(data)}
@@ -141,6 +149,15 @@ def evaluate(panel, scores):
                 proposals[arm] = int(np.argmax(table[i]))
                 if arm in ("joint", "separate"):
                     proposals["rotated_"+arm] = int(np.argmax(table[i-1]))
+            pooled = {}
+            if facets is not None:
+                for arm, tables in facets.items():
+                    for scope, groups_ in (("file", [(j,) for j in range(len(data))]), ("group", layout)):
+                        for prefix, query in (("", i), ("rotated_", i-1)):
+                            key = prefix+scope+"_"+arm
+                            lead, ids, _ = route(tables[query], owners, groups_, order)
+                            proposals[key] = lead
+                            pooled[key] = {pointers[pos].source_id for pos in ids}
             traces = {}
             for arm, first in proposals.items():
                 for mode in ("forward", "reverse", "both"):
@@ -150,15 +167,18 @@ def evaluate(panel, scores):
             (caller, _, _), (definition, _, _) = pairs[0]
             for (arm, mode), trace in traces.items():
                 a, b, _ = grade(trace[:1], pairs)
-                results.append(dict(task=name, grouped=int(owner[caller] == owner[definition]),
-                                    arm=arm, mode=mode, first=proposals[arm],
-                                    caller_first=int(a), definition_first=int(b),
-                                    matched=int(grade(trace, pairs)[2]), calls=len(trace),
-                                    bytes=sum(y-x for _, x, y in trace)))
+                row = dict(task=name, grouped=int(owner[caller] == owner[definition]),
+                           arm=arm, mode=mode, first=proposals[arm],
+                           caller_first=int(a), definition_first=int(b),
+                           matched=int(grade(trace, pairs)[2]), calls=len(trace),
+                           bytes=sum(y-x for _, x, y in trace))
+                if facets is not None:
+                    row["files_hit"] = len(pooled.get(arm, {trace[0][0]}) & {caller, definition})
+                results.append(row)
     return results
 
 
-def run(tokenizer, model, *, before):
+def run(tokenizer, model, *, before, compare_groups=False):
     """Only inside an admitted 8B runtime with the host's per-forward watchdog."""
     panel = prepare(tokenizer)
     language = checked_language(model, tokenizer, before, .001)
@@ -178,7 +198,12 @@ def run(tokenizer, model, *, before):
         queries.append(rows[0])
     scores = {arm: np.full((len(queries), len(panel[1])), np.nan)
               for arm in (*TokenViews._fields, "joint", "separate")}
-    audit = [_score_batch(language, batch, guard, queries, scores) for batch in batches(panel)]
+    facets = None
+    if compare_groups:
+        facets = {arm: [np.full((len(panel[1]), len(q)), np.nan) for q in queries]
+                  for arm in ("joint", "separate")}
+    audit = [_score_batch(language, batch, guard, queries, scores, facets=facets)
+             for batch in batches(panel)]
     if calls != 155:
         raise RuntimeError("unexpected forward count")
-    return evaluate(panel, scores), audit
+    return evaluate(panel, scores, facets=facets), audit
